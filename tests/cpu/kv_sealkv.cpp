@@ -37,7 +37,6 @@ float cptc10_val(uint32_t w) noexcept {
 }
 
 void test_codebook_stats() {
-    std::array<float, 1024> lut{};
     std::set<float> distinct;
     double sum = 0.0;
     double sq = 0.0;
@@ -45,7 +44,6 @@ void test_codebook_stats() {
     float hi = -1e30f;
     for (uint32_t w = 0; w < 1024u; ++w) {
         const float v = cptc10_val(w);
-        lut[w] = v;
         distinct.insert(v);
         sum += v;
         sq += static_cast<double>(v) * v;
@@ -91,38 +89,7 @@ void test_viterbi_effective_bits() {
             for (float& x : z) x = randn();
 
             std::vector<float> cost(ns, 0.0f), ncost(ns, 1e30f);
-            std::vector<std::vector<uint8_t>> mini_bp(k_pad, std::vector<uint8_t>(ns, 0));
-            for (int step = 0; step < 2 * k_pad; ++step) {
-                const float zd = z[(128 - k_pad + step) & 127];
-                for (int sp = 0; sp < ns; ++sp) {
-                    const int base = (sp << b) & smask;
-                    float bc = 1e30f;
-                    uint8_t bp = 0;
-                    for (int p = 0; p < nb; ++p) {
-                        const float df = zd - lut[(sp << b) | p];
-                        const float c = cost[base | p] + df * df;
-                        if (c < bc) {
-                            bc = c;
-                            bp = static_cast<uint8_t>(p);
-                        }
-                    }
-                    ncost[sp] = bc;
-                    if (step >= k_pad) mini_bp[step - k_pad][sp] = bp;
-                }
-                cost.swap(ncost);
-            }
-            int s = static_cast<int>(std::min_element(cost.begin(), cost.end()) - cost.begin());
-            for (int step = k_pad - 1; step >= 0; --step) {
-                const int p = mini_bp[step][s];
-                s = ((s << b) | p) & smask;
-            }
-            const int s_init = s;
-
-            std::fill(cost.begin(), cost.end(), 1e30f);
-            cost[s_init] = 0.0f;
-            std::vector<std::vector<uint8_t>> bp(128, std::vector<uint8_t>(ns, 0));
-            for (int d = 0; d < 128; ++d) {
-                const float zd = z[d];
+            auto dp_step = [&](float zd, uint8_t* bp_row) {
                 for (int sp = 0; sp < ns; ++sp) {
                     const int base = (sp << b) & smask;
                     float bc = 1e30f;
@@ -136,10 +103,25 @@ void test_viterbi_effective_bits() {
                         }
                     }
                     ncost[sp] = bc;
-                    bp[d][sp] = best_p;
+                    if (bp_row) bp_row[sp] = best_p;
                 }
                 cost.swap(ncost);
+            };
+            std::vector<std::vector<uint8_t>> mini_bp(k_pad, std::vector<uint8_t>(ns, 0));
+            for (int step = 0; step < 2 * k_pad; ++step) {
+                dp_step(z[(128 - k_pad + step) & 127],
+                        step >= k_pad ? mini_bp[step - k_pad].data() : nullptr);
             }
+            int s = static_cast<int>(std::min_element(cost.begin(), cost.end()) - cost.begin());
+            for (int step = k_pad - 1; step >= 0; --step) {
+                s = ((s << b) | mini_bp[step][s]) & smask;
+            }
+            const int s_init = s;
+
+            std::fill(cost.begin(), cost.end(), 1e30f);
+            cost[s_init] = 0.0f;
+            std::vector<std::vector<uint8_t>> bp(128, std::vector<uint8_t>(ns, 0));
+            for (int d = 0; d < 128; ++d) dp_step(z[d], bp[d].data());
             std::array<uint8_t, 128> syms{};
             s = s_init;
             for (int d = 127; d >= 0; --d) {

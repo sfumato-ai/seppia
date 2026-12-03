@@ -31,9 +31,6 @@ namespace blas = kernels::blas;
 namespace dense = kernels::dense;
 namespace moe = kernels::moe;
 
-constexpr int k_slide_split_rows = 1024;
-static_assert((k_q_heads / k_kv_heads) * k_slide_split_rows % attn::k_prefill_block_rows == 0);
-
 int image_token_count(const PromptImage& img) {
     SEPPIA_CHECK(img.height_px > 0 && img.width_px > 0 && img.rgb != nullptr,
                  "prefill: invalid PromptImage");
@@ -476,7 +473,6 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             at.q = pf.q;
             at.tokens = t_len;
             at.pos0 = pos0;
-            at.rel = pf.rel;
             at.proj = pf.proj;
             at.proj_ld = r_rows;
             at.out = pf.attn_out;
@@ -552,38 +548,11 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             dense::conv_state_update(state.conv_v_at(v), pf.proj + k_seg_begin[k_seg_v], r_rows,
                                      t_len, k_kv_dim, stream);
 
-            constexpr bool fuse_rel = true;
-            if (fuse_rel) {
-                at.rel = pf.rel16;
-                at.rel_proj = layer.rel_proj;
-                gpu::Paths attn_paths = paths;
-                attn_paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
-                attn::prefill(at, facts, attn_paths, stream);
-            } else {
-                const bool split_slide =
-                    !layer.full &&
-                    paths.sliding_prefill == gpu::SlidingPrefillPath::split_1024_l2 &&
-                    t_len > k_slide_split_rows;
-                if (!split_slide) {
-                    attn::rel_logits(pf.rel16, layer.rel_proj, t_len, pf.rel, stream);
-                    attn::prefill(at, facts, paths, stream);
-                } else {
-                    for (int t0 = 0; t0 < t_len; t0 += k_slide_split_rows) {
-                        const int sub_t = std::min(k_slide_split_rows, t_len - t0);
-                        attn::rel_logits(
-                            pf.rel16 + static_cast<std::size_t>(t0) * k_q_heads * k_d_rel,
-                            layer.rel_proj, sub_t, pf.rel, stream);
-                        attn::Prefill sub = at;
-                        sub.q = pf.q + static_cast<std::size_t>(t0) * k_q_heads * k_head_dim;
-                        sub.tokens = sub_t;
-                        sub.pos0 = pos0 + t0;
-                        sub.rel = pf.rel;
-                        sub.proj = pf.proj + static_cast<std::size_t>(t0) * r_rows;
-                        sub.out = pf.attn_out + static_cast<std::size_t>(t0) * k_q_heads * k_head_dim;
-                        attn::prefill(sub, facts, paths, stream);
-                    }
-                }
-            }
+            at.rel = pf.rel16;
+            at.rel_proj = layer.rel_proj;
+            gpu::Paths attn_paths = paths;
+            attn_paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
+            attn::prefill(at, facts, attn_paths, stream);
 
             const DensePart wo_part{0, k_hidden, 0};
             if (!try_quant_dense(layer.wo, pf.attn_out, 1, pf.wo_out, k_hidden, t_len, &wo_part, 1,

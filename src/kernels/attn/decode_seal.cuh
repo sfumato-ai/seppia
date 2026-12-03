@@ -520,7 +520,6 @@ template <int B_K, int B_V>
 inline void dispatch_seal_decode_m(const SealDecodeParams& p, int m, bool use_tree, bool use_l2,
                                    const gpu::Facts& facts, bool use_pdl, Stream stream) {
     dispatch_m<1, k_max_decode_m>(m, "attn::decode_seal: m must be in 1..8", [&](auto m_c) {
-        
         if constexpr (decltype(m_c)::value == 1) {
             SEPPIA_CHECK(!use_tree, "attn::decode_seal: tree_mask requires m > 1");
             dispatch_bool(use_l2, [&](auto l2_c) {

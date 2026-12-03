@@ -323,57 +323,11 @@ __global__ void __launch_bounds__(256, 1) seal_prefill_kernel(const Prefill p) {
                     }
                 }
 
-                bool grow = false;
-                float fac[2][2];
-#pragma unroll
-                for (int nn = 0; nn < 2; ++nn) {
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        float mx = fmaxf(s[nn][h], s[nn][h + 2]);
-#pragma unroll
-                        for (int o = 4; o < 32; o <<= 1) {
-                            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
-                        }
-                        const float mn = fmaxf(st.m[nn][h], mx);
-                        fac[nn][h] = ex2_approx_ftz(st.m[nn][h] - mn);
-                        grow |= (mn > st.m[nn][h]);
-                        st.m[nn][h] = mn;
-                        st.l[nn][h] *= fac[nn][h];
-                    }
-                }
-                if (__any_sync(0xFFFFFFFFu, grow)) {
-#pragma unroll
-                    for (int dt = 0; dt < 8; ++dt)
-#pragma unroll
-                        for (int nn = 0; nn < 2; ++nn)
-#pragma unroll
-                            for (int v = 0; v < 4; ++v) st.acc[dt][nn][v] *= fac[nn][v & 1];
-                }
+                st.update_max(s);
 
-                const float av0 = src.av[gid];
-                const float av1 = src.av[gid + 8];
                 uint32_t pb[2][2];
                 float pj[2][2];
-#pragma unroll
-                for (int nn = 0; nn < 2; ++nn) {
-                    const float p0 = ex2_approx_ftz(s[nn][0] - st.m[nn][0]);
-                    const float p1 = ex2_approx_ftz(s[nn][1] - st.m[nn][1]);
-                    const float p2 = ex2_approx_ftz(s[nn][2] - st.m[nn][0]);
-                    const float p3 = ex2_approx_ftz(s[nn][3] - st.m[nn][1]);
-                    st.l[nn][0] += p0 + p2;
-                    st.l[nn][1] += p1 + p3;
-                    float b_0 = p0 + p2;
-                    float b_1 = p1 + p3;
-#pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) {
-                        b_0 += __shfl_xor_sync(0xFFFFFFFFu, b_0, o);
-                        b_1 += __shfl_xor_sync(0xFFFFFFFFu, b_1, o);
-                    }
-                    pj[nn][0] = b_0;
-                    pj[nn][1] = b_1;
-                    pb[nn][0] = movmatrix_x1(pack_f16x2(p0 * av0, p1 * av0));
-                    pb[nn][1] = movmatrix_x1(pack_f16x2(p2 * av1, p3 * av1));
-                }
+                st.exp_weights_scaled(s, src.av[gid], src.av[gid + 8], pb, pj);
 
 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) {

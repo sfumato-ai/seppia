@@ -149,8 +149,26 @@ std::array<double, k_d> read_3region_row(const std::vector<uint8_t>& cache,
     return out;
 }
 
+void pack_sealed_chunk(const GpuContext& ctx, kv::Format fmt, const void* k_in, const void* v_in,
+                       int tokens, int pos0, void* k_cache, void* v_cache, void* aux_cache,
+                       void* k_sink, void* v_sink, void* k_win, void* v_win) {
+    attn::PackKv pk{};
+    pk.format = fmt;
+    pk.k = k_in;
+    pk.v = v_in;
+    pk.tokens = tokens;
+    pk.pos0 = pos0;
+    pk.k_cache = k_cache;
+    pk.v_cache = v_cache;
+    pk.aux_cache = aux_cache;
+    pk.k_sink = k_sink;
+    pk.v_sink = v_sink;
+    pk.k_win = k_win;
+    pk.v_win = v_win;
+    attn::pack_kv(pk, ctx.stream.get());
+}
+
 bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
-    bool ok = true;
     const int total = 600;
     const int chunk0 = 237;
     const int chunk1 = total - chunk0;
@@ -171,7 +189,6 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
     const std::vector<uint16_t> v_bf16 = to_bf16(vh);
 
     double prev_k_mse = 0.0;
-    double prev_v_mse = 0.0;
     for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
         const kv::Spec sp = kv::spec(fmt);
         const std::size_t nblks = kv::blocks(fmt, total);
@@ -191,33 +208,15 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint16_t> dv1(std::span<const uint16_t>(v_bf16.data() + c0_elems,
                                                             v_bf16.size() - c0_elems));
 
-        attn::PackKv pk{};
-        pk.format = fmt;
-        pk.k = dk0.get();
-        pk.v = dv0.get();
-        pk.tokens = chunk0;
-        pk.pos0 = 0;
-        pk.k_cache = dk.get();
-        pk.v_cache = dv.get();
-        pk.aux_cache = da.get();
-        pk.k_sink = dks.get();
-        pk.v_sink = dvs.get();
-        pk.k_win = dkw.get();
-        pk.v_win = dvw.get();
-        attn::pack_kv(pk, ctx.stream.get());
-
-        pk.k = dk1.get();
-        pk.v = dv1.get();
-        pk.tokens = chunk1;
-        pk.pos0 = chunk0;
-        attn::pack_kv(pk, ctx.stream.get());
+        pack_sealed_chunk(ctx, fmt, dk0.get(), dv0.get(), chunk0, 0, dk.get(), dv.get(), da.get(),
+                          dks.get(), dvs.get(), dkw.get(), dvw.get());
+        pack_sealed_chunk(ctx, fmt, dk1.get(), dv1.get(), chunk1, chunk0, dk.get(), dv.get(),
+                          da.get(), dks.get(), dvs.get(), dkw.get(), dvw.get());
         ctx.sync();
 
         const auto hk = dk.download();
         const auto hv = dv.download();
         const auto ha = da.download();
-        const auto hks = dks.download();
-        const auto hkw = dkw.download();
 
         double k_mse = 0.0;
         double v_mse = 0.0;
@@ -256,8 +255,6 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
             SEPPIA_TEST_CHECK(k_mse > prev_k_mse && k_mse < 0.06);
         }
         prev_k_mse = k_mse;
-        prev_v_mse = v_mse;
-        (void)prev_v_mse;
 
         DeviceArray<uint8_t> dk_step(nblks * k_hkv * sp.k_block_bytes);
         DeviceArray<uint8_t> dv_step(nblks * k_hkv * sp.v_block_bytes);
@@ -277,9 +274,9 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
                 ss.k_win[fi] = dkw.get();
                 ss.v_win[fi] = dvw.get();
             }
-            attn::seal_step(ss, ctx.stream.get()); ctx.sync();
+            attn::seal_step(ss, ctx.stream.get());
+            ctx.sync();
         }
-        ctx.sync();
         const auto hks_step = dk_step.download();
         const auto hvs_step = dv_step.download();
         const auto has_step = da_step.download();
@@ -293,10 +290,8 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
                                       k_hkv * sp.v_block_bytes) == 0);
         SEPPIA_TEST_CHECK(std::memcmp(ha.data() + a_off, has_step.data() + a_off,
                                       k_hkv * sp.aux_block_bytes) == 0);
-        (void)hks;
-        (void)hkw;
     }
-    return ok;
+    return true;
 }
 
 bool test_compact_seal(const GpuContext& ctx) {
@@ -380,20 +375,8 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
         std::vector<float> vh = randn_bf16(rng, static_cast<std::size_t>(p0) * k_hkv * k_d, 0.5);
         DeviceArray<uint16_t> dk_in(to_bf16(kh));
         DeviceArray<uint16_t> dv_in(to_bf16(vh));
-        attn::PackKv pk{};
-        pk.format = fmt;
-        pk.k = dk_in.get();
-        pk.v = dv_in.get();
-        pk.tokens = p0;
-        pk.pos0 = 0;
-        pk.k_cache = dk.get();
-        pk.v_cache = dv.get();
-        pk.aux_cache = da.get();
-        pk.k_sink = dks.get();
-        pk.v_sink = dvs.get();
-        pk.k_win = dkw.get();
-        pk.v_win = dvw.get();
-        attn::pack_kv(pk, ctx.stream.get());
+        pack_sealed_chunk(ctx, fmt, dk_in.get(), dv_in.get(), p0, 0, dk.get(), dv.get(), da.get(),
+                          dks.get(), dvs.get(), dkw.get(), dvw.get());
         ctx.sync();
     }
 
@@ -613,40 +596,16 @@ bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0,
         const std::size_t n0 = static_cast<std::size_t>(pos0) * k_hkv * k_d;
         DeviceArray<uint16_t> dk0(std::span<const uint16_t>(k_bf16.data(), n0));
         DeviceArray<uint16_t> dv0(std::span<const uint16_t>(v_bf16.data(), n0));
-        attn::PackKv pk{};
-        pk.format = fmt;
-        pk.k = dk0.get();
-        pk.v = dv0.get();
-        pk.tokens = pos0;
-        pk.pos0 = 0;
-        pk.k_cache = dk.get();
-        pk.v_cache = dv.get();
-        pk.aux_cache = da.get();
-        pk.k_sink = dks.get();
-        pk.v_sink = dvs.get();
-        pk.k_win = dkw.get();
-        pk.v_win = dvw.get();
-        attn::pack_kv(pk, ctx.stream.get());
+        pack_sealed_chunk(ctx, fmt, dk0.get(), dv0.get(), pos0, 0, dk.get(), dv.get(), da.get(),
+                          dks.get(), dvs.get(), dkw.get(), dvw.get());
     }
     {
         const std::size_t off = static_cast<std::size_t>(pos0) * k_hkv * k_d;
         const std::size_t n1 = static_cast<std::size_t>(t_len) * k_hkv * k_d;
         DeviceArray<uint16_t> dk1(std::span<const uint16_t>(k_bf16.data() + off, n1));
         DeviceArray<uint16_t> dv1(std::span<const uint16_t>(v_bf16.data() + off, n1));
-        attn::PackKv pk{};
-        pk.format = fmt;
-        pk.k = dk1.get();
-        pk.v = dv1.get();
-        pk.tokens = t_len;
-        pk.pos0 = pos0;
-        pk.k_cache = dk.get();
-        pk.v_cache = dv.get();
-        pk.aux_cache = da.get();
-        pk.k_sink = dks.get();
-        pk.v_sink = dvs.get();
-        pk.k_win = dkw.get();
-        pk.v_win = dvw.get();
-        attn::pack_kv(pk, ctx.stream.get());
+        pack_sealed_chunk(ctx, fmt, dk1.get(), dv1.get(), t_len, pos0, dk.get(), dv.get(), da.get(),
+                          dks.get(), dvs.get(), dkw.get(), dvw.get());
         ctx.sync();
     }
 

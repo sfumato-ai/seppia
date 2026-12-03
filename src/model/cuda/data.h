@@ -217,26 +217,14 @@ struct State {
     std::array<cuda::Heap, arch::k_full_visits> v_heaps{};
     std::array<cuda::Heap, arch::k_full_visits> aux_heaps{};
 
-    uint16_t* k_sink_at(int fi) const noexcept {
-        return k_sink_full ? k_sink_full + static_cast<std::size_t>(fi) * k_kv_heads *
-                                               kv::k_seal_sink_tokens * k_head_dim
-                           : nullptr;
+    static uint16_t* seal_at(uint16_t* base, int fi, int tokens) noexcept {
+        return base ? base + static_cast<std::size_t>(fi) * k_kv_heads * tokens * k_head_dim
+                    : nullptr;
     }
-    uint16_t* v_sink_at(int fi) const noexcept {
-        return v_sink_full ? v_sink_full + static_cast<std::size_t>(fi) * k_kv_heads *
-                                               kv::k_seal_sink_tokens * k_head_dim
-                           : nullptr;
-    }
-    uint16_t* k_win_at(int fi) const noexcept {
-        return k_win_full ? k_win_full + static_cast<std::size_t>(fi) * k_kv_heads *
-                                             kv::k_seal_ring_tokens * k_head_dim
-                          : nullptr;
-    }
-    uint16_t* v_win_at(int fi) const noexcept {
-        return v_win_full ? v_win_full + static_cast<std::size_t>(fi) * k_kv_heads *
-                                             kv::k_seal_ring_tokens * k_head_dim
-                          : nullptr;
-    }
+    uint16_t* k_sink_at(int fi) const noexcept { return seal_at(k_sink_full, fi, kv::k_seal_sink_tokens); }
+    uint16_t* v_sink_at(int fi) const noexcept { return seal_at(v_sink_full, fi, kv::k_seal_sink_tokens); }
+    uint16_t* k_win_at(int fi) const noexcept { return seal_at(k_win_full, fi, kv::k_seal_ring_tokens); }
+    uint16_t* v_win_at(int fi) const noexcept { return seal_at(v_win_full, fi, kv::k_seal_ring_tokens); }
     uint16_t* k_ring_at(int ring) const noexcept {
         return k_ring + static_cast<std::size_t>(ring) * k_window * k_kv_dim;
     }

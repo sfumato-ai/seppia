@@ -118,7 +118,8 @@ pack_seal_tail_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __rest
     const int sink_n = static_cast<int>(sink_hi > sink_lo ? (sink_hi - sink_lo) : 0);
 
     const int64_t ring_min = n_end - k_seal_ring;
-    const int64_t ring_lo = pos0 > (ring_min > k_seal_sink ? ring_min : k_seal_sink) ? pos0 : (ring_min > k_seal_sink ? ring_min : k_seal_sink);
+    const int64_t ring_base = ring_min > k_seal_sink ? ring_min : k_seal_sink;
+    const int64_t ring_lo = pos0 > ring_base ? pos0 : ring_base;
     const int64_t ring_hi = n_end;
     const int ring_n = static_cast<int>(ring_hi > ring_lo ? (ring_hi - ring_lo) : 0);
 

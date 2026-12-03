@@ -16,7 +16,7 @@ Bare-metal C++20 and CUDA inference engine for Inkling-2-Mini
 
 ---
 
-`seppia` is a single-binary C++20 and CUDA inference engine for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with zero Python runtime dependencies. It ships native Linux and Windows CUDA 12.8 builds for RTX 3090, RTX 4090, and RTX 5090, and fits up to 1,000,256 context tokens natively on a single 24 GB GPU.
+`seppia` is a single-binary C++20 and CUDA inference engine for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with zero Python runtime dependencies. It ships native Linux and Windows CUDA 12.8 builds for RTX 3090, RTX 4090, and RTX 5090, and fits up to 1,400,000 context tokens natively on a single 24 GB GPU.
 
 Four commands are built into the binary. `seppia serve` runs an OpenAI-compatible HTTP/SSE server and embedded Sfumato chat UI. `seppia bench` runs throughput sweeps and `llm-serving-bench v3.3`. `seppia validate` verifies full-vocabulary logits, greedy paths, and speculative invariance against BF16. `seppia suffix-build` compiles source files or session logs into a read-only `mmap` Tier-2 suffix corpus for hybrid speculative decoding. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
@@ -115,15 +115,42 @@ Measured on RTX 3090 with `--drafter none`, `dense=int8`, `ctx=512,000`, and `ru
 
 At 500K plain decode on RTX 3090, `tq4` is 20.2% faster than `k8v4` while freeing 2,000 MiB of VRAM, and `tq3` is 32.5% faster while freeing 2,992 MiB. Under `tq3`, `ctx=1,000,256` fits natively in 23,481 MiB with zero host parking at 1,506 tok/s prefill and 75.9 tok/s decode at 801,758 prompt tokens.
 
+### RTX 4090 SealKV Trellis-Coded KV Compression
+
+[SealKV](https://arxiv.org/abs/2612.02036) combines a 128-token rotated BF16 sink, a 256-slot rollback-safe recent ring, 16-token block-mean subtraction, and CPTC L=10 tail-biting Viterbi coding across `seal4`, `seal42`, `seal3`, and `seal2`. Measured on RTX 4090 with `dense=int8`, `--drafter none`, and `ctx=512,000`; 4K logit fidelity compares against unquantized BF16 across 3.5K-token prompts plus 16 decode steps where over 90% of KV tokens reside in the sealed interior.
+
+| Format | Bits / Val | KiB / Tok | 500K Decode tok/s | 512K Peak VRAM MiB | 4K Mean KL | 4K Top-1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `k8v4` | 6.06 | 12.125 | 87.7 | 23,587 | 0.003474 | 94.12% |
+| `tq4` | 4.06 | 8.125 | 108.2 | 21,587 | 0.002057 | 97.06% |
+| `tq3` | 3.06 | 6.125 | **122.3** | 20,595 | 0.011500 | 97.06% |
+| `seal4` | 4.41 | 8.8125 | 99.1 | 21,963 | **0.001062** | **100.00%** |
+| `seal42` | 3.41 | 6.8125 | 105.8 | 20,971 | 0.003492 | **100.00%** |
+| `seal3` | 3.41 | 6.8125 | 100.1 | 20,971 | 0.002047 | 97.06% |
+| `seal2` | **2.41** | **4.8125** | 109.2 | **19,979** | 0.004645 | 97.06% |
+
+At 3.41 effective bits per value, `seal3` matches `tq4` 4K Mean KL while cutting 512K VRAM by 616 MiB. At 2.41 effective bits per value, `seal2` cuts 4K Mean KL by 59.6% relative to `tq3` while cutting 512K VRAM to 19,979 MiB and running 24.5% faster than `k8v4` at 500K depth. All four SealKV formats pass `seppia validate` with 0 speculative width-1 violations and 100% 32K needle recall.
+
+#### RTX 4090 1M+ Native Context Capacity with SealKV
+
+| Configuration | Context Limit | Peak VRAM | Free VRAM | Measured Depth Throughput |
+|---|---:|---:|---:|---|
+| `seal2` + Hybrid DSpark + Vision `int8` | 1,048,576 | 22,969 MiB | 1,595 MiB | 263.1 tok/s @ 4K, 186.8 @ 224K, 108.5 @ 802K |
+| `seal2` plain `--ctx 1400000` | 1,400,000 | 23,911 MiB | 653 MiB | 12,762.5 tok/s prefill, 187.5 tok/s @ 4K |
+| `seal3` plain `--ctx 1000256` | 1,000,256 | 23,975 MiB | 589 MiB | 12,761.9 tok/s prefill, 187.8 tok/s @ 4K |
+
+Full codec details, prefill scaling, and quality tables live in [docs/sealkv.md](docs/sealkv.md).
+
 ### RTX 4090 Vision Tower
 
 With `--vision --quant vision=int8`, the vision encoder streams 128-group W8A16 weights from pinned host RAM using single-launch [FlashAttention-2](https://arxiv.org/abs/2307.08691) and FP32 TwoSum LayerNorm. On RTX 4090, static vision VRAM drops from 610 MiB to 0.00 MiB, and encoding runs 2.07x to 4.83x faster than BF16 at 0.9993 to 0.9999 cosine similarity. Running 512K context with `k8v4`, DSpark, and `vision=int8` together fits in 23,837 to 24,007 MiB.
 
 ## Highlights
 
-- Zero register spills across all 6,162 compiled `sm_86` and `sm_89` kernels with `STACK:0 LOCAL:0` verified via `cuobjdump`.
+- Zero register spills across all 6,434 compiled `sm_86` and `sm_89` kernels with `STACK:0 LOCAL:0` verified via `cuobjdump`.
 - Unified 8-node tree speculation combining [DSpark](https://arxiv.org/abs/2607.05147) with Tier-1 live and Tier-2 `mmap` [SuffixDecoding](https://arxiv.org/abs/2411.04975) via `--drafter suffix`, `--drafter dspark`, `--drafter hybrid`, `seppia suffix-build`, custom `--drafter-path`, and `--draft-shortlist`.
 - [TurboQuant](https://arxiv.org/abs/2504.19874) Gaussian Lloyd-Max KV codecs: `tq4` matches `int4` decode speed with 15.0% lower KL drift from BF16, and `tq3` fits 1,000,256 context tokens in 22.97 GiB on RTX 4090 and 22.93 GiB on RTX 3090 with `--drafter none`.
+- [SealKV](https://arxiv.org/abs/2612.02036) CPTC L=10 trellis-coded KV compression: `seal2` fits 1,048,576 context with Hybrid DSpark and Vision `int8` in 22,969 MiB or 1,400,000 plain context in 23,911 MiB on a single RTX 4090, while `seal3` matches `tq4` 4K Mean KL at 1M native context and `seal4` reaches 0.001062 4K Mean KL and 100% Top-1.
 - OpenAI-compatible `/v1/chat/completions` streaming server, multi-turn GPU KV prefix reuse, and embedded Sfumato web UI with a 1-click Connect setup popup for Pi, OpenCode, Claude Code, Codex, and `curl`.
 - Native Linux and Windows CUDA 12.8 portable builds with automatic host pinned-memory fallback.
 - Pinned-host streaming vision tower using 0.00 MiB of permanent VRAM, running 512K context, DSpark, and vision together on a 24 GB GPU.
@@ -197,9 +224,16 @@ Start the OpenAI-compatible server and built-in Sfumato chat UI on port `8003`:
   --suffix-corpus ./repo.suffix.bin \
   --vision
 
-# 1M context on a single 24 GB GPU using 3-bit TurboQuant KV cache
+# 1M context + Hybrid DSpark + zero-VRAM Vision on a single 24 GB GPU with 2-bit SealKV
 ./build/sm89/seppia serve ./Inkling-2-Mini \
-  --quant dense=int8,kv=tq3 \
+  --quant dense=int8,kv=seal2,vision=int8 \
+  --drafter hybrid \
+  --vision \
+  --ctx 1048576
+
+# 1M plain context with 3-bit SealKV, or use kv=seal2 --ctx 1400000 for 1.4M plain context
+./build/sm89/seppia serve ./Inkling-2-Mini \
+  --quant dense=int8,kv=seal3 \
   --drafter none \
   --ctx 1000256
 
@@ -267,15 +301,18 @@ python3 scripts/quality_gate.py \
 
 | Mode | CLI Flags | KV Size | 512K VRAM on 4090 | Best For |
 |---|---|---:|---:|---|
-| Plain decode, high fidelity | `--quant dense=int8,kv=k8v4 --drafter none` | `12.125 KiB/tok` | `23,587 MiB` | Baseline without speculation |
-| Plain decode, TurboQuant 4-bit | `--quant dense=int8,kv=tq4 --drafter none` | `8.125 KiB/tok` | `21,587 MiB` | Long context, lower KL than `int4` |
-| Plain decode, TurboQuant 3-bit | `--quant dense=int8,kv=tq3 --drafter none` | `6.125 KiB/tok` | `20,595 MiB` | Fastest 500K plain decode and 1M context |
-| Native 1M context on 24 GB | `--quant dense=int8,kv=tq3 --drafter none --ctx 1000256` | `6.125 KiB/tok` | `23,523 MiB` at 1M | Maximum context on one 24 GB GPU |
-| Suffix Tree, zero draft VRAM | `--quant dense=int8,kv=tq4 --drafter suffix` | `8.125 KiB/tok` | `21,587 MiB` | Code refactors and verbatim edits with `0 MiB` draft |
-| Stock DSpark, default 4090 | `--quant dense=int8,kv=k8v4 --spec` | `12.125 KiB/tok` | `23,839 MiB` | Default balanced serving |
-| Hybrid DSpark + Suffix Tree | `--quant dense=int8,kv=tq4 --drafter hybrid` | `8.125 KiB/tok` | `22,083 MiB` | Fast general, agent, and refactor serving |
-| Custom DSpark + shortlist + Tier-2 | `--quant dense=int8,kv=tq4 --drafter hybrid --drafter-path <mtp> --draft-shortlist <bin> --suffix-corpus <bin>` | `8.125 KiB/tok` | `22,083 MiB` | Domain-tuned drafters and cross-session coding |
-| Multimodal with vision | `--quant dense=int8,kv=tq4,vision=int8 --drafter hybrid --vision` | `8.125 KiB/tok` | `22,083 MiB` static | Images + 512K context + speculation on 24 GB |
+| Plain decode, high fidelity | `--quant dense=int8,kv=k8v4 --drafter none` | 12.125 KiB/tok | 23,587 MiB | Baseline without speculation |
+| Plain decode, TurboQuant 4-bit | `--quant dense=int8,kv=tq4 --drafter none` | 8.125 KiB/tok | 21,587 MiB | Long context, lower KL than `int4` |
+| Plain decode, TurboQuant 3-bit | `--quant dense=int8,kv=tq3 --drafter none` | 6.125 KiB/tok | 20,595 MiB | Fastest 500K plain decode and 1M context |
+| Native 1M context, TurboQuant 3-bit | `--quant dense=int8,kv=tq3 --drafter none --ctx 1000256` | 6.125 KiB/tok | 23,523 MiB at 1M | Fast plain 1M context on one 24 GB GPU |
+| SealKV 3-bit, 1M high fidelity | `--quant dense=int8,kv=seal3 --drafter none --ctx 1000256` | 6.8125 KiB/tok | 23,975 MiB at 1M | 1M native context at `tq4`-grade KL |
+| SealKV 2-bit, 1M + Hybrid + Vision | `--quant dense=int8,kv=seal2,vision=int8 --drafter hybrid --vision --ctx 1048576` | 4.8125 KiB/tok | 22,969 MiB at 1M | Full 1M multimodal speculative serving on 24 GB |
+| SealKV 2-bit, 1.4M plain context | `--quant dense=int8,kv=seal2 --drafter none --ctx 1400000` | 4.8125 KiB/tok | 23,911 MiB at 1.4M | Maximum native context on one 24 GB GPU |
+| Suffix Tree, zero draft VRAM | `--quant dense=int8,kv=tq4 --drafter suffix` | 8.125 KiB/tok | 21,587 MiB | Code refactors and verbatim edits with 0 MiB draft |
+| Stock DSpark, default 4090 | `--quant dense=int8,kv=k8v4 --spec` | 12.125 KiB/tok | 23,839 MiB | Default balanced serving |
+| Hybrid DSpark + Suffix Tree | `--quant dense=int8,kv=tq4 --drafter hybrid` | 8.125 KiB/tok | 22,083 MiB | Fast general, agent, and refactor serving |
+| Custom DSpark + shortlist + Tier-2 | `--quant dense=int8,kv=tq4 --drafter hybrid --drafter-path <mtp> --draft-shortlist <bin> --suffix-corpus <bin>` | 8.125 KiB/tok | 22,083 MiB | Domain-tuned drafters and cross-session coding |
+| Multimodal with vision | `--quant dense=int8,kv=tq4,vision=int8 --drafter hybrid --vision` | 8.125 KiB/tok | 22,083 MiB static | Images + 512K context + speculation on 24 GB |
 
 ### Memory Tiers and Caches
 
@@ -294,7 +331,7 @@ python3 scripts/quality_gate.py \
 | Component | Supported `--quant` Formats | Notes |
 |---|---|---|
 | `dense` | `bf16`, `fp8`, `int8`, `int4`, `q4_0`, `q5_0`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_nl`, `iq4_xs`, `mxfp4` | Default `int8` on 3090 and 4090, `fp8` on 5090 |
-| `kv` | `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3` | `tq4` and `tq3` apply Gaussian Lloyd-Max over signed FWHT-128 |
+| `kv` | `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` | `tq4` and `tq3` apply Gaussian Lloyd-Max; `seal*` apply CPTC L=10 trellis coding |
 | `vision` | `auto`, `bf16`, `fp8`, `int8` | 128-group W8A16 streaming encoder with FP32 TwoSum LayerNorm |
 
 Run `seppia <command> --help` for the complete flag reference.
@@ -317,6 +354,7 @@ Full-vocabulary logit fidelity and long-context needle recall against unquantize
 
 - [Architecture Design](DESIGN.md)
 - [Module Map](docs/MODULES.md)
+- [SealKV Architecture and Benchmarks](docs/sealkv.md)
 - [Hardware Roofline Ceilings](docs/ceilings.md)
 - [Performance Engineering & `perf_lint`](docs/PERF_ENGINEERING.md)
 - [Coding Style](docs/CODING_STYLE.md)
@@ -326,6 +364,7 @@ Full-vocabulary logit fidelity and long-context needle recall against unquantize
 | Work | Link | Role in `seppia` |
 |---|---|---|
 | Inkling-2-Mini | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Target MoE multimodal model and DSpark drafter |
+| SealKV | [arXiv:2612.02036](https://arxiv.org/abs/2612.02036) | CPTC L=10 trellis-coded `seal4`, `seal42`, `seal3`, and `seal2` KV codecs |
 | TurboQuant | [arXiv:2504.19874](https://arxiv.org/abs/2504.19874) | Rotated Gaussian Lloyd-Max `tq4` and `tq3` KV codecs |
 | DSpark | [arXiv:2607.05147](https://arxiv.org/abs/2607.05147) | Semi-autoregressive parallel block drafter with Markov head |
 | SuffixDecoding | [arXiv:2411.04975](https://arxiv.org/abs/2411.04975) | Shipped Tier-1 live and Tier-2 `mmap` suffix tree and hybrid speculation |
