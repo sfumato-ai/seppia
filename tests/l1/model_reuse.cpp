@@ -12,6 +12,11 @@ int main() {
 
     return seppia::test::run("model_reuse", [&] {
         Options opt = make_base_options(*model_path, 4096, true, false);
+        if (const std::string kv_env = os::env_var("SEPPIA_KV"); !kv_env.empty()) {
+            const auto parsed = kv::parse(kv_env);
+            SEPPIA_TEST_CHECK(parsed.has_value());
+            opt.overrides.kv = *parsed;
+        }
         opt.overrides.prefill_chunk_tokens = 512;
         opt.tier.host_mode = tier::HostMode::fixed_bytes;
         opt.tier.host_budget_bytes = std::size_t{2048} << 20;

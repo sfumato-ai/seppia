@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
     const uint16_t* relp[2];
     uint32_t rf[4] = {0u, 0u, 0u, 0u};
     const auto* rel_ptr = static_cast<const uint16_t*>(p.rel);
-    const auto* rp_ptr = static_cast<const float*>(p.aux);
+    const float* rp_ptr = p.rel_proj;
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row_idx = min(r0 + warp * 16 + gid + r * 8, rows - 1);
@@ -766,7 +766,7 @@ void prefill_std(const Prefill& args, const gpu::Facts& facts, const gpu::Paths&
     (void)paths;
     dispatch_bool(args.format == kv::Format::fp8, [&](auto fp8_c) {
         dispatch_bool(args.kpos != nullptr, [&](auto expl_c) {
-            dispatch_bool(args.aux != nullptr, [&](auto fused_c) {
+            dispatch_bool(args.rel_proj != nullptr, [&](auto fused_c) {
                 launch_prefill_std<decltype(fp8_c)::value, decltype(expl_c)::value,
                                    decltype(fused_c)::value>(args, stream);
             });

@@ -303,8 +303,9 @@ std::string describe(const Precision& p) {
 
 int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv,
             int cap_tokens) noexcept {
-    if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes) return 0;
-    const std::size_t avail_bytes = free_vram_bytes - margin_bytes;
+    const std::size_t fixed = kv::fixed_bytes(kv);
+    if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes + fixed) return 0;
+    const std::size_t avail_bytes = free_vram_bytes - margin_bytes - fixed;
     const kv::Spec s = kv::spec(kv);
     const std::size_t block_bytes = static_cast<std::size_t>(arch::k_full_visits) *
                                     static_cast<std::size_t>(arch::k_kv_heads) *

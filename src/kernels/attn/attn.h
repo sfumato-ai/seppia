@@ -50,6 +50,10 @@ struct Decode {
     void* k_cache = nullptr;
     void* v_cache = nullptr;
     void* aux_cache = nullptr;
+    void* k_sink = nullptr;
+    void* v_sink = nullptr;
+    void* k_win = nullptr;
+    void* v_win = nullptr;
     kv::Format format = kv::Format::bf16;
     int64_t cache_rows = 0;
     int64_t* kpos = nullptr;
@@ -64,6 +68,19 @@ struct Decode {
 
 void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
+struct SealStep {
+    kv::Format format = kv::Format::seal4;
+    const int64_t* pos = nullptr;
+    int m = 1;
+    void* k_cache[arch::k_full_visits]{};
+    void* v_cache[arch::k_full_visits]{};
+    void* aux_cache[arch::k_full_visits]{};
+    const void* k_win[arch::k_full_visits]{};
+    const void* v_win[arch::k_full_visits]{};
+};
+
+void seal_step(const SealStep& args, Stream stream);
+
 struct CompactKv {
     kv::Format format = kv::Format::bf16;
     int window = 0;
@@ -75,6 +92,10 @@ struct CompactKv {
     int num_rings = 1;
     void* k_cache = nullptr;
     void* v_cache = nullptr;
+    void* k_sink = nullptr;
+    void* v_sink = nullptr;
+    void* k_win = nullptr;
+    void* v_win = nullptr;
     int64_t* kpos = nullptr;
     const void* backup_k = nullptr;
     const void* backup_v = nullptr;
@@ -103,6 +124,10 @@ struct PackKv {
     void* k_cache = nullptr;
     void* v_cache = nullptr;
     void* aux_cache = nullptr;
+    void* k_sink = nullptr;
+    void* v_sink = nullptr;
+    void* k_win = nullptr;
+    void* v_win = nullptr;
 };
 
 void pack_kv(const PackKv& args, Stream stream);
@@ -115,6 +140,11 @@ struct Prefill {
     const void* k = nullptr;
     const void* v = nullptr;
     const void* aux = nullptr;
+    const void* k_sink = nullptr;
+    const void* v_sink = nullptr;
+    const void* k_win = nullptr;
+    const void* v_win = nullptr;
+    const float* rel_proj = nullptr;
     kv::Format format = kv::Format::bf16;
     const int* kpos = nullptr;
     const void* bounds = nullptr;

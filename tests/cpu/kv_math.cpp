@@ -36,7 +36,7 @@ uint32_t sim_byte_perm(uint32_t a, uint32_t b, uint32_t sel) noexcept {
 void test_specs_and_alignment() {
     static_assert(std::is_trivially_copyable_v<kv::Spec>);
     static_assert(std::is_trivially_copyable_v<kv::CacheView>);
-    static_assert(kv::k_format_names.size() == 8);
+    static_assert(kv::k_format_names.size() == 12);
 
     for (const auto& [name, fmt] : kv::k_format_names) {
         const kv::Spec s = kv::spec(fmt);

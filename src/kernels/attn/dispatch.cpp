@@ -12,6 +12,10 @@ namespace detail {
 void decode_m1(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 void decode_lb(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+void decode_seal(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+void prefill_seal(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+void pack_seal_kv_impl(const PackKv& args, Stream stream);
+void seal_step_impl(const SealStep& args, Stream stream);
 void pack_kv_impl(const PackKv& args, Stream stream);
 void prefill_std(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
@@ -82,6 +86,12 @@ void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths
     SEPPIA_CHECK(args.workspace.counters != nullptr && args.workspace.counter_bytes >= k_counter_bytes,
                  "attn::decode: workspace.counters too small");
 
+    if (full && kv::is_sealed(args.format)) {
+        SEPPIA_CHECK(args.aux_cache && args.k_sink && args.v_sink && args.k_win && args.v_win,
+                     "attn::decode: sealed format requires aux_cache, sink, and win buffers");
+        detail::decode_seal(args, facts, paths, stream);
+        return;
+    }
     if (full && kv::is_low_bit(args.format)) {
         detail::decode_lb(args, facts, paths, stream);
         return;
@@ -93,6 +103,18 @@ void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths
     detail::decode_tc(args, facts, paths, stream);
 }
 
+void seal_step(const SealStep& args, Stream stream) {
+    SEPPIA_CHECK(kv::is_sealed(args.format), "attn::seal_step: format must be sealed");
+    SEPPIA_CHECK(args.pos != nullptr, "attn::seal_step: null pos");
+    SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "attn::seal_step: m must be in 1..8");
+    for (int i = 0; i < arch::k_full_visits; ++i) {
+        SEPPIA_CHECK(args.k_cache[i] && args.v_cache[i] && args.aux_cache[i] &&
+                         args.k_win[i] && args.v_win[i],
+                     "attn::seal_step: null cache or win pointer");
+    }
+    detail::seal_step_impl(args, stream);
+}
+
 void pack_kv(const PackKv& args, Stream stream) {
     SEPPIA_CHECK(args.tokens >= 0, "attn::pack_kv: tokens must be non-negative");
     if (args.tokens == 0) return;
@@ -100,6 +122,12 @@ void pack_kv(const PackKv& args, Stream stream) {
     SEPPIA_CHECK(args.k && args.v && args.k_cache && args.v_cache, "attn::pack_kv: null argument");
     if (kv::spec(args.format).aux_block_bytes > 0) {
         SEPPIA_CHECK(args.aux_cache != nullptr, "attn::pack_kv: aux_cache required for format");
+    }
+    if (kv::is_sealed(args.format)) {
+        SEPPIA_CHECK(args.k_sink && args.v_sink && args.k_win && args.v_win,
+                     "attn::pack_kv: sealed format requires sink and win buffers");
+        detail::pack_seal_kv_impl(args, stream);
+        return;
     }
     detail::pack_kv_impl(args, stream);
 }
@@ -119,6 +147,10 @@ void pack_kv(const kv::CacheView& cache, int full_visit_idx, const void* k_bf16,
     args.k_cache = cache.k[full_visit_idx];
     args.v_cache = cache.v[full_visit_idx];
     args.aux_cache = cache.aux[full_visit_idx];
+    args.k_sink = cache.k_sink[full_visit_idx];
+    args.v_sink = cache.v_sink[full_visit_idx];
+    args.k_win = cache.k_win[full_visit_idx];
+    args.v_win = cache.v_win[full_visit_idx];
     pack_kv(args, stream);
 }
 
@@ -126,6 +158,13 @@ void prefill(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& pat
     SEPPIA_CHECK(args.tokens > 0 && args.q && args.k && args.v && args.rel && args.proj && args.out,
                  "attn::prefill: invalid argument");
     SEPPIA_CHECK(args.proj_ld > 0, "attn::prefill: proj_ld must be positive");
+    if (kv::is_sealed(args.format)) {
+        SEPPIA_CHECK(args.window == 0, "attn::prefill: sealed KV is full-attention only");
+        SEPPIA_CHECK(args.aux && args.k_sink && args.v_sink && args.k_win && args.v_win,
+                     "attn::prefill: sealed format requires aux, sink, and win buffers");
+        detail::prefill_seal(args, facts, paths, stream);
+        return;
+    }
     if (kv::is_low_bit(args.format)) {
         SEPPIA_CHECK(args.window == 0, "attn::prefill: low-bit KV is full-attention only");
         detail::prefill_lb(args, facts, paths, stream);

@@ -683,6 +683,12 @@ void compact_kv(const CompactKv& args, Stream stream) {
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (kv::is_sealed(args.format)) {
+        SEPPIA_CHECK(args.k_sink && args.v_sink && args.k_win && args.v_win,
+                     "attn::compact_kv: sealed format requires sink and win buffers");
+        detail::compact_seal_impl(args, path_pack, stream);
+        return;
+    }
     detail::dispatch_lb_format(args.format, [&](auto codec_tag) {
         using Codec = decltype(codec_tag);
         detail::compact_lb_kernel<Codec><<<1, detail::k_hkv * 32, 0, stream>>>(

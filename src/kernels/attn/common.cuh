@@ -638,6 +638,11 @@ void decode_lb(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
 void pack_kv_impl(const PackKv& args, Stream stream);
 void prefill_std(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+void decode_seal(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+void prefill_seal(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+void pack_seal_kv_impl(const PackKv& args, Stream stream);
+void seal_step_impl(const SealStep& args, Stream stream);
+void compact_seal_impl(const CompactKv& args, uint64_t path_pack, Stream stream);
 void prep_impl(const Prep& args, Stream stream);
 void rel_logits_impl(const void* rel_bf16, const float* rel_proj, int tokens, void* out_bf16,
                      Stream stream);

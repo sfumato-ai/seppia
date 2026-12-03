@@ -22,6 +22,10 @@ enum class Format : uint8_t {
     fp4,
     tq4,
     tq3,
+    seal4,
+    seal42,
+    seal3,
+    seal2,
 };
 
 inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view, Format>>({
@@ -33,7 +37,17 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
     {"fp4", Format::fp4},
     {"tq4", Format::tq4},
     {"tq3", Format::tq3},
+    {"seal4", Format::seal4},
+    {"seal42", Format::seal42},
+    {"seal3", Format::seal3},
+    {"seal2", Format::seal2},
 });
+
+inline constexpr int k_seal_sink_tokens = 128;
+inline constexpr int k_seal_ring_tokens = 256;
+inline constexpr int k_seal_eff_tail_tokens = 240;
+inline constexpr int k_seal_distance_tokens = 208;
+inline constexpr int k_seal_block_tokens = 16;
 
 struct Spec {
     Format format = Format::int8;
@@ -49,14 +63,18 @@ static_assert(std::is_trivially_copyable_v<Spec>);
 
 constexpr Spec spec(Format fmt) noexcept {
     switch (fmt) {
-        case Format::bf16: return {fmt, false, false, false, 1,  256,  256, 0};
-        case Format::fp8:  return {fmt, false, false, false, 1,  128,  128, 0};
-        case Format::int8: return {fmt, true,  true,  false, 16, 2080, 2080, 0};
-        case Format::k8v4: return {fmt, true,  true,  false, 16, 2080, 1024, 0};
-        case Format::fp4:  return {fmt, true,  true,  false, 16, 1152, 1152, 0};
-        case Format::int4: return {fmt, true,  true,  false, 16, 1056, 1024, 0};
-        case Format::tq4:  return {fmt, true,  true,  false, 16, 1056, 1024, 0};
-        case Format::tq3:  return {fmt, true,  true,  false, 16,  800,  768, 0};
+        case Format::bf16:   return {fmt, false, false, false, 1,  256,  256,   0};
+        case Format::fp8:    return {fmt, false, false, false, 1,  128,  128,   0};
+        case Format::int8:   return {fmt, true,  true,  false, 16, 2080, 2080,   0};
+        case Format::k8v4:   return {fmt, true,  true,  false, 16, 2080, 1024,   0};
+        case Format::fp4:    return {fmt, true,  true,  false, 16, 1152, 1152,   0};
+        case Format::int4:   return {fmt, true,  true,  false, 16, 1056, 1024,   0};
+        case Format::tq4:    return {fmt, true,  true,  false, 16, 1056, 1024,   0};
+        case Format::tq3:    return {fmt, true,  true,  false, 16,  800,  768,   0};
+        case Format::seal4:  return {fmt, true,  true,  false, 16, 1056, 1056, 144};
+        case Format::seal42: return {fmt, true,  true,  false, 16, 1056,  544, 144};
+        case Format::seal3:  return {fmt, true,  true,  false, 16,  800,  800, 144};
+        case Format::seal2:  return {fmt, true,  true,  false, 16,  544,  544, 144};
     }
     return Spec{fmt, false, false, false, 1, 0, 0, 0};
 }
@@ -74,6 +92,35 @@ static_assert([]() constexpr noexcept {
 }());
 
 constexpr bool is_low_bit(Format fmt) noexcept { return spec(fmt).is_low_bit; }
+
+constexpr bool is_sealed(Format fmt) noexcept {
+    return fmt == Format::seal4 || fmt == Format::seal42 ||
+           fmt == Format::seal3 || fmt == Format::seal2;
+}
+
+constexpr int seal_boundary(int tokens) noexcept {
+    if (tokens < k_seal_sink_tokens + k_seal_eff_tail_tokens) {
+        return tokens < k_seal_sink_tokens ? (tokens > 0 ? tokens : 0) : k_seal_sink_tokens;
+    }
+    const int stage = ((tokens + k_seal_block_tokens - 1) / k_seal_block_tokens) * k_seal_block_tokens;
+    return stage - k_seal_eff_tail_tokens;
+}
+
+constexpr std::size_t seal_sink_visit_bytes() noexcept {
+    return static_cast<std::size_t>(arch::k_kv_heads) * k_seal_sink_tokens * arch::k_head_dim *
+           sizeof(uint16_t);
+}
+
+constexpr std::size_t seal_win_visit_bytes() noexcept {
+    return static_cast<std::size_t>(arch::k_kv_heads) * k_seal_ring_tokens * arch::k_head_dim *
+           sizeof(uint16_t);
+}
+
+constexpr std::size_t fixed_bytes(Format fmt) noexcept {
+    if (!is_sealed(fmt)) return 0;
+    return static_cast<std::size_t>(arch::k_full_visits) * 2 *
+           (seal_sink_visit_bytes() + seal_win_visit_bytes());
+}
 
 constexpr std::size_t blocks(Format fmt, int tokens) noexcept {
     if (tokens <= 0) return 0;
@@ -105,6 +152,10 @@ struct CacheView {
     void* k[arch::k_full_visits]{};
     void* v[arch::k_full_visits]{};
     void* aux[arch::k_full_visits]{};
+    void* k_sink[arch::k_full_visits]{};
+    void* v_sink[arch::k_full_visits]{};
+    void* k_win[arch::k_full_visits]{};
+    void* v_win[arch::k_full_visits]{};
     int capacity_tokens = 0;
     Format format = Format::int8;
 };

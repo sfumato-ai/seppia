@@ -484,17 +484,33 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             const bool packed_lb = layer.full && kv::is_low_bit(state.kv_format);
             if (packed_lb) {
                 const int fi = k_full_index[vu];
+                const auto fiu = static_cast<std::size_t>(fi);
                 ap.k_out = pf.krows;
                 ap.v_out = pf.vrows;
                 ap.out_fp8 = false;
                 attn::prep(ap, stream);
                 attn::pack_kv(state.kv_cache_view(), fi, pf.krows, pf.vrows, t_len, pos0, stream);
-                at.k = state.k_full[static_cast<std::size_t>(fi)];
-                at.v = state.v_full[static_cast<std::size_t>(fi)];
-                at.aux = state.aux_full[static_cast<std::size_t>(fi)];
-                at.format = state.kv_format;
-                at.kv_len = pos0 + t_len;
-                at.window = 0;
+                if (kv::is_sealed(state.kv_format) && pos0 == 0) {
+                    at.k = pf.krows;
+                    at.v = pf.vrows;
+                    at.aux = nullptr;
+                    at.format = kv::Format::bf16;
+                    at.kv_len = t_len;
+                    at.window = 0;
+                } else {
+                    at.k = state.k_full[fiu];
+                    at.v = state.v_full[fiu];
+                    at.aux = state.aux_full[fiu];
+                    if (kv::is_sealed(state.kv_format)) {
+                        at.k_sink = state.k_sink_at(fi);
+                        at.v_sink = state.v_sink_at(fi);
+                        at.k_win = state.k_win_at(fi);
+                        at.v_win = state.v_win_at(fi);
+                    }
+                    at.format = state.kv_format;
+                    at.kv_len = pos0 + t_len;
+                    at.window = 0;
+                }
             } else if (layer.full) {
                 const auto fi = static_cast<std::size_t>(k_full_index[vu]);
                 const bool fp8 = state.kv_format == kv::Format::fp8;
@@ -536,11 +552,10 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             dense::conv_state_update(state.conv_v_at(v), pf.proj + k_seg_begin[k_seg_v], r_rows,
                                      t_len, k_kv_dim, stream);
 
-            const bool fuse_rel =
-                !packed_lb || kv::spec(state.kv_format).aux_block_bytes == 0;
+            constexpr bool fuse_rel = true;
             if (fuse_rel) {
                 at.rel = pf.rel16;
-                at.aux = layer.rel_proj;
+                at.rel_proj = layer.rel_proj;
                 gpu::Paths attn_paths = paths;
                 attn_paths.sliding_prefill = gpu::SlidingPrefillPath::whole_chunk;
                 attn::prefill(at, facts, attn_paths, stream);

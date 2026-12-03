@@ -196,7 +196,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
         }
     };
 
-    const auto* const rp = static_cast<const float*>(p.aux);
+    const float* const rp = p.rel_proj;
     auto fix = [&](int kbase, int key, int row, float sc) {
         const int row_idx = rw + row;
         const int t = row_idx / k_gqa;
@@ -423,7 +423,7 @@ void prefill_lb(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& 
     (void)paths;
     dispatch_lb_format(args.format, [&](auto codec_tag) {
         using Codec = decltype(codec_tag);
-        if (args.aux != nullptr) {
+        if (args.rel_proj != nullptr) {
             if constexpr (Codec::k_key_block_bytes == kvf::i8::k_bytes) {
                 if (facts.sms > 0 && facts.sms < 100 && args.tokens >= 512) {
                     launch_prefill_lb<Codec, true, 320>(args, stream);

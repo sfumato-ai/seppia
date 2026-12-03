@@ -93,6 +93,22 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
         return p;
     };
 
+    if (kv::is_sealed(state_.kv_format)) {
+        attn::SealStep ss{};
+        ss.format = state_.kv_format;
+        ss.pos = pos_dev;
+        ss.m = m;
+        for (int fi = 0; fi < arch::k_full_visits; ++fi) {
+            const auto fiu = static_cast<std::size_t>(fi);
+            ss.k_cache[fi] = state_.k_full[fiu];
+            ss.v_cache[fi] = state_.v_full[fiu];
+            ss.aux_cache[fi] = state_.aux_full[fiu];
+            ss.k_win[fi] = state_.k_win_at(fi);
+            ss.v_win[fi] = state_.v_win_at(fi);
+        }
+        attn::seal_step(ss, stream);
+    }
+
     dense::embed(b.token, m, weights_.embed, weights_.embed_norm, b.b0, paths_, stream);
 
     int prev_v = -1;
@@ -190,6 +206,13 @@ void Decoder::decode(const Buffers& b, const int64_t* pos_dev, bool history, boo
             a.k_cache = state_.k_full[fi];
             a.v_cache = state_.v_full[fi];
             a.aux_cache = state_.aux_full[fi];
+            if (kv::is_sealed(state_.kv_format)) {
+                const int fi_i = k_full_index[vu];
+                a.k_sink = state_.k_sink_at(fi_i);
+                a.v_sink = state_.v_sink_at(fi_i);
+                a.k_win = state_.k_win_at(fi_i);
+                a.v_win = state_.v_win_at(fi_i);
+            }
             a.format = state_.kv_format;
             a.cache_rows = state_.max_ctx_tokens;
             a.kpos = nullptr;
