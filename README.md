@@ -20,6 +20,14 @@ Bare-metal C++20 and CUDA inference engine for Inkling-2-Mini
 
 Four commands are built into the binary. `seppia serve` runs an OpenAI-compatible HTTP/SSE server and embedded Sfumato chat UI. `seppia bench` runs throughput sweeps and `llm-serving-bench v3.3`. `seppia validate` verifies full-vocabulary logits, greedy paths, and speculative invariance against BF16. `seppia suffix-build` compiles source files or session logs into a read-only `mmap` Tier-2 suffix corpus for hybrid speculative decoding. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
+<p align="center">
+  <img alt="seppia streaming Inkling-2-Mini at 455.5 tok/s in 1x real-time on RTX 4090" src="docs/assets/seppia-demo-455tps.gif" width="100%">
+</p>
+
+<p align="center">
+  <sub>1x real-time capture on a single RTX 4090: 460 tokens in 1.01 s at 455.5 tok/s, 40 ms TTFT, 4.34 tok/round, 21.5 GiB VRAM, 500K context. <a href="docs/assets/seppia-demo-455tps.mp4">Full 60 FPS MP4</a>.</sub>
+</p>
+
 ## Benchmarks
 
 <p align="center">
