@@ -12,8 +12,18 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #include <unordered_map>
 
 namespace seppia::bench {
@@ -105,7 +115,67 @@ bool all_ready(const std::filesystem::path& dir, const std::vector<std::string_v
                        [&](std::string_view f) { return file_ready(dir / f); });
 }
 
+#ifdef _WIN32
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) throw std::runtime_error("MultiByteToWideChar failed");
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::wstring quote_win_arg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) return arg;
+    std::wstring out = L"\"";
+    for (std::size_t i = 0; i < arg.size();) {
+        std::size_t slashes = 0;
+        while (i < arg.size() && arg[i] == L'\\') ++slashes, ++i;
+        if (i == arg.size()) {
+            out.append(slashes * 2, L'\\');
+            break;
+        }
+        if (arg[i] == L'"') {
+            out.append(slashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(slashes, L'\\');
+            out.push_back(arg[i]);
+        }
+        ++i;
+    }
+    out.push_back(L'"');
+    return out;
+}
+#endif
+
 void download_curl(const std::string& url, const std::filesystem::path& dst) {
+#ifdef _WIN32
+    const std::vector<std::wstring> args = {
+        L"curl.exe", L"-fsSL", L"--retry", L"3", L"-o", dst.wstring(), utf8_to_wide(url),
+    };
+    std::wstring cmdline;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(L' ');
+        cmdline += quote_win_arg(args[i]);
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        throw std::runtime_error("CreateProcessW(curl.exe) failed while downloading " + url +
+                                 " (win32 error " + std::to_string(GetLastError()) + ")");
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (code != 0) {
+        throw std::runtime_error("failed to download " + url + " (curl.exe exit " + std::to_string(code) +
+                                 "; check network or pass --bench-dir)");
+    }
+#else
     const std::string dst_str = dst.string();
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -127,6 +197,7 @@ void download_curl(const std::string& url, const std::filesystem::path& dst) {
         throw std::runtime_error("failed to download " + url + " (curl exit " + std::to_string(code) +
                                  "; check network or pass --bench-dir)");
     }
+#endif
 }
 
 struct PromptRun {
@@ -255,11 +326,11 @@ std::filesystem::path cache_dir(const std::filesystem::path& explicit_dir) {
     if (!explicit_dir.empty()) return explicit_dir;
     const std::string env_cache = os::env_var("LLM_SERVING_BENCH_CACHE");
     if (!env_cache.empty()) return std::filesystem::path(env_cache);
-    const std::string home = os::env_var("HOME");
+    const std::filesystem::path home = os::home_dir();
     if (home.empty()) {
         throw std::runtime_error("HOME is not set; pass --bench-dir or set LLM_SERVING_BENCH_CACHE");
     }
-    return std::filesystem::path(home) / ".cache" / "llm-serving-bench";
+    return home / ".cache" / "llm-serving-bench";
 }
 
 std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir, const SuiteMask& mask,
@@ -280,7 +351,7 @@ std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir, co
         const std::filesystem::path dst = dir / name;
         if (file_ready(dst)) continue;
         const std::filesystem::path tmp =
-            dir / (std::string(name) + ".part." + std::to_string(static_cast<long>(::getpid())));
+            dir / (std::string(name) + ".part." + std::to_string(os::process_id()));
         const std::string url = std::string(k_base_url) + "/" + std::string(name);
         std::error_code ec;
         std::filesystem::remove(tmp, ec);

@@ -7,6 +7,12 @@
 #include <cstdint>
 #include <type_traits>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SEPPIA_INLINE_LAMBDA __attribute__((always_inline))
+#else
+#define SEPPIA_INLINE_LAMBDA
+#endif
+
 namespace seppia::kernels::moe {
 namespace {
 
@@ -108,7 +114,7 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_z(float (&d)[4], const uint32_
 
 __device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, float d,
                                                   float inv_s) {
-    auto cvt = [inv_s](float v) __attribute__((always_inline)) -> uint32_t {
+    auto cvt = [inv_s](float v) SEPPIA_INLINE_LAMBDA -> uint32_t {
         const int q = min(127, max(-127, __float2int_rn(v * inv_s)));
         return static_cast<uint32_t>(q) & 0xFFu;
     };
@@ -589,13 +595,13 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
         const uint8_t* asrc[k_tm / 32];
         int asz[k_tm / 32];
         init_a_ptrs_8bit<k_mode, k_k, k_tm>(g.a, g.w, pb, n, tid, asrc, asz);
-        auto load_a = [&](uint32_t stage) __attribute__((always_inline)) {
+        auto load_a = [&](uint32_t stage) SEPPIA_INLINE_LAMBDA {
             load_a_stage_8bit<k_tm, C::k_bk>(a_smem_addr, stage, adst0, asrc, asz);
         };
 
         const uint8_t* wsrc0 = wsrc_base;
         const uint8_t* ssrc = ssrc_base;
-        auto load_w = [&](uint32_t slot) __attribute__((always_inline)) {
+        auto load_w = [&](uint32_t slot) SEPPIA_INLINE_LAMBDA {
             load_w_stage_8bit<k_fmt == k_fmt_nvfp4, C::k_code_row_bytes, C::k_wcode_bytes,
                               C::k_wstride_bytes>(w_smem, slot, wdst0, tid, wsrc0, ssrc);
         };
@@ -622,7 +628,7 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
         float acc[k_tm / 16][2][4];
         zero_acc(acc);
 
-        auto kloop = [&](auto mt_c) __attribute__((always_inline)) {
+        auto kloop = [&](auto mt_c) SEPPIA_INLINE_LAMBDA {
             constexpr int k_mt = decltype(mt_c)::value;
             uint32_t a_rd = 0u;
             uint32_t w_rd = 0u;
@@ -645,7 +651,7 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                     const uint32_t a_stage = a_smem_addr + a_rd;
                     const unsigned char* ws = w_smem + w_rd;
                     auto decode_nv = [&](int kk, uint32_t (&b0)[2], uint32_t (&b1)[2])
-                                         __attribute__((always_inline)) {
+                                         SEPPIA_INLINE_LAMBDA {
 #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) {
                             const int row = warp * 16 + nt * 8 + (lane >> 2);
@@ -673,7 +679,7 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                     decode_nv(0, b0_a, b1_a);
                     auto run_kk = [&](auto kk_c, const uint32_t (&bc0)[2], const uint32_t (&bc1)[2],
                                       uint32_t (&bn0)[2], uint32_t (&bn1)[2])
-                                      __attribute__((always_inline)) {
+                                      SEPPIA_INLINE_LAMBDA {
                         constexpr int kk = decltype(kk_c)::value;
                         float2 sm[2];
 #pragma unroll
@@ -715,7 +721,7 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                     w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
                 } else {
                     const uint32_t a_stage = a_smem_addr + a_rd;
-                    auto run_half = [&](int sub, const unsigned char* ws) __attribute__((always_inline)) {
+                    auto run_half = [&](int sub, const unsigned char* ws) SEPPIA_INLINE_LAMBDA {
 #pragma unroll 1
                         for (int lkk = 0; lkk < 2; ++lkk) {
                             const int kk = sub * 2 + lkk;
@@ -856,10 +862,10 @@ wgemm_int8_nvfp4_kernel(const Wgemm8BitArgs<int8_t> g) {
     const int8_t* asrc[k_tm / 32];
     int asz[k_tm / 32];
     init_a_ptrs_8bit<k_mode, k_k, k_tm>(g.a, g.w, pb, n, tid, asrc, asz);
-    auto load_a = [&](uint32_t stage) __attribute__((always_inline)) {
+    auto load_a = [&](uint32_t stage) SEPPIA_INLINE_LAMBDA {
         load_a_stage_8bit<k_tm, C::k_bk>(a_smem_addr, stage, adst0, asrc, asz);
     };
-    auto load_w = [&](uint32_t slot) __attribute__((always_inline)) {
+    auto load_w = [&](uint32_t slot) SEPPIA_INLINE_LAMBDA {
         load_w_stage_8bit<true, C::k_code_row_bytes, C::k_wcode_bytes, C::k_wstride_bytes>(
             w_smem, slot, wdst0, tid, wsrc0, ssrc);
     };
@@ -875,7 +881,7 @@ wgemm_int8_nvfp4_kernel(const Wgemm8BitArgs<int8_t> g) {
     float acc[k_tm / 16][2][4];
     zero_acc(acc);
 
-    auto kloop = [&](auto mt_c) __attribute__((always_inline)) {
+    auto kloop = [&](auto mt_c) SEPPIA_INLINE_LAMBDA {
         constexpr int k_mt = decltype(mt_c)::value;
         uint32_t a_rd = 0u;
         uint32_t w_rd = 0u;
@@ -910,7 +916,7 @@ wgemm_int8_nvfp4_kernel(const Wgemm8BitArgs<int8_t> g) {
             }
 
             auto decode_nv = [&](int kk, uint32_t (&b0)[2], uint32_t (&b1)[2])
-                                 __attribute__((always_inline)) {
+                                 SEPPIA_INLINE_LAMBDA {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int row = warp * 16 + nt * 8 + (lane >> 2);
@@ -937,7 +943,7 @@ wgemm_int8_nvfp4_kernel(const Wgemm8BitArgs<int8_t> g) {
             decode_nv(0, b0_a, b1_a);
             auto run_kk = [&](auto kk_c, const uint32_t (&bc0)[2], const uint32_t (&bc1)[2],
                               uint32_t (&bn0)[2], uint32_t (&bn1)[2])
-                              __attribute__((always_inline)) {
+                              SEPPIA_INLINE_LAMBDA {
                 constexpr int kk = decltype(kk_c)::value;
                 const uint32_t a_kk = a_stage + (a_off0 ^ static_cast<uint32_t>(kk << 5));
                 uint32_t a0[4], a1[4];

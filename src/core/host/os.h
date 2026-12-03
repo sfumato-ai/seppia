@@ -42,14 +42,21 @@ class MappedFile {
 std::vector<std::byte> read_file(const std::filesystem::path& path);
 std::string read_text(const std::filesystem::path& path);
 
+void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
+void free_aligned(void* ptr) noexcept;
+
 void* alloc_hugepage(std::size_t bytes);
 void free_hugepage(void* ptr, std::size_t bytes) noexcept;
+
+bool within_pin_limit(std::size_t bytes) noexcept;
 
 std::size_t ram_total_bytes() noexcept;
 std::size_t ram_available_bytes() noexcept;
 
 bool is_tty(int fd) noexcept;
 bool is_tty_stdout() noexcept;
+
+std::filesystem::path home_dir();
 
 std::string env_var(const char* name);
 void set_env(const char* name, const char* value);
@@ -70,7 +77,7 @@ inline std::optional<int> integer(const char* name) {
     if (v.empty()) return std::nullopt;
     char* end = nullptr;
     const long parsed = std::strtol(v.c_str(), &end, 10);
-    if (end == v.c_str() || *end != '\0') return std::nullopt;
+    if (end == v.c_str() || *end != 0) return std::nullopt;
     return static_cast<int>(parsed);
 }
 
@@ -83,7 +90,7 @@ inline std::optional<float> floating(const char* name) {
     if (v.empty()) return std::nullopt;
     char* end = nullptr;
     const float parsed = std::strtof(v.c_str(), &end);
-    if (end == v.c_str() || *end != '\0') return std::nullopt;
+    if (end == v.c_str() || *end != 0) return std::nullopt;
     return parsed;
 }
 
@@ -102,7 +109,7 @@ inline std::optional<bool> flag(const char* name) {
     }
     char* end = nullptr;
     const long parsed = std::strtol(v.c_str(), &end, 10);
-    if (end != v.c_str() && *end == '\0') return parsed != 0;
+    if (end != v.c_str() && *end == 0) return parsed != 0;
     return std::nullopt;
 }
 

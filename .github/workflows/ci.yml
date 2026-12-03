@@ -1,0 +1,65 @@
+name: CI (Linux + Windows CPU)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  perf-lint:
+    name: Perf Lint
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run static perf-lint
+        run: python3 scripts/perf_lint.py
+
+  cpu-tests:
+    name: CPU Tests (${{ matrix.os_label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            os_label: linux-x86_64
+          - runner: windows-2022
+            os_label: windows-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux C++20 toolchain (g++-13, Ninja)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common ninja-build
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install -y g++-13 gcc-13
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+
+      - name: Setup MSVC 2022 environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure Windows CMake environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "CC=cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CXX=cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run CMake CPU test workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --workflow --preset cpu-tests

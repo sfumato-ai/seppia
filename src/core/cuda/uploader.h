@@ -46,8 +46,11 @@ class Uploader {
     UploadStats upload(std::span<const UploadSlice> slices, Stream stream);
 
   private:
+    using FileHandle = std::intptr_t;
+    static constexpr FileHandle k_invalid_file = -1;
+
     struct ReadTask {
-        int fd = -1;
+        FileHandle file = k_invalid_file;
         const std::byte* mapped_src = nullptr;
         uint64_t file_offset_bytes = 0;
         std::size_t size_bytes = 0;

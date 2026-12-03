@@ -3,6 +3,7 @@
 #include "seppia/types.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 
 namespace seppia::cuda {
@@ -44,7 +45,7 @@ class DeviceBuffer {
 class PinnedHost {
   public:
     PinnedHost() noexcept = default;
-    explicit PinnedHost(std::size_t bytes);
+    explicit PinnedHost(std::size_t bytes, bool allow_pageable = true);
     ~PinnedHost() noexcept;
 
     PinnedHost(const PinnedHost&) = delete;
@@ -54,14 +55,24 @@ class PinnedHost {
 
     std::byte* data() const noexcept { return data_; }
     std::size_t bytes() const noexcept { return bytes_; }
+    bool is_pinned() const noexcept { return is_pinned_; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
     void reset() noexcept;
 
   private:
+    enum class Backing : uint8_t {
+        none = 0,
+        cuda_pinned,
+        hugepage_registered,
+        hugepage_pageable,
+        aligned_pageable,
+    };
+
     std::byte* data_ = nullptr;
     std::size_t bytes_ = 0;
     std::size_t mapped_bytes_ = 0;
-    bool is_hugepage_ = false;
+    Backing backing_ = Backing::none;
+    bool is_pinned_ = false;
 };
 
 class MappedHost {
@@ -88,7 +99,8 @@ class MappedHost {
 };
 
 std::optional<PinnedHost> try_pin(std::size_t bytes,
-                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes);
+                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes,
+                                  bool allow_pageable = true);
 std::optional<MappedHost> try_map(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes);
 

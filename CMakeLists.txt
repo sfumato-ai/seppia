@@ -35,6 +35,11 @@ if(SEPPIA_ENABLE_CUDA)
   endif()
 endif()
 
+if(MSVC)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/Zc:__cplusplus;/bigobj>")
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
 find_package(Threads REQUIRED)
 add_subdirectory(third_party)
 
@@ -44,9 +49,11 @@ function(seppia_apply_warnings target)
     return()
   endif()
   if(MSVC)
-    target_compile_options(${target} PRIVATE
-      "$<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8;/Zc:preprocessor;/Zc:__cplusplus>"
-    )
+    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324)
+    if(SEPPIA_WARNINGS_AS_ERRORS)
+      list(APPEND _msvc_flags /WX)
+    endif()
+    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_msvc_flags}>")
   else()
     set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -61,6 +68,11 @@ function(seppia_apply_warnings target)
     target_compile_options(${target} PRIVATE
       "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:--ptxas-options=--warn-on-local-memory-usage>"
     )
+    if(MSVC)
+      target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:__cplusplus,/bigobj>"
+      )
+    endif()
   endif()
 endfunction()
 
@@ -190,8 +202,8 @@ endif()
 if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_core_cuda src/core/cuda)
   seppia_link(seppia_core_cuda PUBLIC seppia_core_host CUDA::cudart)
-  if(TARGET CUDA::cuda_driver)
-    seppia_link(seppia_core_cuda PUBLIC CUDA::cuda_driver)
+  if(UNIX AND NOT APPLE)
+    seppia_link(seppia_core_cuda PRIVATE ${CMAKE_DL_LIBS})
   endif()
   if(SEPPIA_HAS_SM120A_ENABLED)
     get_target_property(_core_cuda_type seppia_core_cuda TYPE)
@@ -292,7 +304,16 @@ if(SEPPIA_ENABLE_CUDA)
         seppia_image
         seppia_engine_cuda
       )
+      if(WIN32)
+        target_link_libraries(seppia PRIVATE ws2_32)
+      elseif(UNIX AND NOT APPLE)
+        set_target_properties(seppia PROPERTIES
+          BUILD_RPATH "$ORIGIN"
+          INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
+        )
+      endif()
       seppia_apply_warnings(seppia)
+      install(TARGETS seppia RUNTIME DESTINATION bin)
     endif()
   endif()
 endif()
@@ -334,6 +355,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp seppia_core_host)
   seppia_add_test(cpu core_gguf tests/cpu/core_gguf.cpp seppia_core_host)
   seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
+  seppia_add_test(cpu core_os_memory tests/cpu/core_os_memory.cpp seppia_core_host)
   seppia_add_test(cpu weights_policy tests/cpu/weights_policy.cpp seppia_weights)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu_profile.cpp seppia_gpu_host)
   seppia_add_test(cpu kv_math tests/cpu/kv_math.cpp seppia_core_host)

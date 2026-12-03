@@ -89,28 +89,30 @@ void test_round_trip_and_atomic_overwrite() {
 
     SEPPIA_TEST_CHECK(qcache::save(file_path, k, blobs));
 
-    const auto loaded = qcache::load(file_path, k);
-    SEPPIA_TEST_CHECK(loaded.has_value());
-    SEPPIA_TEST_EQ(loaded->size(), std::size_t{3});
-    SEPPIA_TEST_EQ(loaded->cache_key(), k);
+    {
+        const auto loaded = qcache::load(file_path, k);
+        SEPPIA_TEST_CHECK(loaded.has_value());
+        SEPPIA_TEST_EQ(loaded->size(), std::size_t{3});
+        SEPPIA_TEST_EQ(loaded->cache_key(), k);
 
-    const auto* e0 = loaded->find(static_cast<uint32_t>(model::TensorRole::attn_wproj), 0);
-    SEPPIA_TEST_CHECK(e0 != nullptr);
-    SEPPIA_TEST_EQ(e0->rows, 16);
-    SEPPIA_TEST_EQ(e0->cols, 32);
-    SEPPIA_TEST_CHECK(e0->format == weights::DenseFormat::int8);
-    SEPPIA_TEST_EQ(e0->data_bytes, wproj_q.size());
-    SEPPIA_TEST_EQ(e0->scales_bytes, wproj_s.size());
-    SEPPIA_TEST_EQ(e0->data_offset_bytes % qcache::k_blob_align_bytes, uint64_t{0});
-    SEPPIA_TEST_EQ(e0->scales_offset_bytes % qcache::k_blob_align_bytes, uint64_t{0});
-    SEPPIA_TEST_CHECK(std::memcmp(e0->data, wproj_q.data(), wproj_q.size()) == 0);
-    SEPPIA_TEST_CHECK(std::memcmp(e0->scales, wproj_s.data(), wproj_s.size()) == 0);
+        const auto* e0 = loaded->find(static_cast<uint32_t>(model::TensorRole::attn_wproj), 0);
+        SEPPIA_TEST_CHECK(e0 != nullptr);
+        SEPPIA_TEST_EQ(e0->rows, 16);
+        SEPPIA_TEST_EQ(e0->cols, 32);
+        SEPPIA_TEST_CHECK(e0->format == weights::DenseFormat::int8);
+        SEPPIA_TEST_EQ(e0->data_bytes, wproj_q.size());
+        SEPPIA_TEST_EQ(e0->scales_bytes, wproj_s.size());
+        SEPPIA_TEST_EQ(e0->data_offset_bytes % qcache::k_blob_align_bytes, uint64_t{0});
+        SEPPIA_TEST_EQ(e0->scales_offset_bytes % qcache::k_blob_align_bytes, uint64_t{0});
+        SEPPIA_TEST_CHECK(std::memcmp(e0->data, wproj_q.data(), wproj_q.size()) == 0);
+        SEPPIA_TEST_CHECK(std::memcmp(e0->scales, wproj_s.data(), wproj_s.size()) == 0);
 
-    const auto* e2 = loaded->find(static_cast<uint32_t>(model::TensorRole::unembed), -1);
-    SEPPIA_TEST_CHECK(e2 != nullptr);
-    SEPPIA_TEST_CHECK(std::memcmp(e2->data, unembed_q.data(), unembed_q.size()) == 0);
-    SEPPIA_TEST_CHECK(std::memcmp(e2->scales, unembed_s.data(), unembed_s.size()) == 0);
-    SEPPIA_TEST_CHECK(loaded->find(static_cast<uint32_t>(model::TensorRole::attn_wo), 5) == nullptr);
+        const auto* e2 = loaded->find(static_cast<uint32_t>(model::TensorRole::unembed), -1);
+        SEPPIA_TEST_CHECK(e2 != nullptr);
+        SEPPIA_TEST_CHECK(std::memcmp(e2->data, unembed_q.data(), unembed_q.size()) == 0);
+        SEPPIA_TEST_CHECK(std::memcmp(e2->scales, unembed_s.data(), unembed_s.size()) == 0);
+        SEPPIA_TEST_CHECK(loaded->find(static_cast<uint32_t>(model::TensorRole::attn_wo), 5) == nullptr);
+    }
 
     const auto v2_q = make_bytes(16 * 32, 200);
     const auto v2_s = make_scales(16, 9.0f);
@@ -214,8 +216,8 @@ void test_readonly_and_env_defaults() {
     {
         test::ScopedEnv e_custom("SEPPIA_QCACHE_DIR", nullptr);
         test::ScopedEnv e_home("HOME", "/tmp/seppia-home-test");
-        SEPPIA_TEST_EQ(qcache::default_dir().string(),
-                       std::string("/tmp/seppia-home-test/.cache/seppia/qcache"));
+        SEPPIA_TEST_EQ(qcache::default_dir(),
+                       std::filesystem::path("/tmp/seppia-home-test") / ".cache" / "seppia" / "qcache");
     }
 }
 

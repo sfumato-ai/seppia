@@ -9,18 +9,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <malloc.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#endif
 #endif
 
 namespace seppia::os {
@@ -28,6 +41,7 @@ namespace {
 
 constexpr std::size_t k_hugepage_bytes = std::size_t{2} << 20;
 
+#ifndef _WIN32
 std::size_t page_size_bytes() noexcept {
     static const std::size_t pg = [] {
         const long sz = ::sysconf(_SC_PAGESIZE);
@@ -39,17 +53,18 @@ std::size_t page_size_bytes() noexcept {
 std::size_t round_up_page(std::size_t bytes) noexcept {
     return math::align_up(bytes, page_size_bytes());
 }
+#endif
 
 std::size_t ram_override_bytes() noexcept {
     const std::string raw = env_var("SEPPIA_HOST_RAM_MB");
     if (raw.empty()) return 0;
     char* end = nullptr;
     const long long mb = std::strtoll(raw.c_str(), &end, 10);
-    if (end == raw.c_str() || *end != '\0' || mb <= 0) return 0;
+    if (end == raw.c_str() || *end != 0 || mb <= 0) return 0;
     return static_cast<std::size_t>(mb) << 20;
 }
 
-#ifndef __APPLE__
+#if !defined(_WIN32) && !defined(__APPLE__)
 struct ProcMemInfo {
     std::size_t total = 0;
     std::size_t available = 0;
@@ -76,6 +91,51 @@ ProcMemInfo read_proc_meminfo() noexcept {
 }  // namespace
 
 MappedFile::MappedFile(const std::filesystem::path& path) : path_(path) {
+#ifdef _WIN32
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error(path.string() + ": cannot open (win32 error " +
+                                 std::to_string(GetLastError()) + ")");
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        GetFileType(file) != FILE_TYPE_DISK) {
+        CloseHandle(file);
+        throw std::runtime_error(path.string() + ": not a regular file");
+    }
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(file, &li) || li.QuadPart < 0) {
+        const DWORD err = GetLastError();
+        CloseHandle(file);
+        throw std::runtime_error(path.string() + ": cannot stat (win32 error " +
+                                 std::to_string(err) + ")");
+    }
+    size_ = static_cast<std::size_t>(li.QuadPart);
+    if (size_ == 0) {
+        CloseHandle(file);
+        return;
+    }
+    HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!map) {
+        const DWORD err = GetLastError();
+        CloseHandle(file);
+        size_ = 0;
+        throw std::runtime_error(path.string() + ": CreateFileMappingW failed (win32 error " +
+                                 std::to_string(err) + ")");
+    }
+    void* view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+    const DWORD err = GetLastError();
+    CloseHandle(map);
+    CloseHandle(file);
+    if (!view) {
+        size_ = 0;
+        throw std::runtime_error(path.string() + ": MapViewOfFile failed (win32 error " +
+                                 std::to_string(err) + ")");
+    }
+    data_ = static_cast<const std::byte*>(view);
+#else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         throw std::runtime_error(path.string() + ": cannot open: " + std::strerror(errno));
@@ -103,6 +163,7 @@ MappedFile::MappedFile(const std::filesystem::path& path) : path_(path) {
         throw std::runtime_error(path.string() + ": mmap failed: " + std::strerror(err));
     }
     data_ = static_cast<const std::byte*>(view);
+#endif
 }
 
 MappedFile::~MappedFile() noexcept { close(); }
@@ -124,25 +185,36 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
 
 void MappedFile::close() noexcept {
     if (data_ != nullptr) {
+#ifdef _WIN32
+        (void)UnmapViewOfFile(data_);
+#else
         ::munmap(const_cast<std::byte*>(data_), size_);
+#endif
         data_ = nullptr;
     }
     size_ = 0;
 }
 
 void MappedFile::advise_sequential() const noexcept {
+#ifndef _WIN32
     if (data_ != nullptr && size_ > 0) {
         ::madvise(const_cast<std::byte*>(data_), size_, MADV_SEQUENTIAL);
     }
+#endif
 }
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {
+#ifdef _WIN32
+    (void)offset;
+    (void)bytes;
+#else
     if (data_ == nullptr || size_ == 0 || offset >= size_) return;
     const std::size_t begin = round_up_page(offset);
     const std::size_t end = (bytes == 0 || bytes > size_ - offset) ? size_ : offset + bytes;
     if (begin < end) {
         ::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
     }
+#endif
 }
 
 void MappedFile::advise_dontneed_range(const std::byte* ptr, std::size_t bytes) const noexcept {
@@ -175,8 +247,46 @@ std::vector<std::byte> read_file(const std::filesystem::path& path) {
 
 std::string read_text(const std::filesystem::path& path) { return read_stream<std::string>(path); }
 
+void* alloc_aligned(std::size_t bytes, std::size_t align_bytes) {
+    if (bytes == 0) throw std::invalid_argument("os::alloc_aligned: size must be nonzero");
+    if (!math::is_pow2(align_bytes)) {
+        throw std::invalid_argument("os::alloc_aligned: align_bytes must be a power of two");
+    }
+#ifdef _WIN32
+    void* ptr = _aligned_malloc(bytes, align_bytes);
+    if (!ptr) throw std::bad_alloc();
+    return ptr;
+#else
+    const std::size_t align = std::max(align_bytes, sizeof(void*));
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, align, bytes) != 0 || ptr == nullptr) throw std::bad_alloc();
+    return ptr;
+#endif
+}
+
+void free_aligned(void* ptr) noexcept {
+    if (ptr == nullptr) return;
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
 void* alloc_hugepage(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("os::alloc_hugepage: size must be nonzero");
+#ifdef _WIN32
+    const std::size_t span = bytes + k_hugepage_bytes;
+    void* raw = VirtualAlloc(nullptr, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!raw) {
+        throw std::runtime_error("os::alloc_hugepage: VirtualAlloc failed for " +
+                                 std::to_string(span) + " bytes");
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(raw);
+    const auto start = (base + k_hugepage_bytes) & ~(std::uintptr_t{k_hugepage_bytes} - 1);
+    reinterpret_cast<void**>(start)[-1] = raw;
+    return reinterpret_cast<void*>(start);
+#else
     const std::size_t mapped = round_up_page(bytes);
     const std::size_t span = mapped + k_hugepage_bytes;
     void* raw = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
@@ -195,16 +305,40 @@ void* alloc_hugepage(std::size_t bytes) {
     ::madvise(ptr, mapped, MADV_HUGEPAGE);
 #endif
     return ptr;
+#endif
 }
 
 void free_hugepage(void* ptr, std::size_t bytes) noexcept {
-    if (ptr == nullptr || bytes == 0) return;
+    if (ptr == nullptr) return;
+#ifdef _WIN32
+    (void)bytes;
+    void* raw = reinterpret_cast<void**>(ptr)[-1];
+    (void)VirtualFree(raw, 0, MEM_RELEASE);
+#else
+    if (bytes == 0) return;
     ::munmap(ptr, round_up_page(bytes));
+#endif
+}
+
+bool within_pin_limit(std::size_t bytes) noexcept {
+    const std::string raw = env_var("SEPPIA_HOST_PIN_LIMIT_MB");
+    if (raw.empty()) return true;
+    char* end = nullptr;
+    const long long mb = std::strtoll(raw.c_str(), &end, 10);
+    if (end == raw.c_str() || *end != 0) return true;
+    if (mb <= 0) return false;
+    constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
+    if (static_cast<std::size_t>(mb) >= k_max_mb) return true;
+    return bytes <= (static_cast<std::size_t>(mb) << 20);
 }
 
 std::size_t ram_total_bytes() noexcept {
     if (const std::size_t over = ram_override_bytes(); over > 0) return over;
-#ifdef __APPLE__
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? static_cast<std::size_t>(st.ullTotalPhys) : 0;
+#elif defined(__APPLE__)
     uint64_t mem = 0;
     std::size_t len = sizeof(mem);
     if (::sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
@@ -219,7 +353,11 @@ std::size_t ram_total_bytes() noexcept {
 std::size_t ram_available_bytes() noexcept {
     const std::size_t over = ram_override_bytes();
     std::size_t avail = 0;
-#ifdef __APPLE__
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) avail = static_cast<std::size_t>(st.ullAvailPhys);
+#elif defined(__APPLE__)
     vm_size_t pg = 0;
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -238,31 +376,80 @@ std::size_t ram_available_bytes() noexcept {
     return avail;
 }
 
-bool is_tty(int fd) noexcept { return fd >= 0 && ::isatty(fd) != 0; }
+bool is_tty(int fd) noexcept {
+    if (fd < 0) return false;
+#ifdef _WIN32
+    return ::_isatty(fd) != 0;
+#else
+    return ::isatty(fd) != 0;
+#endif
+}
 
-bool is_tty_stdout() noexcept { return is_tty(STDOUT_FILENO); }
+bool is_tty_stdout() noexcept {
+#ifdef _WIN32
+    return is_tty(::_fileno(stdout));
+#else
+    return is_tty(STDOUT_FILENO);
+#endif
+}
+
+std::filesystem::path home_dir() {
+    if (const std::string home = env_var("HOME"); !home.empty()) return std::filesystem::path(home);
+#ifdef _WIN32
+    if (const std::string prof = env_var("USERPROFILE"); !prof.empty()) {
+        return std::filesystem::path(prof);
+    }
+    const std::string drive = env_var("HOMEDRIVE");
+    const std::string path = env_var("HOMEPATH");
+    if (!drive.empty() && !path.empty()) return std::filesystem::path(drive + path);
+#endif
+    return {};
+}
 
 std::string env_var(const char* name) {
     if (!name || !*name) return {};
+#ifdef _WIN32
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
+    std::string out(buf);
+    std::free(buf);
+    return out;
+#else
     const char* val = std::getenv(name);
     return val ? std::string(val) : std::string{};
+#endif
 }
 
 void set_env(const char* name, const char* value) {
     if (!name || !*name) return;
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
     if (value != nullptr) {
         ::setenv(name, value, 1);
     } else {
         ::unsetenv(name);
     }
+#endif
 }
 
 void unset_env(const char* name) {
     if (!name || !*name) return;
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
     ::unsetenv(name);
+#endif
 }
 
-uint64_t process_id() noexcept { return static_cast<uint64_t>(::getpid()); }
+uint64_t process_id() noexcept {
+#ifdef _WIN32
+    return static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
 
 std::string hex_u64(uint64_t value) {
     char buf[17]{};

@@ -4,8 +4,19 @@
 #include "core/host/perf.h"
 
 #include <cuda_runtime.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -19,9 +30,79 @@
 namespace seppia::cuda {
 namespace {
 
+using FileHandle = std::intptr_t;
+constexpr FileHandle k_invalid_file = -1;
 constexpr std::size_t k_read_stripe_bytes = std::size_t{4} << 20;
 
-void pread_all(int fd, uint64_t offset_bytes, std::size_t size_bytes, std::byte* dst) {
+#ifdef _WIN32
+struct EventGuard {
+    HANDLE handle = nullptr;
+    ~EventGuard() noexcept {
+        if (handle) CloseHandle(handle);
+    }
+};
+
+void pread_all(FileHandle fh, uint64_t offset_bytes, std::size_t size_bytes, std::byte* dst) {
+    HANDLE file = reinterpret_cast<HANDLE>(fh);
+    EventGuard ev{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!ev.handle) {
+        throw std::runtime_error("cuda::Uploader: CreateEventW failed (win32 error " +
+                                 std::to_string(GetLastError()) + ")");
+    }
+    while (size_bytes > 0) {
+        const DWORD want =
+            static_cast<DWORD>(std::min<std::size_t>(size_bytes, std::size_t{1} << 30));
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(offset_bytes & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(offset_bytes >> 32);
+        ov.hEvent = ev.handle;
+        ResetEvent(ev.handle);
+        DWORD got = 0;
+        if (!ReadFile(file, dst, want, &got, &ov)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                throw std::runtime_error("cuda::Uploader: ReadFile failed (win32 error " +
+                                         std::to_string(err) + ")");
+            }
+            if (!GetOverlappedResult(file, &ov, &got, TRUE)) {
+                throw std::runtime_error("cuda::Uploader: GetOverlappedResult failed (win32 error " +
+                                         std::to_string(GetLastError()) + ")");
+            }
+        }
+        if (got == 0) throw std::runtime_error("cuda::Uploader: unexpected EOF during ReadFile");
+        dst += got;
+        offset_bytes += static_cast<uint64_t>(got);
+        size_bytes -= static_cast<std::size_t>(got);
+    }
+}
+
+struct FdTable {
+    std::unordered_map<std::string, FileHandle> by_path;
+
+    ~FdTable() noexcept {
+        for (auto& [path, fh] : by_path) {
+            if (fh != k_invalid_file) CloseHandle(reinterpret_cast<HANDLE>(fh));
+        }
+    }
+
+    FileHandle open_readonly(const std::filesystem::path& path) {
+        const std::string key = path.string();
+        if (const auto it = by_path.find(key); it != by_path.end()) return it->second;
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("cuda::Uploader: cannot open " + key + " (win32 error " +
+                                     std::to_string(GetLastError()) + ")");
+        }
+        const FileHandle fh = reinterpret_cast<FileHandle>(h);
+        by_path.emplace(key, fh);
+        return fh;
+    }
+};
+#else
+void pread_all(FileHandle fh, uint64_t offset_bytes, std::size_t size_bytes, std::byte* dst) {
+    const int fd = static_cast<int>(fh);
     while (size_bytes > 0) {
         const std::size_t want = std::min<std::size_t>(size_bytes, std::size_t{1} << 30);
         const ssize_t got = ::pread(fd, dst, want, static_cast<off_t>(offset_bytes));
@@ -38,15 +119,15 @@ void pread_all(int fd, uint64_t offset_bytes, std::size_t size_bytes, std::byte*
 }
 
 struct FdTable {
-    std::unordered_map<std::string, int> by_path;
+    std::unordered_map<std::string, FileHandle> by_path;
 
     ~FdTable() noexcept {
-        for (auto& [path, fd] : by_path) {
-            if (fd >= 0) (void)::close(fd);
+        for (auto& [path, fh] : by_path) {
+            if (fh != k_invalid_file) (void)::close(static_cast<int>(fh));
         }
     }
 
-    int open_readonly(const std::filesystem::path& path) {
+    FileHandle open_readonly(const std::filesystem::path& path) {
         const std::string key = path.string();
         if (const auto it = by_path.find(key); it != by_path.end()) return it->second;
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -54,13 +135,15 @@ struct FdTable {
             throw std::runtime_error("cuda::Uploader: cannot open " + key + ": " +
                                      std::strerror(errno));
         }
-        by_path.emplace(key, fd);
-        return fd;
+        const FileHandle fh = static_cast<FileHandle>(fd);
+        by_path.emplace(key, fh);
+        return fh;
     }
 };
+#endif
 
 struct BatchCopy {
-    int fd = -1;
+    FileHandle file = k_invalid_file;
     const std::byte* mapped_src = nullptr;
     uint64_t file_offset_bytes = 0;
     std::size_t bounce_offset_bytes = 0;
@@ -97,7 +180,7 @@ Uploader::Uploader(std::size_t bounce_bytes, int reader_threads) {
         }
     }
     if (!allocated) {
-        throw std::runtime_error("cuda::Uploader: unable to pin bounce buffers within RAM budget");
+        throw std::runtime_error("cuda::Uploader: unable to allocate bounce buffers within RAM budget");
     }
 
     for (BounceSlot& slot : slots_) {
@@ -160,8 +243,8 @@ void Uploader::worker_main() {
                     if (error_ || next_task_ >= tasks_.size()) break;
                     task = tasks_[next_task_++];
                 }
-                if (task.fd >= 0) {
-                    pread_all(task.fd, task.file_offset_bytes, task.size_bytes, task.bounce_dst);
+                if (task.file != k_invalid_file) {
+                    pread_all(task.file, task.file_offset_bytes, task.size_bytes, task.bounce_dst);
                 } else {
                     std::memcpy(task.bounce_dst, task.mapped_src + task.file_offset_bytes,
                                 task.size_bytes);
@@ -214,7 +297,7 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
         if (s.path.empty() && s.mapped_src == nullptr) {
             throw std::invalid_argument("cuda::Uploader::upload: slice needs file path or mapped_src");
         }
-        const int fd = s.path.empty() ? -1 : fds.open_readonly(s.path);
+        const FileHandle fh = s.path.empty() ? k_invalid_file : fds.open_readonly(s.path);
         std::size_t done = 0;
         while (done < s.size_bytes) {
             if (current_bytes == bounce_bytes_) {
@@ -224,7 +307,7 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
             }
             const std::size_t take = std::min(s.size_bytes - done, bounce_bytes_ - current_bytes);
             current.push_back(BatchCopy{
-                fd,
+                fh,
                 s.mapped_src,
                 s.file_offset_bytes + done,
                 current_bytes,
@@ -251,7 +334,7 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
                 for (std::size_t off = 0; off < copy.size_bytes; off += k_read_stripe_bytes) {
                     const std::size_t len = std::min(k_read_stripe_bytes, copy.size_bytes - off);
                     reads.push_back(ReadTask{
-                        copy.fd,
+                        copy.file,
                         copy.mapped_src,
                         copy.file_offset_bytes + off,
                         len,

@@ -11,7 +11,17 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <cerrno>
@@ -30,12 +40,20 @@
 namespace seppia::cli {
 namespace {
 
+#ifdef _WIN32
+HANDLE g_stop_event = nullptr;
+
+void on_signal(int) noexcept {
+    if (g_stop_event != nullptr) SetEvent(g_stop_event);
+}
+#else
 int g_stop_pipe[2] = {-1, -1};
 
 void on_signal(int) noexcept {
     const char c = 's';
     if (g_stop_pipe[1] >= 0) (void)!::write(g_stop_pipe[1], &c, 1);
 }
+#endif
 
 constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Level>>({
     {"trace", log::Level::trace},
@@ -136,7 +154,9 @@ int serve(int argc, char** argv) {
         return 2;
     }
     log::init(*parsed_level);
+#ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     try {
         const Options options = build_engine_options(ap, ef);
@@ -170,7 +190,12 @@ int serve(int argc, char** argv) {
             return 1;
         }
 
+#ifdef _WIN32
+        g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (g_stop_event == nullptr) throw std::runtime_error("CreateEventW() failed");
+#else
         if (::pipe(g_stop_pipe) != 0) throw std::runtime_error("pipe() failed");
+#endif
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
 
@@ -188,6 +213,13 @@ int serve(int argc, char** argv) {
             on_signal(0);
         });
 
+#ifdef _WIN32
+        (void)WaitForSingleObject(g_stop_event, INFINITE);
+        server.stop();
+        listener.join();
+        CloseHandle(g_stop_event);
+        g_stop_event = nullptr;
+#else
         char ch = 0;
         while (::read(g_stop_pipe[0], &ch, 1) < 0 && errno == EINTR) {
         }
@@ -196,6 +228,7 @@ int serve(int argc, char** argv) {
         ::close(g_stop_pipe[0]);
         ::close(g_stop_pipe[1]);
         g_stop_pipe[0] = g_stop_pipe[1] = -1;
+#endif
 
         if (!listened) {
             log::error("listen failed on " + host + ":" + std::to_string(server.port()));

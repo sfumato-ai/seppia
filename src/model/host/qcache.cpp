@@ -72,8 +72,8 @@ std::filesystem::path default_dir() {
     if (const std::string custom = env::str("SEPPIA_QCACHE_DIR"); !custom.empty()) {
         return std::filesystem::path(custom);
     }
-    if (const std::string home = env::str("HOME"); !home.empty()) {
-        return std::filesystem::path(home) / ".cache" / "seppia" / "qcache";
+    if (const std::filesystem::path home = os::home_dir(); !home.empty()) {
+        return home / ".cache" / "seppia" / "qcache";
     }
     return {};
 }

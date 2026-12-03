@@ -1,0 +1,178 @@
+name: Release (Linux + Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os_label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            os_label: linux-x86_64
+          - runner: windows-2022
+            os_label: windows-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: Install Windows CUDA 12.8.1 Toolkit
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_12.8.1_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 12.8.1 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Setup MSVC 2022 environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=()
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            EXTRA_FLAGS+=(
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+              -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+            )
+          else
+            EXTRA_FLAGS+=(
+              -DCMAKE_C_COMPILER=cl
+              -DCMAKE_CXX_COMPILER=cl
+            )
+          fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DSEPPIA_BUILD_TESTS=ON \
+            -DSEPPIA_BUILD_CLI=ON \
+            ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+
+      - name: Build CLI and test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel
+
+      - name: Run CPU unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure -L cpu
+
+      - name: Install and verify portable Linux artifacts
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --install build --prefix stage
+          mkdir -p stage/lib
+          cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12 stage/lib/
+          cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublasLt.so.12 stage/lib/
+          env -u LD_LIBRARY_PATH ./stage/bin/seppia --help 2>&1 | grep -qi "usage:"
+          ldd ./stage/bin/seppia
+          if ldd ./stage/bin/seppia | grep -E "not found|/usr/local/cuda|libcuda\.so"; then
+            echo "ERROR: seppia binary leaks host CUDA libs or has unresolved shared libraries" >&2
+            exit 1
+          fi
+          if readelf -V ./stage/bin/seppia | grep -q "GLIBCXX_3.4.3[1-9]"; then
+            echo "ERROR: seppia binary leaks newer GLIBCXX symbols" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          tar -czf dist/seppia-linux-x86_64.tar.gz -C stage bin lib
+
+      - name: Install and verify portable Windows artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake --install build --prefix stage
+          Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll" stage\bin\
+          Copy-Item "$env:CUDA_PATH\bin\cublasLt64_12.dll" stage\bin\
+          $helpOut = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
+            throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path stage\bin -DestinationPath dist\seppia-windows-x86_64.zip -Force
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os_label }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Package SHA256SUMS & Publish Release
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

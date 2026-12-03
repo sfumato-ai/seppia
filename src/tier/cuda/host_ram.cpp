@@ -34,7 +34,7 @@ class HostRam final : public Store {
         : slab_(budget_bytes), spill_tier_(std::move(spill_tier)) {
         auto pinned = cuda::try_pin(budget_bytes);
         if (!pinned) {
-            throw std::runtime_error("tier::HostRam: failed to pin " +
+            throw std::runtime_error("tier::HostRam: failed to allocate " +
                                      std::to_string(budget_bytes) + " bytes within RAM budget");
         }
         pinned_ = std::move(*pinned);

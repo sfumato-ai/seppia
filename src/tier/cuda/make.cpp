@@ -92,6 +92,7 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
     } else if (settings.host_mode == HostMode::auto_size) {
         constexpr std::size_t k_fallback_ram_bytes = std::size_t{16} << 30;
         constexpr std::size_t k_32_gib = std::size_t{32} << 30;
+        constexpr std::size_t k_auto_ram_headroom_bytes = std::size_t{2} << 30;
         const std::size_t ram =
             os::ram_total_bytes() > 0 ? os::ram_total_bytes() : k_fallback_ram_bytes;
         const std::size_t half_ram = ram / 2;
@@ -101,6 +102,13 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
                 ? half_ram
                 : 2 * full_snapshot_bytes;
         host_budget_bytes = std::min(std::max(two_full, quarter_cap), half_ram);
+        const std::size_t avail = os::ram_available_bytes();
+        if (avail > 0) {
+            const std::size_t avail_cap = avail > k_auto_ram_headroom_bytes
+                                              ? avail - k_auto_ram_headroom_bytes
+                                              : avail / 2;
+            host_budget_bytes = std::min(host_budget_bytes, avail_cap);
+        }
     }
 
     if (host_budget_bytes == 0) return make_disk_tier();
@@ -109,7 +117,7 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
         return make_host_ram(host_budget_bytes, make_disk_tier());
     } catch (const std::exception&) {
         if (settings.host_mode == HostMode::fixed_bytes) throw;
-        perf::state().note("tier_host_disabled", "auto host KV parking disabled (unable to pin RAM)");
+        perf::state().note("tier_host_disabled", "auto host KV parking disabled (unable to allocate RAM)");
         return make_disk_tier();
     }
 }

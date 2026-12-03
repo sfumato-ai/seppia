@@ -146,6 +146,9 @@ void write_sample_suite(const std::filesystem::path& dir) {
 void test_cache_dir_precedence() {
     test::ScopedEnv env_cache("LLM_SERVING_BENCH_CACHE", "/tmp/env-bench-cache");
     test::ScopedEnv env_home("HOME", "/tmp/env-home");
+    test::ScopedEnv env_profile("USERPROFILE", nullptr);
+    test::ScopedEnv env_drive("HOMEDRIVE", nullptr);
+    test::ScopedEnv env_hpath("HOMEPATH", nullptr);
 
     SEPPIA_TEST_EQ(bench::cache_dir("/tmp/explicit-bench"), std::filesystem::path("/tmp/explicit-bench"));
     SEPPIA_TEST_EQ(bench::cache_dir(), std::filesystem::path("/tmp/env-bench-cache"));
