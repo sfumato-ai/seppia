@@ -126,9 +126,15 @@ Options options_from_env(Options base) {
         base.overrides.prefill_chunk_tokens = parse::number<int>("SEPPIA_PREFILL_CHUNK", v, v);
     }
     apply_env_enum("SEPPIA_DRAFTER", base.overrides.drafter, draft::parse,
-                   "must be one of none, dspark, ngram");
+                   "must be one of none, dspark, suffix, hybrid");
     if (const std::string v = env::str("SEPPIA_DRAFTER_PATH"); !v.empty()) {
         base.drafter.weights_path = v;
+    }
+    if (const std::string v = env::str("SEPPIA_DRAFT_SHORTLIST"); !v.empty()) {
+        base.drafter.shortlist_path = v;
+    }
+    if (const std::string v = env::str("SEPPIA_SUFFIX_CORPUS"); !v.empty()) {
+        base.drafter.suffix_corpus_path = v;
     }
     if (const std::string v = env::str("SEPPIA_MIN_CONFIDENCE"); !v.empty()) {
         base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
@@ -198,10 +204,6 @@ void validate_options(const Options& options) {
     }
     if (options.drafter.max_tokens < 1 || options.drafter.max_tokens > k_max_draft_tokens) {
         throw std::invalid_argument("drafter.max_tokens must be in [1, 16]");
-    }
-    if (options.drafter.ngram_min_tokens < 1 ||
-        options.drafter.ngram_max_tokens < options.drafter.ngram_min_tokens) {
-        throw std::invalid_argument("drafter ngram bounds must satisfy 1 <= min <= max");
     }
     if (options.tier.min_park_tokens < 0) {
         throw std::invalid_argument("tier.min_park_tokens must be non-negative");

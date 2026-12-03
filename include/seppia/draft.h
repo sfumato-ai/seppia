@@ -19,13 +19,15 @@ namespace seppia::draft {
 enum class Kind : uint8_t {
     none,
     dspark,
-    ngram,
+    suffix,
+    hybrid,
 };
 
 inline constexpr auto k_kind_names = std::to_array<std::pair<std::string_view, Kind>>({
     {"none", Kind::none},
     {"dspark", Kind::dspark},
-    {"ngram", Kind::ngram},
+    {"suffix", Kind::suffix},
+    {"hybrid", Kind::hybrid},
 });
 
 enum class Mode : uint8_t {
@@ -36,9 +38,9 @@ enum class Mode : uint8_t {
 struct Settings {
     float min_confidence = 0.8f;
     std::optional<std::filesystem::path> weights_path;
+    std::optional<std::filesystem::path> shortlist_path;
+    std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
-    int ngram_min_tokens = 3;
-    int ngram_max_tokens = 6;
 };
 
 struct Proposal {

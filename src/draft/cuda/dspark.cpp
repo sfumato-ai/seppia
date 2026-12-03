@@ -161,23 +161,6 @@ inline uint64_t pack_u64(int32_t a, int32_t b) noexcept {
     return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
 }
 
-inline std::size_t suffix_hash2(int32_t a, int32_t b, std::size_t mask) noexcept {
-    return static_cast<std::size_t>(math::splitmix64(pack_u64(a, b))) & mask;
-}
-
-inline std::size_t suffix_hash3(int32_t a, int32_t b, int32_t c, std::size_t mask) noexcept {
-    const uint64_t h =
-        math::splitmix64(pack_u64(a, b)) ^ static_cast<uint64_t>(static_cast<uint32_t>(c));
-    return static_cast<std::size_t>(math::splitmix64(h)) & mask;
-}
-
-inline std::size_t suffix_hash4(int32_t a, int32_t b, int32_t c, int32_t d,
-                                std::size_t mask) noexcept {
-    return static_cast<std::size_t>(
-               math::splitmix64(math::splitmix64(pack_u64(a, b)) ^ pack_u64(c, d))) &
-           mask;
-}
-
 void copy_small_host_pinned(void* dst_dev, const void* src_host, std::size_t bytes, Stream stream) {
     if (bytes == 0) return;
     std::optional<cuda::PinnedHost> stage = cuda::try_pin(bytes);
@@ -191,9 +174,10 @@ void copy_small_host_pinned(void* dst_dev, const void* src_host, std::size_t byt
 
 Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                const std::filesystem::path& model_path, const SharedWeights& shared_weights,
-               int max_ctx_tokens, Stream stream)
+               int max_ctx_tokens, Stream stream, bool emit_linear_tree)
     : facts_(facts),
       use_cuda_graphs_(use_cuda_graphs),
+      emit_linear_tree_(emit_linear_tree),
       ctx_(std::min(max_ctx_tokens, k_draft_ctx)),
       max_tokens_(std::clamp(settings.max_tokens, 1, k_gamma)),
       shared_(shared_weights),
@@ -224,7 +208,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     heap_.reserve(k_heap_va_reserve_bytes);
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
     load_weights(weights_file, stream);
-    init_scratch_and_shortlist(stream);
+    init_scratch_and_shortlist(settings.shortlist_path, stream);
     if (use_cuda_graphs_) {
         capture_graphs(stream);
     } else {
@@ -475,7 +459,8 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
     fingerprint_hash_ = fp;
 }
 
-void Dspark::init_scratch_and_shortlist(Stream stream) {
+void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::path>& shortlist_path,
+                                        Stream stream) {
     auto alloc_bf16 = [&](std::size_t n) {
         return static_cast<uint16_t*>(heap_.alloc(n * sizeof(uint16_t)));
     };
@@ -501,10 +486,6 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     add_scratch_.reserve(static_cast<std::size_t>(k_context_rows));
     short_extra_.reserve(static_cast<std::size_t>(k_context_rows));
     checkpoint_extra_.reserve(static_cast<std::size_t>(k_context_rows));
-    suffix_hist_.reserve(static_cast<std::size_t>(std::min(k_suffix_hist_cap, std::max(ctx_, 8192))));
-    suffix_tab4_.resize(static_cast<std::size_t>(k_suffix_buckets));
-    suffix_tab3_.resize(static_cast<std::size_t>(k_suffix_buckets));
-    suffix_tab2_.resize(static_cast<std::size_t>(k_suffix_buckets));
 
     params_ = static_cast<kd::Params*>(alloc_zero(sizeof(kd::Params)));
 
@@ -549,13 +530,6 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     conf_ = alloc_f32(k_gamma);
     qstats_ = alloc_f32(2 * k_gamma);
     tokens_ = alloc_i32(k_gamma);
-
-    gpu_suffix_.hist = alloc_i32(kd::k_gpu_suffix_cap);
-    const std::size_t tab_bytes = std::size_t(kd::k_gpu_suffix_buckets) * sizeof(kd::GpuSuffixSlot);
-    gpu_suffix_.tab4 = static_cast<kd::GpuSuffixSlot*>(alloc_zero(tab_bytes));
-    gpu_suffix_.tab3 = static_cast<kd::GpuSuffixSlot*>(alloc_zero(tab_bytes));
-    gpu_suffix_.meta = static_cast<int32_t*>(alloc_zero(4 * sizeof(int32_t)));
-    suffix_stage_dev_ = alloc_i32(k_note_stage_tokens);
 
     warm_taps_ = alloc_bf16(std::size_t(k_block) * 4 * k_hidden);
     commit_xin_ = alloc_bf16(std::size_t(kd::k_layers) * k_block * k_hidden);
@@ -614,7 +588,19 @@ void Dspark::init_scratch_and_shortlist(Stream stream) {
     short_in_.assign(static_cast<std::size_t>(vocab_), 0);
     int taken = 0;
     const int target_shortlist = std::min(k_shortlist_rows, vocab_);
-    for (uint32_t tok : kd::shortlist_ranks()) {
+    std::vector<uint32_t> custom_ranks;
+    std::span<const uint32_t> ranks = kd::shortlist_ranks();
+    if (shortlist_path.has_value()) {
+        const std::vector<std::byte> raw = os::read_file(*shortlist_path);
+        if (raw.empty() || (raw.size() % sizeof(uint32_t)) != 0) {
+            throw std::runtime_error(shortlist_path->string() +
+                                     ": draft shortlist must be a non-empty uint32 binary");
+        }
+        custom_ranks.resize(raw.size() / sizeof(uint32_t));
+        std::memcpy(custom_ranks.data(), raw.data(), raw.size());
+        ranks = custom_ranks;
+    }
+    for (uint32_t tok : ranks) {
         if (taken >= target_shortlist) break;
         if (tok < static_cast<uint32_t>(vocab_) && !short_in_[tok]) {
             short_in_[tok] = 1;
@@ -769,11 +755,6 @@ void Dspark::reset(Stream stream) {
     }
     length_ = 0;
     has_seed_ = false;
-    last_temperature_ = 0.0f;
-    suffix_reset();
-    if (gpu_suffix_.meta != nullptr) {
-        CUDA_CHECK(cudaMemsetAsync(gpu_suffix_.meta, 0, 4 * sizeof(int32_t), stream));
-    }
     set_context_rows(0, stream);
 }
 
@@ -1059,13 +1040,8 @@ Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
 
 void Dspark::finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) {
     last_stream_ = stream;
-    const int first_pos = length_ + 1;
     length_ += committed_rows;
-    if (!tokens.empty()) {
-        note_tokens(tokens, stream);
-        const bool do_merge = static_cast<int>(tokens.size()) == committed_rows;
-        sync_and_merge_suffix(first_pos, tokens, do_merge, stream);
-    }
+    if (!tokens.empty()) note_tokens(tokens, stream);
 }
 
 void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
@@ -1114,7 +1090,8 @@ void Dspark::run_layers(int bucket, bool tree_mode, Stream stream) {
                       fold_b_, cand_val_, cand_idx_, cand_row_, state_, latent_, cand_logits_,
                       picks_, prev_cand_, draft_logits_, k_logits_stride_elems, tokens_, conf_,
                       qstats_, params_, markov_bar_, markov_grid_ctas_, stream, enable_pdl_,
-                      effective_min_confidence(), tree_mode ? tree_prop_ : nullptr,
+                      effective_min_confidence(),
+                      (tree_mode || emit_linear_tree_) ? tree_prop_ : nullptr,
                       tree_mode ? tree_ws_ : nullptr);
 }
 
@@ -1122,9 +1099,6 @@ void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_b
                          int start_token_pos, Stream stream) {
     last_stream_ = stream;
     if (tokens.empty()) return;
-    const bool reset_meta = suffix_hist_.empty() || start_token_pos <= suffix_origin_pos_;
-    suffix_append(start_token_pos, tokens);
-    suffix_upload_bulk(start_token_pos, tokens, reset_meta, stream);
     note_tokens(tokens, stream);
     commit_taps(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
 }
@@ -1136,11 +1110,9 @@ Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature,
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                  "draft::dspark::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "draft::dspark::propose: negative token_pos");
-    last_temperature_ = temperature;
     ensure_seed(seed, stream);
     kd::set_inputs(params_, safe_anchor, token_pos, temperature, stream);
     launch_draft(token_pos, temperature, stream);
-    sync_and_merge_suffix(token_pos, std::span<const int32_t>(&safe_anchor, 1), true, stream);
     return make_proposal();
 }
 
@@ -1157,7 +1129,6 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
     const int commit_start = first_verified_pos - 1;
     const int next_pos = commit_start + commit_rows;
 
-    last_temperature_ = temperature;
     note_tokens(verified_tokens, stream);
     ensure_seed(seed, stream);
     commit_taps(verified_taps_bf16_dev, commit_rows, commit_start, stream);
@@ -1174,7 +1145,6 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
     }
 
     launch_draft(next_pos, temperature, stream);
-    sync_and_merge_suffix(first_verified_pos, verified_tokens, true, stream);
     return make_proposal();
 }
 
@@ -1188,10 +1158,7 @@ void Dspark::finish_round(std::span<const int32_t> accepted_tokens,
                  "draft::dspark::finish_round: first_accepted_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr,
                  "draft::dspark::finish_round: null verified taps");
-    if (!accepted_tokens.empty()) {
-        note_tokens(accepted_tokens, stream);
-        sync_and_merge_suffix(first_accepted_pos, accepted_tokens, false, stream);
-    }
+    if (!accepted_tokens.empty()) note_tokens(accepted_tokens, stream);
     const int commit_rows = static_cast<int>(accepted_tokens.size()) + 1;
     const int commit_start = first_accepted_pos - 1;
     commit_taps(verified_taps_bf16_dev, commit_rows, commit_start, stream);
@@ -1238,7 +1205,6 @@ void Dspark::save_checkpoint(Stream stream) {
     checkpoint_length_ = length_;
     checkpoint_clobbered_ = false;
     checkpoint_extra_ = short_extra_;
-    checkpoint_suffix_hist_ = suffix_hist_;
 }
 
 void Dspark::restore_checkpoint(Stream stream) {
@@ -1255,19 +1221,6 @@ void Dspark::restore_checkpoint(Stream stream) {
     set_context_rows(is_prefix ? static_cast<int>(checkpoint_extra_.size()) : 0, stream);
     if (!is_prefix && !checkpoint_extra_.empty()) {
         note_tokens(checkpoint_extra_, stream);
-    }
-    suffix_hist_ = checkpoint_suffix_hist_;
-    suffix_origin_pos_ = 0;
-    suffix_rebuild_index();
-    if (!suffix_hist_.empty()) {
-        const int keep = std::min<int>(static_cast<int>(suffix_hist_.size()), kd::k_gpu_suffix_cap);
-        const int start = static_cast<int>(suffix_hist_.size()) - keep;
-        suffix_upload_bulk(
-            start,
-            std::span<const int32_t>(suffix_hist_.data() + start, static_cast<std::size_t>(keep)),
-            true, stream);
-    } else {
-        CUDA_CHECK(cudaMemsetAsync(gpu_suffix_.meta, 0, 4 * sizeof(int32_t), stream));
     }
 }
 
@@ -1287,199 +1240,10 @@ void Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream
     checkpoint_length_ = ctx_;
     checkpoint_clobbered_ = true;
     checkpoint_extra_.assign(ctx_tokens.begin(), ctx_tokens.end());
-    checkpoint_suffix_hist_.clear();
-    suffix_reset();
 }
 
 float Dspark::effective_min_confidence() const noexcept {
     return std::fabs(min_confidence_ - k_default_min_confidence) > 1e-6f ? min_confidence_ : -1.0f;
-}
-
-void Dspark::bump_suffix_gen() noexcept {
-    ++suffix_gen_;
-    if (suffix_gen_ == 0) {
-        std::fill(suffix_tab4_.begin(), suffix_tab4_.end(), SuffixSlot{});
-        std::fill(suffix_tab3_.begin(), suffix_tab3_.end(), SuffixSlot{});
-        std::fill(suffix_tab2_.begin(), suffix_tab2_.end(), SuffixSlot{});
-        suffix_gen_ = 1;
-    }
-}
-
-void Dspark::suffix_reset() noexcept {
-    suffix_hist_.clear();
-    suffix_origin_pos_ = 0;
-    has_last_suffix_ = false;
-    suffix_ema_ = 0.5f;
-    suffix_streak_ = 0;
-    bump_suffix_gen();
-}
-
-void Dspark::suffix_index_at(int idx) noexcept {
-    const std::size_t mask = static_cast<std::size_t>(k_suffix_buckets - 1);
-    const auto insert = [&](SuffixSlot& slot) noexcept {
-        if (slot.gen[0] == suffix_gen_ && slot.pos[0] == idx) return;
-        for (int k = 3; k > 0; --k) {
-            slot.pos[k] = slot.pos[k - 1];
-            slot.gen[k] = slot.gen[k - 1];
-        }
-        slot.pos[0] = idx;
-        slot.gen[0] = suffix_gen_;
-    };
-    const int32_t t0 = suffix_hist_[static_cast<std::size_t>(idx)];
-    if (idx >= 1) {
-        const int32_t t1 = suffix_hist_[static_cast<std::size_t>(idx - 1)];
-        insert(suffix_tab2_[suffix_hash2(t1, t0, mask)]);
-        if (idx >= 2) {
-            const int32_t t2 = suffix_hist_[static_cast<std::size_t>(idx - 2)];
-            insert(suffix_tab3_[suffix_hash3(t2, t1, t0, mask)]);
-            if (idx >= 3) {
-                const int32_t t3 = suffix_hist_[static_cast<std::size_t>(idx - 3)];
-                insert(suffix_tab4_[suffix_hash4(t3, t2, t1, t0, mask)]);
-            }
-        }
-    }
-}
-
-void Dspark::suffix_rebuild_index() noexcept {
-    has_last_suffix_ = false;
-    suffix_ema_ = 0.5f;
-    suffix_streak_ = 0;
-    bump_suffix_gen();
-    const int n = static_cast<int>(suffix_hist_.size());
-    for (int i = 1; i < n; ++i) suffix_index_at(i);
-}
-
-void Dspark::suffix_append(int start_pos, std::span<const int32_t> tokens) {
-    if (tokens.empty() || start_pos < 0) return;
-    if (suffix_hist_.empty()) {
-        suffix_origin_pos_ = start_pos;
-    }
-    const int cur_end = suffix_origin_pos_ + static_cast<int>(suffix_hist_.size());
-    if (start_pos < suffix_origin_pos_ || start_pos > cur_end) {
-        suffix_reset();
-        suffix_origin_pos_ = start_pos;
-    } else if (start_pos < cur_end) {
-        suffix_hist_.resize(static_cast<std::size_t>(start_pos - suffix_origin_pos_));
-        suffix_rebuild_index();
-    }
-    for (int32_t raw : tokens) {
-        if (static_cast<int>(suffix_hist_.size()) >= k_suffix_hist_cap) break;
-        const int idx = static_cast<int>(suffix_hist_.size());
-        suffix_hist_.push_back(sanitize_token_id(raw));
-        if (idx >= 1) suffix_index_at(idx);
-    }
-}
-
-kd::SuffixCandidate Dspark::suffix_lookup() const noexcept {
-    kd::SuffixCandidate out{};
-    const int n = static_cast<int>(suffix_hist_.size());
-    if (n < 4 || max_tokens_ <= 0) return out;
-
-    const std::size_t mask = static_cast<std::size_t>(k_suffix_buckets - 1);
-    const int tail = n - 1;
-    const int32_t t0 = suffix_hist_[static_cast<std::size_t>(tail)];
-    const int32_t t1 = suffix_hist_[static_cast<std::size_t>(tail - 1)];
-    const int32_t t2 = suffix_hist_[static_cast<std::size_t>(tail - 2)];
-    const int32_t t3 = suffix_hist_[static_cast<std::size_t>(tail - 3)];
-
-    int best_ml = 0;
-    int best_p = -1;
-    const auto check_slot = [&](const SuffixSlot& slot) noexcept {
-        for (int s = 0; s < 4; ++s) {
-            if (slot.gen[s] != suffix_gen_) continue;
-            const int p = slot.pos[s];
-            if (p < 1 || p >= tail) continue;
-            int ml = 0;
-            while (ml < 16 && p - ml >= 0 && tail - ml >= 0 &&
-                   suffix_hist_[static_cast<std::size_t>(p - ml)] ==
-                       suffix_hist_[static_cast<std::size_t>(tail - ml)]) {
-                ++ml;
-            }
-            if (ml > best_ml || (ml == best_ml && p > best_p)) {
-                best_ml = ml;
-                best_p = p;
-            }
-        }
-    };
-
-    check_slot(suffix_tab4_[suffix_hash4(t3, t2, t1, t0, mask)]);
-    check_slot(suffix_tab3_[suffix_hash3(t2, t1, t0, mask)]);
-    if (best_ml < 3) {
-        check_slot(suffix_tab2_[suffix_hash2(t1, t0, mask)]);
-    }
-    if (best_ml < 2 || best_p < 0) return out;
-
-    const int avail = std::min(max_tokens_, tail - best_p);
-    if (avail <= 0) return out;
-    out.match_len = best_ml;
-    out.count = avail;
-    for (int k = 0; k < avail; ++k) {
-        out.tokens[k] = suffix_hist_[static_cast<std::size_t>(best_p + 1 + k)];
-    }
-    return out;
-}
-
-void Dspark::suffix_upload_bulk(int start_pos, std::span<const int32_t> tokens, bool reset_meta,
-                                Stream stream) {
-    if (tokens.empty()) return;
-    const std::size_t total = tokens.size();
-    const std::size_t skip =
-        total > static_cast<std::size_t>(kd::k_gpu_suffix_cap)
-            ? total - static_cast<std::size_t>(kd::k_gpu_suffix_cap)
-            : 0;
-    std::size_t off = skip;
-    bool first = reset_meta;
-    while (off < total) {
-        auto* stage_ids = reinterpret_cast<int32_t*>(acquire_note_stage() + k_note_ids_off);
-        const std::size_t take = std::min<std::size_t>(k_note_stage_tokens, total - off);
-        for (std::size_t i = 0; i < take; ++i) {
-            stage_ids[i] = sanitize_token_id(tokens[off + i]);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(suffix_stage_dev_, stage_ids, take * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        note_done_.record(stream);
-        note_inflight_ = true;
-        kd::suffix_update_bulk(gpu_suffix_, suffix_stage_dev_, static_cast<int>(take),
-                               start_pos + static_cast<int>(off), suffix_gen_, first, stream);
-        first = false;
-        off += take;
-    }
-}
-
-void Dspark::sync_and_merge_suffix(int start_pos, std::span<const int32_t> tokens, bool do_merge,
-                                   Stream stream) {
-    if (has_last_suffix_ && !tokens.empty()) {
-        const int checked = std::min<int>(static_cast<int>(tokens.size()), last_suffix_cand_.count);
-        int hits = 0;
-        while (hits < checked &&
-               sanitize_token_id(tokens[static_cast<std::size_t>(hits)]) ==
-                   last_suffix_cand_.tokens[hits]) {
-            ++hits;
-        }
-        const float rate = checked > 0 ? static_cast<float>(hits) / static_cast<float>(checked) : 0.0f;
-        suffix_ema_ = 0.7f * suffix_ema_ + 0.3f * rate;
-        suffix_streak_ = hits >= 1 ? std::min(suffix_streak_ + 1, 8) : 0;
-        has_last_suffix_ = false;
-    }
-    suffix_append(start_pos, tokens);
-    kd::SmallTokens small{};
-    small.start_pos = start_pos;
-    small.count = std::min<int>(static_cast<int>(tokens.size()), k_block);
-    for (int i = 0; i < small.count; ++i) {
-        small.tokens[i] = sanitize_token_id(tokens[static_cast<std::size_t>(i)]);
-    }
-    const bool merge_now = do_merge && (last_temperature_ <= 0.0f);
-    kd::SuffixCandidate cand = merge_now ? suffix_lookup() : kd::SuffixCandidate{};
-    if (merge_now) {
-        cand.allow_upgrade = (suffix_ema_ >= 0.45f || suffix_streak_ >= 1) ? 1 : 0;
-        if (cand.count > 0 && cand.match_len >= 3) {
-            last_suffix_cand_ = cand;
-            has_last_suffix_ = true;
-        }
-    }
-    kd::hybrid_merge(gpu_suffix_, small, suffix_gen_, cand, merge_now, params_, tokens_, conf_,
-                     effective_min_confidence(), stream, enable_pdl_,
-                     (merge_now && tree_enabled_at(length_)) ? tree_prop_ : nullptr);
 }
 
 }  // namespace seppia::draft

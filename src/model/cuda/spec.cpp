@@ -362,9 +362,10 @@ SpecStats Runtime::run_spec_decode(
     }
 #endif
 
-    draft::Dspark* dspark =
-        (use_greedy_switch && !forced && drafter.kind() == draft::Kind::dspark)
-            ? static_cast<draft::Dspark*>(&drafter)
+    draft::DeviceDrafter* dspark =
+        (use_greedy_switch && !forced &&
+         (drafter.kind() == draft::Kind::dspark || drafter.kind() == draft::Kind::hybrid))
+            ? static_cast<draft::DeviceDrafter*>(&drafter)
             : nullptr;
     const bool use_tree_spec =
         (dspark != nullptr) && decoder_->tree_spec().verify_ready &&

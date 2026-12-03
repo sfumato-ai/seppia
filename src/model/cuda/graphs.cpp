@@ -263,9 +263,11 @@ void Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
                 has_verify_switch_ = true;
                 perf::state().spec_graph.hit(true);
 
-                if (drafter_->kind() == draft::Kind::dspark && has_width(2) && has_width(4) &&
-                    has_width(8) && decoder_->tree_spec().record_host.data() != nullptr) {
-                    auto* dspark = static_cast<draft::Dspark*>(drafter_);
+                if ((drafter_->kind() == draft::Kind::dspark ||
+                     drafter_->kind() == draft::Kind::hybrid) &&
+                    has_width(2) && has_width(4) && has_width(8) &&
+                    decoder_->tree_spec().record_host.data() != nullptr) {
+                    auto* dspark = static_cast<draft::DeviceDrafter*>(drafter_);
                     const auto* tprop = dspark->tree_proposal_dev();
                     if (tprop != nullptr) {
                         for (int wm : {4, 8}) {

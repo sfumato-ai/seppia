@@ -424,6 +424,45 @@ int main() {
         ok &= test_qkv_rope(ctx, rng);
         ok &= test_block_attention(ctx, rng);
         ok &= test_markov_and_accept(ctx, rng);
+        {
+            kd::TreeProposal host_tp{};
+            host_tp.tokens[0] = 42;
+            host_tp.mask[0] = 1u;
+            host_tp.pos_delta[0] = 0;
+            host_tp.parent[0] = -1;
+            host_tp.reach_prob[0] = 1.0f;
+            for (int i = 1; i < kd::k_block_tokens; ++i) {
+                host_tp.tokens[i] = 100 + i;
+                host_tp.mask[i] = static_cast<uint8_t>((1u << (i + 1)) - 1u);
+                host_tp.pos_delta[i] = static_cast<int8_t>(i);
+                host_tp.parent[i] = static_cast<int8_t>(i - 1);
+                host_tp.reach_prob[i] = 0.5f;
+            }
+            host_tp.selected_m = 2;
+            host_tp.is_tree = 0;
+
+            kd::SuffixGraft sg{};
+            sg.tokens[0] = 101;
+            sg.tokens[1] = 500;
+            sg.tokens[2] = 501;
+            sg.tokens[3] = 502;
+            sg.tokens[4] = 503;
+            sg.tokens[5] = 504;
+            sg.count = 6;
+            sg.match_len = 8;
+            sg.strong_upgrade = 1;
+
+            DeviceArray<kd::TreeProposal> dtp(std::vector<kd::TreeProposal>{host_tp});
+            kd::tree_graft_suffix(dtp.get(), sg, ctx.stream.get(), false);
+            ctx.sync();
+            const kd::TreeProposal got = dtp.download()[0];
+            int32_t scratch[kd::k_gamma]{};
+            const bool ref_ok = kd::graft_suffix_plan(host_tp, sg, scratch);
+            ok &= ref_ok && (got.selected_m == 8) && (got.is_tree == 1) &&
+                  (got.tokens[1] == 101) && (got.tokens[2] == 102) &&
+                  (got.tokens[3] == 500) && (got.parent[3] == 1) &&
+                  (got.pos_delta[3] == 2) && (got.mask[3] == static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 3)));
+        }
         SEPPIA_TEST_CHECK(ok);
     });
 }

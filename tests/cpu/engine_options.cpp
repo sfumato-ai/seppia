@@ -254,7 +254,21 @@ void test_cli_quant_flags() {
         Options o_fp8 = parse_args({"seppia", "model", "--quant", "vision=fp8"});
         SEPPIA_TEST_THROWS((void)resolve_options(o_fp8, f3090), std::invalid_argument);
     }
+    {
+        const Options opt_suf = parse_args(
+            {"seppia", "model", "--drafter", "suffix", "--suffix-corpus", "/tmp/corpus.bin"});
+        SEPPIA_TEST_CHECK(opt_suf.overrides.drafter == draft::Kind::suffix);
+        SEPPIA_TEST_CHECK(opt_suf.drafter.suffix_corpus_path == std::filesystem::path("/tmp/corpus.bin"));
+
+        const Options opt_hyb = parse_args({"seppia", "model", "--drafter", "hybrid",
+                                            "--suffix-corpus", "/tmp/c2.bin",
+                                            "--draft-shortlist", "/tmp/sl.bin"});
+        SEPPIA_TEST_CHECK(opt_hyb.overrides.drafter == draft::Kind::hybrid);
+        SEPPIA_TEST_CHECK(opt_hyb.drafter.suffix_corpus_path == std::filesystem::path("/tmp/c2.bin"));
+        SEPPIA_TEST_CHECK(opt_hyb.drafter.shortlist_path == std::filesystem::path("/tmp/sl.bin"));
+    }
     for (const auto bad : std::vector<std::initializer_list<const char*>>{
+             {"seppia", "model", "--drafter", "ngram"},
              {"seppia", "model", "--dense", "int8"},
              {"seppia", "model", "--kv", "k8v4"},
              {"seppia", "model", "--quant", "bad=fp8"},

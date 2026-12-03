@@ -334,6 +334,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.flag("--spec", "shorthand for --drafter dspark", &f.spec);
     ap.exclusive({"--drafter", "--spec"}, false);
     ap.option("--drafter-path", "PATH", "explicit drafter weights path", &f.drafter_path);
+    ap.option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
+              &f.draft_shortlist);
+    ap.option("--suffix-corpus", "PATH", "read-only mmap Tier-2 suffix corpus cache (.bin)",
+              &f.suffix_corpus);
     ap.option("--min-confidence", "F", "minimum draft token probability threshold [0, 1]", &f.min_confidence);
     ap.flag("--embed-host", "keep BF16 embedding table in pinned host memory", &f.embed_host);
     ap.flag("--no-embed-host", "keep BF16 embedding table in VRAM", &f.no_embed_host);
@@ -401,6 +405,8 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
         opt.overrides.drafter = draft::Kind::dspark;
     }
     if (ap.given("--drafter-path")) opt.drafter.weights_path = f.drafter_path;
+    if (ap.given("--draft-shortlist")) opt.drafter.shortlist_path = f.draft_shortlist;
+    if (ap.given("--suffix-corpus")) opt.drafter.suffix_corpus_path = f.suffix_corpus;
     if (ap.given("--min-confidence")) opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
     if (f.embed_host) opt.overrides.is_embed_host = true;
     if (f.no_embed_host) opt.overrides.is_embed_host = false;

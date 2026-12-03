@@ -93,6 +93,8 @@ struct EngineFlags {
     std::string drafter;
     bool spec = false;
     std::string drafter_path;
+    std::string draft_shortlist;
+    std::string suffix_corpus;
     double min_confidence = 0.8;
     bool embed_host = false;
     bool no_embed_host = false;

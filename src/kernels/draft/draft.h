@@ -97,31 +97,11 @@ struct Int4Matrix {
     int cols = 0;
 };
 
-inline constexpr int k_gpu_suffix_cap = 65536;
-inline constexpr int k_gpu_suffix_buckets = 32768;
-
-struct SuffixCandidate {
+struct SuffixGraft {
     int32_t tokens[k_gamma] = {};
     int32_t count = 0;
     int32_t match_len = 0;
-    int32_t allow_upgrade = 0;
-};
-
-struct GpuSuffixSlot {
-    unsigned long long entry[2] = {0ull, 0ull};
-};
-
-struct GpuSuffixState {
-    int32_t* hist = nullptr;
-    GpuSuffixSlot* tab4 = nullptr;
-    GpuSuffixSlot* tab3 = nullptr;
-    int32_t* meta = nullptr;
-};
-
-struct SmallTokens {
-    int32_t tokens[k_block_tokens] = {};
-    int32_t count = 0;
-    int32_t start_pos = 0;
+    int32_t strong_upgrade = 0;
 };
 
 inline constexpr std::size_t k_tree_ws_bytes = 4096;
@@ -155,10 +135,134 @@ static_assert(std::is_trivially_copyable_v<RoundInputs>);
 static_assert(std::is_trivially_copyable_v<CtxLayers>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
 static_assert(std::is_trivially_copyable_v<Int4Matrix>);
-static_assert(std::is_trivially_copyable_v<SuffixCandidate>);
-static_assert(std::is_trivially_copyable_v<GpuSuffixSlot>);
-static_assert(std::is_trivially_copyable_v<GpuSuffixState>);
-static_assert(std::is_trivially_copyable_v<SmallTokens>);
+static_assert(std::is_trivially_copyable_v<SuffixGraft>);
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline bool graft_suffix_plan(TreeProposal& tp, const SuffixGraft& sg,
+                              int32_t* d_chain) noexcept {
+    if (sg.count <= 0 || sg.match_len < 3) return false;
+    const int avail = sg.count < k_gamma ? sg.count : k_gamma;
+    const int orig_m = tp.selected_m;
+    const bool strong = sg.strong_upgrade != 0;
+
+    bool is_lin = true;
+    for (int i = 1; i < k_block_tokens; ++i) {
+        if (tp.parent[i] != i - 1) is_lin = false;
+    }
+    if (!is_lin && !strong) return false;
+
+    int d_len = 0;
+    int cur = 0;
+    while (d_len < k_gamma) {
+        int child = -1;
+        for (int j = cur + 1; j < k_block_tokens; ++j) {
+            if (tp.parent[j] == cur) {
+                child = j;
+                break;
+            }
+        }
+        if (child < 0) break;
+        d_chain[d_len++] = tp.tokens[child];
+        cur = child;
+    }
+
+    int target_m = orig_m;
+    if (strong) {
+        if (avail >= 4) target_m = 8;
+        else if (avail >= 2 && target_m < 4) target_m = 4;
+    }
+
+    int g = 0;
+    while (g < avail && g < d_len && d_chain[g] == sg.tokens[g]) ++g;
+
+    if (g == avail || g >= target_m - 1) {
+        if (target_m > orig_m && is_lin) {
+            tp.selected_m = target_m;
+            tp.is_tree = 0;
+            return true;
+        }
+        return false;
+    }
+
+    if (!strong || target_m < 4) return false;
+
+    const int free_slots = (target_m - 1) - g;
+    if (g >= d_len) {
+        const int s_keep = (avail - g) < free_slots ? (avail - g) : free_slots;
+        if (s_keep <= 0) return false;
+        tp.mask[0] = 1u;
+        tp.pos_delta[0] = 0;
+        tp.parent[0] = -1;
+        tp.reach_prob[0] = 1.0f;
+        int idx = 1;
+        for (int k = 0; k < g; ++k, ++idx) {
+            tp.tokens[idx] = d_chain[k];
+            tp.parent[idx] = static_cast<int8_t>(idx - 1);
+            tp.pos_delta[idx] = static_cast<int8_t>(k + 1);
+            tp.mask[idx] = static_cast<uint8_t>((1u << (idx + 1)) - 1u);
+        }
+        for (int k = 0; k < s_keep; ++k, ++idx) {
+            tp.tokens[idx] = sg.tokens[g + k];
+            tp.parent[idx] = static_cast<int8_t>(idx - 1);
+            tp.pos_delta[idx] = static_cast<int8_t>(g + 1 + k);
+            tp.mask[idx] = static_cast<uint8_t>((1u << (idx + 1)) - 1u);
+            tp.reach_prob[idx] = 0.85f;
+        }
+        for (; idx < k_block_tokens; ++idx) {
+            tp.parent[idx] = static_cast<int8_t>(idx - 1);
+            tp.pos_delta[idx] = static_cast<int8_t>(tp.pos_delta[idx - 1] + 1);
+            tp.mask[idx] = static_cast<uint8_t>(tp.mask[idx - 1] | (1u << idx));
+        }
+        tp.selected_m = target_m;
+        tp.is_tree = 0;
+        return true;
+    }
+
+    if (free_slots < 2) return false;
+
+    const int cap = (orig_m <= 2) ? 1 : ((orig_m <= 4) ? (3 - g) : (4 - g));
+    int d_want = cap > 1 ? cap : 1;
+    if (d_want > d_len - g) d_want = d_len - g;
+    if (d_want < 1) d_want = 1;
+    if (d_want >= free_slots) d_want = free_slots - 1;
+
+    int s_keep = avail - g;
+    if (s_keep > free_slots - d_want) s_keep = free_slots - d_want;
+    if (s_keep <= 0) return false;
+    int d_keep = free_slots - s_keep;
+    if (d_keep > d_len - g) d_keep = d_len - g;
+
+    tp.mask[0] = 1u;
+    tp.pos_delta[0] = 0;
+    tp.parent[0] = -1;
+    tp.reach_prob[0] = 1.0f;
+
+    int idx = 1;
+    for (int k = 0; k < g + d_keep; ++k, ++idx) {
+        tp.tokens[idx] = d_chain[k];
+        tp.parent[idx] = static_cast<int8_t>(idx - 1);
+        tp.pos_delta[idx] = static_cast<int8_t>(k + 1);
+        tp.mask[idx] = static_cast<uint8_t>((1u << (idx + 1)) - 1u);
+    }
+    for (int k = 0; k < s_keep; ++k, ++idx) {
+        const int par = (k == 0) ? g : (idx - 1);
+        tp.tokens[idx] = sg.tokens[g + k];
+        tp.parent[idx] = static_cast<int8_t>(par);
+        tp.pos_delta[idx] = static_cast<int8_t>(g + 1 + k);
+        tp.mask[idx] = static_cast<uint8_t>(tp.mask[par] | (1u << idx));
+        tp.reach_prob[idx] = 0.85f;
+    }
+    for (; idx < k_block_tokens; ++idx) {
+        tp.parent[idx] = static_cast<int8_t>(idx - 1);
+        tp.pos_delta[idx] = static_cast<int8_t>(tp.pos_delta[idx - 1] + 1);
+        tp.mask[idx] = static_cast<uint8_t>(tp.mask[idx - 1] | (1u << idx));
+    }
+    tp.selected_m = target_m;
+    tp.is_tree = 1;
+    return true;
+}
 
 constexpr int attention_tiles_per_chunk(int num_keys) noexcept {
     if (num_keys <= 0) return k_attn_min_tiles;
@@ -337,13 +441,8 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    float min_confidence = -1.0f, TreeProposal* tree_out = nullptr,
                    void* tree_ws = nullptr);
 
-void suffix_update_bulk(const GpuSuffixState& st, const int32_t* tokens_dev, int count,
-                        int start_pos, uint32_t gen, bool reset_meta, Stream stream);
-
-void hybrid_merge(const GpuSuffixState& st, const SmallTokens& small, uint32_t gen,
-                  const SuffixCandidate& cand, bool do_merge, const Params* p, int32_t* tokens,
-                  float* confidences, float min_confidence, Stream stream, bool enable_pdl = false,
-                  TreeProposal* tree_prop = nullptr);
+void tree_graft_suffix(TreeProposal* prop, const SuffixGraft& graft, Stream stream,
+                       bool enable_pdl = false);
 
 void tree_verify_select(const TreeProposal* prop, int64_t* token_dev, int32_t* selected_width_dev,
                         int32_t* branch_dev, uint64_t cond_handle, Stream stream);

@@ -1061,6 +1061,28 @@ __global__ void __launch_bounds__(256, 2)
                     p->round_start = p->pos;
                 }
             }
+            if (tree_out != nullptr) {
+                __syncthreads();
+                if (t == 0) {
+                    tree_out->tokens[0] = p->anchor;
+                    tree_out->mask[0] = 1u;
+                    tree_out->pos_delta[0] = 0;
+                    tree_out->parent[0] = -1;
+                    tree_out->reach_prob[0] = 1.0f;
+                    const float th = min_confidence >= 0.0f ? 0.5f : 0.80f;
+                    int lead = 0;
+                    while (lead < k_gamma && confidences[lead] > th) ++lead;
+                    for (int i = 0; i < k_gamma; ++i) {
+                        tree_out->tokens[i + 1] = tokens[i];
+                        tree_out->mask[i + 1] = static_cast<uint8_t>((1u << (i + 2)) - 1u);
+                        tree_out->pos_delta[i + 1] = static_cast<int8_t>(i + 1);
+                        tree_out->parent[i + 1] = static_cast<int8_t>(i);
+                        tree_out->reach_prob[i + 1] = confidences[i];
+                    }
+                    tree_out->selected_m = lead <= 1 ? 2 : (lead <= 3 ? 4 : 8);
+                    tree_out->is_tree = 0;
+                }
+            }
         }
     } else if (static_cast<int>(blockIdx.x) < k_gamma) {
         const int i = static_cast<int>(blockIdx.x);
@@ -1120,335 +1142,19 @@ __global__ void __launch_bounds__(256, 2)
     }
 }
 
-__device__ __forceinline__ uint32_t gpu_mix64_to_bucket(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    x = x ^ (x >> 31);
-    return static_cast<uint32_t>(x) & (k_gpu_suffix_buckets - 1);
-}
-
-__device__ __forceinline__ uint32_t gpu_hash3(int32_t a, int32_t b, int32_t c) {
-    const uint64_t ab =
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
-    return gpu_mix64_to_bucket(ab ^ (static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x9e3779b97f4a7c15ull));
-}
-
-__device__ __forceinline__ uint32_t gpu_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
-    const uint64_t ab =
-        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
-    const uint64_t cd =
-        (static_cast<uint64_t>(static_cast<uint32_t>(c)) << 32) | static_cast<uint32_t>(d);
-    return gpu_mix64_to_bucket(ab ^ (cd * 0xbf58476d1ce4e5b9ull));
-}
-
-__device__ __forceinline__ unsigned long long pack_suffix_entry(uint32_t gen, int32_t pos) {
-    return (static_cast<unsigned long long>(gen) << 32) | static_cast<uint32_t>(pos);
-}
-
-__device__ __forceinline__ void gpu_slot_insert(GpuSuffixSlot& slot, int32_t pos, uint32_t gen) {
-    const unsigned long long packed = pack_suffix_entry(gen, pos);
-    const unsigned long long cur0 = slot.entry[0];
-    if (cur0 == packed) return;
-    if (packed > cur0) {
-        slot.entry[1] = cur0;
-        slot.entry[0] = packed;
-    } else if (packed > slot.entry[1]) {
-        slot.entry[1] = packed;
-    }
-}
-
-__device__ __forceinline__ void gpu_slot_insert_atomic(GpuSuffixSlot& slot, int32_t pos,
-                                                       uint32_t gen) {
-    const unsigned long long packed = pack_suffix_entry(gen, pos);
-    const unsigned long long prev = atomicMax(&slot.entry[0], packed);
-    if (prev > packed) {
-        atomicMax(&slot.entry[1], packed);
-    } else if (prev < packed && static_cast<uint32_t>(prev >> 32) == gen) {
-        atomicMax(&slot.entry[1], prev);
-    }
-}
-
-__device__ __forceinline__ void resolve_suffix_range(const int32_t* meta, int32_t start_pos,
-                                                     bool reset_meta, int32_t& end_pos,
-                                                     int32_t& origin) {
-    end_pos = reset_meta ? start_pos : meta[0];
-    origin = reset_meta ? start_pos : meta[1];
-    if (end_pos <= origin || start_pos < origin || start_pos > end_pos) {
-        origin = start_pos;
-        end_pos = start_pos;
-    } else if (start_pos < end_pos) {
-        end_pos = start_pos;
-    }
-}
-
-template <bool Atomic>
-__device__ __forceinline__ void gpu_index_pos(const GpuSuffixState& st, int32_t pos, int32_t lo,
-                                              uint32_t gen) {
-    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
-    if (pos - 2 < lo) return;
-    const int32_t t0 = st.hist[pos & k_mask];
-    const int32_t t1 = st.hist[(pos - 1) & k_mask];
-    const int32_t t2 = st.hist[(pos - 2) & k_mask];
-    auto insert = [&](GpuSuffixSlot& slot) {
-        if constexpr (Atomic) gpu_slot_insert_atomic(slot, pos, gen);
-        else gpu_slot_insert(slot, pos, gen);
-    };
-    insert(st.tab3[gpu_hash3(t2, t1, t0)]);
-    if (pos - 3 >= lo) {
-        const int32_t t3 = st.hist[(pos - 3) & k_mask];
-        insert(st.tab4[gpu_hash4(t3, t2, t1, t0)]);
-    }
-}
-
-__device__ __forceinline__ void gpu_append_range(const GpuSuffixState& st, const int32_t* src,
-                                                 int count, int start_pos, uint32_t gen,
-                                                 bool reset_meta) {
-    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
-    int32_t end_pos = 0;
-    int32_t origin = 0;
-    resolve_suffix_range(st.meta, start_pos, reset_meta, end_pos, origin);
-    for (int i = 0; i < count; ++i) {
-        const int32_t pos = end_pos;
-        st.hist[pos & k_mask] = src[i];
-        end_pos = pos + 1;
-        const int32_t lo = max(origin, end_pos - k_gpu_suffix_cap);
-        gpu_index_pos<false>(st, pos, lo, gen);
-    }
-    st.meta[0] = end_pos;
-    st.meta[1] = origin;
-}
-
-__global__ void __launch_bounds__(256)
-    suffix_update_bulk_kernel(GpuSuffixState st, const int32_t* __restrict__ tokens_dev, int count,
-                              int start_pos, uint32_t gen, bool reset_meta) {
-    __shared__ int32_t sh_base;
-    __shared__ int32_t sh_origin;
-    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
-    const int tid = threadIdx.x;
-    if (tid == 0) {
-        int32_t end_pos = 0;
-        int32_t origin = 0;
-        resolve_suffix_range(st.meta, start_pos, reset_meta, end_pos, origin);
-        sh_base = end_pos;
-        sh_origin = origin;
-        st.meta[0] = end_pos + count;
-        st.meta[1] = origin;
-    }
-    __syncthreads();
-    const int32_t base = sh_base;
-    const int32_t lo = max(sh_origin, base + count - k_gpu_suffix_cap);
-    for (int i = tid; i < count; i += 256) {
-        st.hist[(base + i) & k_mask] = tokens_dev[i];
-    }
-    __syncthreads();
-    for (int i = tid; i < count; i += 256) gpu_index_pos<true>(st, base + i, lo, gen);
-}
-
-__device__ __forceinline__ int gpu_probe_chain(const GpuSuffixState& st, uint32_t gen,
-                                               int32_t end_pos, int32_t lo, const int32_t* ctx,
-                                               int ctx_len, int max_avail, int32_t* out_toks,
-                                               int& out_ml) {
-    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
-    out_ml = 0;
-    if (ctx_len < 3 || end_pos - lo < 4) return 0;
-    const int32_t w3 = ctx[ctx_len - 1];
-    const int32_t w2 = ctx[ctx_len - 2];
-    const int32_t w1 = ctx[ctx_len - 3];
-    const int32_t w0 = ctx_len >= 4 ? ctx[ctx_len - 4] : -1;
-
-    int best_ml = 0;
-    int32_t best_p = -1;
-    auto check_slot = [&](const GpuSuffixSlot& sl) {
-#pragma unroll
-        for (int s = 0; s < 2; ++s) {
-            const unsigned long long e = sl.entry[s];
-            if (static_cast<uint32_t>(e >> 32) != gen) continue;
-            const int32_t p = static_cast<int32_t>(static_cast<uint32_t>(e));
-            if (p < lo + 2 || p >= end_pos - 1) continue;
-            if (st.hist[p & k_mask] != w3 || st.hist[(p - 1) & k_mask] != w2 ||
-                st.hist[(p - 2) & k_mask] != w1) {
-                continue;
-            }
-            int ml = 3;
-            while (ml < ctx_len && p - ml >= lo &&
-                   st.hist[(p - ml) & k_mask] == ctx[ctx_len - 1 - ml]) {
-                ++ml;
-            }
-            if (ml > best_ml || (ml == best_ml && p > best_p)) {
-                best_ml = ml;
-                best_p = p;
-            }
-        }
-    };
-
-    if (w0 >= 0) check_slot(st.tab4[gpu_hash4(w0, w1, w2, w3)]);
-    check_slot(st.tab3[gpu_hash3(w1, w2, w3)]);
-    if (best_ml < 3 || best_p < 0) return 0;
-
-    const int avail = min(max_avail, end_pos - 1 - best_p);
-    for (int j = 0; j < avail; ++j) {
-        out_toks[j] = st.hist[(best_p + 1 + j) & k_mask];
-    }
-    out_ml = best_ml;
-    return avail;
-}
-
-__device__ __forceinline__ bool apply_match_at(int k, int ml, int avail, bool verified,
-                                               const int32_t* s_ptr, int nn_free_end, float hi_th,
-                                               bool binary_conf, int32_t* dt, float* dc,
-                                               bool& changed) {
-    if (avail <= 0) return false;
-    int agree = 0;
-    while (agree < avail && dt[k + agree] == s_ptr[agree]) ++agree;
-    const int eff_ml = ml + agree;
-    if (ml >= 3 && eff_ml >= 4 && (ml >= 4 || verified)) {
-        for (int j = 0; j < agree; ++j) {
-            if (ml + j + 1 >= 4 && dc[k + j] <= hi_th) {
-                dc[k + j] = 1.0f;
-                changed = true;
-            }
-        }
-    }
-    if (agree >= avail) return false;
-
-    const int pos_d = k + agree;
-    const float p_div = dc[pos_d];
-    const bool nn_high = p_div > hi_th;
-    auto overwrite = [&](int end, bool set_conf) {
-        for (int i = pos_d; i < end; ++i) {
-            dt[i] = s_ptr[i - k];
-            if (set_conf) dc[i] = 1.0f;
-        }
-        if (set_conf) {
-            for (int i = end; i < k_gamma; ++i) dc[i] = 0.0f;
-        }
-        changed = true;
-        return true;
-    };
-    if (eff_ml >= 5 && (ml >= 4 || agree >= 2) &&
-        (binary_conf ? !nn_high : (p_div < (ml >= 4 ? 0.88f : 0.80f)))) {
-        return overwrite(min(k_gamma, k + avail), true);
-    }
-    if (eff_ml == 4 && !nn_high) {
-        if (ml >= 4 || verified) {
-            const int end = min(max(nn_free_end, 3), k + avail);
-            if (end > pos_d) return overwrite(end, true);
-        } else if (pos_d < nn_free_end) {
-            return overwrite(min(nn_free_end, k + avail), false);
-        }
-    }
-    if (eff_ml == 3 && ml == 3 && pos_d < nn_free_end && !binary_conf && p_div < 0.50f) {
-        return overwrite(min(nn_free_end, k + avail), false);
-    }
-    return false;
-}
-
 __global__ void __launch_bounds__(32)
-    hybrid_merge_kernel(GpuSuffixState st, SmallTokens small, uint32_t gen, SuffixCandidate cand,
-                        bool do_merge, const Params* p, int32_t* tokens, float* confidences,
-                        float min_confidence, TreeProposal* tree_prop) {
-    __shared__ int32_t sh_small[k_block_tokens];
-    __shared__ int32_t sh_cand[k_gamma];
-    __shared__ int32_t dt[k_gamma];
-    __shared__ float dc[k_gamma];
-    __shared__ int32_t ctx[16];
-    __shared__ int32_t probe_toks[k_gamma];
+    tree_graft_suffix_kernel(TreeProposal* __restrict__ prop, SuffixGraft graft) {
     __shared__ TreeProposal sh_tp;
+    __shared__ SuffixGraft sh_sg;
+    __shared__ int32_t sh_dchain[k_gamma];
 
     pdl_trigger();
     pdl_wait();
     if (threadIdx.x != 0) return;
-
-    if (small.count > 0) {
-#pragma unroll
-        for (int i = 0; i < k_block_tokens; ++i) sh_small[i] = small.tokens[i];
-        gpu_append_range(st, sh_small, min(small.count, k_block_tokens), small.start_pos, gen,
-                         false);
-    }
-
-    if (!do_merge || p->temperature > 0.0f) return;
-
-    for (int i = 0; i < k_gamma; ++i) {
-        dt[i] = tokens[i];
-        dc[i] = confidences[i];
-    }
-    const bool binary_conf = min_confidence >= 0.0f;
-    const float hi_th = binary_conf ? 0.5f : 0.8f;
-
-    int nn_lead = 0;
-    while (nn_lead < k_gamma && dc[nn_lead] > hi_th) ++nn_lead;
-    const int nn_free_end = nn_lead <= 1 ? 1 : (nn_lead <= 3 ? 3 : k_gamma);
-
-#pragma unroll
-    for (int i = 0; i < k_gamma; ++i) sh_cand[i] = cand.tokens[i];
-
-    constexpr int32_t k_mask = k_gpu_suffix_cap - 1;
-    const int32_t end_pos = st.meta[0];
-    const int32_t lo = max(st.meta[1], end_pos - k_gpu_suffix_cap);
-    const int init_ctx = min(8, end_pos - lo);
-    for (int i = 0; i < init_ctx; ++i) {
-        ctx[i] = st.hist[(end_pos - init_ctx + i) & k_mask];
-    }
-    int ctx_len = init_ctx;
-
-    const bool verified = cand.allow_upgrade != 0;
-    bool changed = false;
-    for (int k = 0; k < k_gamma; ++k) {
-        int ml = 0;
-        int avail = 0;
-        const int32_t* s_ptr = probe_toks;
-        if (k == 0 && cand.count > 0) {
-            ml = cand.match_len;
-            avail = min(cand.count, k_gamma);
-            s_ptr = sh_cand;
-        } else if (k > 0) {
-            avail = gpu_probe_chain(st, gen, end_pos, lo, ctx, ctx_len, k_gamma - k, probe_toks, ml);
-        }
-        if (apply_match_at(k, ml, avail, verified, s_ptr, nn_free_end, hi_th, binary_conf, dt, dc,
-                           changed)) {
-            break;
-        }
-        if (dc[k] <= hi_th) break;
-        if (ctx_len < 15) {
-            ctx[ctx_len++] = dt[k];
-        } else {
-            for (int i = 0; i < 14; ++i) ctx[i] = ctx[i + 1];
-            ctx[14] = dt[k];
-        }
-    }
-
-    const bool suffix_changed = changed;
-    if (!changed && !binary_conf && should_prune_lead(nn_lead, dc)) {
-        dc[nn_lead - 1] = 0.0f;
-        changed = true;
-    }
-
-    if (changed) {
-        for (int i = 0; i < k_gamma; ++i) {
-            tokens[i] = dt[i];
-            confidences[i] = dc[i];
-        }
-    }
-
-    if (tree_prop != nullptr && suffix_changed) {
-        sh_tp.tokens[0] = p->anchor;
-        sh_tp.mask[0] = 1u;
-        sh_tp.pos_delta[0] = 0;
-        sh_tp.parent[0] = -1;
-        sh_tp.reach_prob[0] = 1.0f;
-        int lead = 0;
-        while (lead < k_gamma && dc[lead] > hi_th) ++lead;
-        for (int i = 0; i < k_gamma; ++i) {
-            sh_tp.tokens[i + 1] = dt[i];
-            sh_tp.mask[i + 1] = static_cast<uint8_t>((1u << (i + 2)) - 1u);
-            sh_tp.pos_delta[i + 1] = static_cast<int8_t>(i + 1);
-            sh_tp.parent[i + 1] = static_cast<int8_t>(i);
-            sh_tp.reach_prob[i + 1] = dc[i];
-        }
-        sh_tp.selected_m = lead <= 1 ? 2 : (lead <= 3 ? 4 : 8);
-        sh_tp.is_tree = 0;
-        *tree_prop = sh_tp;
+    sh_tp = *prop;
+    sh_sg = graft;
+    if (graft_suffix_plan(sh_tp, sh_sg, sh_dchain)) {
+        *prop = sh_tp;
     }
 }
 
@@ -1695,28 +1401,11 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
     });
 }
 
-void suffix_update_bulk(const GpuSuffixState& st, const int32_t* tokens_dev, int count,
-                        int start_pos, uint32_t gen, bool reset_meta, Stream stream) {
-    if (count <= 0) return;
-    SEPPIA_CHECK(st.hist != nullptr && st.tab4 != nullptr && st.tab3 != nullptr &&
-                     st.meta != nullptr && tokens_dev != nullptr,
-                 "draft::suffix_update_bulk: null pointer");
-    suffix_update_bulk_kernel<<<1, 256, 0, stream>>>(st, tokens_dev, count, start_pos, gen,
-                                                    reset_meta);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void hybrid_merge(const GpuSuffixState& st, const SmallTokens& small, uint32_t gen,
-                  const SuffixCandidate& cand, bool do_merge, const Params* p, int32_t* tokens,
-                  float* confidences, float min_confidence, Stream stream, bool enable_pdl,
-                  TreeProposal* tree_prop) {
-    if (small.count <= 0 && !do_merge) return;
-    SEPPIA_CHECK(st.hist != nullptr && st.tab4 != nullptr && st.tab3 != nullptr &&
-                     st.meta != nullptr && p != nullptr && tokens != nullptr &&
-                     confidences != nullptr,
-                 "draft::hybrid_merge: null pointer");
-    launch_pdl(hybrid_merge_kernel, dim3(1), dim3(32), stream, enable_pdl, st, small, gen, cand,
-               do_merge, p, tokens, confidences, min_confidence, tree_prop);
+void tree_graft_suffix(TreeProposal* prop, const SuffixGraft& graft, Stream stream,
+                       bool enable_pdl) {
+    if (graft.count <= 0 || graft.match_len < 3) return;
+    SEPPIA_CHECK(prop != nullptr, "draft::tree_graft_suffix: null proposal");
+    launch_pdl(tree_graft_suffix_kernel, dim3(1), dim3(32), stream, enable_pdl, prop, graft);
 }
 
 void tree_verify_select(const TreeProposal* prop, int64_t* token_dev, int32_t* selected_width_dev,

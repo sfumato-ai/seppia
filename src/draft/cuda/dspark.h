@@ -20,20 +20,31 @@
 
 namespace seppia::draft {
 
-class Dspark final : public Drafter {
+class DeviceDrafter : public Drafter {
   public:
+    virtual const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept = 0;
+    virtual bool tree_enabled_at(int pos) const noexcept = 0;
+    virtual bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept = 0;
+    virtual void bind_round(const kernels::draft::RoundInputs& in, Stream stream) = 0;
+    virtual Proposal advance_device(int round_start_pos, Stream stream) = 0;
+    virtual void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
+                                   Stream stream) = 0;
+};
+
+class Dspark final : public DeviceDrafter {
+  public:
+    static constexpr int k_hidden = arch::k_hidden;
     static constexpr int k_block = kernels::draft::k_block_tokens;
     static constexpr int k_gamma = kernels::draft::k_gamma;
     static constexpr int k_draft_ctx = 65536;
     static constexpr int k_shortlist_rows = 24576;
     static constexpr int k_context_rows = 5120;
     static constexpr int k_logits_stride_elems = arch::k_vocab_padded;
-    static constexpr int k_suffix_buckets = 131072;
-    static constexpr int k_suffix_hist_cap = 524288;
+    static constexpr int k_tree_min_pos = 16384;
 
     Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
            const std::filesystem::path& model_path, const SharedWeights& shared_weights,
-           int max_ctx_tokens, Stream stream);
+           int max_ctx_tokens, Stream stream, bool emit_linear_tree = false);
     ~Dspark() noexcept override;
 
     Dspark(const Dspark&) = delete;
@@ -64,13 +75,16 @@ class Dspark final : public Drafter {
     std::span<const int32_t> context_tokens() const noexcept override;
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
-    static constexpr int k_tree_min_pos = 16384;
-    const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept { return tree_prop_; }
-    bool tree_enabled_at(int pos) const noexcept { return tree_opt_in_ || pos >= k_tree_min_pos; }
-    bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept;
-    void bind_round(const kernels::draft::RoundInputs& in, Stream stream);
-    Proposal advance_device(int round_start_pos, Stream stream);
-    void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream);
+    const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept override { return tree_prop_; }
+    bool tree_enabled_at(int pos) const noexcept override { return tree_opt_in_ || pos >= k_tree_min_pos; }
+    bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept override;
+    void bind_round(const kernels::draft::RoundInputs& in, Stream stream) override;
+    Proposal advance_device(int round_start_pos, Stream stream) override;
+    void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) override;
+
+    kernels::draft::TreeProposal* mutable_tree_proposal_dev() noexcept { return tree_prop_; }
+    int length() const noexcept { return length_; }
+    bool pdl_enabled() const noexcept { return enable_pdl_; }
 
   private:
     struct Layer {
@@ -95,7 +109,8 @@ class Dspark final : public Drafter {
     };
 
     void load_weights(const std::filesystem::path& weights_file, Stream stream);
-    void init_scratch_and_shortlist(Stream stream);
+    void init_scratch_and_shortlist(const std::optional<std::filesystem::path>& shortlist_path,
+                                    Stream stream);
     void capture_graphs(Stream stream);
     void ensure_seed(uint64_t seed, Stream stream);
     void commit_taps(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
@@ -115,24 +130,15 @@ class Dspark final : public Drafter {
     std::size_t checkpoint_total_bytes() const noexcept;
     void transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream);
     Proposal make_proposal() const noexcept;
-    void bump_suffix_gen() noexcept;
     float effective_min_confidence() const noexcept;
-    void suffix_reset() noexcept;
-    void suffix_index_at(int idx) noexcept;
-    void suffix_rebuild_index() noexcept;
-    void suffix_append(int start_pos, std::span<const int32_t> tokens);
-    void suffix_upload_bulk(int start_pos, std::span<const int32_t> tokens, bool reset_meta,
-                            Stream stream);
-    kernels::draft::SuffixCandidate suffix_lookup() const noexcept;
-    void sync_and_merge_suffix(int start_pos, std::span<const int32_t> tokens, bool do_merge,
-                               Stream stream);
 
     gpu::Facts facts_{};
     gpu::Paths paths_{};
+    bool use_cuda_graphs_ = false;
     bool enable_pdl_ = false;
-    bool use_cuda_graphs_ = true;
     bool compact_vram_ = false;
     bool use_int4_ = false;
+    bool emit_linear_tree_ = false;
     int markov_grid_ctas_ = 0;
     int ctx_ = 0;
     int vocab_ = 0;
@@ -226,26 +232,6 @@ class Dspark final : public Drafter {
     int checkpoint_length_ = 0;
     bool has_checkpoint_ = false;
     bool checkpoint_clobbered_ = false;
-
-    struct SuffixSlot {
-        int32_t pos[4] = {-1, -1, -1, -1};
-        uint32_t gen[4] = {0, 0, 0, 0};
-    };
-
-    std::vector<int32_t> suffix_hist_;
-    std::vector<int32_t> checkpoint_suffix_hist_;
-    std::vector<SuffixSlot> suffix_tab4_;
-    std::vector<SuffixSlot> suffix_tab3_;
-    std::vector<SuffixSlot> suffix_tab2_;
-    uint32_t suffix_gen_ = 1;
-    int suffix_origin_pos_ = 0;
-    float last_temperature_ = 0.0f;
-    kernels::draft::SuffixCandidate last_suffix_cand_{};
-    bool has_last_suffix_ = false;
-    float suffix_ema_ = 0.5f;
-    int suffix_streak_ = 0;
-    kernels::draft::GpuSuffixState gpu_suffix_{};
-    int32_t* suffix_stage_dev_ = nullptr;
 
     float min_confidence_ = 0.8f;
     kernels::draft::RoundInputs round_{};
