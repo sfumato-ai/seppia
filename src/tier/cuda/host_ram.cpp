@@ -84,7 +84,7 @@ class HostRam final : public Store {
         std::lock_guard lock(mu_);
 
         std::vector<SlabEvicted> evicted;
-        auto alloc = slab_.alloc(std::move(entry), total_bytes, &evicted);
+        auto alloc = slab_.alloc(entry, total_bytes, &evicted);
         if (!alloc) {
             if (spill_tier_) {
                 if (auto disk_id = spill_tier_->park(std::move(entry), src, stream)) {
@@ -136,7 +136,7 @@ class HostRam final : public Store {
     std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
         std::lock_guard lock(mu_);
         std::vector<SlabEvicted> evicted;
-        auto alloc = slab_.alloc(std::move(entry), blob.size(), &evicted);
+        auto alloc = slab_.alloc(entry, blob.size(), &evicted);
         if (!alloc) {
             if (spill_tier_) {
                 if (auto disk_id = spill_tier_->park_bytes(std::move(entry), blob)) {

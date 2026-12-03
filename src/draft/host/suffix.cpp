@@ -35,17 +35,6 @@ SuffixMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
     out.match_len = best_ml;
     out.from_corpus = from_corpus;
 
-    if (n_ties == 1) {
-        const std::size_t base = ties[0] + 1;
-        for (int k = 0; k < cap && base + static_cast<std::size_t>(k) < limit_n; ++k) {
-            const int32_t tok = toks[base + static_cast<std::size_t>(k)];
-            if (tok < 0) break;
-            out.tokens[k] = tok;
-            out.count = k + 1;
-        }
-        return out;
-    }
-
     std::array<std::size_t, k_max_ties> active = ties;
     int n_active = n_ties;
     for (int k = 0; k < cap && n_active > 0; ++k) {
@@ -161,7 +150,9 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
                                  std::to_string(hdr.version));
     }
     if (hdr.num_entries > hdr.num_tokens || hdr.tokens_offset < sizeof(SuffixCorpusHeader) ||
+        hdr.sa_offset < sizeof(SuffixCorpusHeader) ||
         (hdr.tokens_offset % sizeof(int32_t)) != 0 || (hdr.sa_offset % sizeof(uint32_t)) != 0 ||
+        hdr.max_depth < 3 || hdr.max_depth > static_cast<uint32_t>(k_suffix_max_match) ||
         hdr.num_tokens > (std::size_t{1} << 31)) {
         throw std::runtime_error(path.string() + ": corrupt suffix corpus header");
     }
@@ -170,6 +161,11 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     if (hdr.tokens_offset > mf.size() || tok_bytes > mf.size() - hdr.tokens_offset ||
         hdr.sa_offset > mf.size() || sa_bytes > mf.size() - hdr.sa_offset) {
         throw std::runtime_error(path.string() + ": truncated suffix corpus payload");
+    }
+    const uint64_t tokens_end = hdr.tokens_offset + tok_bytes;
+    const uint64_t sa_end = hdr.sa_offset + sa_bytes;
+    if (!(tokens_end <= hdr.sa_offset || sa_end <= hdr.tokens_offset)) {
+        throw std::runtime_error(path.string() + ": overlapping suffix corpus payload");
     }
     const auto* toks = reinterpret_cast<const int32_t*>(mf.data() + hdr.tokens_offset);
     const auto* sa = reinterpret_cast<const uint32_t*>(mf.data() + hdr.sa_offset);
@@ -349,7 +345,9 @@ SuffixMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx, int max_toke
     int n_ties = 0;
     auto try_add = [&](uint64_t idx) noexcept -> bool {
         const uint32_t p = corpus_sa_[idx];
-        if (p + 1 >= corpus_tokens_n_ || corpus_tokens_[p + 1] < 0) return true;
+        if (static_cast<uint64_t>(p) + 1 >= corpus_tokens_n_ || corpus_tokens_[p + 1] < 0) {
+            return true;
+        }
         if (rev_match_len(corpus_tokens_, p, ctx, k_suffix_max_match) < best_ml) return false;
         if (n_ties < k_max_ties) ties[static_cast<std::size_t>(n_ties++)] = p;
         return n_ties < k_max_ties;
@@ -367,12 +365,7 @@ SuffixMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx, int max_toke
 }
 
 SuffixMatch SuffixIndex::lookup(int max_tokens) const noexcept {
-    const std::span<const int32_t> ctx(hist_.data(), hist_.size());
-    const SuffixMatch m1 = lookup_tier1(ctx, max_tokens);
-    if (corpus_entries_ == 0) return m1;
-    const SuffixMatch m2 = lookup_tier2(ctx, max_tokens);
-    if (m2.count > 0 && (m1.count == 0 || m2.match_len >= m1.match_len + 2)) return m2;
-    return m1;
+    return lookup(std::span<const int32_t>(hist_.data(), hist_.size()), max_tokens);
 }
 
 SuffixMatch SuffixIndex::lookup(std::span<const int32_t> context, int max_tokens) const noexcept {

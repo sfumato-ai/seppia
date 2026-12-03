@@ -759,6 +759,11 @@ void StreamParser::push_think_tagged(std::string_view text, std::vector<Delta>& 
           push_text(rem.substr(0, hit), out);
         }
       }
+      if (stopped_by_string_) break;
+      if (!in_think_tag_ && !hold_.empty()) {
+        emit_content(hold_, out);
+        hold_.clear();
+      }
       in_think_tag_ = !in_think_tag_;
       pos += hit + target.size();
       continue;

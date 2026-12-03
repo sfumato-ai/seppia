@@ -189,7 +189,7 @@ class Scanner {
 
   Json scan_once(std::ptrdiff_t idx, std::ptrdiff_t& next_idx, int depth) {
     if (depth > k_max_json_depth) {
-      throw std::runtime_error("maximum recursion depth exceeded while decoding a JSON document");
+      throw JsonDecodeError("maximum recursion depth exceeded while decoding a JSON document");
     }
     if (idx >= len_) expecting_value(idx);
     switch (at(idx)) {

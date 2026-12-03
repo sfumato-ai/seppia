@@ -126,6 +126,7 @@ class SuffixDrafter final : public Drafter {
         (void)ctx_tokens;
         last_stream_ = stream;
         suffix_.reset();
+        suffix_.save_checkpoint();
     }
 
   private:
@@ -211,6 +212,7 @@ class HybridDrafter final : public DeviceDrafter {
     void reset(Stream stream) override {
         dspark_.reset(stream);
         suffix_.reset();
+        last_grafted_ = false;
     }
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -244,6 +246,7 @@ class HybridDrafter final : public DeviceDrafter {
     void finish_round(std::span<const int32_t> accepted_tokens, const int32_t* accepted_tokens_dev,
                       const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                       Stream stream) override {
+        last_grafted_ = false;
         if (!accepted_tokens.empty()) suffix_.append(first_accepted_pos, accepted_tokens);
         dspark_.finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
                              first_accepted_pos, stream);
@@ -257,6 +260,7 @@ class HybridDrafter final : public DeviceDrafter {
     void restore_checkpoint(Stream stream) override {
         dspark_.restore_checkpoint(stream);
         suffix_.restore_checkpoint();
+        last_grafted_ = false;
     }
 
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override {
@@ -272,14 +276,15 @@ class HybridDrafter final : public DeviceDrafter {
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
         dspark_.adopt_checkpoint(ctx_tokens, stream);
         suffix_.reset();
+        suffix_.save_checkpoint();
+        last_grafted_ = false;
     }
 
     const kd::TreeProposal* tree_proposal_dev() const noexcept override {
         return dspark_.tree_proposal_dev();
     }
     bool tree_enabled_at(int pos) const noexcept override {
-        (void)pos;
-        return true;
+        return last_grafted_ || dspark_.tree_enabled_at(pos);
     }
     bool has_round_binding(const kd::RoundInputs& in) const noexcept override {
         return dspark_.has_round_binding(in);
@@ -294,6 +299,7 @@ class HybridDrafter final : public DeviceDrafter {
                            Stream stream) override {
         const int first_pos = dspark_.length() + 1;
         dspark_.finish_overlapped(tokens, committed_rows, stream);
+        last_grafted_ = false;
         if (!tokens.empty()) {
             suffix_.append(first_pos, tokens);
             if (static_cast<int>(tokens.size()) == committed_rows) maybe_graft(stream);
@@ -302,18 +308,18 @@ class HybridDrafter final : public DeviceDrafter {
 
   private:
     void maybe_graft(Stream stream) {
+        last_grafted_ = false;
         if (last_temperature_ > 0.0f) return;
         const SuffixMatch m = suffix_.lookup(dspark_.max_tokens());
-        if (m.count <= 0 || m.match_len < 3) return;
-
         const bool strong = m.from_corpus ? (m.match_len >= 8) : (m.match_len >= 7);
-        if (!strong) return;
+        if (m.count <= 0 || !strong) return;
 
         kd::SuffixGraft sg{};
         sg.count = std::min(m.count, kd::k_gamma);
         sg.match_len = m.match_len;
-        sg.strong_upgrade = strong ? 1 : 0;
+        sg.strong_upgrade = 1;
         for (int i = 0; i < sg.count; ++i) sg.tokens[i] = m.tokens[i];
+        last_grafted_ = true;
         kd::tree_graft_suffix(dspark_.mutable_tree_proposal_dev(), sg, stream,
                               dspark_.pdl_enabled());
     }
@@ -322,6 +328,7 @@ class HybridDrafter final : public DeviceDrafter {
     SuffixIndex suffix_;
     uint64_t fingerprint_hash_ = 0;
     float last_temperature_ = 0.0f;
+    bool last_grafted_ = false;
 };
 
 }  // namespace

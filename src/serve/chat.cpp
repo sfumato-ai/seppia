@@ -169,7 +169,9 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
     : engine_(engine),
       fmt_(fmt),
       model_id_(options.model_id.empty() ? std::string(engine.model_id()) : std::move(options.model_id)),
-      max_model_len_(options.max_model_len > 0 ? options.max_model_len : engine.max_ctx_tokens()),
+      max_model_len_(options.max_model_len > 0
+                         ? std::min(options.max_model_len, engine.max_ctx_tokens())
+                         : engine.max_ctx_tokens()),
       sampling_defaults_(options.sampling),
       image_options_([&] {
           ImageOptions img = options.images;
@@ -236,9 +238,18 @@ void ChatService::handle_completions(const httplib::Request& req, httplib::Respo
     } catch (const text::ChatError& e) {
         send_error(res, 400, e.what(), e.param);
         return;
+    } catch (const std::exception& e) {
+        log::error(std::string("completions error: ") + e.what());
+        send_error(res, 500, std::string("internal error: ") + e.what());
+        return;
     }
 
-    complete(req, res, std::move(parsed));
+    try {
+        complete(req, res, std::move(parsed));
+    } catch (const std::exception& e) {
+        log::error(std::string("completions error: ") + e.what());
+        send_error(res, 500, std::string("internal error: ") + e.what());
+    }
 }
 
 void ChatService::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request) {
@@ -284,49 +295,61 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     res.set_chunked_content_provider(
         "text/event-stream",
         [this, state](std::size_t, httplib::DataSink& sink) -> bool {
-            if (state->started.exchange(true, std::memory_order_acq_rel)) {
+            try {
+                if (state->started.exchange(true, std::memory_order_acq_rel)) {
+                    sink.done();
+                    return true;
+                }
+                Exchange& ex = *state->x;
+                SseTransport transport(sink, state->cancelled);
+                try {
+                    transport.write(sse_frame(dump(chunk_json(
+                        ex.job->id, ex.created, model_id_, Json{{"role", "assistant"}, {"content", ""}},
+                        std::nullopt, ex.include_usage))));
+                    pump(ex, [&] { return transport.poll(); },
+                         [&](std::vector<text::Delta>& deltas) {
+                             for (const text::Delta& d : text::merge_deltas(deltas)) {
+                                 transport.write(sse_frame(dump(chunk_json(
+                                     ex.job->id, ex.created, model_id_, delta_json(d), std::nullopt,
+                                     ex.include_usage))));
+                             }
+                         });
+                } catch (const ClientDisconnected&) {
+                    scheduler_.withdraw(ex.job);
+                    log_disconnect(ex);
+                    return false;
+                }
+                log_completion(ex);
+                try {
+                    if (ex.failure.has_value()) {
+                        transport.write(sse_frame(dump(error_body(500, *ex.failure))));
+                    } else {
+                        transport.write(sse_frame(dump(chunk_json(
+                            ex.job->id, ex.created, model_id_, Json::object(), ex.parser.finish_reason(),
+                            ex.include_usage))));
+                        if (ex.include_usage) {
+                            transport.write(sse_frame(dump(usage_chunk_json(
+                                ex.job->id, ex.created, model_id_,
+                                static_cast<int>(ex.job->prompt_ids.size()), ex.parser.num_tokens()))));
+                        }
+                    }
+                    transport.write(sse_frame("[DONE]"));
+                } catch (const ClientDisconnected&) {
+                    return false;
+                }
                 sink.done();
                 return true;
-            }
-            Exchange& ex = *state->x;
-            SseTransport transport(sink, state->cancelled);
-            try {
-                transport.write(sse_frame(dump(chunk_json(
-                    ex.job->id, ex.created, model_id_, Json{{"role", "assistant"}, {"content", ""}},
-                    std::nullopt, ex.include_usage))));
-                pump(ex, [&] { return transport.poll(); },
-                     [&](std::vector<text::Delta>& deltas) {
-                         for (const text::Delta& d : text::merge_deltas(deltas)) {
-                             transport.write(sse_frame(dump(chunk_json(
-                                 ex.job->id, ex.created, model_id_, delta_json(d), std::nullopt,
-                                 ex.include_usage))));
-                         }
-                     });
-            } catch (const ClientDisconnected&) {
-                scheduler_.withdraw(ex.job);
-                log_disconnect(ex);
+            } catch (const std::exception& e) {
+                state->cancelled.store(true, std::memory_order_release);
+                scheduler_.withdraw(state->x->job);
+                log::error(std::string("sse stream error: ") + e.what());
+                return false;
+            } catch (...) {
+                state->cancelled.store(true, std::memory_order_release);
+                scheduler_.withdraw(state->x->job);
+                log::error("sse stream error: unknown exception");
                 return false;
             }
-            log_completion(ex);
-            try {
-                if (ex.failure.has_value()) {
-                    transport.write(sse_frame(dump(error_body(500, *ex.failure))));
-                } else {
-                    transport.write(sse_frame(dump(chunk_json(
-                        ex.job->id, ex.created, model_id_, Json::object(), ex.parser.finish_reason(),
-                        ex.include_usage))));
-                    if (ex.include_usage) {
-                        transport.write(sse_frame(dump(usage_chunk_json(
-                            ex.job->id, ex.created, model_id_,
-                            static_cast<int>(ex.job->prompt_ids.size()), ex.parser.num_tokens()))));
-                    }
-                }
-                transport.write(sse_frame("[DONE]"));
-            } catch (const ClientDisconnected&) {
-                return false;
-            }
-            sink.done();
-            return true;
         },
         [this, state](bool success) {
             if (!success || !state->started.load(std::memory_order_acquire)) {

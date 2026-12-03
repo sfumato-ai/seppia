@@ -4,6 +4,7 @@
 #include "core/cuda/check.h"
 #include "core/cuda/graph.h"
 #include "core/cuda/memory.h"
+#include "core/cuda/stream.h"
 #include "core/host/bump.h"
 #include "core/host/check.h"
 #include "core/host/layout.h"
@@ -117,7 +118,13 @@ struct Workspace {
 
     cuda::Arena arena;
     cuda::PinnedHost token_stage_host;
+    cuda::Event token_stage_done;
+    bool token_stage_busy = false;
     bool enable_spec = false;
+
+    ~Workspace() noexcept {
+        if (token_stage_busy) token_stage_done.sync_noexcept();
+    }
     int max_prefill_chunk = 0;
 
     uint32_t* counters_base = nullptr;
@@ -619,6 +626,7 @@ struct Workspace {
         if (auto pin = cuda::try_pin(static_cast<std::size_t>(ws->max_prefill_chunk) *
                                      sizeof(int32_t))) {
             ws->token_stage_host = std::move(*pin);
+            ws->token_stage_done = cuda::Event::create(cudaEventDisableTiming);
         }
 
         ws->assert_invariants();

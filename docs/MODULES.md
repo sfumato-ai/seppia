@@ -14,7 +14,7 @@ seppia (single CLI binary: src/cli)
   │     ├── seppia_engine_host (src/engine/host)     [CUDA-free]
   │     │     ├── seppia_gpu_host (src/gpu/host)     [CUDA-free]
   │     │     ├── seppia_tier_host (src/tier/host)   [CUDA-free]
-  │     │     ├── seppia_draft_host (src/draft/host) [CUDA-free, INTERFACE until ngram.cpp]
+  │     │     ├── seppia_draft_host (src/draft/host) [CUDA-free: suffix index]
   │     │     ├── seppia_edit_host (src/edit/host)   [CUDA-free]
   │     │     └── seppia_weights (src/weights)       [CUDA-free]
   │     ├── seppia_text (src/text)                   [CUDA-free]

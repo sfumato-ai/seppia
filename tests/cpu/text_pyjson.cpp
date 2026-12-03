@@ -61,5 +61,7 @@ int main() {
       const std::string want = e["value"].is_null() ? "None" : e["value"].get<std::string>();
       SEPPIA_TEST_EQ(got, want);
     }
+    const std::string deep = std::string(905, '[') + std::string(905, ']');
+    SEPPIA_TEST_THROWS(py::json_loads(deep), py::JsonDecodeError);
   });
 }

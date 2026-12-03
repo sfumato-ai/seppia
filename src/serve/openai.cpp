@@ -289,19 +289,20 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     kwargs.erase("reasoning_effort");
     if (const auto it = body.find("reasoning_effort"); it != body.end()) effort = *it;
 
-    Json enable_thinking = true;
-    if (const auto it = body.find("enable_thinking"); it != body.end()) enable_thinking = *it;
-    if (kwargs.contains("enable_thinking")) {
-        enable_thinking = kwargs["enable_thinking"];
-        kwargs.erase("enable_thinking");
+    const Json* et = find_non_null(kwargs, "enable_thinking");
+    if (!et) et = find_non_null(body, "enable_thinking");
+    bool enable_thinking = true;
+    if (et) {
+        if (!et->is_boolean()) {
+            throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
+        }
+        enable_thinking = et->get<bool>();
     }
-    if (!enable_thinking.is_boolean()) {
-        throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
-    }
+    kwargs.erase("enable_thinking");
 
     text::ChatOptions chat_opts;
     chat_opts.reasoning_effort = std::move(effort);
-    chat_opts.enable_thinking = enable_thinking.get<bool>();
+    chat_opts.enable_thinking = enable_thinking;
     chat_opts.template_kwargs = std::move(kwargs);
 
     const auto messages = body.find("messages");
@@ -374,9 +375,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         }
     }
 
-    if (const auto it = body.find("stream"); it != body.end()) {
-        if (!it->is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");
-        req.stream = it->get<bool>();
+    if (const Json* st = find_non_null(body, "stream")) {
+        if (!st->is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");
+        req.stream = st->get<bool>();
     }
     if (const auto it = body.find("stream_options"); it != body.end() && truthy(*it)) {
         if (!it->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");

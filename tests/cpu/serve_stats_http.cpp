@@ -391,6 +391,136 @@ void test_max_images_truncation() {
     SEPPIA_TEST_CHECK(rejected_disabled);
 }
 
+void test_adversarial_http_and_sse_boundaries() {
+    const text::ChatFormat fmt = make_test_chat_format();
+    bool throw_on_generate = false;
+    bool emit_deep_tool = false;
+
+    FakeConfig cfg;
+    cfg.model_id = "inkling-2-mini-adv";
+    cfg.max_ctx_tokens = 64;
+    cfg.responder = [&](const Prompt&) -> std::vector<int32_t> {
+        if (throw_on_generate) throw std::runtime_error("synthetic engine failure");
+        std::string reply;
+        if (emit_deep_tool) {
+            const std::string deep = std::string(905, '[') + std::string(905, ']');
+            reply.append(text::k_message_model)
+                .append("fn")
+                .append(text::k_content_invoke_tool_json)
+                .append(deep)
+                .append(text::k_end_message)
+                .append(text::k_end_sampling);
+        } else {
+            reply.append(text::k_message_model)
+                .append(text::k_content_text)
+                .append("ok")
+                .append(text::k_end_message)
+                .append(text::k_end_sampling);
+        }
+        return fmt.tokenizer().encode(reply, true);
+    };
+
+    FakeEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.max_model_len = 4096;
+    serve::Server server(engine, fmt, opts);
+    SEPPIA_TEST_EQ(server.max_model_len(), 64);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    {
+        const Json null_bools = {
+            {"model", "inkling-2-mini-adv"},
+            {"stream", nullptr},
+            {"enable_thinking", nullptr},
+            {"chat_template_kwargs", {{"enable_thinking", nullptr}}},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        };
+        const auto res = cli.Post("/v1/chat/completions", null_bools.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("choices")[0].at("message").at("content").get<std::string>(),
+                       std::string("ok"));
+    }
+
+    {
+        const std::string deep = std::string(905, '[') + std::string(905, ']');
+        const Json body = {
+            {"model", "inkling-2-mini-adv"},
+            {"messages",
+             Json::array({
+                 {{"role", "assistant"},
+                  {"content", ""},
+                  {"tool_calls",
+                   Json::array({{{"id", "c1"},
+                                 {"type", "function"},
+                                 {"function", {{"name", "fn"}, {"arguments", deep}}}}})}},
+                 {{"role", "user"}, {"content", "hi"}},
+             })},
+        };
+        const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 400);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("error").at("type").get<std::string>(),
+                       std::string("invalid_request_error"));
+    }
+
+    {
+        const Json oversized = {
+            {"model", "inkling-2-mini-adv"},
+            {"messages", Json::array({{{"role", "user"}, {"content", std::string(200, 'a')}}})},
+        };
+        const auto res = cli.Post("/v1/chat/completions", oversized.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 400);
+        const Json j = Json::parse(res->body);
+        SEPPIA_TEST_EQ(j.at("error").at("type").get<std::string>(),
+                       std::string("invalid_request_error"));
+    }
+
+    {
+        throw_on_generate = true;
+        const Json stream_req = {
+            {"model", "inkling-2-mini-adv"},
+            {"stream", true},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        };
+        const auto res = cli.Post("/v1/chat/completions", stream_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        SEPPIA_TEST_CHECK(res->body.find("synthetic engine failure") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("data: [DONE]") != std::string::npos);
+        throw_on_generate = false;
+    }
+
+    {
+        emit_deep_tool = true;
+        const Json stream_req = {
+            {"model", "inkling-2-mini-adv"},
+            {"stream", true},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        };
+        const auto res = cli.Post("/v1/chat/completions", stream_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        SEPPIA_TEST_CHECK(res->body.find("data: [DONE]") != std::string::npos);
+        emit_deep_tool = false;
+    }
+
+    {
+        const auto health = cli.Get("/health");
+        SEPPIA_TEST_CHECK(health != nullptr);
+        SEPPIA_TEST_EQ(health->status, 200);
+    }
+
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -398,5 +528,6 @@ int main() {
         test_http_endpoints_and_completions();
         test_queue_full_503();
         test_max_images_truncation();
+        test_adversarial_http_and_sse_boundaries();
     });
 }

@@ -194,6 +194,27 @@ void test_think_tags(const ChatFormat& fmt) {
   SEPPIA_TEST_EQ(r.reasoning_content, "step 1 <tag> step 2");
   SEPPIA_TEST_EQ(r.content, "Final answer <thi");
   SEPPIA_TEST_EQ(p.pending_tag_bytes(), std::size_t{0});
+
+  StreamOptions stop_opts;
+  stop_opts.parse_think_tags = true;
+  stop_opts.stop = {"STOP"};
+  StreamParser ps = fmt.parser({}, stop_opts);
+  std::vector<int32_t> sids = {id_of(k_message_model), id_of(k_content_text)};
+  append_ids(sids, raw_bytes_to_ids("Hello <think>plan</think>world"));
+  sids.push_back(id_of(k_end_message));
+  sids.push_back(id_of(k_end_sampling));
+  std::vector<Delta> sdeltas;
+  for (const int32_t id : sids) ps.feed(id, sdeltas);
+  ps.finish(sdeltas);
+  std::string before_reason;
+  bool seen_reason = false;
+  for (const auto& d : sdeltas) {
+    if (!d.reasoning_content.empty()) seen_reason = true;
+    if (!seen_reason) before_reason += d.content;
+  }
+  SEPPIA_TEST_EQ(before_reason, "Hello ");
+  SEPPIA_TEST_EQ(ps.result().reasoning_content, "plan");
+  SEPPIA_TEST_EQ(ps.result().content, "Hello world");
 }
 
 void test_tool_calls(const ChatFormat& fmt) {

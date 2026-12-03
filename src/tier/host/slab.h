@@ -32,8 +32,12 @@ class Slab {
   public:
     explicit Slab(std::size_t budget_bytes, std::size_t align_bytes = 256);
 
-    std::optional<SlabAllocation> alloc(Entry entry, std::size_t payload_bytes,
+    std::optional<SlabAllocation> alloc(Entry& entry, std::size_t payload_bytes,
                                         std::vector<SlabEvicted>* evicted_out = nullptr);
+    std::optional<SlabAllocation> alloc(Entry&& entry, std::size_t payload_bytes,
+                                        std::vector<SlabEvicted>* evicted_out = nullptr) {
+        return alloc(entry, payload_bytes, evicted_out);
+    }
     std::optional<SlabEvicted> free(uint64_t id);
     std::optional<SlabEvicted> evict_lru();
     std::vector<SlabEvicted> clear();

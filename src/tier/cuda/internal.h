@@ -47,10 +47,10 @@ inline void copy_spans_d2h(std::byte* dst, std::span<const ConstDeviceSpan> src,
         const std::size_t packed = s.packed_bytes();
         if (packed == 0) continue;
         if (s.rows == 1 || s.effective_stride_bytes() == s.row_bytes) {
-            CUDA_CHECK(cudaMemcpyAsync(dst, s.ptr, packed, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dst, s.ptr, packed, cudaMemcpyDefault, stream));
         } else {
             CUDA_CHECK(cudaMemcpy2DAsync(dst, s.row_bytes, s.ptr, s.effective_stride_bytes(),
-                                         s.row_bytes, s.rows, cudaMemcpyDeviceToHost, stream));
+                                         s.row_bytes, s.rows, cudaMemcpyDefault, stream));
         }
         dst += packed;
     }
@@ -61,10 +61,10 @@ inline void copy_spans_h2d(const std::byte* src, std::span<const DeviceSpan> dst
         const std::size_t packed = s.packed_bytes();
         if (packed == 0) continue;
         if (s.rows == 1 || s.effective_stride_bytes() == s.row_bytes) {
-            CUDA_CHECK(cudaMemcpyAsync(s.ptr, src, packed, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(s.ptr, src, packed, cudaMemcpyDefault, stream));
         } else {
             CUDA_CHECK(cudaMemcpy2DAsync(s.ptr, s.effective_stride_bytes(), src, s.row_bytes,
-                                         s.row_bytes, s.rows, cudaMemcpyHostToDevice, stream));
+                                         s.row_bytes, s.rows, cudaMemcpyDefault, stream));
         }
         src += packed;
     }

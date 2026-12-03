@@ -265,9 +265,12 @@ PrefillResult run_prefill(const Weights& weights, const edit::Plan& edit_plan, S
             req.tokens.subspan(static_cast<std::size_t>(processed), static_cast<std::size_t>(t_len));
         const std::size_t tok_bytes = static_cast<std::size_t>(t_len) * sizeof(int32_t);
         if (ws.token_stage_host) {
+            if (ws.token_stage_busy) ws.token_stage_done.sync();
             std::memcpy(ws.token_stage_host.data(), chunk_tokens.data(), tok_bytes);
             CUDA_CHECK(cudaMemcpyAsync(pf.tokens_i32, ws.token_stage_host.data(), tok_bytes,
                                        cudaMemcpyHostToDevice, stream));
+            ws.token_stage_done.record(stream);
+            ws.token_stage_busy = true;
         } else {
             CUDA_CHECK(cudaMemcpyAsync(pf.tokens_i32, chunk_tokens.data(), tok_bytes,
                                        cudaMemcpyHostToDevice, stream));

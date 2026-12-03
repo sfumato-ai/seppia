@@ -552,7 +552,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile", default="auto", choices=["auto", "3090", "4090", "5090", "none"])
     p.add_argument("--quant", default="dense=int8,kv=k8v4", help="Primary candidate quant spec (default: dense=int8,kv=k8v4).")
     p.add_argument("--extra-dense", default="", help="Optional comma-separated extra dense formats (e.g. fp8 on sm_89).")
-    p.add_argument("--spec-drafter", default="dspark", choices=["dspark", "ngram"], help="Speculative drafter for Check 2.")
+    p.add_argument("--spec-drafter", default="dspark", choices=["dspark", "suffix", "hybrid"], help="Speculative drafter for Check 2.")
     p.add_argument("--candidate-extra-args", default="", help="Extra CLI args forwarded to candidate runs.")
     p.add_argument("--spec-extra-args", default="", help="Extra CLI args forwarded to speculative run.")
     p.add_argument("--effort", default="low", help="Reasoning effort level (default: low).")

@@ -142,38 +142,27 @@ __host__ __device__
 #endif
 inline bool graft_suffix_plan(TreeProposal& tp, const SuffixGraft& sg,
                               int32_t* d_chain) noexcept {
-    if (sg.count <= 0 || sg.match_len < 3) return false;
+    if (sg.count <= 0 || sg.match_len < 3 || sg.strong_upgrade == 0) return false;
     const int avail = sg.count < k_gamma ? sg.count : k_gamma;
     const int orig_m = tp.selected_m;
-    const bool strong = sg.strong_upgrade != 0;
 
     bool is_lin = true;
     for (int i = 1; i < k_block_tokens; ++i) {
         if (tp.parent[i] != i - 1) is_lin = false;
     }
-    if (!is_lin && !strong) return false;
 
     int d_len = 0;
-    int cur = 0;
-    while (d_len < k_gamma) {
+    for (int cur = 0; d_len < k_gamma;) {
         int child = -1;
         for (int j = cur + 1; j < k_block_tokens; ++j) {
-            if (tp.parent[j] == cur) {
-                child = j;
-                break;
-            }
+            if (tp.parent[j] == cur) { child = j; break; }
         }
         if (child < 0) break;
         d_chain[d_len++] = tp.tokens[child];
         cur = child;
     }
 
-    int target_m = orig_m;
-    if (strong) {
-        if (avail >= 4) target_m = 8;
-        else if (avail >= 2 && target_m < 4) target_m = 4;
-    }
-
+    const int target_m = avail >= 4 ? 8 : ((avail >= 2 && orig_m < 4) ? 4 : orig_m);
     int g = 0;
     while (g < avail && g < d_len && d_chain[g] == sg.tokens[g]) ++g;
 
@@ -185,60 +174,28 @@ inline bool graft_suffix_plan(TreeProposal& tp, const SuffixGraft& sg,
         }
         return false;
     }
-
-    if (!strong || target_m < 4) return false;
+    if (target_m < 4) return false;
 
     const int free_slots = (target_m - 1) - g;
+    int d_keep = 0;
+    int s_keep = 0;
     if (g >= d_len) {
-        const int s_keep = (avail - g) < free_slots ? (avail - g) : free_slots;
-        if (s_keep <= 0) return false;
-        tp.mask[0] = 1u;
-        tp.pos_delta[0] = 0;
-        tp.parent[0] = -1;
-        tp.reach_prob[0] = 1.0f;
-        int idx = 1;
-        for (int k = 0; k < g; ++k, ++idx) {
-            tp.tokens[idx] = d_chain[k];
-            tp.parent[idx] = static_cast<int8_t>(idx - 1);
-            tp.pos_delta[idx] = static_cast<int8_t>(k + 1);
-            tp.mask[idx] = static_cast<uint8_t>((1u << (idx + 1)) - 1u);
-        }
-        for (int k = 0; k < s_keep; ++k, ++idx) {
-            tp.tokens[idx] = sg.tokens[g + k];
-            tp.parent[idx] = static_cast<int8_t>(idx - 1);
-            tp.pos_delta[idx] = static_cast<int8_t>(g + 1 + k);
-            tp.mask[idx] = static_cast<uint8_t>((1u << (idx + 1)) - 1u);
-            tp.reach_prob[idx] = 0.85f;
-        }
-        for (; idx < k_block_tokens; ++idx) {
-            tp.parent[idx] = static_cast<int8_t>(idx - 1);
-            tp.pos_delta[idx] = static_cast<int8_t>(tp.pos_delta[idx - 1] + 1);
-            tp.mask[idx] = static_cast<uint8_t>(tp.mask[idx - 1] | (1u << idx));
-        }
-        tp.selected_m = target_m;
-        tp.is_tree = 0;
-        return true;
+        s_keep = (avail - g) < free_slots ? (avail - g) : free_slots;
+    } else {
+        if (free_slots < 2) return false;
+        const int cap = (orig_m <= 2) ? 1 : ((orig_m <= 4) ? (3 - g) : (4 - g));
+        int d_want = cap > 1 ? cap : 1;
+        if (d_want > d_len - g) d_want = d_len - g;
+        if (d_want >= free_slots) d_want = free_slots - 1;
+        s_keep = (avail - g) < (free_slots - d_want) ? (avail - g) : (free_slots - d_want);
+        d_keep = (free_slots - s_keep) < (d_len - g) ? (free_slots - s_keep) : (d_len - g);
     }
-
-    if (free_slots < 2) return false;
-
-    const int cap = (orig_m <= 2) ? 1 : ((orig_m <= 4) ? (3 - g) : (4 - g));
-    int d_want = cap > 1 ? cap : 1;
-    if (d_want > d_len - g) d_want = d_len - g;
-    if (d_want < 1) d_want = 1;
-    if (d_want >= free_slots) d_want = free_slots - 1;
-
-    int s_keep = avail - g;
-    if (s_keep > free_slots - d_want) s_keep = free_slots - d_want;
     if (s_keep <= 0) return false;
-    int d_keep = free_slots - s_keep;
-    if (d_keep > d_len - g) d_keep = d_len - g;
 
     tp.mask[0] = 1u;
     tp.pos_delta[0] = 0;
     tp.parent[0] = -1;
     tp.reach_prob[0] = 1.0f;
-
     int idx = 1;
     for (int k = 0; k < g + d_keep; ++k, ++idx) {
         tp.tokens[idx] = d_chain[k];
@@ -260,7 +217,7 @@ inline bool graft_suffix_plan(TreeProposal& tp, const SuffixGraft& sg,
         tp.mask[idx] = static_cast<uint8_t>(tp.mask[idx - 1] | (1u << idx));
     }
     tp.selected_m = target_m;
-    tp.is_tree = 1;
+    tp.is_tree = d_keep > 0 ? 1 : 0;
     return true;
 }
 

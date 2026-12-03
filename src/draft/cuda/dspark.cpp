@@ -157,10 +157,6 @@ void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::Tenso
     });
 }
 
-inline uint64_t pack_u64(int32_t a, int32_t b) noexcept {
-    return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
-}
-
 void copy_small_host_pinned(void* dst_dev, const void* src_host, std::size_t bytes, Stream stream) {
     if (bytes == 0) return;
     std::optional<cuda::PinnedHost> stage = cuda::try_pin(bytes);
@@ -606,6 +602,10 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
             short_in_[tok] = 1;
             ++taken;
         }
+    }
+    if (shortlist_path.has_value() && taken == 0) {
+        throw std::runtime_error(shortlist_path->string() +
+                                 ": draft shortlist contained no valid token IDs");
     }
     for (int tok = 0; tok < vocab_ && taken < target_shortlist; ++tok) {
         if (!short_in_[static_cast<std::size_t>(tok)]) {

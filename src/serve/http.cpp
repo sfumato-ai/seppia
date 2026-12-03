@@ -1,5 +1,6 @@
 #include "serve/http.h"
 
+#include "core/host/log.h"
 #include "serve/web_ui.h"
 
 #include <httplib.h>
@@ -9,6 +10,7 @@
 #include <sys/socket.h>
 #endif
 
+#include <exception>
 #include <string>
 #include <thread>
 #include <utility>
@@ -58,6 +60,18 @@ struct Server::Impl {
         : chat(engine, fmt, std::move(options)) {
         http.new_task_queue = [] { return new httplib::ThreadPool(8, 1024); };
         http.set_socket_options(configure_socket);
+        http.set_exception_handler([](const httplib::Request&, httplib::Response& res,
+                                      std::exception_ptr ep) {
+            std::string msg = "internal server error";
+            try {
+                if (ep) std::rethrow_exception(ep);
+            } catch (const std::exception& e) {
+                msg = std::string("internal error: ") + e.what();
+            } catch (...) {
+            }
+            log::error(msg);
+            send_json(res, 500, error_body(500, msg));
+        });
         register_routes();
     }
 

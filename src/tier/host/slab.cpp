@@ -56,7 +56,7 @@ SlabEvicted Slab::erase_at(std::size_t index, bool superseded) {
     };
 }
 
-std::optional<SlabAllocation> Slab::alloc(Entry entry, std::size_t payload_bytes,
+std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_bytes,
                                           std::vector<SlabEvicted>* evicted_out) {
     const std::size_t need_bytes = align_size(payload_bytes);
     if (need_bytes > budget_bytes_) return std::nullopt;
