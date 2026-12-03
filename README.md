@@ -11,29 +11,111 @@ Bare-metal C++20 and CUDA inference engine for Inkling-2-Mini
 </h3>
 
 <p align="center">
-| <a href="#build"><b>Build</b></a> | <a href="#usage"><b>Usage</b></a> | <a href="#modes-and-caches"><b>Modes &amp; Caches</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#quality"><b>Quality</b></a> | <a href="#documentation"><b>Docs</b></a> | <a href="#references"><b>References</b></a> |
+| <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#build"><b>Build</b></a> | <a href="#usage"><b>Usage</b></a> | <a href="#modes-and-caches"><b>Modes &amp; Caches</b></a> | <a href="#quality"><b>Quality</b></a> | <a href="#documentation"><b>Docs</b></a> | <a href="#references"><b>References</b></a> |
 </p>
 
 ---
 
-`seppia` is a single-binary C++20 and CUDA inference engine for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with zero Python runtime dependencies. It runs on RTX 3090, RTX 4090, and RTX 5090, and fits up to 1,000,256 context tokens on a single 24 GB GPU.
+`seppia` is a single-binary C++20 and CUDA inference engine for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with zero Python runtime dependencies. It ships native Linux and Windows CUDA 12.8 builds for RTX 3090, RTX 4090, and RTX 5090, and fits up to 1,000,256 context tokens natively on a single 24 GB GPU.
 
-Three commands are built into the binary. `seppia serve` runs an OpenAI-compatible HTTP/SSE server and embedded chat UI. `seppia bench` runs throughput sweeps and `llm-serving-bench v3.3`. `seppia validate` verifies full-vocabulary logits, greedy paths, and speculative invariance against BF16.
+Four commands are built into the binary. `seppia serve` runs an OpenAI-compatible HTTP/SSE server and embedded Sfumato chat UI. `seppia bench` runs throughput sweeps and `llm-serving-bench v3.3`. `seppia validate` verifies full-vocabulary logits, greedy paths, and speculative invariance against BF16. `seppia suffix-build` compiles source files or session logs into a read-only `mmap` Tier-2 suffix corpus for hybrid speculative decoding. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
-Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
+## Benchmarks
+
+<p align="center">
+  <img alt="seppia speculative decoding and long-context TurboQuant benchmarks on RTX 4090 and RTX 3090" src="docs/assets/fig_seppia_benchmarks.png" width="100%">
+</p>
+
+All measurements ran on idle NVIDIA RTX 4090 and RTX 3090 GPUs serving `Inkling-2-Mini` with `dense=int8` and CUDA Graphs active. Metric key: `tok/s` is decode throughput in tokens per second, higher is better; `TTFT` is time to first token, lower is better; `Tok / Step` is average accepted tokens per verify step, higher is better.
+
+### RTX 4090 vs RTX 3090 Headline Throughput
+
+Measured with `llm-serving-bench v3.3` at `ctx=512,000` for 4K to 500K runs and `ctx=1,000,256` for the native 1M run, using identical token budgets across both GPUs.
+
+| Workload | Mode | RTX 4090 Decode | RTX 4090 TTFT / VRAM | RTX 3090 Decode | RTX 3090 TTFT / VRAM |
+|---|---|---:|---:|---:|---:|
+| Short + Code, 80 prompts | Stock DSpark, `tq4` | `293.7 tok/s` | `44.4 ms` median | `230.8 tok/s` | `65.7 ms` median |
+| HumanEval, 20 prompts | Stock DSpark, `tq4` | `345.2 tok/s` | `47.6 ms` median | `266.7 tok/s` | `73.5 ms` median |
+| Agent, 3 sessions, 24 turns | Stock DSpark, `tq4` | `317.7 tok/s` | `80.6 ms` follow-up | `232.7 tok/s` | `164.0 ms` follow-up |
+| 500K Long, `tokens=256` | Stock DSpark, `k8v4` | `173.1 tok/s` | `23,839 MiB` | `139.9 tok/s` | `24,039 MiB` |
+| 500K Plain, `--drafter none` | `k8v4` | `87.3 tok/s` | `23,587 MiB` | `71.5 tok/s` | `23,545 MiB` |
+| 500K Plain, `--drafter none` | `tq4` | `107.6 tok/s` | `21,587 MiB` | `85.9 tok/s` | `21,545 MiB` |
+| 500K Plain, `--drafter none` | `tq3` | `122.3 tok/s` | `20,595 MiB` | `94.7 tok/s` | `20,553 MiB` |
+| 1M Native Context, 802K depth | Plain `tq3`, `ctx=1,000,256` | `98.1 tok/s` | `23,523 MiB` | `75.9 tok/s` | `23,481 MiB` |
+
+On RTX 3090, the full `--suite v3` run with stock DSpark and `k8v4` reaches `231.0 tok/s` on Short + Code, `272.3 tok/s` on HumanEval, `235.4 tok/s` on Agent, and `255.5`, `246.4`, `183.8`, and `139.9 tok/s` at 4K, 32K, 224K, and 500K context depths. On RTX 4090, the same `k8v4` `--suite v3` run reaches `295.0 tok/s` on Short + Code, `352.9 tok/s` on HumanEval, and `329.7`, `324.3`, `229.2`, and `173.1 tok/s` at 4K, 32K, 224K, and 500K depths.
+
+### Speculative and Suffix Tree Drafters on RTX 4090
+
+All rows below were measured on the same RTX 4090 build with `dense=int8`, `kv=tq4`, `ctx=512,000`, and unified 8-node tree verification.
+
+| Drafter Mode | Short + Code | HumanEval | Math | Agent | Short Tok / Step | Draft VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Plain, `--drafter none` | `208.2 tok/s` | `209.8 tok/s` | `211.6 tok/s` | `200.5 tok/s` | `1.00` | `0 MiB` |
+| Suffix Tree, `--drafter suffix` | `231.6 tok/s` | `253.6 tok/s` | `229.4 tok/s` | `229.6 tok/s` | `1.24` | `0 MiB` |
+| Stock DSpark, `--drafter dspark` | `293.7 tok/s` | `345.2 tok/s` | `333.0 tok/s` | `317.7 tok/s` | `2.26` | `496 MiB` |
+| Hybrid, stock DSpark + Suffix | `302.6 tok/s` | `357.9 tok/s` | `336.0 tok/s` | `331.3 tok/s` | `2.37` | `496 MiB` |
+| Custom Claude-10K DSpark | `311.0 tok/s` | `376.0 tok/s` | `402.1 tok/s` | `347.1 tok/s` | `2.29` | `496 MiB` |
+| Claude-10K Hybrid + shortlist | `315.8 tok/s` | `367.2 tok/s` | `391.7 tok/s` | `337.8 tok/s` | `2.35` | `496 MiB` |
+
+Standalone `--drafter suffix` adds zero GPU weights and boosts HumanEval by 20.9% and Agent by 14.5% over plain decode. Grafting live Tier-1 suffix branches onto stock DSpark with `--drafter hybrid` lifts every workload cleanly, reaching `302.6 tok/s` on Short + Code, `357.9 tok/s` on HumanEval, and `331.3 tok/s` on Agent.
+
+#### Codebase Refactor and Cross-Session Tier-2 Corpus
+
+Measured on RTX 4090 with `dense=int8` and `kv=tq4` across an in-file 512-token C++ refactor over `include/seppia/draft.h` and a 384-token cross-session coding prompt backed by an `mmap` Tier-2 suffix corpus built with `seppia suffix-build`.
+
+| Drafter Mode | In-File C++ Refactor | Refactor Tok / Step | Cross-Session Tier-2 | Tier-2 Tok / Step |
+|---|---:|---:|---:|---:|
+| Plain, `--drafter none` | `202.2 tok/s` | `1.00` | `209.4 tok/s` | `1.00` |
+| Suffix Tree Tier-1, `0 MiB` | `359.8 tok/s` | `2.38` | `219.9 tok/s` | `1.14` |
+| Suffix Tree Tier-1 + Tier-2, `0 MiB` | `357.6 tok/s` | `2.38` | `226.6 tok/s` | `1.22` |
+| Stock DSpark | `378.7 tok/s` | `3.28` | `283.4 tok/s` | `2.15` |
+| Hybrid Tier-1, stock + Suffix | `386.1 tok/s` | `3.35` | `304.7 tok/s` | `2.45` |
+| Hybrid Tier-1 + Tier-2, stock + Suffix | `383.7 tok/s` | `3.35` | `312.4 tok/s` | `2.51` |
+
+On the in-file C++ refactor, zero-VRAM `--drafter suffix` delivers a 1.78x speedup over plain decode, and `--drafter hybrid` reaches `386.1 tok/s`. On the cross-session coding prompt, adding the `mmap` Tier-2 corpus lifts Hybrid to `312.4 tok/s` at `2.51` tokens per verify step, beating stock DSpark by 10.3% and plain decode by 49.2%.
+
+### TurboQuant KV Codec Scaling
+
+Plain decode comparison using `--drafter none`, `dense=int8`, and `runs=1` across `k8v4`, `int4`, `tq4`, and `tq3` at `ctx=512,000`, plus native `1M` allocation at `ctx=1,000,256` on both 24 GB GPUs.
+
+| Metric | `k8v4` | `int4` | `tq4` | `tq3` |
+|---|---:|---:|---:|---:|
+| KV footprint per token | `12.125 KiB` | `8.125 KiB` | `8.125 KiB` | `6.125 KiB` |
+| RTX 4090 4K plain decode | `201.5 tok/s` | `201.8 tok/s` | `201.7 tok/s` | `203.8 tok/s` |
+| RTX 4090 32K plain decode | `188.6 tok/s` | `192.8 tok/s` | `192.9 tok/s` | `196.8 tok/s` |
+| RTX 4090 224K plain decode | `127.0 tok/s` | `145.1 tok/s` | `145.0 tok/s` | `157.0 tok/s` |
+| RTX 4090 500K plain decode | `87.3 tok/s` | `107.6 tok/s` | `107.6 tok/s` | `122.3 tok/s` |
+| RTX 4090 500K plain prefill | `5,500 tok/s` | `5,346 tok/s` | `5,167 tok/s` | `5,393 tok/s` |
+| RTX 4090 512K plain peak VRAM | `23,587 MiB` | `21,587 MiB` | `21,587 MiB` | `20,595 MiB` |
+| RTX 4090 1M ctx decode at 802K depth | OOM | OOM | OOM | `98.1 tok/s` in `23,523 MiB` |
+| RTX 3090 4K plain decode | `154.2 tok/s` | `154.6 tok/s` | `152.7 tok/s` | `152.8 tok/s` |
+| RTX 3090 32K plain decode | `146.8 tok/s` | `148.4 tok/s` | `148.2 tok/s` | `149.8 tok/s` |
+| RTX 3090 224K plain decode | `101.1 tok/s` | `114.4 tok/s` | `112.8 tok/s` | `119.9 tok/s` |
+| RTX 3090 500K plain decode | `71.5 tok/s` | `87.3 tok/s` | `85.9 tok/s` | `94.7 tok/s` |
+| RTX 3090 500K plain prefill | `2,073 tok/s` | `2,121 tok/s` | `2,034 tok/s` | `2,113 tok/s` |
+| RTX 3090 512K plain peak VRAM | `23,545 MiB` | `21,545 MiB` | `21,545 MiB` | `20,553 MiB` |
+| RTX 3090 1M ctx decode at 802K depth | OOM | OOM | OOM | `75.9 tok/s` in `23,481 MiB` |
+
+At 500K plain decode, `tq4` frees 2,000 MiB of VRAM relative to `k8v4` while running 23.2% faster on RTX 4090 and 20.2% faster on RTX 3090. `tq3` frees 2,992 MiB and runs 40.0% faster on RTX 4090 and 32.5% faster on RTX 3090. Both GPUs allocate `ctx=1,000,256` natively in VRAM with zero host parking under `tq3`, measuring `3,932 tok/s` prefill and `98.1 tok/s` decode on RTX 4090 and `1,506 tok/s` prefill and `75.9 tok/s` decode on RTX 3090 at 801,758 prompt tokens, which is the maximum length of `long.jsonl`.
+
+### Vision Tower
+
+With `--vision --quant vision=int8`, the vision encoder streams 128-group W8A16 weights from pinned host RAM using single-launch [FlashAttention-2](https://arxiv.org/abs/2307.08691) and FP32 TwoSum LayerNorm. On RTX 4090, static vision VRAM drops from 610 MiB to 0.00 MiB, and encoding runs 2.07x to 4.83x faster than BF16 at 0.9993 to 0.9999 cosine similarity. Running 512K context with `k8v4`, DSpark, and `vision=int8` together fits in 23,837 to 24,007 MiB.
 
 ## Highlights
 
-- Zero register spills across all 3,010 compiled `sm_89` kernels with `STACK:0 LOCAL:0` verified via `cuobjdump`.
-- OpenAI-compatible `/v1/chat/completions` streaming server, multi-turn GPU KV prefix reuse, and embedded web UI.
-- Native [DSpark](https://arxiv.org/abs/2607.05147) speculative decoding with CUDA 12.8 conditional switch graphs, 8-node tree verification, and custom `--drafter-path` loading.
-- [TurboQuant](https://arxiv.org/abs/2504.19874) Gaussian Lloyd-Max KV codecs: `tq4` matches `int4` decode speed with 15.0% lower KL drift from BF16, and `tq3` fits 1,000,256 context tokens in 22.97 GiB VRAM with `--drafter none`.
+- Zero register spills across all 6,162 compiled `sm_86` and `sm_89` kernels with `STACK:0 LOCAL:0` verified via `cuobjdump`.
+- Unified 8-node tree speculation combining [DSpark](https://arxiv.org/abs/2607.05147) with Tier-1 live and Tier-2 `mmap` [SuffixDecoding](https://arxiv.org/abs/2411.04975) via `--drafter suffix`, `--drafter dspark`, `--drafter hybrid`, `seppia suffix-build`, custom `--drafter-path`, and `--draft-shortlist`.
+- [TurboQuant](https://arxiv.org/abs/2504.19874) Gaussian Lloyd-Max KV codecs: `tq4` matches `int4` decode speed with 15.0% lower KL drift from BF16, and `tq3` fits 1,000,256 context tokens in 22.97 GiB on RTX 4090 and 22.93 GiB on RTX 3090 with `--drafter none`.
+- OpenAI-compatible `/v1/chat/completions` streaming server, multi-turn GPU KV prefix reuse, and embedded Sfumato web UI with a 1-click Connect setup popup for Pi, OpenCode, Claude Code, Codex, and `curl`.
+- Native Linux and Windows CUDA 12.8 portable builds with automatic host pinned-memory fallback.
 - Pinned-host streaming vision tower using 0.00 MiB of permanent VRAM, running 512K context, DSpark, and vision together on a 24 GB GPU.
 - On-disk quantized dense weight cache, pinned host-RAM KV parking, and optional NVMe KV spill.
 
 ## Build
 
-Requirements: CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+, or CUDA 12.8+ for conditional graph capture. Python is only used by optional test and quality-gate scripts, never by the engine binary.
+Requirements: CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+, or CUDA 12.8+ for conditional graph capture. Native Windows builds use Visual Studio 2022 MSVC, Ninja, and CUDA Toolkit 12.8+ with the same CMake presets, and automatically fall back to host pinned memory when VRAM headroom is tighter under WDDM. Python is only used by optional test and quality-gate scripts, never by the engine binary.
 
 ```bash
 git clone https://github.com/sfumato-ai/seppia.git
@@ -69,19 +151,26 @@ huggingface-cli download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2
 
 ### Serve
 
-Start the OpenAI-compatible server and built-in chat UI on port `8003`:
+Start the OpenAI-compatible server and built-in Sfumato chat UI on port `8003`:
 
 ```bash
-# RTX 4090 overriding KV cache to TurboQuant tq4 with DSpark enabled
+# RTX 4090 with TurboQuant tq4 and Hybrid DSpark + Suffix Tree speculation
 ./build/sm89/seppia serve ./Inkling-2-Mini \
   --quant dense=int8,kv=tq4 \
-  --spec
+  --drafter hybrid
 
-# Load custom DSpark drafter weights with zero-VRAM vision enabled
+# Zero-VRAM Suffix Tree speculation without loading neural drafter weights
+./build/sm89/seppia serve ./Inkling-2-Mini \
+  --quant dense=int8,kv=tq4 \
+  --drafter suffix
+
+# Custom DSpark weights, custom shortlist, Tier-2 suffix corpus, and zero-VRAM vision
 ./build/sm89/seppia serve ./Inkling-2-Mini \
   --quant dense=int8,kv=tq4,vision=int8 \
-  --spec \
+  --drafter hybrid \
   --drafter-path /path/to/best_mtp.safetensors \
+  --draft-shortlist /path/to/shortlist.bin \
+  --suffix-corpus ./repo.suffix.bin \
   --vision
 
 # 1M context on a single 24 GB GPU using 3-bit TurboQuant KV cache
@@ -96,7 +185,18 @@ Start the OpenAI-compatible server and built-in chat UI on port `8003`:
   --vision-path ./mmproj-inkling-2-mini.gguf
 ```
 
-Query the running server with any OpenAI client or `curl`:
+### Build a Tier-2 Suffix Corpus
+
+Index a codebase or prior session transcripts into a read-only `mmap` suffix corpus for `--drafter suffix` or `--drafter hybrid`:
+
+```bash
+./build/sm89/seppia suffix-build ./Inkling-2-Mini \
+  --input ./include \
+  --input ./src \
+  --out ./repo.suffix.bin
+```
+
+Query the running server with any OpenAI client, the Connect popup in the web UI, or `curl`:
 
 ```bash
 curl -s http://127.0.0.1:8003/v1/chat/completions \
@@ -114,7 +214,7 @@ curl -s http://127.0.0.1:8003/v1/chat/completions \
 # Run llm-serving-bench v3.3; prompt files auto-download on first run
 ./build/sm89/seppia bench ./Inkling-2-Mini \
   --quant dense=int8,kv=tq4 \
-  --spec \
+  --drafter hybrid \
   --suite v3
 
 # Run plain long-context sweep at 4K, 32K, 224K, and 500K
@@ -147,11 +247,11 @@ python3 scripts/quality_gate.py \
 | Plain decode, TurboQuant 4-bit | `--quant dense=int8,kv=tq4 --drafter none` | `8.125 KiB/tok` | `21,587 MiB` | Long context, lower KL than `int4` |
 | Plain decode, TurboQuant 3-bit | `--quant dense=int8,kv=tq3 --drafter none` | `6.125 KiB/tok` | `20,595 MiB` | Fastest 500K plain decode and 1M context |
 | Native 1M context on 24 GB | `--quant dense=int8,kv=tq3 --drafter none --ctx 1000256` | `6.125 KiB/tok` | `23,523 MiB` at 1M | Maximum context on one 24 GB GPU |
+| Suffix Tree, zero draft VRAM | `--quant dense=int8,kv=tq4 --drafter suffix` | `8.125 KiB/tok` | `21,587 MiB` | Code refactors and verbatim edits with `0 MiB` draft |
 | Stock DSpark, default 4090 | `--quant dense=int8,kv=k8v4 --spec` | `12.125 KiB/tok` | `23,839 MiB` | Default balanced serving |
-| Stock DSpark + TurboQuant 4-bit | `--quant dense=int8,kv=tq4 --spec` | `8.125 KiB/tok` | `22,083 MiB` | Fast short and 500K serving, saves 1.7 GiB vs k8v4 |
-| Custom DSpark + TurboQuant 4-bit | `--quant dense=int8,kv=tq4 --spec --drafter-path <mtp>` | `8.125 KiB/tok` | `22,083 MiB` | Domain-tuned drafter checkpoints |
-| Multimodal with vision | `--quant dense=int8,kv=tq4,vision=int8 --spec --vision` | `8.125 KiB/tok` | `22,083 MiB` static | Images + 512K context + DSpark on 24 GB |
-| N-gram lookup drafter | `--drafter ngram` | per KV codec | `0 MiB` draft | Zero-weight verbatim prompt matching |
+| Hybrid DSpark + Suffix Tree | `--quant dense=int8,kv=tq4 --drafter hybrid` | `8.125 KiB/tok` | `22,083 MiB` | Fast general, agent, and refactor serving |
+| Custom DSpark + shortlist + Tier-2 | `--quant dense=int8,kv=tq4 --drafter hybrid --drafter-path <mtp> --draft-shortlist <bin> --suffix-corpus <bin>` | `8.125 KiB/tok` | `22,083 MiB` | Domain-tuned drafters and cross-session coding |
+| Multimodal with vision | `--quant dense=int8,kv=tq4,vision=int8 --drafter hybrid --vision` | `8.125 KiB/tok` | `22,083 MiB` static | Images + 512K context + speculation on 24 GB |
 
 ### Memory Tiers and Caches
 
@@ -161,6 +261,7 @@ python3 scripts/quality_gate.py \
 | GPU KV prefix reuse | Enabled automatically | GPU VRAM | Reuses matching prompt prefixes across turns; 84.0% reuse on 24-turn Agent suite |
 | Pinned host-RAM KV parking | `--kv-host-budget SIZE\|auto\|off` | Pinned host RAM | Parks inactive conversation KV caches off GPU; controlled by `--min-park-tokens` |
 | NVMe disk KV spill | `--kv-disk-dir DIR --kv-disk-budget SIZE` | Local NVMe | Optional cold tier for evicted parked KV sessions keyed by model and KV format |
+| Tier-2 suffix corpus | `--suffix-corpus PATH` | Read-only `mmap` | Cross-session token suffix index built by `seppia suffix-build` |
 | Host-pinned embedding table | `--embed-host`, `--no-embed-host` | Pinned host RAM | Keeps the BF16 token embedding table off VRAM on 24 GB GPUs |
 | Streaming vision weights | `--vision --quant vision=int8` | Pinned host RAM | 2-stage ping-pong streaming keeps permanent vision VRAM at 0.00 MiB |
 
@@ -173,63 +274,6 @@ python3 scripts/quality_gate.py \
 | `vision` | `auto`, `bf16`, `fp8`, `int8` | 128-group W8A16 streaming encoder with FP32 TwoSum LayerNorm |
 
 Run `seppia <command> --help` for the complete flag reference.
-
-## Benchmarks
-
-All numbers below were measured on an idle NVIDIA RTX 4090 running `Inkling-2-Mini` with `dense=int8` and CUDA Graphs active. Metric key: `tok/s` is tokens per second, higher is better; `TTFT` is time to first token, lower is better.
-
-### Short, Code, and Agent Throughput
-
-Measured with `llm-serving-bench v3.3` at `ctx=512000`.
-
-| Configuration | Workload | Decode tok/s | Median or Follow-up TTFT |
-|---|---|---:|---:|
-| Plain decode, `--drafter none`, `k8v4` | Short + Code, 80 prompts | `207.0` | `44.2 ms` |
-| Stock DSpark, `k8v4`, low effort | Short + Code, 80 prompts | `295.0` | `44.6 ms` |
-| Stock DSpark, `k8v4`, high effort | Short + Code, 80 prompts | `296.7` | `44.6 ms` |
-| Stock DSpark, `k8v4`, low effort | HumanEval, 20 prompts | `352.9` | `47.6 ms` |
-| Stock DSpark, `k8v4`, high effort | Agent, 3 sessions, 24 turns | `335.3` | `78.8 ms` follow-up |
-| Stock DSpark, `tq4`, low effort | Short + Code, 80 prompts | `308.7` | `44.4 ms` |
-| Stock DSpark, `tq4`, low effort | HumanEval, 20 prompts | `369.1` | `47.6 ms` |
-| Stock DSpark, `tq4`, low effort | Agent, 3 sessions, 24 turns | `336.2` | `80.6 ms` follow-up |
-| Custom 10K Claude-Code DSpark, `tq4`, low effort | Short + Code, 80 prompts | `318.9` | `44.4 ms` |
-| Custom 10K Claude-Code DSpark, `tq4`, low effort | HumanEval, 20 prompts | `382.1` | `47.6 ms` |
-| Custom 10K Claude-Code DSpark, `tq4`, low effort | Math reasoning, 10 prompts | `390.1` | `40.2 ms` |
-| Custom 10K Claude-Code DSpark, `tq4`, low effort | Agent, 3 sessions, 24 turns | `344.2` | `80.5 ms` follow-up |
-
-### Long Context Scaling with Stock DSpark
-
-Measured with `llm-serving-bench v3.3` using `dense=int8`, `kv=k8v4`, `ctx=512000`, and stock DSpark:
-
-| Window | Prompt Tokens | Prefill tok/s | Decode tok/s | Follow-up TTFT | Peak VRAM |
-|---|---:|---:|---:|---:|---:|
-| `4K` | `1,993` | `12,903` | `329.7` | `56.1 ms` | `23,839 MiB` |
-| `32K` | `28,958` | `12,494` | `324.3` | `73.6 ms` | `23,839 MiB` |
-| `224K` | `226,740` | `8,154` | `229.2` | `184.1 ms` | `23,839 MiB` |
-| `500K` | `501,469` | `5,434` | `173.1` | `294.4 ms` | `23,839 MiB` |
-
-### TurboQuant KV Codec Scaling
-
-Plain decode comparison using `--drafter none`, `ctx=512000`, and `runs=1` across `k8v4`, `int4`, `tq4`, and `tq3`, plus native `1M` context allocation on `tq3` and 500K DSpark throughput:
-
-| Metric | `k8v4` | `int4` | `tq4` | `tq3` |
-|---|---:|---:|---:|---:|
-| KV footprint per token | `12.125 KiB` | `8.125 KiB` | `8.125 KiB` | `6.125 KiB` |
-| 4K plain decode | `201.5 tok/s` | `201.8 tok/s` | `201.7 tok/s` | `203.8 tok/s` |
-| 32K plain decode | `188.6 tok/s` | `192.8 tok/s` | `192.9 tok/s` | `196.8 tok/s` |
-| 224K plain decode | `127.0 tok/s` | `145.1 tok/s` | `145.0 tok/s` | `157.0 tok/s` |
-| 500K plain decode | `87.3 tok/s` | `107.6 tok/s` | `107.6 tok/s` | `122.3 tok/s` |
-| 500K plain prefill | `5,500 tok/s` | `5,346 tok/s` | `5,167 tok/s` | `5,393 tok/s` |
-| 500K DSpark decode | `135.3 tok/s` | `192.0 tok/s` | `251.0 tok/s` | `167.3 tok/s` |
-| Peak VRAM at 512K plain | `23,587 MiB` | `21,587 MiB` | `21,587 MiB` | `20,595 MiB` |
-| Peak VRAM at 512K DSpark | `23,839 MiB` | `22,083 MiB` | `22,083 MiB` | `21,091 MiB` |
-| 1M ctx decode at 802K depth | OOM | OOM | OOM | `98.1 tok/s` in `23,523 MiB` |
-
-At 500K plain decode, `tq4` is 23.2% faster than `k8v4` while freeing 2,000 MiB of VRAM, and `tq3` is 40.0% faster than `k8v4` while freeing 2,992 MiB. `tq4` prefill at 500K is 3.3% slower than `int4` because of register table lookups in compute-bound prefill. The 1M `tq3` run allocated `ctx=1,000,256` natively in VRAM with zero host parking and measured `3,932 tok/s` prefill and `98.1 tok/s` decode at 801,758 prompt tokens, which is the maximum length of `long.jsonl`.
-
-### Vision Tower
-
-With `--vision --quant vision=int8`, the vision encoder streams 128-group W8A16 weights from pinned host RAM using single-launch [FlashAttention-2](https://arxiv.org/abs/2307.08691) and FP32 TwoSum LayerNorm. On RTX 4090, static vision VRAM drops from 610 MiB to 0.00 MiB, and encoding runs 2.07x to 4.83x faster than BF16 at 0.9993 to 0.9999 cosine similarity. Running 512K context with `k8v4`, DSpark, and `vision=int8` together fits in 23,837 to 24,007 MiB.
 
 ## Quality
 
@@ -260,8 +304,8 @@ Full-vocabulary logit fidelity and long-context needle recall against unquantize
 | Inkling-2-Mini | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Target MoE multimodal model and DSpark drafter |
 | TurboQuant | [arXiv:2504.19874](https://arxiv.org/abs/2504.19874) | Rotated Gaussian Lloyd-Max `tq4` and `tq3` KV codecs |
 | DSpark | [arXiv:2607.05147](https://arxiv.org/abs/2607.05147) | Semi-autoregressive parallel block drafter with Markov head |
+| SuffixDecoding | [arXiv:2411.04975](https://arxiv.org/abs/2411.04975) | Shipped Tier-1 live and Tier-2 `mmap` suffix tree and hybrid speculation |
 | FlashAttention-2 | [arXiv:2307.08691](https://arxiv.org/abs/2307.08691) | Single-launch tiled attention for prefill and vision encoder |
-| SuffixDecoding | [arXiv:2411.04975](https://arxiv.org/abs/2411.04975) | Reference design for next-round hybrid suffix tree speculation |
 | llama.cpp | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | GGUF container format compatibility |
 | tela | [sfumato-ai/tela](https://github.com/sfumato-ai/tela) | Sibling C++20 and CUDA video and image inference engine |
 
