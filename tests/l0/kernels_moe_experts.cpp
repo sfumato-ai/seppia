@@ -1291,12 +1291,81 @@ void run_moe_bench(const GpuContext& ctx) {
     bench_pair("Inkling MXFP8", moe::Shape{}, weights::ExpertFormat::mxfp8,
                weights::ExpertFormat::mxfp8, weights::GateUpLayout::interleaved, 35);
 }
+
+void run_prefill_q8_bench(const GpuContext& ctx) {
+    constexpr moe::Shape k_sh = moe::Shape::from(ModelConfig::qwen4_35b_a3b());
+    const weights::GateUpLayout layout = weights::GateUpLayout::split;
+    if (!moe::wgemm_q8_supported(weights::ExpertFormat::iq4_xs, layout, true, ctx.facts, k_sh)) return;
+    const std::size_t up_bytes = static_cast<std::size_t>(k_sh.experts) * 2 * k_sh.inter * (k_sh.hidden / 256) * 136;
+    const std::size_t dn_bytes = static_cast<std::size_t>(k_sh.experts) * k_sh.hidden * (k_sh.inter / 256) * 144;
+    DeviceArray<uint8_t> w13(up_bytes), w2(dn_bytes);
+    CUDA_CHECK(cudaMemsetAsync(w13.get(), 0x3c, w13.bytes(), ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(w2.get(), 0x3c, w2.bytes(), ctx.stream.get()));
+    weights::Expert ex{};
+    ex.w13 = w13.get();
+    ex.w2 = w2.get();
+    ex.w13_format = weights::ExpertFormat::iq4_xs;
+    ex.w2_format = weights::ExpertFormat::q4_k;
+    ex.gate_up = layout;
+
+    Rng rng(4096);
+    std::vector<float> bias(static_cast<std::size_t>(k_sh.experts));
+    for (float& b : bias) b = static_cast<float>(rng.normal() * 0.7);
+    std::printf("%-26s | %9s | %9s | %8s | %8s\n", "prefill wgemm_q8", "up us", "down us", "up TOPS", "dn TOPS");
+    for (int tokens : {512, 1024, 2048}) {
+        std::vector<float> logits(static_cast<std::size_t>(tokens) * k_sh.experts);
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+            logits[i] = static_cast<float>(rng.normal()) + bias[i % bias.size()];
+        }
+        DeviceArray<float> d_logits(logits), d_wts(static_cast<std::size_t>(tokens) * k_sh.top_k);
+        DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * k_sh.top_k), d_counts(k_sh.experts);
+        DeviceArray<uint16_t> d_x(static_cast<std::size_t>(tokens) * k_sh.hidden),
+            d_act(static_cast<std::size_t>(tokens) * k_sh.top_k * k_sh.inter),
+            d_down(static_cast<std::size_t>(tokens) * k_sh.top_k * k_sh.hidden);
+        DeviceArray<int8_t> d_x_i8(static_cast<std::size_t>(tokens) * k_sh.hidden),
+            d_act_i8(static_cast<std::size_t>(tokens) * k_sh.top_k * k_sh.inter);
+        DeviceArray<float> d_x_ds(static_cast<std::size_t>(tokens) * (k_sh.hidden / 32) * 2),
+            d_act_ds(static_cast<std::size_t>(tokens) * k_sh.top_k * (k_sh.inter / 32) * 2);
+        CUDA_CHECK(cudaMemsetAsync(d_x.get(), 0x3c, d_x.bytes(), ctx.stream.get()));
+        const moe::WorkspaceBytes wb = moe::workspace_bytes(ctx.facts, ctx.paths, 8, tokens, k_sh);
+        DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+        DeviceArray<uint32_t> counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+        moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+        const moe::RouteWork work = moe::bind_route_work(ws, tokens, k_sh);
+        moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_counts.get(),
+                  ctx.stream.get(), k_sh, true);
+        moe::route(d_idx.get(), tokens, work, ctx.stream.get());
+        moe::quantize_q8(d_x.get(), tokens, k_sh.hidden, d_x_i8.get(), d_x_ds.get(), ctx.stream.get());
+        moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act.get(), ctx.facts,
+                              ctx.stream.get());
+        moe::quantize_q8(d_act.get(), tokens * k_sh.top_k, k_sh.inter, d_act_i8.get(), d_act_ds.get(),
+                         ctx.stream.get());
+        const double up_us = bench_stream_avg_us(ctx.stream.get(), 3, 20, [&](int) {
+            moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act.get(), ctx.facts,
+                                  ctx.stream.get());
+        }, true);
+        const double dn_us = bench_stream_avg_us(ctx.stream.get(), 3, 20, [&](int) {
+            moe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, work, d_down.get(), ctx.facts,
+                               ctx.stream.get());
+        }, true);
+        const double macs = static_cast<double>(tokens) * k_sh.top_k * 2.0 * k_sh.inter * k_sh.hidden;
+        char label[64];
+        std::snprintf(label, sizeof(label), "iq4_xs/q4_k T=%d", tokens);
+        std::printf("%-26s | %9.1f | %9.1f | %8.1f | %8.1f\n", label, up_us, dn_us,
+                    2.0 * macs / (up_us * 1e6), macs / (dn_us * 1e6));
+    }
+}
 }  // namespace
 
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_experts", [] {
         GpuContext ctx;
+        if (const char* env = std::getenv("SEPPIA_MOE_PREFILL_BENCH");
+            env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+            run_prefill_q8_bench(ctx);
+            return;
+        }
         if (const char* env = std::getenv("SEPPIA_MOE_BENCH");
             env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
             run_moe_bench(ctx);
