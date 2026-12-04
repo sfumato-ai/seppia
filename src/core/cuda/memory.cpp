@@ -8,7 +8,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -16,7 +19,26 @@
 namespace seppia::cuda {
 namespace {
 
-constexpr std::size_t k_hugepage_bytes = std::size_t{2} << 20;
+std::atomic<std::size_t> g_pinned_bytes{0};
+
+std::size_t align_page_checked(std::size_t bytes) {
+    if (bytes == 0) throw std::invalid_argument("cuda::PinnedHost: bytes must be nonzero");
+    const std::size_t pg = os::page_size_bytes();
+    if (bytes > std::numeric_limits<std::size_t>::max() - (pg - 1)) throw std::bad_alloc();
+    return math::align_up(bytes, pg);
+}
+
+bool reserve_pin_quota(std::size_t span) noexcept {
+    const std::size_t limit = os::host_pin_limit_bytes();
+    std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
+    for (;;) {
+        if (span > limit || cur > limit - span) return false;
+        if (g_pinned_bytes.compare_exchange_weak(cur, cur + span, std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
 
 void copy_checked_async(void* dst, const void* src, std::size_t count_bytes, cudaMemcpyKind kind,
                         Stream stream, const char* op) {
@@ -101,32 +123,16 @@ void DeviceBuffer::reset() noexcept {
 }
 
 PinnedHost::PinnedHost(std::size_t bytes, UnpinnedTag) {
-    if (bytes == 0) throw std::invalid_argument("cuda::PinnedHost: bytes must be nonzero");
-    if (bytes >= k_hugepage_bytes) {
-        const std::size_t aligned = math::align_up(bytes, k_hugepage_bytes);
-        void* huge = nullptr;
-        try {
-            huge = os::alloc_hugepage(aligned);
-        } catch (...) {
-            huge = nullptr;
-        }
-        if (huge != nullptr) {
-            data_ = static_cast<std::byte*>(huge);
-            bytes_ = bytes;
-            mapped_bytes_ = aligned;
-            backing_ = Backing::hugepage;
-            return;
-        }
-    }
-    const std::size_t pg = os::page_size_bytes();
-    const std::size_t aligned = math::align_up(bytes, pg);
-    data_ = static_cast<std::byte*>(os::alloc_aligned(aligned, pg));
+    mapped_bytes_ = align_page_checked(bytes);
+    data_ = static_cast<std::byte*>(os::alloc_host(mapped_bytes_));
     bytes_ = bytes;
-    mapped_bytes_ = aligned;
-    backing_ = Backing::aligned;
 }
 
 PinnedHost PinnedHost::unpinned(std::size_t bytes) { return PinnedHost(bytes, UnpinnedTag{}); }
+
+std::size_t PinnedHost::total_pinned_bytes() noexcept {
+    return g_pinned_bytes.load(std::memory_order_relaxed);
+}
 
 PinnedHost::PinnedHost(std::size_t bytes, std::size_t headroom_bytes)
     : PinnedHost(bytes, UnpinnedTag{}) {
@@ -135,23 +141,43 @@ PinnedHost::PinnedHost(std::size_t bytes, std::size_t headroom_bytes)
 
 bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes,
                      const char* perf_key) {
-    unpin();
-    if (!data_ || bytes == 0 || offset_bytes >= bytes_) return true;
+    if (!data_ || bytes == 0 || offset_bytes >= bytes_) {
+        unpin();
+        return true;
+    }
     const std::size_t clamped = std::min(bytes, bytes_ - offset_bytes);
     const std::size_t pg = os::page_size_bytes();
     const std::size_t start = (offset_bytes / pg) * pg;
     const std::size_t end = std::min(mapped_bytes_, math::align_up(offset_bytes + clamped, pg));
     const std::size_t span = end - start;
-    if (span == 0) return true;
+    if (span == 0) {
+        unpin();
+        return true;
+    }
+    if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
 
-    if (!os::has_ram_headroom(span, headroom_bytes)) {
+    unpin();
+    const os::HostMemInfo mem = os::host_mem_info();
+    const std::size_t eff_headroom =
+        headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
+    const std::size_t avail = mem.available_bytes;
+    if (mem.total_bytes > 0 && (span > avail || eff_headroom > avail - span)) {
         if (perf_key) perf::state().note(perf_key, "low_host_ram");
         return false;
     }
-    if (!os::within_pin_limit(span)) {
+    if (!reserve_pin_quota(span)) {
         if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
         return false;
     }
+
+    const std::size_t raw_phys =
+        mem.available_bytes >= mem.reclaimable_ws_bytes
+            ? (mem.available_bytes - mem.reclaimable_ws_bytes)
+            : 0;
+    if (mem.reclaimable_ws_bytes > 0 && (span > raw_phys || eff_headroom > raw_phys - span)) {
+        os::trim_working_set(std::size_t{256} << 20);
+    }
+
     const cudaError_t err = cudaHostRegister(data_ + start, span, cudaHostRegisterPortable);
     if (err == cudaSuccess) {
         pinned_base_ = data_ + start;
@@ -159,6 +185,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
         is_pinned_ = true;
         return true;
     }
+    g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
     (void)cudaGetLastError();
     if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
     return false;
@@ -167,6 +194,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
 void PinnedHost::unpin() noexcept {
     if (is_pinned_ && pinned_base_ != nullptr) {
         (void)cudaHostUnregister(pinned_base_);
+        g_pinned_bytes.fetch_sub(pinned_bytes_, std::memory_order_acq_rel);
     }
     pinned_base_ = nullptr;
     pinned_bytes_ = 0;
@@ -181,7 +209,6 @@ PinnedHost::PinnedHost(PinnedHost&& other) noexcept
       bytes_(std::exchange(other.bytes_, 0)),
       mapped_bytes_(std::exchange(other.mapped_bytes_, 0)),
       pinned_bytes_(std::exchange(other.pinned_bytes_, 0)),
-      backing_(std::exchange(other.backing_, Backing::none)),
       is_pinned_(std::exchange(other.is_pinned_, false)) {}
 
 PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
@@ -192,7 +219,6 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
         bytes_ = std::exchange(other.bytes_, 0);
         mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
         pinned_bytes_ = std::exchange(other.pinned_bytes_, 0);
-        backing_ = std::exchange(other.backing_, Backing::none);
         is_pinned_ = std::exchange(other.is_pinned_, false);
     }
     return *this;
@@ -201,21 +227,11 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
 void PinnedHost::reset() noexcept {
     unpin();
     if (data_ != nullptr) {
-        switch (backing_) {
-            case Backing::none:
-                break;
-            case Backing::hugepage:
-                os::free_hugepage(data_, mapped_bytes_);
-                break;
-            case Backing::aligned:
-                os::free_aligned(data_);
-                break;
-        }
+        os::free_host(data_, mapped_bytes_);
         data_ = nullptr;
     }
     bytes_ = 0;
     mapped_bytes_ = 0;
-    backing_ = Backing::none;
 }
 
 MappedHost::MappedHost(std::size_t bytes) {
@@ -233,6 +249,7 @@ MappedHost::MappedHost(std::size_t bytes) {
         CUDA_CHECK(dev_err);
     }
     std::memset(ptr, 0, bytes);
+    g_pinned_bytes.fetch_add(bytes, std::memory_order_acq_rel);
     data_ = ptr;
     device_ptr_ = dev;
     bytes_ = bytes;
@@ -258,6 +275,7 @@ MappedHost& MappedHost::operator=(MappedHost&& other) noexcept {
 void MappedHost::reset() noexcept {
     if (data_ != nullptr) {
         (void)cudaFreeHost(data_);
+        g_pinned_bytes.fetch_sub(bytes_, std::memory_order_acq_rel);
         data_ = nullptr;
     }
     device_ptr_ = nullptr;
@@ -265,9 +283,10 @@ void MappedHost::reset() noexcept {
 }
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!os::has_ram_headroom(bytes, headroom_bytes) || !os::within_pin_limit(bytes)) {
-        return std::nullopt;
-    }
+    if (!os::has_ram_headroom(bytes, headroom_bytes)) return std::nullopt;
+    const std::size_t limit = os::host_pin_limit_bytes();
+    const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
+    if (bytes > limit || cur > limit - bytes) return std::nullopt;
     try {
         PinnedHost buf(bytes, headroom_bytes);
         if (!buf.is_pinned()) return std::nullopt;
@@ -279,7 +298,10 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes)
 }
 
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!os::has_ram_headroom(bytes, headroom_bytes) || !os::within_pin_limit(bytes)) return std::nullopt;
+    if (!os::has_ram_headroom(bytes, headroom_bytes)) return std::nullopt;
+    const std::size_t limit = os::host_pin_limit_bytes();
+    const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
+    if (bytes > limit || cur > limit - bytes) return std::nullopt;
     try {
         return MappedHost(bytes);
     } catch (...) {

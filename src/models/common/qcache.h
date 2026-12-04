@@ -83,6 +83,7 @@ class Archive {
 
     const EntryView* find(uint32_t role, int32_t layer) const noexcept;
     const std::filesystem::path& path() const noexcept { return file_.path(); }
+    const os::MappedFile* mapped_file() const noexcept { return &file_; }
     uint64_t cache_key() const noexcept { return cache_key_; }
     std::size_t size() const noexcept { return entries_.size(); }
     std::span<const EntryView> entries() const noexcept { return entries_; }

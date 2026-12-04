@@ -418,7 +418,7 @@ void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
             throw std::runtime_error(out_path.string() + ": write failed");
         }
     }
-    std::filesystem::rename(tmp, out_path);
+    os::atomic_replace(tmp, out_path);
 }
 
 }  // namespace seppia::draft

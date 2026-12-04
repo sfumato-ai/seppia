@@ -8,7 +8,7 @@
 
 namespace seppia::cuda {
 
-inline constexpr std::size_t k_default_pin_headroom_bytes = std::size_t{256} << 20;
+inline constexpr std::size_t k_default_pin_headroom_bytes = std::size_t{512} << 20;
 
 class DeviceBuffer {
   public:
@@ -54,6 +54,7 @@ class PinnedHost {
     PinnedHost& operator=(PinnedHost&& other) noexcept;
 
     static PinnedHost unpinned(std::size_t bytes);
+    static std::size_t total_pinned_bytes() noexcept;
 
     bool pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes = 0,
              const char* perf_key = "host_pin_pageable");
@@ -70,11 +71,6 @@ class PinnedHost {
     void reset() noexcept;
 
   private:
-    enum class Backing : uint8_t {
-        none = 0,
-        hugepage,
-        aligned,
-    };
     struct UnpinnedTag {};
 
     PinnedHost(std::size_t bytes, UnpinnedTag);
@@ -84,7 +80,6 @@ class PinnedHost {
     std::size_t bytes_ = 0;
     std::size_t mapped_bytes_ = 0;
     std::size_t pinned_bytes_ = 0;
-    Backing backing_ = Backing::none;
     bool is_pinned_ = false;
 };
 

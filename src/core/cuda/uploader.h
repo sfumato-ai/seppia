@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <filesystem>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -19,11 +18,33 @@
 namespace seppia::cuda {
 
 struct UploadSlice {
-    std::filesystem::path path;
+    const os::MappedFile* file = nullptr;
     uint64_t file_offset_bytes = 0;
     std::size_t size_bytes = 0;
     void* dst_dev = nullptr;
-    const std::byte* mapped_src = nullptr;
+    const std::byte* host_src = nullptr;
+
+    const std::byte* ptr() const noexcept {
+        if (host_src != nullptr) return host_src;
+        return (file != nullptr && file_offset_bytes <= file->size())
+                   ? (file->data() + file_offset_bytes)
+                   : nullptr;
+    }
+};
+
+struct HostReadSlice {
+    const os::MappedFile* file = nullptr;
+    uint64_t file_offset_bytes = 0;
+    std::size_t size_bytes = 0;
+    void* dst_host = nullptr;
+    const std::byte* host_src = nullptr;
+
+    const std::byte* ptr() const noexcept {
+        if (host_src != nullptr) return host_src;
+        return (file != nullptr && file_offset_bytes <= file->size())
+                   ? (file->data() + file_offset_bytes)
+                   : nullptr;
+    }
 };
 
 struct UploadStats {
@@ -35,6 +56,12 @@ class Uploader {
   public:
     static constexpr int k_bounce_count = 2;
     static constexpr std::size_t k_bounce_bytes = std::size_t{64} << 20;
+    static constexpr std::size_t k_min_chunk_bytes = std::size_t{256} << 10;
+    static constexpr std::size_t k_parallel_min_bytes = std::size_t{4} << 20;
+    static constexpr std::size_t k_headroom_bytes = std::size_t{512} << 20;
+    static constexpr std::size_t k_direct_align_bytes = 4096;
+    static constexpr std::size_t k_coalesce_gap_bytes = std::size_t{64} << 10;
+    static constexpr std::size_t k_host_bounce_bytes = std::size_t{16} << 20;
     static constexpr int k_reader_threads = 4;
 
     explicit Uploader(std::size_t bounce_bytes = k_bounce_bytes,
@@ -45,40 +72,67 @@ class Uploader {
     Uploader& operator=(const Uploader&) = delete;
 
     UploadStats upload(std::span<const UploadSlice> slices, Stream stream);
+    void read_host(void* dst_host, const os::MappedFile* file, uint64_t file_offset_bytes,
+                   std::size_t size_bytes, const std::byte* host_src = nullptr);
+    void read_host_batch(std::span<const HostReadSlice> copies);
+    void drain() noexcept;
+    void release_gpu() noexcept;
+    bool ready() const noexcept { return ready_; }
 
   private:
-    struct ReadTask {
-        os::FileHandle file = os::k_invalid_file;
-        const std::byte* mapped_src = nullptr;
-        uint64_t file_offset_bytes = 0;
-        std::size_t size_bytes = 0;
-        std::byte* bounce_dst = nullptr;
+    enum class JobKind : uint8_t { copy_warm, read_direct, read_cached };
+
+    struct Job {
+        JobKind kind = JobKind::copy_warm;
+        std::byte* dst = nullptr;
+        const std::byte* src = nullptr;
+        const os::MappedFile* file = nullptr;
+        std::size_t file_off = 0;
+        std::size_t bytes = 0;
+        std::size_t align = 64;
     };
 
-    struct BounceSlot {
-        PinnedHost buffer;
-        Event dma_done;
-        bool inflight = false;
-    };
-
-    void worker_main();
+    bool ensure_gpu();
+    std::byte* ensure_host_bounce();
+    std::byte* acquire_slot();
+    void submit_slot(Stream stream);
+    void record_or_sync_slot(Stream stream) noexcept;
+    std::size_t fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
+                               std::size_t span_bytes, std::size_t align);
+    void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
+                         std::size_t bytes, std::size_t align);
+    void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
+    void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
+                    std::size_t bytes, std::size_t align);
+    void run_cached(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
+                    std::size_t bytes);
+    static void run_slice(const Job& j, int tid, int nthreads);
+    void run_job(const Job& job);
+    void worker_loop(int tid);
+    void clear_gpu_buffers() noexcept;
     void stop_workers() noexcept;
-    void drain_slots(bool is_nothrow);
-    void dispatch_reads(std::vector<ReadTask> tasks);
 
-    std::size_t bounce_bytes_ = 0;
-    std::array<BounceSlot, k_bounce_count> slots_{};
+    std::size_t bounce_bytes_ = k_bounce_bytes;
+    int threads_ = k_reader_threads;
+    std::array<PinnedHost, k_bounce_count> buf_{};
+    std::array<Event, k_bounce_count> done_{};
+    std::array<bool, k_bounce_count> in_flight_{false, false};
+    int slot_ = 0;
+    bool gpu_init_attempted_ = false;
+    bool ready_ = false;
+
+    std::byte* host_bounce_ = nullptr;
+    std::size_t host_bounce_alloc_bytes_ = 0;
+
     std::vector<std::thread> workers_;
-
     std::mutex mu_;
-    std::condition_variable work_cv_;
+    std::condition_variable cv_;
     std::condition_variable done_cv_;
-    bool stopping_ = false;
-    uint64_t generation_ = 0;
-    int active_workers_ = 0;
-    std::vector<ReadTask> tasks_;
-    std::size_t next_task_ = 0;
-    std::exception_ptr error_;
+    Job job_{};
+    std::exception_ptr job_err_;
+    uint64_t gen_ = 0;
+    int pending_ = 0;
+    bool stop_ = false;
 };
 
 }  // namespace seppia::cuda

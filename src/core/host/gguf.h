@@ -110,6 +110,7 @@ class File {
     File& operator=(File&&) noexcept = default;
 
     const std::filesystem::path& path() const noexcept { return mapped_.path(); }
+    const os::MappedFile* mapped_file() const noexcept { return &mapped_; }
     std::size_t file_size() const noexcept { return mapped_.size(); }
     uint32_t version() const noexcept { return version_; }
     std::size_t alignment() const noexcept { return alignment_; }

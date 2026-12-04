@@ -120,9 +120,9 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
         return false;
     }
 
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, file_path, ec);
-    if (ec) {
+    try {
+        os::atomic_replace(tmp_path, file_path, true);
+    } catch (const std::exception&) {
         cleanup();
         return false;
     }

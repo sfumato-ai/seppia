@@ -312,8 +312,11 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     out.close();
     if (!out.good()) return fail_write("flush failed for");
 
-    std::filesystem::rename(tmp_path, file_path, ec);
-    if (ec) return fail_write("rename failed (" + ec.message() + ") for");
+    try {
+        os::atomic_replace(tmp_path, file_path, true);
+    } catch (const std::exception& ex) {
+        return fail_write(std::string("rename failed (") + ex.what() + ") for");
+    }
     return true;
 }
 

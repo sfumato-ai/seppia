@@ -53,6 +53,7 @@ class File {
     File& operator=(File&&) noexcept = default;
 
     const std::filesystem::path& path() const noexcept { return mapped_.path(); }
+    const os::MappedFile* mapped_file() const noexcept { return &mapped_; }
     std::size_t file_size() const noexcept { return mapped_.size(); }
     uint64_t data_offset() const noexcept { return data_offset_; }
     const StringMap<std::string>& metadata() const noexcept { return metadata_; }

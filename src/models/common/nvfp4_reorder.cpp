@@ -7,6 +7,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace seppia::model {
 namespace {
@@ -260,6 +262,36 @@ void dequant_nvfp4_ggml(const uint8_t* src, int cols, float* out, float global_s
     }
 }
 
+template <class Fn>
+void parallel_experts(int experts, Fn&& fn) {
+    if (experts < 16) {
+        fn(0, experts);
+        return;
+    }
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    const int threads = std::clamp(hw > 0 ? hw : 4, 1, std::min(experts, 8));
+    if (threads <= 1) {
+        fn(0, experts);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(threads - 1));
+    try {
+        for (int t = 1; t < threads; ++t) {
+            const int begin = (experts * t) / threads;
+            const int end = (experts * (t + 1)) / threads;
+            pool.emplace_back([&, begin, end] { fn(begin, end); });
+        }
+        fn(0, experts / threads);
+    } catch (...) {
+        for (std::thread& th : pool) {
+            if (th.joinable()) th.join();
+        }
+        throw;
+    }
+    for (std::thread& th : pool) th.join();
+}
+
 }  // namespace
 
 float ue4m3_to_f32(uint8_t bits) noexcept {
@@ -336,31 +368,51 @@ void reorder_nvfp4_gate_up_experts(const void* ggml_data, int experts, int inter
     const std::size_t scale_row_bytes = static_cast<std::size_t>(hidden / k_nvfp4_subblock_elems);
     const std::size_t rows_per_expert = static_cast<std::size_t>(2) * static_cast<std::size_t>(inter);
 
-    for (int e = 0; e < experts; ++e) {
-        const std::size_t expert_row_base = static_cast<std::size_t>(e) * rows_per_expert;
-        for (int r = 0; r < inter; ++r) {
-            const std::size_t src_gate_row = expert_row_base + static_cast<std::size_t>(r);
-            const std::size_t src_up_row = expert_row_base + static_cast<std::size_t>(inter + r);
-            const std::size_t dst_gate_row = expert_row_base + static_cast<std::size_t>(2 * r);
-            const std::size_t dst_up_row = dst_gate_row + 1;
+    parallel_experts(experts, [&](int e_begin, int e_end) {
+        for (int e = e_begin; e < e_end; ++e) {
+            const std::size_t expert_row_base = static_cast<std::size_t>(e) * rows_per_expert;
+            for (int r = 0; r < inter; ++r) {
+                const std::size_t src_gate_row = expert_row_base + static_cast<std::size_t>(r);
+                const std::size_t src_up_row = expert_row_base + static_cast<std::size_t>(inter + r);
+                const std::size_t dst_gate_row = expert_row_base + static_cast<std::size_t>(2 * r);
+                const std::size_t dst_up_row = dst_gate_row + 1;
 
-            reorder_nvfp4_row(src + src_gate_row * src_row_bytes, hidden,
-                              out_codes + dst_gate_row * code_row_bytes,
-                              out_scales + dst_gate_row * scale_row_bytes);
-            reorder_nvfp4_row(src + src_up_row * src_row_bytes, hidden,
-                              out_codes + dst_up_row * code_row_bytes,
-                              out_scales + dst_up_row * scale_row_bytes);
+                reorder_nvfp4_row(src + src_gate_row * src_row_bytes, hidden,
+                                  out_codes + dst_gate_row * code_row_bytes,
+                                  out_scales + dst_gate_row * scale_row_bytes);
+                reorder_nvfp4_row(src + src_up_row * src_row_bytes, hidden,
+                                  out_codes + dst_up_row * code_row_bytes,
+                                  out_scales + dst_up_row * scale_row_bytes);
+            }
         }
-    }
+    });
 }
 
 void reorder_nvfp4_down_experts(const void* ggml_data, int experts, int hidden, int inter,
                                 uint8_t* out_codes, uint8_t* out_scales) {
+    if (!ggml_data || !out_codes || !out_scales) {
+        throw std::invalid_argument("reorder_nvfp4_down_experts: null pointer");
+    }
     if (experts <= 0 || hidden <= 0) {
         throw std::invalid_argument("reorder_nvfp4_down_experts: experts and hidden must be positive");
     }
     require_divisible(inter, k_nvfp4_ggml_block_elems, "reorder_nvfp4_down_experts");
-    reorder_nvfp4_matrix(ggml_data, experts * hidden, inter, out_codes, out_scales);
+
+    const auto* src = static_cast<const uint8_t*>(ggml_data);
+    const std::size_t src_exp_bytes =
+        static_cast<std::size_t>(hidden) *
+        static_cast<std::size_t>(inter / k_nvfp4_ggml_block_elems) * sizeof(BlockNvfp4Ggml);
+    const std::size_t code_exp_bytes = static_cast<std::size_t>(hidden) * (inter / 2);
+    const std::size_t scale_exp_bytes =
+        static_cast<std::size_t>(hidden) * (inter / k_nvfp4_subblock_elems);
+
+    parallel_experts(experts, [&](int e_begin, int e_end) {
+        for (int e = e_begin; e < e_end; ++e) {
+            reorder_nvfp4_matrix(src + static_cast<std::size_t>(e) * src_exp_bytes, hidden, inter,
+                                 out_codes + static_cast<std::size_t>(e) * code_exp_bytes,
+                                 out_scales + static_cast<std::size_t>(e) * scale_exp_bytes);
+        }
+    });
 }
 
 void resolve_nvfp4_factors(std::span<const float> gguf_scale, int experts, std::span<float> out_factors) {

@@ -23,6 +23,7 @@ struct TensorInfo {
     uint64_t file_offset = 0;
     std::size_t bytes = 0;
     std::filesystem::path file_path;
+    const os::MappedFile* mapped = nullptr;
     bool external = false;
 };
 

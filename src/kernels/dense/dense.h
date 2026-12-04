@@ -102,6 +102,9 @@ void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, fl
 void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, float* out_scales,
                         Stream stream);
 
+void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void* dst_ds,
+                Stream stream);
+
 struct MixRowCopy {
     const float* src = nullptr;
     int64_t src_stride = 0;

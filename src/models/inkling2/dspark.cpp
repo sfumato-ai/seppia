@@ -136,11 +136,11 @@ void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::Tenso
                        std::vector<std::vector<uint16_t>>& converted_host) {
     if (info.storage == weights::Storage::bf16) {
         slices.push_back(cuda::UploadSlice{
-            info.file_path,
+            info.mapped,
             info.file_offset,
             info.bytes,
             dst_dev,
-            info.data,
+            info.mapped ? nullptr : info.data,
         });
         return;
     }
@@ -150,7 +150,7 @@ void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::Tenso
     converted_host.push_back(std::move(bf16));
     const std::vector<uint16_t>& owned = converted_host.back();
     slices.push_back(cuda::UploadSlice{
-        {},
+        nullptr,
         0,
         owned.size() * sizeof(uint16_t),
         dst_dev,
