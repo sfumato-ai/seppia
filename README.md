@@ -7,7 +7,7 @@
 </p>
 
 <h3 align="center">
-Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini
+Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini with 1M context on one 24 GiB GPU
 </h3>
 
 <p align="center">
