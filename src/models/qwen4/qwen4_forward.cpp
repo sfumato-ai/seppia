@@ -1345,8 +1345,11 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         }
 
         if (active_drafter != nullptr) {
-            active_drafter->note_prompt(safe_toks, record_taps ? taps.data : nullptr, pos0,
-                                        c.stream);
+            const uint16_t* tap_ptr =
+                record_taps
+                    ? taps.data
+                    : (wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(hc_state.data) : nullptr);
+            active_drafter->note_prompt(safe_toks, tap_ptr, pos0, c.stream);
         }
 
         state_->token_history.insert(state_->token_history.end(), chunk_toks.begin(),

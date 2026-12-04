@@ -60,6 +60,7 @@ std::string drafter_label(const LiveStats& stats) {
     switch (stats.drafter) {
         case draft::Kind::dspark:  return "DSpark drafter";
         case draft::Kind::dflash2: return "DFlash2 drafter";
+        case draft::Kind::mtp:     return "MTP drafter";
         case draft::Kind::suffix:  return "Suffix drafter";
         case draft::Kind::hybrid: return "DSpark + Suffix drafter";
         case draft::Kind::none:   return "no drafter";

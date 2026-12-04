@@ -1118,4 +1118,102 @@ void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* m
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(k_threads)
+mtp_concat_eh_vec8_kernel(const Bf16x8* __restrict__ e_norm, const Bf16x8* __restrict__ h_norm,
+                          Bf16x8* __restrict__ out, int total_rows, int n_vec, int hc_count) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t total = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(n_vec);
+    if (idx >= total) return;
+    const int row = static_cast<int>(idx / static_cast<std::size_t>(n_vec));
+    const int v = static_cast<int>(idx % static_cast<std::size_t>(n_vec));
+    const int t = row / hc_count;
+    const std::size_t out_row = static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * n_vec);
+    out[out_row + static_cast<std::size_t>(v)] =
+        e_norm[static_cast<std::size_t>(t) * static_cast<std::size_t>(n_vec) +
+               static_cast<std::size_t>(v)];
+    out[out_row + static_cast<std::size_t>(n_vec + v)] = h_norm[idx];
+}
+
+__global__ void __launch_bounds__(k_threads)
+mtp_concat_eh_kernel(const __nv_bfloat16* __restrict__ e_norm,
+                     const __nv_bfloat16* __restrict__ h_norm, __nv_bfloat16* __restrict__ out,
+                     int total_rows, int hidden, int hc_count) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t total =
+        static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden);
+    if (idx >= total) return;
+    const int row = static_cast<int>(idx / static_cast<std::size_t>(hidden));
+    const int d = static_cast<int>(idx % static_cast<std::size_t>(hidden));
+    const int t = row / hc_count;
+    const std::size_t out_row =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * hidden);
+    out[out_row + static_cast<std::size_t>(d)] =
+        e_norm[static_cast<std::size_t>(t) * static_cast<std::size_t>(hidden) +
+               static_cast<std::size_t>(d)];
+    out[out_row + static_cast<std::size_t>(hidden + d)] = h_norm[idx];
+}
+
+void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm,
+                        __nv_bfloat16* out, int tokens, int hidden, int hc_count,
+                        cudaStream_t stream) {
+    if (tokens <= 0 || hidden <= 0 || hc_count <= 0) return;
+    SEPPIA_CHECK(e_norm != nullptr && h_norm != nullptr && out != nullptr,
+                 "qwen4::mtp_concat_eh_bf16: null pointer");
+    const int total_rows = tokens * hc_count;
+    if ((hidden & 7) == 0 && is_aligned_16(e_norm) && is_aligned_16(h_norm) &&
+        is_aligned_16(out)) {
+        const int n_vec = hidden >> 3;
+        const std::size_t total =
+            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(n_vec);
+        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+        mtp_concat_eh_vec8_kernel<<<grid, k_threads, 0, stream>>>(
+            reinterpret_cast<const Bf16x8*>(e_norm), reinterpret_cast<const Bf16x8*>(h_norm),
+            reinterpret_cast<Bf16x8*>(out), total_rows, n_vec, hc_count);
+    } else {
+        const std::size_t total =
+            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden);
+        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+        mtp_concat_eh_kernel<<<grid, k_threads, 0, stream>>>(e_norm, h_norm, out, total_rows,
+                                                             hidden, hc_count);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(k_threads)
+mtp_add_broadcast_kernel(const __nv_bfloat16* __restrict__ h_proj,
+                         const __nv_bfloat16* __restrict__ e_proj,
+                         __nv_bfloat16* __restrict__ out, int total_rows, int hidden,
+                         int hc_count) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t total =
+        static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden);
+    if (idx >= total) return;
+    const int row = static_cast<int>(idx / static_cast<std::size_t>(hidden));
+    const int d = static_cast<int>(idx % static_cast<std::size_t>(hidden));
+    const int t = row / hc_count;
+    const float sum = __bfloat162float(h_proj[idx]) +
+                      __bfloat162float(e_proj[static_cast<std::size_t>(t) *
+                                                  static_cast<std::size_t>(hidden) +
+                                              static_cast<std::size_t>(d)]);
+    out[idx] = __float2bfloat16_rn(sum);
+}
+
+void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_proj,
+                            __nv_bfloat16* out, int tokens, int hidden, int hc_count,
+                            cudaStream_t stream) {
+    if (tokens <= 0 || hidden <= 0 || hc_count <= 0) return;
+    SEPPIA_CHECK(h_proj != nullptr && e_proj != nullptr && out != nullptr,
+                 "qwen4::mtp_add_broadcast_bf16: null pointer");
+    const int total_rows = tokens * hc_count;
+    const std::size_t total =
+        static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden);
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+    mtp_add_broadcast_kernel<<<grid, k_threads, 0, stream>>>(h_proj, e_proj, out, total_rows,
+                                                             hidden, hc_count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4

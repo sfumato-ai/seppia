@@ -1577,6 +1577,8 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
                          "draft::make: DFlash2 requires shared target weights");
             return dflash2::make_dflash2(settings, facts, use_cuda_graphs, model_path,
                                          *shared_weights, max_ctx_tokens, stream);
+        case Kind::mtp:
+            throw std::invalid_argument("draft::make: mtp requires a model with native MTP weights");
         case Kind::suffix:
             return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream);
         case Kind::hybrid:

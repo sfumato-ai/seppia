@@ -1,4 +1,5 @@
 #include "models/qwen4/qwen4.h"
+#include "models/qwen4/mtp.h"
 #include "models/qwen4/qwen4_internal.h"
 
 #include "core/cuda/check.h"
@@ -102,14 +103,28 @@ draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
     return sw;
 }
 
+bool Qwen4Runtime::has_native_mtp() const noexcept {
+    return weights_ != nullptr && weights_->has_mtp_tensors;
+}
+
+std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
+    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+    if (!has_native_mtp()) return nullptr;
+    return make_mtp_drafter(*this, kind, settings, max_ctx_tokens);
+}
+
 void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
     graphs_.clear();
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
     num_taps_ = 0;
+    wants_raw_hc_ = false;
     if (drafter_ != nullptr && drafter_->has_taps()) {
         const std::span<const int> ids = drafter_->requested_tap_layers();
-        SEPPIA_CHECK(!ids.empty(), "qwen4::bind_drafter: tap drafter reported no target layers");
+        if (ids.empty()) {
+            wants_raw_hc_ = true;
+            return;
+        }
         for (std::size_t i = 0; i < ids.size(); ++i) {
             const int layer_id = ids[i];
             SEPPIA_CHECK(layer_id >= 0 && layer_id < model_.num_layers,
@@ -445,6 +460,7 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     graphs_.clear();
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
+    resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
     reset_state();
     perf::state().decode_graph.hit(graphs_enabled_, "disabled by config", false);
     if (drafter_ != nullptr || cfg_.enable_spec) {

@@ -67,4 +67,13 @@ void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);
+
+void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm,
+                        __nv_bfloat16* out, int tokens, int hidden, int hc_count,
+                        cudaStream_t stream);
+
+void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_proj,
+                            __nv_bfloat16* out, int tokens, int hidden, int hc_count,
+                            cudaStream_t stream);
+
 }  // namespace seppia::models::qwen4::kernels_q4

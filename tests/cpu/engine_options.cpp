@@ -255,6 +255,9 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_THROWS((void)resolve_options(o_fp8, f3090), std::invalid_argument);
     }
     {
+        const Options opt_mtp = parse_args({"seppia", "model", "--drafter", "mtp"});
+        SEPPIA_TEST_CHECK(opt_mtp.overrides.drafter == draft::Kind::mtp);
+        validate_options(opt_mtp);
         const Options opt_df = parse_args(
             {"seppia", "model", "--drafter", "dflash2", "--drafter-path", "/tmp/dflash2"});
         SEPPIA_TEST_CHECK(opt_df.overrides.drafter == draft::Kind::dflash2);

@@ -41,10 +41,12 @@ int main() {
         static_assert(weights::parse_expert("q4_k") == weights::ExpertFormat::q4_k);
         static_assert(gpu::parse("4090") == gpu::Preset::rtx_4090);
         static_assert(gpu::name_of(gpu::Preset::rtx_4090) == "4090");
+        static_assert(draft::parse("mtp") == draft::Kind::mtp);
         static_assert(draft::parse("suffix") == draft::Kind::suffix);
         static_assert(draft::parse("hybrid") == draft::Kind::hybrid);
         static_assert(!draft::parse("ngram").has_value());
         static_assert(draft::name_of(draft::Kind::dspark) == "dspark");
+        static_assert(draft::name_of(draft::Kind::mtp) == "mtp");
         static_assert(edit::name_of(edit::Kind::combined) == "combined");
         static_assert(name_of(ReuseMode::parked) == "parked");
         static_assert(name_of(FinishReason::cancelled) == "cancelled");

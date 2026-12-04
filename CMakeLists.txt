@@ -411,6 +411,7 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
 
   add_library(seppia_model_qwen4 STATIC
+    src/models/qwen4/mtp.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/qwen4_forward.cpp
     src/models/qwen4/qwen4_kernels.cu

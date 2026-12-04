@@ -131,7 +131,7 @@ Options options_from_env(Options base) {
         base.overrides.prefill_chunk_tokens = parse::number<int>("SEPPIA_PREFILL_CHUNK", v, v);
     }
     apply_env_enum("SEPPIA_DRAFTER", base.overrides.drafter, draft::parse,
-                   "must be one of none, dspark, suffix, hybrid");
+                   "must be one of none, dspark, dflash2, mtp, suffix, hybrid");
     if (const std::string v = env::str("SEPPIA_DRAFTER_PATH"); !v.empty()) {
         base.drafter.weights_path = v;
     }

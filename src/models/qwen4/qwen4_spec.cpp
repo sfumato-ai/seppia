@@ -239,7 +239,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     uint64_t draft_seed = rng.seed;
     auto next_draft_seed = [&]() noexcept { return draft_seed++; };
-    const uint16_t* const taps_dev = drafter.has_taps() ? state_->dev_taps : nullptr;
+    const uint16_t* const taps_dev =
+        wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(state_->dev_hc_mid)
+                      : (drafter.has_taps() ? state_->dev_taps : nullptr);
 
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());

@@ -123,6 +123,7 @@ struct Weights {
 
     PleHostTable ple_table;
     bool has_ple_table = false;
+    bool has_mtp_tensors = false;
 
     weights::Policy resolved_policy{};
     uint64_t hash = 0;
@@ -254,10 +255,13 @@ class Qwen4Runtime final : public ModelRuntime {
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     int vision_tile_px() const noexcept override { return vk::k_tile; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
+    bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
 
     draft::SharedWeights shared_drafter_weights() const noexcept override;
+    std::unique_ptr<draft::Drafter> make_native_drafter(
+        draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
@@ -290,6 +294,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
   private:
+    friend class MtpDrafter;
+
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
     void run_linear_bf16(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x,
@@ -357,6 +363,7 @@ class Qwen4Runtime final : public ModelRuntime {
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
+    bool wants_raw_hc_ = false;
     model::GraphCache<GraphKey, std::monostate, 32> graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
