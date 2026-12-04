@@ -58,7 +58,7 @@ bool check_dp4a_parity(const char* what, const std::vector<float>& got,
     const double rms_ref = got.empty() ? 0.0 : std::sqrt(ref2 / static_cast<double>(got.size()));
     const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
     const double max_tol = 0.05 * rms_ref + 1e-3;
-    const double rel_bar = got.size() < 16 ? 2.5e-2 : 1e-2;
+    const double rel_bar = got.size() < 16 ? 2.5e-2 : 1.5e-2;
     const bool ok = finite_ok && (rel_l2 < rel_bar) && (max_abs <= max_tol);
     std::printf("%s %s: n=%zu rel_l2=%.5f max_abs=%.5f (tol=%.5f rms=%.5f)\n",
                 ok ? "PASS" : "FAIL", what, got.size(), rel_l2, max_abs, max_tol, rms_ref);

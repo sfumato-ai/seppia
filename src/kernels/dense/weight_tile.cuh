@@ -615,22 +615,7 @@ template <weights::DenseFormat Fmt>
 inline constexpr bool k_dp4a_needs_sum =
     (Fmt == weights::DenseFormat::q4_k) || (Fmt == weights::DenseFormat::q5_k);
 
-template <int M, bool NeedsSum>
-struct XQ8Tile {
-    int32_t qs[M][8][8];
-    float d[M][8];
-    float s[NeedsSum ? M : 1][NeedsSum ? 8 : 1];
 
-    __device__ __forceinline__ float* sum_ptr(int m, int sb) {
-        if constexpr (NeedsSum) {
-            return &s[m][sb];
-        } else {
-            (void)m;
-            (void)sb;
-            return nullptr;
-        }
-    }
-};
 
 namespace detail {
 
@@ -715,8 +700,10 @@ __device__ __forceinline__ void quantize_x32_warp(const __nv_bfloat16* x_ptr, in
 
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
 __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_row, int chunk_idx,
-                                            int nchunks, const XQ8Tile<M, k_dp4a_needs_sum<Fmt>>& xt,
+                                            int nchunks, const int32_t* __restrict__ q8_qs,
+                                            const float2* __restrict__ q8_ds, int nblocks,
                                             uint64_t wpol, int lane, float (&acc)[M]) {
+    const int blk_base = chunk_idx << 3;
     using F = weights::DenseFormat;
     const std::size_t global_blk = static_cast<std::size_t>(phys_row) * nchunks + chunk_idx;
 
@@ -743,10 +730,12 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         const int sb1 = 2 * p + 1;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const int32_t dp0 = __dp4a(q0, xt.qs[m][sb0][g], 0);
-            const int32_t dp1 = __dp4a(q1, xt.qs[m][sb1][g], 0);
-            acc[m] = fmaf(d0 * xt.d[m][sb0], static_cast<float>(dp0), acc[m]);
-            acc[m] = fmaf(d1 * xt.d[m][sb1], static_cast<float>(dp1), acc[m]);
+            const std::size_t b0 = static_cast<std::size_t>(m) * nblocks + blk_base + sb0;
+            const std::size_t b1 = static_cast<std::size_t>(m) * nblocks + blk_base + sb1;
+            const int32_t dp0 = __dp4a(q0, __ldg(q8_qs + b0 * 8 + g), 0);
+            const int32_t dp1 = __dp4a(q1, __ldg(q8_qs + b1 * 8 + g), 0);
+            acc[m] = fmaf(d0 * __ldg(q8_ds + b0).x, static_cast<float>(dp0), acc[m]);
+            acc[m] = fmaf(d1 * __ldg(q8_ds + b1).x, static_cast<float>(dp1), acc[m]);
         }
     } else if constexpr (Fmt == F::q4_k || Fmt == F::q5_k) {
         constexpr std::size_t k_blk_bytes =
@@ -788,13 +777,17 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         }
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const int32_t dp_lo = __dp4a(q_lo, xt.qs[m][sb_lo][g], 0);
-            const int32_t dp_hi = __dp4a(q_hi, xt.qs[m][sb_hi][g], 0);
-            acc[m] = fmaf(ds_lo * xt.d[m][sb_lo], static_cast<float>(dp_lo), acc[m]);
-            acc[m] = fmaf(ds_hi * xt.d[m][sb_hi], static_cast<float>(dp_hi), acc[m]);
+            const std::size_t b_lo = static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
+            const std::size_t b_hi = static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
+            const int32_t dp_lo = __dp4a(q_lo, __ldg(q8_qs + b_lo * 8 + g), 0);
+            const int32_t dp_hi = __dp4a(q_hi, __ldg(q8_qs + b_hi * 8 + g), 0);
+            const float2 xd_lo = __ldg(q8_ds + b_lo);
+            const float2 xd_hi = __ldg(q8_ds + b_hi);
+            acc[m] = fmaf(ds_lo * xd_lo.x, static_cast<float>(dp_lo), acc[m]);
+            acc[m] = fmaf(ds_hi * xd_hi.x, static_cast<float>(dp_hi), acc[m]);
             if (g == 0) {
-                acc[m] = fmaf(-dm_lo, xt.s[m][sb_lo], acc[m]);
-                acc[m] = fmaf(-dm_hi, xt.s[m][sb_hi], acc[m]);
+                acc[m] = fmaf(-dm_lo, xd_lo.y, acc[m]);
+                acc[m] = fmaf(-dm_hi, xd_hi.y, acc[m]);
             }
         }
     } else if constexpr (Fmt == F::q6_k) {
@@ -842,10 +835,12 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         const int sb_hi = half128 * 4 + odd_quad + 2;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const int32_t dp_lo = __dp4a(q_lo, xt.qs[m][sb_lo][g], 0);
-            const int32_t dp_hi = __dp4a(q_hi, xt.qs[m][sb_hi][g], 0);
-            acc[m] = fmaf(ds_lo * xt.d[m][sb_lo], static_cast<float>(dp_lo), acc[m]);
-            acc[m] = fmaf(ds_hi * xt.d[m][sb_hi], static_cast<float>(dp_hi), acc[m]);
+            const std::size_t b_lo = static_cast<std::size_t>(m) * nblocks + blk_base + sb_lo;
+            const std::size_t b_hi = static_cast<std::size_t>(m) * nblocks + blk_base + sb_hi;
+            const int32_t dp_lo = __dp4a(q_lo, __ldg(q8_qs + b_lo * 8 + g), 0);
+            const int32_t dp_hi = __dp4a(q_hi, __ldg(q8_qs + b_hi * 8 + g), 0);
+            acc[m] = fmaf(ds_lo * __ldg(q8_ds + b_lo).x, static_cast<float>(dp_lo), acc[m]);
+            acc[m] = fmaf(ds_hi * __ldg(q8_ds + b_hi).x, static_cast<float>(dp_hi), acc[m]);
         }
     } else if constexpr (Fmt == F::iq4_xs) {
         const auto* ptr_u32 = reinterpret_cast<const uint32_t*>(
@@ -866,9 +861,10 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         const int32_t q_hi = detail::pack_iq4nl_4(v, 4);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const int32_t dp =
-                __dp4a(q_hi, xt.qs[m][ib][g + 4], __dp4a(q_lo, xt.qs[m][ib][g], 0));
-            acc[m] = fmaf(dl * xt.d[m][ib], static_cast<float>(dp), acc[m]);
+            const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + ib;
+            const int32_t dp = __dp4a(q_hi, __ldg(q8_qs + b * 8 + g + 4),
+                                      __dp4a(q_lo, __ldg(q8_qs + b * 8 + g), 0));
+            acc[m] = fmaf(dl * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
         }
     }
 }

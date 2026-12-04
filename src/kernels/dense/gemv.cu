@@ -946,13 +946,39 @@ bool is_wave_balanced(int rows, int n_tile, const gpu::Facts& facts) {
     return (ctas_tile % facts.sms) == 0 && (ctas_16 % facts.sms) != 0;
 }
 
+constexpr int k_q8_max_inputs = 3;
+constexpr int k_q8_max_m = 8;
+constexpr int k_q8_max_blocks = 512;
+
+__device__ int32_t g_q8_qs[k_q8_max_inputs * k_q8_max_m * k_q8_max_blocks * 8];
+__device__ float2 g_q8_ds[k_q8_max_inputs * k_q8_max_m * k_q8_max_blocks];
+
+template <int M, bool NeedsSum, class Epi>
+__global__ void __launch_bounds__(128) quantize_x_q8_1_kernel(int cols, int nblocks, Epi epi) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int total = M * nblocks;
+    if (idx >= total) return;
+    const int in = static_cast<int>(blockIdx.y);
+    const __nv_bfloat16* x_base = epi.x_of(in);
+    if (x_base == nullptr) return;
+    const int m = idx / nblocks;
+    const int b = idx - m * nblocks;
+    const std::size_t out_idx = static_cast<std::size_t>(in) * total + idx;
+    float d = 0.0f;
+    float s = 0.0f;
+    quantize_x32_warp<NeedsSum>(x_base + static_cast<std::size_t>(m) * cols + b * 32,
+                                g_q8_qs + out_idx * 8, d, &s, lane);
+    if (lane == 0) g_q8_ds[out_idx] = make_float2(d, s);
+}
+
 template <weights::DenseFormat Fmt, int M, int WarpsPerRow, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 gemv_dp4a_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
     static_assert(WarpsPerRow == 1 || WarpsPerRow == 4 || WarpsPerRow == 8);
     static_assert(WarpsPerRow == 1 || (Epi::k_inputs == 1 && Epi::k_scatter));
     constexpr int k_rows_per_cta = 8 / WarpsPerRow;
-    constexpr bool k_needs_sum = k_dp4a_needs_sum<Fmt>;
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -960,8 +986,11 @@ gemv_dp4a_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
     const int sk = warp % WarpsPerRow;
     const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + lr;
     bool valid = row < w.rows;
+    const int in = valid ? epi.input_of(row) : -1;
+    if (in < 0) valid = false;
     const int phys_row = (valid && w.row_map != nullptr) ? __ldg(w.row_map + row) : row;
     const int cols = w.cols;
+    const int nblocks = cols >> 5;
     const int nchunks = cols >> 8;
     const uint64_t wpol = l2::policy<Evict>();
 
@@ -971,97 +1000,13 @@ gemv_dp4a_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
 #pragma unroll
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
-    if constexpr (WarpsPerRow == 1 && Epi::k_inputs == 1) {
-        __shared__ XQ8Tile<M, k_needs_sum> sm_x[2];
-        const __nv_bfloat16* x_base = epi.x_of(0);
-        auto quant_chunk = [&](int cb, int buf) {
-            const int col_base = cb * 256 + warp * 32;
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                quantize_x32_warp<k_needs_sum>(
-                    x_base + static_cast<std::size_t>(m) * cols + col_base,
-                    sm_x[buf].qs[m][warp], sm_x[buf].d[m][warp],
-                    sm_x[buf].sum_ptr(m, warp), lane);
-            }
-        };
-        quant_chunk(0, 0);
-        for (int cb = 0; cb < nchunks; ++cb) {
-            const int cur = cb & 1;
-            __syncthreads();
-            if (valid) {
-                dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, sm_x[cur], wpol, lane, acc);
-            }
-            if (cb + 1 < nchunks) quant_chunk(cb + 1, cur ^ 1);
-        }
-    } else if constexpr (WarpsPerRow == 1) {
-        __shared__ XQ8Tile<M, k_needs_sum> sm_x[8];
-        if (valid) {
-            const int in = epi.input_of(row);
-            if (in >= 0) {
-                const __nv_bfloat16* x_base = epi.x_of(in);
-                for (int cb = 0; cb < nchunks; ++cb) {
-#pragma unroll 1
-                    for (int sb = 0; sb < 8; ++sb) {
-                        const int col_base = cb * 256 + sb * 32;
-#pragma unroll
-                        for (int m = 0; m < M; ++m) {
-                            quantize_x32_warp<k_needs_sum>(
-                                x_base + static_cast<std::size_t>(m) * cols + col_base,
-                                sm_x[warp].qs[m][sb], sm_x[warp].d[m][sb],
-                                sm_x[warp].sum_ptr(m, sb), lane);
-                        }
-                    }
-                    __syncwarp();
-                    dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, sm_x[warp], wpol, lane,
-                                               acc);
-                }
-            } else {
-                valid = false;
-            }
-        }
-    } else if constexpr (WarpsPerRow == 4) {
-        __shared__ XQ8Tile<M, k_needs_sum> sm_x[4];
-        const __nv_bfloat16* x_base = epi.x_of(0);
-        for (int cb = 0; cb < nchunks; cb += 4) {
-            if (cb > 0) __syncthreads();
-#pragma unroll 1
-            for (int s = 0; s < 4; ++s) {
-                if (cb + s < nchunks) {
-                    const int col_base = (cb + s) * 256 + warp * 32;
-#pragma unroll
-                    for (int m = 0; m < M; ++m) {
-                        quantize_x32_warp<k_needs_sum>(
-                            x_base + static_cast<std::size_t>(m) * cols + col_base,
-                            sm_x[s].qs[m][warp], sm_x[s].d[m][warp],
-                            sm_x[s].sum_ptr(m, warp), lane);
-                    }
-                }
-            }
-            __syncthreads();
-            if (valid && (cb + sk < nchunks)) {
-                dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb + sk, nchunks, sm_x[sk], wpol, lane,
-                                           acc);
-            }
-        }
-    } else {
-        __shared__ XQ8Tile<M, k_needs_sum> sm_x[8];
-        const __nv_bfloat16* x_base = epi.x_of(0);
-        if (valid) {
-            for (int cb = sk; cb < nchunks; cb += 8) {
-#pragma unroll 1
-                for (int sb = 0; sb < 8; ++sb) {
-                    const int col_base = cb * 256 + sb * 32;
-#pragma unroll
-                    for (int m = 0; m < M; ++m) {
-                        quantize_x32_warp<k_needs_sum>(
-                            x_base + static_cast<std::size_t>(m) * cols + col_base,
-                            sm_x[warp].qs[m][sb], sm_x[warp].d[m][sb],
-                            sm_x[warp].sum_ptr(m, sb), lane);
-                    }
-                }
-                __syncwarp();
-                dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, sm_x[warp], wpol, lane, acc);
-            }
+    if (valid) {
+        const std::size_t in_off = static_cast<std::size_t>(in) * M * nblocks;
+        const int32_t* q8_qs = g_q8_qs + in_off * 8;
+        const float2* q8_ds = g_q8_ds + in_off;
+        for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
+            dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol, lane,
+                                       acc);
         }
     }
 
@@ -1105,9 +1050,22 @@ gemv_dp4a_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
 template <int M, class Epi, bool Gather>
 void launch_tile_format(const weights::Dense& w, bool use_pdl, bool use_l2, cudaStream_t stream,
                         Epi epi) {
+    const int nblocks = w.cols >> 5;
     const bool use_dp4a = supports_dp4a_format(w.format) && ((w.cols & 255) == 0) &&
+                          (nblocks <= k_q8_max_blocks) &&
                           ((reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u);
     if (use_dp4a) {
+        const dim3 qgrid(static_cast<unsigned>((M * nblocks + 3) / 4),
+                         static_cast<unsigned>(Epi::k_inputs));
+        const bool needs_sum =
+            w.format == weights::DenseFormat::q4_k || w.format == weights::DenseFormat::q5_k;
+        if (needs_sum) {
+            quantize_x_q8_1_kernel<M, true, Epi><<<qgrid, 128, 0, stream>>>(w.cols, nblocks, epi);
+        } else {
+            quantize_x_q8_1_kernel<M, false, Epi><<<qgrid, 128, 0, stream>>>(w.cols, nblocks, epi);
+        }
+        CUDA_CHECK(cudaGetLastError());
+
         auto launch_evict = [&](auto evict_tag) {
             constexpr l2::Evict k_evict = std::decay_t<decltype(evict_tag)>::value;
             auto run_wpr = [&](auto wpr_tag) {

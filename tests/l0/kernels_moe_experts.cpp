@@ -281,12 +281,8 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
         }
         return std::sqrt(num / std::max(1e-30, den));
     };
-    const bool is_120a =
-        ctx.paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && ctx.facts.has_block_scaled_mma;
     const bool up_8bit =
-        !is_120a && m >= 4 &&
-        ((w13.fmt == weights::ExpertFormat::nvfp4 && ctx.facts.cc() >= 80) ||
-         (w13.fmt == weights::ExpertFormat::mxfp8 && ctx.facts.has_fp8));
+        w13.fmt == weights::ExpertFormat::q4_k || w13.fmt == weights::ExpertFormat::iq4_xs;
     char what[96];
     std::snprintf(what, sizeof(what), "moe::up %.*s/%s M=%d",
                   static_cast<int>(weights::name_of(w13.fmt).size()),
@@ -352,9 +348,7 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
         }
     }
     const bool down_8bit =
-        !is_120a && m >= 4 &&
-        ((w2.fmt == weights::ExpertFormat::nvfp4 && ctx.facts.cc() >= 80) ||
-         (w2.fmt == weights::ExpertFormat::mxfp8 && ctx.facts.has_fp8));
+        w2.fmt == weights::ExpertFormat::q4_k || w2.fmt == weights::ExpertFormat::iq4_xs;
     std::snprintf(what, sizeof(what), "moe::down %.*s M=%d (%s)",
                   static_cast<int>(weights::name_of(w2.fmt).size()),
                   weights::name_of(w2.fmt).data(), m,

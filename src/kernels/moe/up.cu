@@ -69,38 +69,12 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
-    const bool use_fp8 = (m >= 4) && facts.has_fp8 && (kH % 256 == 0);
-    const bool use_int8 =
-        (m >= 4) && !facts.has_fp8 && (facts.cc() >= 80) && (k_fmt == 0) && (kH % 256 == 0);
-    const int mma_mode = use_fp8 ? 1 : (use_int8 ? 2 : 0);
     const int gy =
         m == 1 ? k_topk
-               : (mma_mode != 0 ? std::min(m * k_topk, facts.sms >= 100 ? 48 : 32)
-                                : std::min(m * k_topk, k_fmt == 0 ? 24 : 16));
+               : std::min(m * k_topk, k_fmt == 0 ? (facts.sms >= 100 ? 48 : 24) : 16);
     const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_evict(evict_first, [&](auto evict_c) {
-            if (mma_mode == 1) {
-                if constexpr (kH % 256 == 0) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_up_compact_w9_kernel<kH, kI, kExperts, k_fmt,
-                                                 std::decay_t<decltype(split_c)>::value, k_softcap,
-                                                 1, std::decay_t<decltype(evict_c)>::value>,
-                        grid, dim3((kH / 256) * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
-                        out));
-                    return;
-                }
-            } else if (mma_mode == 2) {
-                if constexpr (k_fmt == 0 && kH % 256 == 0) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_up_compact_w9_kernel<kH, kI, kExperts, 0,
-                                                 std::decay_t<decltype(split_c)>::value, k_softcap,
-                                                 2, std::decay_t<decltype(evict_c)>::value>,
-                        grid, dim3((kH / 256) * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
-                        out));
-                    return;
-                }
-            }
             if constexpr (k_fmt == 0 && kH == 2304 && kI == 1152 && kExperts == 128 && k_softcap) {
                 if (m > 1) {
                     CUDA_CHECK(pdl_launch(

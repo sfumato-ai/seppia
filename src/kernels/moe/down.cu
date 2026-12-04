@@ -141,9 +141,6 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
     const bool small_sm_grid = facts.sms > 0 && facts.sms < 100;
-    const bool use_fp8 = (m >= 4) && facts.has_fp8;
-    const bool use_int8 = (m >= 4) && !facts.has_fp8 && (facts.cc() >= 80) && (k_fmt == 0);
-    const int mma_mode = use_fp8 ? 1 : (use_int8 ? 2 : 0);
 
     dispatch_evict(evict_first, [&](auto evict_c) {
         if (m == 1) {
@@ -171,35 +168,16 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
 
         auto launch_16 = [&](auto streamk_c, int grid_n, float* scr, uint32_t* cnt, int max_sh) {
             const bool pdl = std::decay_t<decltype(streamk_c)>::value ? false : enable_pdl;
-            if (mma_mode == 1) {
-                CUDA_CHECK(pdl_launch(
-                    moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
-                                             std::decay_t<decltype(streamk_c)>::value, 1,
-                                             std::decay_t<decltype(evict_c)>::value, Tree>,
-                    dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc,
-                    wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
-            } else if (mma_mode == 2) {
-                if constexpr (k_fmt == 0) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_down_16_4wred_kernel<kH, kI, kExperts, 0,
-                                                 std::decay_t<decltype(streamk_c)>::value, 2,
-                                                 std::decay_t<decltype(evict_c)>::value, Tree>,
-                        dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w,
-                        sc, wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh,
-                        tree_mask));
-                }
-            } else {
-                CUDA_CHECK(pdl_launch(
-                    moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
-                                             std::decay_t<decltype(streamk_c)>::value, 0,
-                                             std::decay_t<decltype(evict_c)>::value, Tree>,
-                    dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc,
-                    wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
-            }
+            CUDA_CHECK(pdl_launch(
+                moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
+                                         std::decay_t<decltype(streamk_c)>::value, 0,
+                                         std::decay_t<decltype(evict_c)>::value, Tree>,
+                dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc,
+                wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
         };
 
         if (facts.sms > 0 && facts.sms < 160) {
-            const bool want_streamk = (facts.sms >= 100) || (m >= 5) || (mma_mode != 0);
+            const bool want_streamk = (facts.sms >= 100) || (m >= 5);
             if (want_streamk) {
                 const int grid_n = std::max(D::k_down_tiles + 1, 2 * facts.sms);
                 const int max_sharers = (grid_n + D::k_down_tiles - 1) / D::k_down_tiles + 1;
@@ -217,7 +195,7 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
                     return;
                 }
             }
-            if (mma_mode == 0 && k_fmt == 0) {
+            if constexpr (k_fmt == 0) {
                 CUDA_CHECK(pdl_launch(
                     moe_down_fused16_direct_kernel<kH, kI, kExperts, 0, std::decay_t<decltype(evict_c)>::value, Tree>,
                     dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act,
@@ -225,10 +203,6 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
             } else {
                 launch_16(std::false_type{}, D::k_down_tiles, nullptr, nullptr, 1);
             }
-            return;
-        }
-        if (mma_mode != 0) {
-            launch_16(std::false_type{}, D::k_down_tiles, nullptr, nullptr, 1);
             return;
         }
         CUDA_CHECK(pdl_launch(

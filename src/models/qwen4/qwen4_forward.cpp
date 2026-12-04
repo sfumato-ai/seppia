@@ -96,12 +96,9 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
     SEPPIA_CHECK(x.cols == w.cols && out.rows == x.rows && out.cols == w.rows,
                  "qwen4::run_linear_bf16: shape mismatch");
     if (kernels::dense::supports_gemv(w, x.rows)) {
-        auto sc = c.scope();
-        auto tmp_f32 = c.alloc<float>(x.rows, w.rows);
         if (c.is_measuring()) return;
-        kernels::dense::gemv(x.data, x.rows, w.cols, w, tmp_f32.data, cfg_.facts,
-                             cfg_.profile.precision.paths, c.stream);
-        kernels::norm::f32_to_bf16(tmp_f32.data, out.data, tmp_f32.numel(), c.stream);
+        kernels::dense::gemv_bf16(x.data, x.rows, w.cols, w, out.data, cfg_.facts,
+                                  cfg_.profile.precision.paths, c.stream);
         return;
     }
     make_linear(w).forward(c, x, out);
