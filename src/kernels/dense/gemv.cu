@@ -1406,6 +1406,249 @@ gemv_mma_q5q6_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     }
 }
 
+template <int M, int ChunksPerStep, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(ChunksPerStep * 128, (ChunksPerStep == 2) ? 4 : 8)
+gemv_mma_q5k_cpasync_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                            const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
+    static_assert(ChunksPerStep == 1 || ChunksPerStep == 2);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = ChunksPerStep * 4;
+    constexpr int k_u4_row = ChunksPerStep * 11;
+    // Odd uint4 stride (11->44 u32 = 12 mod 32; 23->92 u32 = 28 mod 32) avoids SMEM bank conflicts.
+    constexpr int k_stride = (ChunksPerStep == 1) ? 11 : 23;
+    union Smem {
+        uint4 raw[2][16][k_stride];
+        float red[k_warps][M][17];
+    };
+    __shared__ Smem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 16;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks = w.cols >> 8;
+    const int nsteps = nchunks / ChunksPerStep;
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const uint64_t wpol = l2::policy<Evict>();
+    const std::size_t row_bytes = static_cast<std::size_t>(nchunks) * sizeof(BlockQ5_K);
+    const std::size_t step_bytes = static_cast<std::size_t>(ChunksPerStep) * sizeof(BlockQ5_K);
+
+    auto resolve_row = [&](int r_local) -> const uint8_t* {
+        const int row = r0 + r_local;
+        const int phys =
+            (row < w.rows) ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row) : row) : 0;
+        return w_bytes + static_cast<std::size_t>(phys) * row_bytes;
+    };
+
+    const int r_a = (ChunksPerStep == 2) ? (warp * 2) : (warp * 4 + (lane / k_u4_row));
+    const int o_a = (ChunksPerStep == 2) ? lane : (lane % k_u4_row);
+    const int r_b = (ChunksPerStep == 2) ? (warp * 2 + 1) : (warp * 4 + ((lane + 32) / k_u4_row));
+    const int o_b = (ChunksPerStep == 2) ? lane : ((lane + 32) % k_u4_row);
+    const uint8_t* ptr_a = resolve_row(r_a) + o_a * 16;
+    const uint8_t* ptr_b = resolve_row(r_b) + o_b * 16;
+
+    auto issue_stage = [&](int step, int st) {
+        const std::size_t off = static_cast<std::size_t>(step) * step_bytes;
+        if constexpr (ChunksPerStep == 2) {
+            if (lane < k_u4_row) {
+                l2::cp_async16<Evict>(&sm.raw[st][r_a][lane], ptr_a + off, wpol);
+                l2::cp_async16<Evict>(&sm.raw[st][r_b][lane], ptr_b + off, wpol);
+            }
+        } else {
+            l2::cp_async16<Evict>(&sm.raw[st][r_a][o_a], ptr_a + off, wpol);
+            if (lane < 12) {
+                l2::cp_async16<Evict>(&sm.raw[st][r_b][o_b], ptr_b + off, wpol);
+            }
+        }
+        cp_async_commit();
+    };
+
+    if (nsteps > 0) issue_stage(0, 0);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int cip = (ChunksPerStep == 2) ? (warp >> 2) : 0;
+    const int lw = warp & 3;
+
+    for (int step = 0; step < nsteps; ++step) {
+        const int st = step & 1;
+        if (step + 1 < nsteps) {
+            issue_stage(step + 1, st ^ 1);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        const auto* ra = reinterpret_cast<const uint32_t*>(&sm.raw[st][rg][cip * 11]);
+        const auto* rb = reinterpret_cast<const uint32_t*>(&sm.raw[st][rg + 8][cip * 11]);
+        mma_q5k_smem_block<M>(ra, rb, lw, rg, t, nblocks, (step * ChunksPerStep + cip) << 3, q8_qs,
+                              q8_ds, acc);
+        if (step + 2 < nsteps) __syncthreads();
+    }
+
+    __syncthreads();
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        sm.red[warp][m0][rg] = acc[0];
+        sm.red[warp][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        sm.red[warp][m1][rg] = acc[1];
+        sm.red[warp][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if (pm < M && (r0 + pr) < w.rows) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int wp = 0; wp < k_warps; ++wp) sum += sm.red[wp][pm][pr];
+        epi.store1(r0 + pr, pm, sum);
+    }
+}
+
+template <int M, int ChunksPerStep, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(ChunksPerStep * 128, (ChunksPerStep == 2) ? 4 : 8)
+gemv_mma_q6k_cpasync_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                            const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
+    static_assert(ChunksPerStep == 1 || ChunksPerStep == 2);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = ChunksPerStep * 4;
+    constexpr int k_threads = k_warps * 32;
+    constexpr int k_step_bytes = ChunksPerStep * static_cast<int>(sizeof(BlockQ6_K));
+    constexpr int k_u4_row = (k_step_bytes + 14 + 15) / 16;
+    // Stride 15 (60 u32 = 28 mod 32) or 29 (116 u32 = 20 mod 32) avoids bank conflicts across rg=0..7.
+    constexpr int k_stride = k_u4_row + 1;
+    union Smem {
+        struct {
+            uint4 raw[2][16][k_stride];
+            uint8_t off[2][16];
+        } q;
+        float red[k_warps][M][17];
+    };
+    __shared__ Smem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 16;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks = w.cols >> 8;
+    const int nsteps = nchunks / ChunksPerStep;
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const uint64_t wpol = l2::policy<Evict>();
+
+    const int r_a = tid / k_u4_row;
+    const int o_a = tid - r_a * k_u4_row;
+    const int row_a = r0 + r_a;
+    const int phys_a =
+        (row_a < w.rows) ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row_a) : row_a)
+                         : 0;
+
+    const int idx_b = tid + k_threads;
+    const bool has_b = idx_b < 16 * k_u4_row;
+    const int r_b = has_b ? (idx_b / k_u4_row) : 0;
+    const int o_b = has_b ? (idx_b - r_b * k_u4_row) : 0;
+    const int row_b = r0 + r_b;
+    const int phys_b =
+        (has_b && row_b < w.rows)
+            ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row_b) : row_b)
+            : 0;
+
+    const std::size_t row_bytes = static_cast<std::size_t>(nchunks) * sizeof(BlockQ6_K);
+    const std::uintptr_t base_a =
+        reinterpret_cast<std::uintptr_t>(w_bytes) + static_cast<std::size_t>(phys_a) * row_bytes;
+    const std::uintptr_t base_b =
+        reinterpret_cast<std::uintptr_t>(w_bytes) + static_cast<std::size_t>(phys_b) * row_bytes;
+
+    auto issue_stage = [&](int step, int st) {
+        const std::size_t step_off = static_cast<std::size_t>(step) * k_step_bytes;
+        {
+            const std::uintptr_t addr = base_a + step_off;
+            const int slack = static_cast<int>(addr & 15u);
+            const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
+            const int rem = slack + k_step_bytes - o_a * 16;
+            const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
+            detail::cp_async16_sz<Evict>(&sm.q.raw[st][r_a][o_a], aligned + o_a * 16, sz, wpol);
+            if (o_a == 0) sm.q.off[st][r_a] = static_cast<uint8_t>(slack);
+        }
+        if (has_b) {
+            const std::uintptr_t addr = base_b + step_off;
+            const int slack = static_cast<int>(addr & 15u);
+            const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
+            const int rem = slack + k_step_bytes - o_b * 16;
+            const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
+            detail::cp_async16_sz<Evict>(&sm.q.raw[st][r_b][o_b], aligned + o_b * 16, sz, wpol);
+            if (o_b == 0) sm.q.off[st][r_b] = static_cast<uint8_t>(slack);
+        }
+        cp_async_commit();
+    };
+
+    if (nsteps > 0) issue_stage(0, 0);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int cip = (ChunksPerStep == 2) ? (warp >> 2) : 0;
+    const int lw = warp & 3;
+    const int half = lw >> 1;
+    const int q = lw & 1;
+
+    auto load_xd = [&](int mi, int blk) { return __ldg(q8_ds + mi * nblocks + blk).x; };
+
+    for (int step = 0; step < nsteps; ++step) {
+        const int st = step & 1;
+        if (step + 1 < nsteps) {
+            issue_stage(step + 1, st ^ 1);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        const uint8_t* pa = reinterpret_cast<const uint8_t*>(sm.q.raw[st][rg]) + sm.q.off[st][rg] +
+                            cip * sizeof(BlockQ6_K);
+        const uint8_t* pb = reinterpret_cast<const uint8_t*>(sm.q.raw[st][rg + 8]) +
+                            sm.q.off[st][rg + 8] + cip * sizeof(BlockQ6_K);
+        const int blk_base = (step * ChunksPerStep + cip) << 3;
+        mma_q6k_smem_block<M>(pa, pb, half, q, rg, t, nblocks, blk_base, q8_qs, load_xd, acc);
+        if (step + 2 < nsteps) __syncthreads();
+    }
+
+    __syncthreads();
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        sm.red[warp][m0][rg] = acc[0];
+        sm.red[warp][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        sm.red[warp][m1][rg] = acc[1];
+        sm.red[warp][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if (pm < M && (r0 + pr) < w.rows) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int wp = 0; wp < k_warps; ++wp) sum += sm.red[wp][pm][pr];
+        epi.store1(r0 + pr, pm, sum);
+    }
+}
+
 // Stride 132 (4 mod 32, 16B aligned) enables aligned STS.128 writes and conflict-free MMA reads.
 template <int M>
 union MmaQ8TileSmem {
@@ -1580,13 +1823,52 @@ void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sm
                          cudaStream_t stream, Epi epi) {
     (void)sms;
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u;
+    if constexpr (Fmt == weights::DenseFormat::q5_k) {
+        if (aligned16) {
+            const int nchunks = w.cols >> 8;
+            if ((nchunks & 1) == 0 && nchunks >= 2) {
+                auto fn = gemv_mma_q5k_cpasync_kernel<M, 2, Epi, Gather, Evict>;
+                static const cudaError_t carve =
+                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                CUDA_CHECK(carve);
+                launch_dense(fn, grid, 256, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+                return;
+            }
+            auto fn = gemv_mma_q5k_cpasync_kernel<M, 1, Epi, Gather, Evict>;
+            static const cudaError_t carve =
+                cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            CUDA_CHECK(carve);
+            launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+            return;
+        }
+    } else {
+        if (aligned16) {
+            const int nchunks = w.cols >> 8;
+            if ((nchunks & 1) == 0 && nchunks >= 2) {
+                auto fn = gemv_mma_q6k_cpasync_kernel<M, 2, Epi, Gather, Evict>;
+                static const cudaError_t carve =
+                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                CUDA_CHECK(carve);
+                launch_dense(fn, grid, 256, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+                return;
+            }
+            auto fn = gemv_mma_q6k_cpasync_kernel<M, 1, Epi, Gather, Evict>;
+            static const cudaError_t carve =
+                cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            CUDA_CHECK(carve);
+            launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+            return;
+        }
+    }
     launch_dense(gemv_mma_q5q6_kernel<Fmt, M, Epi, Gather, Evict>, grid, 128, 0, 1, false, use_pdl,
                  stream, w, q8.qs, q8.ds, 0u, epi);
 }
 
 template <int M, class Epi, bool Gather, l2::Evict Evict>
-bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
+bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                              cudaStream_t stream, Epi epi) {
+    (void)sms;
     const int nchunks = w.cols >> 8;
     if (w.scales == nullptr || (nchunks & 1) != 0 ||
         (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
@@ -1639,7 +1921,7 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
             return;
         }
         if (w.format == weights::DenseFormat::q8_0 &&
-            try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, use_pdl, stream, epi)) {
+            try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, sms, use_pdl, stream, epi)) {
             return;
         }
     }
@@ -2552,13 +2834,8 @@ void launch_silu_q8_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
             return;
         }
     } else if (use_q8_512 && nchunks512 >= 8) {
-        if (nchunks512 >= 16) {
-            launch_silu_q8_dp4a_q8_sk<M, Evict, 16>(w, q8_in, q8_out, silu_bf16_out, tail_out,
-                                                    spec, stream);
-        } else {
-            launch_silu_q8_dp4a_q8_sk<M, Evict, 8>(w, q8_in, q8_out, silu_bf16_out, tail_out, spec,
-                                                   stream);
-        }
+        launch_silu_q8_dp4a_q8_sk<M, Evict, 8>(w, q8_in, q8_out, silu_bf16_out, tail_out, spec,
+                                               stream);
         return;
     }
     const dim3 grid(static_cast<unsigned>((w.rows + 31) / 32));
@@ -2751,6 +3028,106 @@ gemv_gated_mix_mma_q6k_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
                                q8_qs_out, q8_ds_out, sm_is_last);
 }
 
+template <int M, l2::Evict Evict>
+__global__ void __launch_bounds__(1024, 1)
+gemv_gated_mix_mma_q6k_single_cta_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                                         const float2* __restrict__ q8_ds,
+                                         const __nv_bfloat16* __restrict__ xn,
+                                         uint16_t* __restrict__ out_bf16,
+                                         uint16_t* __restrict__ tap_out, std::size_t tap_row_elems,
+                                         std::size_t tap_col_offset,
+                                         int32_t* __restrict__ q8_qs_out,
+                                         float2* __restrict__ q8_ds_out, int group_dim) {
+    constexpr int k_groups = 4;
+    constexpr int k_grp_bytes = 32 * static_cast<int>(sizeof(BlockQ6_K));
+    constexpr int k_u4 = (k_grp_bytes + 14 + 15) / 16;
+    __shared__ uint4 s_raw[k_groups][k_u4];
+    __shared__ uint8_t s_off[k_groups];
+    __shared__ float s_red[k_groups][2][4][M][17];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = warp >> 3;
+    const int w_in_g = warp & 7;
+    const int wg = w_in_g >> 2;
+    const int lw = w_in_g & 3;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int d0 = bx * 32;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    const int tid_g = tid & 255;
+    const std::size_t byte_off =
+        (static_cast<std::size_t>(g) * group_dim + d0) * sizeof(BlockQ6_K);
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(w.data) + byte_off;
+    const int slack = static_cast<int>(addr & 15u);
+    const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
+    if (tid_g == 0) s_off[g] = static_cast<uint8_t>(slack);
+    {
+        const int rem0 = slack + k_grp_bytes - tid_g * 16;
+        const int sz0 = (rem0 >= 16) ? 16 : (rem0 > 0 ? rem0 : 0);
+        detail::cp_async16_sz<Evict>(&s_raw[g][tid_g], aligned + tid_g * 16, sz0, wpol);
+    }
+    if (tid_g + 256 < k_u4) {
+        const int o1 = tid_g + 256;
+        const int rem1 = slack + k_grp_bytes - o1 * 16;
+        const int sz1 = (rem1 >= 16) ? 16 : (rem1 > 0 ? rem1 : 0);
+        detail::cp_async16_sz<Evict>(&s_raw[g][o1], aligned + o1 * 16, sz1, wpol);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(s_raw[g]) + s_off[g];
+    const uint8_t* pa = base + (wg * 16 + rg) * sizeof(BlockQ6_K);
+    const uint8_t* pb = base + (wg * 16 + rg + 8) * sizeof(BlockQ6_K);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto load_xd = [&](int mi, int blk) { return __ldg(q8_ds + mi * 8 + blk).x; };
+    mma_q6k_smem_block<M>(pa, pb, lw >> 1, lw & 1, rg, t, 8, 0, q8_qs, load_xd, acc);
+
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        s_red[g][wg][lw][m0][rg] = acc[0];
+        s_red[g][wg][lw][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        s_red[g][wg][lw][m1][rg] = acc[1];
+        s_red[g][wg][lw][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    if (tid < M * 32) {
+        const int pm = tid >> 5;
+        const int pr = tid & 31;
+        const int hwg = pr >> 4;
+        const int hpr = pr & 15;
+        const int d = d0 + pr;
+        float mix = 0.0f;
+#pragma unroll
+        for (int kg = 0; kg < k_groups; ++kg) {
+            const float gd = s_red[kg][hwg][0][pm][hpr] + s_red[kg][hwg][1][pm][hpr] +
+                             s_red[kg][hwg][2][pm][hpr] + s_red[kg][hwg][3][pm][hpr];
+            const float sig = 1.0f / (1.0f + expf(-round_bf16(gd)));
+            const std::size_t xn_off =
+                (static_cast<std::size_t>(pm) * k_groups + kg) * group_dim + d;
+            mix = fmaf(__bfloat162float(__ldg(xn + xn_off)), sig, mix);
+        }
+        const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
+        out_bf16[static_cast<std::size_t>(pm) * group_dim + d] = bf_bits;
+        if (tap_out != nullptr) {
+            tap_out[static_cast<std::size_t>(pm) * tap_row_elems + tap_col_offset + d] = bf_bits;
+        }
+        if (q8_qs_out != nullptr) {
+            const std::size_t blk =
+                static_cast<std::size_t>(pm) * static_cast<std::size_t>(group_dim >> 5) + bx;
+            emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, pr);
+        }
+    }
+}
+
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
 gemv_gated_mix_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
@@ -2807,6 +3184,15 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
     float2* q8_ds_out = spec.emit_q8 ? q8_out.ds : nullptr;
     if constexpr (M >= 4) {
         if (w.format == weights::DenseFormat::q6_k) {
+            if (spec.groups == 4 && w.cols == 256 &&
+                (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
+                const dim3 sgrid(static_cast<unsigned>(spec.group_dim >> 5));
+                launch_dense(gemv_gated_mix_mma_q6k_single_cta_kernel<M, Evict>, sgrid, 1024, 0, 1,
+                             false, false, stream, w, q8_in.qs, q8_in.ds, xn, out_bf16, tap_u16,
+                             spec.tap_row_elems, spec.tap_col_offset, q8_qs_out, q8_ds_out,
+                             spec.group_dim);
+                return;
+            }
             launch_dense(gemv_gated_mix_mma_q6k_kernel<M, Evict>, grid, 256, 0, 1, false, false,
                          stream, w, q8_in.qs, q8_in.ds, xn, q8_in.split_partial, q8_in.split_done,
                          out_bf16, tap_u16, spec.tap_row_elems, spec.tap_col_offset, q8_qs_out,

@@ -669,6 +669,33 @@ __device__ __forceinline__ uint2 ld_u64_stream(const void* ptr, uint64_t pol) {
 #endif
 }
 
+template <l2::Evict E>
+__device__ __forceinline__ void cp_async16_sz(void* smem, const void* gmem, int src_bytes,
+                                              uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    if constexpr (l2::k_hinted<E>) {
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+                     :: "r"(dst), "l"(gmem), "r"(src_bytes), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(dst), "l"(gmem), "r"(src_bytes)
+                     : "memory");
+    }
+#else
+    (void)pol;
+    auto* d = static_cast<uint8_t*>(smem);
+    const auto* s = static_cast<const uint8_t*>(gmem);
+    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : 0u;
+#endif
+}
+
+__device__ __forceinline__ uint32_t lds_u32_u16(const uint8_t* p) {
+    const auto* u16p = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(u16p[0]) | (static_cast<uint32_t>(u16p[1]) << 16);
+}
+
 __device__ __forceinline__ float load_x_bf16_f32(const __nv_bfloat16* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned short v;
@@ -1019,6 +1046,152 @@ __device__ __forceinline__ void unpack_q6k_to_smem(uint32_t u0, uint32_t u1, boo
         const int8_t sc = static_cast<int8_t>((sc_w >> (8 * (lane & 3))) & 0xFFu);
         sm_ds_row[lane] = d * static_cast<float>(sc);
     }
+}
+
+template <int M>
+__device__ __forceinline__ void mma_q5k_smem_block(
+    const uint32_t* ra, const uint32_t* rb, int grp, int rg, int t, int nblocks, int blk_base,
+    const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds, float (&acc)[4]) {
+    const uint4 ha = *reinterpret_cast<const uint4*>(ra);
+    const uint4 hb = *reinterpret_cast<const uint4*>(rb);
+    const float2 dma = __half22float2(*reinterpret_cast<const __half2*>(&ha.x));
+    const float2 dmb = __half22float2(*reinterpret_cast<const __half2*>(&hb.x));
+
+    const uint32_t qha0 = ra[4 + t];
+    const uint32_t qha1 = ra[8 + t];
+    const uint32_t qhb0 = rb[4 + t];
+    const uint32_t qhb1 = rb[8 + t];
+
+    const uint32_t qa0 = ra[12 + grp * 8 + t];
+    const uint32_t qa1 = ra[12 + grp * 8 + 4 + t];
+    const uint32_t qb0 = rb[12 + grp * 8 + t];
+    const uint32_t qb1 = rb[12 + grp * 8 + 4 + t];
+
+    const int rsh = 2 * grp;
+    const uint32_t ha0_s = qha0 >> rsh;
+    const uint32_t ha1_s = qha1 >> rsh;
+    const uint32_t hb0_s = qhb0 >> rsh;
+    const uint32_t hb1_s = qhb1 >> rsh;
+
+    auto decode_k4_fast = [](int sb, uint32_t y, uint32_t z, uint32_t w, uint32_t& sc,
+                             uint32_t& mn) {
+        const int sh = (sb & 3) * 8;
+        const uint32_t yb = y >> sh;
+        const uint32_t zb = z >> sh;
+        const uint32_t wb = w >> sh;
+        const bool hi = (sb >= 4);
+        sc = hi ? ((wb & 15u) | ((yb >> 2) & 48u)) : (yb & 63u);
+        mn = hi ? (((wb >> 4) & 15u) | ((zb >> 2) & 48u)) : (zb & 63u);
+    };
+
+    auto do_sb = [&](int sb, uint32_t a0, uint32_t b0w, uint32_t a1, uint32_t b1w) {
+        const uint32_t a_op[4] = {a0, b0w, a1, b1w};
+        const uint32_t x0 =
+            (rg < M) ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                     : 0u;
+        const uint32_t x1 =
+            (rg < M)
+                ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                : 0u;
+        int32_t d_int[4] = {0, 0, 0, 0};
+        mma_m16n8k32_s8(d_int, a_op, x0, x1);
+        uint32_t sca = 0u, mna = 0u, scb = 0u, mnb = 0u;
+        decode_k4_fast(sb, ha.y, ha.z, ha.w, sca, mna);
+        decode_k4_fast(sb, hb.y, hb.z, hb.w, scb, mnb);
+        const float2 xd0 = (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb)
+                                       : make_float2(0.0f, 0.0f);
+        const float2 xd1 = (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb)
+                                           : make_float2(0.0f, 0.0f);
+        acc[0] = fmaf((dma.x * static_cast<float>(sca)) * xd0.x, static_cast<float>(d_int[0]),
+                      fmaf(-(dma.y * static_cast<float>(mna)), xd0.y, acc[0]));
+        acc[1] = fmaf((dma.x * static_cast<float>(sca)) * xd1.x, static_cast<float>(d_int[1]),
+                      fmaf(-(dma.y * static_cast<float>(mna)), xd1.y, acc[1]));
+        acc[2] = fmaf((dmb.x * static_cast<float>(scb)) * xd0.x, static_cast<float>(d_int[2]),
+                      fmaf(-(dmb.y * static_cast<float>(mnb)), xd0.y, acc[2]));
+        acc[3] = fmaf((dmb.x * static_cast<float>(scb)) * xd1.x, static_cast<float>(d_int[3]),
+                      fmaf(-(dmb.y * static_cast<float>(mnb)), xd1.y, acc[3]));
+    };
+
+    do_sb(2 * grp, (qa0 & 0x0F0F0F0Fu) | ((ha0_s << 4) & 0x10101010u),
+          (qb0 & 0x0F0F0F0Fu) | ((hb0_s << 4) & 0x10101010u),
+          (qa1 & 0x0F0F0F0Fu) | ((ha1_s << 4) & 0x10101010u),
+          (qb1 & 0x0F0F0F0Fu) | ((hb1_s << 4) & 0x10101010u));
+
+    do_sb(2 * grp + 1, ((qa0 >> 4) & 0x0F0F0F0Fu) | ((ha0_s << 3) & 0x10101010u),
+          ((qb0 >> 4) & 0x0F0F0F0Fu) | ((hb0_s << 3) & 0x10101010u),
+          ((qa1 >> 4) & 0x0F0F0F0Fu) | ((ha1_s << 3) & 0x10101010u),
+          ((qb1 >> 4) & 0x0F0F0F0Fu) | ((hb1_s << 3) & 0x10101010u));
+}
+
+template <int M, class LoadXd>
+__device__ __forceinline__ void mma_q6k_smem_block(
+    const uint8_t* pa, const uint8_t* pb, int half, int q, int rg, int t, int nblocks, int blk_base,
+    const int32_t* __restrict__ q8_qs, LoadXd&& load_xd, float (&acc)[4]) {
+    const float d_a = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(pa + 208));
+    const float d_b = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(pb + 208));
+
+    const uint32_t qla0 = detail::lds_u32_u16(pa + half * 64 + q * 32 + t * 4);
+    const uint32_t qla1 = detail::lds_u32_u16(pa + half * 64 + q * 32 + 16 + t * 4);
+    const uint32_t qlb0 = detail::lds_u32_u16(pb + half * 64 + q * 32 + t * 4);
+    const uint32_t qlb1 = detail::lds_u32_u16(pb + half * 64 + q * 32 + 16 + t * 4);
+
+    const uint32_t qha0 = detail::lds_u32_u16(pa + 128 + half * 32 + t * 4);
+    const uint32_t qha1 = detail::lds_u32_u16(pa + 128 + half * 32 + 16 + t * 4);
+    const uint32_t qhb0 = detail::lds_u32_u16(pb + 128 + half * 32 + t * 4);
+    const uint32_t qhb1 = detail::lds_u32_u16(pb + 128 + half * 32 + 16 + t * 4);
+
+    auto run_sub = [&](int sb, uint32_t wa0, uint32_t wb0, uint32_t wa1, uint32_t wb1) {
+        const float xd0 = (2 * t < M) ? load_xd(2 * t, blk_base + sb) : 0.0f;
+        const float xd1 = (2 * t + 1 < M) ? load_xd(2 * t + 1, blk_base + sb) : 0.0f;
+        const float dsa0 = d_a * static_cast<float>(reinterpret_cast<const int8_t*>(pa + 192)[2 * sb]);
+        const float dsb0 = d_b * static_cast<float>(reinterpret_cast<const int8_t*>(pb + 192)[2 * sb]);
+        const float dsa1 =
+            d_a * static_cast<float>(reinterpret_cast<const int8_t*>(pa + 192)[2 * sb + 1]);
+        const float dsb1 =
+            d_b * static_cast<float>(reinterpret_cast<const int8_t*>(pb + 192)[2 * sb + 1]);
+        {
+            const uint32_t a_op[4] = {wa0, wb0, 0u, 0u};
+            const uint32_t bx =
+                (rg < M)
+                    ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                    : 0u;
+            int32_t d_int[4] = {0, 0, 0, 0};
+            mma_m16n8k32_s8(d_int, a_op, bx, 0u);
+            acc[0] = fmaf(dsa0 * xd0, static_cast<float>(d_int[0]), acc[0]);
+            acc[1] = fmaf(dsa0 * xd1, static_cast<float>(d_int[1]), acc[1]);
+            acc[2] = fmaf(dsb0 * xd0, static_cast<float>(d_int[2]), acc[2]);
+            acc[3] = fmaf(dsb0 * xd1, static_cast<float>(d_int[3]), acc[3]);
+        }
+        {
+            const uint32_t a_op[4] = {wa1, wb1, 0u, 0u};
+            const uint32_t bx =
+                (rg < M) ? static_cast<uint32_t>(
+                               __ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                         : 0u;
+            int32_t d_int[4] = {0, 0, 0, 0};
+            mma_m16n8k32_s8(d_int, a_op, bx, 0u);
+            acc[0] = fmaf(dsa1 * xd0, static_cast<float>(d_int[0]), acc[0]);
+            acc[1] = fmaf(dsa1 * xd1, static_cast<float>(d_int[1]), acc[1]);
+            acc[2] = fmaf(dsb1 * xd0, static_cast<float>(d_int[2]), acc[2]);
+            acc[3] = fmaf(dsb1 * xd1, static_cast<float>(d_int[3]), acc[3]);
+        }
+    };
+
+    const int sh_lo = (q == 0) ? 4 : 2;
+    run_sub(half * 4 + q,
+            detail::q6_sub32_u32((qla0 & 0x0F0F0F0Fu) | ((qha0 << sh_lo) & 0x30303030u)),
+            detail::q6_sub32_u32((qlb0 & 0x0F0F0F0Fu) | ((qhb0 << sh_lo) & 0x30303030u)),
+            detail::q6_sub32_u32((qla1 & 0x0F0F0F0Fu) | ((qha1 << sh_lo) & 0x30303030u)),
+            detail::q6_sub32_u32((qlb1 & 0x0F0F0F0Fu) | ((qhb1 << sh_lo) & 0x30303030u)));
+
+    const uint32_t ha_hi0 = ((q == 0) ? qha0 : (qha0 >> 2)) & 0x30303030u;
+    const uint32_t hb_hi0 = ((q == 0) ? qhb0 : (qhb0 >> 2)) & 0x30303030u;
+    const uint32_t ha_hi1 = ((q == 0) ? qha1 : (qha1 >> 2)) & 0x30303030u;
+    const uint32_t hb_hi1 = ((q == 0) ? qhb1 : (qhb1 >> 2)) & 0x30303030u;
+    run_sub(half * 4 + q + 2, detail::q6_sub32_u32(((qla0 >> 4) & 0x0F0F0F0Fu) | ha_hi0),
+            detail::q6_sub32_u32(((qlb0 >> 4) & 0x0F0F0F0Fu) | hb_hi0),
+            detail::q6_sub32_u32(((qla1 >> 4) & 0x0F0F0F0Fu) | ha_hi1),
+            detail::q6_sub32_u32(((qlb1 >> 4) & 0x0F0F0F0Fu) | hb_hi1));
 }
 
 template <class Fn>
