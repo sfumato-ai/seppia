@@ -1,4 +1,7 @@
 #include "models/common/dflash2.h"
+#ifdef SEPPIA_HAS_CUDA
+#include "kernels/dense/dense.h"
+#endif
 #include "seppia/draft.h"
 #include "test_support.h"
 
@@ -136,12 +139,27 @@ void test_nn_ctx_measure_sizing() {
     const std::size_t commit_int8 =
         measure_commit_scratch_bytes(cfg, weights::DenseFormat::int8, k_ctx_chunk_rows);
 
-    SEPPIA_TEST_CHECK(draft_bf16 > (5u << 20) && draft_bf16 < (64u << 20));
-    SEPPIA_TEST_CHECK(draft_int8 >= draft_bf16 && draft_int8 < (96u << 20));
+    SEPPIA_TEST_CHECK(draft_bf16 > (256u << 10) && draft_bf16 < (8u << 20));
+    SEPPIA_TEST_CHECK(draft_int8 == draft_bf16);
     SEPPIA_TEST_CHECK(commit_bf16 > (4u << 20) && commit_bf16 < (64u << 20));
     SEPPIA_TEST_CHECK(commit_int8 >= commit_bf16 && commit_int8 < (128u << 20));
     SEPPIA_TEST_EQ(draft_bf16 % 256u, std::size_t{0});
     SEPPIA_TEST_EQ(commit_int8 % 256u, std::size_t{0});
+
+    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                                     weights::DenseFormat::int8}) {
+        const weights::Dense w_o{nullptr, nullptr, nullptr, nullptr, 2304, 4096, 0, fmt};
+        const weights::Dense w_d{nullptr, nullptr, nullptr, nullptr, 2304, 6912, 0, fmt};
+        const weights::Dense w_h{nullptr, nullptr, nullptr, nullptr, 200064, 2304, 0, fmt};
+        SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_o, 8));
+        SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_d, 8));
+        SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_h, 7, 16));
+        SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_o, 7, 16));
+        SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_h, 9, 16));
+    }
+    SEPPIA_TEST_EQ(seppia::kernels::dense::gemv_topk_blocks(200064),
+                   seppia::kernels::dense::k_gemv_topk_max_blocks);
+    SEPPIA_TEST_EQ(seppia::kernels::dense::gemv_topk_blocks(100), 2);
 }
 #endif
 

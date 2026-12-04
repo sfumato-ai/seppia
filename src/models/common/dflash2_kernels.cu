@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "kernels/common/topk.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -24,11 +25,6 @@ __device__ __forceinline__ float warp_sum(float v) {
         v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
     }
     return v;
-}
-
-__device__ __forceinline__ bool topk_better(float v_a, int32_t id_a, float v_b, int32_t id_b) {
-    if (v_a != v_b) return v_a > v_b;
-    return id_a < id_b;
 }
 
 __device__ __forceinline__ float splitmix_uniform_dev(uint64_t seed, int slot) {
@@ -320,18 +316,6 @@ block_attention_kernel(const __nv_bfloat16* __restrict__ q,
     }
 }
 
-__device__ void insert_topk_smem(float* sm_vals, int32_t* sm_ids, int top_k, float v, int32_t id) {
-    if (!topk_better(v, id, sm_vals[top_k - 1], sm_ids[top_k - 1])) return;
-    int pos = top_k - 1;
-    while (pos > 0 && topk_better(v, id, sm_vals[pos - 1], sm_ids[pos - 1])) {
-        sm_vals[pos] = sm_vals[pos - 1];
-        sm_ids[pos] = sm_ids[pos - 1];
-        --pos;
-    }
-    sm_vals[pos] = v;
-    sm_ids[pos] = id;
-}
-
 __device__ void merge_smem_tile(bool pass, float v, int32_t id, int tid, int top_k, float* sm_vals,
                                 int32_t* sm_ids, float* sm_cvals, int32_t* sm_cids, int* sm_count,
                                 float* sm_kth_val, int32_t* sm_kth_id) {
@@ -345,7 +329,8 @@ __device__ void merge_smem_tile(bool pass, float v, int32_t id, int tid, int top
     if (tid == 0) {
         const int n = *sm_count;
         for (int i = 0; i < n; ++i) {
-            insert_topk_smem(sm_vals, sm_ids, top_k, sm_cvals[i], sm_cids[i]);
+            seppia::kernels::common::insert_topk_smem(sm_vals, sm_ids, top_k, sm_cvals[i],
+                                                      sm_cids[i]);
         }
         *sm_kth_val = sm_vals[top_k - 1];
         *sm_kth_id = sm_ids[top_k - 1];
@@ -389,7 +374,8 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
         const int idx = base + tid;
         const bool in_bounds = idx < end;
         const float v = in_bounds ? row_ptr[idx] : -INFINITY;
-        const bool pass = in_bounds && topk_better(v, idx, sm_kth_val, sm_kth_id);
+        const bool pass =
+            in_bounds && seppia::kernels::common::topk_better(v, idx, sm_kth_val, sm_kth_id);
         merge_smem_tile(pass, v, idx, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_count,
                         &sm_kth_val, &sm_kth_id);
     }
@@ -406,11 +392,11 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
 
 __global__ void __launch_bounds__(256)
 topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restrict__ stage_ids,
-                   int top_k, float output_multiplier, float pre_softcap,
+                   int num_chunks, int top_k, float output_multiplier, float pre_softcap,
                    int32_t* __restrict__ cand_ids_out, float* __restrict__ unary_logits_out) {
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const int total = k_topk_chunks * top_k;
+    const int total = num_chunks * top_k;
 
     __shared__ float sm_vals[k_max_top_k];
     __shared__ int32_t sm_ids[k_max_top_k];
@@ -437,7 +423,8 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
         const bool in_bounds = i < total;
         const float v = in_bounds ? stage_vals[row_off + static_cast<std::size_t>(i)] : -INFINITY;
         const int32_t id = in_bounds ? stage_ids[row_off + static_cast<std::size_t>(i)] : 0x7FFFFFFF;
-        const bool pass = in_bounds && (id != 0x7FFFFFFF) && topk_better(v, id, sm_kth_val, sm_kth_id);
+        const bool pass = in_bounds && (id != 0x7FFFFFFF) &&
+                          seppia::kernels::common::topk_better(v, id, sm_kth_val, sm_kth_id);
         merge_smem_tile(pass, v, id, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_count,
                         &sm_kth_val, &sm_kth_id);
     }
@@ -683,6 +670,21 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
+                int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
+                float* unary_logits_out, Stream stream) {
+    if (rows <= 0) return;
+    SEPPIA_CHECK(stage_vals != nullptr && stage_ids != nullptr && cand_ids_out != nullptr &&
+                     unary_logits_out != nullptr,
+                 "dflash2::topk_merge: null pointer");
+    SEPPIA_CHECK(num_chunks >= 1 && top_k >= 1 && top_k <= k_max_top_k,
+                 "dflash2::topk_merge: invalid shape");
+    topk_stage2_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        stage_vals, stage_ids, num_chunks, top_k, output_multiplier, pre_softcap, cand_ids_out,
+        unary_logits_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void topk_candidates(const float* logits, int rows, int valid_vocab, int row_stride, int top_k,
                      float output_multiplier, float pre_softcap, float* stage_vals,
                      int32_t* stage_ids, int32_t* cand_ids_out, float* unary_logits_out,
@@ -698,10 +700,8 @@ void topk_candidates(const float* logits, int rows, int valid_vocab, int row_str
     topk_stage1_kernel<<<grid1, 256, 0, stream>>>(logits, valid_vocab, row_stride, top_k,
                                                   stage_vals, stage_ids);
     CUDA_CHECK(cudaGetLastError());
-    topk_stage2_kernel<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
-        stage_vals, stage_ids, top_k, output_multiplier, pre_softcap, cand_ids_out,
-        unary_logits_out);
-    CUDA_CHECK(cudaGetLastError());
+    topk_merge(stage_vals, stage_ids, rows, k_topk_chunks, top_k, output_multiplier, pre_softcap,
+               cand_ids_out, unary_logits_out, stream);
 }
 
 void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,

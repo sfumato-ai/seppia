@@ -214,46 +214,57 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     auto unary_logits = c.alloc<float>(num_pred, top_k);
     {
         auto head_scope = c.scope();
-        auto logits = c.alloc<float>(num_pred, v.lm_head.vocab_size());
-        auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
-        auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
         const weights::Dense& hw = v.lm_head.w;
-        const bool native_hw = hw.format == weights::DenseFormat::bf16 ||
-                               hw.format == weights::DenseFormat::fp8 ||
-                               hw.format == weights::DenseFormat::int8;
-        const bool can_gemv =
-            num_pred <= seppia::kernels::dense::k_max_decode_m &&
-            (!native_hw || hw.cols == 2304 || hw.cols == 3072 || hw.cols == 9216);
-        if (can_gemv) {
+        const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
+                                  ? cfg.final_logit_softcapping
+                                  : 0.0f;
+        if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
+            const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(v.valid_vocab);
+            auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
+            auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
             if (!c.is_measuring()) {
-                seppia::kernels::dense::gemv(pred_hidden.data, num_pred, hidden, hw, logits.data,
-                                             *v.lm_head.facts, *v.lm_head.paths, c.stream);
+                seppia::kernels::dense::gemv_topk(pred_hidden.data, num_pred, hidden, hw,
+                                                  v.valid_vocab, top_k, stage_vals.data,
+                                                  stage_ids.data, *v.lm_head.facts,
+                                                  *v.lm_head.paths, c.stream);
+                kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
+                                    cfg.output_multiplier, pre_cap, cand_ids.data,
+                                    unary_logits.data, c.stream);
             }
         } else {
-            const bool need_dequant =
-                hw.format != weights::DenseFormat::bf16 || hw.row_map != nullptr;
-            auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(hw.rows, hw.cols)
-                                     : nn::Tensor<__nv_bfloat16>{};
-            auto bws = c.alloc_ws(k_blas_ws_bytes);
-            if (!c.is_measuring()) {
-                const void* w_bf16 = hw.data;
-                if (need_dequant) {
-                    seppia::kernels::dense::dequant_rows(hw, w_dq.data, c.stream);
-                    w_bf16 = w_dq.data;
+            auto logits = c.alloc<float>(num_pred, v.lm_head.vocab_size());
+            auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
+            auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
+            if (seppia::kernels::dense::supports_gemv(hw, num_pred)) {
+                if (!c.is_measuring()) {
+                    seppia::kernels::dense::gemv(pred_hidden.data, num_pred, hidden, hw,
+                                                 logits.data, *v.lm_head.facts, *v.lm_head.paths,
+                                                 c.stream);
                 }
-                seppia::kernels::blas::bf16_gemm(
-                    pred_hidden.data, hidden, w_bf16, hidden, logits.data, hw.rows, true, num_pred,
-                    hw.rows, hidden, bws.data, bws.bytes, c.stream,
-                    v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
+            } else {
+                const bool need_dequant =
+                    hw.format != weights::DenseFormat::bf16 || hw.row_map != nullptr;
+                auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(hw.rows, hw.cols)
+                                         : nn::Tensor<__nv_bfloat16>{};
+                auto bws = c.alloc_ws(k_blas_ws_bytes);
+                if (!c.is_measuring()) {
+                    const void* w_bf16 = hw.data;
+                    if (need_dequant) {
+                        seppia::kernels::dense::dequant_rows(hw, w_dq.data, c.stream);
+                        w_bf16 = w_dq.data;
+                    }
+                    seppia::kernels::blas::bf16_gemm(
+                        pred_hidden.data, hidden, w_bf16, hidden, logits.data, hw.rows, true,
+                        num_pred, hw.rows, hidden, bws.data, bws.bytes, c.stream,
+                        v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
+                }
             }
-        }
-        if (!c.is_measuring()) {
-            const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
-                                      ? cfg.final_logit_softcapping
-                                      : 0.0f;
-            kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols, top_k,
-                                     cfg.output_multiplier, pre_cap, stage_vals.data,
-                                     stage_ids.data, cand_ids.data, unary_logits.data, c.stream);
+            if (!c.is_measuring()) {
+                kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols, top_k,
+                                         cfg.output_multiplier, pre_cap, stage_vals.data,
+                                         stage_ids.data, cand_ids.data, unary_logits.data,
+                                         c.stream);
+            }
         }
     }
 

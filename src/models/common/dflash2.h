@@ -147,6 +147,10 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
                      int ring_slots, int sliding_window, Stream stream);
 
+void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
+                int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
+                float* unary_logits_out, Stream stream);
+
 void topk_candidates(const float* logits, int rows, int valid_vocab, int row_stride, int top_k,
                      float output_multiplier, float pre_softcap, float* stage_vals,
                      int32_t* stage_ids, int32_t* cand_ids_out, float* unary_logits_out,
