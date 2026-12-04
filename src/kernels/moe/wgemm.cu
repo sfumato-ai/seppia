@@ -87,40 +87,6 @@ __device__ __forceinline__ void accum_scaled_mma(float (&acc)[2][4], const float
     acc[1][3] = fmaf(t1[3], s1y, acc[1][3]);
 }
 
-// 4 packed E2M1 nibbles -> 4 scaled E4M3 bytes via 1 prmt.b32 magnitude LUT + sign scatter.
-__device__ __forceinline__ uint32_t e2m1x4_lut_e4m3x4(uint32_t u16, uint32_t lut_lo,
-                                                      uint32_t lut_hi) {
-    const uint32_t mag = prmt(lut_lo, lut_hi, u16 & 0x7777u);
-    const uint32_t s = prmt(u16, 0u, 0x1100u);
-    return mag | ((s << 4) & 0x00800080u) | (s & 0x80008000u);
-}
-
-// d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); a=4x4 e4m3, b=2x4 e4m3.
-__device__ __forceinline__ void mma_m16n8k32_e4m3_z(float (&d)[4], const uint32_t (&a)[4],
-                                                    uint32_t b0, uint32_t b1) {
-#if __CUDA_ARCH__ >= 890
-    const float z = 0.0f;
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(z));
-#else
-    (void)a;
-    (void)b0;
-    (void)b1;
-    d[0] = d[1] = d[2] = d[3] = 0.0f;
-#endif
-}
-
-__device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, float d,
-                                                  float inv_s) {
-    auto cvt = [inv_s](float v) SEPPIA_INLINE_LAMBDA -> uint32_t {
-        const int q = min(127, max(-127, __float2int_rn(v * inv_s)));
-        return static_cast<uint32_t>(q) & 0xFFu;
-    };
-    return cvt(a) | (cvt(b) << 8) | (cvt(c) << 16) | (cvt(d) << 24);
-}
-
 template <bool k_is_fp8>
 __device__ __forceinline__ uint2 pack_8bit_x8(const float (&f)[8], float inv_s) {
     if constexpr (k_is_fp8) {
@@ -131,59 +97,6 @@ __device__ __forceinline__ uint2 pack_8bit_x8(const float (&f)[8], float inv_s) 
         return make_uint2(f32x4_to_i8x4(f[0], f[1], f[2], f[3], inv_s),
                           f32x4_to_i8x4(f[4], f[5], f[6], f[7], inv_s));
     }
-}
-
-// Positive E4M3 byte (0x00..0x7E) -> exact FP32 on INT32/FP32 pipes (zero HMUL2/HADD2/subnormals).
-__device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
-    const float norm = __uint_as_float((u << 20) + 0x3C000000u);
-    const float sub = __uint_as_float(0x3C800000u | (u << 20)) - __uint_as_float(0x3C800000u);
-    return u >= 8u ? norm : sub;
-}
-
-// |t| <= 128*127*120 = 1,950,720 < 2^22: adding 0x4B400000 (1.5*2^23) is bit-exact via IADD3+FADD (no XU I2FP).
-__device__ __forceinline__ float s32_to_f32_fast(int32_t t) {
-    return __uint_as_float(0x4B400000u + static_cast<uint32_t>(t)) - 12582912.0f;
-}
-
-// m*r in [0, 120]: FFMA(m, r, 1.5*2^23) rounds-to-nearest-even into byte 0; prmt packs without XU F2I.
-__device__ __forceinline__ uint32_t e2m1_lut_u8x4(float m0, float m1, float m2, float m3,
-                                                  float r) {
-    const uint32_t u0 = __float_as_uint(fmaf(m0, r, 12582912.0f));
-    const uint32_t u1 = __float_as_uint(fmaf(m1, r, 12582912.0f));
-    const uint32_t u2 = __float_as_uint(fmaf(m2, r, 12582912.0f));
-    const uint32_t u3 = __float_as_uint(fmaf(m3, r, 12582912.0f));
-    return prmt(prmt(u0, u1, 0x0040u), prmt(u2, u3, 0x0040u), 0x5410u);
-}
-
-__device__ __forceinline__ float rcp_approx(float x) {
-    float y;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-__device__ __forceinline__ uint32_t max_u8x4(uint32_t x) {
-    const uint32_t a = max(x & 0xFFu, (x >> 8) & 0xFFu);
-    const uint32_t b = max((x >> 16) & 0xFFu, x >> 24);
-    return max(a, b);
-}
-
-// 4 packed E2M1 nibbles -> 4 s8 via magnitude prmt LUT + borrow-free two's-complement negate (mag in [0,120]).
-__device__ __forceinline__ uint32_t e2m1x4_lut_s8x4(uint32_t u16, uint32_t lut_lo,
-                                                    uint32_t lut_hi) {
-    const uint32_t mag = prmt(lut_lo, lut_hi, u16 & 0x7777u);
-    const uint32_t neg = (0x80808080u - mag) ^ 0x80808080u;
-    const uint32_t smask = prmt(0x0000FF00u, 0u, (u16 >> 3) & 0x1111u);
-    return (mag & ~smask) | (neg & smask);
-}
-
-// d[0..3] = 2x2 s32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); a=4x4 s8, b=2x4 s8.
-__device__ __forceinline__ void mma_m16n8k32_s8_z(int32_t (&d)[4], const uint32_t (&a)[4],
-                                                  uint32_t b0, uint32_t b1) {
-    const int32_t z = 0;
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z));
 }
 
 template <WgemmMode k_mode, int k_k, int k_tm, class AType>

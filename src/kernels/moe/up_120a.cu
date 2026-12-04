@@ -3,16 +3,20 @@
 #endif
 
 #include "core/cuda/check.h"
+#include "core/host/check.h"
 #include "kernels/moe/moe_device.cuh"
 
 #include <cstdint>
 #include <type_traits>
 
 namespace seppia::kernels::moe::detail {
+namespace {
 
-void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
-             uint16_t* out_bf16, dim3 grid, bool split, bool loop, bool evict_first,
-             bool enable_pdl, Stream stream) {
+template <int kH, int kI, int kExperts, bool k_softcap>
+void launch_up_120a(const uint16_t* x_bf16, int m, const int32_t* idx,
+                    const weights::Expert& expert, uint16_t* out_bf16, dim3 grid, bool split,
+                    bool loop, bool evict_first, bool enable_pdl, Stream stream) {
+    using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const bool is_nvfp4 = expert.w13_format == weights::ExpertFormat::nvfp4;
@@ -22,15 +26,43 @@ void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
             dispatch_bool(loop, [&](auto loop_c) {
                 dispatch_evict(evict_first, [&](auto evict_c) {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_fast_kernel<std::decay_t<decltype(nvfp4_c)>::value ? 0 : 1,
-                                           std::decay_t<decltype(split_c)>::value, std::decay_t<decltype(loop_c)>::value,
+                        moe_up_fast_kernel<kH, kI, kExperts,
+                                           std::decay_t<decltype(nvfp4_c)>::value ? 0 : 1,
+                                           std::decay_t<decltype(split_c)>::value,
+                                           std::decay_t<decltype(loop_c)>::value, k_softcap,
                                            std::decay_t<decltype(evict_c)>::value>,
-                        grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w, ws, wf,
-                        m, out_bf16));
+                        grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w, ws,
+                        wf, m, out_bf16));
                 });
             });
         });
     });
+}
+
+}  // namespace
+
+void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
+             uint16_t* out_bf16, dim3 grid, bool split, bool loop, bool evict_first,
+             bool enable_pdl, const Shape& shape, Stream stream) {
+    if (shape.is_inkling_fast()) {
+        if (shape.softcap_act) {
+            launch_up_120a<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, grid, split,
+                                                  loop, evict_first, enable_pdl, stream);
+        } else {
+            launch_up_120a<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, grid, split,
+                                                   loop, evict_first, enable_pdl, stream);
+        }
+    } else if (shape.is_qwen4()) {
+        if (shape.softcap_act) {
+            launch_up_120a<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, grid, split,
+                                                 loop, evict_first, enable_pdl, stream);
+        } else {
+            launch_up_120a<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, grid, split,
+                                                  loop, evict_first, enable_pdl, stream);
+        }
+    } else {
+        SEPPIA_CHECK(false, "moe::up_120a: unsupported MoE shape");
+    }
 }
 
 }  // namespace seppia::kernels::moe::detail
