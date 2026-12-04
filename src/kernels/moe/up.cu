@@ -79,7 +79,7 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
                 if (m > 1) {
                     CUDA_CHECK(pdl_launch(
                         moe_up_compact_w9_kernel<2304, 1152, 128, 0,
-                                                 std::decay_t<decltype(split_c)>::value, true, 0,
+                                                 std::decay_t<decltype(split_c)>::value, true,
                                                  std::decay_t<decltype(evict_c)>::value>,
                         grid, dim3(D::k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
                         m, out));

@@ -170,7 +170,7 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
             const bool pdl = std::decay_t<decltype(streamk_c)>::value ? false : enable_pdl;
             CUDA_CHECK(pdl_launch(
                 moe_down_16_4wred_kernel<kH, kI, kExperts, k_fmt,
-                                         std::decay_t<decltype(streamk_c)>::value, 0,
+                                         std::decay_t<decltype(streamk_c)>::value,
                                          std::decay_t<decltype(evict_c)>::value, Tree>,
                 dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, pdl, act, idx, wts, w, sc,
                 wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));

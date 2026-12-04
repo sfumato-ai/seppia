@@ -1081,50 +1081,56 @@ void launch_quantize_8bit(const uint16_t* x_bf16, int rows, int cols, uint8_t* o
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <WgemmMode k_mode, class Fn>
+void dispatch_wgemm_shape(const Shape& shape, const char* err_tag, Fn&& fn) {
+    if (shape.is_inkling_fast()) {
+        if constexpr (k_mode == WgemmMode::up) {
+            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
+                   soft_c);
+            });
+        } else {
+            fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
+               std::true_type{});
+        }
+    } else if (shape.is_qwen4()) {
+        if constexpr (k_mode == WgemmMode::up) {
+            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
+                   soft_c);
+            });
+        } else {
+            fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
+               std::false_type{});
+        }
+    } else {
+        SEPPIA_CHECK(false, err_tag);
+    }
+}
+
 }  // namespace
 
 void wgemm_gate_up(const weights::Expert& expert, const uint16_t* x_bf16, int tokens,
                    const RouteWork& work, uint16_t* act_bf16, const gpu::Facts&, Stream stream) {
-    if (work.shape.is_inkling_fast()) {
-        if (work.shape.softcap_act) {
-            run_wgemm_bf16<2304, 1152, WgemmMode::up, true>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_bf16, tokens, work, act_bf16, stream, "moe::wgemm_gate_up: invalid args");
-        } else {
-            run_wgemm_bf16<2304, 1152, WgemmMode::up, false>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_bf16, tokens, work, act_bf16, stream, "moe::wgemm_gate_up: invalid args");
-        }
-    } else if (work.shape.is_qwen4()) {
-        if (work.shape.softcap_act) {
-            run_wgemm_bf16<2048, 512, WgemmMode::up, true>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_bf16, tokens, work, act_bf16, stream, "moe::wgemm_gate_up: invalid args");
-        } else {
-            run_wgemm_bf16<2048, 512, WgemmMode::up, false>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_bf16, tokens, work, act_bf16, stream, "moe::wgemm_gate_up: invalid args");
-        }
-    } else {
-        SEPPIA_CHECK(false, "moe::wgemm_gate_up: invalid args");
-    }
+    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up: invalid args",
+                                        [&](auto h_c, auto i_c, auto soft_c) {
+        run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
+                       WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
+            expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
+            x_bf16, tokens, work, act_bf16, stream, "moe::wgemm_gate_up: invalid args");
+    });
 }
 
 void wgemm_down(const weights::Expert& expert, const uint16_t* act_bf16, int tokens,
                 const RouteWork& work, uint16_t* down_bf16, const gpu::Facts&, Stream stream) {
-    if (work.shape.is_inkling_fast()) {
-        run_wgemm_bf16<2304, 1152, WgemmMode::down, true>(
+    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down: invalid args",
+                                          [&](auto h_c, auto i_c, auto soft_c) {
+        run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
+                       WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
             weights::GateUpLayout::interleaved, act_bf16, tokens, work, down_bf16, stream,
             "moe::wgemm_down: invalid args");
-    } else if (work.shape.is_qwen4()) {
-        run_wgemm_bf16<2048, 512, WgemmMode::down, false>(
-            expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
-            weights::GateUpLayout::interleaved, act_bf16, tokens, work, down_bf16, stream,
-            "moe::wgemm_down: invalid args");
-    } else {
-        SEPPIA_CHECK(false, "moe::wgemm_down: invalid args");
-    }
+    });
 }
 
 bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
@@ -1160,51 +1166,27 @@ void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8,
 void wgemm_gate_up_fp8(const weights::Expert& expert, const uint8_t* x_fp8, const float* x_scales,
                        int tokens, const RouteWork& work, uint16_t* act_bf16,
                        const gpu::Facts& facts, Stream stream) {
-    if (work.shape.is_inkling_fast()) {
-        if (work.shape.softcap_act) {
-            run_wgemm_fp8<2304, 1152, WgemmMode::up, true>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_fp8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_fp8: invalid arguments");
-        } else {
-            run_wgemm_fp8<2304, 1152, WgemmMode::up, false>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_fp8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_fp8: invalid arguments");
-        }
-    } else if (work.shape.is_qwen4()) {
-        if (work.shape.softcap_act) {
-            run_wgemm_fp8<2048, 512, WgemmMode::up, true>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_fp8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_fp8: invalid arguments");
-        } else {
-            run_wgemm_fp8<2048, 512, WgemmMode::up, false>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_fp8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_fp8: invalid arguments");
-        }
-    } else {
-        SEPPIA_CHECK(false, "moe::wgemm_gate_up_fp8: invalid arguments");
-    }
+    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up_fp8: invalid arguments",
+                                        [&](auto h_c, auto i_c, auto soft_c) {
+        run_wgemm_fp8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
+                      WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
+            expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
+            x_fp8, x_scales, tokens, work, act_bf16, facts, stream,
+            "moe::wgemm_gate_up_fp8: invalid arguments");
+    });
 }
 
 void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const float* act_scales,
                     int tokens, const RouteWork& work, uint16_t* down_bf16,
                     const gpu::Facts& facts, Stream stream) {
-    if (work.shape.is_inkling_fast()) {
-        run_wgemm_fp8<2304, 1152, WgemmMode::down, true>(
+    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down_fp8: invalid arguments",
+                                          [&](auto h_c, auto i_c, auto soft_c) {
+        run_wgemm_fp8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
+                      WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
             weights::GateUpLayout::interleaved, act_fp8, act_scales, tokens, work, down_bf16, facts,
             stream, "moe::wgemm_down_fp8: invalid arguments");
-    } else if (work.shape.is_qwen4()) {
-        run_wgemm_fp8<2048, 512, WgemmMode::down, false>(
-            expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
-            weights::GateUpLayout::interleaved, act_fp8, act_scales, tokens, work, down_bf16, facts,
-            stream, "moe::wgemm_down_fp8: invalid arguments");
-    } else {
-        SEPPIA_CHECK(false, "moe::wgemm_down_fp8: invalid arguments");
-    }
+    });
 }
 
 bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
@@ -1230,51 +1212,27 @@ void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
 void wgemm_gate_up_int8(const weights::Expert& expert, const int8_t* x_i8, const float* x_scales,
                         int tokens, const RouteWork& work, uint16_t* act_bf16,
                         const gpu::Facts& facts, Stream stream) {
-    if (work.shape.is_inkling_fast()) {
-        if (work.shape.softcap_act) {
-            run_wgemm_int8<2304, 1152, WgemmMode::up, true>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_i8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_int8: invalid arguments");
-        } else {
-            run_wgemm_int8<2304, 1152, WgemmMode::up, false>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_i8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_int8: invalid arguments");
-        }
-    } else if (work.shape.is_qwen4()) {
-        if (work.shape.softcap_act) {
-            run_wgemm_int8<2048, 512, WgemmMode::up, true>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_i8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_int8: invalid arguments");
-        } else {
-            run_wgemm_int8<2048, 512, WgemmMode::up, false>(
-                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-                x_i8, x_scales, tokens, work, act_bf16, facts, stream,
-                "moe::wgemm_gate_up_int8: invalid arguments");
-        }
-    } else {
-        SEPPIA_CHECK(false, "moe::wgemm_gate_up_int8: invalid arguments");
-    }
+    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up_int8: invalid arguments",
+                                        [&](auto h_c, auto i_c, auto soft_c) {
+        run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
+                       WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
+            expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
+            x_i8, x_scales, tokens, work, act_bf16, facts, stream,
+            "moe::wgemm_gate_up_int8: invalid arguments");
+    });
 }
 
 void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const float* act_scales,
                      int tokens, const RouteWork& work, uint16_t* down_bf16,
                      const gpu::Facts& facts, Stream stream) {
-    if (work.shape.is_inkling_fast()) {
-        run_wgemm_int8<2304, 1152, WgemmMode::down, true>(
+    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down_int8: invalid arguments",
+                                          [&](auto h_c, auto i_c, auto soft_c) {
+        run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
+                       WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
             weights::GateUpLayout::interleaved, act_i8, act_scales, tokens, work, down_bf16, facts,
             stream, "moe::wgemm_down_int8: invalid arguments");
-    } else if (work.shape.is_qwen4()) {
-        run_wgemm_int8<2048, 512, WgemmMode::down, false>(
-            expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
-            weights::GateUpLayout::interleaved, act_i8, act_scales, tokens, work, down_bf16, facts,
-            stream, "moe::wgemm_down_int8: invalid arguments");
-    } else {
-        SEPPIA_CHECK(false, "moe::wgemm_down_int8: invalid arguments");
-    }
+    });
 }
 
 }  // namespace seppia::kernels::moe

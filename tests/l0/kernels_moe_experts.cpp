@@ -28,6 +28,16 @@ constexpr int k_e_alloc = 10;
 
 double softcap(double x, double c) noexcept { return std::tanh(x / c) * c; }
 
+double calc_rel_l2(const std::vector<float>& g, const std::vector<double>& r) noexcept {
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < g.size(); ++i) {
+        const double d = static_cast<double>(g[i]) - r[i];
+        num += d * d;
+        den += r[i] * r[i];
+    }
+    return std::sqrt(num / std::max(1e-30, den));
+}
+
 double swiglu_vals(double gr, double ur) noexcept {
     return softcap(gr, 4.0) / (1.0 + std::exp(-gr)) * softcap(ur, 25.0);
 }
@@ -272,15 +282,6 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
             }
         }
     }
-    auto calc_rel_l2 = [](const std::vector<float>& g, const std::vector<double>& r) {
-        double num = 0.0, den = 0.0;
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            const double d = static_cast<double>(g[i]) - r[i];
-            num += d * d;
-            den += r[i] * r[i];
-        }
-        return std::sqrt(num / std::max(1e-30, den));
-    };
     const bool up_8bit =
         w13.fmt == weights::ExpertFormat::q4_k || w13.fmt == weights::ExpertFormat::iq4_xs;
     char what[96];
@@ -681,15 +682,6 @@ bool test_prefill_moe_fp8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w
         for (double x0 : v) s += x0 * x0;
         return std::sqrt(s / std::max<std::size_t>(1, v.size()));
     };
-    auto rel_l2 = [](const std::vector<float>& g, const std::vector<double>& r) {
-        double num = 0.0, den = 0.0;
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            const double d = static_cast<double>(g[i]) - r[i];
-            num += d * d;
-            den += r[i] * r[i];
-        }
-        return std::sqrt(num / std::max(1e-30, den));
-    };
 
     const double rms_a = rms_of(ref_a);
     const double rms_d = rms_of(ref_d);
@@ -702,8 +694,8 @@ bool test_prefill_moe_fp8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w
                   static_cast<int>(weights::name_of(w2.fmt).size()),
                   weights::name_of(w2.fmt).data(), tokens);
     ok &= OracleCheck{what, 1.0 / 64.0, 1e-3 + 2e-3 * rms_d, 1.0}(got_d, ref_d);
-    const double l2_a = rel_l2(got_a, raw_a);
-    const double l2_d = rel_l2(got_d, raw_d);
+    const double l2_a = calc_rel_l2(got_a, raw_a);
+    const double l2_d = calc_rel_l2(got_d, raw_d);
     const double l2_bar = w13.fmt == weights::ExpertFormat::nvfp4 ? 0.03 : 0.005;
     if (l2_a > l2_bar || l2_d > l2_bar) ok = false;
     std::printf("  FP8 rel_l2 vs exact FP64 dequant(fp8(x))*dequant(w) (%.*s T=%d): up=%.5f down=%.5f\n",
@@ -859,15 +851,6 @@ bool test_prefill_moe_int8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& 
         for (double x0 : v) s += x0 * x0;
         return std::sqrt(s / std::max<std::size_t>(1, v.size()));
     };
-    auto rel_l2 = [](const std::vector<float>& g, const std::vector<double>& r) {
-        double num = 0.0, den = 0.0;
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            const double d = static_cast<double>(g[i]) - r[i];
-            num += d * d;
-            den += r[i] * r[i];
-        }
-        return std::sqrt(num / std::max(1e-30, den));
-    };
 
     const double rms_a = rms_of(ref_a);
     const double rms_d = rms_of(ref_d);
@@ -876,12 +859,12 @@ bool test_prefill_moe_int8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& 
     ok &= OracleCheck{what, 1.0 / 64.0, 2e-3 + 2e-3 * rms_a, 1.0}(got_a, ref_a);
     std::snprintf(what, sizeof(what), "wgemm_down_int8 nvfp4 T=%d", tokens);
     ok &= OracleCheck{what, 1.0 / 64.0, 1e-3 + 2e-3 * rms_d, 1.0}(got_d, ref_d);
-    const double l2_a = rel_l2(got_a, raw_a);
-    const double l2_d = rel_l2(got_d, raw_d);
+    const double l2_a = calc_rel_l2(got_a, raw_a);
+    const double l2_d = calc_rel_l2(got_d, raw_d);
     constexpr double k_l2_bar = 0.015;
     if (l2_a > k_l2_bar || l2_d > k_l2_bar) ok = false;
-    const double l2_a_ref = rel_l2(got_a, ref_a);
-    const double l2_d_ref = rel_l2(got_d, ref_d);
+    const double l2_a_ref = calc_rel_l2(got_a, ref_a);
+    const double l2_d_ref = calc_rel_l2(got_d, ref_d);
     std::printf("  INT8 rel_l2 (nvfp4 T=%d): vs_raw=(%.5f,%.5f) vs_ref=(%.5f,%.5f) rms=(%.2f,%.2f)\n",
                 tokens, l2_a, l2_d, l2_a_ref, l2_d_ref, rms_a, rms_d);
     return ok;
@@ -929,15 +912,6 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
         }
     }
 
-    auto calc_rel_l2 = [](const std::vector<float>& g, const std::vector<double>& r) {
-        double num = 0.0, den = 0.0;
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            const double d = static_cast<double>(g[i]) - r[i];
-            num += d * d;
-            den += r[i] * r[i];
-        }
-        return std::sqrt(num / std::max(1e-30, den));
-    };
 
     const double l2_up = calc_rel_l2(got_act, ref_act);
     bool ok = std::isfinite(l2_up) && l2_up < 0.015;
