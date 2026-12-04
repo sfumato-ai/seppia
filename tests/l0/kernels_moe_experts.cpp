@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <optional>
@@ -926,9 +927,12 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     DeviceArray<uint16_t> dact2(to_bf16(act2));
     DeviceArray<float> dwts(wts), dout(static_cast<std::size_t>(m) * k_sh.hidden);
 
-    moe::Workspace empty_ws{};
+    const auto wb = moe::workspace_bytes(ctx.facts, ctx.paths, m, 0, k_sh);
+    DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256));
+    DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+    moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout.get(), nullptr,
-              empty_ws, ctx.facts, ctx.paths, ctx.stream.get(), k_sh);
+              mws, ctx.facts, ctx.paths, ctx.stream.get(), k_sh);
     ctx.sync();
 
     const auto got_out = dout.download();
@@ -960,12 +964,235 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     return ok && ok_dn;
 }
 
+std::vector<int32_t> make_routed_idx(int m, int topk, int experts, int target_unique, int base_offset) {
+    std::vector<int32_t> pool;
+    pool.reserve(static_cast<std::size_t>(target_unique));
+    for (int i = 0; i < target_unique; ++i) {
+        pool.push_back((base_offset + i) % experts);
+    }
+    std::vector<int32_t> idx(static_cast<std::size_t>(m) * topk, -1);
+    int cur = 0;
+    for (int k = 0; k < topk; ++k) {
+        for (int t = 0; t < m; ++t) {
+            if (cur < target_unique) {
+                idx[static_cast<std::size_t>(t) * topk + k] = pool[static_cast<std::size_t>(cur++)];
+            } else {
+                for (int j = 0; j < target_unique; ++j) {
+                    const int cand = pool[static_cast<std::size_t>((j + t * 3) % target_unique)];
+                    bool dup = false;
+                    for (int kk = 0; kk < k; ++kk) {
+                        if (idx[static_cast<std::size_t>(t) * topk + kk] == cand) dup = true;
+                    }
+                    if (!dup) {
+                        idx[static_cast<std::size_t>(t) * topk + k] = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return idx;
+}
+
+template <class Fn>
+double bench_stream_avg_us(Stream stream, int warmup, int iters, Fn&& fn, bool use_graph = false) {
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    for (int i = 0; i < warmup; ++i) fn(i);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (use_graph) {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        for (int i = 0; i < iters; ++i) fn(warmup + i);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaEventRecord(ev0, stream));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaEventRecord(ev1, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    } else {
+        CUDA_CHECK(cudaEventRecord(ev0, stream));
+        for (int i = 0; i < iters; ++i) fn(warmup + i);
+        CUDA_CHECK(cudaEventRecord(ev1, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+    }
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    return (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters);
+}
+
+void run_moe_bench(const GpuContext& ctx) {
+    constexpr std::size_t k_copy_bytes = 256ull * 1024ull * 1024ull;
+    constexpr double k_spec_gbps = 1008.0;
+
+    DeviceArray<uint8_t> copy_a(k_copy_bytes);
+    DeviceArray<uint8_t> copy_b(k_copy_bytes);
+    CUDA_CHECK(cudaMemsetAsync(copy_a.get(), 0x3c, k_copy_bytes, ctx.stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(copy_b.get(), 0x3c, k_copy_bytes, ctx.stream.get()));
+    const double d2d_us = bench_stream_avg_us(ctx.stream.get(), 20, 30, [&](int) {
+        CUDA_CHECK(cudaMemcpyAsync(copy_b.get(), copy_a.get(), k_copy_bytes,
+                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+    });
+    const double d2d_gbps = (2.0 * static_cast<double>(k_copy_bytes)) / (d2d_us * 1e3);
+    std::printf("HBM D2D peak (256MiB R+W): %.2f us -> %.1f GB/s (%.1f%% of %.0f GB/s spec)\n",
+                d2d_us, d2d_gbps, 100.0 * d2d_gbps / k_spec_gbps, k_spec_gbps);
+    std::printf("GPU facts: sms=%d sm=%d.%d\n\n", ctx.facts.sms, ctx.facts.cc_major,
+                ctx.facts.cc_minor);
+
+    std::printf("%-32s | %8s | %9s | %7s | %7s | %9s | %9s\n",
+                "Kernel (clean cold-L2 pool)", "Graph us", "GraphGB/s", "%D2D", "%1008", "Strm GB/s", "Warm GB/s");
+    std::printf("---------------------------------+----------+-----------+---------+---------+-----------+----------\n");
+
+    auto report = [&](const char* name, std::size_t uniq_bytes, int n_slots, auto&& fn) {
+        const double graph_us = bench_stream_avg_us(ctx.stream.get(), n_slots, n_slots * 4,
+                                                    [&](int it) { fn(it % n_slots); }, true);
+        const double strm_us = bench_stream_avg_us(ctx.stream.get(), n_slots, n_slots * 4,
+                                                   [&](int it) { fn(it % n_slots); }, false);
+        const double warm_us = bench_stream_avg_us(ctx.stream.get(), 10, 40, [&](int) { fn(0); }, true);
+        const double graph_gbps = static_cast<double>(uniq_bytes) / (graph_us * 1e3);
+        const double strm_gbps = static_cast<double>(uniq_bytes) / (strm_us * 1e3);
+        const double warm_gbps = static_cast<double>(uniq_bytes) / (warm_us * 1e3);
+        std::printf("%-32s | %8.2f | %9.1f | %6.1f%% | %6.1f%% | %9.1f | %9.1f\n",
+                    name, graph_us, graph_gbps, 100.0 * graph_gbps / d2d_gbps,
+                    100.0 * graph_gbps / k_spec_gbps, strm_gbps, warm_gbps);
+    };
+
+    auto bench_pair = [&](const char* tag, const moe::Shape& sh, weights::ExpertFormat f_up,
+                          weights::ExpertFormat f_dn, weights::GateUpLayout layout, int u8) {
+        auto row_bytes = [](weights::ExpertFormat fmt, int cols) -> std::size_t {
+            if (fmt == weights::ExpertFormat::nvfp4) return static_cast<std::size_t>(cols) / 2;
+            if (fmt == weights::ExpertFormat::mxfp8) return static_cast<std::size_t>(cols);
+            if (fmt == weights::ExpertFormat::iq4_xs) return static_cast<std::size_t>(cols / 256) * 136;
+            if (fmt == weights::ExpertFormat::q4_k) return static_cast<std::size_t>(cols / 256) * 144;
+            return static_cast<std::size_t>(cols) * 2;
+        };
+        auto scale_row_bytes = [](weights::ExpertFormat fmt, int cols) -> std::size_t {
+            if (fmt == weights::ExpertFormat::nvfp4) return static_cast<std::size_t>(cols) / 16;
+            if (fmt == weights::ExpertFormat::mxfp8) return static_cast<std::size_t>(cols) / 32;
+            return 0;
+        };
+        const std::size_t e_up_code = static_cast<std::size_t>(2 * sh.inter) * row_bytes(f_up, sh.hidden);
+        const std::size_t e_up_sc = static_cast<std::size_t>(2 * sh.inter) * scale_row_bytes(f_up, sh.hidden);
+        const std::size_t e_dn_code = static_cast<std::size_t>(sh.hidden) * row_bytes(f_dn, sh.inter);
+        const std::size_t e_dn_sc = static_cast<std::size_t>(sh.hidden) * scale_row_bytes(f_dn, sh.inter);
+
+        const int copies = (static_cast<std::size_t>(sh.experts) * (e_dn_code + e_dn_sc) < 160ull * 1024ull * 1024ull) ? 2 : 1;
+        std::vector<DeviceArray<uint8_t>> w13_pool, w2_pool;
+        std::vector<std::optional<DeviceArray<uint8_t>>> w13_sc_pool, w2_sc_pool;
+        std::vector<std::optional<DeviceArray<float>>> w13_f_pool, w2_f_pool;
+        std::vector<weights::Expert> ex_pool;
+        w13_pool.reserve(static_cast<std::size_t>(copies));
+        w2_pool.reserve(static_cast<std::size_t>(copies));
+        w13_sc_pool.resize(static_cast<std::size_t>(copies));
+        w2_sc_pool.resize(static_cast<std::size_t>(copies));
+        w13_f_pool.resize(static_cast<std::size_t>(copies));
+        w2_f_pool.resize(static_cast<std::size_t>(copies));
+        for (int c = 0; c < copies; ++c) {
+            w13_pool.emplace_back(static_cast<std::size_t>(sh.experts) * e_up_code);
+            w2_pool.emplace_back(static_cast<std::size_t>(sh.experts) * e_dn_code);
+            CUDA_CHECK(cudaMemsetAsync(w13_pool.back().get(), 0x3c, w13_pool.back().bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(w2_pool.back().get(), 0x3c, w2_pool.back().bytes(), ctx.stream.get()));
+            if (e_up_sc > 0) {
+                w13_sc_pool[static_cast<std::size_t>(c)].emplace(static_cast<std::size_t>(sh.experts) * e_up_sc);
+                CUDA_CHECK(cudaMemsetAsync(w13_sc_pool[static_cast<std::size_t>(c)]->get(), 0x3c,
+                                           w13_sc_pool[static_cast<std::size_t>(c)]->bytes(), ctx.stream.get()));
+            }
+            if (e_dn_sc > 0) {
+                w2_sc_pool[static_cast<std::size_t>(c)].emplace(static_cast<std::size_t>(sh.experts) * e_dn_sc);
+                CUDA_CHECK(cudaMemsetAsync(w2_sc_pool[static_cast<std::size_t>(c)]->get(), 0x3c,
+                                           w2_sc_pool[static_cast<std::size_t>(c)]->bytes(), ctx.stream.get()));
+            }
+            if (f_up == weights::ExpertFormat::nvfp4) {
+                w13_f_pool[static_cast<std::size_t>(c)].emplace(std::vector<float>(static_cast<std::size_t>(sh.experts), 0.01f));
+            }
+            if (f_dn == weights::ExpertFormat::nvfp4) {
+                w2_f_pool[static_cast<std::size_t>(c)].emplace(std::vector<float>(static_cast<std::size_t>(sh.experts), 0.01f));
+            }
+            weights::Expert ex{};
+            ex.w13 = w13_pool.back().get();
+            ex.w13_scale = w13_sc_pool[static_cast<std::size_t>(c)] ? w13_sc_pool[static_cast<std::size_t>(c)]->get() : nullptr;
+            ex.w13_factor = w13_f_pool[static_cast<std::size_t>(c)] ? w13_f_pool[static_cast<std::size_t>(c)]->get() : nullptr;
+            ex.w2 = w2_pool.back().get();
+            ex.w2_scale = w2_sc_pool[static_cast<std::size_t>(c)] ? w2_sc_pool[static_cast<std::size_t>(c)]->get() : nullptr;
+            ex.w2_factor = w2_f_pool[static_cast<std::size_t>(c)] ? w2_f_pool[static_cast<std::size_t>(c)]->get() : nullptr;
+            ex.w13_format = f_up;
+            ex.w2_format = f_dn;
+            ex.gate_up = layout;
+            ex_pool.push_back(ex);
+        }
+
+        for (int m : {1, 8}) {
+            const int u = m == 1 ? sh.top_k : u8;
+            const int sets_per_copy = std::max(1, sh.experts / u);
+            const int total_slots = sets_per_copy * copies;
+            std::vector<DeviceArray<int32_t>> didx_pool;
+            didx_pool.reserve(static_cast<std::size_t>(sets_per_copy));
+            for (int s = 0; s < sets_per_copy; ++s) {
+                didx_pool.emplace_back(make_routed_idx(m, sh.top_k, sh.experts, u, s * u));
+            }
+            DeviceArray<uint16_t> dx(static_cast<std::size_t>(m) * sh.hidden);
+            DeviceArray<uint16_t> dact(static_cast<std::size_t>(m) * sh.top_k * sh.inter);
+            DeviceArray<float> dwts(std::vector<float>(static_cast<std::size_t>(m) * sh.top_k, 0.125f));
+            DeviceArray<float> dout(static_cast<std::size_t>(m) * sh.hidden);
+            CUDA_CHECK(cudaMemsetAsync(dx.get(), 0x3c, dx.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(dact.get(), 0x3c, dact.bytes(), ctx.stream.get()));
+
+            const auto wb = moe::workspace_bytes(ctx.facts, ctx.paths, m, 0, sh);
+            DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256));
+            DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+            moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
+
+            char label[64];
+            std::snprintf(label, sizeof(label), "%s up M=%d (u=%d)", tag, m, u);
+            report(label, static_cast<std::size_t>(u) * (e_up_code + e_up_sc), total_slots,
+                   [&](int slot) {
+                       const int c = slot / sets_per_copy;
+                       const int s = slot % sets_per_copy;
+                       moe::up(dx.get(), m, didx_pool[static_cast<std::size_t>(s)].get(),
+                               ex_pool[static_cast<std::size_t>(c)], dact.get(), ctx.facts,
+                               ctx.paths, ctx.stream.get(), sh);
+                   });
+
+            std::snprintf(label, sizeof(label), "%s down M=%d (u=%d)", tag, m, u);
+            report(label, static_cast<std::size_t>(u) * (e_dn_code + e_dn_sc), total_slots,
+                   [&](int slot) {
+                       const int c = slot / sets_per_copy;
+                       const int s = slot % sets_per_copy;
+                       moe::down(dact.get(), m, didx_pool[static_cast<std::size_t>(s)].get(),
+                                 dwts.get(), ex_pool[static_cast<std::size_t>(c)], nullptr, nullptr,
+                                 dout.get(), nullptr, mws, ctx.facts, ctx.paths, ctx.stream.get(),
+                                 sh);
+                   });
+        }
+    };
+
+    bench_pair("Qwen4 IQ4_XS/Q4_K", moe::Shape::qwen4(), weights::ExpertFormat::iq4_xs,
+               weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 54);
+    bench_pair("Inkling NVFP4", moe::Shape{}, weights::ExpertFormat::nvfp4,
+               weights::ExpertFormat::nvfp4, weights::GateUpLayout::interleaved, 35);
+    bench_pair("Inkling MXFP8", moe::Shape{}, weights::ExpertFormat::mxfp8,
+               weights::ExpertFormat::mxfp8, weights::GateUpLayout::interleaved, 35);
+}
 }  // namespace
 
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_experts", [] {
         GpuContext ctx;
+        if (const char* env = std::getenv("SEPPIA_MOE_BENCH");
+            env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+            run_moe_bench(ctx);
+            return;
+        }
         Rng rng(1152);
         bool ok = true;
 

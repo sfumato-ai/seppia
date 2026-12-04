@@ -75,15 +75,24 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_evict(evict_first, [&](auto evict_c) {
-            if constexpr (k_fmt == 0 && kH == 2304 && kI == 1152 && kExperts == 128 && k_softcap) {
-                if (m > 1) {
+            if constexpr (k_fmt == 0 && kH == 2304 && kI == 1152 && kExperts == 128) {
+                if (m == 1 && !std::decay_t<decltype(split_c)>::value) {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_compact_w9_kernel<2304, 1152, 128, 0,
-                                                 std::decay_t<decltype(split_c)>::value, true,
-                                                 std::decay_t<decltype(evict_c)>::value>,
-                        grid, dim3(D::k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
-                        m, out));
+                        moe_up_m1_stream_nvfp4_interleaved_kernel<
+                            2304, 1152, k_softcap, std::decay_t<decltype(evict_c)>::value>,
+                        dim3(kI / 2), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, wf, out));
                     return;
+                }
+                if constexpr (k_softcap) {
+                    if (m > 1) {
+                        CUDA_CHECK(pdl_launch(
+                            moe_up_compact_w9_kernel<2304, 1152, 128, 0,
+                                                     std::decay_t<decltype(split_c)>::value, true,
+                                                     std::decay_t<decltype(evict_c)>::value>,
+                            grid, dim3(D::k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
+                            wf, m, out));
+                        return;
+                    }
                 }
             }
             dispatch_bool(m == 1, [&](auto m1_c) {
@@ -144,20 +153,22 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                               std::decay_t<decltype(fmt_tag)>::value ==
                                   weights::ExpertFormat::q4_k)) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
-            const int q8_gy = m == 1 ? k_topk : std::min(m * k_topk, 32);
-            const dim3 q8_grid(kI / 8, q8_gy);
             dispatch_bool(split, [&](auto split_c) {
-                dispatch_bool(m == 1, [&](auto m1_c) {
-                    dispatch_evict(evict_first, [&](auto evict_c) {
+                dispatch_evict(evict_first, [&](auto evict_c) {
+                    constexpr weights::ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+                    constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
+                    constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
+                    if (m == 1) {
                         CUDA_CHECK(pdl_launch(
-                            moe_up_q8_kernel<kH, kI, kExperts,
-                                             std::decay_t<decltype(fmt_tag)>::value,
-                                             std::decay_t<decltype(split_c)>::value,
-                                             std::decay_t<decltype(m1_c)>::value, k_softcap,
-                                             std::decay_t<decltype(evict_c)>::value>,
-                            q8_grid, dim3(128), 0, stream, enable_pdl, x_bf16, idx, w, m,
+                            moe_up_q8_m1_fast_kernel<kH, kI, k_f, k_sp, k_softcap, k_e>,
+                            dim3(kI / 16, k_topk), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w,
                             out_bf16));
-                    });
+                    } else {
+                        CUDA_CHECK(pdl_launch(
+                            moe_up_q8_multi_fast_kernel<kH, kI, kExperts, k_f, k_sp, k_softcap, k_e>,
+                            dim3(kI / 16, m * k_topk), dim3(256), 0, stream, enable_pdl, x_bf16,
+                            idx, w, m, out_bf16));
+                    }
                 });
             });
         } else if constexpr (kH % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
