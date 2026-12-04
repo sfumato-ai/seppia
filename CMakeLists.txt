@@ -263,6 +263,19 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_apply_warnings(seppia_kernels_rope)
   target_link_libraries(seppia_kernels_rope PUBLIC seppia_kernels_common seppia_core_cuda)
 
+  add_library(seppia_kernels_gdn STATIC
+    src/kernels/gdn/conv1d.cu
+    src/kernels/gdn/norm_gated.cu
+    src/kernels/gdn/prefill.cu
+    src/kernels/gdn/recurrent.cu
+  )
+  target_include_directories(seppia_kernels_gdn PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  seppia_apply_warnings(seppia_kernels_gdn)
+  target_link_libraries(seppia_kernels_gdn PUBLIC seppia_kernels_common seppia_core_cuda)
+
   add_library(seppia_nn STATIC
     src/nn/attn.cpp
     src/nn/embedding.cpp
@@ -477,6 +490,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_draft_block tests/l0/kernels_draft_block.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_vision_vit tests/l0/kernels_vision_vit.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 kernels_gdn tests/l0/kernels_gdn.cpp seppia_kernels_gdn seppia_gpu_cuda)
 
     seppia_add_test(l1 model_layer tests/l1/model_layer.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_reuse tests/l1/model_reuse.cpp seppia_engine_cuda)
