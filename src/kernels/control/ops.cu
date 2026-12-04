@@ -281,7 +281,7 @@ __global__ void verify_publish_kernel(const int32_t* __restrict__ m,
 }
 
 const StatePtrs& checked_state(const StatePtrs& st) {
-    SEPPIA_CHECK(st.geom.is_inkling_fast(), "control: unsupported geometry");
+    SEPPIA_CHECK(st.geom.is_supported_geom(), "control: unsupported geometry");
     for (float* c : st.conv) SEPPIA_CHECK(c != nullptr, "control: null conv state");
     SEPPIA_CHECK(st.k_ring != nullptr && st.v_ring != nullptr && st.ring_pos != nullptr,
                  "control: null sliding ring");

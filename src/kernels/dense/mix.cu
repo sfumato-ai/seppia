@@ -1525,25 +1525,32 @@ int max_active_l2_blocks() {
     return n;
 }
 
+template <int M, bool HasCopies>
+void launch_mix_router_hc(int ns, const MixKernelArgs& ma, const RouterL2Args& rt,
+                          uint32_t* counters, bool use_pdl, Stream stream) {
+    constexpr int k_cl = 32;
+    dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
+        constexpr int k_ns = decltype(ns_c)::value;
+        if constexpr (M <= 2 && !HasCopies) {
+            launch_dense(mix_router_local_kernel<k_ns, k_cl, M>, dim3(k_cl), k_l2_nt, 0, 1, false,
+                         use_pdl, stream, ma, rt, counters);
+        } else {
+            launch_dense(mix_router_kernel<k_ns, k_cl, M, HasCopies>,
+                         dim3(static_cast<unsigned>(M + k_cl)), k_l2_nt, 0, 1, false, use_pdl,
+                         stream, ma, rt, counters);
+        }
+    });
+}
+
 template <int M>
 void launch_mix_router_m(int ns, const MixKernelArgs& ma, const RouterL2Args& rt,
                          uint32_t* counters, bool use_pdl, Stream stream) {
-    constexpr int k_cl = 32;
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
-    dispatch_bool(has_copies, [&](auto hc_c) {
-        constexpr bool k_hc = decltype(hc_c)::value;
-        dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
-            constexpr int k_ns = decltype(ns_c)::value;
-            if constexpr (M <= 2 && !k_hc) {
-                launch_dense(mix_router_local_kernel<k_ns, k_cl, M>, dim3(k_cl), k_l2_nt, 0, 1,
-                             false, use_pdl, stream, ma, rt, counters);
-            } else {
-                launch_dense(mix_router_kernel<k_ns, k_cl, M, k_hc>,
-                             dim3(static_cast<unsigned>(M + k_cl)), k_l2_nt, 0, 1, false, use_pdl,
-                             stream, ma, rt, counters);
-            }
-        });
-    });
+    if (has_copies) {
+        launch_mix_router_hc<M, true>(ns, ma, rt, counters, use_pdl, stream);
+    } else {
+        launch_mix_router_hc<M, false>(ns, ma, rt, counters, use_pdl, stream);
+    }
 }
 
 template <int M>
@@ -1577,25 +1584,33 @@ void launch_mix_pair_gates_m(int ns, int q, int sms, const MixKernelArgs& ma,
     });
 }
 
+template <int M, bool HasCopies>
+void launch_mix_gate_router_hc(int ns, const MixKernelArgs& ma, const GateL2Args& ga,
+                               const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
+                               bool use_pdl, Stream stream) {
+    constexpr int k_b = 32;
+    const dim3 grid(static_cast<unsigned>(2 * M + k_b));
+    dispatch_ns(ns, "dense::mix_gate_router: invalid nblocks", [&](auto ns_c) {
+        constexpr int k_ns = decltype(ns_c)::value;
+        if constexpr (k_ns >= 2) {
+            launch_dense(mix_gate_router_kernel<k_ns, k_b, M, HasCopies>, grid, k_l2_nt, 0, 1,
+                         false, use_pdl, stream, ma, ga, rt, ws_norm, counters);
+        } else {
+            SEPPIA_CHECK(false, "dense::mix_gate_router: invalid nblocks");
+        }
+    });
+}
+
 template <int M>
 void launch_mix_gate_router_m(int ns, const MixKernelArgs& ma, const GateL2Args& ga,
                               const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
                               bool use_pdl, Stream stream) {
-    constexpr int k_b = 32;
-    const dim3 grid(static_cast<unsigned>(2 * M + k_b));
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
-    dispatch_bool(has_copies, [&](auto hc_c) {
-        constexpr bool k_hc = decltype(hc_c)::value;
-        dispatch_ns(ns, "dense::mix_gate_router: invalid nblocks", [&](auto ns_c) {
-            constexpr int k_ns = decltype(ns_c)::value;
-            if constexpr (k_ns >= 2) {
-                launch_dense(mix_gate_router_kernel<k_ns, k_b, M, k_hc>, grid, k_l2_nt, 0, 1, false,
-                             use_pdl, stream, ma, ga, rt, ws_norm, counters);
-            } else {
-                SEPPIA_CHECK(false, "dense::mix_gate_router: invalid nblocks");
-            }
-        });
-    });
+    if (has_copies) {
+        launch_mix_gate_router_hc<M, true>(ns, ma, ga, rt, ws_norm, counters, use_pdl, stream);
+    } else {
+        launch_mix_gate_router_hc<M, false>(ns, ma, ga, rt, ws_norm, counters, use_pdl, stream);
+    }
 }
 
 // Explicit __fadd_rn/__fmul_rn and ATen BW = 512 / last_pow2(M) tree preserve bit-exact embed RMS norm.

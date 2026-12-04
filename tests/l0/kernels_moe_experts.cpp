@@ -874,7 +874,7 @@ bool test_prefill_moe_int8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& 
 
 bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                                const ExpertMatrix& w2, weights::GateUpLayout layout, int m) {
-    constexpr moe::Shape k_sh = moe::Shape::qwen4();
+    constexpr moe::Shape k_sh = moe::Shape::from(ModelConfig::qwen4_35b_a3b());
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
     const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_sh.hidden, 1.0);
     const std::vector<int32_t> idx = make_routing(rng, m);
@@ -1175,7 +1175,7 @@ void run_moe_bench(const GpuContext& ctx) {
         }
     };
 
-    bench_pair("Qwen4 IQ4_XS/Q4_K", moe::Shape::qwen4(), weights::ExpertFormat::iq4_xs,
+    bench_pair("Qwen4 IQ4_XS/Q4_K", moe::Shape::from(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::iq4_xs,
                weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 54);
     bench_pair("Inkling NVFP4", moe::Shape{}, weights::ExpertFormat::nvfp4,
                weights::ExpertFormat::nvfp4, weights::GateUpLayout::interleaved, 35);
@@ -1217,7 +1217,7 @@ int main() {
                                       gpu::MoeDownPath::fused_persistent);
         }
         {
-            constexpr moe::Shape k_q4 = moe::Shape::qwen4();
+            constexpr moe::Shape k_q4 = moe::Shape::from(ModelConfig::qwen4_35b_a3b());
             const ExpertMatrix q4_w13_iq4xs =
                 make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq4_xs, 0.03);
             const ExpertMatrix q4_w2_q4k =

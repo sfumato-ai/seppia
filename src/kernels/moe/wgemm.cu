@@ -932,7 +932,7 @@ int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag)
     tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
     SEPPIA_CHECK(tr == 32 || tr == 128, tag);
     const Shape& s = work.shape;
-    SEPPIA_CHECK(s.is_inkling_fast() || s.is_qwen4(), tag);
+    SEPPIA_CHECK(s.has_fast_tile(), tag);
     const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
     const int ne = k_is_up ? 2 * s.inter : s.hidden;
     return (ne / k_tn) * row_tiles;
@@ -1083,28 +1083,32 @@ void launch_quantize_8bit(const uint16_t* x_bf16, int rows, int cols, uint8_t* o
 
 template <WgemmMode k_mode, class Fn>
 void dispatch_wgemm_shape(const Shape& shape, const char* err_tag, Fn&& fn) {
-    if (shape.is_inkling_fast()) {
-        if constexpr (k_mode == WgemmMode::up) {
-            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+    switch (shape.tile_spec()) {
+        case TileSpec::h2304_i1152_e128:
+            if constexpr (k_mode == WgemmMode::up) {
+                dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                    fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
+                       soft_c);
+                });
+            } else {
                 fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
-                   soft_c);
-            });
-        } else {
-            fn(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
-               std::true_type{});
-        }
-    } else if (shape.is_qwen4()) {
-        if constexpr (k_mode == WgemmMode::up) {
-            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                   std::true_type{});
+            }
+            return;
+        case TileSpec::h2048_i512_e256:
+            if constexpr (k_mode == WgemmMode::up) {
+                dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                    fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
+                       soft_c);
+                });
+            } else {
                 fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
-                   soft_c);
-            });
-        } else {
-            fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
-               std::false_type{});
-        }
-    } else {
-        SEPPIA_CHECK(false, err_tag);
+                   std::false_type{});
+            }
+            return;
+        case TileSpec::unsupported:
+            SEPPIA_CHECK(false, err_tag);
+            return;
     }
 }
 
@@ -1136,13 +1140,13 @@ void wgemm_down(const weights::Expert& expert, const uint16_t* act_bf16, int tok
 bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
                          const gpu::Facts& facts, const Shape& shape) noexcept {
     if (!facts.has_fp8) return false;
-    if (!shape.is_inkling_fast() && !shape.is_qwen4()) return false;
+    if (!shape.has_fast_tile()) return false;
     if (is_up && layout != weights::GateUpLayout::interleaved) return false;
     if (format != weights::ExpertFormat::nvfp4 && format != weights::ExpertFormat::mxfp8) {
         return false;
     }
     const int smem =
-        shape.is_qwen4()
+        (shape.tile_spec() == TileSpec::h2048_i512_e256)
             ? (format == weights::ExpertFormat::nvfp4
                    ? (is_up ? WgemmFp8Cfg<k_fmt_nvfp4, 2048, 128>::k_smem_bytes
                             : WgemmFp8Cfg<k_fmt_nvfp4, 512, 128>::k_smem_bytes)
@@ -1192,10 +1196,12 @@ void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const
 bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
                           const gpu::Facts& facts, const Shape& shape) noexcept {
     if (facts.cc() < 80) return false;
-    if (!shape.is_inkling_fast() && !shape.is_qwen4()) return false;
+    if (!shape.has_fast_tile()) return false;
     if (is_up && layout != weights::GateUpLayout::interleaved) return false;
     if (format != weights::ExpertFormat::nvfp4) return false;
-    const int smem = shape.is_qwen4() ? (is_up ? WgemmInt8Cfg<2048, 128>::k_smem_bytes
+    const int smem =
+        (shape.tile_spec() == TileSpec::h2048_i512_e256)
+            ? (is_up ? WgemmInt8Cfg<2048, 128>::k_smem_bytes
                                                : WgemmInt8Cfg<512, 128>::k_smem_bytes)
                                       : (is_up ? WgemmInt8Cfg<2304, 128>::k_smem_bytes
                                                : WgemmInt8Cfg<1152, 128>::k_smem_bytes);

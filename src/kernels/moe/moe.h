@@ -18,6 +18,12 @@ inline constexpr int k_tile_rows_decode = 16;
 inline constexpr int k_down_tiles = 2304 / k_tile_rows_decode;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
+enum class TileSpec : uint8_t {
+    unsupported = 0,
+    h2304_i1152_e128,
+    h2048_i512_e256,
+};
+
 struct Shape {
     int hidden = 2304;
     int inter = 1152;
@@ -25,32 +31,27 @@ struct Shape {
     int top_k = 8;
     bool softcap_act = true;
 
-    constexpr bool is_inkling_fast() const noexcept {
-        return hidden == 2304 && inter == 1152 && experts == 128 && top_k == 8;
+    constexpr bool matches(int h, int i, int e, int k = 8) const noexcept {
+        return hidden == h && inter == i && experts == e && top_k == k;
     }
 
-    constexpr bool is_qwen4() const noexcept {
-        return hidden == 2048 && inter == 512 && experts == 256 && top_k == 8;
+    constexpr TileSpec tile_spec() const noexcept {
+        if (matches(2304, 1152, 128)) return TileSpec::h2304_i1152_e128;
+        if (matches(2048, 512, 256)) return TileSpec::h2048_i512_e256;
+        return TileSpec::unsupported;
     }
 
-    static constexpr Shape qwen4() noexcept {
-        return Shape{
-            .hidden = 2048,
-            .inter = 512,
-            .experts = 256,
-            .top_k = 8,
-            .softcap_act = false,
-        };
+    constexpr bool has_fast_tile() const noexcept {
+        return tile_spec() != TileSpec::unsupported;
     }
 
-    static constexpr Shape from(const ModelConfig& cfg) noexcept {
-        const bool inkling = cfg.hidden == 2304 && cfg.inter_size == 1152 && cfg.experts == 128;
+    static constexpr Shape from(const ModelConfig& cfg, bool has_softcap = false) noexcept {
         return Shape{
             .hidden = cfg.hidden,
             .inter = cfg.inter_size,
             .experts = cfg.experts,
             .top_k = cfg.top_k,
-            .softcap_act = inkling,
+            .softcap_act = has_softcap,
         };
     }
 };

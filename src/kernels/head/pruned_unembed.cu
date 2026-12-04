@@ -1462,14 +1462,18 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
             (static_cast<std::size_t>(pm) * k_pass1_ctas + static_cast<std::size_t>(blockIdx.x)) *
                 static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(pk);
-        topk_vals_stage[out_off] = cta_vals[pm][pk];
-        topk_ids_stage[out_off] = cta_ids[pm][pk];
+        __stcg(&topk_vals_stage[out_off], cta_vals[pm][pk]);
+        __stcg(&topk_ids_stage[out_off], cta_ids[pm][pk]);
     }
 
-    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        const uint32_t done = atomicAdd(&hdr->done_ctas, 1u);
+        uint32_t done;
+        // Acquire-release atomic orders prior topk_*_stage stores before last-CTA reads.
+        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                     : "=r"(done)
+                     : "l"(&hdr->done_ctas)
+                     : "memory");
         is_last = (done + 1u == gridDim.x);
     }
     __syncthreads();
@@ -1490,10 +1494,12 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
         for (int base = 0; base < total; base += 32) {
             const int idx = base + lane;
             const bool in_bounds = (idx < total);
-            const float v = in_bounds ? topk_vals_stage[row_base + static_cast<std::size_t>(idx)]
-                                      : -CUDART_INF_F;
-            const int32_t id = in_bounds ? topk_ids_stage[row_base + static_cast<std::size_t>(idx)]
-                                         : 0x7FFFFFFF;
+            const float v =
+                in_bounds ? __ldcg(&topk_vals_stage[row_base + static_cast<std::size_t>(idx)])
+                          : -CUDART_INF_F;
+            const int32_t id =
+                in_bounds ? __ldcg(&topk_ids_stage[row_base + static_cast<std::size_t>(idx)])
+                          : 0x7FFFFFFF;
             const float kth_v = cta_vals[m][top_k - 1];
             const int32_t kth_id = cta_ids[m][top_k - 1];
             const bool pass =

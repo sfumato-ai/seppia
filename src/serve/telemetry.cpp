@@ -7,6 +7,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)
 #include <intrin.h>
@@ -21,6 +24,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -115,7 +119,7 @@ CpuTicks read_linux_cpu_ticks() noexcept {
 
 std::optional<double> sample_cpu_pct() noexcept {
     static std::mutex mu;
-    static CpuTicks prev = read_linux_cpu_ticks();
+    static CpuTicks prev{};
     static double last_pct = 0.0;
     const CpuTicks cur = read_linux_cpu_ticks();
     if (!cur.valid) return std::nullopt;

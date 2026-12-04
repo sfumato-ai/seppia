@@ -1212,52 +1212,102 @@ gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
     }
 }
 
+template <int M, int WarpsPerRow, class Epi, l2::Evict Evict>
+void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
+                          cudaStream_t stream, Epi epi) {
+    constexpr int k_rpc = 8 / WarpsPerRow;
+    const dim3 grid(static_cast<unsigned>((w.rows + k_rpc - 1) / k_rpc));
+    dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        launch_dense(gemv_dp4a_kernel<k_fmt, M, WarpsPerRow, Epi, Evict>, grid, 256, 0, 1, false,
+                     use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+    });
+}
+
+template <int M, class Epi, bool Gather, l2::Evict Evict>
+void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
+                            cudaStream_t stream, Epi epi) {
+    if constexpr (Epi::k_allow_splitk && !Gather) {
+        const int nchunks = w.cols >> 8;
+        const int target = (sms > 0 ? sms : 82) * 4;
+        if (w.rows <= target && nchunks >= 8) {
+            launch_dp4a_gemv_wpr<M, 8, Epi, Evict>(w, q8, use_pdl, stream, epi);
+            return;
+        }
+        if (w.rows <= 2 * target && nchunks >= 4) {
+            launch_dp4a_gemv_wpr<M, 4, Epi, Evict>(w, q8, use_pdl, stream, epi);
+            return;
+        }
+        if (w.rows <= 4 * target && nchunks >= 2) {
+            launch_dp4a_gemv_wpr<M, 2, Epi, Evict>(w, q8, use_pdl, stream, epi);
+            return;
+        }
+    }
+    launch_dp4a_gemv_wpr<M, 1, Epi, Evict>(w, q8, use_pdl, stream, epi);
+}
+
 template <int M, class Epi, bool Gather>
 void launch_dp4a_gemv(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                       bool use_l2, cudaStream_t stream, Epi epi) {
-    auto launch_evict = [&](auto evict_tag) {
-        constexpr l2::Evict k_evict = std::decay_t<decltype(evict_tag)>::value;
-        auto run_wpr = [&](auto wpr_tag) {
-            constexpr int k_wpr = std::decay_t<decltype(wpr_tag)>::value;
-            constexpr int k_rpc = 8 / k_wpr;
-            const dim3 grid(static_cast<unsigned>((w.rows + k_rpc - 1) / k_rpc));
-            dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
-                constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
-                launch_dense(gemv_dp4a_kernel<k_fmt, M, k_wpr, Epi, k_evict>, grid, 256, 0, 1,
-                             false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
-            });
-        };
-        if constexpr (Epi::k_allow_splitk && !Gather) {
-            const int nchunks = w.cols >> 8;
-            const int target = (sms > 0 ? sms : 82) * 4;
-            if (w.rows <= target && nchunks >= 8) {
-                run_wpr(std::integral_constant<int, 8>{});
-                return;
-            }
-            if (w.rows <= 2 * target && nchunks >= 4) {
-                run_wpr(std::integral_constant<int, 4>{});
-                return;
-            }
-            if (w.rows <= 4 * target && nchunks >= 2) {
-                run_wpr(std::integral_constant<int, 2>{});
-                return;
-            }
-        }
-        run_wpr(std::integral_constant<int, 1>{});
-    };
 #if SEPPIA_L2_HINTS
     if constexpr (Epi::k_allow_splitk) {
         if (use_l2) {
-            launch_evict(std::integral_constant<l2::Evict, l2::Evict::first>{});
+            launch_dp4a_gemv_evict<M, Epi, Gather, l2::Evict::first>(w, q8, sms, use_pdl, stream,
+                                                                     epi);
             return;
         }
     } else {
         (void)use_l2;
     }
-    launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
+    launch_dp4a_gemv_evict<M, Epi, Gather, l2::Evict::none>(w, q8, sms, use_pdl, stream, epi);
 #else
     (void)use_l2;
-    launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
+    launch_dp4a_gemv_evict<M, Epi, Gather, l2::Evict::none>(w, q8, sms, use_pdl, stream, epi);
+#endif
+}
+
+template <int M, int WarpsPerRow, l2::Evict Evict>
+void launch_swiglu_dp4a_wpr(const weights::Dense& w_gate, const weights::Dense& w_up,
+                            const Q8ScratchDev& q8, uint16_t* out_u16, bool use_pdl,
+                            cudaStream_t stream) {
+    constexpr int k_rpc = 4 / WarpsPerRow;
+    const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
+    dispatch_dp4a_format(w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        launch_dense(gemv_swiglu_dp4a_kernel<k_fmt, M, WarpsPerRow, Evict>, grid, 256, 0, 1, false,
+                     use_pdl, stream, w_gate, w_up, q8.qs, q8.ds, out_u16, 0u);
+    });
+}
+
+template <int M, l2::Evict Evict>
+void launch_swiglu_dp4a_evict(const weights::Dense& w_gate, const weights::Dense& w_up,
+                              const Q8ScratchDev& q8, uint16_t* out_u16, int target, int nchunks,
+                              bool use_pdl, cudaStream_t stream) {
+    if (w_gate.rows <= target && nchunks >= 4) {
+        launch_swiglu_dp4a_wpr<M, 4, Evict>(w_gate, w_up, q8, out_u16, use_pdl, stream);
+    } else if (w_gate.rows <= 2 * target && nchunks >= 2) {
+        launch_swiglu_dp4a_wpr<M, 2, Evict>(w_gate, w_up, q8, out_u16, use_pdl, stream);
+    } else {
+        launch_swiglu_dp4a_wpr<M, 1, Evict>(w_gate, w_up, q8, out_u16, use_pdl, stream);
+    }
+}
+
+template <int M>
+void launch_swiglu_dp4a(const weights::Dense& w_gate, const weights::Dense& w_up,
+                        const Q8ScratchDev& q8, uint16_t* out_u16, int target, int nchunks,
+                        bool use_pdl, bool use_l2, cudaStream_t stream) {
+#if SEPPIA_L2_HINTS
+    if (use_l2) {
+        launch_swiglu_dp4a_evict<M, l2::Evict::first>(w_gate, w_up, q8, out_u16, target, nchunks,
+                                                      use_pdl, stream);
+    } else {
+        launch_swiglu_dp4a_evict<M, l2::Evict::none>(w_gate, w_up, q8, out_u16, target, nchunks,
+                                                     use_pdl, stream);
+    }
+#else
+    (void)use_l2;
+    launch_swiglu_dp4a_evict<M, l2::Evict::none>(w_gate, w_up, q8, out_u16, target, nchunks,
+                                                 use_pdl, stream);
 #endif
 }
 
@@ -1579,6 +1629,29 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
 
 namespace {
 
+template <int M>
+void launch_gemv_tile(const weights::Dense& w, const void* x_bf16, float* out_f32,
+                      uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2, cudaStream_t stream) {
+    GemvEpi<M> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
+    if (w.row_map != nullptr) {
+        launch_tile_format<M, GemvEpi<M>, true>(w, sms, use_pdl, use_l2, stream, epi);
+    } else {
+        launch_tile_format<M, GemvEpi<M>, false>(w, sms, use_pdl, use_l2, stream, epi);
+    }
+}
+
+template <int M>
+void launch_dp4a_gemv_prepared(const weights::Dense& w, const Q8ScratchDev& q8, const void* x_bf16,
+                               uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2,
+                               cudaStream_t stream) {
+    GemvEpi<M> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr, out_bf16};
+    if (w.row_map != nullptr) {
+        launch_dp4a_gemv<M, GemvEpi<M>, true>(w, q8, sms, use_pdl, use_l2, stream, epi);
+    } else {
+        launch_dp4a_gemv<M, GemvEpi<M>, false>(w, q8, sms, use_pdl, use_l2, stream, epi);
+    }
+}
+
 void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out_f32,
               uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && (out_f32 || out_bf16), "dense::gemv: null argument");
@@ -1617,12 +1690,8 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
         dispatch_m(m, "dense::gemv: m must be in 1..8", [&](auto mc) {
-            constexpr int MM = std::decay_t<decltype(mc)>::value;
-            auto epi = make(mc);
-            dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
-                constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
-                launch_tile_format<MM, decltype(epi), k_gather>(w, facts.sms, use_pdl, use_l2, stream, epi);
-            });
+            launch_gemv_tile<std::decay_t<decltype(mc)>::value>(w, x_bf16, out_f32, out_bf16,
+                                                                facts.sms, use_pdl, use_l2, stream);
         });
     }
 }
@@ -1683,14 +1752,8 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     dispatch_m(m, "dense::gemv_bf16_prepared: m must be in 1..8", [&](auto mc) {
-        constexpr int MM = std::decay_t<decltype(mc)>::value;
-        GemvEpi<MM> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr,
-                        static_cast<uint16_t*>(out_bf16)};
-        dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
-            constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
-            launch_dp4a_gemv<MM, GemvEpi<MM>, k_gather>(w, q8, facts.sms, use_pdl, use_l2, stream,
-                                                        epi);
-        });
+        launch_dp4a_gemv_prepared<std::decay_t<decltype(mc)>::value>(
+            w, q8, x_bf16, static_cast<uint16_t*>(out_bf16), facts.sms, use_pdl, use_l2, stream);
     });
 }
 
@@ -1717,40 +1780,8 @@ void gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
     const int nchunks = cols >> 8;
     const int target = (facts.sms > 0 ? facts.sms : 82) * 4;
     dispatch_m(m, "dense::gemv_swiglu_bf16_prepared: m must be in 1..8", [&](auto mc) {
-        constexpr int MM = std::decay_t<decltype(mc)>::value;
-        auto launch_evict = [&](auto evict_tag) {
-            constexpr l2::Evict k_evict = std::decay_t<decltype(evict_tag)>::value;
-            auto run_wpr = [&](auto wpr_tag) {
-                constexpr int k_wpr = std::decay_t<decltype(wpr_tag)>::value;
-                constexpr int k_rpc = 4 / k_wpr;
-                const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
-                dispatch_dp4a_format(
-                    w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
-                        constexpr weights::DenseFormat k_fmt =
-                            std::decay_t<decltype(fmt_tag)>::value;
-                        launch_dense(gemv_swiglu_dp4a_kernel<k_fmt, MM, k_wpr, k_evict>, grid, 256,
-                                     0, 1, false, use_pdl, stream, w_gate, w_up, q8.qs, q8.ds,
-                                     out_u16, 0u);
-                    });
-            };
-            if (w_gate.rows <= target && nchunks >= 4) {
-                run_wpr(std::integral_constant<int, 4>{});
-            } else if (w_gate.rows <= 2 * target && nchunks >= 2) {
-                run_wpr(std::integral_constant<int, 2>{});
-            } else {
-                run_wpr(std::integral_constant<int, 1>{});
-            }
-        };
-#if SEPPIA_L2_HINTS
-        if (use_l2) {
-            launch_evict(std::integral_constant<l2::Evict, l2::Evict::first>{});
-        } else {
-            launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
-        }
-#else
-        (void)use_l2;
-        launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
-#endif
+        launch_swiglu_dp4a<std::decay_t<decltype(mc)>::value>(w_gate, w_up, q8, out_u16, target,
+                                                              nchunks, use_pdl, use_l2, stream);
     });
 }
 

@@ -530,6 +530,9 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
         return;
     }
 
+    SEPPIA_CHECK(args.extra_row_w_bf16 == nullptr,
+                 "dense::router: extra_row_w_bf16 is unsupported on specialized non-softmax path");
+
     const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
 
     if (mode != gpu::GatesRouterPath::cluster_reduce) {

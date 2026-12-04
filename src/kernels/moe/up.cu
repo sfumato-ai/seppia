@@ -281,20 +281,28 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
         uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
         const Shape& shape) {
-    if (shape.is_inkling_fast()) {
-        if (shape.softcap_act) {
-            up_impl<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
-        } else {
-            up_impl<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
-        }
-    } else if (shape.is_qwen4()) {
-        if (shape.softcap_act) {
-            up_impl<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
-        } else {
-            up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
-        }
-    } else {
-        SEPPIA_CHECK(false, "moe::up: unsupported MoE shape");
+    switch (shape.tile_spec()) {
+        case TileSpec::h2304_i1152_e128:
+            if (shape.softcap_act) {
+                up_impl<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                               stream);
+            } else {
+                up_impl<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                                stream);
+            }
+            return;
+        case TileSpec::h2048_i512_e256:
+            if (shape.softcap_act) {
+                up_impl<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                              stream);
+            } else {
+                up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                               stream);
+            }
+            return;
+        case TileSpec::unsupported:
+            SEPPIA_CHECK(false, "moe::up: unsupported MoE shape");
+            return;
     }
 }
 

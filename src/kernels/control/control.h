@@ -22,7 +22,7 @@ struct Geometry {
     int kv_dim = 1024;
 
     constexpr int conv_row_floats() const noexcept { return 2 * kv_dim + 2 * hidden; }
-    constexpr bool is_inkling_fast() const noexcept {
+    constexpr bool is_supported_geom() const noexcept {
         return num_visits == 48 && sliding_visits == 40 && hidden == 2304 && kv_dim == 1024;
     }
 

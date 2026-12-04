@@ -55,16 +55,20 @@ void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const weights::Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const Workspace& ws, bool use_split,
                bool evict_first, bool enable_pdl, const Shape& shape, Stream stream) {
-    if (shape.is_inkling_fast()) {
-        launch_down_120a<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
-                                          out_f32, conv_hist_f32, ws, use_split, evict_first,
-                                          enable_pdl, stream);
-    } else if (shape.is_qwen4()) {
-        launch_down_120a<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
-                                         out_f32, conv_hist_f32, ws, use_split, evict_first,
-                                         enable_pdl, stream);
-    } else {
-        SEPPIA_CHECK(false, "moe::down_120a: unsupported MoE shape");
+    switch (shape.tile_spec()) {
+        case TileSpec::h2304_i1152_e128:
+            launch_down_120a<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
+                                              out_f32, conv_hist_f32, ws, use_split, evict_first,
+                                              enable_pdl, stream);
+            return;
+        case TileSpec::h2048_i512_e256:
+            launch_down_120a<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
+                                             out_f32, conv_hist_f32, ws, use_split, evict_first,
+                                             enable_pdl, stream);
+            return;
+        case TileSpec::unsupported:
+            SEPPIA_CHECK(false, "moe::down_120a: unsupported MoE shape");
+            return;
     }
 }
 

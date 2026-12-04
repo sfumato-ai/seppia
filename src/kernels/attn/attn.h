@@ -34,7 +34,7 @@ struct Shape {
     int full_visits = 8;
 
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
-    constexpr bool is_inkling_fast() const noexcept {
+    constexpr bool is_supported_geom() const noexcept {
         return q_heads == 24 && kv_heads == 8 && head_dim == 128 && d_rel == 16 &&
                rel_extent == 1024 && hidden == 2304 && num_visits == 48 && full_visits == 8;
     }
