@@ -186,6 +186,7 @@ seppia_apply_warnings(seppia_model_inkling2_host)
 target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_models_common_host seppia_core_host)
 
 add_library(seppia_model_qwen4_host STATIC
+  src/models/qwen4/moe_host.cpp
   src/models/qwen4/ple.cpp
 )
 target_include_directories(seppia_model_qwen4_host PUBLIC
@@ -485,6 +486,11 @@ if(SEPPIA_ENABLE_CUDA)
       seppia_apply_warnings(seppia)
       install(TARGETS seppia RUNTIME DESTINATION bin)
     endif()
+    if(NOT WIN32)
+      add_executable(vram_balloon tools/vram_balloon.cu)
+      target_link_libraries(vram_balloon PRIVATE CUDA::cudart)
+      seppia_apply_warnings(vram_balloon)
+    endif()
   endif()
 endif()
 
@@ -551,7 +557,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu text_tokenizer tests/cpu/text_tokenizer.cpp seppia_text)
   seppia_add_test(cpu text_stream tests/cpu/text_stream.cpp seppia_text)
   seppia_add_test(cpu image_decode tests/cpu/image_decode.cpp seppia_image)
-  seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
   if(TARGET test_engine_options)
     target_sources(test_engine_options PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                    "${PROJECT_SOURCE_DIR}/src/cli/warm.cpp" "${PROJECT_SOURCE_DIR}/src/cli/opencode.cpp")

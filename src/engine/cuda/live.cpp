@@ -98,7 +98,7 @@ class LiveEngine final : public Engine {
         CUDA_CHECK(cudaSetDevice(options.device_index));
 
         const gpu::Facts facts = gpu::read(options.device_index);
-        const ResolvedOptions resolved = resolve_options(options, facts);
+        const ResolvedOptions resolved = resolve_options(options, facts, free_vram_bytes());
 
 #ifdef NDEBUG
         (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
@@ -177,7 +177,7 @@ class LiveEngine final : public Engine {
         runtime_->bind_drafter(drafter_.get());
 
         runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-            resolved.profile, k_auto_fit_margin_bytes, "open_engine", runtime_->config()));
+            resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config()));
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;

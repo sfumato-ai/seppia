@@ -471,6 +471,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               &f.embed_host, "on", [](std::string_view v) { return one_of(v, {"auto", "on", "off"}); });
     ap.alias("--no-embed-host", "--embed-host", "off");
     ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
+    ap.option("--vram-budget", "SIZE|auto",
+              "VRAM cap, e.g. 8gb, 12gb, 16gb (auto: free VRAM); MoE experts spill to pinned host RAM",
+              &f.vram_budget);
     ap.option("--kv-disk", "off|auto|DIR",
               "NVMe KV parking (auto: $SEPPIA_KV_DISK_DIR or ~/.cache/seppia/kv)", &f.kv_disk);
     ap.alias("--kv-disk-dir", "--kv-disk");
@@ -483,6 +486,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "GPU serving profile (default: auto)", &f.profile,
                        enum_choices(gpu::k_preset_names));
     ap.advanced_option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
+    ap.advanced_option("--moe-host-mb", "MiB|SIZE|auto|off",
+                       "MoE expert bytes kept in pinned host RAM (auto: fit --vram-budget)",
+                       &f.moe_host_mb);
     ap.advanced_option("--min-confidence", "F", "minimum draft token probability threshold [0, 1]",
                        &f.min_confidence);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
@@ -584,6 +590,8 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--steer")) opt.edit.steer_path = f.steer;
     if (ap.given("--steer-scale")) opt.edit.steer_scale = static_cast<float>(f.steer_scale);
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
+    if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);
+    if (ap.given("--moe-host-mb")) opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
     if (ap.given("--kv-disk")) {
         const std::string v = parse::ascii_lower(f.kv_disk);
         if (v == "off") {

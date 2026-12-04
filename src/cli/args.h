@@ -136,6 +136,8 @@ struct EngineFlags {
     std::string steer;
     double steer_scale = 1.0;
     std::string kv_host_budget;
+    std::string vram_budget;
+    std::string moe_host_mb;
     std::string kv_disk;
     std::string kv_disk_budget;
     int min_park_tokens = 256;

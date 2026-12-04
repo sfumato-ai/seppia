@@ -1,3 +1,4 @@
+#include "models/qwen4/moe_host.h"
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/qwen4_internal.h"
 
@@ -10,11 +11,13 @@
 #include "kernels/dense/dense.h"
 #include "models/common/host_stage.h"
 #include "models/common/nvfp4_reorder.h"
+#include "seppia/kv.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -106,6 +109,10 @@ class Loader {
 
     void flush() {
         host_stage_.flush_to(pending_, uploader_, stream_);
+        if (!pending_host_reads_.empty()) {
+            uploader_.read_host_batch(pending_host_reads_);
+            pending_host_reads_.clear();
+        }
         if (!pending_q8_.empty()) {
             const auto* base = static_cast<const std::byte*>(q8_stage_.data());
             for (const Q8SplitJob& j : pending_q8_) {
@@ -115,6 +122,20 @@ class Loader {
             pending_q8_.clear();
             q8_stage_used_ = 0;
         }
+    }
+
+    void queue_host_slice(const checkpoint::TensorInfo& t, void* dst_host, std::size_t byte_off = 0,
+                          std::size_t byte_len = 0) {
+        const std::size_t n = byte_len == 0 ? (t.bytes - byte_off) : byte_len;
+        SEPPIA_CHECK(byte_off <= t.bytes && n <= t.bytes - byte_off,
+                     "qwen4 load: host read slice out of bounds");
+        pending_host_reads_.push_back(cuda::HostReadSlice{
+            t.mapped,
+            t.file_offset + byte_off,
+            n,
+            dst_host,
+            t.mapped ? nullptr : (t.data ? (t.data + byte_off) : nullptr),
+        });
     }
 
     void queue_slice(const checkpoint::TensorInfo& t, void* dst, std::size_t byte_off = 0,
@@ -335,9 +356,19 @@ class Loader {
     }
 
     weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden,
-                                      std::string_view hf_layer_prefix = {}) {
+                                      std::string_view hf_layer_prefix = {},
+                                      std::vector<cuda::MappedHost>* moe_mapped = nullptr) {
         weights::Expert ex{};
         ex.gate_up = weights::GateUpLayout::split;
+        const bool on_host = moe_mapped != nullptr;
+
+        auto alloc_mapped = [&](std::size_t bytes) -> cuda::MappedHost& {
+            auto mapped = cuda::try_map(bytes);
+            SEPPIA_CHECK(mapped.has_value(),
+                         "qwen4 load: insufficient pinned host RAM for MoE offload");
+            moe_mapped->push_back(std::move(*mapped));
+            return moe_mapped->back();
+        };
 
         auto load_single_3d = [&](const checkpoint::TensorInfo& t, int rows_per_exp, int cols,
                                   bool is_gate_up, const void*& out_w, const void*& out_sc,
@@ -356,8 +387,17 @@ class Loader {
                     model::reorder_nvfp4_down_experts(raw_ptr, num_experts, rows_per_exp, cols,
                                                       codes.data(), scales.data());
                 }
-                model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
-                                   uploader_, stream_, out_w, out_sc);
+                if (on_host) {
+                    cuda::MappedHost& mc = alloc_mapped(codes.size());
+                    std::memcpy(mc.data(), codes.data(), codes.size());
+                    cuda::MappedHost& ms = alloc_mapped(scales.size());
+                    std::memcpy(ms.data(), scales.data(), scales.size());
+                    out_w = mc.device_ptr();
+                    out_sc = ms.device_ptr();
+                } else {
+                    model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(),
+                                       heap_, uploader_, stream_, out_w, out_sc);
+                }
                 std::vector<float> gguf_sc;
                 std::string sc_name = t.name;
                 if (const std::size_t pos = sc_name.rfind(".weight"); pos != std::string::npos) {
@@ -371,14 +411,28 @@ class Loader {
                 return;
             }
             if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
-                out_w = upload_bf16_from_f32(bundle_.read_f32(t.name));
+                const std::vector<float> vals = bundle_.read_f32(t.name);
+                if (on_host) {
+                    cuda::MappedHost& m = alloc_mapped(vals.size() * sizeof(uint16_t));
+                    auto* bf = static_cast<uint16_t*>(m.data());
+                    for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
+                    out_w = m.device_ptr();
+                } else {
+                    out_w = upload_bf16_from_f32(vals);
+                }
                 out_fmt = weights::ExpertFormat::bf16;
                 return;
             }
             const auto fmt = storage_to_expert(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported expert format for " + t.name);
-            out_w = raw_upload(t);
+            if (on_host) {
+                cuda::MappedHost& m = alloc_mapped(t.bytes);
+                queue_host_slice(t, m.data());
+                out_w = m.device_ptr();
+            } else {
+                out_w = raw_upload(t);
+            }
             out_fmt = *fmt;
         };
 
@@ -411,14 +465,26 @@ class Loader {
             SEPPIA_CHECK((wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
                          "qwen4 load: expert byte alignment mismatch");
             const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
-            auto* dst = static_cast<std::byte*>(heap_.alloc(wg.bytes + wu.bytes, 256));
-            for (int e = 0; e < num_experts; ++e) {
-                const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
-                const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
-                queue_slice(wg, dst + dst_off, src_off, exp_bytes);
-                queue_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+            if (on_host) {
+                cuda::MappedHost& m = alloc_mapped(wg.bytes + wu.bytes);
+                auto* dst = static_cast<std::byte*>(m.data());
+                for (int e = 0; e < num_experts; ++e) {
+                    const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
+                    const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
+                    queue_host_slice(wg, dst + dst_off, src_off, exp_bytes);
+                    queue_host_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                }
+                ex.w13 = m.device_ptr();
+            } else {
+                auto* dst = static_cast<std::byte*>(heap_.alloc(wg.bytes + wu.bytes, 256));
+                for (int e = 0; e < num_experts; ++e) {
+                    const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
+                    const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
+                    queue_slice(wg, dst + dst_off, src_off, exp_bytes);
+                    queue_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                }
+                ex.w13 = dst;
             }
-            ex.w13 = dst;
             ex.w13_format = *fmt;
         }
 
@@ -446,6 +512,7 @@ class Loader {
     };
 
     std::vector<cuda::UploadSlice> pending_;
+    std::vector<cuda::HostReadSlice> pending_host_reads_;
     model::HostStage host_stage_;
     cuda::DeviceBuffer quant_stage_;
     cuda::DeviceBuffer q8_stage_;
@@ -482,6 +549,101 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
         }
     }
     return hc;
+}
+
+std::size_t expert_tensor_bytes(const checkpoint::TensorInfo& t, int num_experts,
+                                int rows_per_exp, int cols) noexcept {
+    if (t.storage == weights::Storage::nvfp4_ggml) {
+        const std::size_t codes =
+            static_cast<std::size_t>(num_experts) * rows_per_exp * (cols / 2);
+        const std::size_t scales =
+            static_cast<std::size_t>(num_experts) * rows_per_exp * (cols / 16);
+        return math::align_up(codes, std::size_t{256}) + math::align_up(scales, std::size_t{256});
+    }
+    if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
+        return math::align_up(
+            static_cast<std::size_t>(num_experts) * rows_per_exp * cols * sizeof(uint16_t),
+            std::size_t{256});
+    }
+    return math::align_up(t.bytes, std::size_t{256});
+}
+
+moe_host::Plan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
+                                  const std::string& hf_prefix, const RuntimeConfig& cfg,
+                                  const ModelConfig& model) {
+    const int num_layers = model.num_layers;
+    const int experts = model.experts;
+    const int inter = model.inter_size;
+    const int hidden = model.hidden;
+
+    std::vector<std::size_t> layer_expert_bytes(static_cast<std::size_t>(num_layers), 0);
+    std::size_t total_expert_bytes = 0;
+    for (int il = 0; il < num_layers; ++il) {
+        std::size_t b = 0;
+        if (is_gguf) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            if (const auto* m = bundle.find(pfx + "ffn_gate_up_exps.weight")) {
+                b += expert_tensor_bytes(*m, experts, 2 * inter, hidden);
+            } else {
+                const auto* wg = bundle.find(pfx + "ffn_gate_exps.weight");
+                const auto* wu = bundle.find(pfx + "ffn_up_exps.weight");
+                if (wg && wu) b += math::align_up(wg->bytes + wu->bytes, std::size_t{256});
+            }
+            if (const auto* w2 = bundle.find(pfx + "ffn_down_exps.weight")) {
+                b += expert_tensor_bytes(*w2, experts, hidden, inter);
+            }
+        } else {
+            const std::string pfx = hf_prefix + "layers." + std::to_string(il) + ".mlp.experts.";
+            if (const auto* w13 = bundle.find(pfx + "gate_up_proj")) {
+                b += expert_tensor_bytes(*w13, experts, 2 * inter, hidden);
+            }
+            if (const auto* w2 = bundle.find(pfx + "down_proj")) {
+                b += expert_tensor_bytes(*w2, experts, hidden, inter);
+            }
+        }
+        layer_expert_bytes[static_cast<std::size_t>(il)] = b;
+        total_expert_bytes += b;
+    }
+
+    const std::string mtp_gguf_pfx = "blk." + std::to_string(num_layers) + ".";
+    std::size_t non_expert_bytes = 0;
+    for (const std::string_view name : bundle.names()) {
+        if (name.find("per_layer_token_embd") != std::string_view::npos) continue;
+        if (name.starts_with("mtp.") || name.starts_with(mtp_gguf_pfx)) continue;
+        if (name.find("_exps.weight") != std::string_view::npos ||
+            name.find(".mlp.experts.") != std::string_view::npos) {
+            continue;
+        }
+        if (cfg.policy.is_embed_host &&
+            (name == "token_embd.weight" || name == hf_prefix + "embed_tokens.weight")) {
+            continue;
+        }
+        const checkpoint::TensorInfo* ti = bundle.find(name);
+        if (!ti) continue;
+        std::size_t b = ti->bytes;
+        if (is_float_storage(ti->storage) &&
+            (cfg.profile.precision.dense == weights::DenseFormat::int8 ||
+             cfg.profile.precision.dense == weights::DenseFormat::fp8)) {
+            b /= 2;
+        }
+        non_expert_bytes += math::align_up(b, std::size_t{256});
+    }
+
+    const kv::Format kv_fmt = cfg.profile.precision.kv;
+    const int ctx_est = cfg.profile.ctx.mode == gpu::CtxMode::fixed
+                            ? cfg.profile.ctx.tokens
+                            : std::min(cfg.profile.ctx.tokens, 16384);
+    const std::size_t kv_est =
+        kv::total_bytes(kv_fmt, ctx_est, model) + kv::fixed_bytes(kv_fmt, model);
+    constexpr std::size_t k_runtime_base_reserve_bytes = std::size_t{1536} << 20;
+    constexpr std::size_t k_drafter_reserve_bytes = std::size_t{1024} << 20;
+    const std::size_t resident_est =
+        non_expert_bytes + k_runtime_base_reserve_bytes +
+        (cfg.enable_spec ? k_drafter_reserve_bytes : std::size_t{0}) + kv_est;
+
+    (void)total_expert_bytes;
+    return moe_host::plan(layer_expert_bytes, resident_est, cfg.vram_budget_bytes,
+                          cfg.moe_host_bytes);
 }
 
 }  // namespace
@@ -633,6 +795,18 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     w->resolved_policy.embed = w->embed.format;
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
 
+    const moe_host::Plan moe_plan =
+        plan_moe_residency(bundle, ld.is_gguf(), ld.hf_prefix(), cfg, model);
+    w->moe_host_layers = moe_plan.host_layers;
+    w->moe_host_bytes = moe_plan.host_bytes;
+    if (moe_plan.host_layers > 0) {
+        w->moe_mapped.reserve(static_cast<std::size_t>(moe_plan.host_layers) * 2);
+        std::fprintf(stderr,
+                     "seppia[qwen4]: moe-host %d/%d layers (%.2f GiB) in pinned host RAM\n",
+                     moe_plan.host_layers, model.num_layers,
+                     static_cast<double>(moe_plan.host_bytes) / static_cast<double>(1ULL << 30));
+    }
+
     for (int il = 0; il < model.num_layers; ++il) {
         LayerWeights& lw = w->layers[static_cast<std::size_t>(il)];
         lw.idx = il;
@@ -763,9 +937,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             }
         }
 
+        std::vector<cuda::MappedHost>* host_pool =
+            moe_plan.is_host(il) ? &w->moe_mapped : nullptr;
         if (ld.is_gguf()) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
-            lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden);
+            lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
             lw.moe.shared_gate = ld.dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
             lw.moe.shared_up = ld.dense(gp + "ffn_up_shexp.weight", sh_inter, hidden);
             lw.moe.shared_down = ld.dense(gp + "ffn_down_shexp.weight", hidden, sh_inter);
@@ -774,7 +950,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         } else {
             const std::string mp = hp + "mlp.";
             lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
-            lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden);
+            lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
             lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
             lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
             lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter);

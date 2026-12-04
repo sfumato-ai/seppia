@@ -67,6 +67,9 @@ struct RuntimeConfig {
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool enable_spec = false;
+    std::size_t vram_budget_bytes = 0;
+    std::optional<std::size_t> moe_host_bytes;
+    bool is_vram_tight = false;
 };
 
 struct PrefillRequest {

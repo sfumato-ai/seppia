@@ -46,15 +46,29 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.enable_spec = enable_spec;
+    cfg.vram_budget_bytes = resolved.vram_budget_bytes;
+    cfg.moe_host_bytes = resolved.options.moe_host_bytes;
+    cfg.is_vram_tight = resolved.is_vram_tight;
     return cfg;
 }
 
-int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model) {
-    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
+std::size_t free_vram_bytes() {
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    return free_bytes;
+}
+
+int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
+                     const ModelConfig& model) {
+    const gpu::Profile& profile = resolved.profile;
+    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
+    std::size_t free_bytes = free_vram_bytes();
+    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
+        const std::size_t used = resolved.free_vram_bytes - free_bytes;
+        const std::size_t left = resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
+        free_bytes = std::min(free_bytes, left + margin_bytes);
+    }
     const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, profile.precision.kv,
                                     profile.ctx.tokens, model);
     if (fitted < 16) {

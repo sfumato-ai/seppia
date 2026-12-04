@@ -120,6 +120,9 @@ struct Weights {
     cuda::Heap heap;
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
+    std::vector<cuda::MappedHost> moe_mapped;
+    int moe_host_layers = 0;
+    std::size_t moe_host_bytes = 0;
     weights::Dense embed{};
     bool embed_on_host = false;
 

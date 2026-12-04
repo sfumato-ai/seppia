@@ -3,7 +3,10 @@
 #include "core/host/os.h"
 #include "core/host/parse.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -13,6 +16,7 @@ namespace {
 
 constexpr int k_default_auto_ctx_cap_tokens = 512000;
 constexpr int k_max_draft_tokens = 16;
+constexpr std::size_t k_max_vram_budget_bytes = std::size_t{1024} << 30;
 
 constexpr std::pair<std::string_view, gpu::L2HintMode> k_l2_hint_names[] = {
     {"off", gpu::L2HintMode::off},
@@ -101,6 +105,39 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
     tier.host_budget_bytes = bytes;
 }
 
+std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail(key, spec, "empty VRAM budget");
+    if (lower == "auto" || lower == "off" || lower == "none" || lower == "0") return 0;
+    if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
+        parse::fail(key, spec, "wanted auto or a size with a unit (e.g. 8gb, 12gb, 16gb, 12288mb)");
+    }
+    const std::optional<std::size_t> bytes = parse::try_bytes(lower);
+    if (!bytes.has_value() || *bytes == 0 || *bytes > k_max_vram_budget_bytes) {
+        parse::fail(key, spec, "wanted auto or a size in (0, 1024gb] (e.g. 8gb, 12gb, 16gb, 12288mb)");
+    }
+    return *bytes;
+}
+
+std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view spec) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail(key, spec, "empty MoE host budget");
+    if (lower == "auto") return std::nullopt;
+    if (lower == "off" || lower == "none") return std::size_t{0};
+    const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
+    const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
+    if (!bytes.has_value()) {
+        parse::fail(key, spec, "wanted auto, off, MiB, or a size with a unit (e.g. 4096, 6gb)");
+    }
+    return *bytes;
+}
+
+std::size_t effective_vram_budget(std::size_t requested_bytes, std::size_t free_bytes) noexcept {
+    if (free_bytes == 0) return requested_bytes;
+    const std::size_t usable = free_bytes > k_vram_margin_bytes ? free_bytes - k_vram_margin_bytes : 0;
+    return requested_bytes > 0 ? std::min(requested_bytes, usable) : usable;
+}
+
 Options options_from_env(Options base) {
     if (base.model_path.empty()) {
         const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH");
@@ -150,6 +187,12 @@ Options options_from_env(Options base) {
     }
     if (!env::str("SEPPIA_VISION").empty()) {
         base.overrides.has_vision = parse_env_bool("SEPPIA_VISION");
+    }
+    if (const std::string v = env::str("SEPPIA_VRAM_BUDGET"); !v.empty()) {
+        base.vram_budget_bytes = parse_vram_budget("SEPPIA_VRAM_BUDGET", v);
+    }
+    if (const std::string v = env::str("SEPPIA_MOE_HOST_MB"); !v.empty()) {
+        base.moe_host_bytes = parse_moe_host("SEPPIA_MOE_HOST_MB", v);
     }
     if (const std::string v = env::str("SEPPIA_LAYER_POLICY"); !v.empty()) {
         auto saved_dir = base.weight_overrides.quant_override_dir;
@@ -232,12 +275,22 @@ void validate_options(const Options& options) {
     }
 }
 
-ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts) {
+ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
+                                std::size_t free_vram_bytes) {
     validate_options(options);
-    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides);
+    const std::size_t budget = effective_vram_budget(options.vram_budget_bytes, free_vram_bytes);
+    const bool is_tight = budget > 0 && budget < k_full_residency_bytes;
+    gpu::Overrides overrides = options.overrides;
+    if (is_tight) {
+        if (!overrides.is_embed_host.has_value()) overrides.is_embed_host = true;
+        if (!overrides.kv.has_value() && gpu::is_supported(kv::Format::seal2, facts)) {
+            overrides.kv = kv::Format::seal2;
+        }
+    }
+    const gpu::Profile profile = gpu::pick(facts, options.preset, overrides);
     const weights::Policy policy =
         weights::resolve(profile.precision.dense, profile.is_embed_host, options.weight_overrides);
-    return ResolvedOptions{options, profile, policy};
+    return ResolvedOptions{options, profile, policy, budget, free_vram_bytes, is_tight};
 }
 
 }  // namespace seppia

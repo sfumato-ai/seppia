@@ -3,6 +3,7 @@
 #include "cli/warm.h"
 #include "core/host/os.h"
 #include "engine/host/options.h"
+#include "models/qwen4/moe_host.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
 #include "test_support.h"
@@ -533,6 +534,121 @@ void test_warm_prefix() {
     SEPPIA_TEST_CHECK(custom_text.ends_with("[user]"));
 }
 
+void test_vram_budget_and_moe_host() {
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "auto"), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "off"), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "0"), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "8gb"), std::size_t{8} << 30);
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "12gb"), std::size_t{12} << 30);
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "16GiB"), std::size_t{16} << 30);
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "24gb"), std::size_t{24} << 30);
+    SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "12288mb"), std::size_t{12288} << 20);
+    SEPPIA_TEST_THROWS((void)parse_vram_budget("--vram-budget", ""), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_vram_budget("--vram-budget", "12"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_vram_budget("--vram-budget", "2048gb"), std::invalid_argument);
+
+    SEPPIA_TEST_CHECK(!parse_moe_host("--moe-host-mb", "auto").has_value());
+    SEPPIA_TEST_EQ(parse_moe_host("--moe-host-mb", "off").value(), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_moe_host("--moe-host-mb", "0").value(), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_moe_host("--moe-host-mb", "4096").value(), std::size_t{4096} << 20);
+    SEPPIA_TEST_EQ(parse_moe_host("--moe-host-mb", "6gb").value(), std::size_t{6} << 30);
+    SEPPIA_TEST_THROWS((void)parse_moe_host("--moe-host-mb", "bogus"), std::invalid_argument);
+
+    const std::size_t free16 = std::size_t{16} << 30;
+    const std::size_t free24 = std::size_t{24} << 30;
+    SEPPIA_TEST_EQ(effective_vram_budget(0, free16), free16 - k_vram_margin_bytes);
+    SEPPIA_TEST_EQ(effective_vram_budget(std::size_t{12} << 30, free24), std::size_t{12} << 30);
+    SEPPIA_TEST_EQ(effective_vram_budget(std::size_t{20} << 30, free16),
+                   free16 - k_vram_margin_bytes);
+
+    {
+        test::ScopedEnv g1("SEPPIA_VRAM_BUDGET", "12gb");
+        test::ScopedEnv g2("SEPPIA_MOE_HOST_MB", "4096");
+        const Options env_opt = options_from_env();
+        SEPPIA_TEST_EQ(env_opt.vram_budget_bytes, std::size_t{12} << 30);
+        SEPPIA_TEST_CHECK(env_opt.moe_host_bytes.has_value());
+        SEPPIA_TEST_EQ(*env_opt.moe_host_bytes, std::size_t{4096} << 20);
+    }
+
+    const gpu::Facts f4090 = make_4090_facts();
+    {
+        Options opt;
+        opt.vram_budget_bytes = std::size_t{12} << 30;
+        const ResolvedOptions res = resolve_options(opt, f4090, free24);
+        SEPPIA_TEST_CHECK(res.is_vram_tight);
+        SEPPIA_TEST_EQ(res.vram_budget_bytes, std::size_t{12} << 30);
+        SEPPIA_TEST_CHECK(res.profile.is_embed_host);
+        SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::seal2);
+    }
+    {
+        Options opt;
+        opt.vram_budget_bytes = std::size_t{12} << 30;
+        opt.overrides.is_embed_host = false;
+        opt.overrides.kv = kv::Format::bf16;
+        const ResolvedOptions res = resolve_options(opt, f4090, free24);
+        SEPPIA_TEST_CHECK(res.is_vram_tight);
+        SEPPIA_TEST_CHECK(!res.profile.is_embed_host);
+        SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::bf16);
+    }
+    {
+        Options opt;
+        const ResolvedOptions res = resolve_options(opt, f4090, free16);
+        SEPPIA_TEST_CHECK(res.is_vram_tight);
+        SEPPIA_TEST_EQ(res.vram_budget_bytes, free16 - k_vram_margin_bytes);
+        SEPPIA_TEST_CHECK(res.profile.is_embed_host);
+        SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::seal2);
+    }
+    {
+        Options opt;
+        const ResolvedOptions res = resolve_options(opt, f4090, free24);
+        SEPPIA_TEST_CHECK(!res.is_vram_tight);
+    }
+
+    {
+        cli::EngineFlags flags;
+        cli::ArgParser ap("seppia test", "test");
+        cli::add_engine_flags(ap, flags);
+        const std::string help_std = ap.help(false);
+        const std::string help_all = ap.help(true);
+        SEPPIA_TEST_CHECK(help_std.find("--vram-budget") != std::string::npos);
+        SEPPIA_TEST_CHECK(help_std.find("--moe-host-mb") == std::string::npos);
+        SEPPIA_TEST_CHECK(help_all.find("--moe-host-mb") != std::string::npos);
+
+        std::vector<std::string> storage = {"seppia", "model", "--vram-budget", "16gb",
+                                            "--moe-host-mb", "6144"};
+        std::vector<char*> argv;
+        for (std::string& s : storage) argv.push_back(s.data());
+        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        const Options parsed = cli::build_engine_options(ap, flags);
+        SEPPIA_TEST_EQ(parsed.vram_budget_bytes, std::size_t{16} << 30);
+        SEPPIA_TEST_CHECK(parsed.moe_host_bytes.has_value());
+        SEPPIA_TEST_EQ(*parsed.moe_host_bytes, std::size_t{6144} << 20);
+    }
+
+    {
+        std::vector<std::size_t> layers(40, std::size_t{420} << 20);
+        const std::size_t resident = std::size_t{4600} << 20;
+        const auto p24 = models::qwen4::moe_host::plan(layers, resident, std::size_t{23} << 30,
+                                                       std::nullopt);
+        SEPPIA_TEST_EQ(p24.host_layers, 0);
+        SEPPIA_TEST_EQ(p24.host_bytes, std::size_t{0});
+
+        const auto p16 = models::qwen4::moe_host::plan(layers, resident, std::size_t{15} << 30,
+                                                       std::nullopt);
+        SEPPIA_TEST_CHECK(p16.host_layers >= 14 && p16.host_layers <= 16);
+        SEPPIA_TEST_CHECK(!p16.is_host(0));
+        SEPPIA_TEST_CHECK(p16.is_host(39));
+
+        const auto p12 = models::qwen4::moe_host::plan(layers, resident, std::size_t{11} << 30,
+                                                       std::nullopt);
+        SEPPIA_TEST_CHECK(p12.host_layers >= 24 && p12.host_layers <= 26);
+
+        const auto p_explicit = models::qwen4::moe_host::plan(
+            layers, resident, std::size_t{11} << 30, std::size_t{0});
+        SEPPIA_TEST_EQ(p_explicit.host_layers, 0);
+    }
+}
+
 int main() {
     return seppia::test::run("engine_options", [] {
         test_ctx_and_budget_parsers();
@@ -541,5 +657,6 @@ int main() {
         test_cli_quant_flags();
         test_arg_parser();
         test_warm_prefix();
+        test_vram_budget_and_moe_host();
     });
 }
