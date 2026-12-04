@@ -174,51 +174,67 @@ int pick_cluster_size_16_or_8() {
 
 }  // namespace
 
+__device__ __forceinline__ uint32_t router_f32_order_key(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
 __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict__ lrow,
                                                          int32_t* __restrict__ irow,
                                                          float* __restrict__ wrow) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    const float neg_inf = __int_as_float(0xFF800000u);
-    float v0 = __ldcg(lrow + 0 * 32 + lane);
-    float v1 = __ldcg(lrow + 1 * 32 + lane);
-    float v2 = __ldcg(lrow + 2 * 32 + lane);
-    float v3 = __ldcg(lrow + 3 * 32 + lane);
-    float v4 = __ldcg(lrow + 4 * 32 + lane);
-    float v5 = __ldcg(lrow + 5 * 32 + lane);
-    float v6 = __ldcg(lrow + 6 * 32 + lane);
-    float v7 = __ldcg(lrow + 7 * 32 + lane);
+    float v[8];
+    uint64_t key[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = i * 32 + lane;
+        const float val = __ldcg(lrow + e);
+        v[i] = val;
+        const uint32_t ord = isnan(val) ? 0u : router_f32_order_key(val);
+        key[i] = (static_cast<uint64_t>(ord) << 8) | static_cast<uint64_t>(255 - e);
+    }
 
-    float sel_v = neg_inf;
+    float sel_v = 0.0f;
     int32_t sel_i = 0;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        float bv = v0;
-        int32_t bi = lane;
-        auto pick = [&](float cv, int32_t ci) {
-            if (common::topk_better(cv, ci, bv, bi)) {
-                bv = cv;
-                bi = ci;
-            }
-        };
-        pick(v1, 32 + lane);
-        pick(v2, 64 + lane);
-        pick(v3, 96 + lane);
-        pick(v4, 128 + lane);
-        pick(v5, 160 + lane);
-        pick(v6, 192 + lane);
-        pick(v7, 224 + lane);
-        common::warp_argmax_id(bv, bi);
-        if (bi == lane) v0 = neg_inf;
-        else if (bi == 32 + lane) v1 = neg_inf;
-        else if (bi == 64 + lane) v2 = neg_inf;
-        else if (bi == 96 + lane) v3 = neg_inf;
-        else if (bi == 128 + lane) v4 = neg_inf;
-        else if (bi == 160 + lane) v5 = neg_inf;
-        else if (bi == 192 + lane) v6 = neg_inf;
-        else if (bi == 224 + lane) v7 = neg_inf;
+        const uint64_t b0 = key[0] > key[1] ? key[0] : key[1];
+        const uint64_t b1 = key[2] > key[3] ? key[2] : key[3];
+        const uint64_t b2 = key[4] > key[5] ? key[4] : key[5];
+        const uint64_t b3 = key[6] > key[7] ? key[6] : key[7];
+        const uint64_t b01 = b0 > b1 ? b0 : b1;
+        const uint64_t b23 = b2 > b3 ? b2 : b3;
+        uint64_t best = b01 > b23 ? b01 : b23;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, off);
+            if (other > best) best = other;
+        }
+        const int win_e = 255 - static_cast<int>(best & 255u);
+        const int win_lane = win_e & 31;
+        const int win_slot = win_e >> 5;
+        float my_v = v[0];
+        if (win_slot == 1) my_v = v[1];
+        else if (win_slot == 2) my_v = v[2];
+        else if (win_slot == 3) my_v = v[3];
+        else if (win_slot == 4) my_v = v[4];
+        else if (win_slot == 5) my_v = v[5];
+        else if (win_slot == 6) my_v = v[6];
+        else if (win_slot == 7) my_v = v[7];
+        if (lane == win_lane) {
+            if (win_slot == 0) key[0] = 0ULL;
+            else if (win_slot == 1) key[1] = 0ULL;
+            else if (win_slot == 2) key[2] = 0ULL;
+            else if (win_slot == 3) key[3] = 0ULL;
+            else if (win_slot == 4) key[4] = 0ULL;
+            else if (win_slot == 5) key[5] = 0ULL;
+            else if (win_slot == 6) key[6] = 0ULL;
+            else key[7] = 0ULL;
+        }
+        const float win_v = __shfl_sync(0xFFFFFFFFu, my_v, win_lane);
         if (lane == r) {
-            sel_v = bv;
-            sel_i = bi;
+            sel_v = win_v;
+            sel_i = win_e;
         }
     }
 
@@ -244,6 +260,10 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                 int32_t* __restrict__ idx, float* __restrict__ wts,
                                 uint32_t zero_opaque) {
     constexpr int k_hidden_u4 = 256;
+    constexpr int k_rows = (M == 1) ? 2 : 4;
+    constexpr int k_grid = 256 / k_rows;
+    constexpr int k_total_acc = k_rows * M;
+    static_assert(k_total_acc <= 32);
     __shared__ float red[8 * 32];
     __shared__ uint32_t s_last;
 
@@ -251,49 +271,13 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int e0 = rank * 2;
     const uint64_t wpol = l2::policy<Evict>();
-
-    const auto* wu4 = reinterpret_cast<const uint4*>(w);
-    const uint4 wv0 = l2::ld_stream<Evict>(wu4 + static_cast<std::size_t>(e0) * k_hidden_u4 + tid, wpol);
-    const uint4 wv1 = l2::ld_stream<Evict>(wu4 + static_cast<std::size_t>(e0 + 1) * k_hidden_u4 + tid, wpol);
-
-    pdl_wait_fenced(zero_opaque);
-
     const auto* xu4 = reinterpret_cast<const uint4*>(x);
-    float wf0[8], wf1[8];
-    unpack_bf16x8(wv0, wf0);
-    unpack_bf16x8(wv1, wf1);
 
-    float acc[2 * M];
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-        const uint4 xv = __ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid);
-        float xf[8];
-        unpack_bf16x8(xv, xf);
-        float a0 = 0.0f;
-        float a1 = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            a0 = fmaf(wf0[j], xf[j], a0);
-            a1 = fmaf(wf1[j], xf[j], a1);
-        }
-        acc[m] = a0;
-        acc[M + m] = a1;
-    }
-
-    reduce_to_smem<2 * M>(acc, red, warp, lane);
-    if (tid < 2 * M) {
-        float s = 0.0f;
-#pragma unroll
-        for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + tid];
-        const int r = tid / M;
-        const int m = tid - r * M;
-        __stcg(ws_logits + static_cast<std::size_t>(m) * 256 + e0 + r, s);
-    }
-
-    if (rank == 0 && extra_w != nullptr) {
-        const uint4 wve = l2::ld_stream<Evict>(reinterpret_cast<const uint4*>(extra_w) + tid, wpol);
+    if (rank == k_grid) {
+        const uint4 wve =
+            l2::ld_stream<Evict>(reinterpret_cast<const uint4*>(extra_w) + tid, wpol);
+        pdl_wait_fenced(zero_opaque);
         float wfe[8];
         unpack_bf16x8(wve, wfe);
         float acc_e[M];
@@ -307,7 +291,6 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
             for (int j = 0; j < 8; ++j) ae = fmaf(wfe[j], xf[j], ae);
             acc_e[m] = ae;
         }
-        __syncthreads();
         reduce_to_smem<M>(acc_e, red, warp, lane);
         if (tid < M) {
             float s = 0.0f;
@@ -315,26 +298,91 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
             for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + tid];
             extra_out[tid] = __float2bfloat16_rn(s);
         }
+        return;
     }
 
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t ticket;
-        // Acquire-release atomic orders prior ws_logits stores before last-CTA reads.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(cnt_rt)
-                     : "memory");
-        s_last = ((ticket & 127u) == 127u) ? 1u : 0u;
+    const int e0 = rank * k_rows;
+    const auto* wu4 = reinterpret_cast<const uint4*>(w);
+    uint4 wv[k_rows];
+#pragma unroll
+    for (int r = 0; r < k_rows; ++r) {
+        wv[r] =
+            l2::ld_stream<Evict>(wu4 + static_cast<std::size_t>(e0 + r) * k_hidden_u4 + tid, wpol);
     }
-    __syncthreads();
-    if (s_last == 0u) return;
 
-    pdl_launch_dependents();
-    if (warp < M) {
-        warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
-                                 idx + static_cast<std::size_t>(warp) * 8,
-                                 wts + static_cast<std::size_t>(warp) * 8);
+    pdl_wait_fenced(zero_opaque);
+
+    float acc[k_total_acc];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const uint4 xv = __ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid);
+        float xf[8];
+        unpack_bf16x8(xv, xf);
+#pragma unroll
+        for (int r = 0; r < k_rows; ++r) {
+            float wf[8];
+            unpack_bf16x8(wv[r], wf);
+            float a = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
+            acc[r * M + m] = a;
+        }
+    }
+
+    reduce_to_smem<k_total_acc>(acc, red, warp, lane);
+    if constexpr (M == 1) {
+        if (warp != 0) return;
+        if (lane < k_total_acc) {
+            float s = 0.0f;
+#pragma unroll
+            for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + lane];
+            __stcg(ws_logits + e0 + lane, s);
+        }
+        __syncwarp();
+        uint32_t is_last = 0u;
+        if (lane == 0) {
+            uint32_t ticket;
+            // Acquire-release atomic orders prior ws_logits stores before last-CTA reads.
+            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                         : "=r"(ticket)
+                         : "l"(cnt_rt)
+                         : "memory");
+            is_last = ((ticket & (k_grid - 1u)) == (k_grid - 1u)) ? 1u : 0u;
+        }
+        is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
+        if (is_last == 0u) return;
+        pdl_launch_dependents();
+        warp_softmax_top8_256_cg(ws_logits, idx, wts);
+    } else {
+        if (warp == 0) {
+            if (lane < k_total_acc) {
+                float s = 0.0f;
+#pragma unroll
+                for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + lane];
+                const int r = lane / M;
+                const int m = lane - r * M;
+                __stcg(ws_logits + static_cast<std::size_t>(m) * 256 + e0 + r, s);
+            }
+            __syncwarp();
+            if (lane == 0) {
+                uint32_t ticket;
+                // Acquire-release atomic orders prior ws_logits stores before last-CTA reads.
+                asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                             : "=r"(ticket)
+                             : "l"(cnt_rt)
+                             : "memory");
+                s_last = ((ticket & (k_grid - 1u)) == (k_grid - 1u)) ? 1u : 0u;
+            }
+        }
+        __syncthreads();
+        if (s_last == 0u) return;
+
+        pdl_launch_dependents();
+        if (warp < M) {
+            warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
+                                     idx + static_cast<std::size_t>(warp) * 8,
+                                     wts + static_cast<std::size_t>(warp) * 8);
+        }
     }
 }
 
@@ -475,13 +523,14 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             auto* ex_o = static_cast<__nv_bfloat16*>(args.extra_row_out_bf16);
             dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
                 constexpr int MM = std::decay_t<decltype(mc)>::value;
+                const unsigned k_grid = (MM == 1 ? 128u : 64u) + (ex_w != nullptr ? 1u : 0u);
                 if (use_l2) {
                     launch_dense(router_softmax_256_fused_kernel<MM, l2::Evict::first>,
-                                 dim3(128u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                                 dim3(k_grid), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
                                  ws_logits, args.workspace.counters, args.idx, args.wts, 0u);
                 } else {
                     launch_dense(router_softmax_256_fused_kernel<MM, l2::Evict::none>,
-                                 dim3(128u), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                                 dim3(k_grid), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
                                  ws_logits, args.workspace.counters, args.idx, args.wts, 0u);
                 }
             });

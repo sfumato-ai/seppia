@@ -873,7 +873,7 @@ bool test_prefill_moe_int8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& 
 
 bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                          const ExpertMatrix& w2, weights::GateUpLayout layout, int tokens) {
-    constexpr moe::Shape k_sh = moe::Shape::qwen4();
+    constexpr moe::Shape k_sh = moe::Shape::from(ModelConfig::qwen4_35b_a3b());
     if (!moe::wgemm_q8_supported(w13.fmt, layout, true, ctx.facts, k_sh) ||
         !moe::wgemm_q8_supported(w2.fmt, weights::GateUpLayout::interleaved, false, ctx.facts, k_sh)) {
         return true;
@@ -1369,7 +1369,7 @@ int main() {
 
         {
             Rng q8_rng(20261204);
-            constexpr moe::Shape k_q4 = moe::Shape::qwen4();
+            constexpr moe::Shape k_q4 = moe::Shape::from(ModelConfig::qwen4_35b_a3b());
             const ExpertMatrix q4_w13_iq4xs =
                 make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq4_xs, 0.03);
             const ExpertMatrix q4_w2_q4k =

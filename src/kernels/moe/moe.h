@@ -145,7 +145,15 @@ constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Pat
         paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k ||
         paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k ||
         (facts.sms >= 100 && max_m > 1);
-    const std::size_t dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
+    const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
+    const std::size_t q8_dec =
+        (m_clamped > 1 && shape.inter > 0)
+            ? math::align_up(static_cast<std::size_t>(m_clamped) * shape.top_k *
+                                 static_cast<std::size_t>(shape.inter / 32) * 48u,
+                             k_workspace_align_bytes)
+            : 0;
+    const std::size_t split_dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
+    const std::size_t dec = split_dec > q8_dec ? split_dec : q8_dec;
     const std::size_t pre = route_scratch_bytes(max_prefill_tokens, shape);
     return WorkspaceBytes{dec > pre ? dec : pre,
                           need_decode_split ? decode_counter_bytes(max_m, shape) : 0};

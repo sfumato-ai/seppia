@@ -5,6 +5,7 @@
 #include "kernels/common/topk.cuh"
 #include "kernels/moe/moe.h"
 
+#include <cooperative_groups.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -16,7 +17,7 @@ namespace {
 
 constexpr int k_experts = 128;
 constexpr int k_topk = 8;
-constexpr int k_hidden = 2304;
+constexpr int k_max_smem_experts = 1024;
 
 __global__ void __launch_bounds__(256)
 topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
@@ -89,25 +90,29 @@ topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, in
     }
 }
 
-__global__ void __launch_bounds__(1024, 1)
-route_kernel(const int32_t* __restrict__ idx, int tokens, int tr, RouteWork w) {
-    __shared__ int sh_counts[k_experts];
-    __shared__ int offs[k_experts];
-    __shared__ int tile0[k_experts];
-    __shared__ int cursor[k_experts];
-    __shared__ int warp_c[4];
-    __shared__ int warp_t[4];
+
+namespace cg = cooperative_groups;
+
+__global__ void __launch_bounds__(256)
+route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int tr, RouteWork w) {
+    extern __shared__ int smem[];
+    int* sh_counts = smem;
+    int* offs = sh_counts + experts;
+    int* tile0 = offs + experts;
+    __shared__ int warp_c[8];
+    __shared__ int warp_t[8];
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < k_experts) {
-        sh_counts[tid] = 0;
-        cursor[tid] = 0;
-    }
+    const int b = static_cast<int>(blockIdx.x);
+    const int g_n = static_cast<int>(gridDim.x);
+    if (tid < experts) sh_counts[tid] = 0;
     __syncthreads();
 
     const int total_pairs4 = (tokens * k_topk) >> 2;
+    const int p4_beg = (b * total_pairs4) / g_n;
+    const int p4_end = ((b + 1) * total_pairs4) / g_n;
     const auto* idx4 = reinterpret_cast<const int4*>(idx);
-    for (int p4 = tid; p4 < total_pairs4; p4 += blockDim.x) {
+    for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
         const int4 v = __ldg(idx4 + p4);
         atomicAdd(&sh_counts[v.x], 1);
         atomicAdd(&sh_counts[v.y], 1);
@@ -115,12 +120,165 @@ route_kernel(const int32_t* __restrict__ idx, int tokens, int tr, RouteWork w) {
         atomicAdd(&sh_counts[v.w], 1);
     }
     __syncthreads();
+    if (tid < experts) w.pair_dst[b * experts + tid] = sh_counts[tid];
 
-    if (tid < k_experts) {
-        const int c = sh_counts[tid];
-        const int tc = (c + tr - 1) / tr;
+    cg::this_grid().sync();
+
+    if (b == 0) {
+        const int nwarps = (experts + 31) >> 5;
         const int lane = tid & 31;
         const int warp = tid >> 5;
+        int running = 0;
+        if (tid < experts) {
+            for (int g = 0; g < g_n; ++g) {
+                const int c = w.pair_dst[g * experts + tid];
+                w.pair_dst[g * experts + tid] = running;
+                running += c;
+            }
+            sh_counts[tid] = running;
+        }
+        if (warp < nwarps) {
+            const int c = tid < experts ? running : 0;
+            const int tc = (c + tr - 1) / tr;
+            int sc = c;
+            int st = tc;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
+                const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
+                if (lane >= off) {
+                    sc += oc;
+                    st += ot;
+                }
+            }
+            if (lane == 31) {
+                warp_c[warp] = sc;
+                warp_t[warp] = st;
+            }
+            if (tid < experts) {
+                offs[tid] = sc - c;
+                tile0[tid] = st - tc;
+                if (w.counts != nullptr) w.counts[tid] = c;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int orig_c = lane < nwarps ? warp_c[lane] : 0;
+            const int orig_t = lane < nwarps ? warp_t[lane] : 0;
+            int sc = orig_c;
+            int st = orig_t;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
+                const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
+                if (lane >= off) {
+                    sc += oc;
+                    st += ot;
+                }
+            }
+            if (lane < nwarps) {
+                warp_c[lane] = sc - orig_c;
+                warp_t[lane] = st - orig_t;
+            }
+        }
+        __syncthreads();
+        if (tid < experts) {
+            const int o = offs[tid] + warp_c[warp];
+            const int t0 = tile0[tid] + warp_t[warp];
+            if (tid == experts - 1) *w.tiles_n = t0 + (running + tr - 1) / tr;
+            for (int i = 0; i * tr < running; ++i) {
+                w.tiles[t0 + i] = TileDesc{tid, o + i * tr, min(tr, running - i * tr), 0};
+            }
+            for (int g = 0; g < g_n; ++g) w.pair_dst[g * experts + tid] += o;
+        }
+    }
+
+    cg::this_grid().sync();
+
+    if (tid < experts) sh_counts[tid] = w.pair_dst[b * experts + tid];
+
+    cg::this_grid().sync();
+
+    for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
+        const int4 v = __ldg(idx4 + p4);
+        const int p0 = p4 << 2;
+        const int tok = p0 >> 3;
+        const int es[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int pos = atomicAdd(&sh_counts[es[j]], 1);
+            w.pair_token[pos] = tok;
+            w.pair_dst[pos] = p0 + j;
+        }
+    }
+}
+
+int max_coop_route_ctas(int experts) {
+    static const int max_ctas = []() {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+        int coop = 0;
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
+            coop == 0 ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            return 0;
+        }
+        int bpsm = 0;
+        const std::size_t smem = static_cast<std::size_t>(256) * 3u * sizeof(int);
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, route_coop_kernel, 256, smem) !=
+            cudaSuccess) {
+            return 0;
+        }
+        return bpsm * sms;
+    }();
+    (void)experts;
+    return max_ctas;
+}
+
+template <bool kTopK8>
+__global__ void __launch_bounds__(1024, 1)
+route_smem_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int top_k, int tr,
+                  RouteWork w) {
+    extern __shared__ int smem[];
+    int* sh_counts = smem;
+    int* offs = sh_counts + experts;
+    int* tile0 = offs + experts;
+    int* cursor = tile0 + experts;
+    __shared__ int warp_c[32];
+    __shared__ int warp_t[32];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < experts) {
+        sh_counts[tid] = 0;
+        cursor[tid] = 0;
+    }
+    __syncthreads();
+
+    const int total_pairs = tokens * (kTopK8 ? k_topk : top_k);
+    if constexpr (kTopK8) {
+        const int total_pairs4 = total_pairs >> 2;
+        const auto* idx4 = reinterpret_cast<const int4*>(idx);
+        for (int p4 = tid; p4 < total_pairs4; p4 += 1024) {
+            const int4 v = __ldg(idx4 + p4);
+            atomicAdd(&sh_counts[v.x], 1);
+            atomicAdd(&sh_counts[v.y], 1);
+            atomicAdd(&sh_counts[v.z], 1);
+            atomicAdd(&sh_counts[v.w], 1);
+        }
+    } else {
+        for (int p = tid; p < total_pairs; p += 1024) {
+            atomicAdd(&sh_counts[__ldg(idx + p)], 1);
+        }
+    }
+    __syncthreads();
+
+    const int nwarps = (experts + 31) >> 5;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (warp < nwarps) {
+        const int c = tid < experts ? sh_counts[tid] : 0;
+        const int tc = (c + tr - 1) / tr;
         int sc = c;
         int st = tc;
 #pragma unroll
@@ -136,114 +294,70 @@ route_kernel(const int32_t* __restrict__ idx, int tokens, int tr, RouteWork w) {
             warp_c[warp] = sc;
             warp_t[warp] = st;
         }
-        offs[tid] = sc - c;
-        tile0[tid] = st - tc;
-        if (w.counts != nullptr) w.counts[tid] = c;
+        if (tid < experts) {
+            offs[tid] = sc - c;
+            tile0[tid] = st - tc;
+            if (w.counts != nullptr) w.counts[tid] = c;
+        }
     }
     __syncthreads();
 
-    if (tid < k_experts) {
-        const int warp = tid >> 5;
-        int wc = 0;
-        int wt = 0;
-        if (warp > 0) {
-            wc += warp_c[0];
-            wt += warp_t[0];
+    if (warp == 0) {
+        const int orig_c = lane < nwarps ? warp_c[lane] : 0;
+        const int orig_t = lane < nwarps ? warp_t[lane] : 0;
+        int sc = orig_c;
+        int st = orig_t;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
+            const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
+            if (lane >= off) {
+                sc += oc;
+                st += ot;
+            }
         }
-        if (warp > 1) {
-            wc += warp_c[1];
-            wt += warp_t[1];
+        if (lane < nwarps) {
+            warp_c[lane] = sc - orig_c;
+            warp_t[lane] = st - orig_t;
         }
-        if (warp > 2) {
-            wc += warp_c[2];
-            wt += warp_t[2];
-        }
-        const int o = offs[tid] + wc;
-        const int t0 = tile0[tid] + wt;
+    }
+    __syncthreads();
+
+    if (tid < experts) {
+        const int o = offs[tid] + warp_c[warp];
+        const int t0 = tile0[tid] + warp_t[warp];
         offs[tid] = o;
         const int c = sh_counts[tid];
-        if (tid == k_experts - 1) *w.tiles_n = t0 + (c + tr - 1) / tr;
+        if (tid == experts - 1) *w.tiles_n = t0 + (c + tr - 1) / tr;
         for (int i = 0; i * tr < c; ++i) {
             w.tiles[t0 + i] = TileDesc{tid, o + i * tr, min(tr, c - i * tr), 0};
         }
     }
     __syncthreads();
 
-    for (int p4 = tid; p4 < total_pairs4; p4 += blockDim.x) {
-        const int4 v = __ldg(idx4 + p4);
-        const int p0 = p4 << 2;
-        const int tok = p0 >> 3;
-        const int es[4] = {v.x, v.y, v.z, v.w};
+    if constexpr (kTopK8) {
+        const int total_pairs4 = total_pairs >> 2;
+        const auto* idx4 = reinterpret_cast<const int4*>(idx);
+        for (int p4 = tid; p4 < total_pairs4; p4 += 1024) {
+            const int4 v = __ldg(idx4 + p4);
+            const int p0 = p4 << 2;
+            const int tok = p0 >> 3;
+            const int es[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int e = es[j];
-            const int pos = offs[e] + atomicAdd(&cursor[e], 1);
-            w.pair_token[pos] = tok;
-            w.pair_dst[pos] = p0 + j;
+            for (int j = 0; j < 4; ++j) {
+                const int e = es[j];
+                const int pos = offs[e] + atomicAdd(&cursor[e], 1);
+                w.pair_token[pos] = tok;
+                w.pair_dst[pos] = p0 + j;
+            }
         }
-    }
-}
-
-__global__ void __launch_bounds__(k_hidden / 8)
-combine_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
-               uint4* __restrict__ out) {
-    constexpr std::size_t k_row_u4 = k_hidden / 8;
-    const int t = static_cast<int>(blockIdx.x);
-    const int c = static_cast<int>(threadIdx.x);
-    const uint64_t pol_first = l2::policy<l2::Evict::first>();
-    const uint64_t pol_last = l2::policy<l2::Evict::last>();
-
-    const auto* w4 = reinterpret_cast<const float4*>(wts + static_cast<std::size_t>(t) * k_topk);
-    const float4 w0 = __ldg(w4);
-    const float4 w1 = __ldg(w4 + 1);
-    const float ws[k_topk] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-
-    const uint4* base = down + static_cast<std::size_t>(t) * k_topk * k_row_u4 + c;
-    uint4 d_cur = l2::ld_stream_256b<l2::Evict::first>(base, pol_first);
-
-    float acc[8];
-#pragma unroll
-    for (int k = 0; k < k_topk; ++k) {
-        uint4 d_next{};
-        if (k + 1 < k_topk) {
-            d_next = l2::ld_stream_256b<l2::Evict::first>(base + (k + 1) * k_row_u4, pol_first);
-        }
-        const float wk = ws[k];
-        // Explicit __fmul_rn/__fadd_rn preserves exact 0-ULP parity with reference FP32 reduction.
-        const float p[8] = {
-            __fmul_rn(bf16_lo_to_f32(d_cur.x), wk), __fmul_rn(bf16_hi_to_f32(d_cur.x), wk),
-            __fmul_rn(bf16_lo_to_f32(d_cur.y), wk), __fmul_rn(bf16_hi_to_f32(d_cur.y), wk),
-            __fmul_rn(bf16_lo_to_f32(d_cur.z), wk), __fmul_rn(bf16_hi_to_f32(d_cur.z), wk),
-            __fmul_rn(bf16_lo_to_f32(d_cur.w), wk), __fmul_rn(bf16_hi_to_f32(d_cur.w), wk),
-        };
-#pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] = k == 0 ? p[i] : __fadd_rn(acc[i], p[i]);
-        d_cur = d_next;
-    }
-
-    const uint4 packed = make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
-                                    pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
-    l2::st16<l2::Evict::last>(out + static_cast<std::size_t>(t) * k_row_u4 + c, packed, pol_last);
-}
-
-template <bool UseSoftmax>
-__global__ void __launch_bounds__(256)
-topk_generic_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
-                    int experts, int top_k, int32_t* __restrict__ idx, float* __restrict__ wts,
-                    int32_t* __restrict__ counts) {
-    const int t = static_cast<int>(blockIdx.x);
-    if (t >= tokens) return;
-    if constexpr (UseSoftmax) {
-        (void)bias;
-        common::block_softmax_topk_256<true>(
-            logits + static_cast<std::size_t>(t) * experts, experts, top_k,
-            idx + static_cast<std::size_t>(t) * top_k,
-            wts + static_cast<std::size_t>(t) * top_k, counts);
     } else {
-        common::block_sigmoid_topk_256<true>(
-            logits + static_cast<std::size_t>(t) * experts, bias, experts, top_k,
-            idx + static_cast<std::size_t>(t) * top_k,
-            wts + static_cast<std::size_t>(t) * top_k, counts);
+        for (int p = tid; p < total_pairs; p += 1024) {
+            const int e = __ldg(idx + p);
+            const int pos = offs[e] + atomicAdd(&cursor[e], 1);
+            w.pair_token[pos] = p / top_k;
+            w.pair_dst[pos] = p;
+        }
     }
 }
 
@@ -277,6 +391,103 @@ route_generic_kernel(const int32_t* __restrict__ idx, int tokens, int experts, i
         const int pos = atomicAdd(&w.counts[e], 1);
         w.pair_token[pos] = p / top_k;
         w.pair_dst[pos] = p;
+    }
+}
+
+__global__ void __launch_bounds__(512)
+combine_vec_top8_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
+                        int row_u4, uint4* __restrict__ out) {
+    const int t = static_cast<int>(blockIdx.x);
+    const uint64_t pol_first = l2::policy<l2::Evict::first>();
+    const uint64_t pol_last = l2::policy<l2::Evict::last>();
+
+    const auto* w4 = reinterpret_cast<const float4*>(wts + static_cast<std::size_t>(t) * k_topk);
+    const float4 w0 = __ldg(w4);
+    const float4 w1 = __ldg(w4 + 1);
+    const float ws[k_topk] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+
+    const std::size_t stride = static_cast<std::size_t>(row_u4);
+    const uint4* t_base = down + static_cast<std::size_t>(t) * k_topk * stride;
+    uint4* dst_row = out + static_cast<std::size_t>(t) * stride;
+
+    for (int c = static_cast<int>(threadIdx.x); c < row_u4; c += static_cast<int>(blockDim.x)) {
+        const uint4* base = t_base + c;
+        uint4 d_cur = l2::ld_stream_256b<l2::Evict::first>(base, pol_first);
+        float acc[8];
+#pragma unroll
+        for (int k = 0; k < k_topk; ++k) {
+            uint4 d_next{};
+            if (k + 1 < k_topk) {
+                d_next = l2::ld_stream_256b<l2::Evict::first>(base + (k + 1) * stride, pol_first);
+            }
+            const float wk = ws[k];
+            // Explicit __fmul_rn/__fadd_rn preserves exact 0-ULP parity with reference FP32 reduction.
+            const float p[8] = {
+                __fmul_rn(bf16_lo_to_f32(d_cur.x), wk), __fmul_rn(bf16_hi_to_f32(d_cur.x), wk),
+                __fmul_rn(bf16_lo_to_f32(d_cur.y), wk), __fmul_rn(bf16_hi_to_f32(d_cur.y), wk),
+                __fmul_rn(bf16_lo_to_f32(d_cur.z), wk), __fmul_rn(bf16_hi_to_f32(d_cur.z), wk),
+                __fmul_rn(bf16_lo_to_f32(d_cur.w), wk), __fmul_rn(bf16_hi_to_f32(d_cur.w), wk),
+            };
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = k == 0 ? p[i] : __fadd_rn(acc[i], p[i]);
+            d_cur = d_next;
+        }
+        const uint4 packed = make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
+                                        pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
+        l2::st16<l2::Evict::last>(dst_row + c, packed, pol_last);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+combine_vec_generic_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
+                           int row_u4, int top_k, uint4* __restrict__ out) {
+    const int t = static_cast<int>(blockIdx.x);
+    const uint64_t pol_first = l2::policy<l2::Evict::first>();
+    const uint64_t pol_last = l2::policy<l2::Evict::last>();
+    const float* tw = wts + static_cast<std::size_t>(t) * top_k;
+    const std::size_t stride = static_cast<std::size_t>(row_u4);
+    const uint4* t_base = down + static_cast<std::size_t>(t) * top_k * stride;
+    uint4* dst_row = out + static_cast<std::size_t>(t) * stride;
+
+    for (int c = static_cast<int>(threadIdx.x); c < row_u4; c += 256) {
+        const uint4* base = t_base + c;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = 0; k < top_k; ++k) {
+            const uint4 d = l2::ld_stream_256b<l2::Evict::first>(base + k * stride, pol_first);
+            const float wk = __ldg(tw + k);
+            const float p[8] = {
+                __fmul_rn(bf16_lo_to_f32(d.x), wk), __fmul_rn(bf16_hi_to_f32(d.x), wk),
+                __fmul_rn(bf16_lo_to_f32(d.y), wk), __fmul_rn(bf16_hi_to_f32(d.y), wk),
+                __fmul_rn(bf16_lo_to_f32(d.z), wk), __fmul_rn(bf16_hi_to_f32(d.z), wk),
+                __fmul_rn(bf16_lo_to_f32(d.w), wk), __fmul_rn(bf16_hi_to_f32(d.w), wk),
+            };
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = k == 0 ? p[i] : __fadd_rn(acc[i], p[i]);
+        }
+        const uint4 packed = make_uint4(pack_bf16x2(acc[0], acc[1]), pack_bf16x2(acc[2], acc[3]),
+                                        pack_bf16x2(acc[4], acc[5]), pack_bf16x2(acc[6], acc[7]));
+        l2::st16<l2::Evict::last>(dst_row + c, packed, pol_last);
+    }
+}
+
+template <bool UseSoftmax>
+__global__ void __launch_bounds__(256)
+topk_generic_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
+                    int experts, int top_k, int32_t* __restrict__ idx, float* __restrict__ wts,
+                    int32_t* __restrict__ counts) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= tokens) return;
+    if constexpr (UseSoftmax) {
+        (void)bias;
+        common::block_softmax_topk_256<true>(
+            logits + static_cast<std::size_t>(t) * experts, experts, top_k,
+            idx + static_cast<std::size_t>(t) * top_k,
+            wts + static_cast<std::size_t>(t) * top_k, counts);
+    } else {
+        common::block_sigmoid_topk_256<true>(
+            logits + static_cast<std::size_t>(t) * experts, bias, experts, top_k,
+            idx + static_cast<std::size_t>(t) * top_k,
+            wts + static_cast<std::size_t>(t) * top_k, counts);
     }
 }
 
@@ -341,8 +552,36 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream)
     const int need_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
     SEPPIA_CHECK(work.max_tiles == 0 || work.max_tiles >= need_tiles,
                  "moe::route: work.tiles capacity too small");
-    if (s.experts == k_experts && s.top_k == k_topk) {
-        route_kernel<<<1, 1024, 0, stream>>>(idx, tokens, tr, work);
+    if (s.experts <= k_max_smem_experts) {
+        const bool aligned_u4 = (reinterpret_cast<std::uintptr_t>(idx) & 15u) == 0u;
+        const int total_pairs = tokens * s.top_k;
+        if (s.top_k == k_topk && aligned_u4 && s.experts <= 256 && total_pairs >= 16 * s.experts) {
+            const int max_c = max_coop_route_ctas(s.experts);
+            int g_n = 0;
+            if (total_pairs >= 32 * s.experts && max_c >= 32) g_n = 32;
+            else if (max_c >= 16) g_n = 16;
+            if (g_n > 0) {
+                const std::size_t smem_bytes = static_cast<std::size_t>(s.experts) * 3u * sizeof(int);
+                RouteWork rw = work;
+                int exp_n = s.experts;
+                int tr_n = tr;
+                int tok_n = tokens;
+                const int32_t* idx_p = idx;
+                void* kargs[] = {&idx_p, &tok_n, &exp_n, &tr_n, &rw};
+                CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(route_coop_kernel),
+                                                       dim3(static_cast<unsigned>(g_n)), dim3(256),
+                                                       kargs, smem_bytes, stream));
+                return;
+            }
+        }
+        const std::size_t smem_bytes = static_cast<std::size_t>(s.experts) * 4u * sizeof(int);
+        if (s.top_k == k_topk && aligned_u4) {
+            route_smem_kernel<true><<<1, 1024, smem_bytes, stream>>>(idx, tokens, s.experts,
+                                                                     s.top_k, tr, work);
+        } else {
+            route_smem_kernel<false><<<1, 1024, smem_bytes, stream>>>(idx, tokens, s.experts,
+                                                                      s.top_k, tr, work);
+        }
     } else {
         SEPPIA_CHECK(work.counts != nullptr, "moe::route: generic route requires counts");
         route_generic_kernel<<<1, 256, 0, stream>>>(idx, tokens, s.experts, s.top_k, tr, work);
@@ -357,9 +596,22 @@ void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* 
     SEPPIA_CHECK(shape.hidden > 0 && shape.top_k > 0, "moe::combine: invalid shape");
     SEPPIA_CHECK(down_bf16 != nullptr && wts != nullptr && out_bf16 != nullptr,
                  "moe::combine: null pointer");
-    if (shape.hidden == k_hidden && shape.top_k == k_topk) {
-        combine_kernel<<<static_cast<unsigned>(tokens), k_hidden / 8, 0, stream>>>(
-            reinterpret_cast<const uint4*>(down_bf16), wts, reinterpret_cast<uint4*>(out_bf16));
+    const bool vec_ok = ((shape.hidden & 7) == 0) &&
+                        ((reinterpret_cast<std::uintptr_t>(down_bf16) & 15u) == 0u) &&
+                        ((reinterpret_cast<std::uintptr_t>(out_bf16) & 15u) == 0u);
+    if (vec_ok) {
+        const int row_u4 = shape.hidden >> 3;
+        if (shape.top_k == k_topk && ((reinterpret_cast<std::uintptr_t>(wts) & 15u) == 0u)) {
+            const unsigned blk =
+                (row_u4 <= 512 && (row_u4 & 31) == 0) ? static_cast<unsigned>(row_u4) : 256u;
+            combine_vec_top8_kernel<<<static_cast<unsigned>(tokens), blk, 0, stream>>>(
+                reinterpret_cast<const uint4*>(down_bf16), wts, row_u4,
+                reinterpret_cast<uint4*>(out_bf16));
+        } else {
+            combine_vec_generic_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+                reinterpret_cast<const uint4*>(down_bf16), wts, row_u4, shape.top_k,
+                reinterpret_cast<uint4*>(out_bf16));
+        }
     } else {
         combine_generic_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
             down_bf16, wts, shape.hidden, shape.top_k, out_bf16);
