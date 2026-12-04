@@ -477,7 +477,9 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
                 }
             }
 #pragma unroll
-            for (int mi = 0; mi < M; ++mi) acc[mi] = warp_sum(acc[mi]);
+            for (int mi = 0; mi < M; ++mi) {
+                acc[mi] = __bfloat162float(__float2bfloat16_rn(warp_sum(acc[mi])));
+            }
         }
 
         uint32_t pass_mask = 0u;

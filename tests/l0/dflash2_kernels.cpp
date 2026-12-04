@@ -499,14 +499,29 @@ void test_int4_quant_and_gemv(GpuContext& ctx) {
                                          reinterpret_cast<__nv_bfloat16*>(out_dev.get()), sh.add,
                                          ctx.stream.get());
         ctx.sync();
+        const auto q_h = q_dev.download();
+        const auto s_h = s_dev.download();
         const auto w_dq = bf16_download(w_dq_dev);
+        const int ng = sh.cols / 128;
+        std::vector<double> w_exact(static_cast<std::size_t>(sh.rows) * sh.cols, 0.0);
+        for (int r = 0; r < sh.rows; ++r) {
+            for (int c = 0; c < sh.cols; ++c) {
+                const uint32_t qw = q_h[static_cast<std::size_t>(r) * (sh.cols / 8) + (c >> 3)];
+                const int qi = static_cast<int>((qw >> (4 * (c & 7))) & 0x0Fu) - 8;
+                const float sc = seppia::kernels::quant_f16_to_f32(
+                    s_h[static_cast<std::size_t>(r) * ng + (c >> 7)]);
+                w_exact[static_cast<std::size_t>(r) * sh.cols + c] = static_cast<double>(qi) * sc;
+            }
+        }
+        OracleCheck chk_dq{"dflash2_int4_dequant_layout", 1e-2, 1e-2, 1.0};
+        SEPPIA_TEST_CHECK(chk_dq(w_dq, w_exact));
         std::vector<double> ref(static_cast<std::size_t>(sh.m) * sh.rows, 0.0);
         for (int mi = 0; mi < sh.m; ++mi) {
             for (int r = 0; r < sh.rows; ++r) {
                 double acc = sh.add ? static_cast<double>(init_f[static_cast<std::size_t>(mi) * sh.rows + r]) : 0.0;
                 for (int c = 0; c < sh.cols; ++c) {
                     acc += static_cast<double>(x_f[static_cast<std::size_t>(mi) * sh.cols + c]) *
-                           static_cast<double>(w_dq[static_cast<std::size_t>(r) * sh.cols + c]);
+                           w_exact[static_cast<std::size_t>(r) * sh.cols + c];
                 }
                 ref[static_cast<std::size_t>(mi) * sh.rows + r] = acc;
             }
@@ -634,6 +649,7 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
         rargs.q_heads = q_heads;
         rargs.kv_heads = kv_heads;
         rargs.positions = pos_dev.get();
+        rargs.pos_stride = 0;
         rargs.params.head_dim = head_dim;
         rargs.params.theta = theta;
         seppia::kernels::rope::apply_neox(rargs, ctx.stream.get());
