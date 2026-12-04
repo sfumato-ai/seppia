@@ -4,6 +4,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
 #include "models/common/registry.h"
 #include "models/qwen4/qwen4_kernels.h"
 
@@ -58,6 +59,16 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
+
+    const gpu::Paths& paths = cfg_.profile.precision.paths;
+    auto& ps = perf::state();
+    ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
+    ps.l2_hints.hit(paths.l2_hints == gpu::L2HintMode::evict_first,
+                    cfg_.facts.has_l2_evict_first ? "disabled by profile" : "requires sm_89+",
+                    false);
+    ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
+                            "heuristic cuBLASLt", false);
+    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
 }
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
@@ -389,18 +400,21 @@ void Qwen4Runtime::allocate_scratch() {
 
     nn::Ctx mp = nn::Ctx::measure();
     auto hc_state = mp.alloc<__nv_bfloat16>(chunk_cap, hc_dim);
+    auto hc_norm = mp.alloc<__nv_bfloat16>(chunk_cap, hc_dim);
     if (num_taps_ > 0) (void)mp.alloc<uint16_t>(chunk_cap, num_taps_ * model_.hidden);
     {
         auto sc = mp.scope();
         if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(chunk_cap, 1);
         (void)mp.alloc<__nv_bfloat16>(chunk_cap, model_.hidden);
     }
+    bool hc_norm_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
-        run_layer(mp, il, hc_state, 0, nullptr, true, false);
+        run_layer(mp, il, hc_state, hc_norm, hc_norm_valid,
+                  next_layer_norm_w(il, model_.num_layers, false), 0, nullptr, true, false);
     }
     {
         auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
-        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, nullptr);
+        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr);
         make_lm_head().forward(mp, final_h, {nullptr, 1, model_.vocab_size});
     }
     state_->prefill_scratch.resize(std::max(mp.total_bytes(), std::size_t{4096}));
@@ -411,6 +425,10 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
     reset_state();
+    perf::state().decode_graph.hit(graphs_enabled_, "disabled by config", false);
+    if (drafter_ != nullptr || cfg_.enable_spec) {
+        perf::state().spec_graph.hit(graphs_enabled_, "disabled by config", false);
+    }
 }
 
 void Qwen4Runtime::reset_state() {

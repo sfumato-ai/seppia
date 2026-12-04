@@ -325,7 +325,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                    round_pos);
-        const float* logits = run_decode_impl(m, false, true);
+        const float* logits = run_decode_impl(m, true, true);
 
         draft::Proposal clipped = prop;
         clipped.max_tokens = k_draft;

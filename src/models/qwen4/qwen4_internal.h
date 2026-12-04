@@ -17,7 +17,6 @@
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
-#include "nn/mlp.h"
 #include "seppia/draft.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -31,6 +30,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <variant>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -130,6 +130,7 @@ struct Weights {
 struct GraphKey {
     int m = 1;
     int part = 0;
+    bool snapshots = false;
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
@@ -285,8 +286,15 @@ class Qwen4Runtime final : public ModelRuntime {
 
   private:
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
-    nn::Mlp make_shared_mlp(const MoeWeights& mw) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
+    void run_linear_bf16(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x,
+                         nn::Tensor<__nv_bfloat16> out) const;
+    nn::Tensor<__nv_bfloat16> run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
+                                              nn::Tensor<const __nv_bfloat16> x) const;
+    nn::Tensor<__nv_bfloat16> run_shared_mlp(nn::Ctx& c, const MoeWeights& mw,
+                                             nn::Tensor<const __nv_bfloat16> x) const;
+    const float* next_layer_norm_w(int layer_idx, int end_layer,
+                                   bool fuse_head_norm) const noexcept;
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
@@ -295,6 +303,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                          nn::Tensor<const __nv_bfloat16> hc_state,
+                                         nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out) const;
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, bool record_snapshots) const;
@@ -304,11 +313,14 @@ class Qwen4Runtime final : public ModelRuntime {
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
                                             nn::Tensor<const __nv_bfloat16> x, int pos0,
                                             const int64_t* pos_dev, bool is_prefill) const;
-    nn::Tensor<__nv_bfloat16> run_moe_layer(nn::Ctx& c, const LayerWeights& lw,
-                                            nn::Tensor<const __nv_bfloat16> x,
-                                            bool is_prefill) const;
-    void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state, int pos0,
-                   const int64_t* pos_dev, bool is_prefill, bool record_snapshots) const;
+    void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
+                             nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
+                             const float* next_norm_w, nn::Tensor<__nv_bfloat16> hc_norm_out,
+                             bool is_prefill) const;
+    void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
+                   nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid,
+                   const float* next_norm_w, int pos0, const int64_t* pos_dev, bool is_prefill,
+                   bool record_snapshots) const;
 
     void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots) const;
     void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots) const;
@@ -325,7 +337,7 @@ class Qwen4Runtime final : public ModelRuntime {
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
-    model::GraphCache<GraphKey> graphs_;
+    model::GraphCache<GraphKey, std::monostate, 32> graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

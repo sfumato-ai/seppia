@@ -16,18 +16,21 @@ void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int 
 void grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
                            int groups, int group_dim, float eps, cudaStream_t stream);
 
-void hc_silu_div_and_inject(const __nv_bfloat16* src, __nv_bfloat16* lo_out, float* inject_out,
-                            int tokens, int lo_dim, int hc_count, bool merged_inject,
-                            cudaStream_t stream);
-
-void hc_inject_gate(const __nv_bfloat16* raw_inject, float* inject_out, int tokens, int hc_count,
-                    cudaStream_t stream);
+void hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
+                            __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
+                            int hc_count, bool merged_inject, cudaStream_t stream);
 
 void hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat16* mixed,
                 int tokens, int hidden, int hc_count, cudaStream_t stream);
 
-void hc_post_combine(__nv_bfloat16* hc_state, const __nv_bfloat16* block_out, const float* inject_w,
-                     int tokens, int hidden, int hc_count, cudaStream_t stream);
+void hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
+                     const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
+                     const __nv_bfloat16* shared_gate_logit, const float* inject_w,
+                     const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
+                     int hc_count, float eps, cudaStream_t stream);
+
+void swiglu_split_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
+                       std::size_t count, cudaStream_t stream);
 
 void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,
                        int tokens, int q_heads, int head_dim, float eps, cudaStream_t stream);
@@ -48,10 +51,6 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,
                                  int dilation, cudaStream_t stream,
                                  float* state_snapshots = nullptr, int commit_tokens = -1);
-
-void moe_add_gated_shared(const float* moe_f32, const __nv_bfloat16* moe_bf16,
-                          const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate_logit,
-                          __nv_bfloat16* dst, int tokens, int hidden, cudaStream_t stream);
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream);
