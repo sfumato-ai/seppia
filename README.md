@@ -129,9 +129,9 @@ Runs below were measured on idle local RTX 4090 `sm_89` and RTX 3090 `sm_86` 300
 
 | Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---:|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | 18.9 GiB | 8.4 s | 183.1 tok/s | 184.3 tok/s | 182.3 tok/s | 182.8 tok/s |
-| `DFlash2` (`--effort none`) | 19.9 GiB | 9.2 s | 154.9 tok/s (1.90) | 173.6 tok/s (2.25) | **280.7 tok/s** (3.60) | **307.3 tok/s** (3.86) |
-| `DFlash2` (`--effort low`) | 19.9 GiB | 9.7 s | **185.2 tok/s** (2.28) | 177.7 tok/s (2.22) | — | **338.9 tok/s** (4.23) |
+| Plain (`--drafter none`) | 19.5 GiB | 15.2 s | 216.1 tok/s | 216.3 tok/s | 215.5 tok/s | 216.2 tok/s |
+| Native MTP (`--drafter mtp`, zero download) | 20.9 GiB | 14.6 s | 251.9 tok/s (2.18) | 254.0 tok/s (2.26) | 329.5 tok/s (2.91) | 308.9 tok/s (2.70) |
+| `DFlash2` (`--drafter dflash2`) | 20.5 GiB | 12.8 s | **276.4 tok/s** (2.92) | **374.9 tok/s** (4.02) | **568.7 tok/s** (6.27) | **547.5 tok/s** (5.95) |
 
 At `--ctx 1048576` with QSA sparse prefill and `seal2`, RTX 4090 boots in 7.8 s at `22.0 GiB` VRAM, or `23.0 GiB` with `DFlash2`. It passes `2/2` needle recall at 1,009,499 tokens at 25% depth and 1,009,494 tokens at 75% depth, decoding at `97.5–100.9 tok/s` at full 1M depth.
 
@@ -139,8 +139,9 @@ At `--ctx 1048576` with QSA sparse prefill and `seal2`, RTX 4090 boots in 7.8 s 
 
 | Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---:|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | 19.2 GiB | 4.8 s | **123.3 tok/s** | **122.1 tok/s** | 121.0 tok/s | 120.5 tok/s |
-| `DFlash2` (`--effort none`) | 20.2 GiB | 5.0 s | 71.8 tok/s (1.91) | 80.1 tok/s (2.26) | **129.0 tok/s** (3.53) | **130.7 tok/s** (3.59) |
+| Plain (`--drafter none`) | 19.5 GiB | 8.5 s | 151.2 tok/s | 150.7 tok/s | 152.9 tok/s | 151.7 tok/s |
+| Native MTP (`--drafter mtp`, zero download) | 21.1 GiB | 6.3 s | — | — | 183.6 tok/s (2.88) | — |
+| `DFlash2` (`--drafter dflash2`) | 20.5 GiB | 8.8 s | **155.0 tok/s** (3.16) | **193.2 tok/s** (4.01) | **300.2 tok/s** (6.30) | **297.5 tok/s** (6.26) |
 
 At `--ctx 1048576`, RTX 3090 boots in 4.8 s at `22.4 GiB` VRAM and decodes short prompts at `118.5–122.3 tok/s`.
 
@@ -150,16 +151,16 @@ At `--ctx 1048576`, RTX 3090 boots in 4.8 s at `22.4 GiB` VRAM and decodes short
 
 | Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---:|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | 18.3 GiB | 6.3 s | 208.6 tok/s | 208.1 tok/s | 206.3 tok/s | 208.0 tok/s |
-| `DSpark` (`--drafter hybrid`) | 18.7 GiB | 4.7 s | **248.3 tok/s** (1.82) | 308.8 tok/s (2.59) | 310.6 tok/s (2.47) | 331.1 tok/s (2.81) |
-| `DFlash2` (`--drafter dflash2`) | 18.9 GiB | 4.5 s | 239.4 tok/s (2.99) | **388.5 tok/s** (4.99) | **328.4 tok/s** (4.10) | **407.4 tok/s** (5.17) |
+| Plain (`--drafter none`) | 18.3 GiB | 6.3 s | 210.7 tok/s | 210.7 tok/s | 206.3 tok/s | 211.0 tok/s |
+| `DSpark` (`--drafter hybrid`) | 18.7 GiB | 4.7 s | **252.2 tok/s** (1.87) | 304.7 tok/s (2.52) | 310.6 tok/s (2.47) | 352.9 tok/s (2.96) |
+| `DFlash2` (`--drafter dflash2`) | 19.0 GiB | 4.5 s | 247.5 tok/s (3.12) | **361.8 tok/s** (4.69) | **328.5 tok/s** (4.12) | **430.5 tok/s** (5.37) |
 
 #### RTX 3090 (24 GiB, 300 W)
 
 | Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---:|---:|---:|---:|---:|---:|
 | Plain (`--drafter none`) | 18.6 GiB | 17.1 s | 162.7 tok/s | 161.1 tok/s | 159.2 tok/s | 159.5 tok/s |
-| `DSpark` (`--drafter hybrid`) | 19.0 GiB | 8.5 s | **198.6 tok/s** (1.85) | **237.2 tok/s** (2.55) | **241.0 tok/s** (2.50) | **255.4 tok/s** (2.80) |
+| `DSpark` (`--drafter hybrid`) | 18.7 GiB | 8.5 s | **201.3 tok/s** (1.90) | **239.0 tok/s** (2.48) | **241.0 tok/s** (2.50) | **274.0 tok/s** (3.01) |
 
 On RTX 4090, `seal2` with Hybrid `DSpark` and `int8` vision holds 1,048,576 tokens in `22.4 GiB` VRAM and decodes at `108.5 tok/s` at 802K depth. Plain `seal2` reaches 1,400,000 tokens in `23.4 GiB` VRAM; see [docs/sealkv.md](docs/sealkv.md) for full depth curves.
 

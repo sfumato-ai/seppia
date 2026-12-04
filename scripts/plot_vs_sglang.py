@@ -12,56 +12,49 @@ import numpy as np
 
 DEFAULT_DATA = {
     "inkling_2_mini": {
-        "seppia_label": "seppia — 1× RTX 4090 (24 GB, $1.6k, 1.0 TB/s, kv=seal2, dense=int8)",
+        "seppia_label": "seppia — 1× RTX 4090 (24 GiB, $1.6k, 1.0 TB/s, kv=seal2, dense=int8)",
         "sglang_label": "SGLang — 1× H200 (141 GB, $30k, 4.8 TB/s, incoai/Inkling-2-Mini-DFlash2 card)",
         "groups": [
             {
                 "name": "Plain (AR)",
                 "items": [
-                    {"task": "MT-Bench", "seppia": 208.6, "sglang": 190.7},
+                    {"task": "MT-Bench", "seppia": 210.7, "sglang": 190.7},
                     {"task": "Code / HE", "seppia": 206.3, "sglang": 190.2},
-                    {"task": "Math / M500", "seppia": 208.0, "sglang": 190.5},
+                    {"task": "Math / M500", "seppia": 211.0, "sglang": 190.5},
                 ],
             },
             {
                 "name": "DSpark",
                 "items": [
-                    {"task": "MT-Bench", "seppia": 248.3, "sglang": 297.6},
+                    {"task": "MT-Bench", "seppia": 252.2, "sglang": 297.6},
                     {"task": "Code / HE", "seppia": 310.6, "sglang": 374.7},
-                    {"task": "Math / M500", "seppia": 331.1, "sglang": 375.7},
+                    {"task": "Math / M500", "seppia": 352.9, "sglang": 375.7},
                 ],
             },
             {
                 "name": "DFlash2",
                 "items": [
-                    {"task": "MT-Bench", "seppia": 239.4, "sglang": 387.3},
-                    {"task": "Code / HE", "seppia": 328.4, "sglang": 475.9},
-                    {"task": "Math / M500", "seppia": 407.4, "sglang": 525.8},
+                    {"task": "MT-Bench", "seppia": 247.5, "sglang": 387.3},
+                    {"task": "Code / HE", "seppia": 328.5, "sglang": 475.9},
+                    {"task": "Math / M500", "seppia": 430.5, "sglang": 525.8},
                 ],
             },
         ],
     },
     "qwen4_35b_a3b": {
-        "rtx4090_label": "seppia — 1× RTX 4090 (24 GB)",
-        "rtx3090_label": "seppia — 1× RTX 3090 (24 GB)",
+        "rtx4090_label": "seppia — 1× RTX 4090 (24 GiB)",
+        "rtx3090_label": "seppia — 1× RTX 3090 (24 GiB, 300 W)",
         "categories": [
-            {"label": "Plain", "rtx4090": 184.3, "rtx3090": 123.3},
-            {"label": "DFlash2\nCode", "rtx4090": 280.7, "rtx3090": None},
-            {"label": "DFlash2\nMath", "rtx4090": 338.9, "rtx3090": 130.7},
-            {
-                "label": "1M ctx\n(1,048,576)",
-                "rtx4090": 100.9,
-                "rtx3090": 122.3,
-                "rtx4090_note": "23.7 GB",
-                "rtx3090_note": "24.0 GB",
-            },
+            {"label": "Plain", "rtx4090": 216.5, "rtx3090": 152.9},
+            {"label": "Native MTP\n(Code)", "rtx4090": 329.5, "rtx3090": 183.6},
+            {"label": "DFlash2\nCode", "rtx4090": 568.7, "rtx3090": 300.2},
+            {"label": "DFlash2\nMath", "rtx4090": 547.5, "rtx3090": 297.5},
         ],
         "sglang_note": (
             "SGLang (RadixArk/Qwen4-35B-A3B-Dflash2):\n"
             "• Card reports GB300 (cc=64) accept len 4.93–5.80 only\n"
-            "• Needs ≥32 GB VRAM (RTX 5090 / PRO 6000 / GB300)\n"
-            "  at 40K ctx (--context-length 40960)\n"
-            "• seppia fits 1,048,576 (1M) native ctx on one 24 GB GPU"
+            "• Needs ≥32 GB VRAM at 40K ctx (RTX 5090 / PRO 6000 / GB300)\n"
+            "• seppia fits 1M ctx + DFlash2 + Vision on ONE 24 GiB GPU"
         ),
     },
 }
@@ -236,7 +229,7 @@ def render_chart(data: dict, out_path: Path, dpi: int) -> None:
 
     fig.text(
         0.01, 0.012,
-        "Note: HE = HumanEval (SGLang) / Code (seppia); M500 = MATH-500 (SGLang) / Math (seppia); n/m = not measured on RTX 3090. Zero unmeasured bars.",
+        "Note: HE = HumanEval (SGLang) / Code (seppia); M500 = MATH-500 (SGLang) / Math (seppia); Zero unmeasured bars.",
         fontsize=7.6, color="#555555",
     )
     plt.subplots_adjust(left=0.052, right=0.985, top=0.86, bottom=0.255, wspace=0.21)
