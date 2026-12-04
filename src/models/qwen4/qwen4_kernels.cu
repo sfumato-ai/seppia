@@ -157,7 +157,8 @@ broadcast_hc_init_kernel(const __nv_bfloat16* __restrict__ embed,
 
 __global__ void __launch_bounds__(k_threads)
 grouped_rms_norm_bf16_vec8_kernel(const Bf16x8* x, const float4* __restrict__ w,
-                                  Bf16x8* out, int groups, int group_dim, float eps) {
+                                  Bf16x8* out, int groups, int group_dim, float eps,
+                                  int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
     __shared__ float smem[k_threads >> 5];
     const int tg = static_cast<int>(blockIdx.x);
     const int g = tg % groups;
@@ -202,6 +203,12 @@ grouped_rms_norm_bf16_vec8_kernel(const Bf16x8* x, const float4* __restrict__ w,
         yv.p3 = __floats2bfloat162_rn(__low2float(xv.p3) * inv_rms * w1.z,
                                       __high2float(xv.p3) * inv_rms * w1.w);
         out[row_off] = yv;
+        if (q8_qs != nullptr) {
+            const std::size_t blk =
+                static_cast<std::size_t>(tg) * static_cast<std::size_t>(n_vec >> 2) +
+                static_cast<std::size_t>(tid >> 2);
+            emit_q8_1_lane4(yv, q8_qs + blk * 8, q8_ds + blk, tid & 3);
+        }
     }
 }
 
@@ -715,7 +722,7 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
                              const float* __restrict__ conv_w, const float* state_in,
                              float* state_out, __nv_bfloat16* __restrict__ hc_state,
                              int tokens, int channels, float* __restrict__ state_snapshots,
-                             int commit_tokens) {
+                             int commit_tokens, int eff_snap) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (c >= channels) return;
 
@@ -766,7 +773,7 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
         s7 = s8;
         s8 = xt;
 
-        if (state_snapshots != nullptr) {
+        if (state_snapshots != nullptr && t < eff_snap) {
             float* snap = state_snapshots + static_cast<std::size_t>(t) * 9 * C;
             snap[0 * C + c] = s0;
             snap[1 * C + c] = s1;
@@ -837,11 +844,84 @@ select_row_bf16_kernel(const __nv_bfloat16* __restrict__ src, int row_idx, int c
     dst[idx] = src[static_cast<std::size_t>(row_idx) * cols + idx];
 }
 
+struct alignas(16) Half8 {
+    __half2 p0;
+    __half2 p1;
+    __half2 p2;
+    __half2 p3;
+};
+static_assert(sizeof(Half8) == 16 && alignof(Half8) == 16);
+
+template <class SrcT>
+__device__ __forceinline__ float rollback_to_f32(SrcT v) {
+    if constexpr (std::is_same_v<SrcT, __half>) return __half2float(v);
+    else return v;
+}
+
+template <class SrcT>
+__device__ __forceinline__ void rollback_copy_tile(const void* snap_base, std::size_t snap_off,
+                                                   float* dst, std::size_t rem, int tid) {
+    const auto* const src = reinterpret_cast<const SrcT*>(snap_base) + snap_off;
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
+    constexpr int k_iters = k_rollback_cta_elems / (k_threads * 8);
+    if (aligned) {
+#pragma unroll
+        for (int k = 0; k < k_iters; ++k) {
+            const std::size_t idx =
+                static_cast<std::size_t>(k) * (k_threads * 8) + static_cast<std::size_t>(tid) * 8;
+            if (idx + 8 <= rem) {
+                if constexpr (std::is_same_v<SrcT, __half>) {
+                    const Half8 hv = *reinterpret_cast<const Half8*>(src + idx);
+                    const float2 f0 = __half22float2(hv.p0);
+                    const float2 f1 = __half22float2(hv.p1);
+                    const float2 f2 = __half22float2(hv.p2);
+                    const float2 f3 = __half22float2(hv.p3);
+                    *reinterpret_cast<float4*>(dst + idx) = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    *reinterpret_cast<float4*>(dst + idx + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
+                } else {
+                    const float4 v0 = *reinterpret_cast<const float4*>(src + idx);
+                    const float4 v1 = *reinterpret_cast<const float4*>(src + idx + 4);
+                    *reinterpret_cast<float4*>(dst + idx) = v0;
+                    *reinterpret_cast<float4*>(dst + idx + 4) = v1;
+                }
+            } else {
+                for (std::size_t j = 0; j < 8 && idx + j < rem; ++j) dst[idx + j] = rollback_to_f32(src[idx + j]);
+            }
+        }
+    } else {
+        for (std::size_t idx = tid; idx < k_rollback_cta_elems && idx < rem; idx += k_threads) {
+            dst[idx] = rollback_to_f32(src[idx]);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(k_threads)
-copy_f32_device_kernel(const float* __restrict__ src, float* __restrict__ dst, std::size_t elems) {
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    if (idx >= elems) return;
-    dst[idx] = src[idx];
+rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, int num_regions,
+                                  int accepted_idx) {
+    __shared__ RollbackRegion sm_reg;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
+        int lo = 0;
+        int hi = num_regions - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (bx < regions[mid].cta_end) hi = mid;
+            else lo = mid + 1;
+        }
+        sm_reg = regions[lo];
+    }
+    __syncthreads();
+
+    const std::size_t base =
+        (static_cast<std::size_t>(blockIdx.x) - sm_reg.cta_begin) * k_rollback_cta_elems;
+    if (base >= sm_reg.elems) return;
+    const std::size_t rem = sm_reg.elems - base;
+    const std::size_t snap_off = static_cast<std::size_t>(accepted_idx) * sm_reg.elems + base;
+    float* const dst = sm_reg.dst + base;
+    if (sm_reg.is_f16) rollback_copy_tile<__half>(sm_reg.snap_base, snap_off, dst, rem, tid);
+    else rollback_copy_tile<float>(sm_reg.snap_base, snap_off, dst, rem, tid);
 }
 
 template <int k_n_threads>
@@ -1049,7 +1129,7 @@ gdn_conv1d_decode_strided_kernel(const __nv_bfloat16* __restrict__ x, int x_row_
                                  const float* __restrict__ weight, const float* state_in,
                                  float* state_out, __nv_bfloat16* __restrict__ out,
                                  float* __restrict__ state_snapshots, int tokens, int channels,
-                                 int eff_commit) {
+                                 int eff_commit, int eff_snap) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (c >= channels) return;
 
@@ -1081,7 +1161,7 @@ gdn_conv1d_decode_strided_kernel(const __nv_bfloat16* __restrict__ x, int x_row_
         for (int j = 0; j < k_conv - 2; ++j) hist[j] = hist[j + 1];
         hist[k_conv - 2] = xt;
 
-        if (state_snapshots) {
+        if (state_snapshots && t < eff_snap) {
             const std::size_t snap_base =
                 static_cast<std::size_t>(t) * (k_conv - 1) * channels + c;
 #pragma unroll
@@ -1175,12 +1255,12 @@ template <int k_conv>
 void launch_gdn_conv1d_strided_k(const __nv_bfloat16* x, int x_row_stride, const float* weight,
                                  const float* state_in, float* state_out, __nv_bfloat16* out,
                                  int tokens, int channels, cudaStream_t stream,
-                                 float* state_snapshots, int eff_commit) {
+                                 float* state_snapshots, int eff_commit, int eff_snap) {
     const int grid_c = math::ceil_div(channels, k_threads);
     if (tokens <= k_gdn_decode_max_tokens || state_snapshots != nullptr || out == nullptr) {
         gdn_conv1d_decode_strided_kernel<k_conv><<<grid_c, k_threads, 0, stream>>>(
             x, x_row_stride, weight, state_in, state_out, out, state_snapshots, tokens, channels,
-            eff_commit);
+            eff_commit, eff_snap);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1399,20 +1479,24 @@ void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
-                           int groups, int group_dim, float eps, cudaStream_t stream) {
-    if (tokens <= 0) return;
+bool grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
+                           int groups, int group_dim, float eps, cudaStream_t stream,
+                           int32_t* q8_qs, float* q8_ds) {
+    if (tokens <= 0) return false;
     const unsigned grid = static_cast<unsigned>(tokens * groups);
     if (group_dim > 0 && group_dim <= 8 * k_threads && (group_dim & 7) == 0 &&
         is_aligned_16(x) && is_aligned_16(w) && is_aligned_16(out)) {
+        const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && ((group_dim & 31) == 0);
         grouped_rms_norm_bf16_vec8_kernel<<<grid, k_threads, 0, stream>>>(
             reinterpret_cast<const Bf16x8*>(x), reinterpret_cast<const float4*>(w),
-            reinterpret_cast<Bf16x8*>(out), groups, group_dim, eps);
-    } else {
-        grouped_rms_norm_bf16_kernel<<<grid, k_threads, 0, stream>>>(x, w, out, groups, group_dim,
-                                                                     eps);
+            reinterpret_cast<Bf16x8*>(out), groups, group_dim, eps,
+            emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return emit_q8;
     }
+    grouped_rms_norm_bf16_kernel<<<grid, k_threads, 0, stream>>>(x, w, out, groups, group_dim, eps);
     CUDA_CHECK(cudaGetLastError());
+    return false;
 }
 
 bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
@@ -1599,14 +1683,16 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
                                  const float* conv_w, const float* state_in, float* state_out,
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,
                                  int dilation, cudaStream_t stream, float* state_snapshots,
-                                 int commit_tokens) {
+                                 int commit_tokens, int snap_tokens) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(conv_k == 4 && dilation == 3,
                  "qwen4: ple_dilated_conv1d_silu_add requires conv_k=4, dilation=3");
+    SEPPIA_CHECK(snap_tokens <= tokens, "qwen4: ple_dilated_conv1d_silu_add snap_tokens > tokens");
+    const int eff_snap = snap_tokens < 0 ? tokens : snap_tokens;
     const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
     ple_dilated_conv_k4d3_kernel<<<grid, k_threads, 0, stream>>>(
         x_norm, gated_val, conv_w, state_in, state_out, hc_state, tokens, channels, state_snapshots,
-        commit_tokens);
+        commit_tokens, eff_snap);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1637,10 +1723,12 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
     CUDA_CHECK(cudaGetLastError());
 }
 
-void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream_t stream) {
-    if (elems == 0) return;
-    const unsigned grid = static_cast<unsigned>(math::ceil_div(elems, std::size_t{k_threads}));
-    copy_f32_device_kernel<<<grid, k_threads, 0, stream>>>(src, dst, elems);
+void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
+                                int accepted_idx, cudaStream_t stream) {
+    if (num_regions <= 0 || total_ctas <= 0) return;
+    SEPPIA_CHECK(dev_regions != nullptr, "qwen4::rollback_recurrent_batched: null dev_regions");
+    rollback_recurrent_batched_kernel<<<static_cast<unsigned>(total_ctas), k_threads, 0, stream>>>(
+        dev_regions, num_regions, accepted_idx);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1853,24 +1941,29 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
 void gdn_conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* weight,
                              const float* state_in, float* state_out, __nv_bfloat16* out,
                              int tokens, int channels, int conv_k, cudaStream_t stream,
-                             float* state_snapshots, int commit_tokens) {
+                             float* state_snapshots, int commit_tokens, int snap_tokens) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(x != nullptr && weight != nullptr && channels > 0 && x_row_stride >= channels &&
-                     conv_k >= 2 && conv_k <= 4 && commit_tokens <= tokens,
+                     conv_k >= 2 && conv_k <= 4 && commit_tokens <= tokens &&
+                     snap_tokens <= tokens,
                  "qwen4::gdn_conv1d_silu_strided: invalid arguments");
     const int eff_commit = commit_tokens < 0 ? tokens : commit_tokens;
+    const int eff_snap = snap_tokens < 0 ? tokens : snap_tokens;
     switch (conv_k) {
         case 2:
             launch_gdn_conv1d_strided_k<2>(x, x_row_stride, weight, state_in, state_out, out,
-                                           tokens, channels, stream, state_snapshots, eff_commit);
+                                           tokens, channels, stream, state_snapshots, eff_commit,
+                                           eff_snap);
             break;
         case 3:
             launch_gdn_conv1d_strided_k<3>(x, x_row_stride, weight, state_in, state_out, out,
-                                           tokens, channels, stream, state_snapshots, eff_commit);
+                                           tokens, channels, stream, state_snapshots, eff_commit,
+                                           eff_snap);
             break;
         case 4:
             launch_gdn_conv1d_strided_k<4>(x, x_row_stride, weight, state_in, state_out, out,
-                                           tokens, channels, stream, state_snapshots, eff_commit);
+                                           tokens, channels, stream, state_snapshots, eff_commit,
+                                           eff_snap);
             break;
     }
 }

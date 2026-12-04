@@ -81,25 +81,11 @@ const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
 }
 
 void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
-    SEPPIA_CHECK(accepted_idx >= 0 && accepted_idx < k_max_decode_m,
+    SEPPIA_CHECK(accepted_idx >= 0 && accepted_idx < k_max_decode_m - 1,
                  "qwen4: invalid rollback snapshot index");
-    const std::size_t conv_elems = gdn_conv_layer_elems(model_);
-    const std::size_t rec_elems = gdn_rec_layer_elems(model_);
-    for (int g = 0; g < state_->num_gdn; ++g) {
-        const auto gi = static_cast<std::size_t>(g);
-        const float* conv_src =
-            state_->gdn_conv_snap[gi] + static_cast<std::size_t>(accepted_idx) * conv_elems;
-        const float* rec_src =
-            state_->gdn_rec_snap[gi] + static_cast<std::size_t>(accepted_idx) * rec_elems;
-        kernels_q4::copy_f32_device(conv_src, state_->gdn_conv[gi], conv_elems, stream_.get());
-        kernels_q4::copy_f32_device(rec_src, state_->gdn_rec[gi], rec_elems, stream_.get());
-    }
-    if (state_->has_ple && state_->ple_conv_snap != nullptr) {
-        const std::size_t ple_elems = ple_conv_state_elems(model_);
-        const float* ple_src =
-            state_->ple_conv_snap + static_cast<std::size_t>(accepted_idx) * ple_elems;
-        kernels_q4::copy_f32_device(ple_src, state_->ple_conv, ple_elems, stream_.get());
-    }
+    kernels_q4::rollback_recurrent_batched(state_->dev_rollback_regions,
+                                           state_->rollback_regions_count,
+                                           state_->rollback_total_ctas, accepted_idx, stream_.get());
 }
 
 SpecStats Qwen4Runtime::run_plain_decode(

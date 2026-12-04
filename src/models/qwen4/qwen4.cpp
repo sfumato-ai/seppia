@@ -238,10 +238,14 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
     const bool spec_enabled = (drafter_ != nullptr);
     if (spec_enabled) {
+        constexpr int k_rec_snap_slots = k_max_decode_m - 1;
+        const std::size_t conv_elems = gdn_conv_layer_elems(model_);
+        const std::size_t rec_elems = gdn_rec_layer_elems(model_);
         const std::size_t conv_b =
-            static_cast<std::size_t>(k_max_decode_m) * gdn_conv_layer_elems(model_) * sizeof(float);
+            static_cast<std::size_t>(k_max_decode_m) * conv_elems * sizeof(float);
         const std::size_t rec_b =
-            static_cast<std::size_t>(k_max_decode_m) * gdn_rec_layer_elems(model_) * sizeof(float);
+            static_cast<std::size_t>(k_rec_snap_slots) * rec_elems * sizeof(__half);
+        const int num_regions = 2 * state_->num_gdn + (state_->has_ple ? 1 : 0);
         ArenaPack b;
         std::vector<std::size_t> cs_off(static_cast<std::size_t>(state_->num_gdn));
         std::vector<std::size_t> rs_off(static_cast<std::size_t>(state_->num_gdn));
@@ -255,6 +259,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                            static_cast<std::size_t>(k_max_decode_m) * ple_conv_state_bytes(model_),
                            k_align);
         }
+        const std::size_t rb_off = b.add(
+            "rollback_regions",
+            static_cast<std::size_t>(num_regions) * sizeof(kernels_q4::RollbackRegion), k_align);
         const std::size_t pl = b.finish();
         state_->snap_arena.resize(pl);
         state_->gdn_conv_snap.resize(static_cast<std::size_t>(state_->num_gdn));
@@ -263,10 +270,41 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             state_->gdn_conv_snap[static_cast<std::size_t>(g)] =
                 reinterpret_cast<float*>(state_->snap_arena.at(cs_off[static_cast<std::size_t>(g)]));
             state_->gdn_rec_snap[static_cast<std::size_t>(g)] =
-                reinterpret_cast<float*>(state_->snap_arena.at(rs_off[static_cast<std::size_t>(g)]));
+                reinterpret_cast<__half*>(state_->snap_arena.at(rs_off[static_cast<std::size_t>(g)]));
         }
         if (state_->has_ple) {
             state_->ple_conv_snap = reinterpret_cast<float*>(state_->snap_arena.at(ps_off));
+        }
+
+        std::vector<kernels_q4::RollbackRegion> regions;
+        regions.reserve(static_cast<std::size_t>(num_regions));
+        uint32_t cta_cursor = 0;
+        auto push_region = [&](const void* snap, float* dst, std::size_t elems, bool is_f16) {
+            const uint32_t ctas = static_cast<uint32_t>(
+                math::ceil_div(elems, std::size_t{kernels_q4::k_rollback_cta_elems}));
+            regions.push_back(kernels_q4::RollbackRegion{
+                snap, dst, elems, cta_cursor, cta_cursor + ctas, is_f16});
+            cta_cursor += ctas;
+        };
+        for (int g = 0; g < state_->num_gdn; ++g) {
+            const auto gi = static_cast<std::size_t>(g);
+            push_region(state_->gdn_conv_snap[gi], state_->gdn_conv[gi], conv_elems, false);
+            push_region(state_->gdn_rec_snap[gi], state_->gdn_rec[gi], rec_elems, true);
+        }
+        if (state_->has_ple && state_->ple_conv_snap != nullptr) {
+            push_region(state_->ple_conv_snap, state_->ple_conv, ple_conv_state_elems(model_),
+                        false);
+        }
+        state_->dev_rollback_regions =
+            reinterpret_cast<kernels_q4::RollbackRegion*>(state_->snap_arena.at(rb_off));
+        state_->rollback_regions_count = static_cast<int>(regions.size());
+        state_->rollback_total_ctas = static_cast<int>(cta_cursor);
+        if (!regions.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->dev_rollback_regions, regions.data(),
+                regions.size() * sizeof(kernels_q4::RollbackRegion), cudaMemcpyHostToDevice,
+                stream_.get()));
+            cuda::sync_setup(stream_.get());
         }
     }
 

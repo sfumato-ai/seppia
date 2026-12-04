@@ -3,6 +3,7 @@
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>
@@ -321,6 +322,35 @@ bool test_gates_and_recurrent(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map) 
     const DeltaRef ref_c3 = delta_rule_ref(s, qkv_f32, s.qkv_dim(), 0, s.key_dim(), 2 * s.key_dim(),
                                            g_f32, beta_f32, &s0, k_commit);
     ok &= OracleCheck{"recurrent_fused M=8 commit=3 state", 1e-4, 1e-4, 1.0}(h_s_commit, ref_c3.state);
+
+    std::vector<uint16_t> h_snap16_init(static_cast<std::size_t>(k_tokens) * st_elems, 0x7C00u);
+    DeviceArray<uint16_t> d_snaps16(h_snap16_init);
+    DeviceArray<float> d_s_batch16(s0);
+    DeviceArray<float> d_out_batch16(static_cast<std::size_t>(k_tokens) * s.value_dim());
+    gdn::recurrent_step_fused_snap16(
+        s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(),
+        reinterpret_cast<const __nv_bfloat16*>(d_a.get()),
+        reinterpret_cast<const __nv_bfloat16*>(d_b.get()), d_a_log.get(), d_dt.get(), false,
+        d_s_batch16.get(), d_s_batch16.get(), d_out_batch16.get(), k_tokens, ctx.stream.get(),
+        reinterpret_cast<__half*>(d_snaps16.get()), -1, k_tokens - 1);
+    ctx.sync();
+    const std::vector<uint16_t> h_snap16 = d_snaps16.download();
+    std::vector<float> h_snap16_c3(st_elems);
+    for (std::size_t i = 0; i < st_elems; ++i) {
+        __half_raw raw{};
+        raw.x = h_snap16[(k_commit - 1) * st_elems + i];
+        h_snap16_c3[i] = __half2float(__half(raw));
+    }
+    ok &= OracleCheck{"recurrent_fused_snap16 commit=3 snap", 2e-3, 1e-3, 1.0}(h_snap16_c3,
+                                                                               ref_c3.state);
+    bool skipped_last = true;
+    for (std::size_t i = 0; i < st_elems; ++i) {
+        if (h_snap16[(k_tokens - 1) * st_elems + i] != 0x7C00u) {
+            skipped_last = false;
+            break;
+        }
+    }
+    SEPPIA_TEST_CHECK(skipped_last);
     return ok;
 }
 

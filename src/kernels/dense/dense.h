@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::dense {
 
@@ -65,22 +66,63 @@ constexpr bool q8_1_needs_sum(weights::DenseFormat fmt) noexcept {
     return fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k;
 }
 
-Q8Scratch q8_1_scratch();
+struct SiluQ8Spec {
+    int silu_rows = 0;
+    int tail_rows = 0;
+    float pre_scale = 1.0f;
+    float tail_scale = 2.0f;
+    int q8_in_slot = 0;
+    int q8_out_slot = 1;
+};
+static_assert(std::is_trivially_copyable_v<SiluQ8Spec>);
+static_assert(!std::is_polymorphic_v<SiluQ8Spec>);
+
+Q8Scratch q8_1_scratch(int slot = 0);
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept;
 
-void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream);
+void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream,
+                  int slot = 0);
 
 void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
-                        Stream stream);
+                        Stream stream, int q8_slot = 0);
+
+bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept;
+
+void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                  const SiluQ8Spec& spec, bool x_q8_ready, void* silu_bf16_out, float* tail_out,
+                  const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+struct GatedMixSpec {
+    int groups = 0;
+    int group_dim = 0;
+    int q8_in_slot = 1;
+    int q8_out_slot = 0;
+    bool emit_q8 = false;
+    void* tap_out = nullptr;
+    std::size_t tap_row_elems = 0;
+    std::size_t tap_col_offset = 0;
+};
+static_assert(std::is_trivially_copyable_v<GatedMixSpec>);
+static_assert(!std::is_polymorphic_v<GatedMixSpec>);
+
+bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_dim) noexcept;
+
+void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
+                    const weights::Dense& w, const GatedMixSpec& spec, bool x_q8_ready,
+                    void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
+                    Stream stream);
 
 bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                           int m) noexcept;
 
-void gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w_gate,
+bool can_gemv_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up, int m) noexcept;
+
+bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w_gate,
                                const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
-                               const gpu::Paths& paths, Stream stream);
+                               const gpu::Paths& paths, Stream stream, int q8_in_slot = 0,
+                               int q8_out_slot = -1);
 
 constexpr int gemv_topk_blocks(int valid_rows) noexcept {
     if (valid_rows <= 0) return 0;

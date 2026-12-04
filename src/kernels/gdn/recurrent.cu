@@ -40,8 +40,23 @@ struct VecTraits<128> {
         return *reinterpret_cast<const float4*>(p);
     }
 
+    struct alignas(8) Half4 {
+        __half2 a;
+        __half2 b;
+    };
+
     __device__ __forceinline__ static void store_f32(float* p, Vec v) {
         *reinterpret_cast<float4*>(p) = v;
+    }
+
+    template <class SnapT>
+    __device__ __forceinline__ static void store_snap(SnapT* p, Vec v) {
+        if constexpr (std::is_same_v<SnapT, __half>) {
+            *reinterpret_cast<Half4*>(p) = Half4{__float22half2_rn(make_float2(v.x, v.y)),
+                                                 __float22half2_rn(make_float2(v.z, v.w))};
+        } else {
+            store_f32(p, v);
+        }
     }
 
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
@@ -75,6 +90,15 @@ struct VecTraits<64> {
         *reinterpret_cast<float2*>(p) = v;
     }
 
+    template <class SnapT>
+    __device__ __forceinline__ static void store_snap(SnapT* p, Vec v) {
+        if constexpr (std::is_same_v<SnapT, __half>) {
+            *reinterpret_cast<__half2*>(p) = __float22half2_rn(v);
+        } else {
+            store_f32(p, v);
+        }
+    }
+
     __device__ __forceinline__ static Vec load_bf16(const __nv_bfloat16* p) {
         const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
         return make_float2(bf16_lo_to_f32(u), bf16_hi_to_f32(u));
@@ -93,7 +117,7 @@ struct VecTraits<64> {
     }
 };
 
-template <int k_head_dim, class OutT, bool k_tiled_heads, bool k_fused_gates>
+template <int k_head_dim, class OutT, class SnapT, bool k_tiled_heads, bool k_fused_gates>
 __global__ void __launch_bounds__(k_threads, 4)
 recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
                       const __nv_bfloat16* __restrict__ v, int q_stride, int k_stride, int v_stride,
@@ -101,8 +125,9 @@ recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* 
                       const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
                       const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                       bool a_is_neg_exp, const float* state_in, float* state_out,
-                      float* __restrict__ state_snapshots, OutT* __restrict__ out, int k_heads,
-                      int v_heads, int v_per_k, int tokens, float eps, int eff_commit) {
+                      SnapT* __restrict__ state_snapshots, OutT* __restrict__ out, int k_heads,
+                      int v_heads, int v_per_k, int tokens, float eps, int eff_commit,
+                      int eff_snap) {
     using V = VecTraits<k_head_dim>;
     using Vec = typename V::Vec;
     constexpr int k_elems = V::k_elems;
@@ -177,10 +202,10 @@ recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* 
             detail::store_out<OutT>(out + out_off, o_val);
         }
 
-        if (state_snapshots) {
-            V::store_f32(state_snapshots + static_cast<std::size_t>(t) * state_layer_stride +
-                             state_off,
-                         s);
+        if (state_snapshots && t < eff_snap) {
+            V::store_snap(state_snapshots + static_cast<std::size_t>(t) * state_layer_stride +
+                              state_off,
+                          s);
         }
         if (t + 1 == eff_commit && state_out) {
             V::store_f32(state_out + state_off, s);
@@ -189,32 +214,37 @@ recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* 
     }
 }
 
-template <int k_head_dim, class OutT, bool k_tiled_heads, bool k_fused_gates>
+template <int k_head_dim, class OutT, class SnapT, bool k_tiled_heads, bool k_fused_gates>
 void dispatch_recurrent_kernel(dim3 grid, const Shape& shape, const __nv_bfloat16* q,
                                const __nv_bfloat16* k, const __nv_bfloat16* v, int q_stride,
                                int k_stride, int v_stride, const float* g, const float* beta,
                                const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                                const float* dt_bias, bool a_is_neg_exp, const float* state_in,
-                               float* state_out, float* state_snapshots, OutT* out, int tokens,
-                               int eff_commit, cudaStream_t stream) {
-    recurrent_step_kernel<k_head_dim, OutT, k_tiled_heads, k_fused_gates>
+                               float* state_out, SnapT* state_snapshots, OutT* out, int tokens,
+                               int eff_commit, int eff_snap, cudaStream_t stream) {
+    recurrent_step_kernel<k_head_dim, OutT, SnapT, k_tiled_heads, k_fused_gates>
         <<<grid, k_threads, 0, stream>>>(q, k, v, q_stride, k_stride, v_stride, g, beta, a, b,
                                          a_log, dt_bias, a_is_neg_exp, state_in, state_out,
                                          state_snapshots, out, shape.k_heads, shape.v_heads,
-                                         shape.v_per_k(), tokens, shape.rms_eps, eff_commit);
+                                         shape.v_per_k(), tokens, shape.rms_eps, eff_commit,
+                                         eff_snap);
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class OutT, bool k_fused_gates>
+template <class OutT, class SnapT, bool k_fused_gates>
 void launch_recurrent(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
                       const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                       const float* g, const float* beta, const __nv_bfloat16* a,
                       const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
                       bool a_is_neg_exp, const float* state_in, float* state_out, OutT* out,
-                      int tokens, cudaStream_t stream, float* state_snapshots, int commit_tokens) {
+                      int tokens, cudaStream_t stream, SnapT* state_snapshots, int commit_tokens,
+                      int snap_tokens) {
     detail::validate_delta_shape(shape, q, k, v, q_stride, k_stride, v_stride, out, tokens);
     if (commit_tokens > tokens) {
         throw std::invalid_argument("gdn::recurrent_step: commit_tokens exceeds tokens");
+    }
+    if (snap_tokens > tokens) {
+        throw std::invalid_argument("gdn::recurrent_step: snap_tokens exceeds tokens");
     }
     if (tokens == 0) return;
     if constexpr (k_fused_gates) {
@@ -228,33 +258,34 @@ void launch_recurrent(const Shape& shape, const __nv_bfloat16* q, const __nv_bfl
     }
 
     const int eff_commit = commit_tokens < 0 ? tokens : commit_tokens;
+    const int eff_snap = snap_tokens < 0 ? tokens : snap_tokens;
     const dim3 grid(static_cast<unsigned>(shape.v_heads),
                     static_cast<unsigned>(shape.head_dim / k_warps));
     const bool tiled = (shape.head_map == HeadMap::tiled);
 
     if (shape.head_dim == 128) {
         if (tiled) {
-            dispatch_recurrent_kernel<128, OutT, true, k_fused_gates>(
+            dispatch_recurrent_kernel<128, OutT, SnapT, true, k_fused_gates>(
                 grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
                 a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                stream);
+                eff_snap, stream);
         } else {
-            dispatch_recurrent_kernel<128, OutT, false, k_fused_gates>(
+            dispatch_recurrent_kernel<128, OutT, SnapT, false, k_fused_gates>(
                 grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
                 a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                stream);
+                eff_snap, stream);
         }
     } else {
         if (tiled) {
-            dispatch_recurrent_kernel<64, OutT, true, k_fused_gates>(
+            dispatch_recurrent_kernel<64, OutT, SnapT, true, k_fused_gates>(
                 grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
                 a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                stream);
+                eff_snap, stream);
         } else {
-            dispatch_recurrent_kernel<64, OutT, false, k_fused_gates>(
+            dispatch_recurrent_kernel<64, OutT, SnapT, false, k_fused_gates>(
                 grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
                 a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                stream);
+                eff_snap, stream);
         }
     }
 }
@@ -283,21 +314,44 @@ void recurrent_step(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
                     const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                     const float* g, const float* beta, const float* state_in, float* state_out,
                     float* out, int tokens, cudaStream_t stream, float* state_snapshots,
-                    int commit_tokens) {
-    launch_recurrent<float, false>(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, nullptr,
-                                   nullptr, nullptr, nullptr, false, state_in, state_out, out,
-                                   tokens, stream, state_snapshots, commit_tokens);
+                    int commit_tokens, int snap_tokens) {
+    launch_recurrent<float, float, false>(shape, q, k, v, q_stride, k_stride, v_stride, g, beta,
+                                          nullptr, nullptr, nullptr, nullptr, false, state_in,
+                                          state_out, out, tokens, stream, state_snapshots,
+                                          commit_tokens, snap_tokens);
 }
 
 void recurrent_step(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
                     const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                     const float* g, const float* beta, const float* state_in, float* state_out,
                     __nv_bfloat16* out, int tokens, cudaStream_t stream, float* state_snapshots,
-                    int commit_tokens) {
-    launch_recurrent<__nv_bfloat16, false>(shape, q, k, v, q_stride, k_stride, v_stride, g, beta,
+                    int commit_tokens, int snap_tokens) {
+    launch_recurrent<__nv_bfloat16, float, false>(shape, q, k, v, q_stride, k_stride, v_stride, g,
+                                                  beta, nullptr, nullptr, nullptr, nullptr, false,
+                                                  state_in, state_out, out, tokens, stream,
+                                                  state_snapshots, commit_tokens, snap_tokens);
+}
+
+void recurrent_step_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                           const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                           const float* g, const float* beta, const float* state_in,
+                           float* state_out, float* out, int tokens, cudaStream_t stream,
+                           __half* state_snapshots, int commit_tokens, int snap_tokens) {
+    launch_recurrent<float, __half, false>(shape, q, k, v, q_stride, k_stride, v_stride, g, beta,
                                            nullptr, nullptr, nullptr, nullptr, false, state_in,
                                            state_out, out, tokens, stream, state_snapshots,
-                                           commit_tokens);
+                                           commit_tokens, snap_tokens);
+}
+
+void recurrent_step_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                           const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                           const float* g, const float* beta, const float* state_in,
+                           float* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream,
+                           __half* state_snapshots, int commit_tokens, int snap_tokens) {
+    launch_recurrent<__nv_bfloat16, __half, false>(shape, q, k, v, q_stride, k_stride, v_stride, g,
+                                                   beta, nullptr, nullptr, nullptr, nullptr, false,
+                                                   state_in, state_out, out, tokens, stream,
+                                                   state_snapshots, commit_tokens, snap_tokens);
 }
 
 void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
@@ -305,10 +359,11 @@ void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv
                           const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                           const float* dt_bias, bool a_is_neg_exp, const float* state_in,
                           float* state_out, float* out, int tokens, cudaStream_t stream,
-                          float* state_snapshots, int commit_tokens) {
-    launch_recurrent<float, true>(shape, q, k, v, q_stride, k_stride, v_stride, nullptr, nullptr, a,
-                                  b, a_log, dt_bias, a_is_neg_exp, state_in, state_out, out, tokens,
-                                  stream, state_snapshots, commit_tokens);
+                          float* state_snapshots, int commit_tokens, int snap_tokens) {
+    launch_recurrent<float, float, true>(shape, q, k, v, q_stride, k_stride, v_stride, nullptr,
+                                         nullptr, a, b, a_log, dt_bias, a_is_neg_exp, state_in,
+                                         state_out, out, tokens, stream, state_snapshots,
+                                         commit_tokens, snap_tokens);
 }
 
 void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
@@ -316,11 +371,37 @@ void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv
                           const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                           const float* dt_bias, bool a_is_neg_exp, const float* state_in,
                           float* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream,
-                          float* state_snapshots, int commit_tokens) {
-    launch_recurrent<__nv_bfloat16, true>(shape, q, k, v, q_stride, k_stride, v_stride, nullptr,
+                          float* state_snapshots, int commit_tokens, int snap_tokens) {
+    launch_recurrent<__nv_bfloat16, float, true>(shape, q, k, v, q_stride, k_stride, v_stride,
+                                                 nullptr, nullptr, a, b, a_log, dt_bias,
+                                                 a_is_neg_exp, state_in, state_out, out, tokens,
+                                                 stream, state_snapshots, commit_tokens,
+                                                 snap_tokens);
+}
+
+void recurrent_step_fused_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                                 const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                                 const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
+                                 const float* dt_bias, bool a_is_neg_exp, const float* state_in,
+                                 float* state_out, float* out, int tokens, cudaStream_t stream,
+                                 __half* state_snapshots, int commit_tokens, int snap_tokens) {
+    launch_recurrent<float, __half, true>(shape, q, k, v, q_stride, k_stride, v_stride, nullptr,
                                           nullptr, a, b, a_log, dt_bias, a_is_neg_exp, state_in,
                                           state_out, out, tokens, stream, state_snapshots,
-                                          commit_tokens);
+                                          commit_tokens, snap_tokens);
+}
+
+void recurrent_step_fused_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                                 const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                                 const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
+                                 const float* dt_bias, bool a_is_neg_exp, const float* state_in,
+                                 float* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream,
+                                 __half* state_snapshots, int commit_tokens, int snap_tokens) {
+    launch_recurrent<__nv_bfloat16, __half, true>(shape, q, k, v, q_stride, k_stride, v_stride,
+                                                  nullptr, nullptr, a, b, a_log, dt_bias,
+                                                  a_is_neg_exp, state_in, state_out, out, tokens,
+                                                  stream, state_snapshots, commit_tokens,
+                                                  snap_tokens);
 }
 
 }  // namespace seppia::kernels::gdn

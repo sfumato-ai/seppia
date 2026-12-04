@@ -707,9 +707,8 @@ __device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t v, int shift) {
 }  // namespace detail
 
 template <bool NeedsSum>
-__device__ __forceinline__ void quantize_x32_warp(const __nv_bfloat16* x_ptr, int32_t* dst_qs,
-                                                  float& dst_d, float* dst_s, int lane) {
-    const float xf = detail::load_x_bf16_f32(x_ptr + lane);
+__device__ __forceinline__ void quantize_f32_warp32(float xf, int32_t* dst_qs, float& dst_d,
+                                                    float* dst_s, int lane) {
     const float amax = warp_reduce_max(fabsf(xf));
     const float d = amax * (1.0f / 127.0f);
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -728,6 +727,13 @@ __device__ __forceinline__ void quantize_x32_warp(const __nv_bfloat16* x_ptr, in
         (void)dst_s;
     }
     if (lane == 0) dst_d = d;
+}
+
+template <bool NeedsSum>
+__device__ __forceinline__ void quantize_x32_warp(const __nv_bfloat16* x_ptr, int32_t* dst_qs,
+                                                  float& dst_d, float* dst_s, int lane) {
+    quantize_f32_warp32<NeedsSum>(detail::load_x_bf16_f32(x_ptr + lane), dst_qs, dst_d, dst_s,
+                                  lane);
 }
 
 template <l2::Evict Evict>

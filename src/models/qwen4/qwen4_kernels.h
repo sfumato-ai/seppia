@@ -7,14 +7,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::models::qwen4::kernels_q4 {
 
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
                        int hc_count, cudaStream_t stream);
 
-void grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
-                           int groups, int group_dim, float eps, cudaStream_t stream);
+bool grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
+                           int groups, int group_dim, float eps, cudaStream_t stream,
+                           int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
 bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
                             __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
@@ -63,7 +65,8 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
 void gdn_conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* weight,
                              const float* state_in, float* state_out, __nv_bfloat16* out,
                              int tokens, int channels, int conv_k, cudaStream_t stream,
-                             float* state_snapshots = nullptr, int commit_tokens = -1);
+                             float* state_snapshots = nullptr, int commit_tokens = -1,
+                             int snap_tokens = -1);
 
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
                                const float* dt_bias, int tokens, int v_heads, float* g_out,
@@ -95,7 +98,8 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
                                  const float* conv_w, const float* state_in, float* state_out,
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,
                                  int dilation, cudaStream_t stream,
-                                 float* state_snapshots = nullptr, int commit_tokens = -1);
+                                 float* state_snapshots = nullptr, int commit_tokens = -1,
+                                 int snap_tokens = -1);
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream);
@@ -103,7 +107,21 @@ void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, 
 void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloat16* dst,
                      cudaStream_t stream);
 
-void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream_t stream);
+inline constexpr int k_rollback_cta_elems = 8192;
+
+struct RollbackRegion {
+    const void* snap_base = nullptr;
+    float* dst = nullptr;
+    std::size_t elems = 0;
+    uint32_t cta_begin = 0;
+    uint32_t cta_end = 0;
+    bool is_f16 = false;
+};
+static_assert(std::is_trivially_copyable_v<RollbackRegion>);
+static_assert(!std::is_polymorphic_v<RollbackRegion>);
+
+void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
+                                int accepted_idx, cudaStream_t stream);
 
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,

@@ -13,6 +13,7 @@
 #include "models/common/model.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/qwen4_kernels.h"
 #include "models/qwen4/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -25,6 +26,7 @@
 #include "seppia/weights_policy.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <array>
 #include <condition_variable>
@@ -171,8 +173,11 @@ struct State {
 
     cuda::Arena snap_arena;
     std::vector<float*> gdn_conv_snap;
-    std::vector<float*> gdn_rec_snap;
+    std::vector<__half*> gdn_rec_snap;
     float* ple_conv_snap = nullptr;
+    kernels_q4::RollbackRegion* dev_rollback_regions = nullptr;
+    int rollback_regions_count = 0;
+    int rollback_total_ctas = 0;
 
     cuda::Arena checkpoint_arena;
     void* ckpt_gdn = nullptr;
@@ -352,10 +357,10 @@ class Qwen4Runtime final : public ModelRuntime {
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                   nn::Tensor<const __nv_bfloat16> x,
                                   nn::Tensor<__nv_bfloat16> out, bool q8_ready,
-                                  const QuantAct* prefill_act = nullptr) const;
+                                  const QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(
         nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
-        const QuantAct* prefill_act = nullptr) const;
+        const QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
     const float* next_layer_norm_w(int layer_idx, int end_layer,
                                    bool fuse_head_norm) const noexcept;
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,

@@ -1126,6 +1126,168 @@ bool test_gemv_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int k) {
     return ok;
 }
 
+bool test_gemv_gated_mix(const GpuContext& ctx, Rng& rng, int m, int groups, int group_dim,
+                         int k, weights::DenseFormat fmt, bool with_tap, bool emit_q8,
+                         bool x_q8_ready) {
+    const int rows = groups * group_dim;
+    const DenseMat w = make_dense(rng, rows, k, fmt, 0.04);
+    const DenseMat w_next = make_dense(rng, 256, group_dim, weights::DenseFormat::q8_0, 0.04);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
+    const std::vector<float> xn = randn_bf16(rng, static_cast<std::size_t>(m) * rows, 0.5);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<uint16_t> dxn(to_bf16(xn));
+    DeviceArray<uint16_t> out(static_cast<std::size_t>(m) * group_dim);
+    const int num_taps = 4;
+    const int tap_slot = 2;
+    DeviceArray<uint16_t> dtaps(static_cast<std::size_t>(m) * num_taps * group_dim);
+    DeviceArray<uint16_t> next_got(static_cast<std::size_t>(m) * w_next.rows);
+
+    SEPPIA_TEST_CHECK(dense::can_gemv_gated_mix(w.desc(), m, groups, group_dim));
+    if (x_q8_ready) {
+        dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get(), 1);
+    }
+    dense::GatedMixSpec spec{};
+    spec.groups = groups;
+    spec.group_dim = group_dim;
+    spec.q8_in_slot = 1;
+    spec.q8_out_slot = 0;
+    spec.emit_q8 = emit_q8;
+    if (with_tap) {
+        spec.tap_out = dtaps.get();
+        spec.tap_row_elems = static_cast<std::size_t>(num_taps) * group_dim;
+        spec.tap_col_offset = static_cast<std::size_t>(tap_slot) * group_dim;
+    }
+    dense::gemv_gated_mix(dx.get(), dxn.get(), m, k, w.desc(), spec, x_q8_ready, out.get(),
+                          ctx.facts, ctx.paths, ctx.stream.get());
+    if (emit_q8) {
+        dense::gemv_bf16_prepared(out.get(), m, group_dim, w_next.desc(), next_got.get(), ctx.facts,
+                                  ctx.paths, ctx.stream.get(), 0);
+    }
+    ctx.sync();
+
+    DeviceArray<uint16_t> gate_bf16(static_cast<std::size_t>(m) * rows);
+    dense::gemv_bf16(dx.get(), m, k, w.desc(), gate_bf16.get(), ctx.facts, ctx.paths,
+                     ctx.stream.get());
+    ctx.sync();
+    const auto gate = bf16_download(gate_bf16);
+    const auto got = bf16_download(out);
+
+    std::vector<float> ref_f(static_cast<std::size_t>(m) * group_dim);
+    std::vector<double> ref_d(ref_f.size());
+    for (int i = 0; i < m; ++i) {
+        for (int d = 0; d < group_dim; ++d) {
+            double acc = 0.0;
+            for (int g = 0; g < groups; ++g) {
+                const std::size_t off = (static_cast<std::size_t>(i) * groups + g) * group_dim + d;
+                const double sg = 1.0 / (1.0 + std::exp(-static_cast<double>(gate[off])));
+                acc += static_cast<double>(xn[off]) * sg;
+            }
+            const double val = rbf(acc / static_cast<double>(groups));
+            ref_f[static_cast<std::size_t>(i) * group_dim + d] = static_cast<float>(val);
+            ref_d[static_cast<std::size_t>(i) * group_dim + d] = val;
+        }
+    }
+
+    bool ok = check_dp4a_parity("gemv_gated_mix", got, ref_d);
+    if (with_tap) {
+        const auto taps = bf16_download(dtaps);
+        std::vector<float> got_tap(got.size());
+        for (int i = 0; i < m; ++i) {
+            for (int d = 0; d < group_dim; ++d) {
+                got_tap[static_cast<std::size_t>(i) * group_dim + d] =
+                    taps[(static_cast<std::size_t>(i) * num_taps + tap_slot) * group_dim + d];
+            }
+        }
+        ok &= check_dp4a_parity("gemv_gated_mix tap", got_tap, ref_d);
+    }
+    if (emit_q8) {
+        DeviceArray<uint16_t> dref_out(to_bf16(ref_f));
+        DeviceArray<uint16_t> next_ref(static_cast<std::size_t>(m) * w_next.rows);
+        dense::gemv_bf16(dref_out.get(), m, group_dim, w_next.desc(), next_ref.get(), ctx.facts,
+                         ctx.paths, ctx.stream.get());
+        ctx.sync();
+        const auto nr_h = bf16_download(next_ref);
+        std::vector<double> nr_d(nr_h.begin(), nr_h.end());
+        ok &= check_dp4a_parity("gemv_gated_mix emit_q8", bf16_download(next_got), nr_d);
+    }
+    return ok;
+}
+
+bool test_gemv_silu_q8(const GpuContext& ctx, Rng& rng, int m, int silu_rows, int tail_rows,
+                       int k, weights::DenseFormat fmt, bool split_q8, bool x_q8_ready) {
+    const int rows = silu_rows + tail_rows;
+    const DenseMat w =
+        split_q8 ? make_q8_split_dense(rng, rows, k, 0.04) : make_dense(rng, rows, k, fmt, 0.04);
+    const DenseMat w_up = make_dense(rng, 256, silu_rows, weights::DenseFormat::q6_k, 0.04);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<uint16_t> lo_bf16(static_cast<std::size_t>(m) * silu_rows);
+    DeviceArray<float> tail(static_cast<std::size_t>(m) * std::max(1, tail_rows));
+    DeviceArray<uint16_t> up_got(static_cast<std::size_t>(m) * w_up.rows);
+
+    SEPPIA_TEST_CHECK(dense::can_gemv_silu_q8(w.desc(), m, silu_rows, tail_rows));
+    if (x_q8_ready) {
+        dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get(), 0);
+    }
+    dense::SiluQ8Spec spec{};
+    spec.silu_rows = silu_rows;
+    spec.tail_rows = tail_rows;
+    spec.pre_scale = 0.25f;
+    spec.tail_scale = 2.0f;
+    spec.q8_in_slot = 0;
+    spec.q8_out_slot = 1;
+    dense::gemv_silu_q8(dx.get(), m, k, w.desc(), spec, x_q8_ready, lo_bf16.get(),
+                        tail_rows > 0 ? tail.get() : nullptr, ctx.facts, ctx.paths,
+                        ctx.stream.get());
+    dense::gemv_bf16_prepared(lo_bf16.get(), m, silu_rows, w_up.desc(), up_got.get(), ctx.facts,
+                              ctx.paths, ctx.stream.get(), 1);
+    ctx.sync();
+
+    DeviceArray<uint16_t> raw_bf16(static_cast<std::size_t>(m) * rows);
+    dense::gemv_bf16(dx.get(), m, k, w.desc(), raw_bf16.get(), ctx.facts, ctx.paths,
+                     ctx.stream.get());
+    ctx.sync();
+    const auto raw = bf16_download(raw_bf16);
+    const auto got_lo = bf16_download(lo_bf16);
+    const auto got_tail = tail.download();
+    const auto got_up = bf16_download(up_got);
+
+    std::vector<float> ref_lo(static_cast<std::size_t>(m) * silu_rows);
+    std::vector<double> ref_lo_d(ref_lo.size());
+    std::vector<double> ref_tail_d(static_cast<std::size_t>(m) * tail_rows);
+    for (int i = 0; i < m; ++i) {
+        for (int r = 0; r < silu_rows; ++r) {
+            const float v = raw[static_cast<std::size_t>(i) * rows + r] * spec.pre_scale;
+            const double sv = static_cast<double>(v) / (1.0 + std::exp(-static_cast<double>(v)));
+            ref_lo[static_cast<std::size_t>(i) * silu_rows + r] = static_cast<float>(rbf(sv));
+            ref_lo_d[static_cast<std::size_t>(i) * silu_rows + r] = rbf(sv);
+        }
+        for (int t = 0; t < tail_rows; ++t) {
+            const float v =
+                raw[static_cast<std::size_t>(i) * rows + silu_rows + t] * spec.pre_scale;
+            ref_tail_d[static_cast<std::size_t>(i) * tail_rows + t] =
+                spec.tail_scale / (1.0 + std::exp(-static_cast<double>(v)));
+        }
+    }
+
+    DeviceArray<uint16_t> dref_lo(to_bf16(ref_lo));
+    DeviceArray<uint16_t> up_ref(static_cast<std::size_t>(m) * w_up.rows);
+    dense::gemv_bf16(dref_lo.get(), m, silu_rows, w_up.desc(), up_ref.get(), ctx.facts, ctx.paths,
+                     ctx.stream.get());
+    ctx.sync();
+    const auto up_ref_h = bf16_download(up_ref);
+    std::vector<double> up_ref_d(up_ref_h.begin(), up_ref_h.end());
+
+    bool ok = check_dp4a_parity("gemv_silu_q8 lo", got_lo, ref_lo_d);
+    if (tail_rows > 0) {
+        std::vector<float> got_t(got_tail.begin(),
+                                 got_tail.begin() + static_cast<std::size_t>(m) * tail_rows);
+        ok &= check_dp4a_parity("gemv_silu_q8 tail", got_t, ref_tail_d);
+    }
+    ok &= check_dp4a_parity("gemv_silu_q8 chained q8_slot=1", got_up, up_ref_d);
+    return ok;
+}
+
 bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int rows, int k,
                                     weights::DenseFormat fmt, bool split_q8 = false) {
     const DenseMat wg =
@@ -1177,9 +1339,29 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
         sep_ref2 += sep_ref[idx] * sep_ref[idx];
     }
     const double sep_rel_l2 = sep_ref2 > 0.0 ? std::sqrt(sep_err2 / sep_ref2) : std::sqrt(sep_err2);
-    const bool ok = (sep_rel_l2 < 1.0e-2) && (rel_l2 < 2.0e-2);
+    bool ok = (sep_rel_l2 < 1.0e-2) && (rel_l2 < 2.0e-2);
     std::printf("%s %s: sep_rel_l2=%.5f f64_rel_l2=%.5f\n", ok ? "PASS" : "FAIL", what,
                 sep_rel_l2, rel_l2);
+    if (dense::can_gemv_swiglu_q8(wg.desc(), wu.desc(), m)) {
+        const DenseMat wd = make_dense(rng, 256, rows, weights::DenseFormat::q8_0, 0.04);
+        DeviceArray<uint16_t> q8_out_bf16(static_cast<std::size_t>(m) * rows);
+        DeviceArray<uint16_t> down_got(static_cast<std::size_t>(m) * wd.rows);
+        const bool ok_q8 = dense::gemv_swiglu_bf16_prepared(
+            dx.get(), m, k, wg.desc(), wu.desc(), q8_out_bf16.get(), ctx.facts, ctx.paths,
+            ctx.stream.get(), 0, 1);
+        SEPPIA_TEST_CHECK(ok_q8);
+        dense::gemv_bf16_prepared(q8_out_bf16.get(), m, rows, wd.desc(), down_got.get(), ctx.facts,
+                                  ctx.paths, ctx.stream.get(), 1);
+        DeviceArray<uint16_t> down_ref(static_cast<std::size_t>(m) * wd.rows);
+        dense::gemv_bf16(out.get(), m, rows, wd.desc(), down_ref.get(), ctx.facts, ctx.paths,
+                         ctx.stream.get());
+        ctx.sync();
+        const auto dr_h = bf16_download(down_ref);
+        std::vector<double> dr_d(dr_h.begin(), dr_h.end());
+        std::vector<double> got_d(got.begin(), got.end());
+        ok &= check_dp4a_parity("gemv_swiglu_q8 out_bf16", bf16_download(q8_out_bf16), got_d);
+        ok &= check_dp4a_parity("gemv_swiglu_q8 chained down", bf16_download(down_got), dr_d);
+    }
     return ok;
 }
 
@@ -1292,6 +1474,16 @@ int main() {
         }
 
         for (int m : {1, 8}) {
+            ok &= test_gemv_silu_q8(ctx, rng, m, 256, 4, 8192, weights::DenseFormat::q8_0, true,
+                                    true);
+            ok &= test_gemv_silu_q8(ctx, rng, m, 256, 0, 8192, weights::DenseFormat::q8_0, true,
+                                    false);
+            ok &= test_gemv_silu_q8(ctx, rng, m, 256, 4, 256, weights::DenseFormat::q8_0, false,
+                                    true);
+            ok &= test_gemv_gated_mix(ctx, rng, m, 4, 2048, 256, weights::DenseFormat::q6_k, true,
+                                      true, true);
+            ok &= test_gemv_gated_mix(ctx, rng, m, 4, 2048, 256, weights::DenseFormat::q8_0, false,
+                                      false, false);
             ok &= test_gemv_bf16_prepared(ctx, rng, m, 256);
             for (auto fmt : {weights::DenseFormat::int8, weights::DenseFormat::bf16}) {
                 const DenseMat w = make_dense(rng, 256, 10240, fmt, 0.02);
