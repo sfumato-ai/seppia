@@ -189,6 +189,10 @@ void parse_gguf_config(const std::filesystem::path& gguf_path, DetectedModel& ou
 
     cfg.hidden = kv_i("embedding_length", cfg.hidden);
     cfg.num_layers = kv_i("block_count", cfg.num_layers);
+    if (out.family == ArchFamily::qwen4) {
+        const int nextn = kv_i("nextn_predict_layers", 0);
+        if (nextn > 0 && cfg.num_layers > nextn) cfg.num_layers -= nextn;
+    }
     cfg.q_heads = kv_i("attention.head_count", cfg.q_heads);
     cfg.kv_heads = kv_i("attention.head_count_kv", cfg.kv_heads > 0 ? cfg.kv_heads : cfg.q_heads);
     const int derived_hd = (cfg.q_heads > 0 && cfg.hidden > 0) ? (cfg.hidden / cfg.q_heads) : 0;
