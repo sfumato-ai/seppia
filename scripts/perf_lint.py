@@ -21,8 +21,8 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 SCAN_ROOTS = (ROOT / "src", ROOT / "include")
 
-HOT_DIRS = ("src/model/", "src/kernels/", "src/draft/", "src/tier/", "src/edit/", "src/engine/cuda/")
-PIN_DIRS = ("src/model/", "src/draft/", "src/tier/", "src/engine/cuda/")
+HOT_DIRS = ("src/nn/", "src/models/", "src/model/", "src/kernels/", "src/draft/", "src/tier/", "src/edit/", "src/engine/cuda/")
+PIN_DIRS = ("src/nn/", "src/models/", "src/model/", "src/draft/", "src/tier/", "src/engine/cuda/")
 GETENV_ALLOWED_PREFIXES = ("src/cli/", "src/engine/host/options.cpp", "src/core/host/os.")
 LT_ALLOWED_FILES = {"src/kernels/blas/blas.cpp"}
 

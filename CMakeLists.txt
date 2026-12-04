@@ -250,6 +250,36 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_kernels_vision src/kernels/vision)
   seppia_link(seppia_kernels_vision PUBLIC seppia_kernels_common seppia_kernels_blas seppia_core_cuda)
 
+  add_library(seppia_kernels_norm STATIC
+    src/kernels/norm/norm.cu
+  )
+  target_include_directories(seppia_kernels_norm PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  seppia_apply_warnings(seppia_kernels_norm)
+  target_link_libraries(seppia_kernels_norm PUBLIC seppia_kernels_common seppia_core_cuda)
+
+  add_library(seppia_nn STATIC
+    src/nn/norm.cpp
+  )
+  target_include_directories(seppia_nn PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  seppia_apply_warnings(seppia_nn)
+  target_link_libraries(seppia_nn PUBLIC seppia_kernels_norm seppia_core_cuda)
+
+  add_library(seppia_models_common STATIC
+    src/models/common/graph.cpp
+  )
+  target_include_directories(seppia_models_common PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  seppia_apply_warnings(seppia_models_common)
+  target_link_libraries(seppia_models_common PUBLIC seppia_nn seppia_core_cuda)
+
   seppia_library(seppia_gpu_cuda src/gpu/cuda)
   seppia_link(seppia_gpu_cuda PUBLIC seppia_gpu_host seppia_core_cuda)
 
@@ -383,6 +413,8 @@ if(SEPPIA_BUILD_TESTS)
   endif()
 
   if(SEPPIA_ENABLE_CUDA)
+    seppia_add_test(cpu nn_ctx tests/cpu/nn_ctx.cpp seppia_nn)
+    seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_nn seppia_kernels_norm seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_model_host)
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_model_host)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
