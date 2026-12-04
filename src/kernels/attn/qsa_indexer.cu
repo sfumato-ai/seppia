@@ -384,7 +384,7 @@ std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept {
 }
 
 void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
-    SEPPIA_CHECK(args.m >= 1 && args.m <= k_gqa_max_m, "qsa_index_select: invalid m");
+    SEPPIA_CHECK(args.m >= 1, "qsa_index_select: invalid m");
     SEPPIA_CHECK(args.q_heads >= 1 && args.q_heads <= k_max_qsa_heads,
                  "qsa_index_select: invalid q_heads");
     SEPPIA_CHECK(args.head_dim == k_qsa_head_dim, "qsa_index_select: head_dim must be 128");

@@ -1,6 +1,10 @@
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
+#include "core/cuda/memory.h"
 #include "kernels/dense/weight_tile.cuh"
+#include <array>
+#include <atomic>
+#include <mutex>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -950,11 +954,41 @@ constexpr int k_q8_max_inputs = 3;
 constexpr int k_q8_max_m = 8;
 constexpr int k_q8_max_blocks = 512;
 
-__device__ int32_t g_q8_qs[k_q8_max_inputs * k_q8_max_m * k_q8_max_blocks * 8];
-__device__ float2 g_q8_ds[k_q8_max_inputs * k_q8_max_m * k_q8_max_blocks];
+struct Q8Scratch {
+    int32_t* qs = nullptr;
+    float2* ds = nullptr;
+};
+
+Q8Scratch q8_scratch_for_current_device() {
+    constexpr std::size_t k_qs_bytes = static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m *
+                                       k_q8_max_blocks * 8 * sizeof(int32_t);
+    constexpr std::size_t k_ds_bytes =
+        static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * sizeof(float2);
+    static std::mutex mu;
+    static std::array<cuda::DeviceBuffer, 16> bufs;
+    static std::array<std::atomic<std::byte*>, 16> ptrs{};
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    SEPPIA_CHECK(dev >= 0 && dev < static_cast<int>(bufs.size()), "dense: invalid CUDA device");
+    const auto d = static_cast<std::size_t>(dev);
+    std::byte* base = ptrs[d].load(std::memory_order_acquire);
+    if (base == nullptr) {
+        std::lock_guard<std::mutex> lock(mu);
+        base = ptrs[d].load(std::memory_order_relaxed);
+        if (base == nullptr) {
+            bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes);
+            base = static_cast<std::byte*>(bufs[d].data());
+            ptrs[d].store(base, std::memory_order_release);
+        }
+    }
+    return Q8Scratch{reinterpret_cast<int32_t*>(base),
+                     reinterpret_cast<float2*>(base + k_qs_bytes)};
+}
 
 template <int M, bool NeedsSum, class Epi>
-__global__ void __launch_bounds__(128) quantize_x_q8_1_kernel(int cols, int nblocks, Epi epi) {
+__global__ void __launch_bounds__(128)
+quantize_x_q8_1_kernel(int cols, int nblocks, int32_t* __restrict__ q8_qs,
+                       float2* __restrict__ q8_ds, Epi epi) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int idx = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -969,13 +1003,14 @@ __global__ void __launch_bounds__(128) quantize_x_q8_1_kernel(int cols, int nblo
     float d = 0.0f;
     float s = 0.0f;
     quantize_x32_warp<NeedsSum>(x_base + static_cast<std::size_t>(m) * cols + b * 32,
-                                g_q8_qs + out_idx * 8, d, &s, lane);
-    if (lane == 0) g_q8_ds[out_idx] = make_float2(d, s);
+                                q8_qs + out_idx * 8, d, &s, lane);
+    if (lane == 0) q8_ds[out_idx] = make_float2(d, s);
 }
 
 template <weights::DenseFormat Fmt, int M, int WarpsPerRow, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
-gemv_dp4a_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
+gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
+                 const float2* __restrict__ q8_ds_base, uint32_t zero_opaque, Epi epi) {
     static_assert(WarpsPerRow == 1 || WarpsPerRow == 4 || WarpsPerRow == 8);
     static_assert(WarpsPerRow == 1 || (Epi::k_inputs == 1 && Epi::k_scatter));
     constexpr int k_rows_per_cta = 8 / WarpsPerRow;
@@ -1002,8 +1037,8 @@ gemv_dp4a_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
 
     if (valid) {
         const std::size_t in_off = static_cast<std::size_t>(in) * M * nblocks;
-        const int32_t* q8_qs = g_q8_qs + in_off * 8;
-        const float2* q8_ds = g_q8_ds + in_off;
+        const int32_t* q8_qs = q8_qs_base + in_off * 8;
+        const float2* q8_ds = q8_ds_base + in_off;
         for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
             dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol, lane,
                                        acc);
@@ -1055,14 +1090,17 @@ void launch_tile_format(const weights::Dense& w, bool use_pdl, bool use_l2, cuda
                           (nblocks <= k_q8_max_blocks) &&
                           ((reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u);
     if (use_dp4a) {
+        const Q8Scratch q8 = q8_scratch_for_current_device();
         const dim3 qgrid(static_cast<unsigned>((M * nblocks + 3) / 4),
                          static_cast<unsigned>(Epi::k_inputs));
         const bool needs_sum =
             w.format == weights::DenseFormat::q4_k || w.format == weights::DenseFormat::q5_k;
         if (needs_sum) {
-            quantize_x_q8_1_kernel<M, true, Epi><<<qgrid, 128, 0, stream>>>(w.cols, nblocks, epi);
+            quantize_x_q8_1_kernel<M, true, Epi><<<qgrid, 128, 0, stream>>>(
+                w.cols, nblocks, q8.qs, q8.ds, epi);
         } else {
-            quantize_x_q8_1_kernel<M, false, Epi><<<qgrid, 128, 0, stream>>>(w.cols, nblocks, epi);
+            quantize_x_q8_1_kernel<M, false, Epi><<<qgrid, 128, 0, stream>>>(
+                w.cols, nblocks, q8.qs, q8.ds, epi);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -1076,7 +1114,7 @@ void launch_tile_format(const weights::Dense& w, bool use_pdl, bool use_l2, cuda
                     constexpr weights::DenseFormat k_fmt =
                         std::decay_t<decltype(fmt_tag)>::value;
                     launch_dense(gemv_dp4a_kernel<k_fmt, M, k_wpr, Epi, k_evict>, grid, 256, 0, 1,
-                                 false, use_pdl, stream, w, 0u, epi);
+                                 false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
                 });
             };
             if constexpr (Epi::k_allow_splitk && !Gather) {

@@ -16,7 +16,8 @@ gqa_prefill_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ 
                    const void* __restrict__ v_cache, const void* __restrict__ aux_cache,
                    const void* __restrict__ k_sink, const void* __restrict__ v_sink,
                    const void* __restrict__ k_win, const void* __restrict__ v_win, int q_heads,
-                   int kv_heads, int pos0, int kv_len, float scale_log2e,
+                   int kv_heads, int pos0, int kv_len, const int32_t* __restrict__ selected_blocks,
+                   int top_blocks, int compress_ratio, int budget_tokens, float scale_log2e,
                    uint16_t* __restrict__ out) {
     using S = GqaSmem<Tag::k_is_seal>;
     extern __shared__ __align__(16) char smc[];
@@ -64,11 +65,32 @@ gqa_prefill_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ 
     float m_max = k_neg_init;
     float l_sum = 0.0f;
 
-    for (int base = 0; base < kv_end; base += k_gqa_tile) {
-        const int n_tile = (kv_end - base < k_gqa_tile) ? (kv_end - base) : k_gqa_tile;
+    const bool is_sparse =
+        (selected_blocks != nullptr && top_blocks > 0 && kv_end > budget_tokens);
+    const int n_pool_blocks = is_sparse ? (kv_end / compress_ratio) : 0;
+    const int tail_start = n_pool_blocks * compress_ratio;
+    const int tail_len = is_sparse ? (kv_end - tail_start) : 0;
+    const int sel_tokens = is_sparse ? (top_blocks * compress_ratio) : 0;
+    const int total_slots = is_sparse ? (sel_tokens + tail_len) : kv_end;
+
+    for (int base = 0; base < total_slots; base += k_gqa_tile) {
+        const int n_tile = (total_slots - base < k_gqa_tile) ? (total_slots - base) : k_gqa_tile;
         if (warp < n_tile) {
+            const int slot = base + warp;
+            int tok = slot;
+            if (is_sparse) {
+                if (slot < sel_tokens) {
+                    const int b_ord = slot / compress_ratio;
+                    const int b_rem = slot - b_ord * compress_ratio;
+                    const int blk =
+                        selected_blocks[static_cast<std::size_t>(qi) * top_blocks + b_ord];
+                    tok = blk * compress_ratio + b_rem;
+                } else {
+                    tok = tail_start + (slot - sel_tokens);
+                }
+            }
             load_gqa_kv_token<Tag>(k_cache, v_cache, aux_cache, k_sink, v_sink, k_win, v_win,
-                                   kv_heads, g, base + warp, boundary, s_lut, lane,
+                                   kv_heads, g, tok, boundary, s_lut, lane,
                                    s_k + warp * k_gqa_d, s_v + warp * k_gqa_d);
         }
         __syncthreads();
@@ -112,7 +134,8 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     gqa_prefill_kernel<Tag><<<grid, k_gqa_nt, k_smem, stream>>>(
         static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
         gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
-        args.v_win, args.shape.q_heads, args.shape.kv_heads, args.pos0, kv_len, scale_log2e,
+        args.v_win, args.shape.q_heads, args.shape.kv_heads, args.pos0, kv_len,
+        args.selected_blocks, args.top_blocks, args.compress_ratio, args.budget_tokens, scale_log2e,
         static_cast<uint16_t*>(args.out));
     CUDA_CHECK(cudaGetLastError());
 }

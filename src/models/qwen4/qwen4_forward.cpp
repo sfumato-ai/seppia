@@ -585,7 +585,49 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             kernels::attn::gqa_decode(dec, c.stream);
         }
     } else {
+        constexpr int k_sel_slice = 16;
+        auto sel_blocks = c.alloc<int32_t>(tokens, top_blocks);
+        auto sel_ws = c.alloc_ws(kernels::attn::qsa_index_select_scratch_bytes(
+            std::min(tokens, k_sel_slice), state_->max_qsa_blocks));
         if (!c.is_measuring()) {
+            const bool use_sparse = (pos0 + tokens) > idx_budget && top_blocks > 0;
+            if (use_sparse) {
+                kernels::norm::rms_norm(q_idx.data, lw.qsa.idx_q_norm, tokens * idx_q_heads, idx_hd,
+                                        model_.rms_norm_eps, q_idx.data, c.stream);
+                kernels::rope::Args ira{};
+                ira.q = q_idx.data;
+                ira.tokens = tokens;
+                ira.q_heads = idx_q_heads;
+                ira.pos_offset = pos0;
+                ira.positions = nullptr;
+                ira.pos_stride = 0;
+                ira.params.theta = model_.rope_theta;
+                ira.params.head_dim = idx_hd;
+                ira.params.rotary_dim = rotary_dim;
+                kernels::rope::apply_neox(ira, c.stream);
+
+                const int cur_blocks = static_cast<int>((pos0 + tokens) / idx_ratio);
+                for (int off = 0; off < tokens; off += k_sel_slice) {
+                    const int m_sub = std::min(k_sel_slice, tokens - off);
+                    kernels::attn::QsaIndexSelect sel{};
+                    sel.q_idx = q_idx.data + static_cast<std::size_t>(off) * idx_q_heads * idx_hd;
+                    sel.k_pool_fp8 = state_->qsa_k_pool[full_idx];
+                    sel.m = m_sub;
+                    sel.q_heads = idx_q_heads;
+                    sel.head_dim = idx_hd;
+                    sel.compress_ratio = idx_ratio;
+                    sel.budget_tokens = idx_budget;
+                    sel.pos0 = pos0 + off;
+                    sel.pos_dev = nullptr;
+                    sel.max_blocks = cur_blocks;
+                    sel.scratch = sel_ws.data;
+                    sel.scratch_bytes = sel_ws.bytes;
+                    sel.selected_blocks =
+                        sel_blocks.data + static_cast<std::size_t>(off) * top_blocks;
+                    sel.selected_counts = nullptr;
+                    kernels::attn::qsa_index_select(sel, c.stream);
+                }
+            }
             kernels::attn::GqaPrefill pre{};
             pre.q = q.data;
             pre.gate = gate_ptr;
@@ -602,6 +644,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             pre.tokens = tokens;
             pre.pos0 = pos0;
             pre.kv_len = pos0 + tokens;
+            pre.selected_blocks = use_sparse ? sel_blocks.data : nullptr;
+            pre.top_blocks = use_sparse ? top_blocks : 0;
+            pre.compress_ratio = idx_ratio;
+            pre.budget_tokens = idx_budget;
             pre.out = attn_out.data;
             pre.shape = shape;
             kernels::attn::gqa_prefill(pre, c.stream);
