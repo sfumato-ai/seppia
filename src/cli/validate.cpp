@@ -98,7 +98,8 @@ nlohmann::ordered_json prompt_messages(const nlohmann::json& item) {
 text::RenderedPrompt render_prompt_item(const text::ChatFormat& fmt, const nlohmann::json& item,
                                         const std::string& default_effort) {
     text::ChatOptions chat_opts;
-    chat_opts.reasoning_effort = item.value("effort", default_effort);
+    const std::string eff = item.value("effort", default_effort);
+    if (!eff.empty()) chat_opts.reasoning_effort = eff;
     return fmt.render(prompt_messages(item), nlohmann::ordered_json(), chat_opts);
 }
 
@@ -611,7 +612,7 @@ int validate(int argc, char** argv) {
     std::string compare_logits_path;
     std::string verify_path_file;
     std::string json_out;
-    std::string effort = "low";
+    std::string effort;
     int decode_steps = 8;
     int gen_tokens = 0;
     double temperature = 0.0;
@@ -634,7 +635,7 @@ int validate(int argc, char** argv) {
     ap.option("--verify-path", "FILE", "verify emitted token_ids in FILE against width-1 logits", &verify_path_file);
     ap.option("--decode-steps", "N", "greedy decode steps per prompt for --record-logits (default: 8)", &decode_steps);
     ap.option("--gen-tokens", "N", "generate up to N tokens per prompt in --prompts", &gen_tokens);
-    ap.option("--effort", "LEVEL", "reasoning effort for --prompts (default: low)", &effort);
+    ap.option("--effort", "LEVEL", "reasoning effort for --prompts (default: model default)", &effort);
     ap.option("--temperature", "F", "sampling temperature for --gen-tokens (default: 0.0)", &temperature);
     ap.option("--json", "PATH", "write JSON report to PATH", &json_out);
     ap.flag("--generate", "compare full Engine::generate() greedy tokens", &generate_mode);

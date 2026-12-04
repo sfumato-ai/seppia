@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(k_row_threads)
         n = *in.accepted_dev + 1;
         taps = in.taps_bf16[0];
 #pragma unroll
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < k_max_round_widths; ++i) {
             if (i < in.num_widths && in.widths[i] == width) taps = in.taps_bf16[i];
         }
         anchor = p->temperature > 0.0f ? *in.next_sampled_dev : *in.next_greedy_dev;
@@ -796,7 +796,7 @@ void round_begin(Params* p, const RoundInputs& in, const uint16_t* alpha_bf16,
                  uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks, Stream stream,
                  bool enable_pdl) {
     SEPPIA_CHECK(p != nullptr && picks != nullptr, "draft::round_begin: null params/picks");
-    SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= 3 && in.width_dev != nullptr &&
+    SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= k_max_round_widths && in.width_dev != nullptr &&
                      in.accepted_dev != nullptr && in.next_greedy_dev != nullptr &&
                      in.next_sampled_dev != nullptr,
                  "draft::round_begin: incomplete RoundInputs");

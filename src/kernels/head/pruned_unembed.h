@@ -12,6 +12,7 @@ namespace seppia::kernels::head::pruned {
 
 inline constexpr int k_hidden = 2304;
 inline constexpr int k_max_rows = 8;
+inline constexpr int k_max_top_k = 32;
 inline constexpr int k_words_per_plane = k_hidden / 32;
 inline constexpr int k_k_tiles = k_hidden / 256;
 inline constexpr int k_pass1_ctas = 164;
@@ -53,6 +54,13 @@ struct Workspace {
     std::size_t scratch_bytes = 0;
 };
 
+struct Handle {
+    Index index{};
+    Workspace ws{};
+    weights::Dense weights{};
+    bool ready = false;
+};
+
 struct Stats {
     uint32_t surv2_rows = 0;
     uint32_t surv3_rows = 0;
@@ -63,6 +71,7 @@ struct Stats {
 static_assert(std::is_trivially_copyable_v<IndexBytes>);
 static_assert(std::is_trivially_copyable_v<Index>);
 static_assert(std::is_trivially_copyable_v<Workspace>);
+static_assert(std::is_trivially_copyable_v<Handle>);
 static_assert(std::is_trivially_copyable_v<Stats>);
 
 constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
@@ -88,9 +97,9 @@ inline constexpr std::size_t k_bplanes_bytes =
 
 inline constexpr std::size_t k_header_bytes = math::align_up(
     k_bplanes_bytes +
-        sizeof(float) * (6 * k_max_rows + k_max_rows * k_pass1_ctas) +
+        sizeof(float) * (6 * k_max_rows + k_max_rows * k_pass1_ctas + k_max_rows * k_max_top_k) +
         sizeof(uint64_t) * k_max_rows +
-        sizeof(int32_t) * (k_max_rows * k_pass1_ctas) +
+        sizeof(int32_t) * (k_max_rows * k_pass1_ctas + k_max_rows * k_max_top_k) +
         sizeof(uint32_t) * 16,
     k_align_bytes);
 
@@ -101,7 +110,10 @@ constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     const std::size_t est = math::align_up(est_slots * v * sizeof(float), k_align_bytes);
     const std::size_t surv_rows = math::align_up(3 * v * sizeof(int32_t), k_align_bytes);
     const std::size_t surv_masks = math::align_up(3 * v * sizeof(uint8_t), k_align_bytes);
-    return k_header_bytes + est + surv_rows + surv_masks;
+    const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_pass1_ctas * k_max_top_k;
+    const std::size_t topk_vals = math::align_up(topk_elems * sizeof(float), k_align_bytes);
+    const std::size_t topk_ids = math::align_up(topk_elems * sizeof(int32_t), k_align_bytes);
+    return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
 }
 
 inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden) noexcept {
@@ -139,5 +151,9 @@ void build(const weights::Dense& w, const Index& idx, Stream stream);
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
             const Workspace& ws, Stream stream, Stats* stats_dev = nullptr);
+
+void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
+          int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,
+          Stats* stats_dev = nullptr);
 
 }  // namespace seppia::kernels::head::pruned

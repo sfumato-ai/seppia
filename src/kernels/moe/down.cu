@@ -176,7 +176,7 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
                 wf, m, conv_w, conv_state, out, conv_hist, scr, cnt, max_sh, tree_mask));
         };
 
-        if (facts.sms > 0 && facts.sms < 160) {
+        if (facts.sms > 0) {
             const bool want_streamk = (facts.sms >= 100) || (m >= 5);
             if (want_streamk) {
                 const int grid_n = std::max(D::k_down_tiles + 1, 2 * facts.sms);

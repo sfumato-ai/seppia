@@ -141,8 +141,8 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     chain_done_[0] = cuda::Event::create();
     chain_done_[1] = cuda::Event::create();
 
-    width_enabled_ = {true, cfg_.enable_spec, cfg_.enable_spec, cfg_.enable_spec};
-    step_has_history_ = {false, true, true, true};
+    width_enabled_ = {true, cfg_.enable_spec, cfg_.enable_spec, cfg_.enable_spec, cfg_.enable_spec};
+    step_has_history_ = {false, true, true, true, true};
     if (cfg_.enable_spec) {
         verify_widths_.assign(k_verify_widths.begin(), k_verify_widths.end());
     }
@@ -190,6 +190,15 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
         sw.valid_vocab_size = k_vocab_unpadded;
     }
     return sw;
+}
+
+kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
+    return kernels::head::pruned::Handle{
+        pruned_unembed_.index,
+        pruned_unembed_.ws,
+        pruned_unembed_.unpadded_weights,
+        pruned_unembed_.ready,
+    };
 }
 
 void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
@@ -257,7 +266,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     }
 
     const std::array<int32_t, 8> zero_toks{};
-    for (int slot = 0; slot < 4; ++slot) {
+    for (int slot = 0; slot < static_cast<int>(k_decode_widths.size()); ++slot) {
         const auto su = static_cast<std::size_t>(slot);
         if (!width_enabled_[su]) continue;
         const int m = k_decode_widths[su];

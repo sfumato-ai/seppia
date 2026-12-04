@@ -36,8 +36,8 @@ inline constexpr int k_num_taps = 4;
 inline constexpr int32_t k_image_placeholder_token_id = 200054;
 inline constexpr float k_default_spec_threshold = 0.8f;
 
-inline constexpr std::array<int, 4> k_decode_widths = {1, 2, 4, 8};
-inline constexpr std::array<int, 3> k_verify_widths = {2, 4, 8};
+inline constexpr std::array<int, 5> k_decode_widths = {1, 2, 4, 6, 8};
+inline constexpr std::array<int, 4> k_verify_widths = {2, 4, 6, 8};
 inline constexpr std::array<int, 3> k_tap_visits = {5, 23, 41};
 
 constexpr bool is_full_layer(int layer) noexcept {
@@ -124,7 +124,8 @@ constexpr int width_slot(int m) noexcept {
         case 1: return 0;
         case 2: return 1;
         case 4: return 2;
-        case 8: return 3;
+        case 6: return 3;
+        case 8: return 4;
         default: return -1;
     }
 }

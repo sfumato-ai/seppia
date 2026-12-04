@@ -5,6 +5,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/topk.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -18,6 +19,7 @@ namespace seppia::kernels::head::pruned {
 namespace {
 
 constexpr int k_seed_top = 4;
+constexpr int k_seed_topk_pool = 32;
 constexpr float k_step_opt3 = 0.586f;
 constexpr float k_bound_eps = 2e-3f;
 constexpr float k_rad_pad = 1.0002f;
@@ -39,6 +41,8 @@ struct alignas(256) ScratchHeader {
     unsigned long long best_packed[k_max_rows];
     float cta_cand_est[k_max_rows][k_pass1_ctas];
     int32_t cta_cand_row[k_max_rows][k_pass1_ctas];
+    float seed_topk_vals[k_max_rows][k_max_top_k];
+    int32_t seed_topk_ids[k_max_rows][k_max_top_k];
     uint32_t surv2_count;
     uint32_t surv3_count;
     uint32_t surv4_count;
@@ -55,6 +59,8 @@ struct ScratchView {
     uint8_t* surv2_masks;
     uint8_t* surv3_masks;
     uint8_t* surv4_masks;
+    float* topk_vals_stage;
+    int32_t* topk_ids_stage;
 };
 
 ScratchView bind_scratch(const Workspace& ws, int max_m, int rows) {
@@ -73,6 +79,11 @@ ScratchView bind_scratch(const Workspace& ws, int max_m, int rows) {
     sv.surv2_masks = p;
     sv.surv3_masks = sv.surv2_masks + v;
     sv.surv4_masks = sv.surv3_masks + v;
+    p += math::align_up(3 * v * sizeof(uint8_t), k_align_bytes);
+    const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_pass1_ctas * k_max_top_k;
+    sv.topk_vals_stage = reinterpret_cast<float*>(p);
+    p += math::align_up(topk_elems * sizeof(float), k_align_bytes);
+    sv.topk_ids_stage = reinterpret_cast<int32_t*>(p);
     return sv;
 }
 
@@ -1249,6 +1260,272 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count,
     }
 }
 
+
+__device__ __forceinline__ float normalize_zero(float v) { return (v == 0.0f) ? 0.0f : v; }
+
+__device__ __forceinline__ void insert_topk_unique_smem(float* sm_vals, int32_t* sm_ids, int top_k,
+                                                        float v, int32_t id) {
+    if (!common::topk_better(v, id, sm_vals[top_k - 1], sm_ids[top_k - 1])) return;
+    for (int i = 0; i < top_k; ++i) {
+        if (sm_ids[i] == id) return;
+    }
+    common::insert_topk_smem(sm_vals, sm_ids, top_k, v, id);
+}
+
+template <weights::DenseFormat Fmt>
+__global__ void __launch_bounds__(256)
+seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
+                       const uint8_t* __restrict__ w_data, const float* __restrict__ w_scales,
+                       int rows, int top_k, ScratchHeader* __restrict__ hdr) {
+    __shared__ float cand_est[k_pass1_ctas];
+    __shared__ int32_t cand_row[k_pass1_ctas];
+    __shared__ int32_t sel_rows[k_seed_topk_pool];
+    __shared__ float seed_vals[k_seed_topk_pool];
+    __shared__ float sm_vals[k_max_top_k];
+    __shared__ int32_t sm_ids[k_max_top_k];
+    __shared__ int n_sel_s;
+
+    const int m = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (hdr->h_norm[m] == 0.0f) {
+        if (tid < top_k) {
+            hdr->seed_topk_vals[m][tid] = 0.0f;
+            hdr->seed_topk_ids[m][tid] = tid;
+        }
+        if (tid == 0) hdr->thresh_raw[m] = 1e30f;
+        return;
+    }
+
+    if (tid < k_pass1_ctas) {
+        cand_est[tid] = hdr->cta_cand_est[m][tid];
+        cand_row[tid] = hdr->cta_cand_row[m][tid];
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        const int lane = tid;
+        int n_sel = 0;
+        const int target_pool = min(rows, k_seed_topk_pool);
+        for (int s = 0; s < target_pool; ++s) {
+            float bv = -CUDART_INF_F;
+            int32_t bj = -1;
+            for (int j = lane; j < k_pass1_ctas; j += 32) {
+                if (cand_row[j] >= 0 && cand_est[j] > bv) {
+                    bv = cand_est[j];
+                    bj = j;
+                }
+            }
+            warp_reduce_best(bv, bj);
+            if (lane == 0) {
+                if (bj >= 0) {
+                    const int32_t r = cand_row[bj];
+                    cand_row[bj] = -1;
+                    bool dup = false;
+                    for (int prev = 0; prev < n_sel; ++prev) {
+                        if (sel_rows[prev] == r) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) sel_rows[n_sel++] = r;
+                }
+            }
+            __syncwarp();
+        }
+        if (lane == 0) {
+            int r_fill = 0;
+            while (n_sel < top_k && r_fill < rows) {
+                bool dup = false;
+                for (int prev = 0; prev < n_sel; ++prev) {
+                    if (sel_rows[prev] == r_fill) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) sel_rows[n_sel++] = r_fill;
+                ++r_fill;
+            }
+            n_sel_s = n_sel;
+        }
+    }
+    __syncthreads();
+
+    const int n_sel = n_sel_s;
+    const int g16 = tid >> 4;
+    const int gl = tid & 15;
+    const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * k_hidden;
+    for (int s = g16; s < n_sel; s += 16) {
+        const int r = sel_rows[s];
+        const float part = exact_dot_partial<Fmt, 16>(w_data, r, x_m, gl);
+        const float raw_v = group_reduce_sum<16>(part) * exact_scale<Fmt>(w_scales, r);
+        if (gl == 0) seed_vals[s] = normalize_zero(round_bf16(raw_v));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        for (int k = 0; k < top_k; ++k) {
+            sm_vals[k] = -CUDART_INF_F;
+            sm_ids[k] = 0x7FFFFFFF;
+        }
+        for (int s = 0; s < n_sel; ++s) {
+            insert_topk_unique_smem(sm_vals, sm_ids, top_k, seed_vals[s], sel_rows[s]);
+        }
+        for (int k = 0; k < top_k; ++k) {
+            hdr->seed_topk_vals[m][k] = sm_vals[k];
+            hdr->seed_topk_ids[m][k] = sm_ids[k];
+        }
+        const float hn = hdr->h_norm[m];
+        const float mu_h = hdr->mu_dot_h[m];
+        const float v_floor = bf16_prev(sm_vals[top_k - 1]);
+        hdr->thresh_raw[m] = v_floor - k_bound_eps * hn - 1e-4f * fabsf(mu_h) - mu_h;
+    }
+}
+
+template <weights::DenseFormat Fmt>
+__global__ void __launch_bounds__(256)
+verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int top_k,
+                            const uint8_t* __restrict__ w_data, const float* __restrict__ w_scales,
+                            int rows, ScratchHeader* __restrict__ hdr,
+                            const int32_t* __restrict__ surv4_rows,
+                            const uint8_t* __restrict__ surv4_masks,
+                            float* __restrict__ topk_vals_stage,
+                            int32_t* __restrict__ topk_ids_stage, int32_t* __restrict__ ids_out,
+                            float* __restrict__ vals_out, Stats* __restrict__ stats_dev) {
+    __shared__ float cta_vals[k_max_rows][k_max_top_k];
+    __shared__ int32_t cta_ids[k_max_rows][k_max_top_k];
+    __shared__ float wave_vals[16];
+    __shared__ int32_t wave_rows[16];
+    __shared__ uint32_t wave_or_mask;
+    __shared__ bool is_last;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < m_count * top_k; i += 256) {
+        const int pm = i / top_k;
+        const int pk = i % top_k;
+        cta_vals[pm][pk] = -CUDART_INF_F;
+        cta_ids[pm][pk] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    const uint32_t n4 = hdr->surv4_count;
+    const int g16 = tid >> 4;
+    const int gl = tid & 15;
+    const uint32_t step_rows = static_cast<uint32_t>(gridDim.x) * 16u;
+
+    for (uint32_t base = static_cast<uint32_t>(blockIdx.x) * 16u; base < n4; base += step_rows) {
+        const uint32_t idx = base + static_cast<uint32_t>(g16);
+        const bool has_row = (idx < n4);
+        const int r = has_row ? surv4_rows[idx] : 0;
+        const uint32_t rmask = has_row ? static_cast<uint32_t>(surv4_masks[idx]) : 0u;
+
+        if (tid == 0) wave_or_mask = 0u;
+        __syncthreads();
+        if (gl == 0 && rmask != 0u) atomicOr(&wave_or_mask, rmask);
+        __syncthreads();
+
+        uint32_t wmask = wave_or_mask;
+        const float sc = has_row ? exact_scale<Fmt>(w_scales, r) : 0.0f;
+#pragma unroll 1
+        while (wmask != 0u) {
+            const int m = __ffs(static_cast<int>(wmask)) - 1;
+            wmask &= (wmask - 1u);
+            const bool active = has_row && ((rmask & (1u << m)) != 0u);
+            float v = -CUDART_INF_F;
+            if (active) {
+                const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * k_hidden;
+                const float part = exact_dot_partial<Fmt, 16>(w_data, r, x_m, gl);
+                const float raw_v = group_reduce_sum<16>(part) * sc;
+                v = normalize_zero(round_bf16(raw_v));
+            }
+            if (gl == 0) {
+                wave_vals[g16] = v;
+                wave_rows[g16] = active ? r : 0x7FFFFFFF;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                for (int i = 0; i < 16; ++i) {
+                    if (wave_rows[i] != 0x7FFFFFFF) {
+                        insert_topk_unique_smem(cta_vals[m], cta_ids[m], top_k, wave_vals[i],
+                                                wave_rows[i]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = tid; i < m_count * top_k; i += 256) {
+        const int pm = i / top_k;
+        const int pk = i % top_k;
+        const std::size_t out_off =
+            (static_cast<std::size_t>(pm) * k_pass1_ctas + static_cast<std::size_t>(blockIdx.x)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        topk_vals_stage[out_off] = cta_vals[pm][pk];
+        topk_ids_stage[out_off] = cta_ids[pm][pk];
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t done = atomicAdd(&hdr->done_ctas, 1u);
+        is_last = (done + 1u == gridDim.x);
+    }
+    __syncthreads();
+    if (!is_last) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (warp < m_count) {
+        const int m = warp;
+        if (lane < top_k) {
+            cta_vals[m][lane] = hdr->seed_topk_vals[m][lane];
+            cta_ids[m][lane] = hdr->seed_topk_ids[m][lane];
+        }
+        __syncwarp();
+
+        const int total = k_pass1_ctas * top_k;
+        const std::size_t row_base = static_cast<std::size_t>(m) * static_cast<std::size_t>(total);
+        for (int base = 0; base < total; base += 32) {
+            const int idx = base + lane;
+            const bool in_bounds = (idx < total);
+            const float v = in_bounds ? topk_vals_stage[row_base + static_cast<std::size_t>(idx)]
+                                      : -CUDART_INF_F;
+            const int32_t id = in_bounds ? topk_ids_stage[row_base + static_cast<std::size_t>(idx)]
+                                         : 0x7FFFFFFF;
+            const float kth_v = cta_vals[m][top_k - 1];
+            const int32_t kth_id = cta_ids[m][top_k - 1];
+            const bool pass =
+                in_bounds && (id != 0x7FFFFFFF) && common::topk_better(v, id, kth_v, kth_id);
+            uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
+            while (mask != 0u) {
+                const int src = __ffs(static_cast<int>(mask)) - 1;
+                mask &= (mask - 1u);
+                const float sv = __shfl_sync(0xFFFFFFFFu, v, src);
+                const int32_t si = __shfl_sync(0xFFFFFFFFu, id, src);
+                if (lane == 0) insert_topk_unique_smem(cta_vals[m], cta_ids[m], top_k, sv, si);
+            }
+            __syncwarp();
+        }
+
+        if (lane < top_k) {
+            const std::size_t dst =
+                static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(lane);
+            ids_out[dst] = cta_ids[m][lane];
+            vals_out[dst] = cta_vals[m][lane];
+        }
+    }
+
+    if (tid == 0 && stats_dev != nullptr) {
+        stats_dev->surv2_rows = (m_count == 1) ? hdr->surv2_count : static_cast<uint32_t>(rows);
+        stats_dev->surv3_rows = hdr->surv3_count;
+        stats_dev->surv4_rows = hdr->surv4_count;
+        stats_dev->total_rows = static_cast<uint32_t>(rows);
+    }
+}
+
 template <int k_m_cap>
 void launch_pass1_m(int m, const Index& idx, const ScratchView& sv, Stream stream) {
     const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
@@ -1321,6 +1598,66 @@ void launch_pipeline(const __nv_bfloat16* x_bf16, int m, const weights::Dense& w
 
     verify_finalize_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
         x_bf16, m, w_data, w_scales, rows, sv.hdr, sv.surv4_rows, sv.surv4_masks, out, stats_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
+template <weights::DenseFormat Fmt>
+void launch_topk_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, const weights::Dense& w,
+                          const Index& idx, int32_t* ids_out, float* vals_out,
+                          const ScratchView& sv, Stream stream, Stats* stats_dev) {
+    const int rows = idx.rows;
+    const auto* w_data = static_cast<const uint8_t*>(w.data);
+    const auto* w_scales = static_cast<const float*>(w.scales);
+    const unsigned filter_grid =
+        static_cast<unsigned>(std::min(k_pass1_ctas, (rows + 255) / 256));
+
+    prep_query_kernel<<<static_cast<unsigned>(m), 288, 0, stream>>>(x_bf16, idx.mu, sv.hdr);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (m == 1) {
+        const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
+        const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
+        const auto* m012 = reinterpret_cast<const float4*>(idx.meta012);
+        const auto* m2b = reinterpret_cast<const float2*>(idx.meta2b);
+
+        pass1_plane01_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
+            p01, m012, m2b, rows, sv.hdr, sv.est);
+        CUDA_CHECK(cudaGetLastError());
+
+        seed_topk_exact_kernel<Fmt><<<1u, 256, 0, stream>>>(
+            x_bf16, w_data, w_scales, rows, top_k, sv.hdr);
+        CUDA_CHECK(cudaGetLastError());
+
+        filter_kernel<2><<<filter_grid, 256, 0, stream>>>(
+            idx.r2_w, sv.est, 1, rows, sv.hdr, sv.surv2_rows, sv.surv2_masks);
+        CUDA_CHECK(cudaGetLastError());
+
+        refine_plane2_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
+            p2, m012, idx.r3_w, rows, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows, sv.surv3_masks);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_refine3<1>(1, idx, sv, stream);
+    } else {
+        auto run_multi = [&](auto cap) {
+            constexpr int k_cap = decltype(cap)::value;
+            launch_pass1_m<k_cap>(m, idx, sv, stream);
+            seed_topk_exact_kernel<Fmt><<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                x_bf16, w_data, w_scales, rows, top_k, sv.hdr);
+            CUDA_CHECK(cudaGetLastError());
+            filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
+                idx.r3_w, sv.est, m, rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
+            CUDA_CHECK(cudaGetLastError());
+            launch_refine3<k_cap>(m, idx, sv, stream);
+        };
+        if (m == 2) run_multi(std::integral_constant<int, 2>{});
+        else if (m <= 4) run_multi(std::integral_constant<int, 4>{});
+        else run_multi(std::integral_constant<int, 8>{});
+    }
+
+    verify_finalize_topk_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
+        x_bf16, m, top_k, w_data, w_scales, rows, sv.hdr, sv.surv4_rows, sv.surv4_masks,
+        sv.topk_vals_stage, sv.topk_ids_stage, ids_out, vals_out, stats_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1409,6 +1746,27 @@ void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx
 
     dispatch_format(w.format, [&](auto fmt_tag) {
         launch_pipeline<decltype(fmt_tag)::value>(x, m, w, idx, out, sv, stream, stats_dev);
+    });
+}
+
+
+void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
+          int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream, Stats* stats_dev) {
+    SEPPIA_CHECK(x_bf16 && ids_out && vals_out && ws.scratch, "head::pruned::topk: null argument");
+    SEPPIA_CHECK(m >= 1 && m <= k_max_rows, "head::pruned::topk: m must be in 1..8");
+    SEPPIA_CHECK(top_k >= 1 && top_k <= k_max_top_k && top_k <= w.rows,
+                 "head::pruned::topk: invalid top_k");
+    validate_weights(w);
+    validate_index(idx, w.rows);
+    SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows),
+                 "head::pruned::topk: workspace too small");
+
+    const ScratchView sv = bind_scratch(ws, m, w.rows);
+    const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
+
+    dispatch_format(w.format, [&](auto fmt_tag) {
+        launch_topk_pipeline<decltype(fmt_tag)::value>(x, m, top_k, w, idx, ids_out, vals_out, sv,
+                                                       stream, stats_dev);
     });
 }
 

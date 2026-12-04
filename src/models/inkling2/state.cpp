@@ -439,7 +439,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     sc->enable_spec = enable_spec;
     sc->max_prefill_chunk = std::max(1, profile.prefill_chunk_tokens);
     const int max_m = enable_spec ? 8 : 1;
-    sc->width_enabled = {true, enable_spec, enable_spec, enable_spec};
+    sc->width_enabled = {true, enable_spec, enable_spec, enable_spec, enable_spec};
 
     const auto attn_wb = kernels::attn::workspace_bytes(facts, profile.precision.paths, max_m,
                                                         state.cap_ctx_tokens, state.kv_format);
@@ -454,7 +454,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     sc->counters_total_bytes = sc->attn_counter_bytes + sc->dense_counter_bytes +
                                sc->moe_counter_bytes + sc->head_counter_bytes;
 
-    const std::size_t active_sets = 1 + (enable_spec ? 4 : 1);
+    const std::size_t active_sets = 1 + (enable_spec ? k_decode_widths.size() : 1);
     const std::size_t ptr_pool_bytes =
         math::align_up(active_sets * count_block_ptrs_per_set() * sizeof(const float*), k_align);
 
@@ -467,8 +467,8 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     const std::size_t ckpt_logits_bytes =
         math::align_up(static_cast<std::size_t>(k_logits_stride) * sizeof(float), k_align);
 
-    std::array<std::size_t, 4> dec_out_bytes{};
-    for (int s = 0; s < 4; ++s) {
+    std::array<std::size_t, k_decode_widths.size()> dec_out_bytes{};
+    for (int s = 0; s < static_cast<int>(k_decode_widths.size()); ++s) {
         if (sc->width_enabled[static_cast<std::size_t>(s)]) {
             dec_out_bytes[static_cast<std::size_t>(s)] =
                 measure_decode_out(k_decode_widths[static_cast<std::size_t>(s)], s > 0);
@@ -494,6 +494,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         k_slot_out1,
         k_slot_out2,
         k_slot_out3,
+        k_slot_out4,
         k_slot_prefill,
         k_slot_ckpt,
         k_slot_decode,
@@ -509,6 +510,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     slots[k_slot_out1] = {dec_out_bytes[1], 0, k_life_inf, k_align};
     slots[k_slot_out2] = {dec_out_bytes[2], 0, k_life_inf, k_align};
     slots[k_slot_out3] = {dec_out_bytes[3], 0, k_life_inf, k_align};
+    slots[k_slot_out4] = {dec_out_bytes[4], 0, k_life_inf, k_align};
     slots[k_slot_prefill] = {pf_bytes, 0, k_life_prefill_end, k_align};
     slots[k_slot_ckpt] = {ckpt_bytes, k_life_ckpt_start, k_life_decode_end, k_align};
     slots[k_slot_decode] = {dec_bytes, k_life_decode_start, k_life_decode_end, k_align};
@@ -576,7 +578,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     sc->decode_base = slot_ptr(k_slot_decode);
     sc->decode_bytes = dec_bytes;
 
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < static_cast<int>(k_decode_widths.size()); ++s) {
         const auto su = static_cast<std::size_t>(s);
         if (!sc->width_enabled[su]) continue;
         Bump b = Bump::over(slot_ptr(k_slot_out0 + s), dec_out_bytes[su]);
@@ -585,7 +587,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
 
     std::vector<const float*> host_ptrs;
     host_ptrs.reserve(active_sets * count_block_ptrs_per_set());
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < static_cast<int>(k_decode_widths.size()); ++s) {
         const auto su = static_cast<std::size_t>(s);
         if (!sc->width_enabled[su]) continue;
         nn::Ctx c = nn::Ctx::over(sc->decode_base, sc->decode_bytes, nullptr);

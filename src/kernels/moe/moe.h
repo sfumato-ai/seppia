@@ -140,10 +140,10 @@ constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& s
 constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
                                          int max_m, int max_prefill_tokens,
                                          const Shape& shape = {}) noexcept {
-    (void)facts;
     const bool need_decode_split =
         paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k ||
-        paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k;
+        paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k ||
+        (facts.sms >= 100 && max_m > 1);
     const std::size_t dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
     const std::size_t pre = route_scratch_bytes(max_prefill_tokens, shape);
     return WorkspaceBytes{dec > pre ? dec : pre,

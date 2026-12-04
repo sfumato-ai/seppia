@@ -1505,6 +1505,7 @@ void dispatch_fast_m(int m, Fn&& fn) {
         case 1: fn(std::integral_constant<int, 1>{}); break;
         case 2: fn(std::integral_constant<int, 2>{}); break;
         case 4: fn(std::integral_constant<int, 4>{}); break;
+        case 6: fn(std::integral_constant<int, 6>{}); break;
         case 8: fn(std::integral_constant<int, 8>{}); break;
         default: break;
     }
@@ -1781,7 +1782,8 @@ void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts
                 const gpu::Paths& paths, Stream stream) {
     const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
     const bool has_edit = mix_args.visit.has_ablation() || mix_args.visit.has_steer();
-    const bool fast_m = (mix_args.m == 1 || mix_args.m == 2 || mix_args.m == 4 || mix_args.m == 8);
+    const bool fast_m =
+        (mix_args.m == 1 || mix_args.m == 2 || mix_args.m == 4 || mix_args.m == 6 || mix_args.m == 8);
     const bool can_fuse =
         mode == gpu::GatesRouterPath::non_coop && fast_m && !has_edit &&
         mix_args.m == router_args.m && mix_args.queries_count == 1 &&
@@ -1812,7 +1814,7 @@ void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
     const bool has_edit = primary.visit.has_ablation() || primary.visit.has_steer() ||
                           msg.visit.has_ablation() || msg.visit.has_steer();
     const int m = primary.m;
-    const bool fast_m = (m == 1 || m == 2 || m == 4 || m == 8);
+    const bool fast_m = (m == 1 || m == 2 || m == 4 || m == 6 || m == 8);
     const std::size_t need_scratch = gates_down_bytes(m) + gates_gated_bytes(m);
     const bool can_fuse =
         mode == gpu::GatesRouterPath::non_coop && fast_m && !has_edit &&
@@ -1851,7 +1853,7 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
     const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
     const bool has_edit = mix_args.visit.has_ablation() || mix_args.visit.has_steer();
     const int m = mix_args.m;
-    const bool fast_m = (m == 1 || m == 2 || m == 4 || m == 8);
+    const bool fast_m = (m == 1 || m == 2 || m == 4 || m == 6 || m == 8);
     const std::size_t need_scratch = gates_down_bytes(m) + gates_gated_bytes(m);
     const bool can_fuse =
         mode == gpu::GatesRouterPath::non_coop && fast_m && !has_edit &&

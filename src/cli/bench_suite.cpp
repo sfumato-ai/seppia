@@ -209,7 +209,7 @@ PromptRun run_messages(Engine& engine, const text::ChatFormat& fmt,
                        const nlohmann::ordered_json& messages, int max_tokens,
                        const RunConfig& cfg, uint64_t seed) {
     text::ChatOptions chat_opts;
-    chat_opts.reasoning_effort = cfg.effort;
+    if (!cfg.effort.empty()) chat_opts.reasoning_effort = cfg.effort;
     const text::RenderedPrompt rendered = fmt.render(messages, nlohmann::ordered_json(), chat_opts);
     const int cap = cfg.max_tokens_override > 0 ? cfg.max_tokens_override : max_tokens;
 
@@ -298,7 +298,7 @@ std::vector<LongItem> read_long_file(const std::filesystem::path& path) {
 
 double calibrate_tok_per_char(const text::ChatFormat& fmt, const LongItem& item, std::string_view effort) {
     text::ChatOptions opts;
-    opts.reasoning_effort = std::string(effort);
+    if (!effort.empty()) opts.reasoning_effort = std::string(effort);
     auto count_tokens = [&](int chars) -> int {
         const std::string p = long_prompt(item, chars);
         const nlohmann::ordered_json msgs = nlohmann::ordered_json::array({{{"role", "user"}, {"content", p}}});
@@ -648,7 +648,7 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
                 nlohmann::ordered_json msgs_a = nlohmann::ordered_json::array({{{"role", "user"}, {"content", content}}});
 
                 text::ChatOptions chat_opts;
-                chat_opts.reasoning_effort = cfg.effort;
+                if (!cfg.effort.empty()) chat_opts.reasoning_effort = cfg.effort;
                 const auto rendered_a = fmt.render(msgs_a, nlohmann::ordered_json(), chat_opts);
                 if (max_ctx > 0 && static_cast<int>(rendered_a.ids.size()) + 2 > max_ctx) {
                     const int scaled = static_cast<int>(

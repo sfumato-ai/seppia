@@ -85,7 +85,7 @@ struct SuiteData {
 
 struct RunConfig {
     double temperature = 0.0;
-    std::string effort = "low";
+    std::string effort;
     int limit = 0;
     int max_tokens_override = 0;
     int runs = 3;

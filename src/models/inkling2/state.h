@@ -78,7 +78,8 @@ inline VisitInputs visit_inputs(const ResidualBlocks& rb, float* part, float* y2
 }
 
 inline kernels::control::Widths pack_verify_widths(std::span<const int> widths) {
-    SEPPIA_CHECK(widths.size() <= 3, "inkling2: too many verify widths");
+    SEPPIA_CHECK(widths.size() <= kernels::control::k_max_verify_widths,
+                 "inkling2: too many verify widths");
     kernels::control::Widths w{};
     w.n = static_cast<int>(widths.size());
     for (int i = 0; i < w.n; ++i) w.w[i] = widths[static_cast<std::size_t>(i)];
@@ -198,9 +199,9 @@ struct ScratchArena {
     float* checkpoint_logits_dev = nullptr;
     const float** block_ptr_pool_dev = nullptr;
 
-    std::array<DecodeOut, 4> decode_out{};
-    std::array<BlockTables, 4> decode_tables{};
-    std::array<bool, 4> width_enabled{};
+    std::array<DecodeOut, k_decode_widths.size()> decode_out{};
+    std::array<BlockTables, k_decode_widths.size()> decode_tables{};
+    std::array<bool, k_decode_widths.size()> width_enabled{};
     BlockTables prefill_tables{};
 
     void* prefill_base = nullptr;

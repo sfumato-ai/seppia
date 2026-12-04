@@ -212,8 +212,13 @@ verify_rollback_kernel(StatePtrs st, VerifyBackup bk, HistPtrs hist,
 }
 
 __device__ __forceinline__ unsigned width_index(const Widths& widths, int m) {
-    unsigned idx = 0;
-    while (static_cast<int>(idx) < widths.n && widths.w[idx] != m) ++idx;
+    unsigned idx = static_cast<unsigned>(widths.n);
+#pragma unroll
+    for (int k = 0; k < k_max_verify_widths; ++k) {
+        if (k < widths.n && widths.w[k] == m && idx == static_cast<unsigned>(widths.n)) {
+            idx = static_cast<unsigned>(k);
+        }
+    }
     return idx;
 }
 
@@ -232,9 +237,14 @@ __global__ void verify_select_kernel(const float* __restrict__ conf,
         } else {
             lead = avail;
         }
-        int m = widths.w[widths.n - 1];
-        for (int k = widths.n - 1; k >= 0; --k) {
-            if (widths.w[k] >= lead + 1) m = widths.w[k];
+        int m = widths.w[0];
+#pragma unroll
+        for (int k = 0; k < k_max_verify_widths; ++k) {
+            if (k == widths.n - 1) m = widths.w[k];
+        }
+#pragma unroll
+        for (int k = k_max_verify_widths - 1; k >= 0; --k) {
+            if (k < widths.n && widths.w[k] >= lead + 1) m = widths.w[k];
         }
         *m_out = m;
 #if CUDART_VERSION >= 12080
@@ -350,7 +360,8 @@ void verify_rollback(const StatePtrs& state, const VerifyBackup& backup,
 void verify_select(const float* conf_dev, const int32_t* drafts_dev, const int32_t* count_dev,
                    int max_draft_tokens, float threshold, const Widths& widths, int64_t* token_dev,
                    int32_t* m_out_dev, ConditionalHandle handle, Stream stream) {
-    SEPPIA_CHECK(widths.n >= 1 && widths.n <= 3, "control::verify_select: 1 to 3 widths required");
+    SEPPIA_CHECK(widths.n >= 1 && widths.n <= k_max_verify_widths,
+                 "control::verify_select: 1 to 4 widths required");
     SEPPIA_CHECK(max_draft_tokens >= 1 && max_draft_tokens <= k_max_draft_tokens,
                  "control::verify_select: max_draft_tokens out of range");
     SEPPIA_CHECK(drafts_dev && token_dev && m_out_dev, "control::verify_select: null pointer");
@@ -366,7 +377,8 @@ void verify_select(const float* conf_dev, const int32_t* drafts_dev, const int32
 
 void width_select(const int32_t* m_dev, const Widths& widths, ConditionalHandle handle,
                   Stream stream) {
-    SEPPIA_CHECK(widths.n >= 1 && widths.n <= 3, "control::width_select: 1 to 3 widths required");
+    SEPPIA_CHECK(widths.n >= 1 && widths.n <= k_max_verify_widths,
+                 "control::width_select: 1 to 4 widths required");
     SEPPIA_CHECK(m_dev && handle != 0, "control::width_select: null argument");
 #if CUDART_VERSION >= 12080
     width_select_kernel<<<1, 1, 0, stream>>>(m_dev, widths,

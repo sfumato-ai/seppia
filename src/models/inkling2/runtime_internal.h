@@ -159,6 +159,7 @@ class Inkling2Runtime final : public ModelRuntime {
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override;
+    kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
@@ -285,12 +286,12 @@ class Inkling2Runtime final : public ModelRuntime {
 
     cuda::MappedHost chain_host_;
     std::array<cuda::Event, 2> chain_done_;
-    std::array<cuda::Graph, 4> step_graphs_;
+    std::array<cuda::Graph, k_decode_widths.size()> step_graphs_;
     cuda::Graph greedy_step1_graph_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
-    std::array<bool, 4> width_enabled_{true, false, false, false};
-    std::array<bool, 4> step_has_history_{false, true, true, true};
+    std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};
+    std::array<bool, k_decode_widths.size()> step_has_history_{false, true, true, true, true};
     std::vector<int> verify_widths_;
 };
 

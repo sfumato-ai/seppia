@@ -65,9 +65,11 @@ struct Params {
     const uint16_t* commit_taps_bf16 = nullptr;
 };
 
+inline constexpr int k_max_round_widths = 4;
+
 struct RoundInputs {
-    const uint16_t* taps_bf16[3] = {};
-    int widths[3] = {};
+    const uint16_t* taps_bf16[k_max_round_widths] = {};
+    int widths[k_max_round_widths] = {};
     int num_widths = 0;
     const int32_t* width_dev = nullptr;
     const int32_t* accepted_dev = nullptr;

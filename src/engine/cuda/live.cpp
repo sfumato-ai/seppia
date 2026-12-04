@@ -123,10 +123,14 @@ class LiveEngine final : public Engine {
             drafter_kind = draft::Kind::none;
         }
         draft::Settings draft_settings = resolved.options.drafter;
+        const weights::DenseFormat dense_fmt = resolved.profile.precision.dense;
         draft_settings.weight_format =
-            (resolved.profile.precision.dense == weights::DenseFormat::int8)
-                ? weights::DenseFormat::int8
-                : weights::DenseFormat::bf16;
+            (dense_fmt == weights::DenseFormat::int4)
+                ? weights::DenseFormat::int4
+                : (dense_fmt == weights::DenseFormat::int8 ||
+                   dense_fmt == weights::DenseFormat::fp8)
+                      ? weights::DenseFormat::int8
+                      : weights::DenseFormat::bf16;
         drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                resolved.options.use_cuda_graphs, resolved.options.model_path,
                                &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());

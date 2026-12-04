@@ -60,9 +60,11 @@ struct VerifyBackup {
     int64_t* pos = nullptr;
 };
 
+inline constexpr int k_max_verify_widths = 4;
+
 struct Widths {
     int n = 0;
-    int w[3]{};
+    int w[k_max_verify_widths]{};
 };
 
 struct VerifyRecord {

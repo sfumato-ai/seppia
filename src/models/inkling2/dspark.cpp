@@ -1010,7 +1010,7 @@ bool Dspark::has_round_binding(const kd::RoundInputs& in) const noexcept {
 }
 
 void Dspark::bind_round(const kd::RoundInputs& in, Stream stream) {
-    SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= 3,
+    SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= kd::k_max_round_widths,
                  "draft::dspark::bind_round: invalid width count");
     advance_graphs_.clear();
     round_ = in;

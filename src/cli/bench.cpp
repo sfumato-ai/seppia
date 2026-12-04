@@ -41,7 +41,7 @@ void warmup_engine(Engine& engine, const text::ChatFormat& fmt, const std::strin
                    const bench::LongItem* long_item) {
     const std::vector<int32_t> stop = fmt.stop_ids();
     text::ChatOptions chat_opts;
-    chat_opts.reasoning_effort = effort;
+    if (!effort.empty()) chat_opts.reasoning_effort = effort;
     Sampling greedy;
     greedy.temperature = 0.0f;
 
@@ -69,7 +69,7 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
     nlohmann::ordered_json report = nlohmann::ordered_json::object();
     for (const auto& [name, prompt_text] : k_bench_prompts) {
         text::ChatOptions chat_opts;
-        chat_opts.reasoning_effort = effort;
+        if (!effort.empty()) chat_opts.reasoning_effort = effort;
         const nlohmann::ordered_json messages =
             nlohmann::ordered_json::array({{{"role", "user"}, {"content", prompt_text}}});
         const std::vector<int32_t> ids = fmt.render(messages, nlohmann::ordered_json(), chat_opts).ids;
@@ -136,7 +136,7 @@ int bench(int argc, char** argv) {
     int repeat_long = 1;
     int limit = 0;
     double temperature = 0.0;
-    std::string effort = "low";
+    std::string effort;
     std::string suite_spec = "v3";
     std::string bench_dir;
     std::string lengths_spec;
@@ -154,7 +154,7 @@ int bench(int argc, char** argv) {
     ap.option("--json", "PATH", "write machine-readable JSON report to PATH", &json_out);
     ap.option("--tokens", "N", "maximum tokens generated per run (default: 512)", &tokens);
     ap.option("--runs", "N", "repetitions per prompt / window <= 32K (default: 3)", &runs);
-    ap.option("--effort", "LEVEL", "reasoning effort (default: low)", &effort);
+    ap.option("--effort", "LEVEL", "reasoning effort (default: model default)", &effort);
     ap.option("--temperature", "F", "sampling temperature (default: 0.0)", &temperature);
     ap.parse(argc, argv);
 
