@@ -24,6 +24,11 @@ constexpr std::string_view k_split_pattern =
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+constexpr std::string_view k_qwen4_split_pattern =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
+    "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 std::array<std::string, 256> byte_symbols() {
   std::array<std::string, 256> out;
   std::int32_t next = 256;
@@ -50,7 +55,7 @@ struct SyntheticVocab {
   std::string chat_template;
 };
 
-SyntheticVocab build_synthetic_vocab() {
+SyntheticVocab build_synthetic_vocab(std::string_view split_pattern = k_split_pattern) {
   SyntheticVocab v;
   const auto syms = byte_symbols();
   Json vocab_obj = Json::object();
@@ -82,6 +87,12 @@ SyntheticVocab build_synthetic_vocab() {
   add_merge(" wor", "l");
   add_merge(" worl", "d");
   add_merge("'", "m");
+  add_merge("'", "t");
+  add_merge("d", "o");
+  add_merge("do", "n");
+  add_merge("'", "h");
+  add_merge("'h", "i");
+  add_merge("1", "2");
   add_merge(" ", " ");
 
   Json added_arr = Json::array();
@@ -122,7 +133,7 @@ SyntheticVocab build_synthetic_vocab() {
        {{"type", "Sequence"},
         {"pretokenizers",
          Json::array({{{"type", "Split"},
-                       {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                       {"pattern", {{"Regex", std::string(split_pattern)}}},
                        {"behavior", "Isolated"},
                        {"invert", false}},
                       {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}}})}}},
@@ -345,5 +356,33 @@ int main() {
     const seppia::gguf::File bad_file(bad_gguf);
     SEPPIA_TEST_THROWS(Tokenizer::from_gguf(bad_file), std::invalid_argument);
     SEPPIA_TEST_THROWS(ChatFormat::from_gguf(bad_file), std::invalid_argument);
+
+    const SyntheticVocab q4_sv = build_synthetic_vocab(k_qwen4_split_pattern);
+    const Tokenizer q4_json_tok = Tokenizer::from_json(q4_sv.hf_json);
+    const auto q4_gguf_path = tmp.child("qwen4_tok.gguf");
+    {
+      GgufWriter w;
+      w.kv_string("tokenizer.ggml.model", "gpt2");
+      w.kv_string("tokenizer.ggml.pre", "qwen35");
+      w.kv_string_array("tokenizer.ggml.tokens", q4_sv.tokens);
+      w.kv_i32_array("tokenizer.ggml.token_type", q4_sv.token_types);
+      w.kv_string_array("tokenizer.ggml.merges", q4_sv.merges);
+      w.write_file(q4_gguf_path);
+    }
+    const seppia::gguf::File q4_gfile(q4_gguf_path);
+    const Tokenizer q4_gguf_tok = Tokenizer::from_gguf(q4_gfile);
+    SEPPIA_TEST_EQ(q4_gguf_tok.pre_tokenizer(), std::string_view("qwen35"));
+
+    SEPPIA_TEST_EQ(hf_tok.encode("123", false).size(), std::size_t{2});
+    SEPPIA_TEST_EQ(q4_json_tok.encode("123", false).size(), std::size_t{3});
+    SEPPIA_TEST_EQ(q4_json_tok.encode("don't", false).size(), std::size_t{2});
+    SEPPIA_TEST_EQ(q4_json_tok.encode("'hi", false).size(), std::size_t{1});
+
+    for (const std::string_view s : {"don't I'm 12345 'hi Hello world!\n  ", "caf\xc3\xa9 9876"}) {
+      const auto a = q4_json_tok.encode(s, false);
+      const auto b = q4_gguf_tok.encode(s, false);
+      SEPPIA_TEST_CHECK(a == b);
+      SEPPIA_TEST_EQ(q4_json_tok.decode(a), std::string(s));
+    }
   });
 }

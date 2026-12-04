@@ -69,6 +69,7 @@ struct TokenBoundary {
 
 class Tokenizer {
  public:
+  enum class SplitRule : uint8_t { inkling2, qwen4 };
   static Tokenizer load(const std::filesystem::path& model_path);
   static Tokenizer from_json(std::string_view tokenizer_json);
   static Tokenizer from_gguf(const gguf::File& file);
@@ -114,6 +115,7 @@ class Tokenizer {
   StringIdMap added_by_content_;
   std::optional<int32_t> bos_id_;
   std::optional<int32_t> eos_id_;
+  SplitRule split_rule_ = SplitRule::inkling2;
   std::string pre_tokenizer_;
 };
 

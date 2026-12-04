@@ -24,6 +24,11 @@ constexpr std::string_view k_split_pattern =
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+constexpr std::string_view k_qwen4_split_pattern =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
+    "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
@@ -36,7 +41,7 @@ bool has_type(const Json& v, const char* name) {
   return v.is_object() && v.contains("type") && v["type"] == name;
 }
 
-void validate_pipeline(const Json& root, const Json& model) {
+Tokenizer::SplitRule validate_pipeline(const Json& root, const Json& model) {
   require(!root.contains("normalizer") || root["normalizer"].is_null(), "normalizer (expected none)");
   const Json& pre = root.at("pre_tokenizer");
   require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array() &&
@@ -45,9 +50,15 @@ void validate_pipeline(const Json& root, const Json& model) {
   const Json& split = pre["pretokenizers"][0];
   const Json& bytes = pre["pretokenizers"][1];
   require(has_type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
-              split["pattern"].value("Regex", std::string{}) == k_split_pattern &&
               split.value("behavior", std::string{}) == "Isolated" && split.value("invert", Json(false)) == false,
           "pre_tokenizer.Split");
+  const std::string regex = split["pattern"].value("Regex", std::string{});
+  Tokenizer::SplitRule rule = Tokenizer::SplitRule::inkling2;
+  if (regex == k_qwen4_split_pattern) {
+    rule = Tokenizer::SplitRule::qwen4;
+  } else {
+    require(regex == k_split_pattern, "pre_tokenizer.Split");
+  }
   require(has_type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
               bytes.value("use_regex", Json(true)) == false,
           "pre_tokenizer.ByteLevel");
@@ -59,6 +70,7 @@ void validate_pipeline(const Json& root, const Json& model) {
   for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
     require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
   }
+  return rule;
 }
 
 std::array<std::int32_t, 256> byte_to_codepoint() noexcept {
@@ -146,9 +158,11 @@ using ClassPred = bool (*)(std::uint16_t) noexcept;
 bool c_prefix(std::uint16_t m) noexcept { return !(m & (k_crlf | k_letter | k_n)); }
 bool c_upper(std::uint16_t m) noexcept { return (m & (k_lu | k_lt | k_lm | k_lo | k_m)) != 0; }
 bool c_lower(std::uint16_t m) noexcept { return (m & (k_ll | k_lm | k_lo | k_m)) != 0; }
+bool c_letter_mark(std::uint16_t m) noexcept { return (m & (k_letter | k_m)) != 0; }
 bool c_number(std::uint16_t m) noexcept { return (m & k_n) != 0; }
 bool c_blank(std::uint16_t m) noexcept { return (m & k_blank) != 0; }
 bool c_symbol(std::uint16_t m) noexcept { return !(m & (k_space | k_letter | k_n)); }
+bool c_symbol_no_mark(std::uint16_t m) noexcept { return !(m & (k_space | k_letter | k_m | k_n)); }
 bool c_crlf_slash(std::uint16_t m) noexcept { return (m & (k_crlf | k_slash)) != 0; }
 bool c_crlf(std::uint16_t m) noexcept { return (m & k_crlf) != 0; }
 bool c_space(std::uint16_t m) noexcept { return (m & k_space) != 0; }
@@ -198,18 +212,29 @@ std::size_t contraction(const TextView& t, std::size_t pos) noexcept {
   return pos;
 }
 
-std::size_t piece_end(const TextView& t, std::size_t pos) noexcept {
-  static constexpr Element k_a1[] = {{c_prefix, 0, 1}, {c_upper, 0, k_many}, {c_lower, 1, k_many}};
-  static constexpr Element k_a2[] = {{c_prefix, 0, 1}, {c_upper, 1, k_many}, {c_lower, 0, k_many}};
-  static constexpr Element k_a3[] = {{c_number, 1, 3}};
-  static constexpr Element k_a4[] = {{c_blank, 0, 1}, {c_symbol, 1, k_many}, {c_crlf_slash, 0, k_many}};
+std::size_t piece_end(const TextView& t, std::size_t pos, Tokenizer::SplitRule rule) noexcept {
   static constexpr Element k_a5[] = {{c_space, 0, k_many}, {c_crlf, 1, k_many}};
   static constexpr Element k_a6[] = {{c_space, 1, k_many}};
   std::size_t end = pos;
-  if (match_elements(t, k_a1, pos, false, end)) return contraction(t, end);
-  if (match_elements(t, k_a2, pos, false, end)) return contraction(t, end);
-  if (match_elements(t, k_a3, pos, false, end)) return end;
-  if (match_elements(t, k_a4, pos, false, end)) return end;
+  if (rule == Tokenizer::SplitRule::qwen4) {
+    static constexpr Element k_q1[] = {{c_prefix, 0, 1}, {c_letter_mark, 1, k_many}};
+    static constexpr Element k_q2[] = {{c_number, 1, 1}};
+    static constexpr Element k_q3[] = {{c_blank, 0, 1}, {c_symbol_no_mark, 1, k_many}, {c_crlf, 0, k_many}};
+    const std::size_t c_end = contraction(t, pos);
+    if (c_end > pos) return c_end;
+    if (match_elements(t, k_q1, pos, false, end)) return end;
+    if (match_elements(t, k_q2, pos, false, end)) return end;
+    if (match_elements(t, k_q3, pos, false, end)) return end;
+  } else {
+    static constexpr Element k_a1[] = {{c_prefix, 0, 1}, {c_upper, 0, k_many}, {c_lower, 1, k_many}};
+    static constexpr Element k_a2[] = {{c_prefix, 0, 1}, {c_upper, 1, k_many}, {c_lower, 0, k_many}};
+    static constexpr Element k_a3[] = {{c_number, 1, 3}};
+    static constexpr Element k_a4[] = {{c_blank, 0, 1}, {c_symbol, 1, k_many}, {c_crlf_slash, 0, k_many}};
+    if (match_elements(t, k_a1, pos, false, end)) return contraction(t, end);
+    if (match_elements(t, k_a2, pos, false, end)) return contraction(t, end);
+    if (match_elements(t, k_a3, pos, false, end)) return end;
+    if (match_elements(t, k_a4, pos, false, end)) return end;
+  }
   if (match_elements(t, k_a5, pos, false, end)) return end;
   if (match_elements(t, k_a6, pos, true, end)) return end;
   if (match_elements(t, k_a6, pos, false, end)) return end;
@@ -344,12 +369,13 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   const Json root = Json::parse(tokenizer_json);
   const Json& model = root.at("model");
-  validate_pipeline(root, model);
+  const SplitRule rule = validate_pipeline(root, model);
 
   const auto b2c = byte_to_codepoint();
   const auto byte_decoder = build_byte_decoder(b2c);
 
   Tokenizer tok;
+  tok.split_rule_ = rule;
   const Json& vocab = model.at("vocab");
   StringIdMap by_symbol;
   by_symbol.reserve(vocab.size());
@@ -436,7 +462,12 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
   tok.added_.assign(vocab_size, false);
   tok.bos_id_ = read_gguf_token_id(file, "tokenizer.ggml.bos_token_id", vocab_size);
   tok.eos_id_ = read_gguf_token_id(file, "tokenizer.ggml.eos_token_id", vocab_size);
-  if (const auto pre = file.kv_string("tokenizer.ggml.pre")) tok.pre_tokenizer_ = std::string(*pre);
+  if (const auto pre = file.kv_string("tokenizer.ggml.pre")) {
+    tok.pre_tokenizer_ = std::string(*pre);
+    if (*pre == "qwen2" || *pre == "qwen35" || *pre == "qwen4") {
+      tok.split_rule_ = SplitRule::qwen4;
+    }
+  }
 
   StringIdMap by_symbol;
   by_symbol.reserve(vocab_size);
@@ -560,7 +591,7 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids
   }
   const TextView t{cps, cls};
   for (std::size_t pos = 0; pos < cps.size();) {
-    const std::size_t end = piece_end(t, pos);
+    const std::size_t end = piece_end(t, pos, split_rule_);
     const std::size_t b = spans[pos].offset;
     const std::size_t e = end < spans.size() ? spans[end].offset : text.size();
     encode_piece(text.substr(b, e - b), ids);

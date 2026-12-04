@@ -911,7 +911,7 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
                 const dim3 blocks(static_cast<unsigned>((rows + 15) / 16));
                 with_fmt([&](auto ft) {
                     constexpr weights::DenseFormat k_f = decltype(ft)::value;
-                    constexpr int k_u = (k_f == weights::DenseFormat::bf16) ? k_mma_u_bf16 : Uq;
+                    constexpr int k_u = (k_f == weights::DenseFormat::bf16) ? ((K % 3 == 0) ? k_mma_u_bf16 : 2) : Uq;
                     launch_dense(gemv_mma_kernel<k_f, K, MM, SplitK, k_u, E, Gather, k_evict>,
                                  blocks, 32 * SplitK, 0, 1, false, use_pdl, stream, wp, sc, rows,
                                  0u, epi, rm);
@@ -1026,7 +1026,8 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
                         w.format == weights::DenseFormat::fp8 ||
                         w.format == weights::DenseFormat::int8;
     if (!native) return true;
-    return w.cols == 2304 || w.cols == 3072 || w.cols == 9216;
+    return w.cols == 256 || w.cols == 512 || w.cols == 2048 || w.cols == 2304 ||
+           w.cols == 3072 || w.cols == 4096 || w.cols == 8192 || w.cols == 9216;
 }
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
@@ -1037,18 +1038,28 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
         constexpr int MM = decltype(mc)::value;
         return GemvEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out};
     };
-    if (k == 2304) {
+    if (k == 256) {
+        dispatch_gemv<256, 256, 2, 2, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 512) {
+        dispatch_gemv<512, 256, 2, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 2048) {
+        dispatch_gemv<2048, 256, 4, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 2304) {
         dispatch_gemv<2304, 256, k_proj_splitk, k_mma_u_q_proj, GemvEpi, false>(w, m, facts, paths,
                                                                                 stream, make);
     } else if (k == 3072) {
         dispatch_gemv<3072, 32, 16, k_mma_u_q, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 4096) {
+        dispatch_gemv<4096, 0, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 8192) {
+        dispatch_gemv<8192, 0, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 9216) {
         dispatch_gemv<9216, 0, 16, k_mma_u_q, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else {
         SEPPIA_CHECK(w.format != weights::DenseFormat::bf16 &&
                          w.format != weights::DenseFormat::fp8 &&
                          w.format != weights::DenseFormat::int8,
-                     "dense::gemv: native formats require k in {2304, 3072, 9216}");
+                     "dense::gemv: unsupported native k");
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         dispatch_m(m, "dense::gemv: m must be in 1..8", [&](auto mc) {
             auto epi = make(mc);

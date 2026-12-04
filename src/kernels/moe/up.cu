@@ -11,14 +11,16 @@ namespace {
 
 using namespace detail;
 
-template <weights::ExpertFormat k_fmt, bool k_split, bool k_loop>
-__global__ void __launch_bounds__(k_up_warps * 32)
+template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_split,
+          bool k_loop, bool k_softcap>
+__global__ void __launch_bounds__((kH / 128) * 32, 1)
 moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const void* __restrict__ ws,
                       const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out) {
-    constexpr int k_k = k_h;
+    using D = MoeDims<kH, kI, kExperts>;
+    constexpr int k_k = kH;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, k_k);
-    __shared__ float red[k_up_warps][32][4];
+    __shared__ float red[D::k_up_warps][32][4];
     __shared__ float tile_out[k_tile][k_max_m + 1];
 
     const int lane = threadIdx.x & 31;
@@ -36,7 +38,7 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
 
     for_each_unique_slot<k_loop>(idx, nslots, lo, hi, [&](int, int e, uint64_t mask) {
         std::size_t row0 = 0, row1 = 0;
-        up_row_pair<k_split>(e, tile, g, row0, row1);
+        up_row_pair<k_split, kI>(e, tile, g, row0, row1);
         const bool on = g < m && (((mask >> (8 * g)) & 0xFFu) != 0);
 
         uint32_t a0[16];
@@ -53,37 +55,99 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
             mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
         }
-        store_up_tile<k_up_warps, k_split>(warp, lane, g, t, tile, m, mask, d, red, tile_out, out);
+        store_up_tile<D::k_up_warps, k_split, kI, k_softcap>(warp, lane, g, t, tile, m, mask, d,
+                                                             red, tile_out, out);
         if constexpr (k_loop) __syncthreads();
     });
 }
 
-template <int k_fmt>
+template <int kH, int kI, int kExperts, int k_fmt, bool k_softcap>
 void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weights::Expert& expert,
                        uint16_t* out, bool split, bool evict_first, bool enable_pdl,
                        Stream stream) {
+    using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
     const int gy = m == 1 ? k_topk : std::min(m * k_topk, k_fmt == 0 ? 24 : 16);
-    const dim3 grid(2 * k_i / k_tile, gy);
+    const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_bool(m == 1, [&](auto m1_c) {
             dispatch_evict(evict_first, [&](auto evict_c) {
-                if constexpr (k_fmt == 0 && !decltype(m1_c)::value) {
+                if constexpr (k_fmt == 0 && !decltype(m1_c)::value && kH == 2304 && kI == 1152 &&
+                              kExperts == 128 && k_softcap) {
                     CUDA_CHECK(pdl_launch(
                         moe_up_compact_w9_kernel<decltype(split_c)::value, decltype(evict_c)::value>,
-                        grid, dim3(k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
+                        grid, dim3(D::k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
                         m, out));
                 } else {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_compact_kernel<k_fmt, decltype(split_c)::value, decltype(m1_c)::value,
+                        moe_up_compact_kernel<kH, kI, kExperts, k_fmt, decltype(split_c)::value,
+                                              decltype(m1_c)::value, k_softcap,
                                               decltype(evict_c)::value>,
-                        grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
+                        grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
                         out));
                 }
             });
         });
+    });
+}
+
+template <int kH, int kI, int kExperts, bool k_softcap>
+void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
+             uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    using D = MoeDims<kH, kI, kExperts>;
+    SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
+    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
+                 "moe::up: null argument");
+    const weights::ExpertFormat fmt = expert.w13_format;
+    if (fmt == weights::ExpertFormat::nvfp4) {
+        SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
+                     "moe::up: nvfp4 requires w13_scale and w13_factor");
+    } else if (fmt == weights::ExpertFormat::mxfp8) {
+        SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
+    }
+    SEPPIA_CHECK(kH % expert_block_qk(fmt) == 0, "moe::up: hidden dim not divisible by block size");
+
+    const bool split = expert.gate_up == weights::GateUpLayout::split;
+    const bool enable_pdl = paths.pdl == gpu::PdlMode::on && facts.has_pdl;
+    const bool evict_first = paths.l2_hints == gpu::L2HintMode::evict_first && facts.has_l2_evict_first;
+    const int gy = facts.has_clusters ? m * k_topk : std::max(k_topk, m * k_topk / k_up_slot_div);
+    const dim3 grid(2 * kI / k_tile, gy);
+    const bool loop = gy < m * k_topk;
+
+#ifdef SEPPIA_HAS_SM120A
+    if constexpr (kH == 2304 && kI == 1152 && kExperts == 128 && k_softcap) {
+        if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma &&
+            (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
+            detail::up_120a(x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first,
+                            enable_pdl, stream);
+            return;
+        }
+    }
+#endif
+    dispatch_expert_format(fmt, [&](auto fmt_tag) {
+        if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::nvfp4) {
+            launch_up_compact<kH, kI, kExperts, 0, k_softcap>(x_bf16, m, idx, expert, out_bf16,
+                                                              split, evict_first, enable_pdl, stream);
+        } else if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::mxfp8) {
+            launch_up_compact<kH, kI, kExperts, 1, k_softcap>(x_bf16, m, idx, expert, out_bf16,
+                                                              split, evict_first, enable_pdl, stream);
+        } else if constexpr (kH % expert_block_qk(decltype(fmt_tag)::value) == 0) {
+            const auto* w = static_cast<const uint8_t*>(expert.w13);
+            dispatch_bool(split, [&](auto split_c) {
+                dispatch_bool(loop, [&](auto loop_c) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_generic_kernel<kH, kI, kExperts, decltype(fmt_tag)::value,
+                                              decltype(split_c)::value, decltype(loop_c)::value,
+                                              k_softcap>,
+                        grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
+                        expert.w13_scale, expert.w13_factor, m, out_bf16));
+                });
+            });
+        } else {
+            SEPPIA_UNREACHABLE();
+        }
     });
 }
 
@@ -178,54 +242,21 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
         uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
         const Shape& shape) {
-    SEPPIA_CHECK(shape.is_inkling_fast(), "moe::up: unsupported MoE shape");
-    SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
-    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
-                 "moe::up: null argument");
-    const weights::ExpertFormat fmt = expert.w13_format;
-    if (fmt == weights::ExpertFormat::nvfp4) {
-        SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
-                     "moe::up: nvfp4 requires w13_scale and w13_factor");
-    } else if (fmt == weights::ExpertFormat::mxfp8) {
-        SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
-    }
-    SEPPIA_CHECK(k_h % expert_block_qk(fmt) == 0, "moe::up: hidden dim not divisible by block size");
-
-    const bool split = expert.gate_up == weights::GateUpLayout::split;
-    const bool enable_pdl = paths.pdl == gpu::PdlMode::on && facts.has_pdl;
-    const bool evict_first = paths.l2_hints == gpu::L2HintMode::evict_first && facts.has_l2_evict_first;
-    const int gy = facts.has_clusters ? m * k_topk : std::max(k_topk, m * k_topk / k_up_slot_div);
-    const dim3 grid(2 * k_i / k_tile, gy);
-    const bool loop = gy < m * k_topk;
-
-#ifdef SEPPIA_HAS_SM120A
-    if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma &&
-        (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
-        detail::up_120a(x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first,
-                        enable_pdl, stream);
-        return;
-    }
-#endif
-    dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::nvfp4) {
-            launch_up_compact<0>(x_bf16, m, idx, expert, out_bf16, split, evict_first, enable_pdl,
-                                 stream);
-        } else if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::mxfp8) {
-            launch_up_compact<1>(x_bf16, m, idx, expert, out_bf16, split, evict_first, enable_pdl,
-                                 stream);
+    if (shape.is_inkling_fast()) {
+        if (shape.softcap_act) {
+            up_impl<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
         } else {
-            const auto* w = static_cast<const uint8_t*>(expert.w13);
-            dispatch_bool(split, [&](auto split_c) {
-                dispatch_bool(loop, [&](auto loop_c) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_up_generic_kernel<decltype(fmt_tag)::value, decltype(split_c)::value,
-                                              decltype(loop_c)::value>,
-                        grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
-                        expert.w13_scale, expert.w13_factor, m, out_bf16));
-                });
-            });
+            up_impl<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
         }
-    });
+    } else if (shape.is_qwen4()) {
+        if (shape.softcap_act) {
+            up_impl<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
+        } else {
+            up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
+        }
+    } else {
+        SEPPIA_CHECK(false, "moe::up: unsupported MoE shape");
+    }
 }
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,

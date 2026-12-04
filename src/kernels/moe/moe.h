@@ -23,17 +23,34 @@ struct Shape {
     int inter = 1152;
     int experts = 128;
     int top_k = 8;
+    bool softcap_act = true;
 
     constexpr bool is_inkling_fast() const noexcept {
         return hidden == 2304 && inter == 1152 && experts == 128 && top_k == 8;
     }
 
+    constexpr bool is_qwen4() const noexcept {
+        return hidden == 2048 && inter == 512 && experts == 256 && top_k == 8;
+    }
+
+    static constexpr Shape qwen4() noexcept {
+        return Shape{
+            .hidden = 2048,
+            .inter = 512,
+            .experts = 256,
+            .top_k = 8,
+            .softcap_act = false,
+        };
+    }
+
     static constexpr Shape from(const ModelConfig& cfg) noexcept {
+        const bool inkling = cfg.hidden == 2304 && cfg.inter_size == 1152 && cfg.experts == 128;
         return Shape{
             .hidden = cfg.hidden,
             .inter = cfg.inter_size,
             .experts = cfg.experts,
             .top_k = cfg.top_k,
+            .softcap_act = inkling,
         };
     }
 };
@@ -182,7 +199,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
                      weights::ExpertFormat format, uint16_t* out_bf16, Stream stream);
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, Stream stream, const Shape& shape = {});
+          int32_t* counts, Stream stream, const Shape& shape = {}, bool use_softmax = false);
 
 void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream);
 
@@ -195,7 +212,7 @@ void wgemm_down(const weights::Expert& expert, const uint16_t* act_bf16, int tok
                 Stream stream);
 
 bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout layout,
-                         bool is_up, const gpu::Facts& facts) noexcept;
+                         bool is_up, const gpu::Facts& facts, const Shape& shape = {}) noexcept;
 
 void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8,
                   float* out_scales, Stream stream);
@@ -209,7 +226,7 @@ void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const
                     const gpu::Facts& facts, Stream stream);
 
 bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout layout,
-                          bool is_up, const gpu::Facts& facts) noexcept;
+                          bool is_up, const gpu::Facts& facts, const Shape& shape = {}) noexcept;
 
 void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
                    float* out_scales, Stream stream);

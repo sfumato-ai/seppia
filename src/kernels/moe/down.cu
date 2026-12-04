@@ -11,8 +11,8 @@ namespace {
 
 using namespace detail;
 
-template <weights::ExpertFormat k_fmt, bool Tree = false>
-__global__ void __launch_bounds__(k_down_warps * 32)
+template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool Tree = false>
+__global__ void __launch_bounds__((kI / 128) * k_down_par * 32)
 moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
                               const void* __restrict__ ws, const float* __restrict__ wfactor,
@@ -20,10 +20,11 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
                               float* __restrict__ conv_state, float* __restrict__ out,
                               float* __restrict__ conv_hist,
                               const uint8_t* __restrict__ tree_mask = nullptr) {
-    constexpr int k_k = k_i;
-    constexpr int k_r = k_h;
+    using D = MoeDims<kH, kI, kExperts>;
+    constexpr int k_k = kI;
+    constexpr int k_r = kH;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, k_k);
-    __shared__ float part[k_down_warps][32][4];
+    __shared__ float part[D::k_down_warps][32][4];
     __shared__ float ybuf[k_topk * k_max_m][k_tile][k_max_m];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ unsigned long long umask[k_topk * k_max_m];
@@ -43,8 +44,8 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
 
     pdl_wait();
     const int u_count = nuniq;
-    const int p = warp / k_down_groups;
-    const int c = 4 * (warp % k_down_groups) + t;
+    const int p = warp / D::k_down_groups;
+    const int c = 4 * (warp % D::k_down_groups) + t;
 
 #pragma unroll 1
     for (int base = 0; base < u_count; base += k_down_par) {
@@ -60,22 +61,25 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
             decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, c, a1);
 
             uint32_t xv[16];
-            load_act_chunk_or_zero<true>(act, umask[u], g, m, c, xv);
+            load_act_chunk_or_zero<true, kI>(act, umask[u], g, m, c, xv);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
                 mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
             }
         }
-        reduce_down_par_tile(warp, lane, g, t, base, u_count, d, part, ybuf);
+        reduce_down_par_tile<D::k_down_groups, D::k_down_warps>(warp, lane, g, t, base, u_count,
+                                                                 d, part, ybuf);
     }
     pdl_trigger();
     combine_ybuf_to_sbuf(m, wts, slot_u, ybuf, sbuf);
-    apply_down_epilogue<k_tile, Tree>(tile, m, sbuf, conv_w, conv_state, out, conv_hist, tree_mask);
+    apply_down_epilogue<k_tile, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
+                                          tree_mask);
 }
 
-template <weights::ExpertFormat k_fmt, bool k_loop, bool Tree = false>
-__global__ void __launch_bounds__(k_split_warps * 32)
+template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_loop,
+          bool Tree = false>
+__global__ void __launch_bounds__((kI / 128) * 32, 1)
 moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                               const float* __restrict__ wts, const uint8_t* __restrict__ w,
                               const void* __restrict__ ws, const float* __restrict__ wfactor,
@@ -84,11 +88,12 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
                               float* __restrict__ conv_hist, uint16_t* __restrict__ down_y,
                               uint32_t* __restrict__ arrived,
                               const uint8_t* __restrict__ tree_mask = nullptr) {
-    constexpr int k_k = k_i;
-    constexpr int k_r = k_h;
+    using D = MoeDims<kH, kI, kExperts>;
+    constexpr int k_k = kI;
+    constexpr int k_r = kH;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, k_k);
-    __shared__ float part[k_split_warps][32][4];
-    __shared__ int first[k_topk * k_max_m + k_experts];
+    __shared__ float part[D::k_split_warps][32][4];
+    __shared__ int first[k_topk * k_max_m + kExperts];
     __shared__ float sbuf[k_max_m][k_tile];
     __shared__ bool last;
 
@@ -111,25 +116,27 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
         decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, c, a1);
 
         uint32_t xv[16];
-        load_act_chunk_or_zero<true>(act, mask, g, m, c, xv);
+        load_act_chunk_or_zero<true, kI>(act, mask, g, m, c, xv);
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
             mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
         }
-        store_down_split_tile(warp, lane, g, t, tile, slot, m, d, part, down_y);
+        store_down_split_tile<D::k_split_warps>(warp, lane, g, t, tile, slot, m, d, part, down_y);
     });
 
-    finish_down_split<Tree>(tile, m, warp, lane, lo, hi, wts, conv_w, conv_state, out, conv_hist,
-                            down_y, arrived, first, sbuf, last, tree_mask);
+    finish_down_split<Tree, kH, kExperts>(tile, m, warp, lane, lo, hi, wts, conv_w, conv_state,
+                                          out, conv_hist, down_y, arrived, first, sbuf, last,
+                                          tree_mask);
 }
 
-template <int k_fmt, bool Tree>
+template <int kH, int kI, int kExperts, int k_fmt, bool Tree>
 void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                       const weights::Expert& expert, const float* conv_w, float* conv_state,
                       float* out, float* conv_hist, const uint8_t* tree_mask, const Workspace& ws,
                       const gpu::Facts& facts, bool evict_first, bool enable_pdl, Stream stream) {
+    using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
@@ -137,19 +144,24 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
     dispatch_evict(evict_first, [&](auto evict_c) {
         constexpr l2::Evict k_evict = decltype(evict_c)::value;
         if (m == 1) {
-            if constexpr (k_fmt == 0) {
+            if constexpr (k_fmt == 0 && kI == 1152) {
                 dispatch_bool(small_sm_grid, [&](auto pipe_c) {
                     CUDA_CHECK(pdl_launch(
                         moe_down_m1_stream4_kernel<decltype(evict_c)::value, decltype(pipe_c)::value>,
-                        dim3(k_h / 4), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, wf,
+                        dim3(kH / 4), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, wf,
                         conv_w, conv_state, out, conv_hist));
                 });
-            } else if (small_sm_grid) {
-                CUDA_CHECK(pdl_launch(moe_down_m1_stream2_mxfp8_kernel<k_evict>, dim3(k_h / 2),
+            } else if constexpr (k_fmt == 0) {
+                CUDA_CHECK(pdl_launch(
+                    moe_down_fused8_compact_kernel<kH, kI, kExperts, 0, k_evict, Tree>,
+                    dim3(kH / 8), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act, idx, wts,
+                    w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
+            } else if (kI == 1152 && small_sm_grid) {
+                CUDA_CHECK(pdl_launch(moe_down_m1_stream2_mxfp8_kernel<k_evict>, dim3(kH / 2),
                                       dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc,
                                       conv_w, conv_state, out, conv_hist));
             } else {
-                CUDA_CHECK(pdl_launch(moe_down_m1_warp_kernel<k_evict>, dim3(k_h / 8),
+                CUDA_CHECK(pdl_launch(moe_down_m1_warp_kernel<kH, kI, k_evict>, dim3(kH / 8),
                                       dim3(k_topk * 32), 0, stream, enable_pdl, act, idx, wts, w,
                                       sc, conv_w, conv_state, out, conv_hist));
             }
@@ -158,75 +170,77 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
         if (small_sm_grid) {
             if constexpr (k_fmt == 0) {
                 if (m >= 5) {
-                    const int grid_n = std::max(k_down_tiles + 1, 2 * facts.sms);
-                    const int max_sharers = (grid_n + k_down_tiles - 1) / k_down_tiles + 1;
+                    const int grid_n = std::max(D::k_down_tiles + 1, 2 * facts.sms);
+                    const int max_sharers = (grid_n + D::k_down_tiles - 1) / D::k_down_tiles + 1;
                     const std::size_t need_scratch_bytes =
-                        static_cast<std::size_t>(k_down_tiles) *
+                        static_cast<std::size_t>(D::k_down_tiles) *
                         static_cast<std::size_t>(max_sharers) * static_cast<std::size_t>(m) *
                         static_cast<std::size_t>(k_tile) * sizeof(float);
                     const std::size_t need_counter_bytes =
-                        static_cast<std::size_t>(k_down_tiles) * sizeof(uint32_t);
+                        static_cast<std::size_t>(D::k_down_tiles) * sizeof(uint32_t);
                     if (ws.scratch != nullptr && ws.counters != nullptr &&
                         ws.scratch_bytes >= need_scratch_bytes &&
                         ws.counter_bytes >= need_counter_bytes) {
-                        CUDA_CHECK(pdl_launch(moe_down_16_4wred_kernel<0, true, k_evict, Tree>,
-                                              dim3(grid_n), dim3(k_split_warps * 32), 0, stream,
-                                              false, act, idx, wts, w, sc, wf, m, conv_w,
-                                              conv_state, out, conv_hist,
-                                              static_cast<float*>(ws.scratch), ws.counters,
-                                              max_sharers, tree_mask));
+                        CUDA_CHECK(pdl_launch(
+                            moe_down_16_4wred_kernel<kH, kI, kExperts, 0, true, k_evict, Tree>,
+                            dim3(grid_n), dim3(D::k_split_warps * 32), 0, stream, false, act, idx,
+                            wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist,
+                            static_cast<float*>(ws.scratch), ws.counters, max_sharers, tree_mask));
                         return;
                     }
                 }
-                CUDA_CHECK(pdl_launch(moe_down_fused16_direct_kernel<0, k_evict, Tree>,
-                                      dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream,
-                                      enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state,
-                                      out, conv_hist, tree_mask));
+                CUDA_CHECK(pdl_launch(
+                    moe_down_fused16_direct_kernel<kH, kI, kExperts, 0, k_evict, Tree>,
+                    dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act,
+                    idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
             } else {
-                CUDA_CHECK(pdl_launch(moe_down_16_4wred_kernel<1, false, k_evict, Tree>,
-                                      dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream,
-                                      enable_pdl, act, idx, wts, w, sc, wf, m, conv_w, conv_state,
-                                      out, conv_hist, nullptr, nullptr, 1, tree_mask));
+                CUDA_CHECK(pdl_launch(
+                    moe_down_16_4wred_kernel<kH, kI, kExperts, 1, false, k_evict, Tree>,
+                    dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act,
+                    idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, nullptr, nullptr, 1,
+                    tree_mask));
             }
             return;
         }
         if (facts.sms > 0 && facts.sms < 160) {
-            CUDA_CHECK(pdl_launch(moe_down_fused8_compact_kernel<k_fmt, k_evict, Tree>,
-                                  dim3(k_h / 8), dim3(k_split_warps * 32), 0, stream, enable_pdl,
-                                  act, idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist,
-                                  tree_mask));
+            CUDA_CHECK(pdl_launch(
+                moe_down_fused8_compact_kernel<kH, kI, kExperts, k_fmt, k_evict, Tree>,
+                dim3(kH / 8), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act, idx, wts, w,
+                sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
             return;
         }
-        CUDA_CHECK(pdl_launch(moe_down_fused_compact_kernel<k_fmt, k_evict, Tree>,
-                              dim3(k_down_tiles), dim3(k_split_warps * 32), 0, stream, enable_pdl,
-                              act, idx, wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist,
-                              tree_mask));
+        CUDA_CHECK(pdl_launch(
+            moe_down_fused_compact_kernel<kH, kI, kExperts, k_fmt, k_evict, Tree>,
+            dim3(D::k_down_tiles), dim3(D::k_split_warps * 32), 0, stream, enable_pdl, act, idx,
+            wts, w, sc, wf, m, conv_w, conv_state, out, conv_hist, tree_mask));
     });
 }
 
-template <weights::ExpertFormat k_fmt, bool Tree>
+template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool Tree>
 void launch_down_generic(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                          const weights::Expert& expert, const float* conv_w, float* conv_state,
                          float* out, float* conv_hist, const uint8_t* tree_mask, const Workspace& ws,
                          bool use_split, bool enable_pdl, Stream stream) {
+    using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     if (!use_split) {
-        CUDA_CHECK(pdl_launch(moe_down_fused_generic_kernel<k_fmt, Tree>, dim3(k_down_tiles),
-                              dim3(k_down_warps * 32), 0, stream, enable_pdl, act, idx, wts, w,
-                              expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out,
-                              conv_hist, tree_mask));
+        CUDA_CHECK(pdl_launch(
+            moe_down_fused_generic_kernel<kH, kI, kExperts, k_fmt, Tree>, dim3(D::k_down_tiles),
+            dim3(D::k_down_warps * 32), 0, stream, enable_pdl, act, idx, wts, w, expert.w2_scale,
+            expert.w2_factor, m, conv_w, conv_state, out, conv_hist, tree_mask));
         return;
     }
     const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
     dispatch_bool(gy < m * k_topk, [&](auto loop_c) {
         CUDA_CHECK(pdl_launch(
-            moe_down_split_generic_kernel<k_fmt, decltype(loop_c)::value, Tree>,
-            dim3(k_down_tiles, gy), dim3(k_split_warps * 32), 0, stream, false, act, idx, wts, w,
-            expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out, conv_hist,
+            moe_down_split_generic_kernel<kH, kI, kExperts, k_fmt, decltype(loop_c)::value, Tree>,
+            dim3(D::k_down_tiles, gy), dim3(D::k_split_warps * 32), 0, stream, false, act, idx,
+            wts, w, expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out, conv_hist,
             static_cast<uint16_t*>(ws.scratch), ws.counters, tree_mask));
     });
 }
 
+template <int kH, int kI, int kExperts>
 void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const weights::Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
@@ -247,8 +261,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     } else if (fmt == weights::ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8 requires w2_scale");
     }
-    SEPPIA_CHECK(k_i % expert_block_qk(fmt) == 0,
-                 "moe::down: inter dim 1152 is not divisible by expert w2 block size");
+    SEPPIA_CHECK(kI % expert_block_qk(fmt) == 0,
+                 "moe::down: inter dim is not divisible by expert w2 block size");
 
     bool use_split = false;
     if (fmt == weights::ExpertFormat::nvfp4) {
@@ -260,9 +274,10 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                     ws.counters != nullptr;
     }
     if (use_split) {
-        SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= decode_scratch_bytes(m),
+        const Shape s{.hidden = kH, .inter = kI, .experts = kExperts, .top_k = k_topk};
+        SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= decode_scratch_bytes(m, s),
                      "moe::down: split_k requires workspace scratch");
-        SEPPIA_CHECK(ws.counters != nullptr && ws.counter_bytes >= decode_counter_bytes(m),
+        SEPPIA_CHECK(ws.counters != nullptr && ws.counter_bytes >= decode_counter_bytes(m, s),
                      "moe::down: split_k requires workspace counters");
     }
 
@@ -273,31 +288,34 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (!use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
-        facts.has_block_scaled_mma &&
-        (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
-        detail::down_120a(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                          conv_hist_f32, ws, use_split, evict_first, enable_pdl, stream);
-        return;
+    if constexpr (kH == 2304 && kI == 1152 && kExperts == 128) {
+        if (!use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+            facts.has_block_scaled_mma &&
+            (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
+            detail::down_120a(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                              conv_hist_f32, ws, use_split, evict_first, enable_pdl, stream);
+            return;
+        }
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
         constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
         if constexpr (k_f == weights::ExpertFormat::nvfp4) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast<0, decltype(tree_c)::value>(
+                launch_down_fast<kH, kI, kExperts, 0, decltype(tree_c)::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
             });
         } else if constexpr (k_f == weights::ExpertFormat::mxfp8) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast<1, decltype(tree_c)::value>(
+                launch_down_fast<kH, kI, kExperts, 1, decltype(tree_c)::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
             });
-        } else if constexpr (k_i % expert_block_qk(decltype(fmt_tag)::value) == 0) {
+        } else if constexpr (kI % expert_block_qk(decltype(fmt_tag)::value) == 0) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_generic<decltype(fmt_tag)::value, decltype(tree_c)::value>(
+                launch_down_generic<kH, kI, kExperts, decltype(fmt_tag)::value,
+                                    decltype(tree_c)::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, use_split, enable_pdl, stream);
             });
@@ -313,9 +331,15 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream, const Shape& shape) {
-    SEPPIA_CHECK(shape.is_inkling_fast(), "moe::down: unsupported MoE shape");
-    down_impl(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, nullptr,
-              ws, facts, paths, stream);
+    if (shape.is_inkling_fast()) {
+        down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                   conv_hist_f32, nullptr, ws, facts, paths, stream);
+    } else if (shape.is_qwen4()) {
+        down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                  conv_hist_f32, nullptr, ws, facts, paths, stream);
+    } else {
+        SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
+    }
 }
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
@@ -323,9 +347,15 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
                const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
                Stream stream, const Shape& shape) {
-    SEPPIA_CHECK(shape.is_inkling_fast(), "moe::down_tree: unsupported MoE shape");
-    down_impl(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, tree_mask,
-              ws, facts, paths, stream);
+    if (shape.is_inkling_fast()) {
+        down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                   conv_hist_f32, tree_mask, ws, facts, paths, stream);
+    } else if (shape.is_qwen4()) {
+        down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                  conv_hist_f32, tree_mask, ws, facts, paths, stream);
+    } else {
+        SEPPIA_CHECK(false, "moe::down_tree: unsupported MoE shape");
+    }
 }
 
 }  // namespace seppia::kernels::moe

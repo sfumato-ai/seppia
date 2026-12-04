@@ -192,14 +192,24 @@ router_generic_logits_kernel(const __nv_bfloat16* __restrict__ x,
     if (lane == 0) logits[static_cast<std::size_t>(tok) * experts + e] = acc;
 }
 
+template <bool UseSoftmax>
 __global__ void __launch_bounds__(256)
 router_generic_topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                            int experts, int top_k, int32_t* __restrict__ idx,
                            float* __restrict__ wts) {
     const int tok = static_cast<int>(blockIdx.x);
-    common::block_sigmoid_topk_256<false>(logits + static_cast<std::size_t>(tok) * experts, bias,
-                                          experts, top_k, idx + static_cast<std::size_t>(tok) * top_k,
-                                          wts + static_cast<std::size_t>(tok) * top_k, nullptr);
+    if constexpr (UseSoftmax) {
+        (void)bias;
+        common::block_softmax_topk_256<false>(
+            logits + static_cast<std::size_t>(tok) * experts, experts, top_k,
+            idx + static_cast<std::size_t>(tok) * top_k,
+            wts + static_cast<std::size_t>(tok) * top_k, nullptr);
+    } else {
+        common::block_sigmoid_topk_256<false>(
+            logits + static_cast<std::size_t>(tok) * experts, bias, experts, top_k,
+            idx + static_cast<std::size_t>(tok) * top_k,
+            wts + static_cast<std::size_t>(tok) * top_k, nullptr);
+    }
 }
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
@@ -210,8 +220,11 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                  "dense::router: invalid shape");
     SEPPIA_CHECK(args.x_bf16 && args.w_bf16 && args.idx && args.wts,
                  "dense::router: null argument");
+    SEPPIA_CHECK(!args.use_softmax || args.bias == nullptr,
+                 "dense::router: softmax routing does not support bias");
 
-    if (args.hidden != k_h || args.experts != k_experts || args.top_k != 8 || args.bias == nullptr) {
+    if (args.use_softmax || args.hidden != k_h || args.experts != k_experts || args.top_k != 8 ||
+        args.bias == nullptr) {
         SEPPIA_CHECK(args.workspace.scratch != nullptr &&
                          args.workspace.scratch_bytes >= router_logits_bytes(args.m, args.experts),
                      "dense::router: workspace.scratch too small");
@@ -222,8 +235,13 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             static_cast<const __nv_bfloat16*>(args.x_bf16),
             static_cast<const __nv_bfloat16*>(args.w_bf16), args.hidden, args.experts, ws_logits);
         CUDA_CHECK(cudaGetLastError());
-        router_generic_topk_kernel<<<static_cast<unsigned>(args.m), 256, 0, stream>>>(
-            ws_logits, args.bias, args.experts, args.top_k, args.idx, args.wts);
+        if (args.use_softmax) {
+            router_generic_topk_kernel<true><<<static_cast<unsigned>(args.m), 256, 0, stream>>>(
+                ws_logits, args.bias, args.experts, args.top_k, args.idx, args.wts);
+        } else {
+            router_generic_topk_kernel<false><<<static_cast<unsigned>(args.m), 256, 0, stream>>>(
+                ws_logits, args.bias, args.experts, args.top_k, args.idx, args.wts);
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }

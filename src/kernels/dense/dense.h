@@ -127,6 +127,7 @@ struct Router {
     int experts = 128;
     int top_k = 8;
     Workspace workspace{};
+    bool use_softmax = false;
 };
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);

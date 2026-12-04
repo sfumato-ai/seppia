@@ -226,15 +226,25 @@ combine_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
     l2::st16<l2::Evict::last>(out + static_cast<std::size_t>(t) * k_row_u4 + c, packed, pol_last);
 }
 
+template <bool UseSoftmax>
 __global__ void __launch_bounds__(256)
 topk_generic_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
                     int experts, int top_k, int32_t* __restrict__ idx, float* __restrict__ wts,
                     int32_t* __restrict__ counts) {
     const int t = static_cast<int>(blockIdx.x);
     if (t >= tokens) return;
-    common::block_sigmoid_topk_256<true>(logits + static_cast<std::size_t>(t) * experts, bias,
-                                         experts, top_k, idx + static_cast<std::size_t>(t) * top_k,
-                                         wts + static_cast<std::size_t>(t) * top_k, counts);
+    if constexpr (UseSoftmax) {
+        (void)bias;
+        common::block_softmax_topk_256<true>(
+            logits + static_cast<std::size_t>(t) * experts, experts, top_k,
+            idx + static_cast<std::size_t>(t) * top_k,
+            wts + static_cast<std::size_t>(t) * top_k, counts);
+    } else {
+        common::block_sigmoid_topk_256<true>(
+            logits + static_cast<std::size_t>(t) * experts, bias, experts, top_k,
+            idx + static_cast<std::size_t>(t) * top_k,
+            wts + static_cast<std::size_t>(t) * top_k, counts);
+    }
 }
 
 __global__ void __launch_bounds__(256)
@@ -290,7 +300,7 @@ combine_generic_kernel(const uint16_t* __restrict__ down, const float* __restric
 }  // namespace
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, Stream stream, const Shape& shape) {
+          int32_t* counts, Stream stream, const Shape& shape, bool use_softmax) {
     SEPPIA_CHECK(tokens >= 0, "moe::topk: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(shape.experts > 0 && shape.experts <= common::k_max_generic_topk_experts &&
@@ -299,15 +309,20 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
                  "moe::topk: invalid shape");
     SEPPIA_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr,
                  "moe::topk: null pointer");
+    SEPPIA_CHECK(!use_softmax || bias_f32 == nullptr,
+                 "moe::topk: softmax routing does not support bias");
     if (counts != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(
             counts, 0, static_cast<std::size_t>(shape.experts) * sizeof(int32_t), stream));
     }
-    if (shape.experts == k_experts && shape.top_k == k_topk && bias_f32 != nullptr) {
+    if (!use_softmax && shape.experts == k_experts && shape.top_k == k_topk && bias_f32 != nullptr) {
         topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
             logits_f32, bias_f32, tokens, idx, wts, counts);
+    } else if (use_softmax) {
+        topk_generic_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            logits_f32, bias_f32, tokens, shape.experts, shape.top_k, idx, wts, counts);
     } else {
-        topk_generic_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+        topk_generic_kernel<false><<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
             logits_f32, bias_f32, tokens, shape.experts, shape.top_k, idx, wts, counts);
     }
     CUDA_CHECK(cudaGetLastError());

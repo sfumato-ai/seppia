@@ -270,11 +270,74 @@ void test_default_alignment_and_rejections() {
     }
 }
 
+
+void write_single_f32_gguf(const std::filesystem::path& path, std::string_view tensor_name,
+                           const std::vector<float>& vals) {
+    ByteWriter w;
+    w.raw("GGUF", 4);
+    w.pod<uint32_t>(3);
+    w.pod<uint64_t>(1);
+    w.pod<uint64_t>(0);
+    w.str(tensor_name);
+    w.pod<uint32_t>(1);
+    w.pod<uint64_t>(vals.size());
+    w.pod<uint32_t>(0);
+    w.pod<uint64_t>(0);
+    w.pad_to(32);
+    w.raw(vals.data(), vals.size() * sizeof(float));
+    w.write_to(path);
+}
+
+void test_split_and_external_gguf() {
+    test::TempDir tmp("seppia_gguf_split");
+    const auto shard1 = tmp.child("Qwen4-UD-IQ4_XS-00001-of-00002.gguf");
+    const auto shard2 = tmp.child("Qwen4-UD-IQ4_XS-00002-of-00002.gguf");
+    write_single_f32_gguf(shard1, "blk.0.attn_q.weight", {1.5f, -2.0f, 3.25f, 4.0f});
+    write_single_f32_gguf(shard2, "per_layer_token_embd.weight", {10.0f, 20.0f, 30.0f, 40.0f});
+
+    checkpoint::Bundle ckpt(shard1);
+    SEPPIA_TEST_EQ(ckpt.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(ckpt.gguf_files().size(), std::size_t{2});
+
+    const checkpoint::TensorInfo& main_t = ckpt.require("blk.0.attn_q.weight");
+    SEPPIA_TEST_CHECK(!main_t.external);
+    SEPPIA_TEST_EQ(main_t.file_path, shard1);
+    SEPPIA_TEST_EQ(main_t.file_offset, ckpt.gguf_files()[0]->data_offset());
+    SEPPIA_TEST_NEAR(ckpt.read_f32("blk.0.attn_q.weight")[2], 3.25f, 1e-6);
+
+    const checkpoint::TensorInfo* ple_t = ckpt.find("per_layer_token_embd.weight");
+    SEPPIA_TEST_CHECK(ple_t != nullptr);
+    SEPPIA_TEST_CHECK(ple_t->external);
+    SEPPIA_TEST_EQ(ple_t->file_path, shard2);
+    SEPPIA_TEST_EQ(ple_t->file_offset, ckpt.gguf_files()[1]->data_offset());
+    SEPPIA_TEST_NEAR(ckpt.read_f32("per_layer_token_embd.weight")[3], 40.0f, 1e-6);
+
+    checkpoint::Bundle dedup(shard1, shard2);
+    SEPPIA_TEST_EQ(dedup.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(dedup.gguf_files().size(), std::size_t{2});
+
+    const auto main_gguf = tmp.child("main_model.gguf");
+    const auto ext_ple = tmp.child("external_ple.gguf");
+    write_single_f32_gguf(main_gguf, "token_embd.weight", {5.0f, 6.0f});
+    write_single_f32_gguf(ext_ple, "per_layer_token_embd.weight", {7.0f, 8.0f});
+
+    checkpoint::Bundle explicit_ext(main_gguf, ext_ple);
+    SEPPIA_TEST_EQ(explicit_ext.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(!explicit_ext.require("token_embd.weight").external);
+    SEPPIA_TEST_CHECK(explicit_ext.require("per_layer_token_embd.weight").external);
+    SEPPIA_TEST_EQ(explicit_ext.require("per_layer_token_embd.weight").file_path, ext_ple);
+    SEPPIA_TEST_NEAR(explicit_ext.read_f32("per_layer_token_embd.weight")[1], 8.0f, 1e-6);
+
+    SEPPIA_TEST_THROWS(checkpoint::Bundle(main_gguf, tmp.child("missing_ple.gguf")),
+                       std::runtime_error);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("core_gguf", [] {
         test_all_13_kv_types_and_nvfp4_and_alignment();
         test_default_alignment_and_rejections();
+        test_split_and_external_gguf();
     });
 }

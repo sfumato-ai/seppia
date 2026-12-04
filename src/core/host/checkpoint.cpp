@@ -2,12 +2,15 @@
 
 #include "core/host/parse.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 
 namespace seppia::checkpoint {
 namespace {
+
+constexpr std::size_t k_max_gguf_shards = 256;
 
 bool is_gguf_file(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
@@ -18,27 +21,88 @@ bool is_gguf_file(const std::filesystem::path& path) {
     return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
 }
 
+bool parse_decimal(std::string_view sv, std::size_t& out) noexcept {
+    if (sv.empty() || sv.size() > 5) return false;
+    std::size_t v = 0;
+    for (const char ch : sv) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10 + static_cast<std::size_t>(ch - '0');
+    }
+    out = v;
+    return true;
+}
+
+std::filesystem::path canonical_key(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto c = std::filesystem::weakly_canonical(p, ec);
+    if (!ec) return c;
+    return std::filesystem::absolute(p, ec).lexically_normal();
+}
+
+std::vector<std::filesystem::path> discover_split_gguf_siblings(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    if (parse::ascii_lower(path.extension().string()) != ".gguf") return {};
+    const std::string stem = path.stem().string();
+    const std::size_t of_pos = stem.rfind("-of-");
+    if (of_pos == std::string::npos || of_pos < 2) return {};
+
+    const std::string_view total_sv(stem.data() + of_pos + 4, stem.size() - (of_pos + 4));
+    std::size_t total = 0;
+    if (!parse_decimal(total_sv, total) || total < 2 || total > k_max_gguf_shards) return {};
+
+    const std::size_t width = total_sv.size();
+    if (of_pos < width + 1 || stem[of_pos - width - 1] != '-') return {};
+    const std::string_view idx_sv(stem.data() + of_pos - width, width);
+    std::size_t idx = 0;
+    if (!parse_decimal(idx_sv, idx) || idx != 1) return {};
+
+    const std::string prefix = stem.substr(0, of_pos - width - 1);
+    const std::string ext = path.extension().string();
+    const fs::path parent = path.parent_path();
+
+    std::vector<fs::path> siblings;
+    for (std::size_t shard = 2; shard <= total; ++shard) {
+        std::string num = std::to_string(shard);
+        if (num.size() < width) num.insert(0, width - num.size(), '0');
+        fs::path cand = parent / (prefix + "-" + num + "-of-" + std::string(total_sv) + ext);
+        if (fs::is_regular_file(cand)) siblings.push_back(std::move(cand));
+    }
+    return siblings;
+}
+
 }  // namespace
 
-Bundle::Bundle(const std::filesystem::path& path) : path_(path) {
+Bundle::Bundle(const std::filesystem::path& path)
+    : Bundle(path, std::span<const std::filesystem::path>{}) {}
+
+Bundle::Bundle(const std::filesystem::path& path, const std::filesystem::path& extra_path)
+    : Bundle(path, extra_path.empty() ? std::span<const std::filesystem::path>{}
+                                      : std::span<const std::filesystem::path>(&extra_path, 1)) {}
+
+Bundle::Bundle(const std::filesystem::path& path, std::span<const std::filesystem::path> extra_paths)
+    : path_(path) {
     if (is_gguf_file(path)) {
         container_ = weights::Container::gguf;
-        gguf_ = std::make_unique<gguf::File>(path);
-        tensors_.reserve(gguf_->tensors().size());
-        index_.reserve(gguf_->tensors().size());
-        for (const gguf::TensorInfo& t : gguf_->tensors()) {
-            TensorInfo info;
-            info.name = t.name;
-            info.storage = t.storage;
-            info.shape = t.ne;
-            info.data = t.data;
-            info.file_offset = t.file_offset;
-            info.bytes = t.bytes;
-            info.file_path = gguf_->path();
-            index_.emplace(info.name, tensors_.size());
-            tensors_.push_back(std::move(info));
+        std::vector<std::filesystem::path> loaded;
+        const auto add_unique = [&](const std::filesystem::path& p, bool external) {
+            const auto key = canonical_key(p);
+            if (std::find(loaded.begin(), loaded.end(), key) != loaded.end()) return;
+            add_gguf_file(p, external);
+            loaded.push_back(key);
+        };
+        add_unique(path, false);
+        for (const auto& sib : discover_split_gguf_siblings(path)) add_unique(sib, true);
+        for (const auto& extra : extra_paths) {
+            if (!extra.empty()) add_unique(extra, true);
         }
         return;
+    }
+
+    for (const auto& extra : extra_paths) {
+        if (!extra.empty()) {
+            throw std::runtime_error("checkpoint " + path_.string() +
+                                     ": extra GGUF paths require a GGUF checkpoint");
+        }
     }
 
     container_ = weights::Container::safetensors;
@@ -49,17 +113,46 @@ Bundle::Bundle(const std::filesystem::path& path) : path_(path) {
     for (const std::string& name : all_names) {
         const safetensors::Entry entry = safetensors_->require(name);
         if (!entry->storage) continue;
-        TensorInfo info;
-        info.name = entry->name;
-        info.storage = *entry->storage;
-        info.shape = entry->shape;
-        info.data = entry->data;
-        info.file_offset = entry->file_offset;
-        info.bytes = entry->bytes;
-        info.file_path = entry.file->path();
+        TensorInfo info{
+            .name = entry->name,
+            .storage = *entry->storage,
+            .shape = entry->shape,
+            .data = entry->data,
+            .file_offset = entry->file_offset,
+            .bytes = entry->bytes,
+            .file_path = entry.file->path(),
+            .external = false,
+        };
         index_.emplace(info.name, tensors_.size());
         tensors_.push_back(std::move(info));
     }
+}
+
+void Bundle::add_gguf_file(const std::filesystem::path& file_path, bool external) {
+    auto gf = std::make_unique<gguf::File>(file_path);
+    tensors_.reserve(tensors_.size() + gf->tensors().size());
+    tensor_gguf_.reserve(tensor_gguf_.size() + gf->tensors().size());
+    index_.reserve(index_.size() + gf->tensors().size());
+    for (const gguf::TensorInfo& t : gf->tensors()) {
+        if (index_.contains(t.name)) {
+            throw std::runtime_error("checkpoint " + path_.string() + ": duplicate tensor " +
+                                     t.name);
+        }
+        TensorInfo info{
+            .name = t.name,
+            .storage = t.storage,
+            .shape = t.ne,
+            .data = t.data,
+            .file_offset = t.file_offset,
+            .bytes = t.bytes,
+            .file_path = gf->path(),
+            .external = external,
+        };
+        index_.emplace(info.name, tensors_.size());
+        tensors_.push_back(std::move(info));
+        tensor_gguf_.push_back(gf.get());
+    }
+    gguf_files_.push_back(std::move(gf));
 }
 
 std::vector<std::string_view> Bundle::names() const {
@@ -101,7 +194,14 @@ std::vector<std::byte> Bundle::read_bytes(std::string_view name) const {
 }
 
 std::vector<float> Bundle::read_f32(std::string_view name) const {
-    if (gguf_) return gguf_->read_f32(name);
+    if (!gguf_files_.empty()) {
+        const auto it = index_.find(name);
+        if (it == index_.end()) {
+            throw std::runtime_error("checkpoint " + path_.string() + ": missing tensor " +
+                                     std::string(name));
+        }
+        return tensor_gguf_[it->second]->read_f32(name);
+    }
     return safetensors_->read_f32(name);
 }
 
