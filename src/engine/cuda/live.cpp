@@ -78,11 +78,12 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision) {
     }
 }
 
-std::string derive_model_id(edit::Kind edit_kind) {
+std::string derive_model_id(std::string_view family, edit::Kind edit_kind) {
+    const std::string base = (family == "qwen4") ? "qwen4-35b-a3b" : "inkling-2-mini";
     if (edit_kind == edit::Kind::ablation || edit_kind == edit::Kind::combined) {
-        return "inkling-2-mini-abliterated";
+        return base + "-abliterated";
     }
-    return "inkling-2-mini";
+    return base;
 }
 
 class LiveEngine final : public Engine {
@@ -166,7 +167,7 @@ class LiveEngine final : public Engine {
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-        model_id_ = derive_model_id(runtime_->edit_plan().kind);
+        model_id_ = derive_model_id(runtime_->family_name(), runtime_->edit_plan().kind);
 
         LiveStats st{};
         st.model_id = model_id_;
