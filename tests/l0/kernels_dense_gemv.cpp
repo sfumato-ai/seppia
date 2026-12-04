@@ -1291,6 +1291,35 @@ int main() {
                                                  weights::DenseFormat::q8_0, true);
         }
 
+        for (int m : {1, 8}) {
+            ok &= test_gemv_bf16_prepared(ctx, rng, m, 256);
+            for (auto fmt : {weights::DenseFormat::int8, weights::DenseFormat::bf16}) {
+                const DenseMat w = make_dense(rng, 256, 10240, fmt, 0.02);
+                const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * 10240, 0.5);
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<uint16_t> out(static_cast<std::size_t>(m) * 256);
+                SEPPIA_TEST_CHECK(dense::supports_gemv(w.desc(), m));
+                dense::gemv_bf16(dx.get(), m, 10240, w.desc(), out.get(), ctx.facts, ctx.paths,
+                                 ctx.stream.get());
+                ctx.sync();
+                const auto got = bf16_download(out);
+                std::vector<double> ref(got.size()), rnd(got.size());
+                for (int i = 0; i < m; ++i) {
+                    for (int r = 0; r < 256; ++r) {
+                        const double v = w.dot(r, &x[static_cast<std::size_t>(i) * 10240]);
+                        ref[static_cast<std::size_t>(i) * 256 + r] = v;
+                        rnd[static_cast<std::size_t>(i) * 256 + r] = rbf(v);
+                    }
+                }
+                char tag[96];
+                std::snprintf(tag, sizeof(tag), "gemv_bf16 M=%d [256,10240] %.*s", m,
+                              static_cast<int>(weights::name_of(fmt).size()),
+                              weights::name_of(fmt).data());
+                const double tol = (fmt == weights::DenseFormat::int8) ? (1.0 / 32.0) : (1.0 / 64.0);
+                ok &= OracleCheck{tag, tol, 2e-5, 0.02}(got, ref, &rnd);
+            }
+        }
+
         SEPPIA_TEST_CHECK(ok);
     });
 }

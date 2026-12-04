@@ -4,6 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "seppia/weights.h"
 
@@ -943,6 +944,67 @@ __device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int p
         dp = __dp4a(static_cast<int32_t>(qw.z), static_cast<int32_t>(xq.z), dp);
         dp = __dp4a(static_cast<int32_t>(qw.w), static_cast<int32_t>(xq.w), dp);
         acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
+    }
+}
+
+namespace detail {
+
+__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
+    // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
+    return (u + 0x60606060u) ^ 0x80808080u;
+}
+
+}  // namespace detail
+
+__device__ __forceinline__ void unpack_q5k_to_smem(uint32_t hdr, uint32_t vl, int lane,
+                                                   uint32_t* sm_w_row, float2* sm_ds_row) {
+    const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hdr, 0);
+    const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, hdr, 1);
+    const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, hdr, 2);
+    const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, hdr, 3);
+    const int chunk64 = lane >> 3;
+    const int g = lane & 7;
+    const int sb_lo = 2 * chunk64;
+    const int sb_hi = 2 * chunk64 + 1;
+    const uint32_t vh = __shfl_sync(0xFFFFFFFFu, hdr, 4 + g);
+    const uint32_t hi_lo = ((chunk64 < 3) ? (vh << (4 - 2 * chunk64)) : (vh >> 2)) & 0x10101010u;
+    const uint32_t hi_hi =
+        ((chunk64 < 2) ? (vh << (3 - 2 * chunk64)) : (vh >> (2 * chunk64 - 3))) & 0x10101010u;
+    sm_w_row[sb_lo * 8 + g] = (vl & 0x0F0F0F0Fu) | hi_lo;
+    sm_w_row[sb_hi * 8 + g] = ((vl >> 4) & 0x0F0F0F0Fu) | hi_hi;
+    if (lane < 8) {
+        const float d = quant_f16_to_f32(static_cast<uint16_t>(h0 & 0xFFFFu));
+        const float dmin = quant_f16_to_f32(static_cast<uint16_t>(h0 >> 16));
+        uint32_t sc = 0, mn = 0;
+        detail::decode_k4_sc_m_u32(lane, s0, s1, s2, sc, mn);
+        sm_ds_row[lane] = make_float2(d * static_cast<float>(sc), dmin * static_cast<float>(mn));
+    }
+}
+
+__device__ __forceinline__ void unpack_q6k_to_smem(uint32_t u0, uint32_t u1, bool odd, int lane,
+                                                   uint32_t* sm_w_row, float* sm_ds_row) {
+    const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
+    const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
+    const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
+    const uint32_t u1_lane20 = __shfl_sync(0xFFFFFFFFu, u1, 20);
+    const uint32_t vl = odd ? __byte_perm(u0, (lane == 31) ? u1_lane0 : u0_next, 0x5432u) : u0;
+    const uint32_t u1a = odd ? __byte_perm(u1, u1_next, 0x5432u) : u1;
+    const int half128 = lane >> 4;
+    const int odd_quad = (lane >> 3) & 1;
+    const int g = lane & 7;
+    const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
+    const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
+    const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
+    const int sb_lo = half128 * 4 + odd_quad;
+    const int sb_hi = half128 * 4 + odd_quad + 2;
+    sm_w_row[sb_lo * 8 + g] = detail::q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo);
+    sm_w_row[sb_hi * 8 + g] = detail::q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi);
+    const uint32_t sc_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + ((lane & 15) >> 2));
+    if (lane < 16) {
+        const float d = quant_f16_to_f32(
+            static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
+        const int8_t sc = static_cast<int8_t>((sc_w >> (8 * (lane & 3))) & 0xFFu);
+        sm_ds_row[lane] = d * static_cast<float>(sc);
     }
 }
 

@@ -262,6 +262,43 @@ hc_silu_div_and_inject_kernel(const __nv_bfloat16* __restrict__ src,
     }
 }
 
+__global__ void __launch_bounds__(64)
+hc_pre_mix_wide_kernel(const __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __restrict__ gate,
+                       __nv_bfloat16* __restrict__ mixed, int hidden, int hc_count,
+                       __nv_bfloat16* __restrict__ taps, int num_taps, int tap_slot,
+                       int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int t = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+    const std::size_t idx = static_cast<std::size_t>(t) * static_cast<std::size_t>(hidden) +
+                            static_cast<std::size_t>(d);
+    const std::size_t base =
+        static_cast<std::size_t>(t) * static_cast<std::size_t>(hc_count) *
+            static_cast<std::size_t>(hidden) +
+        static_cast<std::size_t>(d);
+    float acc = 0.0f;
+    for (int c = 0; c < hc_count; ++c) {
+        const std::size_t off = base + static_cast<std::size_t>(c) * static_cast<std::size_t>(hidden);
+        const float x = __bfloat162float(xn[off]);
+        const float g = sigmoid_f32(__bfloat162float(gate[off]));
+        acc = fmaf(x, g, acc);
+    }
+    const __nv_bfloat16 out = __float2bfloat16_rn(acc / static_cast<float>(hc_count));
+    mixed[idx] = out;
+    if (taps != nullptr) {
+        const std::size_t tap_off =
+            (static_cast<std::size_t>(t) * static_cast<std::size_t>(num_taps) +
+             static_cast<std::size_t>(tap_slot)) *
+                static_cast<std::size_t>(hidden) +
+            static_cast<std::size_t>(d);
+        taps[tap_off] = out;
+    }
+    if (q8_qs != nullptr) {
+        const std::size_t blk = idx >> 5;
+        emit_q8_1_warp32(__bfloat162float(out), q8_qs + blk * 8, q8_ds + blk,
+                         static_cast<int>(threadIdx.x) & 31);
+    }
+}
+
 __global__ void __launch_bounds__(k_threads)
 hc_pre_mix_vec8_kernel(const Bf16x8* __restrict__ xn, const Bf16x8* __restrict__ gate,
                        Bf16x8* __restrict__ mixed, int tokens, int n_vec, int hc_count,
@@ -1409,6 +1446,16 @@ bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat1
     const bool write_tap = (taps != nullptr) && (num_taps > 0) && (tap_slot >= 0) &&
                            (tap_slot < num_taps);
     const bool tap_aligned = !write_tap || is_aligned_16(taps);
+    if (tokens <= 16 && (hidden & 63) == 0) {
+        const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && ((hidden & 255) == 0);
+        const dim3 grid(static_cast<unsigned>(hidden >> 6), static_cast<unsigned>(tokens));
+        hc_pre_mix_wide_kernel<<<grid, 64, 0, stream>>>(
+            xn, gate, mixed, hidden, hc_count,
+            write_tap ? reinterpret_cast<__nv_bfloat16*>(taps) : nullptr, num_taps, tap_slot,
+            emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return emit_q8;
+    }
     if ((hidden & 7) == 0 && is_aligned_16(xn) && is_aligned_16(gate) && is_aligned_16(mixed) &&
         tap_aligned) {
         const int n_vec = hidden >> 3;

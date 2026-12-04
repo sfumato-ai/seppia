@@ -953,10 +953,14 @@ bool is_wave_balanced(int rows, int n_tile, const gpu::Facts& facts) {
 constexpr int k_q8_max_inputs = 3;
 constexpr int k_q8_max_m = 8;
 constexpr int k_q8_max_blocks = 512;
+constexpr int k_q8_splitk = 8;
+constexpr int k_q8_splitk_max_tiles = 32;
 
 struct Q8ScratchDev {
     int32_t* qs = nullptr;
     float2* ds = nullptr;
+    float* split_partial = nullptr;
+    uint32_t* split_done = nullptr;
 };
 
 bool dp4a_eligible(const weights::Dense& w) noexcept {
@@ -978,6 +982,10 @@ Q8ScratchDev q8_scratch_for_current_device() {
                                        k_q8_max_blocks * 8 * sizeof(int32_t);
     constexpr std::size_t k_ds_bytes =
         static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * sizeof(float2);
+    constexpr std::size_t k_partial_bytes = static_cast<std::size_t>(k_q8_splitk_max_tiles) *
+                                            k_q8_splitk * 16 * k_q8_max_m * sizeof(float);
+    constexpr std::size_t k_done_bytes =
+        static_cast<std::size_t>(k_q8_splitk_max_tiles) * sizeof(uint32_t);
     static std::mutex mu;
     static std::array<cuda::DeviceBuffer, 16> bufs;
     static std::array<std::atomic<std::byte*>, 16> ptrs{};
@@ -999,13 +1007,17 @@ Q8ScratchDev q8_scratch_for_current_device() {
                     if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
                 }
             } restore{prev_mode, swapped};
-            bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes);
+            bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes);
             base = static_cast<std::byte*>(bufs[d].data());
+            CUDA_CHECK(cudaMemset(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0, k_done_bytes));
             ptrs[d].store(base, std::memory_order_release);
         }
     }
-    return Q8ScratchDev{reinterpret_cast<int32_t*>(base),
-                     reinterpret_cast<float2*>(base + k_qs_bytes)};
+    return Q8ScratchDev{
+        reinterpret_cast<int32_t*>(base),
+        reinterpret_cast<float2*>(base + k_qs_bytes),
+        reinterpret_cast<float*>(base + k_qs_bytes + k_ds_bytes),
+        reinterpret_cast<uint32_t*>(base + k_qs_bytes + k_ds_bytes + k_partial_bytes)};
 }
 
 template <int M, bool NeedsSum, class Epi>
@@ -1212,6 +1224,382 @@ gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
     }
 }
 
+template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(128, 8)
+gemv_mma_q5q6_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                     const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
+    static_assert(Fmt == weights::DenseFormat::q5_k || Fmt == weights::DenseFormat::q6_k);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = 4;
+    constexpr int k_tile_rows = 16;
+
+    // Row stride 68 (4 mod 32) avoids 8-way SMEM bank conflicts across rg=0..7, t=0..3.
+    union TileSmem {
+        struct {
+            uint32_t w[k_tile_rows][68];
+            union {
+                float2 q5[k_tile_rows][9];
+                float q6[k_tile_rows][17];
+            } ds;
+        } q;
+        float red[k_warps][M][17];
+    };
+    __shared__ TileSmem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * k_tile_rows;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks = w.cols >> 8;
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const uint64_t wpol = l2::policy<Evict>();
+
+    int phys_rows[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int row = r0 + warp * 4 + k;
+        phys_rows[k] =
+            (row < w.rows) ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row) : row) : 0;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = 0; c < nchunks; ++c) {
+        if constexpr (Fmt == weights::DenseFormat::q5_k) {
+            uint32_t hdr_r[4];
+            uint32_t vl_r[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const std::size_t gb =
+                    static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks) +
+                    static_cast<std::size_t>(c);
+                const auto* ptr_u32 =
+                    reinterpret_cast<const uint32_t*>(w_bytes + gb * sizeof(BlockQ5_K));
+                hdr_r[k] = (lane < 12) ? detail::ld_u32_stream<Evict>(ptr_u32 + lane, wpol) : 0u;
+                vl_r[k] = detail::ld_u32_stream<Evict>(ptr_u32 + 12 + lane, wpol);
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r_local = warp * 4 + k;
+                unpack_q5k_to_smem(hdr_r[k], vl_r[k], lane, sm.q.w[r_local], sm.q.ds.q5[r_local]);
+            }
+        } else {
+            uint32_t u0_r[4];
+            uint32_t u1_r[4];
+            bool odd_r[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const std::size_t gb =
+                    static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks) +
+                    static_cast<std::size_t>(c);
+                const uint8_t* ptr = w_bytes + gb * sizeof(BlockQ6_K);
+                // BlockQ6_K is 210B (2 mod 4); odd blocks step back 2B and stitch via __byte_perm.
+                const bool odd = (gb & 1u) != 0u;
+                odd_r[k] = odd;
+                const auto* base_u32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
+                u0_r[k] = detail::ld_u32_stream<Evict>(base_u32 + lane, wpol);
+                uint32_t u1 = 0u;
+                if (lane < 20) {
+                    u1 = detail::ld_u32_stream<Evict>(base_u32 + 32 + lane, wpol);
+                } else if (lane == 20) {
+                    u1 = odd ? detail::ld_u32_stream<Evict>(base_u32 + 52, wpol)
+                             : static_cast<uint32_t>(l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
+                }
+                u1_r[k] = u1;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r_local = warp * 4 + k;
+                unpack_q6k_to_smem(u0_r[k], u1_r[k], odd_r[k], lane, sm.q.w[r_local],
+                                   sm.q.ds.q6[r_local]);
+            }
+        }
+        __syncthreads();
+
+        const int blk_base = c << 3;
+#pragma unroll
+        for (int ws = 0; ws < 2; ++ws) {
+            const int sb = warp * 2 + ws;
+            if constexpr (Fmt == weights::DenseFormat::q5_k) {
+                const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
+                                          sm.q.w[rg][sb * 8 + 4 + t],
+                                          sm.q.w[rg + 8][sb * 8 + 4 + t]};
+                const uint32_t b0 =
+                    (rg < M)
+                        ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                        : 0u;
+                const uint32_t b1 =
+                    (rg < M) ? static_cast<uint32_t>(
+                                   __ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                             : 0u;
+                int32_t d_int[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(d_int, a_op, b0, b1);
+                const float2 dm_a = sm.q.ds.q5[rg][sb];
+                const float2 dm_b = sm.q.ds.q5[rg + 8][sb];
+                const float2 xd0 = (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb)
+                                               : make_float2(0.0f, 0.0f);
+                const float2 xd1 = (2 * t + 1 < M)
+                                       ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb)
+                                       : make_float2(0.0f, 0.0f);
+                acc[0] = fmaf(dm_a.x * xd0.x, static_cast<float>(d_int[0]),
+                              fmaf(-dm_a.y, xd0.y, acc[0]));
+                acc[1] = fmaf(dm_a.x * xd1.x, static_cast<float>(d_int[1]),
+                              fmaf(-dm_a.y, xd1.y, acc[1]));
+                acc[2] = fmaf(dm_b.x * xd0.x, static_cast<float>(d_int[2]),
+                              fmaf(-dm_b.y, xd0.y, acc[2]));
+                acc[3] = fmaf(dm_b.x * xd1.x, static_cast<float>(d_int[3]),
+                              fmaf(-dm_b.y, xd1.y, acc[3]));
+            } else {
+                const float xd0 =
+                    (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x : 0.0f;
+                const float xd1 =
+                    (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x : 0.0f;
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + p * 4 + t],
+                                              sm.q.w[rg + 8][sb * 8 + p * 4 + t], 0u, 0u};
+                    const uint32_t bx =
+                        (rg < M) ? static_cast<uint32_t>(__ldg(
+                                       q8_qs + (rg * nblocks + blk_base + sb) * 8 + p * 4 + t))
+                                 : 0u;
+                    int32_t d_int[4] = {0, 0, 0, 0};
+                    mma_m16n8k32_s8(d_int, a_op, bx, 0u);
+                    const float ds_a = sm.q.ds.q6[rg][2 * sb + p];
+                    const float ds_b = sm.q.ds.q6[rg + 8][2 * sb + p];
+                    acc[0] = fmaf(ds_a * xd0, static_cast<float>(d_int[0]), acc[0]);
+                    acc[1] = fmaf(ds_a * xd1, static_cast<float>(d_int[1]), acc[1]);
+                    acc[2] = fmaf(ds_b * xd0, static_cast<float>(d_int[2]), acc[2]);
+                    acc[3] = fmaf(ds_b * xd1, static_cast<float>(d_int[3]), acc[3]);
+                }
+            }
+        }
+        if (c + 1 < nchunks) __syncthreads();
+    }
+
+    __syncthreads();
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        sm.red[warp][m0][rg] = acc[0];
+        sm.red[warp][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        sm.red[warp][m1][rg] = acc[1];
+        sm.red[warp][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if (pm < M && (r0 + pr) < w.rows) {
+        const float sum =
+            sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+        epi.store1(r0 + pr, pm, sum);
+    }
+}
+
+template <int M, int SplitK, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(128, 8)
+gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                         const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
+                         uint32_t* __restrict__ split_done, uint32_t zero_opaque, Epi epi) {
+    static_assert(SplitK == 1 || SplitK == k_q8_splitk);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = 4;
+    constexpr int k_tile_rows = 16;
+
+    // Stride 132 (4 mod 32, 16B aligned) enables aligned STS.128 writes and conflict-free MMA reads.
+    union TileSmem {
+        struct alignas(16) {
+            uint32_t w[k_tile_rows][132];
+            float d[k_tile_rows][17];
+        } q;
+        float red[k_warps][M][17];
+    };
+    __shared__ TileSmem sm;
+    __shared__ bool sm_is_last;
+
+    if constexpr (SplitK == 1) {
+        pdl_fence_and_launch(zero_opaque);
+    } else {
+        pdl_wait_fenced(zero_opaque);
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int sk = (SplitK == 1) ? 0 : static_cast<int>(blockIdx.y);
+    const int r0 = bx * k_tile_rows;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks512 = w.cols >> 9;
+    const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
+    const auto* ds_u32 = reinterpret_cast<const uint32_t*>(w.scales);
+    const uint64_t wpol = l2::policy<Evict>();
+
+    int phys_rows[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int row = r0 + warp * 4 + k;
+        phys_rows[k] =
+            (row < w.rows) ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row) : row) : 0;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = sk; c < nchunks512; c += SplitK) {
+        uint4 qw[4];
+        uint32_t dp[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::size_t gb =
+                static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks512) +
+                static_cast<std::size_t>(c);
+            qw[k] = l2::ld_stream<Evict>(qs_u4 + gb * 32u + static_cast<std::size_t>(lane), wpol);
+            dp[k] = (lane < 8) ? detail::ld_u32_stream<Evict>(
+                                     ds_u32 + gb * 8u + static_cast<std::size_t>(lane), wpol)
+                               : 0u;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int r_local = warp * 4 + k;
+            *reinterpret_cast<uint4*>(sm.q.w[r_local] + lane * 4) = qw[k];
+            if (lane < 8) {
+                sm.q.d[r_local][lane * 2] =
+                    quant_f16_to_f32(static_cast<uint16_t>(dp[k] & 0xFFFFu));
+                sm.q.d[r_local][lane * 2 + 1] =
+                    quant_f16_to_f32(static_cast<uint16_t>(dp[k] >> 16));
+            }
+        }
+        __syncthreads();
+
+        const int blk_base = c << 4;
+#pragma unroll
+        for (int ws = 0; ws < 4; ++ws) {
+            const int sb = warp * 4 + ws;
+            const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
+                                      sm.q.w[rg][sb * 8 + 4 + t], sm.q.w[rg + 8][sb * 8 + 4 + t]};
+            const uint32_t b0 =
+                (rg < M)
+                    ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                    : 0u;
+            const uint32_t b1 =
+                (rg < M) ? static_cast<uint32_t>(
+                               __ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                         : 0u;
+            int32_t d_int[4] = {0, 0, 0, 0};
+            mma_m16n8k32_s8(d_int, a_op, b0, b1);
+            const float d_a = sm.q.d[rg][sb];
+            const float d_b = sm.q.d[rg + 8][sb];
+            const float xd0 =
+                (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x : 0.0f;
+            const float xd1 =
+                (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x : 0.0f;
+            acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
+            acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
+            acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
+            acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
+        }
+        if (c + SplitK < nchunks512) __syncthreads();
+    }
+
+    __syncthreads();
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        sm.red[warp][m0][rg] = acc[0];
+        sm.red[warp][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        sm.red[warp][m1][rg] = acc[1];
+        sm.red[warp][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if constexpr (SplitK == 1) {
+        if (pm < M && (r0 + pr) < w.rows) {
+            const float sum =
+                sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+            epi.store1(r0 + pr, pm, sum);
+        }
+    } else {
+        if (pm < M) {
+            const float sum =
+                sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+            split_partial[(static_cast<std::size_t>(bx) * SplitK + static_cast<std::size_t>(sk)) *
+                              16 * M +
+                          pm * 16 + pr] = sum;
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(SplitK - 1));
+        }
+        __syncthreads();
+        if (!sm_is_last) return;
+        if (pm < M && (r0 + pr) < w.rows) {
+            float total = 0.0f;
+            const std::size_t base_off = static_cast<std::size_t>(bx) * SplitK * 16 * M +
+                                         static_cast<std::size_t>(pm) * 16 + pr;
+#pragma unroll
+            for (int k = 0; k < SplitK; ++k) {
+                total += split_partial[base_off + static_cast<std::size_t>(k) * 16 * M];
+            }
+            epi.store1(r0 + pr, pm, total);
+        }
+        __syncthreads();
+        if (tid == 0) split_done[bx] = 0u;
+    }
+}
+
+template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
+void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
+                         cudaStream_t stream, Epi epi) {
+    (void)sms;
+    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+    launch_dense(gemv_mma_q5q6_kernel<Fmt, M, Epi, Gather, Evict>, grid, 128, 0, 1, false, use_pdl,
+                 stream, w, q8.qs, q8.ds, 0u, epi);
+}
+
+template <int M, class Epi, bool Gather, l2::Evict Evict>
+bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
+                             cudaStream_t stream, Epi epi) {
+    const int nchunks = w.cols >> 8;
+    if (w.scales == nullptr || (nchunks & 1) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
+        return false;
+    }
+    const int nchunks512 = nchunks >> 1;
+    const int n_tiles = (w.rows + 15) / 16;
+    if constexpr (Epi::k_allow_splitk && !Gather) {
+        if (n_tiles <= k_q8_splitk_max_tiles && nchunks512 >= k_q8_splitk) {
+            const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(k_q8_splitk));
+            launch_dense(gemv_mma_q8_split_kernel<M, k_q8_splitk, Epi, Gather, Evict>, grid, 128, 0,
+                         1, false, false, stream, w, q8.qs, q8.ds, q8.split_partial, q8.split_done,
+                         0u, epi);
+            return true;
+        }
+    }
+    if (n_tiles >= 64) {
+        const dim3 grid(static_cast<unsigned>(n_tiles));
+        launch_dense(gemv_mma_q8_split_kernel<M, 1, Epi, Gather, Evict>, grid, 128, 0, 1, false,
+                     use_pdl, stream, w, q8.qs, q8.ds, nullptr, nullptr, 0u, epi);
+        return true;
+    }
+    return false;
+}
+
 template <int M, int WarpsPerRow, class Epi, l2::Evict Evict>
 void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
                           cudaStream_t stream, Epi epi) {
@@ -1227,6 +1615,22 @@ void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool 
 template <int M, class Epi, bool Gather, l2::Evict Evict>
 void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                             cudaStream_t stream, Epi epi) {
+    if constexpr (M >= 4 && Epi::k_inputs == 1 && Epi::k_scatter) {
+        if (w.format == weights::DenseFormat::q5_k) {
+            launch_mma_q5q6_fmt<weights::DenseFormat::q5_k, M, Epi, Gather, Evict>(
+                w, q8, sms, use_pdl, stream, epi);
+            return;
+        }
+        if (w.format == weights::DenseFormat::q6_k) {
+            launch_mma_q5q6_fmt<weights::DenseFormat::q6_k, M, Epi, Gather, Evict>(
+                w, q8, sms, use_pdl, stream, epi);
+            return;
+        }
+        if (w.format == weights::DenseFormat::q8_0 &&
+            try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, use_pdl, stream, epi)) {
+            return;
+        }
+    }
     if constexpr (Epi::k_allow_splitk && !Gather) {
         const int nchunks = w.cols >> 8;
         const int target = (sms > 0 ? sms : 82) * 4;
@@ -1266,6 +1670,166 @@ void launch_dp4a_gemv(const weights::Dense& w, const Q8ScratchDev& q8, int sms, 
 #endif
 }
 
+template <int M, l2::Evict Evict>
+__global__ void __launch_bounds__(128, 8)
+gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
+                                const int32_t* __restrict__ q8_qs,
+                                const float2* __restrict__ q8_ds,
+                                float* __restrict__ split_partial,
+                                uint32_t* __restrict__ split_done, uint16_t* __restrict__ out_bf16,
+                                uint32_t zero_opaque) {
+    constexpr int k_warps = 4;
+    constexpr int k_tile_rows = 16;
+    constexpr int k_sk = 4;
+
+    // Stride 132 (4 mod 32, 16B aligned) enables aligned STS.128 writes and conflict-free MMA reads.
+    union TileSmem {
+        struct alignas(16) {
+            uint32_t w[k_tile_rows][132];
+            float d[k_tile_rows][17];
+        } q;
+        float red[k_warps][M][17];
+    };
+    __shared__ TileSmem sm;
+    __shared__ bool sm_is_last;
+
+    pdl_wait_fenced(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int sk = static_cast<int>(blockIdx.y);
+    const int r0 = bx * k_tile_rows;
+    if (r0 >= w_gate.rows) return;
+
+    const int nblocks = w_gate.cols >> 5;
+    const int nchunks512 = w_gate.cols >> 9;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    auto run_half = [&](const weights::Dense& w, int slot) {
+        const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
+        const auto* ds_u32 = reinterpret_cast<const uint32_t*>(w.scales);
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int c = sk; c < nchunks512; c += k_sk) {
+            uint4 qw[4];
+            uint32_t dp[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int row = r0 + warp * 4 + k;
+                const int pr = (row < w.rows) ? row : 0;
+                const std::size_t gb =
+                    static_cast<std::size_t>(pr) * static_cast<std::size_t>(nchunks512) +
+                    static_cast<std::size_t>(c);
+                qw[k] =
+                    l2::ld_stream<Evict>(qs_u4 + gb * 32u + static_cast<std::size_t>(lane), wpol);
+                dp[k] = (lane < 8) ? detail::ld_u32_stream<Evict>(
+                                         ds_u32 + gb * 8u + static_cast<std::size_t>(lane), wpol)
+                                   : 0u;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r_local = warp * 4 + k;
+                *reinterpret_cast<uint4*>(sm.q.w[r_local] + lane * 4) = qw[k];
+                if (lane < 8) {
+                    sm.q.d[r_local][lane * 2] =
+                        quant_f16_to_f32(static_cast<uint16_t>(dp[k] & 0xFFFFu));
+                    sm.q.d[r_local][lane * 2 + 1] =
+                        quant_f16_to_f32(static_cast<uint16_t>(dp[k] >> 16));
+                }
+            }
+            __syncthreads();
+
+            const int blk_base = c << 4;
+#pragma unroll
+            for (int ws = 0; ws < 4; ++ws) {
+                const int sb = warp * 4 + ws;
+                const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
+                                          sm.q.w[rg][sb * 8 + 4 + t],
+                                          sm.q.w[rg + 8][sb * 8 + 4 + t]};
+                const uint32_t b0 =
+                    (rg < M)
+                        ? static_cast<uint32_t>(
+                              __ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
+                        : 0u;
+                const uint32_t b1 =
+                    (rg < M) ? static_cast<uint32_t>(
+                                   __ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
+                             : 0u;
+                int32_t d_int[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(d_int, a_op, b0, b1);
+                const float d_a = sm.q.d[rg][sb];
+                const float d_b = sm.q.d[rg + 8][sb];
+                const float xd0 =
+                    (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x : 0.0f;
+                const float xd1 =
+                    (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x : 0.0f;
+                acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
+                acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
+                acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
+                acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
+            }
+            __syncthreads();
+        }
+
+        const int m0 = 2 * t;
+        const int m1 = 2 * t + 1;
+        if (m0 < M) {
+            sm.red[warp][m0][rg] = acc[0];
+            sm.red[warp][m0][rg + 8] = acc[2];
+        }
+        if (m1 < M) {
+            sm.red[warp][m1][rg] = acc[1];
+            sm.red[warp][m1][rg + 8] = acc[3];
+        }
+        __syncthreads();
+
+        const int pm = tid >> 4;
+        const int pr = tid & 15;
+        if (pm < M) {
+            const float sum =
+                sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+            split_partial[(static_cast<std::size_t>(bx) * (2 * k_sk) +
+                           static_cast<std::size_t>(slot * k_sk + sk)) *
+                              16 * M +
+                          pm * 16 + pr] = sum;
+        }
+        __syncthreads();
+    };
+
+    run_half(w_gate, 0);
+    run_half(w_up, 1);
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(k_sk - 1));
+    }
+    __syncthreads();
+    if (!sm_is_last) return;
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if (pm < M && (r0 + pr) < w_gate.rows) {
+        float g_sum = 0.0f;
+        float u_sum = 0.0f;
+        const std::size_t g_base = static_cast<std::size_t>(bx) * (2 * k_sk) * 16 * M +
+                                   static_cast<std::size_t>(pm) * 16 + pr;
+        const std::size_t u_base = g_base + static_cast<std::size_t>(k_sk) * 16 * M;
+#pragma unroll
+        for (int k = 0; k < k_sk; ++k) {
+            g_sum += split_partial[g_base + static_cast<std::size_t>(k) * 16 * M];
+            u_sum += split_partial[u_base + static_cast<std::size_t>(k) * 16 * M];
+        }
+        const float y = (g_sum / (1.0f + expf(-g_sum))) * u_sum;
+        out_bf16[static_cast<std::size_t>(pm) * w_gate.rows + (r0 + pr)] = f32_to_bf16_bits(y);
+    }
+    __syncthreads();
+    if (tid == 0) split_done[bx] = 0u;
+}
+
 template <int M, int WarpsPerRow, l2::Evict Evict>
 void launch_swiglu_dp4a_wpr(const weights::Dense& w_gate, const weights::Dense& w_up,
                             const Q8ScratchDev& q8, uint16_t* out_u16, bool use_pdl,
@@ -1283,6 +1847,20 @@ template <int M, l2::Evict Evict>
 void launch_swiglu_dp4a_evict(const weights::Dense& w_gate, const weights::Dense& w_up,
                               const Q8ScratchDev& q8, uint16_t* out_u16, int target, int nchunks,
                               bool use_pdl, cudaStream_t stream) {
+    if constexpr (M >= 4) {
+        const int n_tiles = (w_gate.rows + 15) / 16;
+        if (w_gate.format == weights::DenseFormat::q8_0 && w_gate.scales != nullptr &&
+            w_up.scales != nullptr && (nchunks & 1) == 0 && (nchunks >> 1) >= 4 &&
+            n_tiles <= k_q8_splitk_max_tiles &&
+            (reinterpret_cast<std::uintptr_t>(w_gate.data) & 15u) == 0u &&
+            (reinterpret_cast<std::uintptr_t>(w_up.data) & 15u) == 0u) {
+            const dim3 grid(static_cast<unsigned>(n_tiles), 4u);
+            launch_dense(gemv_swiglu_mma_q8_split_kernel<M, Evict>, grid, 128, 0, 1, false, false,
+                         stream, w_gate, w_up, q8.qs, q8.ds, q8.split_partial, q8.split_done,
+                         out_u16, 0u);
+            return;
+        }
+    }
     if (w_gate.rows <= target && nchunks >= 4) {
         launch_swiglu_dp4a_wpr<M, 4, Evict>(w_gate, w_up, q8, out_u16, use_pdl, stream);
     } else if (w_gate.rows <= 2 * target && nchunks >= 2) {
@@ -1624,7 +2202,7 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
     if (!native) return true;
     return w.cols == 256 || w.cols == 512 || w.cols == 2048 || w.cols == 2304 ||
            w.cols == 3072 || w.cols == 4096 || w.cols == 6144 || w.cols == 6912 ||
-           w.cols == 8192 || w.cols == 9216;
+           w.cols == 8192 || w.cols == 9216 || w.cols == 10240;
 }
 
 namespace {
@@ -1681,6 +2259,8 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         dispatch_gemv<8192, 0, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 9216) {
         dispatch_gemv<9216, 0, 16, k_mma_u_q, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 10240) {
+        dispatch_gemv<10240, 0, 8, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else {
         SEPPIA_CHECK(w.format != weights::DenseFormat::bf16 &&
                          w.format != weights::DenseFormat::fp8 &&

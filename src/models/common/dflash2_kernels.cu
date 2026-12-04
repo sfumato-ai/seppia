@@ -367,6 +367,11 @@ quantize_x_q8_1_dflash2_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
     if (lane == 0) q8_d[idx] = d;
 }
 
+__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
+    // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
+    return (u + 0x60606060u) ^ 0x80808080u;
+}
+
 template <int M, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
@@ -374,25 +379,17 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
                 const float* __restrict__ q8_d, float* __restrict__ stage_vals,
                 int32_t* __restrict__ stage_ids) {
     constexpr int k_warps = 8;
-    __shared__ float sm_vals[M][k_max_top_k];
-    __shared__ int32_t sm_ids[M][k_max_top_k];
-    __shared__ float sm_cvals[M][k_warps];
-    __shared__ int32_t sm_cids[M][k_warps];
-    __shared__ int sm_cnt[M];
-    __shared__ float sm_kth_val[M];
-    __shared__ int32_t sm_kth_id[M];
+    __shared__ float sm_vals[k_warps][M][k_max_top_k];
+    __shared__ int32_t sm_ids[k_warps][M][k_max_top_k];
 
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < M * top_k; i += 256) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
-        sm_vals[pm][pk] = -INFINITY;
-        sm_ids[pm][pk] = 0x7FFFFFFF;
-    }
-    if (tid < M) {
-        sm_cnt[tid] = 0;
-        sm_kth_val[tid] = -INFINITY;
-        sm_kth_id[tid] = 0x7FFFFFFF;
+    for (int i = tid; i < k_warps * M * top_k; i += 256) {
+        const int w_idx = i / (M * top_k);
+        const int rem = i - w_idx * (M * top_k);
+        const int pm = rem / top_k;
+        const int pk = rem - pm * top_k;
+        sm_vals[w_idx][pm][pk] = -INFINITY;
+        sm_ids[w_idx][pm][pk] = 0x7FFFFFFF;
     }
     __syncthreads();
 
@@ -410,26 +407,194 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
     const int sb_hi = half128 * 4 + odd_quad + 2;
     const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
 
+    float kth_val[M];
+    int32_t kth_id[M];
+#pragma unroll
+    for (int mi = 0; mi < M; ++mi) {
+        kth_val[mi] = -INFINITY;
+        kth_id[mi] = 0x7FFFFFFF;
+    }
+
     const int stride = static_cast<int>(gridDim.x) * k_warps;
-    for (int tile_r0 = static_cast<int>(blockIdx.x) * k_warps; tile_r0 < valid_vocab;
-         tile_r0 += stride) {
-        const int row = tile_r0 + warp;
-        const bool valid = row < valid_vocab;
+    for (int row = static_cast<int>(blockIdx.x) * k_warps + warp; row < valid_vocab;
+         row += stride) {
         float acc[M];
 #pragma unroll
         for (int mi = 0; mi < M; ++mi) acc[mi] = 0.0f;
 
-        if (valid) {
-            const int phys_row = (row_map != nullptr) ? __ldg(row_map + row) : row;
-            const std::size_t row_blk0 =
-                static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
-            for (int c = 0; c < nchunks; ++c) {
-                const std::size_t global_blk = row_blk0 + static_cast<std::size_t>(c);
+        const int phys_row = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        const std::size_t row_blk0 =
+            static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
+        for (int c = 0; c < nchunks; ++c) {
+            const std::size_t global_blk = row_blk0 + static_cast<std::size_t>(c);
+            const uint8_t* ptr = w_data + global_blk * sizeof(seppia::kernels::BlockQ6_K);
+            // BlockQ6_K is 210B (2 mod 4); odd blocks step back 2B and stitch via __byte_perm.
+            const bool odd = (global_blk & 1u) != 0u;
+            const auto* base_u32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
+            const uint32_t u0 = ld_u32_stream<Evict>(base_u32 + lane, wpol);
+            uint32_t u1 = 0u;
+            if (lane < 20) {
+                u1 = ld_u32_stream<Evict>(base_u32 + 32 + lane, wpol);
+            } else if (lane == 20) {
+                u1 = odd ? ld_u32_stream<Evict>(base_u32 + 52, wpol)
+                         : static_cast<uint32_t>(
+                               seppia::kernels::l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
+            }
+            const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
+            const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
+            const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
+            const uint32_t u1_lane20 = __shfl_sync(0xFFFFFFFFu, u1, 20);
+            const uint32_t vl =
+                odd ? __byte_perm(u0, (lane == 31) ? u1_lane0 : u0_next, 0x5432u) : u0;
+            const uint32_t u1a = odd ? __byte_perm(u1, u1_next, 0x5432u) : u1;
+            const float d = seppia::kernels::quant_f16_to_f32(
+                static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
+            const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
+            const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
+            const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
+            const int32_t q_lo =
+                static_cast<int32_t>(q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
+            const int32_t q_hi =
+                static_cast<int32_t>(q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
+            const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
+            const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
+            const float ds_lo =
+                d * static_cast<float>(static_cast<int8_t>((sc_lo_w >> sc_shift) & 0xFFu));
+            const float ds_hi =
+                d * static_cast<float>(static_cast<int8_t>((sc_hi_w >> sc_shift) & 0xFFu));
+            const int blk_base = c << 3;
+#pragma unroll
+            for (int mi = 0; mi < M; ++mi) {
+                const std::size_t b_lo =
+                    static_cast<std::size_t>(mi) * static_cast<std::size_t>(nblocks) +
+                    static_cast<std::size_t>(blk_base + sb_lo);
+                const std::size_t b_hi =
+                    static_cast<std::size_t>(mi) * static_cast<std::size_t>(nblocks) +
+                    static_cast<std::size_t>(blk_base + sb_hi);
+                const int32_t dp_lo = __dp4a(q_lo, __ldg(q8_qs + b_lo * 8u + g), 0);
+                const int32_t dp_hi = __dp4a(q_hi, __ldg(q8_qs + b_hi * 8u + g), 0);
+                acc[mi] = fmaf(ds_lo * __ldg(q8_d + b_lo), static_cast<float>(dp_lo), acc[mi]);
+                acc[mi] = fmaf(ds_hi * __ldg(q8_d + b_hi), static_cast<float>(dp_hi), acc[mi]);
+            }
+        }
+#pragma unroll
+        for (int mi = 0; mi < M; ++mi) {
+            const float v = __bfloat162float(__float2bfloat16_rn(warp_sum(acc[mi])));
+            if (lane == 0 && seppia::kernels::common::topk_better(v, row, kth_val[mi], kth_id[mi])) {
+                seppia::kernels::common::insert_topk_smem(sm_vals[warp][mi], sm_ids[warp][mi],
+                                                          top_k, v, row);
+                kth_val[mi] = sm_vals[warp][mi][top_k - 1];
+                kth_id[mi] = sm_ids[warp][mi][top_k - 1];
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tid < M) {
+        for (int w_idx = 1; w_idx < k_warps; ++w_idx) {
+            for (int pk = 0; pk < top_k; ++pk) {
+                const float v = sm_vals[w_idx][tid][pk];
+                const int32_t id = sm_ids[w_idx][tid][pk];
+                if (seppia::kernels::common::topk_better(v, id, sm_vals[0][tid][top_k - 1],
+                                                         sm_ids[0][tid][top_k - 1])) {
+                    seppia::kernels::common::insert_topk_smem(sm_vals[0][tid], sm_ids[0][tid],
+                                                              top_k, v, id);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_blocks = static_cast<int>(gridDim.x);
+    const int blk = static_cast<int>(blockIdx.x);
+    for (int i = tid; i < M * top_k; i += 256) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        const std::size_t out_idx =
+            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
+             static_cast<std::size_t>(blk)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        stage_vals[out_idx] = sm_vals[0][pm][pk];
+        stage_ids[out_idx] = sm_ids[0][pm][pk];
+    }
+}
+
+template <int M, seppia::kernels::l2::Evict Evict>
+__global__ void __launch_bounds__(128, 8)
+q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
+                    int cols, int valid_vocab, int top_k, const int32_t* __restrict__ q8_qs,
+                    const float* __restrict__ q8_d, float* __restrict__ stage_vals,
+                    int32_t* __restrict__ stage_ids) {
+    constexpr int k_warps = 4;
+    constexpr int k_tile_rows = 16;
+    // Row stride 68 (4 mod 32) avoids 8-way SMEM bank conflicts across rg=0..7, t=0..3.
+    union TileSmem {
+        struct {
+            uint32_t w[k_tile_rows][68];
+            float ds[k_tile_rows][17];
+        } q;
+        float red[k_warps][M][17];
+    };
+    __shared__ TileSmem sm;
+    __shared__ float sm_vals[M][k_max_top_k];
+    __shared__ int32_t sm_ids[M][k_max_top_k];
+    __shared__ float sm_kth_val[M];
+    __shared__ int32_t sm_kth_id[M];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < M * top_k; i += 128) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        sm_vals[pm][pk] = -INFINITY;
+        sm_ids[pm][pk] = 0x7FFFFFFF;
+    }
+    if (tid < M) {
+        sm_kth_val[tid] = -INFINITY;
+        sm_kth_id[tid] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int half128 = lane >> 4;
+    const int odd_quad = (lane >> 3) & 1;
+    const int g = lane & 7;
+    const int sb_lo = half128 * 4 + odd_quad;
+    const int sb_hi = half128 * 4 + odd_quad + 2;
+    const int nblocks = cols >> 5;
+    const int nchunks = cols >> 8;
+    const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
+
+    const int stride = static_cast<int>(gridDim.x) * k_tile_rows;
+    for (int r0 = static_cast<int>(blockIdx.x) * k_tile_rows; r0 < valid_vocab; r0 += stride) {
+        int phys_rows[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int row = r0 + warp * 4 + k;
+            phys_rows[k] = (row < valid_vocab)
+                               ? ((row_map != nullptr) ? __ldg(row_map + row) : row)
+                               : 0;
+        }
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int c = 0; c < nchunks; ++c) {
+            uint32_t u0_r[4];
+            uint32_t u1_r[4];
+            bool odd_r[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const std::size_t global_blk =
+                    static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks) +
+                    static_cast<std::size_t>(c);
                 const uint8_t* ptr = w_data + global_blk * sizeof(seppia::kernels::BlockQ6_K);
                 // BlockQ6_K is 210B (2 mod 4); odd blocks step back 2B and stitch via __byte_perm.
                 const bool odd = (global_blk & 1u) != 0u;
+                odd_r[k] = odd;
                 const auto* base_u32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
-                const uint32_t u0 = ld_u32_stream<Evict>(base_u32 + lane, wpol);
+                u0_r[k] = ld_u32_stream<Evict>(base_u32 + lane, wpol);
                 uint32_t u1 = 0u;
                 if (lane < 20) {
                     u1 = ld_u32_stream<Evict>(base_u32 + 32 + lane, wpol);
@@ -438,6 +603,14 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
                              : static_cast<uint32_t>(
                                    seppia::kernels::l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
                 }
+                u1_r[k] = u1;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r_local = warp * 4 + k;
+                const uint32_t u0 = u0_r[k];
+                const uint32_t u1 = u1_r[k];
+                const bool odd = odd_r[k];
                 const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
                 const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
                 const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
@@ -445,82 +618,101 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
                 const uint32_t vl =
                     odd ? __byte_perm(u0, (lane == 31) ? u1_lane0 : u0_next, 0x5432u) : u0;
                 const uint32_t u1a = odd ? __byte_perm(u1, u1_next, 0x5432u) : u1;
-                const float d = seppia::kernels::quant_f16_to_f32(
-                    static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
                 const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
                 const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
                 const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
-                const uint32_t u_lo = (vl & 0x0F0F0F0Fu) | hi2_lo;
-                const uint32_t u_hi = ((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi;
-                // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
-                const int32_t q_lo = static_cast<int32_t>((u_lo + 0x60606060u) ^ 0x80808080u);
-                const int32_t q_hi = static_cast<int32_t>((u_hi + 0x60606060u) ^ 0x80808080u);
-                const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
-                const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
-                const float ds_lo =
-                    d * static_cast<float>(static_cast<int8_t>((sc_lo_w >> sc_shift) & 0xFFu));
-                const float ds_hi =
-                    d * static_cast<float>(static_cast<int8_t>((sc_hi_w >> sc_shift) & 0xFFu));
-                const int blk_base = c << 3;
-#pragma unroll
-                for (int mi = 0; mi < M; ++mi) {
-                    const std::size_t b_lo =
-                        static_cast<std::size_t>(mi) * static_cast<std::size_t>(nblocks) +
-                        static_cast<std::size_t>(blk_base + sb_lo);
-                    const std::size_t b_hi =
-                        static_cast<std::size_t>(mi) * static_cast<std::size_t>(nblocks) +
-                        static_cast<std::size_t>(blk_base + sb_hi);
-                    const int32_t dp_lo = __dp4a(q_lo, __ldg(q8_qs + b_lo * 8u + g), 0);
-                    const int32_t dp_hi = __dp4a(q_hi, __ldg(q8_qs + b_hi * 8u + g), 0);
-                    acc[mi] = fmaf(ds_lo * __ldg(q8_d + b_lo), static_cast<float>(dp_lo), acc[mi]);
-                    acc[mi] = fmaf(ds_hi * __ldg(q8_d + b_hi), static_cast<float>(dp_hi), acc[mi]);
+                sm.q.w[r_local][sb_lo * 8 + g] = q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo);
+                sm.q.w[r_local][sb_hi * 8 + g] = q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi);
+                const uint32_t sc_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + ((lane & 15) >> 2));
+                if (lane < 16) {
+                    const float d = seppia::kernels::quant_f16_to_f32(
+                        static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
+                    const int8_t sc = static_cast<int8_t>((sc_w >> (8 * (lane & 3))) & 0xFFu);
+                    sm.q.ds[r_local][lane] = d * static_cast<float>(sc);
                 }
             }
+            __syncthreads();
+
+            const int blk_base = c << 3;
 #pragma unroll
-            for (int mi = 0; mi < M; ++mi) {
-                acc[mi] = __bfloat162float(__float2bfloat16_rn(warp_sum(acc[mi])));
+            for (int ws = 0; ws < 2; ++ws) {
+                const int sb = warp * 2 + ws;
+                const float xd0 =
+                    (2 * t < M) ? __ldg(q8_d + (2 * t) * nblocks + blk_base + sb) : 0.0f;
+                const float xd1 =
+                    (2 * t + 1 < M) ? __ldg(q8_d + (2 * t + 1) * nblocks + blk_base + sb) : 0.0f;
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const uint32_t qa = sm.q.w[rg][sb * 8 + p * 4 + t];
+                    const uint32_t qb = sm.q.w[rg + 8][sb * 8 + p * 4 + t];
+                    const uint32_t bx =
+                        (rg < M)
+                            ? static_cast<uint32_t>(__ldg(
+                                  q8_qs + (rg * nblocks + blk_base + sb) * 8 + p * 4 + t))
+                            : 0u;
+                    int32_t d_int[4] = {0, 0, 0, 0};
+                    const uint32_t a_op[4] = {qa, qb, 0u, 0u};
+                    seppia::kernels::mma_m16n8k32_s8(d_int, a_op, bx, 0u);
+                    const float ds_a = sm.q.ds[rg][2 * sb + p];
+                    const float ds_b = sm.q.ds[rg + 8][2 * sb + p];
+                    acc[0] = fmaf(ds_a * xd0, static_cast<float>(d_int[0]), acc[0]);
+                    acc[1] = fmaf(ds_a * xd1, static_cast<float>(d_int[1]), acc[1]);
+                    acc[2] = fmaf(ds_b * xd0, static_cast<float>(d_int[2]), acc[2]);
+                    acc[3] = fmaf(ds_b * xd1, static_cast<float>(d_int[3]), acc[3]);
+                }
             }
+            __syncthreads();
         }
 
-        uint32_t pass_mask = 0u;
-        if (valid && lane == 0) {
-#pragma unroll
-            for (int mi = 0; mi < M; ++mi) {
-                if (seppia::kernels::common::topk_better(acc[mi], row, sm_kth_val[mi],
-                                                         sm_kth_id[mi])) {
-                    pass_mask |= (1u << mi);
-                }
-            }
+        const int m0 = 2 * t;
+        const int m1 = 2 * t + 1;
+        if (m0 < M) {
+            sm.red[warp][m0][rg] = acc[0];
+            sm.red[warp][m0][rg + 8] = acc[2];
         }
-        if (__syncthreads_or(pass_mask != 0u)) {
-            if (pass_mask != 0u) {
-#pragma unroll
-                for (int mi = 0; mi < M; ++mi) {
-                    if ((pass_mask >> mi) & 1u) {
-                        const int s = atomicAdd(&sm_cnt[mi], 1);
-                        sm_cvals[mi][s] = acc[mi];
-                        sm_cids[mi][s] = row;
+        if (m1 < M) {
+            sm.red[warp][m1][rg] = acc[1];
+            sm.red[warp][m1][rg + 8] = acc[3];
+        }
+        __syncthreads();
+
+        const int pm = tid >> 4;
+        const int pr = tid & 15;
+        float v = -INFINITY;
+        bool pass = false;
+        if (pm < M && (r0 + pr) < valid_vocab) {
+            const float sum = sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
+                              sm.red[3][pm][pr];
+            v = __bfloat162float(__float2bfloat16_rn(sum));
+            pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
+        }
+        const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFu, pass);
+        if (warp_mask != 0u) {
+            if (pm < M) sm.red[0][pm][pr] = v;
+            __syncwarp();
+            if (pr == 0 && pm < M) {
+                uint32_t mm = (lane == 0) ? (warp_mask & 0xFFFFu) : (warp_mask >> 16);
+                while (mm != 0u) {
+                    const int ri = __ffs(static_cast<int>(mm)) - 1;
+                    mm &= (mm - 1u);
+                    const float cv = sm.red[0][pm][ri];
+                    const int cid = r0 + ri;
+                    if (seppia::kernels::common::topk_better(cv, cid, sm_kth_val[pm],
+                                                             sm_kth_id[pm])) {
+                        seppia::kernels::common::insert_topk_smem(sm_vals[pm], sm_ids[pm], top_k,
+                                                                  cv, cid);
+                        sm_kth_val[pm] = sm_vals[pm][top_k - 1];
+                        sm_kth_id[pm] = sm_ids[pm][top_k - 1];
                     }
                 }
             }
-            __syncthreads();
-            if (tid < M) {
-                const int n = sm_cnt[tid];
-                for (int i = 0; i < n; ++i) {
-                    seppia::kernels::common::insert_topk_smem(
-                        sm_vals[tid], sm_ids[tid], top_k, sm_cvals[tid][i], sm_cids[tid][i]);
-                }
-                sm_kth_val[tid] = sm_vals[tid][top_k - 1];
-                sm_kth_id[tid] = sm_ids[tid][top_k - 1];
-                sm_cnt[tid] = 0;
-            }
-            __syncthreads();
         }
+        __syncthreads();
     }
 
     const int n_blocks = static_cast<int>(gridDim.x);
     const int blk = static_cast<int>(blockIdx.x);
-    for (int i = tid; i < M * top_k; i += 256) {
+    for (int i = tid; i < M * top_k; i += 128) {
         const int pm = i / top_k;
         const int pk = i - pm * top_k;
         const std::size_t out_idx =
@@ -1274,8 +1466,15 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     auto launch = [&](auto mc) {
         constexpr int MM = std::decay_t<decltype(mc)>::value;
-        q6k_topk_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 256, 0, stream>>>(
-            w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
+        if constexpr (MM >= 4) {
+            q6k_topk_mma_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 128, 0, stream>>>(
+                w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
+                stage_ids);
+        } else {
+            q6k_topk_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 256, 0, stream>>>(
+                w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
+                stage_ids);
+        }
     };
     switch (m) {
         case 1: launch(std::integral_constant<int, 1>{}); break;
