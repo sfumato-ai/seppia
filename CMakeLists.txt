@@ -260,15 +260,41 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_apply_warnings(seppia_kernels_norm)
   target_link_libraries(seppia_kernels_norm PUBLIC seppia_kernels_common seppia_core_cuda)
 
+  add_library(seppia_kernels_rope STATIC
+    src/kernels/rope/rope.cu
+  )
+  target_include_directories(seppia_kernels_rope PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  seppia_apply_warnings(seppia_kernels_rope)
+  target_link_libraries(seppia_kernels_rope PUBLIC seppia_kernels_common seppia_core_cuda)
+
   add_library(seppia_nn STATIC
+    src/nn/attn.cpp
+    src/nn/embedding.cpp
+    src/nn/head.cpp
+    src/nn/linear.cpp
+    src/nn/mlp.cpp
+    src/nn/moe.cpp
     src/nn/norm.cpp
+    src/nn/rope.cpp
   )
   target_include_directories(seppia_nn PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
   )
   seppia_apply_warnings(seppia_nn)
-  target_link_libraries(seppia_nn PUBLIC seppia_kernels_norm seppia_core_cuda)
+  target_link_libraries(seppia_nn PUBLIC
+    seppia_kernels_norm
+    seppia_kernels_rope
+    seppia_kernels_dense
+    seppia_kernels_blas
+    seppia_kernels_attn
+    seppia_kernels_moe
+    seppia_kernels_head
+    seppia_core_cuda
+  )
 
   add_library(seppia_models_common STATIC
     src/models/common/graph.cpp

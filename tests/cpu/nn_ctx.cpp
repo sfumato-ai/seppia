@@ -1,6 +1,14 @@
+#include "nn/attn.h"
 #include "nn/ctx.h"
+#include "nn/embedding.h"
+#include "nn/head.h"
+#include "nn/linear.h"
+#include "nn/mlp.h"
+#include "nn/moe.h"
 #include "nn/norm.h"
+#include "nn/rope.h"
 #include "nn/tensor.h"
+#include "seppia/arch.h"
 #include "test_support.h"
 
 #include <cuda_bf16.h>
@@ -47,6 +55,27 @@ static_assert(std::is_trivially_copyable_v<nn::LayerNorm<float, __nv_bfloat16>>)
 static_assert(std::is_trivially_copyable_v<nn::LayerNorm<float, float>>);
 static_assert(!std::is_polymorphic_v<nn::LayerNorm<__nv_bfloat16, __nv_bfloat16>>);
 static_assert(!std::is_polymorphic_v<nn::LayerNorm<float, float>>);
+
+static_assert(std::is_trivially_copyable_v<nn::DenseGemm>);
+static_assert(!std::is_polymorphic_v<nn::DenseGemm>);
+static_assert(std::is_trivially_copyable_v<nn::Linear>);
+static_assert(!std::is_polymorphic_v<nn::Linear>);
+static_assert(std::is_trivially_copyable_v<nn::Mlp>);
+static_assert(!std::is_polymorphic_v<nn::Mlp>);
+static_assert(std::is_trivially_copyable_v<nn::Embedding>);
+static_assert(!std::is_polymorphic_v<nn::Embedding>);
+static_assert(std::is_trivially_copyable_v<nn::RoPE>);
+static_assert(!std::is_polymorphic_v<nn::RoPE>);
+static_assert(std::is_trivially_copyable_v<nn::KvView>);
+static_assert(!std::is_polymorphic_v<nn::KvView>);
+static_assert(std::is_trivially_copyable_v<nn::Attention>);
+static_assert(!std::is_polymorphic_v<nn::Attention>);
+static_assert(std::is_trivially_copyable_v<nn::MoE>);
+static_assert(!std::is_polymorphic_v<nn::MoE>);
+static_assert(std::is_trivially_copyable_v<nn::LmHead>);
+static_assert(!std::is_polymorphic_v<nn::LmHead>);
+static_assert(std::is_trivially_copyable_v<nn::Sampler>);
+static_assert(!std::is_polymorphic_v<nn::Sampler>);
 
 void test_tensor_views_and_slices() {
   nn::Tensor<__nv_bfloat16> null_t{nullptr, 16, 64};
@@ -260,6 +289,165 @@ void test_tap_and_measuring_ops() {
   SEPPIA_TEST_THROWS(nn::add_inplace(mc, bad, x), std::invalid_argument);
 }
 
+void test_measure_linear_and_mlp() {
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    nn::Linear lin{};
+    lin.w.rows = 128;
+    lin.w.cols = 2304;
+    lin.w.format = weights::DenseFormat::bf16;
+    const nn::Tensor<__nv_bfloat16> x{nullptr, 4, 2304};
+    const auto y = lin(mc, x);
+    SEPPIA_TEST_EQ(y.rows, 4);
+    SEPPIA_TEST_EQ(y.cols, 128);
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{4 * 128 * 2 + 4 * 128 * 4});
+  }
+
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    nn::Linear lin{};
+    lin.w.rows = 64;
+    lin.w.cols = 128;
+    lin.w.format = weights::DenseFormat::int4;
+    lin.blas_workspace_bytes = 4096;
+    const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 128};
+    const nn::Tensor<__nv_bfloat16> y{nullptr, 16, 64};
+    lin.forward(mc, x, y);
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{64 * 128 * 2 + 4096});
+  }
+
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    nn::dense_gemm(mc, {.m = 16, .n = 64, .k = 128, .workspace_bytes = 8192});
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{8192});
+  }
+
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    nn::Linear fc1{};
+    fc1.w.rows = 256;
+    fc1.w.cols = 64;
+    fc1.blas_workspace_bytes = 2048;
+    nn::Linear fc2{};
+    fc2.w.rows = 64;
+    fc2.w.cols = 128;
+    fc2.blas_workspace_bytes = 2048;
+    const nn::Mlp fused{.fc1 = fc1, .fc2 = fc2, .act = nn::Activation::swiglu};
+    const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 64};
+    const auto y = fused(mc, x);
+    SEPPIA_TEST_EQ(y.rows, 16);
+    SEPPIA_TEST_EQ(y.cols, 64);
+    SEPPIA_TEST_CHECK(mc.total_bytes() >= std::size_t{16 * 256 * 2 + 16 * 128 * 2 + 2048});
+
+    nn::Linear gate{};
+    gate.w.rows = 128;
+    gate.w.cols = 64;
+    gate.blas_workspace_bytes = 2048;
+    nn::Linear up{};
+    up.w.rows = 128;
+    up.w.cols = 64;
+    up.blas_workspace_bytes = 2048;
+    const nn::Mlp split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::swiglu};
+    SEPPIA_TEST_CHECK(split.is_split_gate());
+    nn::Ctx mc2 = nn::Ctx::measure();
+    const nn::Tensor<__nv_bfloat16> h{nullptr, 16, 64};
+    split.add_to(mc2, nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}, h);
+    SEPPIA_TEST_CHECK(mc2.total_bytes() >= std::size_t{16 * 64 * 2 + 16 * 128 * 4 + 2048});
+
+    const nn::Mlp bad_split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::gelu_tanh};
+    SEPPIA_TEST_THROWS(bad_split.forward(mc2, x, h), std::invalid_argument);
+  }
+}
+
+void test_measure_embedding_rope_attn_moe_head() {
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    nn::Embedding emb{};
+    emb.table.rows = 1024;
+    emb.table.cols = 64;
+    emb.table.format = weights::DenseFormat::bf16;
+    const auto out = emb(mc, static_cast<const std::int32_t*>(nullptr), 12);
+    SEPPIA_TEST_EQ(out.rows, 12);
+    SEPPIA_TEST_EQ(out.cols, 64);
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{12 * 64 * 2});
+
+    const std::int32_t host_ids[3]{0, 1, 2};
+    const auto host_out = emb.forward_host(mc, host_ids);
+    SEPPIA_TEST_EQ(host_out.rows, 3);
+    SEPPIA_TEST_EQ(host_out.cols, 64);
+    SEPPIA_TEST_THROWS((void)emb(mc, static_cast<const std::int64_t*>(nullptr), 4),
+                       std::invalid_argument);
+  }
+
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    const nn::RoPE rope{.params = {.theta = 10000.0f, .head_dim = 64, .rotary_dim = 32}};
+    SEPPIA_TEST_EQ(rope.head_dim(), 64);
+    SEPPIA_TEST_EQ(rope.rotary_dim(), 32);
+    const nn::Tensor<__nv_bfloat16> q{nullptr, 8, 4 * 64};
+    const nn::Tensor<__nv_bfloat16> k{nullptr, 8, 2 * 64};
+    rope.apply(mc, q, k, 4, 2, 10);
+    const nn::Tensor<__nv_bfloat16> qkv{nullptr, 8, (4 + 2 * 2) * 64};
+    rope.apply_qkv(mc, qkv, 4, 2, 10);
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{0});
+    SEPPIA_TEST_THROWS(rope.apply(mc, q, k, 3, 2, 0), std::invalid_argument);
+  }
+
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    const nn::Attention attn{.max_ctx_tokens = 2048, .window = 0, .log_scaling = true};
+    const nn::KvView kv{.format = kv::Format::seal4, .capacity_rows = 2048};
+    SEPPIA_TEST_CHECK(kv.is_sealed());
+    SEPPIA_TEST_CHECK(!kv.is_sliding());
+    const auto wb = attn.workspace_bytes(4, kv::Format::seal4);
+    kernels::attn::Decode d{};
+    d.m = 4;
+    attn.decode(mc, d, kv);
+    SEPPIA_TEST_EQ(mc.total_bytes(), math::align_up(wb.scratch_bytes, std::size_t{256}) +
+                                         math::align_up(wb.counter_bytes, std::size_t{256}));
+    d.m = kernels::attn::k_max_decode_m + 1;
+    SEPPIA_TEST_THROWS(attn.decode(mc, d, kv), std::invalid_argument);
+  }
+
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    const nn::MoE moe{.blas_workspace_bytes = 4096};
+    const nn::Tensor<__nv_bfloat16> x_dec{nullptr, 2, arch::k_hidden};
+    moe.decode(mc, x_dec, nullptr, nullptr, nullptr, nullptr, nullptr);
+    const std::size_t dec_bytes = mc.total_bytes();
+    SEPPIA_TEST_CHECK(dec_bytes >= std::size_t(2 * arch::k_top_k) * arch::k_inter * 2);
+
+    nn::Ctx mc_pf = nn::Ctx::measure();
+    const nn::Tensor<__nv_bfloat16> x_pf{nullptr, 16, arch::k_hidden};
+    const float dummy_logits = 0.0f;
+    const auto y_pf = moe.prefill(mc_pf, x_pf, &dummy_logits);
+    SEPPIA_TEST_EQ(y_pf.rows, 16);
+    SEPPIA_TEST_EQ(y_pf.cols, arch::k_hidden);
+    SEPPIA_TEST_CHECK(mc_pf.total_bytes() > kernels::moe::route_scratch_bytes(16));
+  }
+
+  {
+    nn::Ctx mc = nn::Ctx::measure();
+    nn::LmHead head{};
+    head.w.rows = 1024;
+    head.w.cols = arch::k_hidden;
+    head.w.format = weights::DenseFormat::bf16;
+    const nn::Tensor<__nv_bfloat16> x{nullptr, 2, arch::k_hidden};
+    const auto logits = head(mc, x);
+    SEPPIA_TEST_EQ(logits.rows, 2);
+    SEPPIA_TEST_EQ(logits.cols, 1024);
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{2 * 1024 * 4});
+
+    nn::Ctx mc_s = nn::Ctx::measure();
+    const nn::Sampler sampler{.params = {.temperature = 0.8f, .top_k = 40, .top_p = 0.9f}};
+    const auto wb = nn::Sampler::workspace_bytes(2);
+    kernels::head::SamplerRng rng{42, 0};
+    sampler.sample(mc_s, logits, rng, nullptr);
+    SEPPIA_TEST_EQ(mc_s.total_bytes(), math::align_up(wb.scratch_bytes, std::size_t{256}) +
+                                           math::align_up(wb.counter_bytes, std::size_t{256}));
+  }
+}
+
 }
 
 int main() {
@@ -269,5 +457,7 @@ int main() {
     test_ctx_measure_and_scope_peak();
     test_ctx_over_pointers_and_lifo();
     test_tap_and_measuring_ops();
+    test_measure_linear_and_mlp();
+    test_measure_embedding_rope_attn_moe_head();
   });
 }

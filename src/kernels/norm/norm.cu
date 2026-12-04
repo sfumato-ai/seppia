@@ -90,6 +90,28 @@ add_inplace_bf16_vec2_kernel(__nv_bfloat162* __restrict__ dst, const __nv_bfloat
   dst[i] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
 }
 
+__global__ void __launch_bounds__(block_threads)
+add_f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const float* __restrict__ src, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + src[i]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias, int rows, int cols) {
+  const int row = int(blockIdx.x);
+  if (row >= rows) return;
+  __nv_bfloat16* yr = y + std::size_t(row) * cols;
+  for (int c = int(blockIdx.y) * block_threads + int(threadIdx.x); c < cols; c += int(gridDim.y) * block_threads) {
+    yr[c] = __float2bfloat16_rn(__bfloat162float(yr[c]) + __bfloat162float(bias[c]));
+  }
+}
+
 enum class ActKind : int { gelu_tanh, gelu_exact, silu };
 
 template <ActKind Kind>
@@ -126,6 +148,15 @@ swiglu_kernel(const T* __restrict__ x, T* __restrict__ out, int rows, int cols) 
   out[i] = from_f32<T>((gate / (1.0f + expf(-gate))) * up);
 }
 
+template <class T>
+__global__ void __launch_bounds__(block_threads)
+swiglu_split_kernel(const T* gate, const T* __restrict__ up, T* out, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= count) return;
+  const float g = to_f32(gate[i]);
+  out[i] = from_f32<T>((g / (1.0f + expf(-g))) * to_f32(up[i]));
+}
+
 constexpr unsigned blocks_for(std::size_t items, int per_block) {
   return static_cast<unsigned>(math::ceil_div(items, std::size_t(per_block)));
 }
@@ -151,6 +182,13 @@ void launch_swiglu(const T* x, T* out, int rows, int cols, cudaStream_t stream) 
   if (rows <= 0 || cols <= 0) return;
   const std::size_t total = std::size_t(rows) * std::size_t(cols);
   swiglu_kernel<T><<<blocks_for(total, block_threads), block_threads, 0, stream>>>(x, out, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+template <class T>
+void launch_swiglu_split(const T* gate, const T* up, T* out, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  swiglu_split_kernel<T><<<blocks_for(count, block_threads), block_threads, 0, stream>>>(gate, up, out, count);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -198,6 +236,25 @@ void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count
   CUDA_CHECK(cudaGetLastError());
 }
 
+void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  add_f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(dst, src, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0 || bias == nullptr) return;
+  const dim3 grid(static_cast<unsigned>(rows), blocks_for(std::size_t(cols), block_threads));
+  add_bias_bf16_kernel<<<grid, block_threads, 0, stream>>>(y, bias, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 #define SEPPIA_DEFINE_ACT(Name)                                                      \
   void Name(__nv_bfloat16* x, std::size_t count, cudaStream_t stream) {          \
     launch_act<__nv_bfloat16, ActKind::Name>(x, count, stream);                  \
@@ -216,6 +273,15 @@ void swiglu(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols, cuda
 
 void swiglu(const float* x, float* out, int rows, int cols, cudaStream_t stream) {
   launch_swiglu(x, out, rows, cols, stream);
+}
+
+void swiglu_split(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
+                  cudaStream_t stream) {
+  launch_swiglu_split(gate, up, out, count, stream);
+}
+
+void swiglu_split(const float* gate, const float* up, float* out, std::size_t count, cudaStream_t stream) {
+  launch_swiglu_split(gate, up, out, count, stream);
 }
 
 }
