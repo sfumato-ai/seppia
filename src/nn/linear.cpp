@@ -43,7 +43,7 @@ void run_linear(const Linear& lin, Ctx& c, const LinearCall& call) {
 
   const int step = effective_chunk(rows, lin.chunk_rows);
   const bool need_norm = call.norm != NormKind::none;
-  const bool use_gemv = detail::can_use_dense_gemv(lin.w, step);
+  const bool use_gemv = kernels::dense::supports_gemv(lin.w, step);
   const bool need_dequant =
       !use_gemv && (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
   const bool need_y_tmp = call.out == OutKind::add_h && (!use_gemv || lin.has_bias());

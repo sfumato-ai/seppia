@@ -495,6 +495,13 @@ std::size_t ram_available_bytes() noexcept {
     return avail;
 }
 
+bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {
+    if (bytes == 0) return false;
+    const std::size_t avail = ram_available_bytes();
+    if (avail == 0) return true;
+    return bytes <= avail && (avail - bytes) >= headroom_bytes;
+}
+
 bool is_tty(int fd) noexcept {
     if (fd < 0) return false;
 #ifdef _WIN32

@@ -19,7 +19,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
     kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
     return;
   }
-  if (detail::can_use_dense_gemv(w, x.rows)) {
+  if (kernels::dense::supports_gemv(w, x.rows)) {
     if (c.is_measuring()) return;
     kernels::dense::gemv(x.data, x.rows, in_features(), w, logits.data, f, p, c.stream);
     return;

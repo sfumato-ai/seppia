@@ -1,3 +1,4 @@
+#include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
 
 #include <cooperative_groups.h>
@@ -193,71 +194,19 @@ router_generic_logits_kernel(const __nv_bfloat16* __restrict__ x,
 
 __global__ void __launch_bounds__(256)
 router_generic_topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
-                           int experts, int top_k, int* __restrict__ idx, float* __restrict__ wts) {
+                           int experts, int top_k, int32_t* __restrict__ idx,
+                           float* __restrict__ wts) {
     const int tok = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const float* lrow = logits + static_cast<std::size_t>(tok) * experts;
-    int* irow = idx + static_cast<std::size_t>(tok) * top_k;
-    float* wrow = wts + static_cast<std::size_t>(tok) * top_k;
-
-    __shared__ uint64_t sh_key[256];
-    __shared__ float sh_sig[256];
-    __shared__ int picked[32];
-    __shared__ float picked_s[32];
-
-    for (int r = 0; r < top_k; ++r) {
-        uint64_t best_key = 0ULL;
-        float best_sig = 0.0f;
-        for (int e = tid; e < experts; e += 256) {
-            bool used = false;
-            for (int p = 0; p < r; ++p) {
-                if (picked[p] == e) {
-                    used = true;
-                    break;
-                }
-            }
-            if (used) continue;
-            const float s = 1.0f / (1.0f + expf(-lrow[e]));
-            const float b = bias ? bias[e] : 0.0f;
-            const uint32_t o = float_order_key(s + b + 0.0f);
-            const uint64_t key =
-                (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
-            if (key > best_key) {
-                best_key = key;
-                best_sig = s;
-            }
-        }
-        sh_key[tid] = best_key;
-        sh_sig[tid] = best_sig;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s && sh_key[tid + s] > sh_key[tid]) {
-                sh_key[tid] = sh_key[tid + s];
-                sh_sig[tid] = sh_sig[tid + s];
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            picked[r] = (experts - 1) - static_cast<int>(sh_key[0] & 0xFFFFu);
-            picked_s[r] = sh_sig[0];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        float sum = 0.0f;
-        for (int r = 0; r < top_k; ++r) sum += picked_s[r];
-        const float scale = static_cast<float>(top_k) / (sum + 1e-20f);
-        for (int r = 0; r < top_k; ++r) {
-            irow[r] = picked[r];
-            wrow[r] = picked_s[r] * scale;
-        }
-    }
+    common::block_sigmoid_topk_256<false>(logits + static_cast<std::size_t>(tok) * experts, bias,
+                                          experts, top_k, idx + static_cast<std::size_t>(tok) * top_k,
+                                          wts + static_cast<std::size_t>(tok) * top_k, nullptr);
 }
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "dense::router: m must be in 1..8");
-    SEPPIA_CHECK(args.hidden > 0 && args.experts > 0 && args.top_k > 0 && args.top_k <= 32 &&
-                     args.top_k <= args.experts,
+    SEPPIA_CHECK(args.hidden > 0 && args.experts > 0 &&
+                     args.experts <= common::k_max_generic_topk_experts && args.top_k > 0 &&
+                     args.top_k <= common::k_max_generic_topk && args.top_k <= args.experts,
                  "dense::router: invalid shape");
     SEPPIA_CHECK(args.x_bf16 && args.w_bf16 && args.idx && args.wts,
                  "dense::router: null argument");

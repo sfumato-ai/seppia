@@ -200,7 +200,7 @@ int serve(int argc, char** argv) {
         std::signal(SIGTERM, on_signal);
 
         LiveStats stats = engine->live_stats();
-        if (stats.model_id.empty()) stats.model_id = server.model_id();
+        if (!server.model_id().empty()) stats.model_id = server.model_id();
         if (stats.ready_s <= 0.0) {
             stats.ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         }

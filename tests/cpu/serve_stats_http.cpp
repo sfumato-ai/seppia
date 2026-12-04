@@ -122,6 +122,7 @@ void test_http_endpoints_and_completions() {
 
     FakeConfig cfg;
     cfg.model_id = "inkling-2-mini-test";
+    cfg.initial_stats.model_id = "inkling-2-mini";
     cfg.max_ctx_tokens = 32768;
     cfg.has_vision = false;
     cfg.initial_stats.gpu_name = "NVIDIA GeForce RTX 4090";
@@ -144,6 +145,7 @@ void test_http_endpoints_and_completions() {
     FakeEngine engine(std::move(cfg));
     serve::ServerOptions opts;
     opts.max_queue = 2;
+    opts.model_id = "Swift-Inkling-2-Mini";
     serve::Server server(engine, fmt, opts);
     SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
     SEPPIA_TEST_CHECK(server.port() > 0);
@@ -169,7 +171,7 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(res->status, 200);
         const Json j = Json::parse(res->body);
         SEPPIA_TEST_EQ(j.at("status").get<std::string>(), std::string("ok"));
-        SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("inkling-2-mini-test"));
+        SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("Swift-Inkling-2-Mini"));
         SEPPIA_TEST_EQ(j.at("max_queue").get<int>(), 2);
     }
 
@@ -180,7 +182,7 @@ void test_http_endpoints_and_completions() {
         const Json j = Json::parse(res->body);
         SEPPIA_TEST_EQ(j.at("object").get<std::string>(), std::string("list"));
         SEPPIA_TEST_EQ(j.at("data").size(), std::size_t{1});
-        SEPPIA_TEST_EQ(j.at("data")[0].at("id").get<std::string>(), std::string("inkling-2-mini-test"));
+        SEPPIA_TEST_EQ(j.at("data")[0].at("id").get<std::string>(), std::string("Swift-Inkling-2-Mini"));
     }
 
     {
@@ -188,7 +190,7 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_CHECK(res != nullptr);
         SEPPIA_TEST_EQ(res->status, 200);
         const Json j = Json::parse(res->body);
-        SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("inkling-2-mini-test"));
+        SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("Swift-Inkling-2-Mini"));
         SEPPIA_TEST_EQ(j.at("gpu").at("name").get<std::string>(), std::string("NVIDIA GeForce RTX 4090"));
         SEPPIA_TEST_EQ(j.at("precision").get<std::string>(), std::string("int8+nvfp4+k8v4"));
         SEPPIA_TEST_EQ(j.at("kv").at("format").get<std::string>(), std::string("k8v4"));
@@ -200,7 +202,7 @@ void test_http_endpoints_and_completions() {
 
     {
         const Json req_body = {
-            {"model", "inkling-2-mini-test"},
+            {"model", "Swift-Inkling-2-Mini"},
             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
             {"stream", false},
         };
@@ -224,7 +226,7 @@ void test_http_endpoints_and_completions() {
 
     {
         const Json req_body = {
-            {"model", "inkling-2-mini-test"},
+            {"model", "Swift-Inkling-2-Mini"},
             {"messages", Json::array({{{"role", "user"}, {"content", "stream please"}}})},
             {"stream", true},
             {"stream_options", {{"include_usage", true}}},

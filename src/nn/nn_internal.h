@@ -22,15 +22,6 @@ inline const gpu::Paths& resolve_paths(const gpu::Paths* paths) noexcept {
   return paths ? *paths : k_default;
 }
 
-inline bool can_use_dense_gemv(const weights::Dense& w, int rows) noexcept {
-  if (rows <= 0 || rows > kernels::dense::k_max_decode_m) return false;
-  const bool native = w.format == weights::DenseFormat::bf16 ||
-                      w.format == weights::DenseFormat::fp8 ||
-                      w.format == weights::DenseFormat::int8;
-  if (!native) return true;
-  return w.cols == 2304 || w.cols == 3072 || w.cols == 9216;
-}
-
 template <class Ws, class Wb>
 bool bind_scratch(Ctx& c, Ws& ws, const Wb& wb) {
   if (ws.scratch != nullptr) return !c.is_measuring();

@@ -209,7 +209,7 @@ Json ChatService::health_json() const {
 
 Json ChatService::live_stats_json() const {
     LiveStats live = engine_.live_stats();
-    if (live.model_id.empty()) live.model_id = model_id_;
+    if (!model_id_.empty()) live.model_id = model_id_;
     if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = max_model_len_;
     return stats_json(live, scheduler_.stats());
 }

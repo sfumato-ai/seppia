@@ -18,13 +18,6 @@ namespace {
 
 constexpr std::size_t k_hugepage_bytes = std::size_t{2} << 20;
 
-bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {
-    if (bytes == 0) return false;
-    const std::size_t avail = os::ram_available_bytes();
-    if (avail == 0) return true;
-    return bytes <= avail && (avail - bytes) >= headroom_bytes;
-}
-
 void copy_checked_async(void* dst, const void* src, std::size_t count_bytes, cudaMemcpyKind kind,
                         Stream stream, const char* op) {
     if (count_bytes == 0) return;
@@ -151,8 +144,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
     const std::size_t span = end - start;
     if (span == 0) return true;
 
-    const std::size_t avail = os::ram_available_bytes();
-    if (avail > 0 && (span > avail || headroom_bytes > avail - span)) {
+    if (!os::has_ram_headroom(span, headroom_bytes)) {
         if (perf_key) perf::state().note(perf_key, "low_host_ram");
         return false;
     }
@@ -273,9 +265,13 @@ void MappedHost::reset() noexcept {
 }
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes) {
-    if (bytes == 0) return std::nullopt;
+    if (!os::has_ram_headroom(bytes, headroom_bytes) || !os::within_pin_limit(bytes)) {
+        return std::nullopt;
+    }
     try {
-        return PinnedHost(bytes, headroom_bytes);
+        PinnedHost buf(bytes, headroom_bytes);
+        if (!buf.is_pinned()) return std::nullopt;
+        return buf;
     } catch (...) {
         (void)cudaGetLastError();
         return std::nullopt;
@@ -283,7 +279,7 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes)
 }
 
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!has_ram_headroom(bytes, headroom_bytes) || !os::within_pin_limit(bytes)) return std::nullopt;
+    if (!os::has_ram_headroom(bytes, headroom_bytes) || !os::within_pin_limit(bytes)) return std::nullopt;
     try {
         return MappedHost(bytes);
     } catch (...) {

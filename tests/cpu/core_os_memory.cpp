@@ -214,8 +214,19 @@ void test_page_size_and_ram_budget() {
 
     os::set_env("SEPPIA_HOST_RAM_MB", "10");
     SEPPIA_TEST_EQ(os::ram_total_bytes(), std::size_t{10} << 20);
-    SEPPIA_TEST_CHECK(os::ram_available_bytes() <= (std::size_t{10} << 20));
-    SEPPIA_TEST_CHECK(os::ram_available_bytes() > 0);
+    const std::size_t capped_avail = os::ram_available_bytes();
+    SEPPIA_TEST_CHECK(capped_avail <= (std::size_t{10} << 20));
+    SEPPIA_TEST_CHECK(capped_avail > 0);
+    SEPPIA_TEST_CHECK(!os::has_ram_headroom(0, 0));
+    SEPPIA_TEST_CHECK(os::has_ram_headroom(4096, 0));
+    SEPPIA_TEST_CHECK(!os::has_ram_headroom(capped_avail + 1, 0));
+    SEPPIA_TEST_CHECK(!os::has_ram_headroom(4096, capped_avail));
+    if (capped_avail > 4096) {
+        SEPPIA_TEST_CHECK(os::has_ram_headroom(4096, capped_avail - 4096));
+        SEPPIA_TEST_CHECK(!os::has_ram_headroom(4096, capped_avail - 4095));
+    }
+    test::ScopedEnv pin_zero("SEPPIA_HOST_PIN_LIMIT_MB", "0");
+    SEPPIA_TEST_CHECK(!os::within_pin_limit(4096));
 }
 
 void test_readonly_file_and_library() {

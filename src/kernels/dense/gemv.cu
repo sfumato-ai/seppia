@@ -1020,6 +1020,15 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
                                                                            stream, make);
 }
 
+bool supports_gemv(const weights::Dense& w, int rows) noexcept {
+    if (rows <= 0 || rows > k_max_decode_m) return false;
+    const bool native = w.format == weights::DenseFormat::bf16 ||
+                        w.format == weights::DenseFormat::fp8 ||
+                        w.format == weights::DenseFormat::int8;
+    if (!native) return true;
+    return w.cols == 2304 || w.cols == 3072 || w.cols == 9216;
+}
+
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && out, "dense::gemv: null argument");

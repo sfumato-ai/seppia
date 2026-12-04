@@ -304,8 +304,11 @@ if(SEPPIA_ENABLE_CUDA)
   )
 
   add_library(seppia_model_inkling2 STATIC
+    src/models/inkling2/decode.cpp
     src/models/inkling2/dspark.cpp
     src/models/inkling2/inkling2.cpp
+    src/models/inkling2/prefill.cpp
+    src/models/inkling2/spec.cpp
     src/models/inkling2/state.cpp
     src/models/inkling2/vision.cpp
     src/models/inkling2/weights.cpp
@@ -460,6 +463,7 @@ if(SEPPIA_BUILD_TESTS)
   endif()
 
   if(SEPPIA_ENABLE_CUDA)
+    seppia_add_test(cpu core_cuda_memory tests/cpu/core_cuda_memory.cpp seppia_core_cuda)
     seppia_add_test(cpu nn_ctx tests/cpu/nn_ctx.cpp seppia_nn)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_nn seppia_kernels_norm seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)

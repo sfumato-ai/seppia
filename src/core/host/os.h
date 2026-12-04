@@ -61,6 +61,7 @@ void free_hugepage(void* ptr, std::size_t bytes) noexcept;
 std::size_t page_size_bytes() noexcept;
 
 bool within_pin_limit(std::size_t bytes) noexcept;
+bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept;
 
 std::size_t ram_total_bytes() noexcept;
 std::size_t ram_available_bytes() noexcept;

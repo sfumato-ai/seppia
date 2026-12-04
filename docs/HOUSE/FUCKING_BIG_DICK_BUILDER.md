@@ -40,3 +40,4 @@ Read your full `git diff` end-to-end before committing and verify every gate:
 3. `ptxas -v`: `0` spill stores and `0` spill loads on every touched `.cu` kernel.
 4. `python3 scripts/perf_lint.py --strict`: `0` violations with all category self-checks non-empty.
 5. Full relevant CPU and GPU test suites pass (`flock -w 900 /tmp/seppia_4090.lock` on RTX 4090).
+6. For any new model, drafter, or compression codec, verify 3-level parity: (1) tensor-by-tensor parity against an official PyTorch/FP64 reference oracle on real weights (`cosine > 0.9999` and exact token IDs), (2) lossless greedy bit-equivalence vs `--drafter none`, and (3) real measured GPU acceptance/tok/s gain.

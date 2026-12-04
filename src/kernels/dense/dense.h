@@ -46,6 +46,8 @@ void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const fl
 void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream);
 
+bool supports_gemv(const weights::Dense& w, int rows) noexcept;
+
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
