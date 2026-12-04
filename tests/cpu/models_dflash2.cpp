@@ -230,13 +230,19 @@ void test_nn_ctx_measure_sizing() {
         measure_draft_scratch_bytes(cfg, weights::DenseFormat::bf16, 200064);
     const std::size_t draft_int8 =
         measure_draft_scratch_bytes(cfg, weights::DenseFormat::int8, 200064);
+    const std::size_t draft_int4 =
+        measure_draft_scratch_bytes(cfg, weights::DenseFormat::int4, 200064);
     const std::size_t commit_bf16 =
         measure_commit_scratch_bytes(cfg, weights::DenseFormat::bf16, k_ctx_chunk_rows);
     const std::size_t commit_int8 =
         measure_commit_scratch_bytes(cfg, weights::DenseFormat::int8, k_ctx_chunk_rows);
+    const std::size_t commit_int4 =
+        measure_commit_scratch_bytes(cfg, weights::DenseFormat::int4, k_ctx_chunk_rows);
 
     SEPPIA_TEST_CHECK(draft_bf16 > (256u << 10) && draft_bf16 < (8u << 20));
     SEPPIA_TEST_CHECK(draft_int8 == draft_bf16);
+    SEPPIA_TEST_CHECK(draft_int4 == draft_bf16);
+    SEPPIA_TEST_CHECK(commit_int4 >= commit_bf16 && commit_int4 < (128u << 20));
     SEPPIA_TEST_CHECK(commit_bf16 > (4u << 20) && commit_bf16 < (64u << 20));
     SEPPIA_TEST_CHECK(commit_int8 >= commit_bf16 && commit_int8 < (128u << 20));
     SEPPIA_TEST_EQ(draft_bf16 % 256u, std::size_t{0});
@@ -269,7 +275,7 @@ void test_nn_ctx_measure_sizing() {
     const std::size_t q4_commit_int8 =
         measure_commit_scratch_bytes(q4_cfg, weights::DenseFormat::int8, k_ctx_chunk_rows);
     SEPPIA_TEST_CHECK(q4_draft_bf16 > (256u << 10) && q4_draft_bf16 < (8u << 20));
-    SEPPIA_TEST_CHECK(q4_draft_q6k > (4u << 20) && q4_draft_q6k < (32u << 20));
+    SEPPIA_TEST_CHECK(q4_draft_q6k > (256u << 10) && q4_draft_q6k < (4u << 20));
     SEPPIA_TEST_CHECK(q4_commit_bf16 > (4u << 20) && q4_commit_bf16 < (64u << 20));
     SEPPIA_TEST_CHECK(q4_commit_int8 >= q4_commit_bf16 && q4_commit_int8 < (128u << 20));
 
@@ -281,7 +287,12 @@ void test_nn_ctx_measure_sizing() {
     const weights::Dense w_q6k{nullptr, nullptr, nullptr, nullptr, 248320, 2048, 0,
                                weights::DenseFormat::q6_k};
     SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_q6k, 7, 16));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_q6k_lm_head_topk(w_q6k, 7, 16));
     SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_q6k, 7));
+    const weights::Dense w_i4{nullptr, nullptr, nullptr, nullptr, 2048, 10240, 128,
+                              weights::DenseFormat::int4};
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 9));
 }
 #endif
 

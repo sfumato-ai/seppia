@@ -259,6 +259,15 @@ void test_cli_quant_flags() {
             {"seppia", "model", "--drafter", "dflash2", "--drafter-path", "/tmp/dflash2"});
         SEPPIA_TEST_CHECK(opt_df.overrides.drafter == draft::Kind::dflash2);
         SEPPIA_TEST_CHECK(opt_df.drafter.weights_path == std::filesystem::path("/tmp/dflash2"));
+        SEPPIA_TEST_CHECK(!opt_df.drafter.min_confidence_explicit);
+        const Options opt_d4 = parse_args(
+            {"seppia", "model", "--quant", "draft=int4", "--min-confidence", "0.35"});
+        SEPPIA_TEST_CHECK(opt_d4.overrides.draft == weights::DenseFormat::int4);
+        SEPPIA_TEST_CHECK(opt_d4.drafter.min_confidence_explicit);
+        SEPPIA_TEST_NEAR(opt_d4.drafter.min_confidence, 0.35f, 1e-6);
+        validate_options(opt_d4);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--quant", "draft=fp8"}),
+                           std::invalid_argument);
 
         const Options opt_suf = parse_args(
             {"seppia", "model", "--drafter", "suffix", "--suffix-corpus", "/tmp/corpus.bin"});

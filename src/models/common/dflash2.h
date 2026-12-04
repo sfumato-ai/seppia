@@ -5,6 +5,7 @@
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -32,6 +33,13 @@ inline constexpr int k_max_selector_rank = 1024;
 inline constexpr int k_max_conv_taps = 4;
 inline constexpr int k_ctx_chunk_rows = 256;
 inline constexpr int k_topk_chunks = 32;
+inline constexpr int k_q6k_topk_max_blocks = 512;
+
+constexpr int q6k_topk_blocks(int valid_vocab) noexcept {
+    if (valid_vocab <= 0) return 0;
+    const int tiles = (valid_vocab + 7) / 8;
+    return tiles < k_q6k_topk_max_blocks ? tiles : k_q6k_topk_max_blocks;
+}
 
 enum class SoftcapMode : uint8_t {
     before_correction = 0,
@@ -108,9 +116,11 @@ static_assert(!std::is_polymorphic_v<LayerWeights>);
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
     int64_t prefix_len;
+    int64_t commit_start_pos;
     float temperature;
     uint64_t seed;
     int32_t draft_tokens[k_max_block_size];
+    float draft_confidences[k_max_block_size];
     int32_t draft_count;
 };
 
@@ -122,6 +132,45 @@ namespace kernels {
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 uint64_t seed, Stream stream);
+
+void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
+
+void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
+                        const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
+                        int64_t commit_start_pos, int64_t prefix_len, float temperature,
+                        uint64_t seed, Stream stream);
+
+bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
+
+void quantize_int4_g128(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t* out_qwords,
+                        uint16_t* out_scales_f16, Stream stream);
+
+void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
+                    bool add_to_out, Stream stream);
+
+bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
+
+void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
+                      int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
+                      float* stage_vals, int32_t* stage_ids, Stream stream);
+
+void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
+                           const __nv_bfloat16* base, const __nv_bfloat16* norm_w,
+                           __nv_bfloat16* residual, __nv_bfloat16* h_out, int tokens, int hidden,
+                           int block_size, int taps, int group_size, int delta_row_stride,
+                           int delta_side_offset, float rms_norm_eps, Stream stream);
+
+void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
+                         const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
+                         __nv_bfloat16* v, int tokens, int q_heads, int kv_heads, int head_dim,
+                         float rms_norm_eps, float rope_theta, const int64_t* prefix_len_dev,
+                         int64_t prefix_len, Stream stream);
+
+void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
+                              __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
+                              int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
+                              const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
+                              Stream stream);
 
 void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,
                            Stream stream);
@@ -161,7 +210,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
                    float temperature, const uint64_t* seed_dev, uint64_t seed, int slots,
                    int top_k, int rank, float post_softcap, int32_t* draft_tokens_out,
-                   int32_t* draft_count_out, Stream stream);
+                   int32_t* draft_count_out, float* draft_confidences_out, float conf_threshold,
+                   Stream stream);
 
 }
 
@@ -223,7 +273,7 @@ class DFlash2 final : public draft::Drafter {
 
     void run_draft_pass(nn::Ctx& c) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                          int64_t start_pos) const;
+                          const int64_t* start_pos_dev, int64_t start_pos) const;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
@@ -233,6 +283,7 @@ class DFlash2 final : public draft::Drafter {
     gpu::Paths paths_{};
     bool use_cuda_graphs_ = true;
     weights::DenseFormat weight_format_ = weights::DenseFormat::bf16;
+    float min_confidence_ = 0.0f;
     int ring_slots_ = 0;
     int max_tokens_ = 0;
     int valid_vocab_ = 0;
@@ -260,9 +311,11 @@ class DFlash2 final : public draft::Drafter {
     std::size_t scratch_bytes_ = 0;
     DeviceParams* params_dev_ = nullptr;
     __nv_bfloat16* embed_stage_dev_ = nullptr;
+    __nv_bfloat16* commit_taps_stage_dev_ = nullptr;
     bool embed_on_host_ = false;
 
     cuda::Graph draft_graph_{};
+    std::array<cuda::Graph, k_max_block_size> commit_graphs_{};
     bool graph_ready_ = false;
 };
 

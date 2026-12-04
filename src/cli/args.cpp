@@ -324,6 +324,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
               "                        dense={" + join_names(weights::k_dense_names) + "}\n"
+              "                        draft={int4,int8,bf16}\n"
               "                        kv={" + join_names(kv::k_format_names) + "}\n"
               "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
               &f.quant);
@@ -381,18 +382,20 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
             if (part.empty()) parse::fail("--quant", raw, "empty entry in quantization spec");
             const std::size_t eq = part.find('=');
             if (eq == std::string_view::npos) {
-                parse::fail("--quant", raw, "expected component=format (dense, kv, vision)");
+                parse::fail("--quant", raw, "expected component=format (dense, draft, kv, vision)");
             }
             const std::string comp = parse::ascii_lower(parse::trim_ascii(part.substr(0, eq)));
             const std::string fmt = parse::ascii_lower(parse::trim_ascii(part.substr(eq + 1)));
             if (comp == "dense") {
                 opt.overrides.dense = parse::named("--quant", raw, weights::k_dense_names, fmt);
+            } else if (comp == "draft") {
+                opt.overrides.draft = parse::named("--quant", raw, weights::k_dense_names, fmt);
             } else if (comp == "kv") {
                 opt.overrides.kv = parse::named("--quant", raw, kv::k_format_names, fmt);
             } else if (comp == "vision") {
                 opt.overrides.vision = parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
             } else {
-                parse::fail("--quant", raw, "unknown component '" + comp + "' (expected dense, kv, vision)");
+                parse::fail("--quant", raw, "unknown component '" + comp + "' (expected dense, draft, kv, vision)");
             }
             if (comma == std::string::npos) break;
             pos = comma + 1;
@@ -408,7 +411,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--drafter-path")) opt.drafter.weights_path = f.drafter_path;
     if (ap.given("--draft-shortlist")) opt.drafter.shortlist_path = f.draft_shortlist;
     if (ap.given("--suffix-corpus")) opt.drafter.suffix_corpus_path = f.suffix_corpus;
-    if (ap.given("--min-confidence")) opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
+    if (ap.given("--min-confidence")) {
+        opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
+        opt.drafter.min_confidence_explicit = true;
+    }
     if (f.embed_host) opt.overrides.is_embed_host = true;
     if (f.no_embed_host) opt.overrides.is_embed_host = false;
     if (f.vision) opt.overrides.has_vision = true;

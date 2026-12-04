@@ -123,14 +123,22 @@ class LiveEngine final : public Engine {
             drafter_kind = draft::Kind::none;
         }
         draft::Settings draft_settings = resolved.options.drafter;
-        const weights::DenseFormat dense_fmt = resolved.profile.precision.dense;
-        draft_settings.weight_format =
-            (dense_fmt == weights::DenseFormat::int4)
-                ? weights::DenseFormat::int4
-                : (dense_fmt == weights::DenseFormat::int8 ||
-                   dense_fmt == weights::DenseFormat::fp8)
-                      ? weights::DenseFormat::int8
-                      : weights::DenseFormat::bf16;
+        if (resolved.options.overrides.draft.has_value()) {
+            draft_settings.weight_format = *resolved.options.overrides.draft;
+        } else if (drafter_kind == draft::Kind::dflash2 ||
+                   (drafter_kind == draft::Kind::hybrid &&
+                    draft_settings.weights_path.has_value() &&
+                    dflash2::is_dflash2_checkpoint(*draft_settings.weights_path))) {
+            draft_settings.weight_format =
+                (resolved.profile.precision.dense == weights::DenseFormat::bf16)
+                    ? weights::DenseFormat::bf16
+                    : weights::DenseFormat::int8;
+        } else {
+            draft_settings.weight_format =
+                (resolved.profile.precision.dense == weights::DenseFormat::int8)
+                    ? weights::DenseFormat::int8
+                    : weights::DenseFormat::bf16;
+        }
         drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                resolved.options.use_cuda_graphs, resolved.options.model_path,
                                &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());

@@ -39,6 +39,7 @@ enum class Mode : uint8_t {
 
 struct Settings {
     float min_confidence = 0.8f;
+    bool min_confidence_explicit = false;
     std::optional<std::filesystem::path> weights_path;
     std::optional<std::filesystem::path> shortlist_path;
     std::optional<std::filesystem::path> suffix_corpus_path;

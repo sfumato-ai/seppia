@@ -84,6 +84,7 @@ struct Precision {
 
 struct Overrides {
     std::optional<weights::DenseFormat> dense;
+    std::optional<weights::DenseFormat> draft;
     std::optional<kv::Format> kv;
     std::optional<VisionFormat> vision;
     std::optional<CtxLimit> ctx;

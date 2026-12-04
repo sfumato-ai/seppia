@@ -119,6 +119,8 @@ Options options_from_env(Options base) {
                    "must be one of auto, 3090, 4090, 5090, none");
     apply_env_enum("SEPPIA_DENSE", base.overrides.dense, weights::parse_dense,
                    "unknown dense weight format");
+    apply_env_enum("SEPPIA_DRAFT_QUANT", base.overrides.draft, weights::parse_dense,
+                   "unknown draft weight format");
     apply_env_enum("SEPPIA_KV", base.overrides.kv, kv::parse, "unknown KV format");
     apply_env_enum("SEPPIA_VISION_QUANT", base.overrides.vision, gpu::parse_vision,
                    "unknown vision format");
@@ -141,6 +143,7 @@ Options options_from_env(Options base) {
     }
     if (const std::string v = env::str("SEPPIA_MIN_CONFIDENCE"); !v.empty()) {
         base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
+        base.drafter.min_confidence_explicit = true;
     }
     if (!env::str("SEPPIA_EMBED_HOST").empty()) {
         base.overrides.is_embed_host = parse_env_bool("SEPPIA_EMBED_HOST");
@@ -200,6 +203,13 @@ void validate_options(const Options& options) {
     }
     if (options.overrides.prefill_chunk_tokens.has_value() && *options.overrides.prefill_chunk_tokens <= 0) {
         throw std::invalid_argument("prefill_chunk_tokens must be positive");
+    }
+    if (options.overrides.draft.has_value()) {
+        const weights::DenseFormat df = *options.overrides.draft;
+        if (df != weights::DenseFormat::int4 && df != weights::DenseFormat::int8 &&
+            df != weights::DenseFormat::bf16) {
+            throw std::invalid_argument("overrides.draft must be int4, int8, or bf16");
+        }
     }
     if (!std::isfinite(options.drafter.min_confidence) ||
         options.drafter.min_confidence < 0.0f || options.drafter.min_confidence > 1.0f) {
