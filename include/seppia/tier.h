@@ -99,6 +99,8 @@ class Store {
     virtual Stats stats() const = 0;
 };
 
+inline constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;
+
 std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerprint,
                             std::size_t full_snapshot_bytes);
 

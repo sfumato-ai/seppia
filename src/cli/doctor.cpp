@@ -111,7 +111,7 @@ void check_model(const std::string& model) {
     const std::optional<fs::path> mmproj = find_mmproj(path);
     row("mmproj", mmproj ? mmproj->string() : "none (vision sidecar optional)", mmproj.has_value());
     const std::string ple = os::env_var("SEPPIA_PLE_PATH");
-    row("ple", ple.empty() ? "built into checkpoint (override with --ple-path)" : ple, true);
+    row("ple", ple.empty() ? "built into checkpoint (override with --ple-path)" : ple);
 }
 
 void check_caches() {

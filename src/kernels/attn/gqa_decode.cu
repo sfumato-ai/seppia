@@ -341,6 +341,136 @@ __global__ void __launch_bounds__(k_pack_nt, 1) gqa_seal_step_kernel(const GqaSe
     if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
 }
 
+template <bool IsSeal>
+__device__ __forceinline__ void gqa_emit_out_or_partial(
+    int splits, int sp, int mi, int hq, int q_heads, const uint16_t* __restrict__ gate,
+    int gate_head_stride, int gate_row_stride, float* __restrict__ partials,
+    uint16_t* __restrict__ out, float (&o0)[4], float (&o1)[4], float m_val, float l_val,
+    int lane) {
+    if (splits == 1) {
+        const float inv_l = l_val > 0.0f ? __fdividef(1.0f, l_val) : 0.0f;
+        const uint16_t* const gate_ptr =
+            gate != nullptr ? (gate + static_cast<std::size_t>(mi) * gate_row_stride +
+                               static_cast<std::size_t>(hq) * gate_head_stride)
+                            : nullptr;
+        uint16_t* const out_ptr = out + (static_cast<std::size_t>(mi) * q_heads + hq) * k_gqa_d;
+        gqa_store_out<IsSeal>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
+    } else {
+        float* const p_row =
+            partials + (static_cast<std::size_t>(mi * q_heads + hq) * splits + sp) * k_part_stride;
+        *reinterpret_cast<float4*>(p_row + 4 * lane) = make_float4(o0[0], o0[1], o0[2], o0[3]);
+        *reinterpret_cast<float4*>(p_row + 128 + 4 * lane) =
+            make_float4(o1[0], o1[1], o1[2], o1[3]);
+        if (lane == 0) {
+            p_row[k_gqa_d] = (l_val > 0.0f) ? m_val : k_neg_init;
+            p_row[k_gqa_d + 1] = l_val;
+        }
+    }
+}
+
+template <class Tag>
+__device__ __forceinline__ void gqa_tc_stage_q_row(uint16_t* s_q, int r, int q_local, int gqa,
+                                                   int g, int mi, int q_heads,
+                                                   const uint16_t* __restrict__ q, int lane) {
+    if (q_local < gqa) {
+        const int hq = g * gqa + q_local;
+        const std::size_t q_off = (static_cast<std::size_t>(mi) * q_heads + hq) * k_gqa_d;
+        if constexpr (Tag::k_is_seal) {
+            gqa_tc_stage_seal_q_row(s_q, r, q + q_off, lane);
+        } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
+            gqa_tc_stage_bf16_q_row_as_f16(s_q, r, q + q_off, lane);
+        } else {
+            cp_async16(s_q + swizzle_chunk<k_gqa_tc_dch>(r, lane), q + q_off + lane * 8);
+        }
+    } else {
+        gqa_tc_store_zero_row(s_q, r, lane);
+    }
+}
+
+template <class Tag>
+__device__ __forceinline__ void gqa_tc_qk_score(const uint16_t* s_k, const uint16_t* s_q,
+                                                int lane, float (&s)[4]) {
+    s[0] = s[1] = s[2] = s[3] = 0.0f;
+#pragma unroll 4
+    for (int kk = 0; kk < k_gqa_tc_dch / 2; ++kk) {
+        uint32_t ka[4];
+        ldmatrix_x4(ka, s_k + swizzle_chunk<k_gqa_tc_dch>(lane & 15, kk * 2 + (lane >> 4)));
+        uint32_t qb[2];
+        ldmatrix_x2(qb, s_q + swizzle_chunk<k_gqa_tc_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+        if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+            mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
+        } else {
+            mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
+        }
+    }
+}
+
+__device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool v1,
+                                                    float scale_log2e, float& m0, float& m1,
+                                                    float& l0, float& l1,
+                                                    float (&o)[k_gqa_d / 16][4], uint32_t& pb0,
+                                                    uint32_t& pb1) {
+    s[0] = v0 ? (s[0] * scale_log2e) : -INFINITY;
+    s[1] = v0 ? (s[1] * scale_log2e) : -INFINITY;
+    s[2] = v1 ? (s[2] * scale_log2e) : -INFINITY;
+    s[3] = v1 ? (s[3] * scale_log2e) : -INFINITY;
+
+    float rm0 = fmaxf(m0, fmaxf(s[0], s[2]));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 4));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 8));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 16));
+    float rm1 = fmaxf(m1, fmaxf(s[1], s[3]));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 4));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 8));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 16));
+
+    const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
+    const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
+    const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
+    const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
+    m0 = rm0;
+    m1 = rm1;
+    l0 *= a0;
+    l1 *= a1;
+    if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
+#pragma unroll
+        for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
+            o[dt][0] *= a0;
+            o[dt][2] *= a0;
+            o[dt][1] *= a1;
+            o[dt][3] *= a1;
+        }
+    }
+
+    const float p0_v = ex2_approx_ftz(s[0] - mref0);
+    const float p1_v = ex2_approx_ftz(s[1] - mref1);
+    const float p2_v = ex2_approx_ftz(s[2] - mref0);
+    const float p3_v = ex2_approx_ftz(s[3] - mref1);
+    l0 += p0_v + p2_v;
+    l1 += p1_v + p3_v;
+    pb0 = movmatrix_x1(pack_f16x2(p0_v, p1_v));
+    pb1 = movmatrix_x1(pack_f16x2(p2_v, p3_v));
+}
+
+template <bool ConvertBf16>
+__device__ __forceinline__ void gqa_tc_accum_v(const uint16_t* s_v, uint32_t pb0, uint32_t pb1,
+                                               int lane, float (&o)[k_gqa_d / 16][4]) {
+#pragma unroll
+    for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
+        uint32_t va[4];
+        ldmatrix_x4_trans(
+            va, s_v + swizzle_chunk<k_gqa_tc_dch>((lane & 7) + ((lane >> 4) << 3),
+                                                  dt * 2 + ((lane >> 3) & 1)));
+        if constexpr (ConvertBf16) {
+            va[0] = gqa_bf16x2_to_f16x2(va[0]);
+            va[1] = gqa_bf16x2_to_f16x2(va[1]);
+            va[2] = gqa_bf16x2_to_f16x2(va[2]);
+            va[3] = gqa_bf16x2_to_f16x2(va[3]);
+        }
+        mma_m16n8k16_f16(o[dt], va, pb0, pb1);
+    }
+}
+
 template <class Tag, bool IsV>
 __device__ __forceinline__ void stage_tc_split_kv_warp(
     uint16_t* dst, const int* __restrict__ s_tok_w, const void* __restrict__ cache,
@@ -644,54 +774,22 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
             __syncthreads();
         }
 
-        auto emit = [&](bool act, int hq, float (&acc0)[4], float (&acc1)[4], float m_val,
-                        float l_val) {
-            if (!act) return;
-            if (splits == 1) {
-                const float inv_l = l_val > 0.0f ? __fdividef(1.0f, l_val) : 0.0f;
-                const uint16_t* const gate_ptr =
-                    gate != nullptr
-                        ? (gate + static_cast<std::size_t>(mi) * gate_row_stride +
-                           static_cast<std::size_t>(hq) * gate_head_stride)
-                        : nullptr;
-                uint16_t* const out_ptr =
-                    out + (static_cast<std::size_t>(mi) * q_heads + hq) * k_gqa_d;
-                gqa_store_out<Tag::k_is_seal>(acc0, acc1, inv_l, gate_ptr, out_ptr, lane);
-            } else {
-                float* const p_row =
-                    partials +
-                    (static_cast<std::size_t>(mi * q_heads + hq) * splits + sp) * k_part_stride;
-                *reinterpret_cast<float4*>(p_row + 4 * lane) =
-                    make_float4(acc0[0], acc0[1], acc0[2], acc0[3]);
-                *reinterpret_cast<float4*>(p_row + 128 + 4 * lane) =
-                    make_float4(acc1[0], acc1[1], acc1[2], acc1[3]);
-                if (lane == 0) {
-                    p_row[k_gqa_d] = (l_val > 0.0f) ? m_val : k_neg_init;
-                    p_row[k_gqa_d + 1] = l_val;
-                }
-            }
-        };
-        emit(act0, hq0, a00, a01, mm0, ll0);
-        emit(act1, hq1, a10, a11, mm1, ll1);
+        if (act0) {
+            gqa_emit_out_or_partial<Tag::k_is_seal>(splits, sp, mi, hq0, q_heads, gate,
+                                                    gate_head_stride, gate_row_stride, partials,
+                                                    out, a00, a01, mm0, ll0, lane);
+        }
+        if (act1) {
+            gqa_emit_out_or_partial<Tag::k_is_seal>(splits, sp, mi, hq1, q_heads, gate,
+                                                    gate_head_stride, gate_row_stride, partials,
+                                                    out, a10, a11, mm1, ll1, lane);
+        }
         return;
     }
 
     for (int step = 0; step < 2; ++step) {
         const int r = step * k_tc_nw + warp;
-        const int q_local = q_group * 8 + r;
-        if (q_local < gqa) {
-            const int hq = g * gqa + q_local;
-            const std::size_t q_off = (static_cast<std::size_t>(mi) * q_heads + hq) * k_gqa_d;
-            if constexpr (Tag::k_is_seal) {
-                gqa_tc_stage_seal_q_row(s_q, r, q + q_off, lane);
-            } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-                gqa_tc_stage_bf16_q_row_as_f16(s_q, r, q + q_off, lane);
-            } else {
-                cp_async16(s_q + swizzle_chunk<k_gqa_tc_dch>(r, lane), q + q_off + lane * 8);
-            }
-        } else {
-            gqa_tc_store_zero_row(s_q, r, lane);
-        }
+        gqa_tc_stage_q_row<Tag>(s_q, r, q_group * 8 + r, gqa, g, mi, q_heads, q, lane);
     }
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         cp_async_commit();
@@ -748,19 +846,8 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
         if constexpr (Tag::k_kind == GqaKvKind::bf16) cp_async_wait<0>();
         __syncwarp();
 
-        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 4
-        for (int kk = 0; kk < k_gqa_tc_dch / 2; ++kk) {
-            uint32_t ka[4];
-            ldmatrix_x4(ka, s_kv_w + swizzle_chunk<k_gqa_tc_dch>(lane & 15, kk * 2 + (lane >> 4)));
-            uint32_t qb[2];
-            ldmatrix_x2(qb, s_q + swizzle_chunk<k_gqa_tc_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
-            if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-                mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
-            } else {
-                mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
-            }
-        }
+        float s[4];
+        gqa_tc_qk_score<Tag>(s_kv_w, s_q, lane, s);
         __syncwarp();
 
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
@@ -768,48 +855,10 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
                                               kv_heads, g, boundary, s_lut, lane);
         }
 
-        const bool v0 = s_tok_w[gid] >= 0;
-        const bool v1 = s_tok_w[gid + 8] >= 0;
-        s[0] = v0 ? (s[0] * scale_log2e) : -INFINITY;
-        s[1] = v0 ? (s[1] * scale_log2e) : -INFINITY;
-        s[2] = v1 ? (s[2] * scale_log2e) : -INFINITY;
-        s[3] = v1 ? (s[3] * scale_log2e) : -INFINITY;
-
-        float rm0 = fmaxf(m0, fmaxf(s[0], s[2]));
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 4));
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 8));
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 16));
-        float rm1 = fmaxf(m1, fmaxf(s[1], s[3]));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 4));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 8));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 16));
-
-        const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
-        const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-        const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-        const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
-        m0 = rm0;
-        m1 = rm1;
-        l0 *= a0;
-        l1 *= a1;
-        if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
-#pragma unroll
-            for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
-                o[dt][0] *= a0;
-                o[dt][2] *= a0;
-                o[dt][1] *= a1;
-                o[dt][3] *= a1;
-            }
-        }
-
-        const float p0_v = ex2_approx_ftz(s[0] - mref0);
-        const float p1_v = ex2_approx_ftz(s[1] - mref1);
-        const float p2_v = ex2_approx_ftz(s[2] - mref0);
-        const float p3_v = ex2_approx_ftz(s[3] - mref1);
-        l0 += p0_v + p2_v;
-        l1 += p1_v + p3_v;
-        const uint32_t pb0 = movmatrix_x1(pack_f16x2(p0_v, p1_v));
-        const uint32_t pb1 = movmatrix_x1(pack_f16x2(p2_v, p3_v));
+        uint32_t pb0 = 0u;
+        uint32_t pb1 = 0u;
+        gqa_tc_softmax_step(s, s_tok_w[gid] >= 0, s_tok_w[gid + 8] >= 0, scale_log2e, m0, m1, l0,
+                            l1, o, pb0, pb1);
 
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
             cp_async_wait<0>();
@@ -819,20 +868,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
         }
         __syncwarp();
 
-#pragma unroll
-        for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
-            uint32_t va[4];
-            ldmatrix_x4_trans(
-                va, s_kv_w + swizzle_chunk<k_gqa_tc_dch>((lane & 7) + ((lane >> 4) << 3),
-                                                         dt * 2 + ((lane >> 3) & 1)));
-            if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-                va[0] = gqa_bf16x2_to_f16x2(va[0]);
-                va[1] = gqa_bf16x2_to_f16x2(va[1]);
-                va[2] = gqa_bf16x2_to_f16x2(va[2]);
-                va[3] = gqa_bf16x2_to_f16x2(va[3]);
-            }
-            mma_m16n8k16_f16(o[dt], va, pb0, pb1);
-        }
+        gqa_tc_accum_v<Tag::k_kind == GqaKvKind::bf16>(s_kv_w, pb0, pb1, lane, o);
         __syncwarp();
     }
 
@@ -894,30 +930,9 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
             o1[3] = fmaf(aw, f1.w, o1[3]);
         }
 
-        const int hq = g * gqa + q_local;
-        if (splits == 1) {
-            const float inv_l = l_all > 0.0f ? __fdividef(1.0f, l_all) : 0.0f;
-            const uint16_t* const gate_ptr =
-                gate != nullptr
-                    ? (gate + static_cast<std::size_t>(mi) * gate_row_stride +
-                       static_cast<std::size_t>(hq) * gate_head_stride)
-                    : nullptr;
-            uint16_t* const out_ptr =
-                out + (static_cast<std::size_t>(mi) * q_heads + hq) * k_gqa_d;
-            gqa_store_out<Tag::k_is_seal>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
-        } else {
-            float* const p_row =
-                partials +
-                (static_cast<std::size_t>(mi * q_heads + hq) * splits + sp) * k_part_stride;
-            *reinterpret_cast<float4*>(p_row + 4 * lane) =
-                make_float4(o0[0], o0[1], o0[2], o0[3]);
-            *reinterpret_cast<float4*>(p_row + 128 + 4 * lane) =
-                make_float4(o1[0], o1[1], o1[2], o1[3]);
-            if (lane == 0) {
-                p_row[k_gqa_d] = (l_all > 0.0f) ? m_all : k_neg_init;
-                p_row[k_gqa_d + 1] = l_all;
-            }
-        }
+        gqa_emit_out_or_partial<Tag::k_is_seal>(splits, sp, mi, g * gqa + q_local, q_heads, gate,
+                                                gate_head_stride, gate_row_stride, partials, out,
+                                                o0, o1, m_all, l_all, lane);
     }
 }
 
@@ -981,20 +996,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     if (warp < m) {
         uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
         for (int r = 0; r < 8; ++r) {
-            const int q_local = q_group * 8 + r;
-            if (q_local < gqa) {
-                const int hq = g * gqa + q_local;
-                const std::size_t q_off = (static_cast<std::size_t>(warp) * q_heads + hq) * k_gqa_d;
-                if constexpr (Tag::k_is_seal) {
-                    gqa_tc_stage_seal_q_row(s_q_w, r, q + q_off, lane);
-                } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-                    gqa_tc_stage_bf16_q_row_as_f16(s_q_w, r, q + q_off, lane);
-                } else {
-                    cp_async16(s_q_w + swizzle_chunk<k_gqa_tc_dch>(r, lane), q + q_off + lane * 8);
-                }
-            } else {
-                gqa_tc_store_zero_row(s_q_w, r, lane);
-            }
+            gqa_tc_stage_q_row<Tag>(s_q_w, r, q_group * 8 + r, gqa, g, warp, q_heads, q, lane);
         }
     }
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
@@ -1036,63 +1038,10 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         uint32_t pb0 = 0u;
         uint32_t pb1 = 0u;
         if (active_tile) {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 4
-            for (int kk = 0; kk < k_gqa_tc_dch / 2; ++kk) {
-                uint32_t ka[4];
-                ldmatrix_x4(ka, s_k + swizzle_chunk<k_gqa_tc_dch>(lane & 15, kk * 2 + (lane >> 4)));
-                uint32_t qb[2];
-                ldmatrix_x2(qb,
-                            s_q_w + swizzle_chunk<k_gqa_tc_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
-                if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-                    mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
-                } else {
-                    mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
-                }
-            }
-
-            const bool v0 = (t0 + gid) < my_lim;
-            const bool v1 = (t0 + gid + 8) < my_lim;
-            s[0] = v0 ? (s[0] * scale_log2e) : -INFINITY;
-            s[1] = v0 ? (s[1] * scale_log2e) : -INFINITY;
-            s[2] = v1 ? (s[2] * scale_log2e) : -INFINITY;
-            s[3] = v1 ? (s[3] * scale_log2e) : -INFINITY;
-
-            float rm0 = fmaxf(m0, fmaxf(s[0], s[2]));
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 4));
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 8));
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 16));
-            float rm1 = fmaxf(m1, fmaxf(s[1], s[3]));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 4));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 8));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 16));
-
-            const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
-            const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-            const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-            const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
-            m0 = rm0;
-            m1 = rm1;
-            l0 *= a0;
-            l1 *= a1;
-            if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
-#pragma unroll
-                for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
-                    o[dt][0] *= a0;
-                    o[dt][2] *= a0;
-                    o[dt][1] *= a1;
-                    o[dt][3] *= a1;
-                }
-            }
-
-            const float p0_v = ex2_approx_ftz(s[0] - mref0);
-            const float p1_v = ex2_approx_ftz(s[1] - mref1);
-            const float p2_v = ex2_approx_ftz(s[2] - mref0);
-            const float p3_v = ex2_approx_ftz(s[3] - mref1);
-            l0 += p0_v + p2_v;
-            l1 += p1_v + p3_v;
-            pb0 = movmatrix_x1(pack_f16x2(p0_v, p1_v));
-            pb1 = movmatrix_x1(pack_f16x2(p2_v, p3_v));
+            float s[4];
+            gqa_tc_qk_score<Tag>(s_k, s_q_w, lane, s);
+            gqa_tc_softmax_step(s, (t0 + gid) < my_lim, (t0 + gid + 8) < my_lim, scale_log2e, m0,
+                                m1, l0, l1, o, pb0, pb1);
         }
 
         if constexpr (Tag::k_is_seal) {
@@ -1102,16 +1051,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             __syncthreads();
         }
 
-        if (active_tile) {
-#pragma unroll
-            for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
-                uint32_t va[4];
-                ldmatrix_x4_trans(
-                    va, s_v + swizzle_chunk<k_gqa_tc_dch>((lane & 7) + ((lane >> 4) << 3),
-                                                          dt * 2 + ((lane >> 3) & 1)));
-                mma_m16n8k16_f16(o[dt], va, pb0, pb1);
-            }
-        }
+        if (active_tile) gqa_tc_accum_v<false>(s_v, pb0, pb1, lane, o);
         if (t0 + k_dm_tile < s_hi) __syncthreads();
     }
 
@@ -1149,35 +1089,15 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             const int r = pair * 2 + sub;
             const int q_local = q_group * 8 + r;
             if (q_local >= gqa) continue;
-            const int hq = g * gqa + q_local;
             const float* const row_o = s_out_w + sub * k_gqa_d;
             const float4 f0 = *reinterpret_cast<const float4*>(row_o + 4 * lane);
             const float4 f1 = *reinterpret_cast<const float4*>(row_o + 128 + 4 * lane);
             float o0[4] = {f0.x, f0.y, f0.z, f0.w};
             float o1[4] = {f1.x, f1.y, f1.z, f1.w};
-            if (splits == 1) {
-                const float inv_l = l_pair[sub] > 0.0f ? __fdividef(1.0f, l_pair[sub]) : 0.0f;
-                const uint16_t* const gate_ptr =
-                    gate != nullptr
-                        ? (gate + static_cast<std::size_t>(warp) * gate_row_stride +
-                           static_cast<std::size_t>(hq) * gate_head_stride)
-                        : nullptr;
-                uint16_t* const out_ptr =
-                    out + (static_cast<std::size_t>(warp) * q_heads + hq) * k_gqa_d;
-                gqa_store_out<Tag::k_is_seal>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
-            } else {
-                float* const p_row =
-                    partials +
-                    (static_cast<std::size_t>(warp * q_heads + hq) * splits + sp) * k_part_stride;
-                *reinterpret_cast<float4*>(p_row + 4 * lane) =
-                    make_float4(o0[0], o0[1], o0[2], o0[3]);
-                *reinterpret_cast<float4*>(p_row + 128 + 4 * lane) =
-                    make_float4(o1[0], o1[1], o1[2], o1[3]);
-                if (lane == 0) {
-                    p_row[k_gqa_d] = (l_pair[sub] > 0.0f) ? m_pair[sub] : k_neg_init;
-                    p_row[k_gqa_d + 1] = l_pair[sub];
-                }
-            }
+            gqa_emit_out_or_partial<Tag::k_is_seal>(splits, sp, warp, g * gqa + q_local, q_heads,
+                                                    gate, gate_head_stride, gate_row_stride,
+                                                    partials, out, o0, o1, m_pair[sub],
+                                                    l_pair[sub], lane);
         }
         __syncwarp();
     }
@@ -1671,20 +1591,12 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
     const int q_groups = (args.shape.gqa() + 7) / 8;
     int splits = 1;
     if (has_scratch && eff_keys > 16) {
-        if (use_tc_dense_m) {
-            const int base_ctas = std::max(1, args.shape.kv_heads * q_groups);
-            const int max_sp = std::clamp(128 / base_ctas, 1, k_gqa_max_splits);
-            splits = std::min(max_sp, (eff_keys + 15) / 16);
-        } else if (use_tc_split) {
-            const int base_ctas = std::max(1, args.m * args.shape.kv_heads * q_groups);
-            const int max_sp = std::clamp(256 / base_ctas, 1, k_gqa_max_splits);
-            splits = std::min(max_sp, (eff_keys + 15) / 16);
-        } else {
-            const int scalar_q_groups = (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
-            const int base_ctas = std::max(1, args.m * args.shape.kv_heads * scalar_q_groups);
-            const int max_sp = std::clamp(128 / base_ctas, 1, k_gqa_max_splits);
-            splits = std::min(max_sp, (eff_keys + 15) / 16);
-        }
+        const int eff_q_groups =
+            (use_tc_dense_m || use_tc_split) ? q_groups : (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
+        const int base_ctas =
+            std::max(1, (use_tc_dense_m ? 1 : args.m) * args.shape.kv_heads * eff_q_groups);
+        const int max_sp = std::clamp((use_tc_split ? 256 : 128) / base_ctas, 1, k_gqa_max_splits);
+        splits = std::min(max_sp, (eff_keys + 15) / 16);
     }
 
     auto s = static_cast<cudaStream_t>(stream);

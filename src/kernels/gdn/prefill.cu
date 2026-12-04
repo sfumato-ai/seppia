@@ -271,6 +271,255 @@ __device__ __forceinline__ void prod_reg16x32_tril(const float (&a)[4][4], float
     }
 }
 
+template <class StateT>
+__device__ __forceinline__ void load_state_tile(const StateT* state_in,
+                                                std::size_t state_head_off, int j0, int v0, int k0,
+                                                int gid, int tig, float (&s)[8][4]) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (state_in) {
+            const int c_col = k0 + 8 * j + 2 * tig;
+            const std::size_t r0 =
+                state_head_off + static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
+            const std::size_t r1 =
+                state_head_off + static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
+            const float2 f0 = load_state_pair<StateT>(state_in + r0);
+            const float2 f1 = load_state_pair<StateT>(state_in + r1);
+            s[j][0] = f0.x;
+            s[j][1] = f0.y;
+            s[j][2] = f1.x;
+            s[j][3] = f1.y;
+        } else {
+            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+        }
+    }
+}
+
+template <class StateT>
+__device__ __forceinline__ void store_state_tile(StateT* state_out, std::size_t state_head_off,
+                                                 int j0, int v0, int k0, int gid, int tig,
+                                                 const float (&s)[8][4]) {
+    if (!state_out) return;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c_col = k0 + 8 * j + 2 * tig;
+        const std::size_t r0 =
+            state_head_off + static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
+        const std::size_t r1 =
+            state_head_off + static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
+        store_state_pair<StateT>(state_out + r0, s[j][0], s[j][1]);
+        store_state_pair<StateT>(state_out + r1, s[j][2], s[j][3]);
+    }
+}
+
+template <int Stride>
+__device__ __forceinline__ float split_store_col32(const float (&v)[k_chunk],
+                                                   const float (&m4)[4],
+                                                   uint16_t (&hi_dst)[k_chunk][Stride],
+                                                   uint16_t (&lo_dst)[k_chunk][Stride], int lane) {
+    const int e =
+        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(m4[0], m4[1]), fmaxf(m4[2], m4[3]))));
+    const float sc = pow2_f32(e);
+#pragma unroll
+    for (int t = 0; t < k_chunk; ++t) {
+        const float x = v[t] * sc;
+        const __half hi = __float2half_rn(x);
+        hi_dst[t][lane] = __half_as_ushort(hi);
+        lo_dst[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+    }
+    return pow2_f32(-e);
+}
+
+__device__ __forceinline__ void mma_state_kq(
+    const float (&s)[8][4], const uint16_t (&k_hi)[k_chunk][k_kp],
+    const uint16_t (&k_lo)[k_chunk][k_kp], const uint16_t (&q_hi)[k_chunk][k_kp],
+    const uint16_t (&q_lo)[k_chunk][k_kp], int k0, int b_row_ld, int b_col_ld,
+    float (&xt)[4][4], float (&qs)[4][4]) {
+    float ms[4] = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) ms[q_i] = fmaxf(ms[q_i], fabsf(s[j][q_i]));
+    }
+    const int es =
+        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(ms[0], ms[1]), fmaxf(ms[2], ms[3]))));
+    const float s_a = pow2_f32(es);
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        uint32_t ah[4], al[4];
+        split_f16x2(s[2 * kk][0] * s_a, s[2 * kk][1] * s_a, ah[0], al[0]);
+        split_f16x2(s[2 * kk][2] * s_a, s[2 * kk][3] * s_a, ah[1], al[1]);
+        split_f16x2(s[2 * kk + 1][0] * s_a, s[2 * kk + 1][1] * s_a, ah[2], al[2]);
+        split_f16x2(s[2 * kk + 1][2] * s_a, s[2 * kk + 1][3] * s_a, ah[3], al[3]);
+#pragma unroll
+        for (int np = 0; np < 2; ++np) {
+            uint32_t bh[4], bl[4];
+            ldmatrix_x4(bh, &k_hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
+            ldmatrix_x4(bl, &k_lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
+            mma3_f16(xt[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            mma3_f16(xt[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            ldmatrix_x4(bh, &q_hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
+            ldmatrix_x4(bl, &q_lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
+            mma3_f16(qs[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            mma3_f16(qs[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+    }
+    const float descale_x = pow2_f32(-(k_k_exp + es));
+    const float descale_q = pow2_f32(-(k_q_exp + es));
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) {
+            xt[nt][q_i] *= descale_x;
+            qs[nt][q_i] *= descale_q;
+        }
+    }
+}
+
+template <class SmemVT>
+__device__ __forceinline__ float smem_v_to_f32(SmemVT val) {
+    if constexpr (std::is_same_v<SmemVT, __nv_bfloat16>) return __bfloat162float(val);
+    else return val;
+}
+
+template <class OutT, class SmemVT>
+__device__ __forceinline__ void emit_chunk_outputs(
+    int valid, int chunk_start, int h, int v_heads, int j0, int v0, int gid, int tig, int lane,
+    const float (&xt)[4][4], float (&qs)[4][4], const float (&x_red)[k_v_tile][k_chunk],
+    const float (&qs_red)[k_v_tile][k_chunk], const SmemVT (&v)[k_chunk][k_v_tile + 1],
+    const float (&beta)[k_chunk], const float (&exp_cg)[k_chunk],
+    const float (&exp_dec)[k_chunk], const uint16_t (&t_hi)[k_chunk][k_pp],
+    const uint16_t (&t_lo)[k_chunk][k_pp], const uint16_t (&p_hi)[k_chunk][k_pp],
+    const uint16_t (&p_lo)[k_chunk][k_pp], float inv_st, float inv_sp, OutT* __restrict__ out,
+    uint16_t (&dd_hi)[k_v_tile][k_pp], uint16_t (&dd_lo)[k_v_tile][k_pp], float& inv_sdd) {
+    float yt[4][4];
+    float my[4] = {};
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int t0 = 8 * nt + 2 * tig;
+        const int t1 = t0 + 1;
+        const float b0 = beta[t0];
+        const float b1 = beta[t1];
+        const float e0 = exp_cg[t0];
+        const float e1 = exp_cg[t1];
+
+        const float x0 = xt[nt][0] + x_red[v0 + gid][t0];
+        const float x1 = xt[nt][1] + x_red[v0 + gid][t1];
+        const float x2 = xt[nt][2] + x_red[v0 + gid + 8][t0];
+        const float x3 = xt[nt][3] + x_red[v0 + gid + 8][t1];
+
+        qs[nt][0] += qs_red[v0 + gid][t0];
+        qs[nt][1] += qs_red[v0 + gid][t1];
+        qs[nt][2] += qs_red[v0 + gid + 8][t0];
+        qs[nt][3] += qs_red[v0 + gid + 8][t1];
+
+        yt[nt][0] = b0 * fmaf(-e0, x0, smem_v_to_f32(v[t0][v0 + gid]));
+        yt[nt][1] = b1 * fmaf(-e1, x1, smem_v_to_f32(v[t1][v0 + gid]));
+        yt[nt][2] = b0 * fmaf(-e0, x2, smem_v_to_f32(v[t0][v0 + gid + 8]));
+        yt[nt][3] = b1 * fmaf(-e1, x3, smem_v_to_f32(v[t1][v0 + gid + 8]));
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) my[q_i] = fmaxf(my[q_i], fabsf(yt[nt][q_i]));
+    }
+
+    const int ey =
+        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(my[0], my[1]), fmaxf(my[2], my[3]))));
+    float dt[4][4] = {};
+    prod_reg16x32_tril(yt, pow2_f32(ey), t_hi, t_lo, lane, dt);
+    const float s_yt = pow2_f32(-ey) * inv_st;
+    float md[4] = {};
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) {
+            dt[nt][q_i] *= s_yt;
+            md[q_i] = fmaxf(md[q_i], fabsf(dt[nt][q_i]));
+        }
+    }
+
+    const int ed =
+        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(md[0], md[1]), fmaxf(md[2], md[3]))));
+    float intra[4][4] = {};
+    prod_reg16x32_tril(dt, pow2_f32(ed), p_hi, p_lo, lane, intra);
+    const float s_dp = pow2_f32(-ed) * inv_sp;
+
+    float dd[4][4];
+    float mdd[4] = {};
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int t0 = 8 * nt + 2 * tig;
+        const int t1 = t0 + 1;
+        const float e0 = exp_cg[t0];
+        const float e1 = exp_cg[t1];
+        if (t0 < valid) {
+            const std::size_t base0 =
+                (static_cast<std::size_t>(chunk_start + t0) * v_heads + h) * k_head_dim + j0 + v0 +
+                gid;
+            detail::store_out<OutT>(out + base0, fmaf(intra[nt][0], s_dp, e0 * qs[nt][0]));
+            detail::store_out<OutT>(out + base0 + 8, fmaf(intra[nt][2], s_dp, e0 * qs[nt][2]));
+        }
+        if (t1 < valid) {
+            const std::size_t base1 =
+                (static_cast<std::size_t>(chunk_start + t1) * v_heads + h) * k_head_dim + j0 + v0 +
+                gid;
+            detail::store_out<OutT>(out + base1, fmaf(intra[nt][1], s_dp, e1 * qs[nt][1]));
+            detail::store_out<OutT>(out + base1 + 8, fmaf(intra[nt][3], s_dp, e1 * qs[nt][3]));
+        }
+        const float d0 = exp_dec[t0];
+        const float d1 = exp_dec[t1];
+        dd[nt][0] = dt[nt][0] * d0;
+        dd[nt][1] = dt[nt][1] * d1;
+        dd[nt][2] = dt[nt][2] * d0;
+        dd[nt][3] = dt[nt][3] * d1;
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) mdd[q_i] = fmaxf(mdd[q_i], fabsf(dd[nt][q_i]));
+    }
+
+    const int edd =
+        fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(mdd[0], mdd[1]), fmaxf(mdd[2], mdd[3]))));
+    const float s_dd = pow2_f32(edd);
+    if (lane == 0) inv_sdd = pow2_f32(-edd);
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int t0 = 8 * nt + 2 * tig;
+        uint32_t ph0, pl0, ph1, pl1;
+        split_f16x2(dd[nt][0] * s_dd, dd[nt][1] * s_dd, ph0, pl0);
+        split_f16x2(dd[nt][2] * s_dd, dd[nt][3] * s_dd, ph1, pl1);
+        *reinterpret_cast<uint32_t*>(&dd_hi[v0 + gid][t0]) = ph0;
+        *reinterpret_cast<uint32_t*>(&dd_lo[v0 + gid][t0]) = pl0;
+        *reinterpret_cast<uint32_t*>(&dd_hi[v0 + gid + 8][t0]) = ph1;
+        *reinterpret_cast<uint32_t*>(&dd_lo[v0 + gid + 8][t0]) = pl1;
+    }
+}
+
+__device__ __forceinline__ void update_state_tile(
+    const uint16_t (&dd_hi)[k_v_tile][k_pp], const uint16_t (&dd_lo)[k_v_tile][k_pp],
+    const uint16_t (&k_hi)[k_chunk][k_kp], const uint16_t (&k_lo)[k_chunk][k_kp], int v0, int k0,
+    int a_row_ld, int a_col_ld, float inv_sdd, float chunk_decay, float (&s)[8][4]) {
+    float upd[8][4] = {};
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+        uint32_t ah[4], al[4];
+        ldmatrix_x4(ah, &dd_hi[v0 + a_row_ld][16 * kk + a_col_ld]);
+        ldmatrix_x4(al, &dd_lo[v0 + a_row_ld][16 * kk + a_col_ld]);
+#pragma unroll
+        for (int np = 0; np < 4; ++np) {
+            uint32_t bh[4], bl[4];
+            ldmatrix_x4_trans(bh, &k_hi[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
+            ldmatrix_x4_trans(bl, &k_lo[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
+            mma3_f16(upd[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
+            mma3_f16(upd[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+        }
+    }
+    const float s_upd = inv_sdd * pow2_f32(-k_k_exp);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) {
+            s[j][q_i] = fmaf(upd[j][q_i], s_upd, s[j][q_i] * chunk_decay);
+        }
+    }
+}
+
 template <bool k_tiled_heads>
 __global__ void __launch_bounds__(k_threads, 2)
 prefill_prep_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
@@ -387,18 +636,9 @@ prefill_prep_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
             for (int t = 0; t < k_chunk; ++t) {
                 mt4[t & 3] = fmaxf(mt4[t & 3], fabsf(tv[t]));
             }
-            const int et = fp16_scale_exp(
-                warp_reduce_max(fmaxf(fmaxf(mt4[0], mt4[1]), fmaxf(mt4[2], mt4[3]))));
-            const float sT = pow2_f32(et);
-#pragma unroll
-            for (int t = 0; t < k_chunk; ++t) {
-                const float x = tv[t] * sT;
-                const __half hi = __float2half_rn(x);
-                dst.t_hi[t][lane] = __half_as_ushort(hi);
-                dst.t_lo[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
-            }
+            const float inv_st = split_store_col32(tv, mt4, dst.t_hi, dst.t_lo, lane);
             if (lane == 0) {
-                dst.inv_st = pow2_f32(-et);
+                dst.inv_st = inv_st;
                 dst.chunk_decay = expf(g_end);
             }
         } else {
@@ -411,17 +651,8 @@ prefill_prep_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                 pv[t] = val;
                 mp4[t & 3] = fmaxf(mp4[t & 3], fabsf(val));
             }
-            const int ep = fp16_scale_exp(
-                warp_reduce_max(fmaxf(fmaxf(mp4[0], mp4[1]), fmaxf(mp4[2], mp4[3]))));
-            const float sP = pow2_f32(ep);
-#pragma unroll
-            for (int t = 0; t < k_chunk; ++t) {
-                const float x = pv[t] * sP;
-                const __half hi = __float2half_rn(x);
-                dst.p_hi[t][lane] = __half_as_ushort(hi);
-                dst.p_lo[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
-            }
-            if (lane == 0) dst.inv_sp = pow2_f32(-ep);
+            const float inv_sp = split_store_col32(pv, mp4, dst.p_hi, dst.p_lo, lane);
+            if (lane == 0) dst.inv_sp = inv_sp;
         }
     }
 }
@@ -452,24 +683,7 @@ prefill_scan_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
         static_cast<std::size_t>(h) * k_head_dim * k_head_dim;
 
     float s[8][4];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        if (state_in) {
-            const int c_col = k0 + 8 * j + 2 * tig;
-            const std::size_t r0 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
-            const std::size_t r1 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
-            const float2 f0 = load_state_pair<StateT>(state_in + r0);
-            const float2 f1 = load_state_pair<StateT>(state_in + r1);
-            s[j][0] = f0.x;
-            s[j][1] = f0.y;
-            s[j][2] = f1.x;
-            s[j][3] = f1.y;
-        } else {
-            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
-        }
-    }
+    load_state_tile(state_in, state_head_off, j0, v0, k0, gid, tig, s);
 
     __shared__ ScanWySmem smem;
 
@@ -518,48 +732,10 @@ prefill_scan_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
         }
         __syncthreads();
 
-        float ms[4] = {};
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-#pragma unroll
-            for (int q_i = 0; q_i < 4; ++q_i) {
-                ms[q_i] = fmaxf(ms[q_i], fabsf(s[j][q_i]));
-            }
-        }
-        const int es = fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(ms[0], ms[1]), fmaxf(ms[2], ms[3]))));
-        const float s_a = pow2_f32(es);
         float xt[4][4] = {};
         float qs[4][4] = {};
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            uint32_t ah[4], al[4];
-            split_f16x2(s[2 * kk][0] * s_a, s[2 * kk][1] * s_a, ah[0], al[0]);
-            split_f16x2(s[2 * kk][2] * s_a, s[2 * kk][3] * s_a, ah[1], al[1]);
-            split_f16x2(s[2 * kk + 1][0] * s_a, s[2 * kk + 1][1] * s_a, ah[2], al[2]);
-            split_f16x2(s[2 * kk + 1][2] * s_a, s[2 * kk + 1][3] * s_a, ah[3], al[3]);
-#pragma unroll
-            for (int np = 0; np < 2; ++np) {
-                uint32_t bh[4], bl[4];
-                ldmatrix_x4(bh, &smem.k_hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                ldmatrix_x4(bl, &smem.k_lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                mma3_f16(xt[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-                mma3_f16(xt[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-                ldmatrix_x4(bh, &smem.u.q.hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                ldmatrix_x4(bl, &smem.u.q.lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                mma3_f16(qs[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-                mma3_f16(qs[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-            }
-        }
-        const float descale_x = pow2_f32(-(k_k_exp + es));
-        const float descale_q = pow2_f32(-(k_q_exp + es));
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-#pragma unroll
-            for (int q_i = 0; q_i < 4; ++q_i) {
-                xt[nt][q_i] *= descale_x;
-                qs[nt][q_i] *= descale_q;
-            }
-        }
+        mma_state_kq(s, smem.k_hi, smem.k_lo, smem.u.q.hi, smem.u.q.lo, k0, b_row_ld, b_col_ld,
+                     xt, qs);
         __syncthreads();
 
         *reinterpret_cast<uint4*>(&smem.u.p2.t_hi[cp_r][cp_c]) =
@@ -588,148 +764,21 @@ prefill_scan_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
         __syncthreads();
 
         if (w_k == 0) {
-            float yt[4][4];
-            float my[4] = {};
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                const int t1 = t0 + 1;
-                const float b0 = smem.beta[t0];
-                const float b1 = smem.beta[t1];
-                const float e0 = smem.exp_cg[t0];
-                const float e1 = smem.exp_cg[t1];
-
-                const float x0 = xt[nt][0] + smem.u.p2.x_red[v0 + gid][t0];
-                const float x1 = xt[nt][1] + smem.u.p2.x_red[v0 + gid][t1];
-                const float x2 = xt[nt][2] + smem.u.p2.x_red[v0 + gid + 8][t0];
-                const float x3 = xt[nt][3] + smem.u.p2.x_red[v0 + gid + 8][t1];
-
-                qs[nt][0] += smem.u.p2.qs_red[v0 + gid][t0];
-                qs[nt][1] += smem.u.p2.qs_red[v0 + gid][t1];
-                qs[nt][2] += smem.u.p2.qs_red[v0 + gid + 8][t0];
-                qs[nt][3] += smem.u.p2.qs_red[v0 + gid + 8][t1];
-
-                yt[nt][0] = b0 * fmaf(-e0, x0, __bfloat162float(smem.v[t0][v0 + gid]));
-                yt[nt][1] = b1 * fmaf(-e1, x1, __bfloat162float(smem.v[t1][v0 + gid]));
-                yt[nt][2] = b0 * fmaf(-e0, x2, __bfloat162float(smem.v[t0][v0 + gid + 8]));
-                yt[nt][3] = b1 * fmaf(-e1, x3, __bfloat162float(smem.v[t1][v0 + gid + 8]));
-#pragma unroll
-                for (int q_i = 0; q_i < 4; ++q_i) my[q_i] = fmaxf(my[q_i], fabsf(yt[nt][q_i]));
-            }
-
-            const int ey =
-                fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(my[0], my[1]), fmaxf(my[2], my[3]))));
-            float dt[4][4] = {};
-            prod_reg16x32_tril(yt, pow2_f32(ey), smem.u.p2.t_hi, smem.u.p2.t_lo, lane, dt);
-            const float s_yt = pow2_f32(-ey) * smem.inv_st;
-            float md[4] = {};
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-#pragma unroll
-                for (int q_i = 0; q_i < 4; ++q_i) {
-                    dt[nt][q_i] *= s_yt;
-                    md[q_i] = fmaxf(md[q_i], fabsf(dt[nt][q_i]));
-                }
-            }
-
-            const int ed =
-                fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(md[0], md[1]), fmaxf(md[2], md[3]))));
-            float intra[4][4] = {};
-            prod_reg16x32_tril(dt, pow2_f32(ed), smem.u.p2.p_hi, smem.u.p2.p_lo, lane, intra);
-            const float s_dp = pow2_f32(-ed) * smem.inv_sp;
-
-            float dd[4][4];
-            float mdd[4] = {};
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                const int t1 = t0 + 1;
-                const float e0 = smem.exp_cg[t0];
-                const float e1 = smem.exp_cg[t1];
-                if (t0 < valid) {
-                    const std::size_t base0 =
-                        (static_cast<std::size_t>(chunk_start + t0) * v_heads + h) * k_head_dim +
-                        j0 + v0 + gid;
-                    detail::store_out<OutT>(out + base0, fmaf(intra[nt][0], s_dp, e0 * qs[nt][0]));
-                    detail::store_out<OutT>(out + base0 + 8,
-                                            fmaf(intra[nt][2], s_dp, e0 * qs[nt][2]));
-                }
-                if (t1 < valid) {
-                    const std::size_t base1 =
-                        (static_cast<std::size_t>(chunk_start + t1) * v_heads + h) * k_head_dim +
-                        j0 + v0 + gid;
-                    detail::store_out<OutT>(out + base1, fmaf(intra[nt][1], s_dp, e1 * qs[nt][1]));
-                    detail::store_out<OutT>(out + base1 + 8,
-                                            fmaf(intra[nt][3], s_dp, e1 * qs[nt][3]));
-                }
-                const float d0 = smem.exp_dec[t0];
-                const float d1 = smem.exp_dec[t1];
-                dd[nt][0] = dt[nt][0] * d0;
-                dd[nt][1] = dt[nt][1] * d1;
-                dd[nt][2] = dt[nt][2] * d0;
-                dd[nt][3] = dt[nt][3] * d1;
-#pragma unroll
-                for (int q_i = 0; q_i < 4; ++q_i) mdd[q_i] = fmaxf(mdd[q_i], fabsf(dd[nt][q_i]));
-            }
-
-            const int edd =
-                fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(mdd[0], mdd[1]), fmaxf(mdd[2], mdd[3]))));
-            const float s_dd = pow2_f32(edd);
-            if (lane == 0) smem.inv_sdd[w_v] = pow2_f32(-edd);
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                uint32_t ph0, pl0, ph1, pl1;
-                split_f16x2(dd[nt][0] * s_dd, dd[nt][1] * s_dd, ph0, pl0);
-                split_f16x2(dd[nt][2] * s_dd, dd[nt][3] * s_dd, ph1, pl1);
-                *reinterpret_cast<uint32_t*>(&smem.dd_hi[v0 + gid][t0]) = ph0;
-                *reinterpret_cast<uint32_t*>(&smem.dd_lo[v0 + gid][t0]) = pl0;
-                *reinterpret_cast<uint32_t*>(&smem.dd_hi[v0 + gid + 8][t0]) = ph1;
-                *reinterpret_cast<uint32_t*>(&smem.dd_lo[v0 + gid + 8][t0]) = pl1;
-            }
+            emit_chunk_outputs(valid, chunk_start, h, v_heads, j0, v0, gid, tig, lane, xt, qs,
+                               smem.u.p2.x_red, smem.u.p2.qs_red, smem.v, smem.beta, smem.exp_cg,
+                               smem.exp_dec, smem.u.p2.t_hi, smem.u.p2.t_lo, smem.u.p2.p_hi,
+                               smem.u.p2.p_lo, smem.inv_st, smem.inv_sp, out, smem.dd_hi,
+                               smem.dd_lo, smem.inv_sdd[w_v]);
         }
         __syncthreads();
 
-        float upd[8][4] = {};
-#pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            uint32_t ah[4], al[4];
-            ldmatrix_x4(ah, &smem.dd_hi[v0 + a_row_ld][16 * kk + a_col_ld]);
-            ldmatrix_x4(al, &smem.dd_lo[v0 + a_row_ld][16 * kk + a_col_ld]);
-#pragma unroll
-            for (int np = 0; np < 4; ++np) {
-                uint32_t bh[4], bl[4];
-                ldmatrix_x4_trans(bh, &smem.k_hi[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
-                ldmatrix_x4_trans(bl, &smem.k_lo[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
-                mma3_f16(upd[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-                mma3_f16(upd[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-            }
-        }
-        const float chunk_decay = smem.chunk_decay;
-        const float s_upd = smem.inv_sdd[w_v] * pow2_f32(-k_k_exp);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-#pragma unroll
-            for (int q_i = 0; q_i < 4; ++q_i) {
-                s[j][q_i] = fmaf(upd[j][q_i], s_upd, s[j][q_i] * chunk_decay);
-            }
-        }
+        update_state_tile(smem.dd_hi, smem.dd_lo, smem.k_hi, smem.k_lo, v0, k0, a_row_ld,
+                          a_col_ld, smem.inv_sdd[w_v], smem.chunk_decay, s);
 
         if (c + 1 < num_chunks) __syncthreads();
     }
 
-    if (state_out) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int c_col = k0 + 8 * j + 2 * tig;
-            const std::size_t r0 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
-            const std::size_t r1 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
-            store_state_pair<StateT>(state_out + r0, s[j][0], s[j][1]);
-            store_state_pair<StateT>(state_out + r1, s[j][2], s[j][3]);
-        }
-    }
+    store_state_tile(state_out, state_head_off, j0, v0, k0, gid, tig, s);
 }
 
 template <class StateT, class OutT, bool k_tiled_heads>
@@ -759,24 +808,7 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
         static_cast<std::size_t>(h) * k_head_dim * k_head_dim;
 
     float s[8][4];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        if (state_in) {
-            const int c_col = k0 + 8 * j + 2 * tig;
-            const std::size_t r0 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
-            const std::size_t r1 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
-            const float2 f0 = load_state_pair<StateT>(state_in + r0);
-            const float2 f1 = load_state_pair<StateT>(state_in + r1);
-            s[j][0] = f0.x;
-            s[j][1] = f0.y;
-            s[j][2] = f1.x;
-            s[j][3] = f1.y;
-        } else {
-            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
-        }
-    }
+    load_state_tile(state_in, state_head_off, j0, v0, k0, gid, tig, s);
 
     __shared__ PrefillSmem smem;
 
@@ -866,48 +898,10 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
             }
         }
 
-        float ms[4] = {};
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-#pragma unroll
-            for (int q_i = 0; q_i < 4; ++q_i) {
-                ms[q_i] = fmaxf(ms[q_i], fabsf(s[j][q_i]));
-            }
-        }
-        const int es = fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(ms[0], ms[1]), fmaxf(ms[2], ms[3]))));
-        const float s_a = pow2_f32(es);
         float xt[4][4] = {};
         float qs[4][4] = {};
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            uint32_t ah[4], al[4];
-            split_f16x2(s[2 * kk][0] * s_a, s[2 * kk][1] * s_a, ah[0], al[0]);
-            split_f16x2(s[2 * kk][2] * s_a, s[2 * kk][3] * s_a, ah[1], al[1]);
-            split_f16x2(s[2 * kk + 1][0] * s_a, s[2 * kk + 1][1] * s_a, ah[2], al[2]);
-            split_f16x2(s[2 * kk + 1][2] * s_a, s[2 * kk + 1][3] * s_a, ah[3], al[3]);
-#pragma unroll
-            for (int np = 0; np < 2; ++np) {
-                uint32_t bh[4], bl[4];
-                ldmatrix_x4(bh, &smem.k_hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                ldmatrix_x4(bl, &smem.k_lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                mma3_f16(xt[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-                mma3_f16(xt[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-                ldmatrix_x4(bh, &smem.u.q.hi[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                ldmatrix_x4(bl, &smem.u.q.lo[16 * np + b_row_ld][k0 + 16 * kk + b_col_ld]);
-                mma3_f16(qs[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-                mma3_f16(qs[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-            }
-        }
-        const float descale_x = pow2_f32(-(k_k_exp + es));
-        const float descale_q = pow2_f32(-(k_q_exp + es));
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-#pragma unroll
-            for (int q_i = 0; q_i < 4; ++q_i) {
-                xt[nt][q_i] *= descale_x;
-                qs[nt][q_i] *= descale_q;
-            }
-        }
+        mma_state_kq(s, smem.k_hi, smem.k_lo, smem.u.q.hi, smem.u.q.lo, k0, b_row_ld, b_col_ld,
+                     xt, qs);
         __syncthreads();
 
         if (w_k == 1) {
@@ -940,17 +934,9 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                 for (int t = 0; t < k_chunk; ++t) {
                     mt4[t & 3] = fmaxf(mt4[t & 3], fabsf(tv[t]));
                 }
-                const int et = fp16_scale_exp(
-                    warp_reduce_max(fmaxf(fmaxf(mt4[0], mt4[1]), fmaxf(mt4[2], mt4[3]))));
-                const float sT = pow2_f32(et);
-#pragma unroll
-                for (int t = 0; t < k_chunk; ++t) {
-                    const float x = tv[t] * sT;
-                    const __half hi = __float2half_rn(x);
-                    smem.u.p2.t_hi[t][lane] = __half_as_ushort(hi);
-                    smem.u.p2.t_lo[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
-                }
-                if (lane == 0) smem.inv_st = pow2_f32(-et);
+                const float inv_st =
+                    split_store_col32(tv, mt4, smem.u.p2.t_hi, smem.u.p2.t_lo, lane);
+                if (lane == 0) smem.inv_st = inv_st;
             } else {
                 float pv[k_chunk];
                 float mp4[4] = {};
@@ -960,162 +946,29 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                     pv[t] = val;
                     mp4[t & 3] = fmaxf(mp4[t & 3], fabsf(val));
                 }
-                const int ep = fp16_scale_exp(
-                    warp_reduce_max(fmaxf(fmaxf(mp4[0], mp4[1]), fmaxf(mp4[2], mp4[3]))));
-                const float sP = pow2_f32(ep);
-#pragma unroll
-                for (int t = 0; t < k_chunk; ++t) {
-                    const float x = pv[t] * sP;
-                    const __half hi = __float2half_rn(x);
-                    smem.u.p2.p_hi[t][lane] = __half_as_ushort(hi);
-                    smem.u.p2.p_lo[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
-                }
-                if (lane == 0) smem.inv_sp = pow2_f32(-ep);
+                const float inv_sp =
+                    split_store_col32(pv, mp4, smem.u.p2.p_hi, smem.u.p2.p_lo, lane);
+                if (lane == 0) smem.inv_sp = inv_sp;
             }
         }
         __syncthreads();
 
         if (w_k == 0) {
-            float yt[4][4];
-            float my[4] = {};
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                const int t1 = t0 + 1;
-                const float b0 = smem.beta[t0];
-                const float b1 = smem.beta[t1];
-                const float e0 = smem.exp_cg[t0];
-                const float e1 = smem.exp_cg[t1];
-
-                const float x0 = xt[nt][0] + smem.u.p2.x_red[v0 + gid][t0];
-                const float x1 = xt[nt][1] + smem.u.p2.x_red[v0 + gid][t1];
-                const float x2 = xt[nt][2] + smem.u.p2.x_red[v0 + gid + 8][t0];
-                const float x3 = xt[nt][3] + smem.u.p2.x_red[v0 + gid + 8][t1];
-
-                qs[nt][0] += smem.u.p2.qs_red[v0 + gid][t0];
-                qs[nt][1] += smem.u.p2.qs_red[v0 + gid][t1];
-                qs[nt][2] += smem.u.p2.qs_red[v0 + gid + 8][t0];
-                qs[nt][3] += smem.u.p2.qs_red[v0 + gid + 8][t1];
-
-                yt[nt][0] = b0 * fmaf(-e0, x0, smem.v[t0][v0 + gid]);
-                yt[nt][1] = b1 * fmaf(-e1, x1, smem.v[t1][v0 + gid]);
-                yt[nt][2] = b0 * fmaf(-e0, x2, smem.v[t0][v0 + gid + 8]);
-                yt[nt][3] = b1 * fmaf(-e1, x3, smem.v[t1][v0 + gid + 8]);
-#pragma unroll
-                for (int q_i = 0; q_i < 4; ++q_i) my[q_i] = fmaxf(my[q_i], fabsf(yt[nt][q_i]));
-            }
-
-            const int ey =
-                fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(my[0], my[1]), fmaxf(my[2], my[3]))));
-            float dt[4][4] = {};
-            prod_reg16x32_tril(yt, pow2_f32(ey), smem.u.p2.t_hi, smem.u.p2.t_lo, lane, dt);
-            const float s_yt = pow2_f32(-ey) * smem.inv_st;
-            float md[4] = {};
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-#pragma unroll
-                for (int q_i = 0; q_i < 4; ++q_i) {
-                    dt[nt][q_i] *= s_yt;
-                    md[q_i] = fmaxf(md[q_i], fabsf(dt[nt][q_i]));
-                }
-            }
-
-            const int ed =
-                fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(md[0], md[1]), fmaxf(md[2], md[3]))));
-            float intra[4][4] = {};
-            prod_reg16x32_tril(dt, pow2_f32(ed), smem.u.p2.p_hi, smem.u.p2.p_lo, lane, intra);
-            const float s_dp = pow2_f32(-ed) * smem.inv_sp;
-
-            float dd[4][4];
-            float mdd[4] = {};
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                const int t1 = t0 + 1;
-                const float e0 = smem.exp_cg[t0];
-                const float e1 = smem.exp_cg[t1];
-                if (t0 < valid) {
-                    const std::size_t base0 =
-                        (static_cast<std::size_t>(chunk_start + t0) * v_heads + h) * k_head_dim +
-                        j0 + v0 + gid;
-                    detail::store_out<OutT>(out + base0, fmaf(intra[nt][0], s_dp, e0 * qs[nt][0]));
-                    detail::store_out<OutT>(out + base0 + 8, fmaf(intra[nt][2], s_dp, e0 * qs[nt][2]));
-                }
-                if (t1 < valid) {
-                    const std::size_t base1 =
-                        (static_cast<std::size_t>(chunk_start + t1) * v_heads + h) * k_head_dim +
-                        j0 + v0 + gid;
-                    detail::store_out<OutT>(out + base1, fmaf(intra[nt][1], s_dp, e1 * qs[nt][1]));
-                    detail::store_out<OutT>(out + base1 + 8, fmaf(intra[nt][3], s_dp, e1 * qs[nt][3]));
-                }
-                const float d0 = smem.exp_dec[t0];
-                const float d1 = smem.exp_dec[t1];
-                dd[nt][0] = dt[nt][0] * d0;
-                dd[nt][1] = dt[nt][1] * d1;
-                dd[nt][2] = dt[nt][2] * d0;
-                dd[nt][3] = dt[nt][3] * d1;
-#pragma unroll
-                for (int q_i = 0; q_i < 4; ++q_i) mdd[q_i] = fmaxf(mdd[q_i], fabsf(dd[nt][q_i]));
-            }
-
-            const int edd =
-                fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(mdd[0], mdd[1]), fmaxf(mdd[2], mdd[3]))));
-            const float s_dd = pow2_f32(edd);
-            if (lane == 0) smem.inv_sdd[w_v] = pow2_f32(-edd);
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int t0 = 8 * nt + 2 * tig;
-                uint32_t ph0, pl0, ph1, pl1;
-                split_f16x2(dd[nt][0] * s_dd, dd[nt][1] * s_dd, ph0, pl0);
-                split_f16x2(dd[nt][2] * s_dd, dd[nt][3] * s_dd, ph1, pl1);
-                *reinterpret_cast<uint32_t*>(&smem.g.dd.hi[v0 + gid][t0]) = ph0;
-                *reinterpret_cast<uint32_t*>(&smem.g.dd.lo[v0 + gid][t0]) = pl0;
-                *reinterpret_cast<uint32_t*>(&smem.g.dd.hi[v0 + gid + 8][t0]) = ph1;
-                *reinterpret_cast<uint32_t*>(&smem.g.dd.lo[v0 + gid + 8][t0]) = pl1;
-            }
+            emit_chunk_outputs(valid, chunk_start, h, v_heads, j0, v0, gid, tig, lane, xt, qs,
+                               smem.u.p2.x_red, smem.u.p2.qs_red, smem.v, smem.beta, smem.exp_cg,
+                               smem.exp_dec, smem.u.p2.t_hi, smem.u.p2.t_lo, smem.u.p2.p_hi,
+                               smem.u.p2.p_lo, smem.inv_st, smem.inv_sp, out, smem.g.dd.hi,
+                               smem.g.dd.lo, smem.inv_sdd[w_v]);
         }
         __syncthreads();
 
-        float upd[8][4] = {};
-#pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            uint32_t ah[4], al[4];
-            ldmatrix_x4(ah, &smem.g.dd.hi[v0 + a_row_ld][16 * kk + a_col_ld]);
-            ldmatrix_x4(al, &smem.g.dd.lo[v0 + a_row_ld][16 * kk + a_col_ld]);
-#pragma unroll
-            for (int np = 0; np < 4; ++np) {
-                uint32_t bh[4], bl[4];
-                ldmatrix_x4_trans(bh, &smem.k_hi[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
-                ldmatrix_x4_trans(bl, &smem.k_lo[16 * kk + a_row_ld][k0 + 16 * np + a_col_ld]);
-                mma3_f16(upd[2 * np], ah, al, bh[0], bh[1], bl[0], bl[1]);
-                mma3_f16(upd[2 * np + 1], ah, al, bh[2], bh[3], bl[2], bl[3]);
-            }
-        }
-        const float chunk_decay = expf(smem.cg[valid - 1]);
-        const float s_upd = smem.inv_sdd[w_v] * pow2_f32(-k_k_exp);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-#pragma unroll
-            for (int q_i = 0; q_i < 4; ++q_i) {
-                s[j][q_i] = fmaf(upd[j][q_i], s_upd, s[j][q_i] * chunk_decay);
-            }
-        }
+        update_state_tile(smem.g.dd.hi, smem.g.dd.lo, smem.k_hi, smem.k_lo, v0, k0, a_row_ld,
+                          a_col_ld, smem.inv_sdd[w_v], expf(smem.cg[valid - 1]), s);
 
         if (chunk_start + k_chunk < tokens) __syncthreads();
     }
 
-    if (state_out) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int c_col = k0 + 8 * j + 2 * tig;
-            const std::size_t r0 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
-            const std::size_t r1 = state_head_off +
-                                   static_cast<std::size_t>(j0 + v0 + gid + 8) * k_head_dim + c_col;
-            store_state_pair<StateT>(state_out + r0, s[j][0], s[j][1]);
-            store_state_pair<StateT>(state_out + r1, s[j][2], s[j][3]);
-        }
-    }
+    store_state_tile(state_out, state_head_off, j0, v0, k0, gid, tig, s);
 }
 
 template <class StateT, class OutT, bool k_tiled_heads>

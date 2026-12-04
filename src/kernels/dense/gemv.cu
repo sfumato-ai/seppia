@@ -1492,27 +1492,10 @@ gemv_mma_q5k_cpasync_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
         if (step + 2 < nsteps) __syncthreads();
     }
 
-    __syncthreads();
-    const int m0 = 2 * t;
-    const int m1 = 2 * t + 1;
-    if (m0 < M) {
-        sm.red[warp][m0][rg] = acc[0];
-        sm.red[warp][m0][rg + 8] = acc[2];
-    }
-    if (m1 < M) {
-        sm.red[warp][m1][rg] = acc[1];
-        sm.red[warp][m1][rg + 8] = acc[3];
-    }
-    __syncthreads();
-
+    const float sum = mma_cpasync_reduce_row<M, k_warps>(sm.red, acc, tid, warp, rg, t, r0, w.rows);
     const int pm = tid >> 4;
     const int pr = tid & 15;
-    if (pm < M && (r0 + pr) < w.rows) {
-        float sum = 0.0f;
-#pragma unroll
-        for (int wp = 0; wp < k_warps; ++wp) sum += sm.red[wp][pm][pr];
-        epi.store1(r0 + pr, pm, sum);
-    }
+    if (pm < M && (r0 + pr) < w.rows) epi.store1(r0 + pr, pm, sum);
 }
 
 template <int M, int ChunksPerStep, class Epi, bool Gather, l2::Evict Evict>
@@ -1577,23 +1560,11 @@ gemv_mma_q6k_cpasync_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
 
     auto issue_stage = [&](int step, int st) {
         const std::size_t step_off = static_cast<std::size_t>(step) * k_step_bytes;
-        {
-            const std::uintptr_t addr = base_a + step_off;
-            const int slack = static_cast<int>(addr & 15u);
-            const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
-            const int rem = slack + k_step_bytes - o_a * 16;
-            const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
-            detail::cp_async16_sz<Evict>(&sm.q.raw[st][r_a][o_a], aligned + o_a * 16, sz, wpol);
-            if (o_a == 0) sm.q.off[st][r_a] = static_cast<uint8_t>(slack);
-        }
+        detail::cp_async16_slice<Evict>(&sm.q.raw[st][r_a][o_a], &sm.q.off[st][r_a],
+                                        base_a + step_off, k_step_bytes, o_a, wpol);
         if (has_b) {
-            const std::uintptr_t addr = base_b + step_off;
-            const int slack = static_cast<int>(addr & 15u);
-            const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
-            const int rem = slack + k_step_bytes - o_b * 16;
-            const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
-            detail::cp_async16_sz<Evict>(&sm.q.raw[st][r_b][o_b], aligned + o_b * 16, sz, wpol);
-            if (o_b == 0) sm.q.off[st][r_b] = static_cast<uint8_t>(slack);
+            detail::cp_async16_slice<Evict>(&sm.q.raw[st][r_b][o_b], &sm.q.off[st][r_b],
+                                            base_b + step_off, k_step_bytes, o_b, wpol);
         }
         cp_async_commit();
     };
@@ -1626,27 +1597,10 @@ gemv_mma_q6k_cpasync_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
         if (step + 2 < nsteps) __syncthreads();
     }
 
-    __syncthreads();
-    const int m0 = 2 * t;
-    const int m1 = 2 * t + 1;
-    if (m0 < M) {
-        sm.red[warp][m0][rg] = acc[0];
-        sm.red[warp][m0][rg + 8] = acc[2];
-    }
-    if (m1 < M) {
-        sm.red[warp][m1][rg] = acc[1];
-        sm.red[warp][m1][rg + 8] = acc[3];
-    }
-    __syncthreads();
-
+    const float sum = mma_cpasync_reduce_row<M, k_warps>(sm.red, acc, tid, warp, rg, t, r0, w.rows);
     const int pm = tid >> 4;
     const int pr = tid & 15;
-    if (pm < M && (r0 + pr) < w.rows) {
-        float sum = 0.0f;
-#pragma unroll
-        for (int wp = 0; wp < k_warps; ++wp) sum += sm.red[wp][pm][pr];
-        epi.store1(r0 + pr, pm, sum);
-    }
+    if (pm < M && (r0 + pr) < w.rows) epi.store1(r0 + pr, pm, sum);
 }
 
 // Stride 132 (4 mod 32, 16B aligned) enables aligned STS.128 writes and conflict-free MMA reads.
@@ -1818,57 +1772,46 @@ gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     }
 }
 
-template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
-void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
-                         cudaStream_t stream, Epi epi) {
-    (void)sms;
-    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
-    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u;
+template <weights::DenseFormat Fmt, int M, int Chunks, class Epi, bool Gather, l2::Evict Evict>
+void launch_mma_cpasync(dim3 grid, bool use_pdl, cudaStream_t stream, const weights::Dense& w,
+                        const Q8ScratchDev& q8, Epi epi) {
     if constexpr (Fmt == weights::DenseFormat::q5_k) {
-        if (aligned16) {
-            const int nchunks = w.cols >> 8;
-            if ((nchunks & 1) == 0 && nchunks >= 2) {
-                auto fn = gemv_mma_q5k_cpasync_kernel<M, 2, Epi, Gather, Evict>;
-                static const cudaError_t carve =
-                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(carve);
-                launch_dense(fn, grid, 256, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
-                return;
-            }
-            auto fn = gemv_mma_q5k_cpasync_kernel<M, 1, Epi, Gather, Evict>;
-            static const cudaError_t carve =
-                cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            CUDA_CHECK(carve);
-            launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
-            return;
-        }
+        auto fn = gemv_mma_q5k_cpasync_kernel<M, Chunks, Epi, Gather, Evict>;
+        static const cudaError_t carve =
+            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        CUDA_CHECK(carve);
+        launch_dense(fn, grid, Chunks * 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
+                     epi);
     } else {
-        if (aligned16) {
-            const int nchunks = w.cols >> 8;
-            if ((nchunks & 1) == 0 && nchunks >= 2) {
-                auto fn = gemv_mma_q6k_cpasync_kernel<M, 2, Epi, Gather, Evict>;
-                static const cudaError_t carve =
-                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(carve);
-                launch_dense(fn, grid, 256, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
-                return;
-            }
-            auto fn = gemv_mma_q6k_cpasync_kernel<M, 1, Epi, Gather, Evict>;
-            static const cudaError_t carve =
-                cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            CUDA_CHECK(carve);
-            launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
-            return;
+        auto fn = gemv_mma_q6k_cpasync_kernel<M, Chunks, Epi, Gather, Evict>;
+        static const cudaError_t carve =
+            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        CUDA_CHECK(carve);
+        launch_dense(fn, grid, Chunks * 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
+                     epi);
+    }
+}
+
+template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
+void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
+                         cudaStream_t stream, Epi epi) {
+    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+    if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
+        const int nchunks = w.cols >> 8;
+        if ((nchunks & 1) == 0 && nchunks >= 2) {
+            launch_mma_cpasync<Fmt, M, 2, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8, epi);
+        } else {
+            launch_mma_cpasync<Fmt, M, 1, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8, epi);
         }
+        return;
     }
     launch_dense(gemv_mma_q5q6_kernel<Fmt, M, Epi, Gather, Evict>, grid, 128, 0, 1, false, use_pdl,
                  stream, w, q8.qs, q8.ds, 0u, epi);
 }
 
 template <int M, class Epi, bool Gather, l2::Evict Evict>
-bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
+bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
                              cudaStream_t stream, Epi epi) {
-    (void)sms;
     const int nchunks = w.cols >> 8;
     if (w.scales == nullptr || (nchunks & 1) != 0 ||
         (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
@@ -1912,16 +1855,16 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
     if constexpr (M >= 4 && Epi::k_inputs == 1 && Epi::k_scatter) {
         if (w.format == weights::DenseFormat::q5_k) {
             launch_mma_q5q6_fmt<weights::DenseFormat::q5_k, M, Epi, Gather, Evict>(
-                w, q8, sms, use_pdl, stream, epi);
+                w, q8, use_pdl, stream, epi);
             return;
         }
         if (w.format == weights::DenseFormat::q6_k) {
             launch_mma_q5q6_fmt<weights::DenseFormat::q6_k, M, Epi, Gather, Evict>(
-                w, q8, sms, use_pdl, stream, epi);
+                w, q8, use_pdl, stream, epi);
             return;
         }
         if (w.format == weights::DenseFormat::q8_0 &&
-            try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, sms, use_pdl, stream, epi)) {
+            try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, use_pdl, stream, epi)) {
             return;
         }
     }
@@ -3062,19 +3005,10 @@ gemv_gated_mix_mma_q6k_single_cta_kernel(weights::Dense w, const int32_t* __rest
     const std::size_t byte_off =
         (static_cast<std::size_t>(g) * group_dim + d0) * sizeof(BlockQ6_K);
     const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(w.data) + byte_off;
-    const int slack = static_cast<int>(addr & 15u);
-    const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
-    if (tid_g == 0) s_off[g] = static_cast<uint8_t>(slack);
-    {
-        const int rem0 = slack + k_grp_bytes - tid_g * 16;
-        const int sz0 = (rem0 >= 16) ? 16 : (rem0 > 0 ? rem0 : 0);
-        detail::cp_async16_sz<Evict>(&s_raw[g][tid_g], aligned + tid_g * 16, sz0, wpol);
-    }
+    detail::cp_async16_slice<Evict>(&s_raw[g][tid_g], &s_off[g], addr, k_grp_bytes, tid_g, wpol);
     if (tid_g + 256 < k_u4) {
         const int o1 = tid_g + 256;
-        const int rem1 = slack + k_grp_bytes - o1 * 16;
-        const int sz1 = (rem1 >= 16) ? 16 : (rem1 > 0 ? rem1 : 0);
-        detail::cp_async16_sz<Evict>(&s_raw[g][o1], aligned + o1 * 16, sz1, wpol);
+        detail::cp_async16_slice<Evict>(&s_raw[g][o1], nullptr, addr, k_grp_bytes, o1, wpol);
     }
     cp_async_commit();
     cp_async_wait<0>();

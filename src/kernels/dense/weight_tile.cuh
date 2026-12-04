@@ -696,6 +696,18 @@ __device__ __forceinline__ uint32_t lds_u32_u16(const uint8_t* p) {
     return static_cast<uint32_t>(u16p[0]) | (static_cast<uint32_t>(u16p[1]) << 16);
 }
 
+template <l2::Evict E>
+__device__ __forceinline__ void cp_async16_slice(void* smem, uint8_t* off_out,
+                                                 std::uintptr_t addr, int total_bytes, int vec_idx,
+                                                 uint64_t pol) {
+    const int slack = static_cast<int>(addr & 15u);
+    const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
+    const int rem = slack + total_bytes - vec_idx * 16;
+    const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
+    cp_async16_sz<E>(smem, aligned + vec_idx * 16, sz, pol);
+    if (off_out != nullptr && vec_idx == 0) *off_out = static_cast<uint8_t>(slack);
+}
+
 __device__ __forceinline__ float load_x_bf16_f32(const __nv_bfloat16* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned short v;
@@ -1216,6 +1228,33 @@ void dispatch_dense_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
         case F::int8: fn(std::integral_constant<F, F::int8>{}); break;
         default: dispatch_quant_format(fmt, err, std::forward<Fn>(fn)); break;
     }
+}
+
+
+template <int M, int Warps>
+__device__ __forceinline__ float mma_cpasync_reduce_row(float (&red)[Warps][M][17],
+                                                        const float (&acc)[4], int tid, int warp,
+                                                        int rg, int t, int r0, int rows) {
+    __syncthreads();
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        red[warp][m0][rg] = acc[0];
+        red[warp][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        red[warp][m1][rg] = acc[1];
+        red[warp][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    float sum = 0.0f;
+    if (pm < M && (r0 + pr) < rows) {
+#pragma unroll
+        for (int wp = 0; wp < Warps; ++wp) sum += red[wp][pm][pr];
+    }
+    return sum;
 }
 
 }  // namespace seppia::kernels::dense

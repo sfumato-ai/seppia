@@ -145,8 +145,6 @@ struct EngineFlags {
     int device = 0;
 };
 
-inline constexpr std::size_t k_default_kv_disk_budget_bytes = std::size_t{16} << 30;
-
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
 Options build_engine_options(const ArgParser& ap, const EngineFlags& flags);

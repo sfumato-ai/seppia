@@ -595,7 +595,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     }
     if (ap.given("--kv-disk-budget")) opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
     if (opt.tier.disk_dir.has_value() && !opt.tier.disk_budget_bytes.has_value()) {
-        opt.tier.disk_budget_bytes = k_default_kv_disk_budget_bytes;
+        opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
     }
     if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
     if (f.no_cuda_graphs) opt.use_cuda_graphs = false;

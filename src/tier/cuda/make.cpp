@@ -76,7 +76,6 @@ class CudaDisk final : public Store {
 
 std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerprint,
                             std::size_t full_snapshot_bytes) {
-    constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;
     const std::size_t disk_budget_bytes = settings.disk_budget_bytes.value_or(k_default_disk_budget_bytes);
     const bool has_disk = settings.disk_dir.has_value() && !settings.disk_dir->empty() && disk_budget_bytes > 0;
     if (settings.host_mode == HostMode::disabled && !has_disk) return nullptr;

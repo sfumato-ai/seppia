@@ -680,27 +680,13 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
 
         auto issue_stage = [&](int step, int st) {
             const std::size_t step_off = static_cast<std::size_t>(step) * k_step_bytes;
-            {
-                const std::uintptr_t addr = base_a + step_off;
-                const int slack = static_cast<int>(addr & 15u);
-                const auto* aligned =
-                    reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
-                const int rem = slack + k_step_bytes - o_a * 16;
-                const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
-                seppia::kernels::dense::detail::cp_async16_sz<Evict>(
-                    &sm.q.raw[st][r_a][o_a], aligned + o_a * 16, sz, wpol);
-                if (o_a == 0) sm.q.off[st][r_a] = static_cast<uint8_t>(slack);
-            }
+            seppia::kernels::dense::detail::cp_async16_slice<Evict>(
+                &sm.q.raw[st][r_a][o_a], &sm.q.off[st][r_a], base_a + step_off, k_step_bytes, o_a,
+                wpol);
             if (has_b) {
-                const std::uintptr_t addr = base_b + step_off;
-                const int slack = static_cast<int>(addr & 15u);
-                const auto* aligned =
-                    reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
-                const int rem = slack + k_step_bytes - o_b * 16;
-                const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
-                seppia::kernels::dense::detail::cp_async16_sz<Evict>(
-                    &sm.q.raw[st][r_b][o_b], aligned + o_b * 16, sz, wpol);
-                if (o_b == 0) sm.q.off[st][r_b] = static_cast<uint8_t>(slack);
+                seppia::kernels::dense::detail::cp_async16_slice<Evict>(
+                    &sm.q.raw[st][r_b][o_b], &sm.q.off[st][r_b], base_b + step_off, k_step_bytes,
+                    o_b, wpol);
             }
             seppia::kernels::cp_async_commit();
         };
@@ -727,27 +713,13 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
             if (step + 2 < nsteps) __syncthreads();
         }
 
-        __syncthreads();
-        const int m0 = 2 * t;
-        const int m1 = 2 * t + 1;
-        if (m0 < M) {
-            sm.red[warp][m0][rg] = acc[0];
-            sm.red[warp][m0][rg + 8] = acc[2];
-        }
-        if (m1 < M) {
-            sm.red[warp][m1][rg] = acc[1];
-            sm.red[warp][m1][rg + 8] = acc[3];
-        }
-        __syncthreads();
-
+        const float sum = seppia::kernels::dense::mma_cpasync_reduce_row<M, k_warps>(
+            sm.red, acc, tid, warp, rg, t, r0, valid_vocab);
         const int pm = tid >> 4;
         const int pr = tid & 15;
         float v = -INFINITY;
         bool pass = false;
         if (pm < M && (r0 + pr) < valid_vocab) {
-            float sum = 0.0f;
-#pragma unroll
-            for (int wp = 0; wp < k_warps; ++wp) sum += sm.red[wp][pm][pr];
             v = __bfloat162float(__float2bfloat16_rn(sum));
             pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
         }
@@ -2231,6 +2203,19 @@ bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexce
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u);
 }
 
+template <int MM, int Chunks>
+void launch_q6k_topk_cpasync(dim3 grid, cudaStream_t stream, const uint8_t* w_bytes,
+                             const int32_t* row_map, int k, int valid_vocab, int top_k,
+                             const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                             int32_t* stage_ids) {
+    auto fn = q6k_topk_mma_cpasync_kernel<MM, Chunks, seppia::kernels::l2::Evict::first>;
+    static const cudaError_t carve =
+        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    CUDA_CHECK(carve);
+    fn<<<grid, Chunks * 128, 0, stream>>>(w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                          q8_d_ws, stage_vals, stage_ids);
+}
+
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
                       float* stage_vals, int32_t* stage_ids, Stream stream) {
@@ -2255,19 +2240,11 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
         constexpr int MM = std::decay_t<decltype(mc)>::value;
         if constexpr (MM >= 4) {
             if (aligned16 && (nchunks & 1) == 0 && nchunks >= 2) {
-                auto fn = q6k_topk_mma_cpasync_kernel<MM, 2, seppia::kernels::l2::Evict::first>;
-                static const cudaError_t carve =
-                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(carve);
-                fn<<<grid, 256, 0, stream>>>(w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws,
-                                             q8_d_ws, stage_vals, stage_ids);
+                launch_q6k_topk_cpasync<MM, 2>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
+                                               top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
             } else if (aligned16) {
-                auto fn = q6k_topk_mma_cpasync_kernel<MM, 1, seppia::kernels::l2::Evict::first>;
-                static const cudaError_t carve =
-                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(carve);
-                fn<<<grid, 128, 0, stream>>>(w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws,
-                                             q8_d_ws, stage_vals, stage_ids);
+                launch_q6k_topk_cpasync<MM, 1>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
+                                               top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
             } else {
                 q6k_topk_mma_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 128, 0, stream>>>(
                     w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,

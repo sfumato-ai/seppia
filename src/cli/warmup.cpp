@@ -96,7 +96,7 @@ int warmup(int argc, char** argv) {
         Options opt = build_engine_options(ap, ef);
         const bool has_disk_flag = ap.given("--kv-disk");
         if (!opt.tier.disk_dir.has_value()) opt.tier.disk_dir = default_kv_disk_dir();
-        if (!opt.tier.disk_budget_bytes.has_value()) opt.tier.disk_budget_bytes = k_default_kv_disk_budget_bytes;
+        if (!opt.tier.disk_budget_bytes.has_value()) opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
         opt.tier.host_mode = tier::HostMode::disabled;
         if (static_cast<int>(ids.size()) < opt.tier.min_park_tokens) {
             throw std::runtime_error("prefix has " + std::to_string(ids.size()) +

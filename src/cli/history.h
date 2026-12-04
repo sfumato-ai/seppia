@@ -10,8 +10,6 @@
 
 namespace seppia::cli::history {
 
-enum class Source : uint8_t { opencode, claude };
-
 struct Filter {
     int64_t cutoff_ms = 0;
     bool tools = true;

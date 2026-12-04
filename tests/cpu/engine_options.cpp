@@ -396,7 +396,7 @@ void test_arg_parser() {
     {
         const Options legacy = parse({"seppia", "model", "--kv-disk-dir", "/tmp/kv"});
         SEPPIA_TEST_CHECK(legacy.tier.disk_dir == std::filesystem::path("/tmp/kv"));
-        SEPPIA_TEST_CHECK(legacy.tier.disk_budget_bytes == cli::k_default_kv_disk_budget_bytes);
+        SEPPIA_TEST_CHECK(legacy.tier.disk_budget_bytes == tier::k_default_disk_budget_bytes);
         const Options sized = parse({"seppia", "model", "--kv-disk", "/tmp/kv", "--kv-disk-budget", "2gb"});
         SEPPIA_TEST_CHECK(sized.tier.disk_budget_bytes == (std::size_t{2} << 30));
         os::set_env("SEPPIA_KV_DISK_DIR", "/tmp/seppia-kv-env");
