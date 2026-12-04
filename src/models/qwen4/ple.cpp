@@ -297,7 +297,6 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         total_rows_ = gg->bytes / row_bytes_;
         const os::MappedFile& mf = map_file(gg->file_path);
         SEPPIA_CHECK(gg->file_offset + gg->bytes <= mf.size(), "ple: GGUF table out of bounds");
-        mf.advise_hugepage(static_cast<std::size_t>(gg->file_offset), gg->bytes);
         shards_.push_back(Shard{mf.data() + gg->file_offset, 0, total_rows_});
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
@@ -321,7 +320,6 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const os::MappedFile& mf = map_file(single->file_path);
             SEPPIA_CHECK(single->file_offset + single->bytes <= mf.size(),
                          "ple: safetensors table out of bounds");
-            mf.advise_hugepage(static_cast<std::size_t>(single->file_offset), single->bytes);
             shards_.push_back(Shard{mf.data() + single->file_offset, 0, total_rows_});
             return true;
         }
@@ -343,7 +341,6 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const uint64_t rows = ti->bytes / row_bytes_;
             const os::MappedFile& mf = map_file(ti->file_path);
             SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
-            mf.advise_hugepage(static_cast<std::size_t>(ti->file_offset), ti->bytes);
             shards_.push_back(Shard{mf.data() + ti->file_offset, row_cursor, rows});
             row_cursor += rows;
         }

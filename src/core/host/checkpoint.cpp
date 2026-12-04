@@ -121,6 +121,7 @@ Bundle::Bundle(const std::filesystem::path& path, std::span<const std::filesyste
             .file_offset = entry->file_offset,
             .bytes = entry->bytes,
             .file_path = entry.file->path(),
+            .mapped = entry.file->mapped_file(),
             .external = false,
         };
         index_.emplace(info.name, tensors_.size());
@@ -146,6 +147,7 @@ void Bundle::add_gguf_file(const std::filesystem::path& file_path, bool external
             .file_offset = t.file_offset,
             .bytes = t.bytes,
             .file_path = gf->path(),
+            .mapped = gf->mapped_file(),
             .external = external,
         };
         index_.emplace(info.name, tensors_.size());

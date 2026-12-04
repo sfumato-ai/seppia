@@ -58,6 +58,15 @@
       }
     },
     {
+      "name": "sm121",
+      "inherits": "dev",
+      "displayName": "DGX Spark GB10 (sm_121 / sm_121a)",
+      "binaryDir": "${sourceDir}/build/sm121",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "121"
+      }
+    },
+    {
       "name": "release",
       "inherits": "dev",
       "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
@@ -87,6 +96,10 @@
     {
       "name": "sm120",
       "configurePreset": "sm120"
+    },
+    {
+      "name": "sm121",
+      "configurePreset": "sm121"
     },
     {
       "name": "release",

@@ -360,7 +360,7 @@ std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir, co
             if (!file_ready(tmp)) {
                 throw std::runtime_error("downloaded empty file from " + url);
             }
-            std::filesystem::rename(tmp, dst);
+            os::atomic_replace(tmp, dst, true);
         } catch (...) {
             std::filesystem::remove(tmp, ec);
             throw;

@@ -438,21 +438,27 @@ void upload_tensor_as_bf16(const safetensors::Entry& e, void* dst_dev, cuda::Upl
                            Stream stream) {
     const weights::Storage st = e->require_storage();
     if (st == weights::Storage::bf16) {
-        cuda::UploadSlice slice{};
-        slice.path = e.file->path();
-        slice.file_offset_bytes = e->file_offset;
-        slice.size_bytes = e->bytes;
-        slice.dst_dev = dst_dev;
-        slice.mapped_src = e->data;
+        const cuda::UploadSlice slice{
+            e.file->mapped_file(),
+            e->file_offset,
+            e->bytes,
+            dst_dev,
+            nullptr,
+        };
         uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
         return;
     }
     const std::vector<float> vals = e.file->read_f32(e->name);
     std::vector<uint16_t> bf16(vals.size());
     for (std::size_t i = 0; i < vals.size(); ++i) bf16[i] = f32_to_bf16(vals[i]);
-    CUDA_CHECK(cudaMemcpyAsync(dst_dev, bf16.data(), bf16.size() * sizeof(uint16_t),
-                               cudaMemcpyHostToDevice, stream));
-    cuda::sync_setup(stream);
+    const cuda::UploadSlice slice{
+        nullptr,
+        0,
+        bf16.size() * sizeof(uint16_t),
+        dst_dev,
+        reinterpret_cast<const std::byte*>(bf16.data()),
+    };
+    uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
 }
 
 weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,

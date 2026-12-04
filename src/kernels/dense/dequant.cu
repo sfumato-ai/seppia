@@ -66,6 +66,53 @@ __global__ void __launch_bounds__(256) int8_rows_kernel(const __nv_bfloat16* __r
     }
 }
 
+
+// 32 Q8_0 blocks = 1088 B = 272 u32 words (64 B aligned); SMEM unpack avoids unaligned global u32 loads.
+__global__ void __launch_bounds__(256) split_q8_0_kernel(const uint8_t* __restrict__ src_raw,
+                                                         int64_t num_blocks,
+                                                         uint8_t* __restrict__ dst_qs,
+                                                         uint16_t* __restrict__ dst_ds) {
+    __shared__ uint32_t smem[8][272];
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t base_blk = (static_cast<int64_t>(blockIdx.x) * 8 + warp_id) * 32;
+    if (base_blk >= num_blocks) return;
+
+    if (base_blk + 32 <= num_blocks) {
+        uint32_t* s = smem[warp_id];
+        const auto* src_u32 = reinterpret_cast<const uint32_t*>(src_raw + base_blk * 34);
+#pragma unroll
+        for (int i = lane; i < 272; i += 32) {
+            s[i] = src_u32[i];
+        }
+        __syncwarp();
+        const auto* s16 = reinterpret_cast<const uint16_t*>(s);
+        dst_ds[base_blk + lane] = s16[lane * 17];
+        auto* qs_u32 = reinterpret_cast<uint32_t*>(dst_qs) + base_blk * 8;
+#pragma unroll
+        for (int w = lane; w < 256; w += 32) {
+            const int blk = w >> 3;
+            const int word = w & 7;
+            const int off16 = blk * 17 + 1 + word * 2;
+            const uint32_t lo = s16[off16];
+            const uint32_t hi = s16[off16 + 1];
+            qs_u32[w] = lo | (hi << 16);
+        }
+        return;
+    }
+
+    const int rem = static_cast<int>(num_blocks - base_blk);
+    if (lane < rem) {
+        const auto* blk16 = reinterpret_cast<const uint16_t*>(src_raw + (base_blk + lane) * 34);
+        dst_ds[base_blk + lane] = blk16[0];
+        auto* q16 = reinterpret_cast<uint16_t*>(dst_qs + (base_blk + lane) * 32);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            q16[j] = blk16[1 + j];
+        }
+    }
+}
+
 template <bool IsFp8>
 __global__ void __launch_bounds__(256) dequant_8bit_rows_kernel(const uint4* __restrict__ q,
                                                                 const float* __restrict__ scales,
@@ -290,6 +337,23 @@ void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, 
     int8_rows_kernel<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(w_bf16), rows, cols, static_cast<uint32_t*>(out_int8),
         out_scales);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void* dst_ds,
+                Stream stream) {
+    if (num_blocks == 0) return;
+    SEPPIA_CHECK(src_raw && dst_qs && dst_ds, "dense::split_q8_0: null pointer");
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(src_raw) & 3u) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(dst_qs) & 3u) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(dst_ds) & 1u) == 0,
+                 "dense::split_q8_0: misaligned buffer");
+    const int64_t n = static_cast<int64_t>(num_blocks);
+    const int64_t warps = (n + 31) / 32;
+    const unsigned grid = static_cast<unsigned>((warps + 7) / 8);
+    split_q8_0_kernel<<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(src_raw), n,
+                                                static_cast<uint8_t*>(dst_qs),
+                                                static_cast<uint16_t*>(dst_ds));
     CUDA_CHECK(cudaGetLastError());
 }
 
