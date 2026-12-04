@@ -263,30 +263,20 @@ void launch_recurrent(const Shape& shape, const __nv_bfloat16* q, const __nv_bfl
                     static_cast<unsigned>(shape.head_dim / k_warps));
     const bool tiled = (shape.head_map == HeadMap::tiled);
 
+    auto launch = [&](auto hd_tag, auto tiled_tag) {
+        constexpr int k_hd = std::decay_t<decltype(hd_tag)>::value;
+        constexpr bool k_tiled = std::decay_t<decltype(tiled_tag)>::value;
+        dispatch_recurrent_kernel<k_hd, OutT, SnapT, k_tiled, k_fused_gates>(
+            grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
+            a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit, eff_snap,
+            stream);
+    };
     if (shape.head_dim == 128) {
-        if (tiled) {
-            dispatch_recurrent_kernel<128, OutT, SnapT, true, k_fused_gates>(
-                grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
-                a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                eff_snap, stream);
-        } else {
-            dispatch_recurrent_kernel<128, OutT, SnapT, false, k_fused_gates>(
-                grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
-                a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                eff_snap, stream);
-        }
+        if (tiled) launch(std::integral_constant<int, 128>{}, std::true_type{});
+        else launch(std::integral_constant<int, 128>{}, std::false_type{});
     } else {
-        if (tiled) {
-            dispatch_recurrent_kernel<64, OutT, SnapT, true, k_fused_gates>(
-                grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
-                a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                eff_snap, stream);
-        } else {
-            dispatch_recurrent_kernel<64, OutT, SnapT, false, k_fused_gates>(
-                grid, shape, q, k, v, q_stride, k_stride, v_stride, g, beta, a, b, a_log, dt_bias,
-                a_is_neg_exp, state_in, state_out, state_snapshots, out, tokens, eff_commit,
-                eff_snap, stream);
-        }
+        if (tiled) launch(std::integral_constant<int, 64>{}, std::true_type{});
+        else launch(std::integral_constant<int, 64>{}, std::false_type{});
     }
 }
 

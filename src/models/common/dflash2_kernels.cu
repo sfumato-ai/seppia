@@ -2264,32 +2264,24 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
     const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(q_tiles),
                     static_cast<unsigned>(splits));
     const dim3 rgrid(static_cast<unsigned>(q_heads), static_cast<unsigned>(block_size));
-    if (splits > 1) {
-        if (head_dim == 128) {
-            block_attention_mma_kernel<128, true><<<grid, 64, 0, stream>>>(
+    auto launch = [&](auto hd_tag) {
+        constexpr int k_hd = std::decay_t<decltype(hd_tag)>::value;
+        if (splits > 1) {
+            block_attention_mma_kernel<k_hd, true><<<grid, 64, 0, stream>>>(
                 q, k_blk, v_blk, k_ring, v_ring, out, split_scratch, block_size, q_heads, kv_heads,
                 prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal, splits);
             CUDA_CHECK(cudaGetLastError());
-            block_attention_reduce_kernel<128><<<rgrid, 32, 0, stream>>>(
+            block_attention_reduce_kernel<k_hd><<<rgrid, 32, 0, stream>>>(
                 split_scratch, out, block_size, q_heads, splits);
         } else {
-            block_attention_mma_kernel<64, true><<<grid, 64, 0, stream>>>(
-                q, k_blk, v_blk, k_ring, v_ring, out, split_scratch, block_size, q_heads, kv_heads,
-                prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal, splits);
-            CUDA_CHECK(cudaGetLastError());
-            block_attention_reduce_kernel<64><<<rgrid, 32, 0, stream>>>(
-                split_scratch, out, block_size, q_heads, splits);
+            block_attention_mma_kernel<k_hd, false><<<grid, 64, 0, stream>>>(
+                q, k_blk, v_blk, k_ring, v_ring, out, nullptr, block_size, q_heads, kv_heads,
+                prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal, 1);
         }
-    } else if (head_dim == 128) {
-        block_attention_mma_kernel<128, false><<<grid, 64, 0, stream>>>(
-            q, k_blk, v_blk, k_ring, v_ring, out, nullptr, block_size, q_heads, kv_heads,
-            prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal, 1);
-    } else {
-        block_attention_mma_kernel<64, false><<<grid, 64, 0, stream>>>(
-            q, k_blk, v_blk, k_ring, v_ring, out, nullptr, block_size, q_heads, kv_heads,
-            prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal, 1);
-    }
-    CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaGetLastError());
+    };
+    if (head_dim == 128) launch(std::integral_constant<int, 128>{});
+    else launch(std::integral_constant<int, 64>{});
 }
 
 void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
@@ -2344,29 +2336,27 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                  "dflash2::selector_walk: invalid shape");
     SEPPIA_CHECK(pred_codebook.format == succ_codebook.format,
                  "dflash2::selector_walk: codebook formats must match");
+    auto launch = [&](auto fmt_tag) {
+        constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        const void* ps = (k_fmt == CodebookFmt::bf16) ? nullptr : pred_codebook.scales;
+        const void* ss = (k_fmt == CodebookFmt::bf16) ? nullptr : succ_codebook.scales;
+        selector_walk_kernel<k_fmt><<<1, 512, 0, stream>>>(
+            cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
+            anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank, post_softcap,
+            draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold);
+    };
     if (pred_codebook.format == weights::DenseFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
                          pred_codebook.group_elems == 128 && succ_codebook.group_elems == 128 &&
                          (rank % 128) == 0,
                      "dflash2::selector_walk: int4 codebooks require group-128 scales");
-        selector_walk_kernel<CodebookFmt::int4><<<1, 512, 0, stream>>>(
-            cand_ids, unary_logits, h_sel, pred_codebook.data, pred_codebook.scales,
-            succ_codebook.data, succ_codebook.scales, anchor_dev, anchor_token, temperature_dev,
-            temperature, slots, top_k, rank, post_softcap, draft_tokens_out, draft_count_out,
-            draft_confidences_out, conf_threshold);
+        launch(std::integral_constant<CodebookFmt, CodebookFmt::int4>{});
     } else if (pred_codebook.format == weights::DenseFormat::int8) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr,
                      "dflash2::selector_walk: int8 codebooks require scales");
-        selector_walk_kernel<CodebookFmt::int8><<<1, 512, 0, stream>>>(
-            cand_ids, unary_logits, h_sel, pred_codebook.data, pred_codebook.scales,
-            succ_codebook.data, succ_codebook.scales, anchor_dev, anchor_token, temperature_dev,
-            temperature, slots, top_k, rank, post_softcap, draft_tokens_out, draft_count_out,
-            draft_confidences_out, conf_threshold);
+        launch(std::integral_constant<CodebookFmt, CodebookFmt::int8>{});
     } else if (pred_codebook.format == weights::DenseFormat::bf16) {
-        selector_walk_kernel<CodebookFmt::bf16><<<1, 512, 0, stream>>>(
-            cand_ids, unary_logits, h_sel, pred_codebook.data, nullptr, succ_codebook.data,
-            nullptr, anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank,
-            post_softcap, draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold);
+        launch(std::integral_constant<CodebookFmt, CodebookFmt::bf16>{});
     } else {
         throw std::invalid_argument("dflash2::selector_walk: unsupported codebook format");
     }

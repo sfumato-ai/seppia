@@ -2813,24 +2813,18 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
                          q8_ds_out, spec.groups, spec.group_dim);
             return;
         }
-        launch_dense(gemv_gated_mix_dp4a_kernel<weights::DenseFormat::q8_0, M, Evict>,
-                     grid, 256, 0, 1, false, false, stream, w, q8_in.qs, q8_in.ds, xn,
-                     q8_in.split_partial, q8_in.split_done, out_bf16, tap_u16, spec.tap_row_elems,
-                     spec.tap_col_offset, q8_qs_out, q8_ds_out, spec.groups, spec.group_dim);
+    }
+    auto launch_dp4a = [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        launch_dense(gemv_gated_mix_dp4a_kernel<k_fmt, M, Evict>, grid, 256, 0, 1, false, false,
+                     stream, w, q8_in.qs, q8_in.ds, xn, q8_in.split_partial, q8_in.split_done,
+                     out_bf16, tap_u16, spec.tap_row_elems, spec.tap_col_offset, q8_qs_out,
+                     q8_ds_out, spec.groups, spec.group_dim);
+    };
+    if (w.format == weights::DenseFormat::q6_k) {
+        launch_dp4a(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q6_k>{});
     } else {
-        if (w.format == weights::DenseFormat::q6_k) {
-            launch_dense(gemv_gated_mix_dp4a_kernel<weights::DenseFormat::q6_k, M, Evict>, grid,
-                         256, 0, 1, false, false, stream, w, q8_in.qs, q8_in.ds, xn,
-                         q8_in.split_partial, q8_in.split_done, out_bf16, tap_u16,
-                         spec.tap_row_elems, spec.tap_col_offset, q8_qs_out, q8_ds_out, spec.groups,
-                         spec.group_dim);
-        } else {
-            launch_dense(gemv_gated_mix_dp4a_kernel<weights::DenseFormat::q8_0, M, Evict>, grid,
-                         256, 0, 1, false, false, stream, w, q8_in.qs, q8_in.ds, xn,
-                         q8_in.split_partial, q8_in.split_done, out_bf16, tap_u16,
-                         spec.tap_row_elems, spec.tap_col_offset, q8_qs_out, q8_ds_out, spec.groups,
-                         spec.group_dim);
-        }
+        launch_dp4a(std::integral_constant<weights::DenseFormat, weights::DenseFormat::q8_0>{});
     }
 }
 
