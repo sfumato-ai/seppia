@@ -630,7 +630,7 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
         zero_acc(acc);
 
         auto kloop = [&](auto mt_c) SEPPIA_INLINE_LAMBDA {
-            constexpr int k_mt = decltype(mt_c)::value;
+            constexpr int k_mt = std::decay_t<decltype(mt_c)>::value;
             uint32_t a_rd = 0u;
             uint32_t w_rd = 0u;
             uint32_t a_wr = static_cast<uint32_t>(2 * C::k_a_bytes);
@@ -681,7 +681,7 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                     auto run_kk = [&](auto kk_c, const uint32_t (&bc0)[2], const uint32_t (&bc1)[2],
                                       uint32_t (&bn0)[2], uint32_t (&bn1)[2])
                                       SEPPIA_INLINE_LAMBDA {
-                        constexpr int kk = decltype(kk_c)::value;
+                        constexpr int kk = std::decay_t<decltype(kk_c)>::value;
                         float2 sm[2];
 #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) {
@@ -883,7 +883,7 @@ wgemm_int8_nvfp4_kernel(const Wgemm8BitArgs<int8_t> g) {
     zero_acc(acc);
 
     auto kloop = [&](auto mt_c) SEPPIA_INLINE_LAMBDA {
-        constexpr int k_mt = decltype(mt_c)::value;
+        constexpr int k_mt = std::decay_t<decltype(mt_c)>::value;
         uint32_t a_rd = 0u;
         uint32_t w_rd = 0u;
         uint32_t a_wr = static_cast<uint32_t>(2 * C::k_a_bytes);
@@ -945,7 +945,7 @@ wgemm_int8_nvfp4_kernel(const Wgemm8BitArgs<int8_t> g) {
             auto run_kk = [&](auto kk_c, const uint32_t (&bc0)[2], const uint32_t (&bc1)[2],
                               uint32_t (&bn0)[2], uint32_t (&bn1)[2])
                               SEPPIA_INLINE_LAMBDA {
-                constexpr int kk = decltype(kk_c)::value;
+                constexpr int kk = std::decay_t<decltype(kk_c)>::value;
                 const uint32_t a_kk = a_stage + (a_off0 ^ static_cast<uint32_t>(kk << 5));
                 uint32_t a0[4], a1[4];
                 ldmatrix_x4(a0, a_kk);
@@ -1060,12 +1060,12 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
     const WgemmArgs g{static_cast<const uint8_t*>(codes), scales, factors, a_bf16, work, out_bf16};
 
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (k_k % expert_block_qk(decltype(fmt_tag)::value) == 0) {
+        if constexpr (k_k % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_bool(tr == 32, [&](auto tr32_c) {
-                    constexpr int k_tm = decltype(tr32_c)::value ? 32 : 128;
-                    wgemm_generic_kernel<kH, kI, decltype(fmt_tag)::value, k_mode,
-                                         decltype(split_c)::value, k_k, k_tm, k_softcap>
+                    constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                    wgemm_generic_kernel<kH, kI, std::decay_t<decltype(fmt_tag)>::value, k_mode,
+                                         std::decay_t<decltype(split_c)>::value, k_k, k_tm, k_softcap>
                         <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g);
                     CUDA_CHECK(cudaGetLastError());
                 });
@@ -1106,8 +1106,8 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
                                    a_scales, work, out_bf16};
     dispatch_bool(fmt == weights::ExpertFormat::nvfp4, [&](auto nvfp4_c) {
         dispatch_bool(tr == 32, [&](auto tr32_c) {
-            constexpr int k_f = decltype(nvfp4_c)::value ? k_fmt_nvfp4 : k_fmt_mxfp8;
-            constexpr int k_tm = decltype(tr32_c)::value ? 32 : 128;
+            constexpr int k_f = std::decay_t<decltype(nvfp4_c)>::value ? k_fmt_nvfp4 : k_fmt_mxfp8;
+            constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
             launch_dyn_smem<wgemm_fp8_kernel<kH, kI, k_f, k_mode, k_k, k_tm, k_softcap>,
                             WgemmFp8Cfg<k_f, k_k, k_tm>::k_smem_bytes>(grid, stream, g);
         });
@@ -1131,7 +1131,7 @@ void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
     const Wgemm8BitArgs<int8_t> g{static_cast<const uint8_t*>(codes), scales, factors, a_i8,
                                   a_scales, work, out_bf16};
     dispatch_bool(tr == 32, [&](auto tr32_c) {
-        constexpr int k_tm = decltype(tr32_c)::value ? 32 : 128;
+        constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
         launch_dyn_smem<wgemm_int8_nvfp4_kernel<kH, kI, k_mode, k_k, k_tm, k_softcap>,
                         WgemmInt8Cfg<k_k, k_tm>::k_smem_bytes>(grid, stream, g);
     });

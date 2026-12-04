@@ -142,12 +142,12 @@ void launch_down_fast(const uint16_t* act, int m, const int32_t* idx, const floa
     const float* wf = k_fmt == 0 ? expert.w2_factor : nullptr;
     const bool small_sm_grid = facts.sms > 0 && facts.sms < 100;
     dispatch_evict(evict_first, [&](auto evict_c) {
-        constexpr l2::Evict k_evict = decltype(evict_c)::value;
+        constexpr l2::Evict k_evict = std::decay_t<decltype(evict_c)>::value;
         if (m == 1) {
             if constexpr (k_fmt == 0 && kI == 1152) {
                 dispatch_bool(small_sm_grid, [&](auto pipe_c) {
                     CUDA_CHECK(pdl_launch(
-                        moe_down_m1_stream4_kernel<decltype(evict_c)::value, decltype(pipe_c)::value>,
+                        moe_down_m1_stream4_kernel<std::decay_t<decltype(evict_c)>::value, std::decay_t<decltype(pipe_c)>::value>,
                         dim3(kH / 4), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, wf,
                         conv_w, conv_state, out, conv_hist));
                 });
@@ -233,7 +233,7 @@ void launch_down_generic(const uint16_t* act, int m, const int32_t* idx, const f
     const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
     dispatch_bool(gy < m * k_topk, [&](auto loop_c) {
         CUDA_CHECK(pdl_launch(
-            moe_down_split_generic_kernel<kH, kI, kExperts, k_fmt, decltype(loop_c)::value, Tree>,
+            moe_down_split_generic_kernel<kH, kI, kExperts, k_fmt, std::decay_t<decltype(loop_c)>::value, Tree>,
             dim3(D::k_down_tiles, gy), dim3(D::k_split_warps * 32), 0, stream, false, act, idx,
             wts, w, expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out, conv_hist,
             static_cast<uint16_t*>(ws.scratch), ws.counters, tree_mask));
@@ -299,23 +299,23 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
+        constexpr weights::ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
         if constexpr (k_f == weights::ExpertFormat::nvfp4) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast<kH, kI, kExperts, 0, decltype(tree_c)::value>(
+                launch_down_fast<kH, kI, kExperts, 0, std::decay_t<decltype(tree_c)>::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
             });
         } else if constexpr (k_f == weights::ExpertFormat::mxfp8) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast<kH, kI, kExperts, 1, decltype(tree_c)::value>(
+                launch_down_fast<kH, kI, kExperts, 1, std::decay_t<decltype(tree_c)>::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
             });
-        } else if constexpr (kI % expert_block_qk(decltype(fmt_tag)::value) == 0) {
+        } else if constexpr (kI % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_generic<kH, kI, kExperts, decltype(fmt_tag)::value,
-                                    decltype(tree_c)::value>(
+                launch_down_generic<kH, kI, kExperts, std::decay_t<decltype(fmt_tag)>::value,
+                                    std::decay_t<decltype(tree_c)>::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, use_split, enable_pdl, stream);
             });

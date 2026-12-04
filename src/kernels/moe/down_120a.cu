@@ -18,12 +18,12 @@ void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
     const bool is_nvfp4 = expert.w2_format == weights::ExpertFormat::nvfp4;
     dispatch_bool(is_nvfp4, [&](auto nvfp4_c) {
-        const float* wf = decltype(nvfp4_c)::value ? expert.w2_factor : nullptr;
+        const float* wf = std::decay_t<decltype(nvfp4_c)>::value ? expert.w2_factor : nullptr;
         dispatch_evict(evict_first, [&](auto evict_c) {
             if (!use_split) {
                 CUDA_CHECK(pdl_launch(
-                    moe_down_fused_fast_kernel<decltype(nvfp4_c)::value ? 0 : 1,
-                                               decltype(evict_c)::value>,
+                    moe_down_fused_fast_kernel<std::decay_t<decltype(nvfp4_c)>::value ? 0 : 1,
+                                               std::decay_t<decltype(evict_c)>::value>,
                     dim3(k_down_tiles), dim3(k_down_warps * 32), 0, stream, enable_pdl, act_bf16,
                     idx, wts, w, sc, wf, m, conv_w, conv_state, out_f32, conv_hist_f32));
                 return;
@@ -31,8 +31,8 @@ void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
             const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
             dispatch_bool(gy < m * k_topk, [&](auto loop_c) {
                 CUDA_CHECK(pdl_launch(
-                    moe_down_split_fast_kernel<decltype(nvfp4_c)::value ? 0 : 1,
-                                               decltype(loop_c)::value, decltype(evict_c)::value>,
+                    moe_down_split_fast_kernel<std::decay_t<decltype(nvfp4_c)>::value ? 0 : 1,
+                                               std::decay_t<decltype(loop_c)>::value, std::decay_t<decltype(evict_c)>::value>,
                     dim3(k_down_tiles, gy), dim3(k_split_warps * 32), 0, stream, false, act_bf16,
                     idx, wts, w, sc, wf, m, conv_w, conv_state, out_f32, conv_hist_f32,
                     static_cast<uint16_t*>(ws.scratch), ws.counters));

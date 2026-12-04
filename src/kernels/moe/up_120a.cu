@@ -17,14 +17,14 @@ void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const bool is_nvfp4 = expert.w13_format == weights::ExpertFormat::nvfp4;
     dispatch_bool(is_nvfp4, [&](auto nvfp4_c) {
-        const float* wf = decltype(nvfp4_c)::value ? expert.w13_factor : nullptr;
+        const float* wf = std::decay_t<decltype(nvfp4_c)>::value ? expert.w13_factor : nullptr;
         dispatch_bool(split, [&](auto split_c) {
             dispatch_bool(loop, [&](auto loop_c) {
                 dispatch_evict(evict_first, [&](auto evict_c) {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_fast_kernel<decltype(nvfp4_c)::value ? 0 : 1,
-                                           decltype(split_c)::value, decltype(loop_c)::value,
-                                           decltype(evict_c)::value>,
+                        moe_up_fast_kernel<std::decay_t<decltype(nvfp4_c)>::value ? 0 : 1,
+                                           std::decay_t<decltype(split_c)>::value, std::decay_t<decltype(loop_c)>::value,
+                                           std::decay_t<decltype(evict_c)>::value>,
                         grid, dim3(k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w, ws, wf,
                         m, out_bf16));
                 });

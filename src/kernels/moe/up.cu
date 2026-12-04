@@ -74,17 +74,17 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     dispatch_bool(split, [&](auto split_c) {
         dispatch_bool(m == 1, [&](auto m1_c) {
             dispatch_evict(evict_first, [&](auto evict_c) {
-                if constexpr (k_fmt == 0 && !decltype(m1_c)::value && kH == 2304 && kI == 1152 &&
+                if constexpr (k_fmt == 0 && !std::decay_t<decltype(m1_c)>::value && kH == 2304 && kI == 1152 &&
                               kExperts == 128 && k_softcap) {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_compact_w9_kernel<decltype(split_c)::value, decltype(evict_c)::value>,
+                        moe_up_compact_w9_kernel<std::decay_t<decltype(split_c)>::value, std::decay_t<decltype(evict_c)>::value>,
                         grid, dim3(D::k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf,
                         m, out));
                 } else {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_compact_kernel<kH, kI, kExperts, k_fmt, decltype(split_c)::value,
-                                              decltype(m1_c)::value, k_softcap,
-                                              decltype(evict_c)::value>,
+                        moe_up_compact_kernel<kH, kI, kExperts, k_fmt, std::decay_t<decltype(split_c)>::value,
+                                              std::decay_t<decltype(m1_c)>::value, k_softcap,
+                                              std::decay_t<decltype(evict_c)>::value>,
                         grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
                         out));
                 }
@@ -127,19 +127,19 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::nvfp4) {
+        if constexpr (std::decay_t<decltype(fmt_tag)>::value == weights::ExpertFormat::nvfp4) {
             launch_up_compact<kH, kI, kExperts, 0, k_softcap>(x_bf16, m, idx, expert, out_bf16,
                                                               split, evict_first, enable_pdl, stream);
-        } else if constexpr (decltype(fmt_tag)::value == weights::ExpertFormat::mxfp8) {
+        } else if constexpr (std::decay_t<decltype(fmt_tag)>::value == weights::ExpertFormat::mxfp8) {
             launch_up_compact<kH, kI, kExperts, 1, k_softcap>(x_bf16, m, idx, expert, out_bf16,
                                                               split, evict_first, enable_pdl, stream);
-        } else if constexpr (kH % expert_block_qk(decltype(fmt_tag)::value) == 0) {
+        } else if constexpr (kH % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_bool(loop, [&](auto loop_c) {
                     CUDA_CHECK(pdl_launch(
-                        moe_up_generic_kernel<kH, kI, kExperts, decltype(fmt_tag)::value,
-                                              decltype(split_c)::value, decltype(loop_c)::value,
+                        moe_up_generic_kernel<kH, kI, kExperts, std::decay_t<decltype(fmt_tag)>::value,
+                                              std::decay_t<decltype(split_c)>::value, std::decay_t<decltype(loop_c)>::value,
                                               k_softcap>,
                         grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
                         expert.w13_scale, expert.w13_factor, m, out_bf16));
@@ -299,7 +299,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
     const unsigned grid = static_cast<unsigned>((total_chunks + k_threads - 1) / k_threads);
     const auto* c = static_cast<const uint8_t*>(codes);
     dispatch_expert_format(format, [&](auto fmt_tag) {
-        constexpr weights::ExpertFormat k_f = decltype(fmt_tag)::value;
+        constexpr weights::ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
         if constexpr (k_f != weights::ExpertFormat::nvfp4 && k_f != weights::ExpertFormat::mxfp8) {
             dequant_chunk32_kernel<k_f><<<grid, k_threads, 0, stream>>>(
                 c, scales, factor, experts, rows, cols, out_bf16, total_chunks);
