@@ -113,6 +113,7 @@ struct LiveStats {
     int used_ctx_tokens = 0;
     int prefill_chunk_tokens = 0;
     draft::Kind drafter = draft::Kind::none;
+    std::string drafter_label;
     float drafter_min_confidence = 0.0f;
     edit::Kind edit_kind = edit::Kind::none;
     bool has_vision = false;

@@ -12,6 +12,24 @@ namespace seppia::kernels::common {
 inline constexpr int k_max_generic_topk_experts = 65536;
 inline constexpr int k_max_generic_topk = 32;
 
+__device__ __forceinline__ bool topk_better(float v_a, int32_t id_a, float v_b, int32_t id_b) {
+    if (v_a != v_b) return v_a > v_b;
+    return id_a < id_b;
+}
+
+__device__ __forceinline__ void insert_topk_smem(float* sm_vals, int32_t* sm_ids, int top_k,
+                                                 float v, int32_t id) {
+    if (!topk_better(v, id, sm_vals[top_k - 1], sm_ids[top_k - 1])) return;
+    int pos = top_k - 1;
+    while (pos > 0 && topk_better(v, id, sm_vals[pos - 1], sm_ids[pos - 1])) {
+        sm_vals[pos] = sm_vals[pos - 1];
+        sm_ids[pos] = sm_ids[pos - 1];
+        --pos;
+    }
+    sm_vals[pos] = v;
+    sm_ids[pos] = id;
+}
+
 template <bool CountExperts>
 __device__ __forceinline__ void block_sigmoid_topk_256(const float* __restrict__ lrow,
                                                        const float* __restrict__ bias, int experts,

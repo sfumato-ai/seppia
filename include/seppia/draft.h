@@ -19,6 +19,7 @@ namespace seppia::draft {
 enum class Kind : uint8_t {
     none,
     dspark,
+    dflash2,
     suffix,
     hybrid,
 };
@@ -26,6 +27,7 @@ enum class Kind : uint8_t {
 inline constexpr auto k_kind_names = std::to_array<std::pair<std::string_view, Kind>>({
     {"none", Kind::none},
     {"dspark", Kind::dspark},
+    {"dflash2", Kind::dflash2},
     {"suffix", Kind::suffix},
     {"hybrid", Kind::hybrid},
 });
@@ -41,6 +43,7 @@ struct Settings {
     std::optional<std::filesystem::path> shortlist_path;
     std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
+    weights::DenseFormat weight_format = weights::DenseFormat::bf16;
 };
 
 struct Proposal {
@@ -58,6 +61,7 @@ struct SharedWeights {
     weights::Dense embed{};
     const float* embed_norm_dev = nullptr;
     weights::Dense unembed{};
+    int valid_vocab_size = 0;
 };
 
 class Drafter {
@@ -65,6 +69,7 @@ class Drafter {
     virtual ~Drafter() = default;
 
     virtual Kind kind() const noexcept = 0;
+    virtual std::string_view display_name() const noexcept { return {}; }
     virtual bool has_taps() const noexcept = 0;
     virtual int max_tokens() const noexcept = 0;
     virtual uint64_t fingerprint_hash() const noexcept = 0;

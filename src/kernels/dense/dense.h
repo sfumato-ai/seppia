@@ -16,6 +16,8 @@ inline constexpr int k_max_mix_queries = 4;
 inline constexpr int k_max_gates = 3;
 inline constexpr int k_gate_rank = 64;
 inline constexpr int k_head_hidden = 2304;
+inline constexpr int k_gemv_topk_max_k = 32;
+inline constexpr int k_gemv_topk_max_blocks = 512;
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
@@ -50,6 +52,18 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept;
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+constexpr int gemv_topk_blocks(int valid_rows) noexcept {
+    if (valid_rows <= 0) return 0;
+    const int tiles = (valid_rows + 63) / 64;
+    return tiles < k_gemv_topk_max_blocks ? tiles : k_gemv_topk_max_blocks;
+}
+
+bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept;
+
+void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int valid_rows, int top_k,
+               float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
+               const gpu::Paths& paths, Stream stream);
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 

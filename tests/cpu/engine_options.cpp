@@ -255,6 +255,11 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_THROWS((void)resolve_options(o_fp8, f3090), std::invalid_argument);
     }
     {
+        const Options opt_df = parse_args(
+            {"seppia", "model", "--drafter", "dflash2", "--drafter-path", "/tmp/dflash2"});
+        SEPPIA_TEST_CHECK(opt_df.overrides.drafter == draft::Kind::dflash2);
+        SEPPIA_TEST_CHECK(opt_df.drafter.weights_path == std::filesystem::path("/tmp/dflash2"));
+
         const Options opt_suf = parse_args(
             {"seppia", "model", "--drafter", "suffix", "--suffix-corpus", "/tmp/corpus.bin"});
         SEPPIA_TEST_CHECK(opt_suf.overrides.drafter == draft::Kind::suffix);
