@@ -52,7 +52,8 @@ Json error_body(int status, std::string_view message,
                 const std::optional<std::string>& param = std::nullopt);
 Json delta_json(const text::Delta& delta);
 Json chunk_json(std::string_view id, int64_t created, std::string_view model_id, Json delta,
-                const std::optional<std::string>& finish_reason, bool include_usage);
+                const std::optional<std::string>& finish_reason, bool include_usage,
+                std::optional<int> completion_tokens = std::nullopt);
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                       int prompt_tokens, int completion_tokens);
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,

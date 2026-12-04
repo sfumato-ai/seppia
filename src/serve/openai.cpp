@@ -421,7 +421,8 @@ Json delta_json(const text::Delta& d) {
 }
 
 Json chunk_json(std::string_view id, int64_t created, std::string_view model_id, Json delta,
-                const std::optional<std::string>& finish_reason, bool include_usage) {
+                const std::optional<std::string>& finish_reason, bool include_usage,
+                std::optional<int> completion_tokens) {
     Json c{{"id", id},
            {"object", "chat.completion.chunk"},
            {"created", created},
@@ -432,7 +433,10 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                               {"delta", std::move(delta)},
                               {"logprobs", nullptr},
                               {"finish_reason", finish_reason.has_value() ? Json(*finish_reason) : Json()}}})}};
-    if (include_usage) c["usage"] = nullptr;
+    if (include_usage) {
+        c["usage"] = nullptr;
+        if (completion_tokens.has_value()) c["x_completion_tokens"] = *completion_tokens;
+    }
     return c;
 }
 

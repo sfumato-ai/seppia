@@ -152,6 +152,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 .tool-card pre{margin-top:4px;overflow-x:auto;white-space:pre-wrap;font-size:11.5px;color:var(--text-muted)}
 .err-box{border-color:var(--accent);padding:8px 12px;font-family:var(--font-mono);font-size:12px;color:var(--accent-text)}
 .asst-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding-top:2px}
+.live-pill{display:inline-flex;align-items:center;height:20px;min-width:0;max-width:100%;padding:0 8px;border-radius:9999px;border-width:1px;background:var(--surface);font-size:11px;line-height:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .md{overflow-wrap:anywhere;font-size:15px;line-height:1.6}
 .md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}.md p{margin:0 0 12px}
@@ -724,8 +725,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   }
 
   function asstView(msg, idx, live) {
-    const spin = h('span', { cls: 'mono-num' + (live ? '' : ' hidden'), style: 'font-size:11px;color:var(--accent-text)' }, '░');
-    const liveLabel = h('span', { cls: 'mono-num faint' + (live ? '' : ' hidden'), style: 'font-size:11px' }, 'running');
+    const spin = h('span', { cls: 'mono-num' + (live ? '' : ' hidden'), style: 'flex:none;width:1ch;text-align:center;font-size:11px;color:var(--accent-text)' }, '░');
+    const liveLabel = h('span', { cls: 'mono-num faint live-pill' + (live ? '' : ' hidden') }, 'running');
     const thinkText = h('span', { cls: 'mono-num' }, msg.thinkLabel || ('Thought · ' + (msg.reasoning ? msg.reasoning.length + ' chars' : '')));
     const thinkSummary = h('summary', { html: ico('chev', 14, 'think-chev') }, thinkText);
     const thinkBody = h('div', { cls: 'think-body' }, msg.reasoning || '');
@@ -739,7 +740,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       h('button', { type: 'button', cls: 'act-btn', html: ico('copy') + '<span>Copy</span>', on: { click: (e) => copy(msg.content || '', e.currentTarget) } }),
       h('button', { type: 'button', cls: 'act-btn', html: ico('regen') + '<span>Regenerate</span>', on: { click: () => regen(idx) } })
     ));
-    const wrap = h('article', { cls: 'msg-asst' }, h('div', { cls: 'row', style: 'gap:8px' }, h('span', { cls: 'sf-label' }, 'seppia'), spin, liveLabel), think, content, tools, err, foot);
+    const wrap = h('article', { cls: 'msg-asst' }, h('div', { cls: 'row', style: 'gap:8px;min-height:20px' }, h('span', { cls: 'sf-label', style: 'flex:none' }, 'seppia'), spin, liveLabel), think, content, tools, err, foot);
     return { wrap, spin, liveLabel, think, thinkSummary, thinkText, thinkBody, content, tools, err, foot, stats };
   }
 
@@ -803,17 +804,32 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
     controller = new AbortController();
     setBusy(true);
-    let spinIdx = 0, tFirst = null, tThink0 = null, tThink1 = null, userToggled = false, chunks = 0, usage = null;
+    let spinIdx = 0, tFirst = null, tThink0 = null, tThink1 = null, userToggled = false, chunks = 0, liveTokens = 0, exactTokens = false, phase = 'running', usage = null;
     const spinTimer = setInterval(() => { ui.spin.textContent = RAMP[++spinIdx % RAMP.length]; }, 180);
     const t0 = performance.now(), tools = new Map();
     const fmtThink = (verb, a, b) => `${verb} · ${((b - a) / 1000).toFixed(1)} s · ${msg.reasoning.length} chars`;
+    const formatLive = (now) => {
+      if (tFirst == null) return `${phase} · ${((now - t0) / 1000).toFixed(1)} s`;
+      const ttftS = (tFirst - t0) / 1000;
+      const decodeS = (now - tFirst) / 1000;
+      const tps = decodeS >= 0.05 && liveTokens > 0 ? liveTokens / decodeS : 0;
+      return [
+        phase,
+        tps > 0 && tps.toFixed(1) + ' tok/s',
+        liveTokens > 0 && fmtTok(liveTokens) + ' tok',
+        'TTFT ' + ttftS.toFixed(2) + ' s',
+      ].filter(Boolean).join(' · ');
+    };
+    const renderLive = () => { ui.liveLabel.textContent = formatLive(performance.now()); };
+    renderLive();
+    const liveTimer = setInterval(renderLive, 100);
     ui.thinkSummary.addEventListener('click', () => { userToggled = true; });
 
     const commitReply = (aborted) => {
       const t1 = performance.now();
       const ttftS = tFirst != null ? (tFirst - t0) / 1000 : null;
       const decodeS = tFirst != null ? Math.max(0.001, (t1 - tFirst) / 1000) : 0;
-      const comp = !aborted && usage?.completion_tokens > 0 ? usage.completion_tokens : chunks;
+      const comp = !aborted && usage?.completion_tokens > 0 ? usage.completion_tokens : (liveTokens || chunks);
       msg.meta = { ttftS, tokPerSec: decodeS > 0 && comp > 0 ? comp / decodeS : 0, completionTokens: comp, promptTokens: !aborted ? (usage?.prompt_tokens || 0) : 0, aborted };
       s.messages.push(msg); s.updatedAt = Date.now(); saveSessions();
       ui.stats.textContent = turnMeta(msg.meta);
@@ -849,30 +865,42 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
             let obj; try { obj = JSON.parse(data); } catch (_) { continue; }
             if (obj.error?.message) throw new Error(obj.error.message);
             if (obj.usage) usage = obj.usage;
+            const reportedTokens = obj.x_completion_tokens ?? obj.usage?.completion_tokens;
+            if (typeof reportedTokens === 'number') {
+              liveTokens = Math.max(liveTokens, reportedTokens);
+              exactTokens = true;
+            }
             const d = obj.choices?.[0]?.delta;
             if (!d) continue;
             const now = performance.now();
+            const prevPhase = phase;
+            const hasDelta = Boolean(d.reasoning_content || d.content || (Array.isArray(d.tool_calls) && d.tool_calls.length));
+            if (hasDelta) {
+              tFirst ??= now;
+              chunks++;
+              if (!exactTokens) liveTokens = chunks;
+            }
             if (d.reasoning_content) {
-              tFirst ??= now; tThink0 ??= now; chunks++;
+              tThink0 ??= now;
+              phase = 'thinking';
               msg.reasoning += d.reasoning_content;
-              ui.liveLabel.textContent = 'thinking';
               ui.think.classList.remove('hidden');
               if (!userToggled && !msg.content) ui.think.open = true;
               ui.thinkBody.textContent = msg.reasoning;
               ui.thinkText.textContent = fmtThink('Thinking', tThink0, now);
             }
             if (d.content) {
-              tFirst ??= now; chunks++;
               if (tThink0 != null && tThink1 == null) {
                 tThink1 = now;
                 ui.thinkText.textContent = msg.thinkLabel = fmtThink('Thought', tThink0, tThink1);
                 if (!userToggled) ui.think.open = false;
               }
+              phase = 'streaming';
               msg.content += d.content;
-              ui.liveLabel.textContent = 'streaming';
               ui.content.innerHTML = md(msg.content);
             }
-            if (Array.isArray(d.tool_calls)) {
+            if (Array.isArray(d.tool_calls) && d.tool_calls.length) {
+              phase = 'streaming';
               for (const tc of d.tool_calls) {
                 const slot = tools.get(tc.index) || { id: '', type: 'function', function: { name: '', arguments: '' } };
                 if (tc.id) slot.id = tc.id;
@@ -884,6 +912,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
               ui.tools.classList.remove('hidden');
               renderTools(ui.tools, msg.tool_calls);
             }
+            if (phase !== prevPhase) renderLive();
             scrollBottom();
           }
         }
@@ -891,10 +920,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       if (msg.reasoning && !msg.thinkLabel) ui.thinkText.textContent = msg.thinkLabel = fmtThink('Thought', tThink0 || t0, tThink1 || performance.now());
       commitReply(false);
     } catch (e) {
-      if (e?.name === 'AbortError') (msg.content || msg.reasoning) ? commitReply(true) : ui.wrap.remove();
+      if (e?.name === 'AbortError') (msg.content || msg.reasoning || msg.tool_calls?.length) ? commitReply(true) : ui.wrap.remove();
       else { msg.error = formatError(e); ui.err.textContent = msg.error; ui.err.classList.remove('hidden'); ui.foot.classList.remove('hidden'); }
     } finally {
       clearInterval(spinTimer);
+      clearInterval(liveTimer);
       ui.spin.classList.add('hidden'); ui.liveLabel.classList.add('hidden');
       controller = null; setBusy(false); pollStats(); $('prompt-input').focus();
     }

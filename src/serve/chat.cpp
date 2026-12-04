@@ -311,7 +311,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                              for (const text::Delta& d : text::merge_deltas(deltas)) {
                                  transport.write(sse_frame(dump(chunk_json(
                                      ex.job->id, ex.created, model_id_, delta_json(d), std::nullopt,
-                                     ex.include_usage))));
+                                     ex.include_usage, ex.parser.num_tokens()))));
                              }
                          });
                 } catch (const ClientDisconnected&) {
@@ -326,7 +326,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                     } else {
                         transport.write(sse_frame(dump(chunk_json(
                             ex.job->id, ex.created, model_id_, Json::object(), ex.parser.finish_reason(),
-                            ex.include_usage))));
+                            ex.include_usage, ex.parser.num_tokens()))));
                         if (ex.include_usage) {
                             transport.write(sse_frame(dump(usage_chunk_json(
                                 ex.job->id, ex.created, model_id_,
