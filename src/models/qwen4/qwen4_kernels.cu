@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::models::qwen4::kernels_q4 {
 namespace {
@@ -899,6 +900,41 @@ __device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
     __sincosf(rem, &s, &c);
 }
 
+template <int k_n_threads>
+__device__ __forceinline__ void rmsnorm_neox_rope_head(
+    const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
+    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
+    const float inv_rms =
+        rsqrtf(block_reduce_sum_n<k_n_threads>(v * v, smem) / static_cast<float>(head_dim) + eps);
+    const float w = (tid < head_dim && norm_w != nullptr) ? norm_w[tid] : 1.0f;
+    const __nv_bfloat16 normed =
+        (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
+
+    if (!apply_rope || rotary_dim <= 0) {
+        if (tid < head_dim) dst[tid] = normed;
+        return;
+    }
+
+    if (tid < rotary_dim) s_rot[tid] = __bfloat162float(normed);
+    __syncthreads();
+
+    const int half_dim = rotary_dim >> 1;
+    if (tid < half_dim) {
+        float s = 0.0f;
+        float c = 0.0f;
+        rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
+        const float x0 = s_rot[tid];
+        const float x1 = s_rot[tid + half_dim];
+        dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
+        dst[tid + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+    } else if (tid >= rotary_dim && tid < head_dim) {
+        dst[tid] = normed;
+    }
+}
+
 __global__ void __launch_bounds__(k_threads)
 qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride,
                          const __nv_bfloat16* k_src, int k_row_stride,
@@ -945,34 +981,9 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
         norm_w = k_norm_w;
     }
 
-    const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
-    const float inv_rms =
-        rsqrtf(block_reduce_sum_n<k_threads>(v * v, smem) / static_cast<float>(head_dim) + eps);
-    const float w = (tid < head_dim && norm_w != nullptr) ? norm_w[tid] : 1.0f;
-    const __nv_bfloat16 normed =
-        (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
-
-    if (!apply_rope || rotary_dim <= 0) {
-        if (tid < head_dim) dst[tid] = normed;
-        return;
-    }
-
-    if (tid < rotary_dim) s_rot[tid] = __bfloat162float(normed);
-    __syncthreads();
-
-    const int half_dim = rotary_dim >> 1;
-    if (tid < half_dim) {
-        const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
-        float s = 0.0f;
-        float c = 0.0f;
-        rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
-        const float x0 = s_rot[tid];
-        const float x1 = s_rot[tid + half_dim];
-        dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
-        dst[tid + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
-    } else if (tid >= rotary_dim && tid < head_dim) {
-        dst[tid] = normed;
-    }
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
+                                      neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
 }
 
 constexpr int k_idx_threads = 128;
@@ -1008,34 +1019,9 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                static_cast<std::size_t>(slot) * head_dim;
     __nv_bfloat16* dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * head_dim;
 
-    const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
-    const float inv_rms =
-        rsqrtf(block_reduce_sum_n<k_idx_threads>(v * v, smem) / static_cast<float>(head_dim) + eps);
-    const float w = (tid < head_dim && q_norm_w != nullptr) ? q_norm_w[tid] : 1.0f;
-    const __nv_bfloat16 normed =
-        (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
-
-    if (rotary_dim <= 0) {
-        if (tid < head_dim) dst[tid] = normed;
-        return;
-    }
-
-    if (tid < rotary_dim) s_rot[tid] = __bfloat162float(normed);
-    __syncthreads();
-
-    const int half_dim = rotary_dim >> 1;
-    if (tid < half_dim) {
-        const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
-        float s = 0.0f;
-        float c = 0.0f;
-        rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
-        const float x0 = s_rot[tid];
-        const float x1 = s_rot[tid + half_dim];
-        dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
-        dst[tid + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
-    } else if (tid >= rotary_dim && tid < head_dim) {
-        dst[tid] = normed;
-    }
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
+                                          neg_2_log_theta_over_d, pos, true, smem, s_rot);
 }
 
 constexpr int k_gdn_prefill_tile_t = 32;
@@ -1326,66 +1312,70 @@ gdn_rms_norm_gated_sigmoid_generic_strided_kernel(const __nv_bfloat16* x,
     }
 }
 
+template <class SrcT>
 __global__ void __launch_bounds__(k_threads)
-scale_bf16_unpad_vec4_kernel(const __nv_bfloat16* __restrict__ src, int src_ld,
-                             __nv_bfloat16* __restrict__ dst, int dst_ld,
-                             const float* __restrict__ row_scales,
-                             const float* __restrict__ col_scales, int rows, int cols4) {
+scale_unpad_vec4_kernel(const SrcT* __restrict__ src, int src_ld, __nv_bfloat16* __restrict__ dst,
+                        int dst_ld, const float* __restrict__ row_scales,
+                        const float* __restrict__ col_scales, int rows, int cols4) {
     const int r = static_cast<int>(blockIdx.y);
     const int c4 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (r >= rows || c4 >= cols4) return;
     const int c = c4 << 2;
     const float rs = row_scales[r];
     const float4 cs = *reinterpret_cast<const float4*>(col_scales + c);
-    const float4 v = load_bf16x4_f32(src + static_cast<std::size_t>(r) * src_ld + c);
+    float4 v{};
+    if constexpr (std::is_same_v<SrcT, __nv_bfloat16>) {
+        v = load_bf16x4_f32(src + static_cast<std::size_t>(r) * src_ld + c);
+    } else {
+        const int4 iv =
+            *reinterpret_cast<const int4*>(src + static_cast<std::size_t>(r) * src_ld + c);
+        v = make_float4(static_cast<float>(iv.x), static_cast<float>(iv.y),
+                        static_cast<float>(iv.z), static_cast<float>(iv.w));
+    }
     store_bf16x4_f32(dst + static_cast<std::size_t>(r) * dst_ld + c,
                      make_float4(v.x * rs * cs.x, v.y * rs * cs.y, v.z * rs * cs.z,
                                  v.w * rs * cs.w));
 }
 
+template <class SrcT>
 __global__ void __launch_bounds__(k_threads)
-scale_bf16_unpad_kernel(const __nv_bfloat16* __restrict__ src, int src_ld,
-                        __nv_bfloat16* __restrict__ dst, int dst_ld,
-                        const float* __restrict__ row_scales,
-                        const float* __restrict__ col_scales, int rows, int cols) {
+scale_unpad_kernel(const SrcT* __restrict__ src, int src_ld, __nv_bfloat16* __restrict__ dst,
+                   int dst_ld, const float* __restrict__ row_scales,
+                   const float* __restrict__ col_scales, int rows, int cols) {
     const int r = static_cast<int>(blockIdx.y);
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (r >= rows || c >= cols) return;
-    const float v = __bfloat162float(src[static_cast<std::size_t>(r) * src_ld + c]);
+    const SrcT raw = src[static_cast<std::size_t>(r) * src_ld + c];
+    const float v =
+        std::is_same_v<SrcT, __nv_bfloat16> ? __bfloat162float(raw) : static_cast<float>(raw);
     dst[static_cast<std::size_t>(r) * dst_ld + c] =
         __float2bfloat16_rn(v * row_scales[r] * col_scales[c]);
 }
 
-__global__ void __launch_bounds__(k_threads)
-scale_i32_to_bf16_unpad_vec4_kernel(const int32_t* __restrict__ src, int src_ld,
-                                    __nv_bfloat16* __restrict__ dst, int dst_ld,
-                                    const float* __restrict__ row_scales,
-                                    const float* __restrict__ col_scales, int rows, int cols4) {
-    const int r = static_cast<int>(blockIdx.y);
-    const int c4 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    if (r >= rows || c4 >= cols4) return;
-    const int c = c4 << 2;
-    const float rs = row_scales[r];
-    const float4 cs = *reinterpret_cast<const float4*>(col_scales + c);
-    const int4 iv = *reinterpret_cast<const int4*>(src + static_cast<std::size_t>(r) * src_ld + c);
-    store_bf16x4_f32(dst + static_cast<std::size_t>(r) * dst_ld + c,
-                     make_float4(static_cast<float>(iv.x) * rs * cs.x,
-                                 static_cast<float>(iv.y) * rs * cs.y,
-                                 static_cast<float>(iv.z) * rs * cs.z,
-                                 static_cast<float>(iv.w) * rs * cs.w));
-}
-
-__global__ void __launch_bounds__(k_threads)
-scale_i32_to_bf16_unpad_kernel(const int32_t* __restrict__ src, int src_ld,
-                               __nv_bfloat16* __restrict__ dst, int dst_ld,
-                               const float* __restrict__ row_scales,
-                               const float* __restrict__ col_scales, int rows, int cols) {
-    const int r = static_cast<int>(blockIdx.y);
-    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    if (r >= rows || c >= cols) return;
-    const float v = static_cast<float>(src[static_cast<std::size_t>(r) * src_ld + c]);
-    dst[static_cast<std::size_t>(r) * dst_ld + c] =
-        __float2bfloat16_rn(v * row_scales[r] * col_scales[c]);
+template <class SrcT>
+void launch_scale_unpad(const SrcT* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
+                        const float* row_scales, const float* col_scales, int rows, int cols,
+                        const char* err, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr && row_scales != nullptr &&
+                     col_scales != nullptr && src_ld >= cols && dst_ld >= cols,
+                 err);
+    constexpr std::uintptr_t k_src_mask = std::is_same_v<SrcT, int32_t> ? 15u : 7u;
+    if ((cols & 3) == 0 && (src_ld & 3) == 0 && (dst_ld & 3) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(src) & k_src_mask) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(dst) & 7u) == 0u) && is_aligned_16(col_scales)) {
+        const int cols4 = cols >> 2;
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols4, k_threads)),
+                        static_cast<unsigned>(rows));
+        scale_unpad_vec4_kernel<SrcT><<<grid, k_threads, 0, stream>>>(
+            src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols4);
+    } else {
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols, k_threads)),
+                        static_cast<unsigned>(rows));
+        scale_unpad_kernel<SrcT><<<grid, k_threads, 0, stream>>>(src, src_ld, dst, dst_ld,
+                                                                 row_scales, col_scales, rows, cols);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace
@@ -1666,17 +1656,9 @@ imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict
     const int pair = idx - head * half_dim;
     const int32_t pos = mrope_thw[static_cast<std::size_t>(token) * 3 + (pair % 3)];
 
-    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-    constexpr float k_inv_two_pi = 0.15915494309189533577f;
-    constexpr float k_two_pi_hi = 6.28318500518798828125f;
-    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
-    const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    const float angle = static_cast<float>(pos) * inv_freq;
-    const float turns = rintf(angle * k_inv_two_pi);
-    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
     float s = 0.0f;
     float c = 0.0f;
-    __sincosf(rem, &s, &c);
+    rope_sincos_cody_waite(pair, pos, neg_2_log_theta_over_d, s, c);
 
     __nv_bfloat16* vec =
         (head < q_heads)
@@ -1960,48 +1942,15 @@ bool gdn_rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bf
 void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
                       const float* row_scales, const float* col_scales, int rows, int cols,
                       cudaStream_t stream) {
-    if (rows <= 0 || cols <= 0) return;
-    SEPPIA_CHECK(src != nullptr && dst != nullptr && row_scales != nullptr &&
-                     col_scales != nullptr && src_ld >= cols && dst_ld >= cols,
-                 "qwen4::scale_bf16_unpad: invalid arguments");
-    if ((cols & 3) == 0 && (src_ld & 3) == 0 && (dst_ld & 3) == 0 &&
-        ((reinterpret_cast<std::uintptr_t>(src) & 7u) == 0u) &&
-        ((reinterpret_cast<std::uintptr_t>(dst) & 7u) == 0u) && is_aligned_16(col_scales)) {
-        const int cols4 = cols >> 2;
-        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols4, k_threads)),
-                        static_cast<unsigned>(rows));
-        scale_bf16_unpad_vec4_kernel<<<grid, k_threads, 0, stream>>>(
-            src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols4);
-    } else {
-        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols, k_threads)),
-                        static_cast<unsigned>(rows));
-        scale_bf16_unpad_kernel<<<grid, k_threads, 0, stream>>>(src, src_ld, dst, dst_ld,
-                                                                row_scales, col_scales, rows, cols);
-    }
-    CUDA_CHECK(cudaGetLastError());
+    launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
+                       "qwen4::scale_bf16_unpad: invalid arguments", stream);
 }
 
 void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
                              const float* row_scales, const float* col_scales, int rows, int cols,
                              cudaStream_t stream) {
-    if (rows <= 0 || cols <= 0) return;
-    SEPPIA_CHECK(src != nullptr && dst != nullptr && row_scales != nullptr &&
-                     col_scales != nullptr && src_ld >= cols && dst_ld >= cols,
-                 "qwen4::scale_i32_to_bf16_unpad: invalid arguments");
-    if ((cols & 3) == 0 && (src_ld & 3) == 0 && (dst_ld & 3) == 0 && is_aligned_16(src) &&
-        ((reinterpret_cast<std::uintptr_t>(dst) & 7u) == 0u) && is_aligned_16(col_scales)) {
-        const int cols4 = cols >> 2;
-        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols4, k_threads)),
-                        static_cast<unsigned>(rows));
-        scale_i32_to_bf16_unpad_vec4_kernel<<<grid, k_threads, 0, stream>>>(
-            src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols4);
-    } else {
-        const dim3 grid(static_cast<unsigned>(math::ceil_div(cols, k_threads)),
-                        static_cast<unsigned>(rows));
-        scale_i32_to_bf16_unpad_kernel<<<grid, k_threads, 0, stream>>>(
-            src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols);
-    }
-    CUDA_CHECK(cudaGetLastError());
+    launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
+                       "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
 }
 
 }  // namespace seppia::models::qwen4::kernels_q4

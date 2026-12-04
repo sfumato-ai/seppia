@@ -6,6 +6,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
+#include "kernels/dense/weight_tile.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -37,24 +38,6 @@ __device__ __forceinline__ float warp_max(float v) {
         v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
     }
     return v;
-}
-
-template <seppia::kernels::l2::Evict E>
-__device__ __forceinline__ uint32_t ld_u32_stream(const void* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t r;
-    if constexpr (seppia::kernels::l2::k_hinted<E>) {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                     : "=r"(r)
-                     : "l"(ptr), "l"(pol));
-    } else {
-        asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(ptr));
-    }
-    return r;
-#else
-    (void)pol;
-    return __ldg(static_cast<const uint32_t*>(ptr));
-#endif
 }
 
 // 0x4300|q encodes exact bf16 (128+q) for q in [0..15]; subtracting 136 (0x4308) yields exact (q-8).
@@ -367,11 +350,6 @@ quantize_x_q8_1_dflash2_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
     if (lane == 0) q8_d[idx] = d;
 }
 
-__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
-    // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
-    return (u + 0x60606060u) ^ 0x80808080u;
-}
-
 template <int M, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
@@ -427,19 +405,10 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
             static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nchunks);
         for (int c = 0; c < nchunks; ++c) {
             const std::size_t global_blk = row_blk0 + static_cast<std::size_t>(c);
-            const uint8_t* ptr = w_data + global_blk * sizeof(seppia::kernels::BlockQ6_K);
-            // BlockQ6_K is 210B (2 mod 4); odd blocks step back 2B and stitch via __byte_perm.
-            const bool odd = (global_blk & 1u) != 0u;
-            const auto* base_u32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
-            const uint32_t u0 = ld_u32_stream<Evict>(base_u32 + lane, wpol);
-            uint32_t u1 = 0u;
-            if (lane < 20) {
-                u1 = ld_u32_stream<Evict>(base_u32 + 32 + lane, wpol);
-            } else if (lane == 20) {
-                u1 = odd ? ld_u32_stream<Evict>(base_u32 + 52, wpol)
-                         : static_cast<uint32_t>(
-                               seppia::kernels::l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
-            }
+            uint32_t u0 = 0u, u1 = 0u;
+            bool odd = false;
+            seppia::kernels::dense::load_q6k_raw_warp<Evict>(w_data, global_blk, wpol, lane, u0,
+                                                             u1, odd);
             const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
             const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
             const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
@@ -453,9 +422,9 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
             const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
             const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
             const int32_t q_lo =
-                static_cast<int32_t>(q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
+                static_cast<int32_t>(seppia::kernels::dense::q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
             const int32_t q_hi =
-                static_cast<int32_t>(q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
+                static_cast<int32_t>(seppia::kernels::dense::q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
             const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
             const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
             const float ds_lo =
@@ -559,11 +528,6 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
     const int lane = tid & 31;
     const int rg = lane >> 2;
     const int t = lane & 3;
-    const int half128 = lane >> 4;
-    const int odd_quad = (lane >> 3) & 1;
-    const int g = lane & 7;
-    const int sb_lo = half128 * 4 + odd_quad;
-    const int sb_hi = half128 * 4 + odd_quad + 2;
     const int nblocks = cols >> 5;
     const int nchunks = cols >> 8;
     const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
@@ -589,47 +553,14 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
                 const std::size_t global_blk =
                     static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks) +
                     static_cast<std::size_t>(c);
-                const uint8_t* ptr = w_data + global_blk * sizeof(seppia::kernels::BlockQ6_K);
-                // BlockQ6_K is 210B (2 mod 4); odd blocks step back 2B and stitch via __byte_perm.
-                const bool odd = (global_blk & 1u) != 0u;
-                odd_r[k] = odd;
-                const auto* base_u32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
-                u0_r[k] = ld_u32_stream<Evict>(base_u32 + lane, wpol);
-                uint32_t u1 = 0u;
-                if (lane < 20) {
-                    u1 = ld_u32_stream<Evict>(base_u32 + 32 + lane, wpol);
-                } else if (lane == 20) {
-                    u1 = odd ? ld_u32_stream<Evict>(base_u32 + 52, wpol)
-                             : static_cast<uint32_t>(
-                                   seppia::kernels::l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
-                }
-                u1_r[k] = u1;
+                seppia::kernels::dense::load_q6k_raw_warp<Evict>(
+                    w_data, global_blk, wpol, lane, u0_r[k], u1_r[k], odd_r[k]);
             }
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int r_local = warp * 4 + k;
-                const uint32_t u0 = u0_r[k];
-                const uint32_t u1 = u1_r[k];
-                const bool odd = odd_r[k];
-                const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
-                const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
-                const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
-                const uint32_t u1_lane20 = __shfl_sync(0xFFFFFFFFu, u1, 20);
-                const uint32_t vl =
-                    odd ? __byte_perm(u0, (lane == 31) ? u1_lane0 : u0_next, 0x5432u) : u0;
-                const uint32_t u1a = odd ? __byte_perm(u1, u1_next, 0x5432u) : u1;
-                const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
-                const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
-                const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
-                sm.q.w[r_local][sb_lo * 8 + g] = q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo);
-                sm.q.w[r_local][sb_hi * 8 + g] = q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi);
-                const uint32_t sc_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + ((lane & 15) >> 2));
-                if (lane < 16) {
-                    const float d = seppia::kernels::quant_f16_to_f32(
-                        static_cast<uint16_t>(odd ? (u1_lane20 >> 16) : (u1_lane20 & 0xFFFFu)));
-                    const int8_t sc = static_cast<int8_t>((sc_w >> (8 * (lane & 3))) & 0xFFu);
-                    sm.q.ds[r_local][lane] = d * static_cast<float>(sc);
-                }
+                seppia::kernels::dense::unpack_q6k_to_smem(u0_r[k], u1_r[k], odd_r[k], lane,
+                                                           sm.q.w[r_local], sm.q.ds[r_local]);
             }
             __syncthreads();
 

@@ -91,6 +91,56 @@ topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, in
 }
 
 
+template <int k_max_warps>
+__device__ __forceinline__ void block_prefix_sum2(int tid, int experts, int c, int tc, int* offs,
+                                                  int* tile0, int* warp_c, int* warp_t) {
+    const int nwarps = (experts + 31) >> 5;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (warp < nwarps) {
+        int sc = c;
+        int st = tc;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
+            const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
+            if (lane >= off) {
+                sc += oc;
+                st += ot;
+            }
+        }
+        if (lane == 31) {
+            warp_c[warp] = sc;
+            warp_t[warp] = st;
+        }
+        if (tid < experts) {
+            offs[tid] = sc - c;
+            tile0[tid] = st - tc;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int orig_c = lane < nwarps ? warp_c[lane] : 0;
+        const int orig_t = lane < nwarps ? warp_t[lane] : 0;
+        int sc = orig_c;
+        int st = orig_t;
+#pragma unroll
+        for (int off = 1; off < k_max_warps; off <<= 1) {
+            const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
+            const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
+            if (lane >= off) {
+                sc += oc;
+                st += ot;
+            }
+        }
+        if (lane < nwarps) {
+            warp_c[lane] = sc - orig_c;
+            warp_t[lane] = st - orig_t;
+        }
+    }
+    __syncthreads();
+}
+
 namespace cg = cooperative_groups;
 
 __global__ void __launch_bounds__(256)
@@ -125,8 +175,6 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
     cg::this_grid().sync();
 
     if (b == 0) {
-        const int nwarps = (experts + 31) >> 5;
-        const int lane = tid & 31;
         const int warp = tid >> 5;
         int running = 0;
         if (tid < experts) {
@@ -136,52 +184,10 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
                 running += c;
             }
             sh_counts[tid] = running;
+            if (w.counts != nullptr) w.counts[tid] = running;
         }
-        if (warp < nwarps) {
-            const int c = tid < experts ? running : 0;
-            const int tc = (c + tr - 1) / tr;
-            int sc = c;
-            int st = tc;
-#pragma unroll
-            for (int off = 1; off < 32; off <<= 1) {
-                const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
-                const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
-                if (lane >= off) {
-                    sc += oc;
-                    st += ot;
-                }
-            }
-            if (lane == 31) {
-                warp_c[warp] = sc;
-                warp_t[warp] = st;
-            }
-            if (tid < experts) {
-                offs[tid] = sc - c;
-                tile0[tid] = st - tc;
-                if (w.counts != nullptr) w.counts[tid] = c;
-            }
-        }
-        __syncthreads();
-        if (warp == 0) {
-            const int orig_c = lane < nwarps ? warp_c[lane] : 0;
-            const int orig_t = lane < nwarps ? warp_t[lane] : 0;
-            int sc = orig_c;
-            int st = orig_t;
-#pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
-                const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
-                const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
-                if (lane >= off) {
-                    sc += oc;
-                    st += ot;
-                }
-            }
-            if (lane < nwarps) {
-                warp_c[lane] = sc - orig_c;
-                warp_t[lane] = st - orig_t;
-            }
-        }
-        __syncthreads();
+        const int c = tid < experts ? running : 0;
+        block_prefix_sum2<8>(tid, experts, c, (c + tr - 1) / tr, offs, tile0, warp_c, warp_t);
         if (tid < experts) {
             const int o = offs[tid] + warp_c[warp];
             const int t0 = tile0[tid] + warp_t[warp];
@@ -213,7 +219,7 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
     }
 }
 
-int max_coop_route_ctas(int experts) {
+int max_coop_route_ctas() {
     static const int max_ctas = []() {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return 0;
@@ -232,7 +238,6 @@ int max_coop_route_ctas(int experts) {
         }
         return bpsm * sms;
     }();
-    (void)experts;
     return max_ctas;
 }
 
@@ -273,55 +278,11 @@ route_smem_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
     }
     __syncthreads();
 
-    const int nwarps = (experts + 31) >> 5;
-    const int lane = tid & 31;
     const int warp = tid >> 5;
-    if (warp < nwarps) {
-        const int c = tid < experts ? sh_counts[tid] : 0;
-        const int tc = (c + tr - 1) / tr;
-        int sc = c;
-        int st = tc;
-#pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
-            const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
-            if (lane >= off) {
-                sc += oc;
-                st += ot;
-            }
-        }
-        if (lane == 31) {
-            warp_c[warp] = sc;
-            warp_t[warp] = st;
-        }
-        if (tid < experts) {
-            offs[tid] = sc - c;
-            tile0[tid] = st - tc;
-            if (w.counts != nullptr) w.counts[tid] = c;
-        }
-    }
-    __syncthreads();
-
-    if (warp == 0) {
-        const int orig_c = lane < nwarps ? warp_c[lane] : 0;
-        const int orig_t = lane < nwarps ? warp_t[lane] : 0;
-        int sc = orig_c;
-        int st = orig_t;
-#pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const int oc = __shfl_up_sync(0xFFFFFFFFu, sc, off);
-            const int ot = __shfl_up_sync(0xFFFFFFFFu, st, off);
-            if (lane >= off) {
-                sc += oc;
-                st += ot;
-            }
-        }
-        if (lane < nwarps) {
-            warp_c[lane] = sc - orig_c;
-            warp_t[lane] = st - orig_t;
-        }
-    }
-    __syncthreads();
+    const int c_exp = tid < experts ? sh_counts[tid] : 0;
+    if (tid < experts && w.counts != nullptr) w.counts[tid] = c_exp;
+    block_prefix_sum2<32>(tid, experts, c_exp, (c_exp + tr - 1) / tr, offs, tile0, warp_c,
+                          warp_t);
 
     if (tid < experts) {
         const int o = offs[tid] + warp_c[warp];
@@ -556,7 +517,7 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream)
         const bool aligned_u4 = (reinterpret_cast<std::uintptr_t>(idx) & 15u) == 0u;
         const int total_pairs = tokens * s.top_k;
         if (s.top_k == k_topk && aligned_u4 && s.experts <= 256 && total_pairs >= 16 * s.experts) {
-            const int max_c = max_coop_route_ctas(s.experts);
+            const int max_c = max_coop_route_ctas();
             int g_n = 0;
             if (total_pairs >= 32 * s.experts && max_c >= 32) g_n = 32;
             else if (max_c >= 16) g_n = 16;

@@ -626,6 +626,11 @@ inline constexpr bool k_dp4a_needs_sum =
 
 namespace detail {
 
+__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
+    // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
+    return (u + 0x60606060u) ^ 0x80808080u;
+}
+
 template <l2::Evict E>
 __device__ __forceinline__ uint32_t ld_u32_stream(const void* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -723,6 +728,24 @@ __device__ __forceinline__ void quantize_x32_warp(const __nv_bfloat16* x_ptr, in
         (void)dst_s;
     }
     if (lane == 0) dst_d = d;
+}
+
+template <l2::Evict Evict>
+__device__ __forceinline__ void load_q6k_raw_warp(const uint8_t* w_data, std::size_t global_blk,
+                                                  uint64_t wpol, int lane, uint32_t& u0,
+                                                  uint32_t& u1, bool& odd) {
+    const uint8_t* ptr = w_data + global_blk * sizeof(BlockQ6_K);
+    // BlockQ6_K is 210B (2 mod 4); odd blocks step back 2B and stitch via __byte_perm.
+    odd = (global_blk & 1u) != 0u;
+    const auto* base_u32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
+    u0 = detail::ld_u32_stream<Evict>(base_u32 + lane, wpol);
+    u1 = 0u;
+    if (lane < 20) {
+        u1 = detail::ld_u32_stream<Evict>(base_u32 + 32 + lane, wpol);
+    } else if (lane == 20) {
+        u1 = odd ? detail::ld_u32_stream<Evict>(base_u32 + 52, wpol)
+                 : static_cast<uint32_t>(l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
+    }
 }
 
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
@@ -837,18 +860,10 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
             }
         }
     } else if constexpr (Fmt == F::q6_k) {
-        const uint8_t* ptr = static_cast<const uint8_t*>(w.data) + global_blk * sizeof(BlockQ6_K);
-        // BlockQ6_K is 210 bytes (2 mod 4); odd blocks align back 2B inside the prior block and stitch via __byte_perm.
-        const bool odd = (global_blk & 1u) != 0u;
-        const auto* base_u32 = reinterpret_cast<const uint32_t*>(odd ? (ptr - 2) : ptr);
-        const uint32_t u0 = detail::ld_u32_stream<Evict>(base_u32 + lane, wpol);
-        uint32_t u1 = 0u;
-        if (lane < 20) {
-            u1 = detail::ld_u32_stream<Evict>(base_u32 + 32 + lane, wpol);
-        } else if (lane == 20) {
-            u1 = odd ? detail::ld_u32_stream<Evict>(base_u32 + 52, wpol)
-                     : static_cast<uint32_t>(l2::ld_u16_hinted<Evict>(ptr + 208, wpol));
-        }
+        uint32_t u0 = 0u, u1 = 0u;
+        bool odd = false;
+        load_q6k_raw_warp<Evict>(static_cast<const uint8_t*>(w.data), global_blk, wpol, lane, u0,
+                                 u1, odd);
         const uint32_t u0_next = __shfl_down_sync(0xFFFFFFFFu, u0, 1);
         const uint32_t u1_lane0 = __shfl_sync(0xFFFFFFFFu, u1, 0);
         const uint32_t u1_next = __shfl_down_sync(0xFFFFFFFFu, u1, 1);
@@ -864,11 +879,8 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
         const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
         const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
-        const uint32_t u_lo = (vl & 0x0F0F0F0Fu) | hi2_lo;
-        const uint32_t u_hi = ((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi;
-        // Branchless 4-way (u - 32) for bytes in [0..63]: adding 0x60 never carries across bytes, XOR 0x80 sign-extends.
-        const int32_t q_lo = static_cast<int32_t>((u_lo + 0x60606060u) ^ 0x80808080u);
-        const int32_t q_hi = static_cast<int32_t>((u_hi + 0x60606060u) ^ 0x80808080u);
+        const int32_t q_lo = static_cast<int32_t>(detail::q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
+        const int32_t q_hi = static_cast<int32_t>(detail::q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
         const int sc_lo_idx = half128 * 8 + is + 2 * odd_quad;
         const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
         const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
@@ -947,14 +959,9 @@ __device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int p
     }
 }
 
-namespace detail {
-
 __device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
-    // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
-    return (u + 0x60606060u) ^ 0x80808080u;
+    return detail::q6_sub32_u32(u);
 }
-
-}  // namespace detail
 
 __device__ __forceinline__ void unpack_q5k_to_smem(uint32_t hdr, uint32_t vl, int lane,
                                                    uint32_t* sm_w_row, float2* sm_ds_row) {

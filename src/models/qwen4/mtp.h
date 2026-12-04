@@ -16,7 +16,6 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
-#include <variant>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -124,6 +123,7 @@ class MtpDrafter final : public draft::Drafter {
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
 
   private:
+    int hc_dim() const noexcept;
     void ensure_allocated(int ctx_tokens);
     void ensure_stochastic_logits();
     void allocate_fixed_buffers();
@@ -146,6 +146,10 @@ class MtpDrafter final : public draft::Drafter {
                          const __nv_bfloat16* host_emb_dev, nn::Tensor<const __nv_bfloat16> hc_in,
                          const int64_t* pos_dev, int draft_vocab, bool stochastic,
                          float temperature, kernels::head::SamplerRng& rng) const;
+    int32_t run_d1_step(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_cell0,
+                        int chain_cell0, int steps, nn::Tensor<const __nv_bfloat16> first_hc_in,
+                        const __nv_bfloat16* kv_hc_rows, MtpGraphMode mode, const void* taps_key,
+                        Stream stream);
     void emit_greedy_chain(nn::Ctx& c, int start_step, int end_step,
                            nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab) const;
     draft::Proposal run_chain(int32_t anchor_token, int cell0,
