@@ -141,7 +141,7 @@ Runs below were measured on idle local RTX 4090 `sm_89` and RTX 3090 `sm_86` 300
 | Native MTP (`--drafter mtp`, zero download) | 20.9 GiB | 14.6 s | 251.9 tok/s (2.18) | 254.0 tok/s (2.26) | 329.5 tok/s (2.91) | 308.9 tok/s (2.70) |
 | `DFlash2` (`--drafter dflash2`) | 20.5 GiB | 12.8 s | **276.4 tok/s** (2.92) | **374.9 tok/s** (4.02) | **568.7 tok/s** (6.27) | **547.5 tok/s** (5.95) |
 
-At `--ctx 1048576` with QSA sparse prefill and `seal2`, RTX 4090 boots in 7.8 s at `22.0 GiB` VRAM, or `23.0 GiB` with `DFlash2`. It passes `2/2` needle recall at 1,009,499 tokens at 25% depth and 1,009,494 tokens at 75% depth, decoding at `97.5–100.9 tok/s` at full 1M depth. Tensor-Core chunked GDN, INT8 MoE, and FP8 dense prefill reach `7,702 tok/s` on 2.3K-token prompts and cut HumanEval median TTFT from `57.8 ms` to `34.2 ms` (`1.69x` faster).
+At `--ctx 1048576` with QSA sparse prefill and `seal2`, RTX 4090 boots in 7.8 s at `22.0 GiB` VRAM, or `23.0 GiB` with `DFlash2`. It passes `2/2` needle recall at 1,009,499 tokens at 25% depth and 1,009,494 tokens at 75% depth, decoding at `97.5–100.9 tok/s` at full 1M depth. Tensor-Core FlashAttention-2 GQA, QSA indexer, chunked GDN, INT8 MoE, and FP8 dense prefill reach `10,525 tok/s` on 2.3K-token prompts (`2.12x` faster), cutting short-prompt TTFT to `22.3 ms`, HumanEval median TTFT to `31.4 ms`, and 24-turn agent follow-up TTFT from `182.3 ms` to `97.3 ms`.
 
 #### RTX 3090 (24 GiB, 300 W)
 
