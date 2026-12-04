@@ -40,7 +40,7 @@ Native Linux and Windows builds target RTX 3090 `sm_86`, RTX 4090 `sm_89`, and B
 </p>
 
 <p align="center">
-  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B + DFlash2 + 1M native context + CUDA W4A8 Vision all loaded in 23.0 GiB VRAM (1,596 tokens in 3.47 s, 470.0 tok/s live interactive chat; up to 700.3 tok/s greedy HumanEval). <a href="docs/assets/seppia-demo-qwen4-1m-470tps.mp4">Full 60 FPS MP4</a>.</sub>
+  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B + DFlash2 + 1M native context + CUDA W4A8 Vision all loaded in 23.0 GiB VRAM (1,596 tokens in 3.47 s, 470.0 tok/s live interactive chat; up to 809.7 tok/s greedy HumanEval and 820.3 tok/s math). <a href="docs/assets/seppia-demo-qwen4-1m-470tps.mp4">Full 60 FPS MP4</a>.</sub>
 </p>
 
 ---
@@ -137,23 +137,23 @@ Runs below were measured on idle local RTX 4090 `sm_89` and RTX 3090 `sm_86` 300
 
 | Mode | KV Cache | VRAM | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | `seal2` | 19.5 GiB | — | — | 222.4 tok/s | — |
-| Native MTP (`--drafter mtp`, zero download) | `seal2` | 20.8 GiB | — | — | 378.9 tok/s (2.48) | — |
-| Hybrid MTP (`--drafter hybrid`, zero download) | `seal2` | 20.8 GiB | — | — | 556.8 tok/s (3.88) | — |
-| `DFlash2` (`--drafter dflash2`) | `seal2` (2-bit, 1M-ready) | 21.3 GiB | 296.3 tok/s (2.63) | **478.2 tok/s** (4.30) | 672.6 tok/s (6.11) | **704.1 tok/s** (6.29) |
-| **`DFlash2` (`--drafter dflash2`)** | **`bf16` (16-bit lossless)** | 21.9 GiB | **309.3 tok/s** (2.75) | 459.1 tok/s (4.11) | **700.3 tok/s** (6.32) | 690.7 tok/s (6.17) |
+| Plain (`--drafter none`) | `seal2` | 19.5 GiB | — | — | 226.8 tok/s | — |
+| Native MTP (`--drafter mtp`, zero download) | `seal2` | 20.8 GiB | — | — | 387.9 tok/s (2.49) | — |
+| Hybrid MTP (`--drafter hybrid`, zero download) | `seal2` | 20.8 GiB | — | — | 591.9 tok/s (3.93) | — |
+| `DFlash2` (`--drafter dflash2`) | `seal2` (2-bit, 1M-ready) | 21.1 GiB | 363.1 tok/s (2.68) | **549.6 tok/s** (4.20) | 798.0 tok/s (6.17) | **820.3 tok/s** (6.23) |
+| **`DFlash2` (`--drafter dflash2`)** | **`bf16` (16-bit lossless)** | 21.6 GiB | **366.5 tok/s** (2.70) | 526.7 tok/s (4.01) | **809.7 tok/s** (6.22) | 805.7 tok/s (6.10) |
 
-Warm boot takes `3.1 s` on RTX 4090. Individual HumanEval prompts peak at `851.1 tok/s` (`bf16`) and `849.6 tok/s` (`seal2`), with median HumanEval TTFT at `30.0 ms` and short-prompt TTFT at `21.1–23.6 ms`. At `--ctx 1048576` with `kv=seal2`, RTX 4090 fits `DFlash2` in `23.0 GiB` VRAM and passes `2/2` needle recall at 1,009,499 tokens (25% depth) and 1,009,494 tokens (75% depth), decoding at `97.5–100.9 tok/s` at 1M depth.
+Warm boot takes `3.1 s` on RTX 4090. Individual HumanEval prompts peak at `993.8 tok/s` (`bf16`) and `995.3 tok/s` (`seal2`), with median HumanEval TTFT at `30.1 ms` and short-prompt TTFT at `21.1–23.5 ms`. At `--ctx 1048576` with `kv=seal2`, RTX 4090 fits `DFlash2` in `23.0 GiB` VRAM and passes `2/2` needle recall at 1,009,499 tokens (25% depth) and 1,009,494 tokens (75% depth), decoding at `97.5–100.9 tok/s` at 1M depth.
 
 #### RTX 3090 (24 GiB, 300 W)
 
 | Mode | KV Cache | VRAM | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | `seal2` | 19.5 GiB | — | — | 148.9 tok/s | — |
-| Native MTP (`--drafter mtp`, zero download) | `seal2` | 21.1 GiB | — | — | 217.7 tok/s (2.51) | — |
-| Hybrid MTP (`--drafter hybrid`, zero download) | `seal2` | 21.1 GiB | — | — | 326.6 tok/s (3.90) | — |
-| `DFlash2` (`--drafter dflash2`) | `seal2` (2-bit, 1M-ready) | 21.2 GiB | 190.5 tok/s (2.68) | **298.0 tok/s** (4.30) | 402.9 tok/s (5.91) | 416.0 tok/s (6.03) |
-| **`DFlash2` (`--drafter dflash2`)** | **`bf16` (16-bit lossless)** | 21.5 GiB | **191.4 tok/s** (2.71) | 277.5 tok/s (4.00) | **416.2 tok/s** (5.98) | **430.6 tok/s** (6.25) |
+| Plain (`--drafter none`) | `seal2` | 19.5 GiB | — | — | 153.4 tok/s | — |
+| Native MTP (`--drafter mtp`, zero download) | `seal2` | 21.1 GiB | — | — | 229.0 tok/s (2.51) | — |
+| Hybrid MTP (`--drafter hybrid`, zero download) | `seal2` | 21.1 GiB | — | — | 345.0 tok/s (3.78) | — |
+| `DFlash2` (`--drafter dflash2`) | `seal2` (2-bit, 1M-ready) | 21.0 GiB | 229.1 tok/s (2.61) | 342.0 tok/s (4.06) | 513.8 tok/s (6.03) | **516.0 tok/s** (6.11) |
+| **`DFlash2` (`--drafter dflash2`)** | **`bf16` (16-bit lossless)** | 21.2 GiB | **239.6 tok/s** (2.69) | **360.5 tok/s** (4.18) | **514.2 tok/s** (5.94) | 499.7 tok/s (5.82) |
 
 Warm boot takes `4.7 s` on RTX 3090. At `--ctx 1048576`, RTX 3090 holds 1M context in `22.4 GiB` VRAM.
 
