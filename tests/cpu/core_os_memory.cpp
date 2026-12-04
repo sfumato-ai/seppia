@@ -244,6 +244,16 @@ void test_mapped_file_direct_and_cached() {
     mf.read_cached(1024, cached_buf.data(), cached_buf.size());
     SEPPIA_TEST_CHECK(std::memcmp(cached_buf.data(), payload.data() + 1024, cached_buf.size()) ==
                       0);
+#ifdef __linux__
+    if (os::host_mem_info().effective_available_bytes() > (std::size_t{8} << 30) + k_size) {
+        SEPPIA_TEST_CHECK(mf.prefers_cached_read_cold());
+    }
+    {
+        test::ScopedEnv low_ram("SEPPIA_HOST_RAM_MB", "10");
+        os::MappedFile mf_low(p);
+        SEPPIA_TEST_CHECK(!mf_low.prefers_cached_read_cold());
+    }
+#endif
     SEPPIA_TEST_THROWS(mf.read_direct(k_size, cached_buf.data(), 4096), std::out_of_range);
     SEPPIA_TEST_THROWS(mf.read_cached(k_size - 10, cached_buf.data(), 20), std::out_of_range);
 

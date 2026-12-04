@@ -62,7 +62,7 @@ class Uploader {
     static constexpr std::size_t k_direct_align_bytes = 4096;
     static constexpr std::size_t k_coalesce_gap_bytes = std::size_t{64} << 10;
     static constexpr std::size_t k_host_bounce_bytes = std::size_t{16} << 20;
-    static constexpr int k_reader_threads = 4;
+    static constexpr int k_reader_threads = 8;
 
     explicit Uploader(std::size_t bounce_bytes = k_bounce_bytes,
                       int reader_threads = k_reader_threads);
@@ -82,6 +82,11 @@ class Uploader {
   private:
     enum class JobKind : uint8_t { copy_warm, read_direct, read_cached };
 
+    struct FilePlan {
+        JobKind kind = JobKind::copy_warm;
+        std::size_t align = 0;
+    };
+
     struct Job {
         JobKind kind = JobKind::copy_warm;
         std::byte* dst = nullptr;
@@ -92,15 +97,17 @@ class Uploader {
         std::size_t align = 64;
     };
 
+    static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off,
+                              std::size_t bytes) noexcept;
     bool ensure_gpu();
     std::byte* ensure_host_bounce();
     std::byte* acquire_slot();
     void submit_slot(Stream stream);
     void record_or_sync_slot(Stream stream) noexcept;
     std::size_t fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
-                               std::size_t span_bytes, std::size_t align);
+                               std::size_t span_bytes, FilePlan plan);
     void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
-                         std::size_t bytes, std::size_t align);
+                         std::size_t bytes, FilePlan plan);
     void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
     void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off,
                     std::size_t bytes, std::size_t align);

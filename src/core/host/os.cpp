@@ -350,6 +350,12 @@ struct MappedFile::DirectState {
     bool warm_cached = false;
 #else
     int direct_fd = -1;
+#ifdef __linux__
+    std::once_flag cached_open_once;
+    int cached_fd = -1;
+    std::once_flag cache_fit_once;
+    bool cold_use_cached = false;
+#endif
 #endif
     ~DirectState() noexcept {
 #ifdef _WIN32
@@ -361,6 +367,9 @@ struct MappedFile::DirectState {
         }
 #else
         if (direct_fd >= 0) ::close(direct_fd);
+#ifdef __linux__
+        if (cached_fd >= 0) ::close(cached_fd);
+#endif
 #endif
     }
 };
@@ -734,6 +743,26 @@ bool MappedFile::prefers_cached_read() const noexcept {
 #endif
 }
 
+bool MappedFile::prefers_cached_read_cold() const noexcept {
+#ifdef __linux__
+    if (!direct_ || size_ == 0 || path_.empty()) return false;
+    std::call_once(direct_->cache_fit_once, [&] {
+        const HostMemInfo mem = host_mem_info();
+        if (mem.total_bytes == 0) {
+            direct_->cold_use_cached = false;
+            return;
+        }
+        const std::size_t headroom =
+            std::clamp(mem.total_bytes / 8, std::size_t{2} << 30, std::size_t{8} << 30);
+        const std::size_t avail = mem.effective_available_bytes();
+        direct_->cold_use_cached = avail > headroom && size_ <= (avail - headroom);
+    });
+    return direct_->cold_use_cached;
+#else
+    return false;
+#endif
+}
+
 void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t bytes) const {
     if (bytes == 0) return;
     if (!dst) throw std::invalid_argument("MappedFile::read_cached: null dst");
@@ -752,6 +781,38 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
         if (h && h != INVALID_HANDLE_VALUE) {
             (void)read_overlapped(h, path_.string(), "SEQUENTIAL_SCAN", offset_bytes, dst, bytes,
                                   bytes, 0, nullptr);
+            return;
+        }
+    }
+#elif defined(__linux__)
+    if (direct_ && !path_.empty()) {
+        std::call_once(direct_->cached_open_once, [&] {
+            const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+                direct_->cached_fd = fd;
+            }
+        });
+        const int fd = direct_->cached_fd;
+        if (fd >= 0) {
+            auto* out = static_cast<std::byte*>(dst);
+            std::size_t rem = bytes;
+            std::size_t off = offset_bytes;
+            while (rem > 0) {
+                const std::size_t want = std::min<std::size_t>(rem, std::size_t{1} << 30);
+                const ssize_t got = ::pread(fd, out, want, static_cast<off_t>(off));
+                if (got < 0) {
+                    if (errno == EINTR) continue;
+                    throw std::runtime_error(path_.string() + ": pread cached failed: " +
+                                             std::strerror(errno));
+                }
+                if (got == 0) {
+                    throw std::runtime_error(path_.string() + ": unexpected EOF in read_cached");
+                }
+                out += got;
+                off += static_cast<std::size_t>(got);
+                rem -= static_cast<std::size_t>(got);
+            }
             return;
         }
     }
