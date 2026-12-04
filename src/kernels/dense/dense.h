@@ -53,6 +53,9 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept;
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
+void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
+               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
 constexpr int gemv_topk_blocks(int valid_rows) noexcept {
     if (valid_rows <= 0) return 0;
     const int tiles = (valid_rows + 63) / 64;

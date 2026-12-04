@@ -27,9 +27,42 @@ weights::Storage storage_of(weights::DenseFormat fmt) {
     switch (fmt) {
         case weights::DenseFormat::q8_0: return weights::Storage::q8_0;
         case weights::DenseFormat::q4_k: return weights::Storage::q4_k;
+        case weights::DenseFormat::q5_k: return weights::Storage::q5_k;
         case weights::DenseFormat::q6_k: return weights::Storage::q6_k;
+        case weights::DenseFormat::iq4_xs: return weights::Storage::iq4_xs;
         default: SEPPIA_TEST_CHECK(false); return weights::Storage::f32;
     }
+}
+
+bool is_dp4a_gguf(weights::DenseFormat fmt, int cols) {
+    using F = weights::DenseFormat;
+    return (cols % 256 == 0) &&
+           (fmt == F::q8_0 || fmt == F::q4_k || fmt == F::q5_k || fmt == F::q6_k ||
+            fmt == F::iq4_xs);
+}
+
+bool check_dp4a_parity(const char* what, const std::vector<float>& got,
+                       const std::vector<double>& ref) {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    double max_abs = 0.0;
+    bool finite_ok = true;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i])) finite_ok = false;
+        const double d = std::fabs(static_cast<double>(got[i]) - ref[i]);
+        err2 += d * d;
+        ref2 += ref[i] * ref[i];
+        if (d > max_abs) max_abs = d;
+    }
+    const double rms_ref = got.empty() ? 0.0 : std::sqrt(ref2 / static_cast<double>(got.size()));
+    const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+    const double max_tol = 0.05 * rms_ref + 1e-3;
+    const double rel_bar = got.size() < 16 ? 2.5e-2 : 1e-2;
+    const bool ok = finite_ok && (rel_l2 < rel_bar) && (max_abs <= max_tol);
+    std::printf("%s %s: n=%zu rel_l2=%.5f max_abs=%.5f (tol=%.5f rms=%.5f)\n",
+                ok ? "PASS" : "FAIL", what, got.size(), rel_l2, max_abs, max_tol, rms_ref);
+    return ok;
 }
 
 struct DenseMat {
@@ -181,6 +214,25 @@ DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt, doub
                     for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
                     std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
                 }
+            } else if (fmt == weights::DenseFormat::q5_k) {
+                for (int b = 0; b < cols / 256; ++b) {
+                    kq::BlockQ5_K blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 12.0 * rng.uniform(0.5, 1.5)));
+                    blk.dmin = f32_to_f16(static_cast<float>(sd / 16.0 * rng.uniform(0.2, 1.0)));
+                    for (uint8_t& sc : blk.scales) sc = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& q : blk.qh) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
+            } else if (fmt == weights::DenseFormat::iq4_xs) {
+                for (int b = 0; b < cols / 256; ++b) {
+                    kq::BlockIQ4_XS blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 64.0 * rng.uniform(0.5, 1.5)));
+                    blk.scales_h = static_cast<uint16_t>(rng.next() & 0xFFFFu);
+                    for (uint8_t& sl : blk.scales_l) sl = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
             } else {
                 for (int b = 0; b < cols / 256; ++b) {
                     kq::BlockQ6_K blk{};
@@ -230,6 +282,7 @@ bool test_proj(const GpuContext& ctx, Rng& rng, int m, weights::DenseFormat fmt,
     std::snprintf(what, sizeof(what), "proj M=%d %.*s %s%s", m,
                   static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data(),
                   full ? "full" : "sliding", zeros ? "" : " nozeros");
+    if (is_dp4a_gguf(fmt, k_h)) return check_dp4a_parity(what, got, ref);
     return OracleCheck{what, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
 }
 
@@ -262,6 +315,7 @@ bool test_proj_row_map(const GpuContext& ctx, Rng& rng, int m, weights::DenseFor
     char what[64];
     std::snprintf(what, sizeof(what), "proj row_map M=%d %.*s", m,
                   static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data());
+    if (is_dp4a_gguf(fmt, k_h)) return check_dp4a_parity(what, got, ref);
     return OracleCheck{what, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
 }
 
@@ -282,9 +336,36 @@ bool test_gemv(const GpuContext& ctx, Rng& rng, int m, int rows, int k, weights:
             rnd[static_cast<std::size_t>(i) * rows + r] = rbf(v);
         }
     }
-    char what[64];
-    std::snprintf(what, sizeof(what), "gemv M=%d k=%d %.*s", m, k,
+    char what[80];
+    std::snprintf(what, sizeof(what), "gemv M=%d [%d,%d] %.*s", m, rows, k,
                   static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data());
+    if (is_dp4a_gguf(fmt, k)) return check_dp4a_parity(what, got, ref);
+    return OracleCheck{what, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
+}
+
+bool test_gemv_bf16(const GpuContext& ctx, Rng& rng, int m, int rows, int k,
+                    weights::DenseFormat fmt) {
+    const DenseMat w = make_dense(rng, rows, k, fmt, 0.04);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<uint16_t> out_bf16(static_cast<std::size_t>(m) * rows);
+
+    dense::gemv_bf16(dx.get(), m, k, w.desc(), out_bf16.get(), ctx.facts, ctx.paths,
+                     ctx.stream.get());
+    ctx.sync();
+    const auto got = bf16_download(out_bf16);
+    std::vector<double> ref(got.size()), rnd(got.size());
+    for (int i = 0; i < m; ++i) {
+        for (int r = 0; r < rows; ++r) {
+            const double v = w.dot(r, &x[static_cast<std::size_t>(i) * k]);
+            ref[static_cast<std::size_t>(i) * rows + r] = v;
+            rnd[static_cast<std::size_t>(i) * rows + r] = rbf(v);
+        }
+    }
+    char what[80];
+    std::snprintf(what, sizeof(what), "gemv_bf16 M=%d [%d,%d] %.*s", m, rows, k,
+                  static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data());
+    if (is_dp4a_gguf(fmt, k)) return check_dp4a_parity(what, got, ref);
     return OracleCheck{what, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
 }
 
@@ -722,6 +803,83 @@ bool test_router_non_coop(const GpuContext& ctx, Rng& rng, int m, bool ties) {
     return OracleCheck{"router weights", 1e-5, 1e-6, 1.0}(gw, rw) && ok;
 }
 
+bool test_router_softmax(const GpuContext& ctx, Rng& rng, int m, int hidden, int experts, int top_k,
+                         bool ties) {
+    std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * hidden, 0.5);
+    std::vector<float> w = randn_bf16(rng, static_cast<std::size_t>(experts) * hidden, 0.05);
+    if (ties) {
+        std::fill(x.begin(), x.end(), 1.0f);
+        std::fill(w.begin(), w.end(), 0.0f);
+        const int tie_ids[] = {0, 7, 31, 32, 33, 64, 128, 191, 255};
+        for (int e : tie_ids) {
+            if (e < experts) w[static_cast<std::size_t>(e) * hidden] = 2.0f;
+        }
+    }
+    DeviceArray<uint16_t> dx(to_bf16(x)), dw(to_bf16(w));
+    DeviceArray<float> wts(static_cast<std::size_t>(m) * top_k);
+    DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * top_k);
+
+    const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, ctx.paths, m, experts);
+    const std::size_t scratch_bytes =
+        std::max(wb.scratch_bytes, static_cast<std::size_t>(m) * experts * sizeof(float));
+    DeviceArray<uint8_t> scratch(scratch_bytes);
+
+    dense::Router args{};
+    args.x_bf16 = dx.get();
+    args.m = m;
+    args.w_bf16 = dw.get();
+    args.bias = nullptr;
+    args.idx = idx.get();
+    args.wts = wts.get();
+    args.hidden = hidden;
+    args.experts = experts;
+    args.top_k = top_k;
+    args.use_softmax = true;
+    args.workspace = {scratch.get(), scratch.bytes(), nullptr, 0};
+    dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+
+    const auto gi = idx.download();
+    const auto gw = wts.download();
+    bool ok = true;
+    std::vector<double> rw(gw.size());
+    for (int i = 0; i < m; ++i) {
+        std::vector<double> logits(experts);
+        double max_l = -std::numeric_limits<double>::infinity();
+        for (int e = 0; e < experts; ++e) {
+            double l = 0.0;
+            for (int k = 0; k < hidden; ++k) {
+                l += static_cast<double>(w[static_cast<std::size_t>(e) * hidden + k]) *
+                     x[static_cast<std::size_t>(i) * hidden + k];
+            }
+            logits[e] = l;
+            if (l > max_l) max_l = l;
+        }
+        std::vector<double> p(experts);
+        double sum_p = 0.0;
+        for (int e = 0; e < experts; ++e) {
+            p[e] = std::exp(logits[e] - max_l);
+            sum_p += p[e];
+        }
+        for (int e = 0; e < experts; ++e) p[e] /= sum_p;
+        std::vector<int> order(experts);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
+        double top_sum = 0.0;
+        for (int r = 0; r < top_k; ++r) top_sum += p[order[r]];
+        for (int r = 0; r < top_k; ++r) {
+            const std::size_t off = static_cast<std::size_t>(i) * top_k + r;
+            if (gi[off] != order[r]) ok = false;
+            rw[off] = p[order[r]] / top_sum;
+        }
+    }
+    char what[96];
+    std::snprintf(what, sizeof(what), "router softmax M=%d E=%d K=%d topk=%d%s", m, experts, hidden,
+                  top_k, ties ? " ties" : "");
+    std::printf("%s %s: ids %s\n", ok ? "PASS" : "FAIL", what, ok ? "match" : "differ");
+    return OracleCheck{what, 1e-4, 1e-5, 1.0}(gw, rw) && ok;
+}
+
 }  // namespace
 
 int main() {
@@ -766,6 +924,35 @@ int main() {
         ok &= test_gates(ctx, rng, 3, 8, false);
 
         for (int m : {1, 2, 3, 8}) ok &= test_router_non_coop(ctx, rng, m, m == 2);
+
+        for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+                         weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
+                         weights::DenseFormat::iq4_xs}) {
+            for (int m : {1, 8}) {
+                ok &= test_gemv(ctx, rng, m, 640, 2048, fmt);
+                ok &= test_gemv(ctx, rng, m, 512, 2048, fmt);
+                ok &= test_gemv(ctx, rng, m, 260, 8192, fmt);
+                ok &= test_gemv(ctx, rng, m, 64, 2048, fmt);
+                ok &= test_gemv(ctx, rng, m, 256, 1280, fmt);
+                ok &= test_gemv(ctx, rng, m, 512, 256, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 260, 8192, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 512, 2048, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 640, 2048, fmt);
+            }
+            ok &= test_gemv(ctx, rng, 1, 1, 2048, fmt);
+        }
+        for (auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                         weights::DenseFormat::int8}) {
+            for (int m : {1, 8}) {
+                ok &= test_gemv_bf16(ctx, rng, m, 256, 2048, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 128, 4096, fmt);
+            }
+        }
+        for (int m : {1, 2, 4, 8}) ok &= test_router_softmax(ctx, rng, m, 2048, 256, 8, false);
+        ok &= test_router_softmax(ctx, rng, 2, 2048, 256, 8, true);
+        ok &= test_router_softmax(ctx, rng, 2, 256, 37, 4, false);
+        ok &= test_router_softmax(ctx, rng, 2, 256, 256, 12, false);
+        ok &= test_router_softmax(ctx, rng, 2, 256, 300, 8, false);
 
         SEPPIA_TEST_CHECK(ok);
     });
