@@ -1282,6 +1282,8 @@ void run_moe_bench(const GpuContext& ctx) {
         }
     };
 
+    bench_pair("Qwen4 IQ4_XS/Q4_K u38", moe::Shape::from(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::iq4_xs,
+               weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 38);
     bench_pair("Qwen4 IQ4_XS/Q4_K", moe::Shape::from(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::iq4_xs,
                weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 54);
     bench_pair("Inkling NVFP4", moe::Shape{}, weights::ExpertFormat::nvfp4,
@@ -1333,7 +1335,7 @@ int main() {
                 make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::q4_k, 0.03);
             const ExpertMatrix q4_w2_iq4xs =
                 make_expert_matrix(rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::iq4_xs, 0.03);
-            for (int m : {1, 8}) {
+            for (int m : {1, 4, 8}) {
                 ok &= test_qwen4_decode_up_down(ctx, rng, q4_w13_iq4xs, q4_w2_q4k,
                                                 weights::GateUpLayout::split, m);
                 ok &= test_qwen4_decode_up_down(ctx, rng, q4_w13_q4k, q4_w2_iq4xs,

@@ -108,6 +108,292 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     });
 }
 
+
+template <weights::ExpertFormat k_fmt>
+struct DecodedHalfRow {
+    int32_t w[8];
+    float d;
+    float mn;
+};
+
+template <weights::ExpertFormat k_fmt>
+__device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* sw, int sb, int l8) {
+    DecodedHalfRow<k_fmt> dec{};
+    if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
+        const uint32_t* blk = sw + sb * 34;
+        const uint32_t hx = blk[0];
+        const uint32_t hy = blk[1];
+        const float d = quant_f16_to_f32(static_cast<uint16_t>(hx & 0xFFFFu));
+        const uint32_t sh = hx >> 16;
+        const int ls =
+            static_cast<int>(((hy >> (4 * l8)) & 0x0Fu) | (((sh >> (2 * l8)) & 3u) << 4));
+        dec.d = d * static_cast<float>(ls - 32);
+        const uint2 q01 = *reinterpret_cast<const uint2*>(blk + 2 + 4 * l8);
+        const uint2 q23 = *reinterpret_cast<const uint2*>(blk + 2 + 4 * l8 + 2);
+        dec.w[0] = iq4nl_decode4_nibbles(q01.x & 0x0F0F0F0Fu);
+        dec.w[1] = iq4nl_decode4_nibbles(q01.y & 0x0F0F0F0Fu);
+        dec.w[2] = iq4nl_decode4_nibbles(q23.x & 0x0F0F0F0Fu);
+        dec.w[3] = iq4nl_decode4_nibbles(q23.y & 0x0F0F0F0Fu);
+        dec.w[4] = iq4nl_decode4_nibbles((q01.x >> 4) & 0x0F0F0F0Fu);
+        dec.w[5] = iq4nl_decode4_nibbles((q01.y >> 4) & 0x0F0F0F0Fu);
+        dec.w[6] = iq4nl_decode4_nibbles((q23.x >> 4) & 0x0F0F0F0Fu);
+        dec.w[7] = iq4nl_decode4_nibbles((q23.y >> 4) & 0x0F0F0F0Fu);
+    } else {
+        const uint32_t* blk = sw + sb * 36;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
+        const int s = l8 >> 1;
+        const int p = l8 & 1;
+        uint32_t sc = 0u;
+        uint32_t mn = 0u;
+        if (s < 2) {
+            const int sh = 16 * s + 8 * p;
+            sc = (hdr.y >> sh) & 63u;
+            mn = (hdr.z >> sh) & 63u;
+        } else {
+            const int sh = 16 * (s - 2) + 8 * p;
+            sc = ((hdr.w >> sh) & 0x0Fu) | (((hdr.y >> (sh + 6)) & 3u) << 4);
+            mn = ((hdr.w >> (sh + 4)) & 0x0Fu) | (((hdr.z >> (sh + 6)) & 3u) << 4);
+        }
+        dec.d = dm.x * static_cast<float>(sc);
+        dec.mn = dm.y * static_cast<float>(mn);
+        const uint4 qa = *reinterpret_cast<const uint4*>(blk + 4 + 8 * s);
+        const uint4 qb = *reinterpret_cast<const uint4*>(blk + 4 + 8 * s + 4);
+        const int shn = 4 * p;
+        dec.w[0] = static_cast<int32_t>((qa.x >> shn) & 0x0F0F0F0Fu);
+        dec.w[1] = static_cast<int32_t>((qa.y >> shn) & 0x0F0F0F0Fu);
+        dec.w[2] = static_cast<int32_t>((qa.z >> shn) & 0x0F0F0F0Fu);
+        dec.w[3] = static_cast<int32_t>((qa.w >> shn) & 0x0F0F0F0Fu);
+        dec.w[4] = static_cast<int32_t>((qb.x >> shn) & 0x0F0F0F0Fu);
+        dec.w[5] = static_cast<int32_t>((qb.y >> shn) & 0x0F0F0F0Fu);
+        dec.w[6] = static_cast<int32_t>((qb.z >> shn) & 0x0F0F0F0Fu);
+        dec.w[7] = static_cast<int32_t>((qb.w >> shn) & 0x0F0F0F0Fu);
+    }
+    return dec;
+}
+
+template <weights::ExpertFormat k_fmt>
+__device__ __forceinline__ float dot_half_lane(const DecodedHalfRow<k_fmt>& dec, int4 xlo,
+                                               int4 xhi, float xd, int16_t xsum) {
+    int dp = __dp4a(dec.w[0], xlo.x, 0);
+    dp = __dp4a(dec.w[1], xlo.y, dp);
+    dp = __dp4a(dec.w[2], xlo.z, dp);
+    dp = __dp4a(dec.w[3], xlo.w, dp);
+    dp = __dp4a(dec.w[4], xhi.x, dp);
+    dp = __dp4a(dec.w[5], xhi.y, dp);
+    dp = __dp4a(dec.w[6], xhi.z, dp);
+    dp = __dp4a(dec.w[7], xhi.w, dp);
+    if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
+        (void)xsum;
+        return (dec.d * xd) * static_cast<float>(dp);
+    } else {
+        return xd * fmaf(dec.d, static_cast<float>(dp), -dec.mn * static_cast<float>(xsum));
+    }
+}
+
+template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_split, bool k_softcap,
+          l2::Evict E>
+__global__ void __launch_bounds__(640, 2)
+moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
+                               const uint8_t* __restrict__ w, int m, uint16_t* __restrict__ out) {
+    static_assert(kH == 2048);
+    constexpr int k_warps = 20;
+    constexpr int k_blocks = kH / 32;
+    constexpr bool k_need_sum = (k_fmt == weights::ExpertFormat::q4_k);
+    constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kH);
+    constexpr int k_sw_words = (k_fmt == weights::ExpertFormat::iq4_xs) ? 272 : 288;
+    constexpr int k_tail = (k_fmt == weights::ExpertFormat::iq4_xs) ? 4 : 8;
+
+    __shared__ int4 q_qs[k_max_m][132];
+    __shared__ float q_d[k_max_m][k_blocks];
+    __shared__ Q8SumBuf<k_need_sum, k_max_m, k_blocks> q_sum;
+    alignas(16) __shared__ uint32_t s_w[k_warps][k_sw_words];
+    __shared__ float s_gate[k_warps][k_max_m];
+    __shared__ int uexp[k_topk * k_max_m];
+    __shared__ uint64_t umask[k_topk * k_max_m];
+    __shared__ int nuniq;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int sb_a = lane >> 3;
+    const int sb_b = 4 + sb_a;
+    const int l8 = lane & 7;
+    const uint64_t pol = l2::policy<E>();
+
+    pdl_wait();
+    if (warp == 0) {
+        auto* first_lo_slot = reinterpret_cast<uint8_t*>(s_w[0]);
+        auto* hi_for_lo = reinterpret_cast<uint32_t*>(s_w[1]);
+        compact_unique_warp0<kExperts>(idx, m * k_topk, uexp, umask, &nuniq, first_lo_slot,
+                                       hi_for_lo);
+    }
+    __syncthreads();
+
+    const int total_tasks = nuniq * kI;
+    const int ncta = static_cast<int>(gridDim.x);
+    const int cid = static_cast<int>(blockIdx.x);
+    const int stride = ncta * k_warps;
+
+    auto task_for_round = [&](int base) -> int {
+        const int rem = total_tasks - base;
+        if (rem >= stride) return base + cid * k_warps + warp;
+        const int per_cta = rem / ncta;
+        const int extra = rem - per_cta * ncta;
+        const int cta_cnt = per_cta + (cid < extra ? 1 : 0);
+        if (warp >= cta_cnt) return total_tasks;
+        return base + cid * per_cta + (cid < extra ? cid : extra) + warp;
+    };
+
+    auto cp_async_row = [&](std::size_t row_idx) {
+        const uint8_t* src_ptr = w + row_idx * k_rb;
+        uint8_t* dst_ptr = reinterpret_cast<uint8_t*>(s_w[warp]);
+        l2::cp_async16<E>(dst_ptr + lane * 16, src_ptr + lane * 16, pol);
+        l2::cp_async16<E>(dst_ptr + 512 + lane * 16, src_ptr + 512 + lane * 16, pol);
+        if (lane < k_tail) {
+            l2::cp_async16<E>(dst_ptr + 1024 + lane * 16, src_ptr + 1024 + lane * 16, pol);
+        }
+        cp_async_commit();
+    };
+    auto gate_row = [&](int task) -> std::size_t {
+        const int u = task / kI;
+        const int col = task - u * kI;
+        const std::size_t ebase = static_cast<std::size_t>(uexp[u]) * (2 * kI);
+        return k_split ? (ebase + col) : (ebase + 2 * col);
+    };
+
+    int task = task_for_round(0);
+    if (task < total_tasks) {
+        cp_async_row(gate_row(task));
+    }
+
+    {
+        const int grp = tid >> 2;
+        const int t = tid & 3;
+        const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
+        const int total = m * k_blocks;
+        for (int bi = grp; bi < total; bi += 160) {
+            const int mi = bi / k_blocks;
+            const int b = bi - mi * k_blocks;
+            const uint4 v = load_ro_u4(x + static_cast<std::size_t>(mi) * kH + b * 32 + t * 8);
+            __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
+                                        __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
+            vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),
+                                     __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.w))));
+            const float2 fm = __bfloat1622float2(vm);
+            float amax = fmaxf(fm.x, fm.y);
+            amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
+            const float d = amax * (1.0f / 127.0f);
+            const float inv_d = amax > 0.0f ? (127.0f * __frcp_rn(amax)) : 0.0f;
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+            const int32_t q0 = static_cast<int32_t>(f32x4_to_i8x4(f0.x, f0.y, f1.x, f1.y, inv_d));
+            const int32_t q1 = static_cast<int32_t>(f32x4_to_i8x4(f2.x, f2.y, f3.x, f3.y, inv_d));
+            const int32_t peer0 = __shfl_xor_sync(gmask, q0, 1);
+            const int32_t peer1 = __shfl_xor_sync(gmask, q1, 1);
+            if ((t & 1) == 0) {
+                q_qs[mi][(t >> 1) * 68 + b] = make_int4(q0, q1, peer0, peer1);
+            }
+            if constexpr (k_need_sum) {
+                int sq = __dp4a(q0, 0x01010101, __dp4a(q1, 0x01010101, 0));
+                sq += __shfl_xor_sync(gmask, sq, 2);
+                sq += __shfl_xor_sync(gmask, sq, 1);
+                if (t == 0) q_sum.v[mi][b] = static_cast<int16_t>(sq);
+            }
+            if (t == 0) q_d[mi][b] = d;
+        }
+    }
+    __syncthreads();
+
+    auto warp_sum = [](float v) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        return v;
+    };
+
+    for (int base = 0; task < total_tasks; base += stride) {
+        const int u = task / kI;
+        const int col = task - u * kI;
+        const std::size_t ebase = static_cast<std::size_t>(uexp[u]) * (2 * kI);
+        const std::size_t ur = k_split ? (ebase + kI + col) : (ebase + 2 * col + 1);
+        const uint64_t mask = umask[u];
+
+        cp_async_wait<0>();
+        __syncwarp();
+        const DecodedHalfRow<k_fmt> ga = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
+        const DecodedHalfRow<k_fmt> gb = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
+        __syncwarp();
+        cp_async_row(ur);
+
+        uint64_t m_rem = mask;
+        while (m_rem != 0ull) {
+            const int mi = (__ffsll(static_cast<long long>(m_rem)) - 1) >> 3;
+            m_rem &= ~(0xFFull << (8 * mi));
+            float acc = dot_half_lane<k_fmt>(ga, q_qs[mi][lane], q_qs[mi][68 + lane],
+                                             q_d[mi][lane], q_sum.v[k_need_sum ? mi : 0][lane]);
+            acc += dot_half_lane<k_fmt>(gb, q_qs[mi][32 + lane], q_qs[mi][100 + lane],
+                                        q_d[mi][32 + lane],
+                                        q_sum.v[k_need_sum ? mi : 0][32 + lane]);
+            const float dg = warp_sum(acc);
+            if (lane == 0) s_gate[warp][mi] = dg;
+        }
+
+        cp_async_wait<0>();
+        __syncwarp();
+        const DecodedHalfRow<k_fmt> ua = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
+        const DecodedHalfRow<k_fmt> ub = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
+        __syncwarp();
+        const int next_base = base + stride;
+        const int next_task = (next_base < total_tasks) ? task_for_round(next_base) : total_tasks;
+        if (next_task < total_tasks) {
+            cp_async_row(gate_row(next_task));
+        }
+
+        m_rem = mask;
+        while (m_rem != 0ull) {
+            const int mi = (__ffsll(static_cast<long long>(m_rem)) - 1) >> 3;
+            m_rem &= ~(0xFFull << (8 * mi));
+            float acc = dot_half_lane<k_fmt>(ua, q_qs[mi][lane], q_qs[mi][68 + lane],
+                                             q_d[mi][lane], q_sum.v[k_need_sum ? mi : 0][lane]);
+            acc += dot_half_lane<k_fmt>(ub, q_qs[mi][32 + lane], q_qs[mi][100 + lane],
+                                        q_d[mi][32 + lane],
+                                        q_sum.v[k_need_sum ? mi : 0][32 + lane]);
+            const float du = warp_sum(acc);
+            if (lane == 0) {
+                const uint16_t bits =
+                    f32_to_bf16_bits(swiglu_act<k_softcap>(s_gate[warp][mi], du));
+                uint32_t km = static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu);
+                while (km != 0u) {
+                    const int k = __ffs(km) - 1;
+                    km &= km - 1u;
+                    out[(static_cast<std::size_t>(mi) * k_topk + k) * kI + col] = bits;
+                }
+            }
+        }
+        task = next_task;
+    }
+    pdl_trigger();
+}
+
+template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_split, bool k_softcap,
+          l2::Evict E>
+void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
+                                int m, const gpu::Facts& facts, bool enable_pdl, uint16_t* out_bf16,
+                                Stream stream) {
+    auto fn = moe_up_q8_multi_cpasync_kernel<kH, kI, kExperts, k_fmt, k_split, k_softcap, E>;
+    static const cudaError_t carve =
+        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    CUDA_CHECK(carve);
+    const int sms = facts.sms > 0 ? facts.sms : 128;
+    const int max_tasks = m * k_topk * kI;
+    const int grid_x = std::min(sms * 2, (max_tasks + 19) / 20);
+    CUDA_CHECK(pdl_launch(fn, dim3(grid_x), dim3(640), 0, stream, enable_pdl, x_bf16, idx, w, m,
+                          out_bf16));
+}
+
 template <int kH, int kI, int kExperts, bool k_softcap>
 void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
              uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
@@ -164,10 +450,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                             dim3(kI / 16, k_topk), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w,
                             out_bf16));
                     } else {
-                        CUDA_CHECK(pdl_launch(
-                            moe_up_q8_multi_fast_kernel<kH, kI, kExperts, k_f, k_sp, k_softcap, k_e>,
-                            dim3(kI / 16, m * k_topk), dim3(256), 0, stream, enable_pdl, x_bf16,
-                            idx, w, m, out_bf16));
+                        launch_up_q8_multi_cpasync<kH, kI, kExperts, k_f, k_sp, k_softcap, k_e>(
+                            x_bf16, idx, w, m, facts, enable_pdl, out_bf16, stream);
                     }
                 });
             });
