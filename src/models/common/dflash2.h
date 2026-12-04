@@ -145,7 +145,7 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
                      const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size, int q_heads,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
-                     int ring_slots, int sliding_window, Stream stream);
+                     int ring_slots, int sliding_window, bool is_causal, Stream stream);
 
 void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
                 int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
@@ -184,6 +184,9 @@ class DFlash2 final : public draft::Drafter {
 
     draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
     bool has_taps() const noexcept override { return true; }
+    std::span<const int> requested_tap_layers() const noexcept override {
+        return cfg_.target_layer_ids;
+    }
     int max_tokens() const noexcept override { return max_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
@@ -256,6 +259,8 @@ class DFlash2 final : public draft::Drafter {
     void* scratch_base_ = nullptr;
     std::size_t scratch_bytes_ = 0;
     DeviceParams* params_dev_ = nullptr;
+    __nv_bfloat16* embed_stage_dev_ = nullptr;
+    bool embed_on_host_ = false;
 
     cuda::Graph draft_graph_{};
     bool graph_ready_ = false;

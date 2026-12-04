@@ -188,6 +188,7 @@ struct State {
     float* verify_probs = nullptr;
     float* verify_resid = nullptr;
     int32_t* dev_prop_tokens = nullptr;
+    uint16_t* dev_taps = nullptr;
     void* moe_scratch = nullptr;
     std::size_t moe_scratch_bytes = 0;
     uint32_t* moe_counters = nullptr;
@@ -213,6 +214,8 @@ struct State {
     int64_t* host_pos_pinned = nullptr;
     int32_t* host_out_token_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
+    int32_t* host_draft_count_pinned = nullptr;
+    int32_t* host_draft_tokens_pinned = nullptr;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
@@ -248,8 +251,8 @@ class Qwen4Runtime final : public ModelRuntime {
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
 
-    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(draft::Drafter* drafter) override { drafter_ = drafter; }
+    draft::SharedWeights shared_drafter_weights() const noexcept override;
+    void bind_drafter(draft::Drafter* drafter) override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
 
@@ -320,6 +323,8 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
     draft::Drafter* drafter_ = nullptr;
+    std::vector<int> tap_slot_;
+    int num_taps_ = 0;
     model::GraphCache<GraphKey> graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;

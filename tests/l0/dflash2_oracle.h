@@ -64,7 +64,8 @@ inline std::vector<double> grouped_conv_ref(std::span<const double> x, std::span
 inline std::vector<double> block_attention_ref(
     std::span<const double> q, std::span<const double> k_blk, std::span<const double> v_blk,
     std::span<const double> k_ring, std::span<const double> v_ring, int block_size, int q_heads,
-    int kv_heads, int head_dim, int64_t prefix_len, int ring_slots, int sliding_window) {
+    int kv_heads, int head_dim, int64_t prefix_len, int ring_slots, int sliding_window,
+    bool is_causal = false) {
     SEPPIA_CHECK(block_size > 0 && q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 &&
                      head_dim > 0 && prefix_len >= 0 && ring_slots > 0,
                  "dflash2::block_attention_ref: invalid shape");
@@ -87,7 +88,9 @@ inline std::vector<double> block_attention_ref(
         }
         const int64_t ctx_count = (prefix_len > k_min) ? (prefix_len - k_min) : 0;
         (void)ctx_end;
-        const int64_t total_k = ctx_count + static_cast<int64_t>(block_size);
+        const int64_t blk_k =
+            is_causal ? static_cast<int64_t>(qi + 1) : static_cast<int64_t>(block_size);
+        const int64_t total_k = ctx_count + blk_k;
         std::vector<double> scores(static_cast<std::size_t>(total_k), 0.0);
 
         for (int qh = 0; qh < q_heads; ++qh) {

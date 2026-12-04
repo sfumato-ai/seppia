@@ -10,6 +10,7 @@
 #include "core/host/safetensors.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
+#include "kernels/norm/norm.h"
 #include "models/common/suffix.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -46,6 +47,7 @@ struct DraftView {
     weights::Dense succ_codebook{};
     std::span<const LayerWeights> layers;
     DeviceParams* params = nullptr;
+    const __nv_bfloat16* embed_stage_dev = nullptr;
 };
 
 struct CommitView {
@@ -107,7 +109,21 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     auto residual = c.alloc<__nv_bfloat16>(blk, hidden);
     auto h = c.alloc<__nv_bfloat16>(blk, hidden);
 
-    v.embed.forward(c, v.params ? v.params->block_ids : nullptr, blk, residual);
+    if (v.embed_stage_dev != nullptr) {
+        if (!c.is_measuring()) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                residual.data, v.embed_stage_dev,
+                static_cast<std::size_t>(blk) * static_cast<std::size_t>(hidden) *
+                    sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, c.stream));
+            if (v.embed.has_norm()) {
+                seppia::kernels::norm::rms_norm(residual.data, v.embed.norm_w, blk, hidden,
+                                                v.embed.norm_eps, residual.data, c.stream);
+            }
+        }
+    } else {
+        v.embed.forward(c, v.params ? v.params->block_ids : nullptr, blk, residual);
+    }
     v.layers[0].input_norm.forward(c, residual, h);
 
     for (int l = 0; l < cfg.num_layers; ++l) {
@@ -153,7 +169,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                              attn_out.data, blk, cfg.num_attention_heads,
                                              cfg.num_kv_heads, cfg.head_dim,
                                              &v.params->prefix_len, 0, v.ring_slots, sliding,
-                                             c.stream);
+                                             cfg.is_causal, c.stream);
                 }
             }
 
@@ -460,6 +476,9 @@ class HybridDFlash2 final : public draft::Drafter {
     draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
     bool has_taps() const noexcept override { return true; }
+    std::span<const int> requested_tap_layers() const noexcept override {
+        return dflash2_.requested_tap_layers();
+    }
     int max_tokens() const noexcept override { return dflash2_.max_tokens(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override {
@@ -739,6 +758,23 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     checkpoint_buf_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
     scratch_base_ = heap_.alloc(scratch_bytes_, 256);
     params_dev_ = static_cast<DeviceParams*>(heap_.alloc(sizeof(DeviceParams), 256));
+    embed_on_host_ = shared_weights.embed_on_host;
+    if (embed_on_host_) {
+        SEPPIA_CHECK(shared_weights.embed.format == weights::DenseFormat::bf16,
+                     "dflash2: host embedding requires bf16 format");
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+        embed_stage_dev_ = static_cast<__nv_bfloat16*>(
+            heap_.alloc(static_cast<std::size_t>(cfg_.block_size) * row_bytes, 256));
+        const auto* mask_row = static_cast<const std::byte*>(shared_weights.embed.data) +
+                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
+        for (int b = 0; b < cfg_.block_size; ++b) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                embed_stage_dev_ +
+                    static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg_.hidden_size),
+                mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
+        }
+    }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
@@ -872,6 +908,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c) const {
     dv.succ_codebook = succ_codebook_;
     dv.layers = layers_;
     dv.params = params_dev_;
+    dv.embed_stage_dev = embed_stage_dev_;
     run_draft_graph(dv, c);
 }
 
@@ -932,6 +969,15 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
 void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                            float temperature, uint64_t seed, Stream stream) {
     last_stream_ = stream;
+    if (embed_on_host_) {
+        SEPPIA_CHECK(anchor_dev == nullptr, "dflash2: host embedding requires host anchor token");
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+        const auto* anchor_row = static_cast<const std::byte*>(shared_.embed.data) +
+                                 static_cast<std::size_t>(anchor_token) * row_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_, anchor_row, row_bytes, cudaMemcpyHostToDevice,
+                                   stream));
+    }
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), temperature, seed, stream);
     if (use_cuda_graphs_ && graph_ready_) {
@@ -978,7 +1024,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     const int next_pos = commit_start + commit_rows;
 
     commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
-    if (verified_tokens_dev != nullptr) {
+    if (verified_tokens_dev != nullptr && !embed_on_host_) {
         launch_draft(0, verified_tokens_dev + (commit_rows - 1), next_pos, temperature, seed,
                      stream);
     } else {

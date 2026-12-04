@@ -371,6 +371,29 @@ copy_f32_device_kernel(const float* __restrict__ src, float* __restrict__ dst, s
     dst[idx] = src[idx];
 }
 
+__global__ void __launch_bounds__(k_threads)
+hc_contract_to_tap_kernel(const __nv_bfloat16* __restrict__ hc_state,
+                          __nv_bfloat16* __restrict__ taps, int tokens, int hidden, int hc_count,
+                          int num_taps, int tap_slot) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden);
+    if (idx >= total) return;
+    const std::size_t t = idx / static_cast<std::size_t>(hidden);
+    const std::size_t d = idx - t * static_cast<std::size_t>(hidden);
+    const std::size_t hc_base =
+        t * static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(hidden) + d;
+    float sum = 0.0f;
+    for (int c = 0; c < hc_count; ++c) {
+        sum += __bfloat162float(
+            hc_state[hc_base + static_cast<std::size_t>(c) * static_cast<std::size_t>(hidden)]);
+    }
+    const std::size_t tap_off =
+        (t * static_cast<std::size_t>(num_taps) + static_cast<std::size_t>(tap_slot)) *
+            static_cast<std::size_t>(hidden) +
+        d;
+    taps[tap_off] = __float2bfloat16_rn(sum / static_cast<float>(hc_count));
+}
+
 }  // namespace
 
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
@@ -529,6 +552,20 @@ void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream
     if (elems == 0) return;
     const unsigned grid = static_cast<unsigned>(math::ceil_div(elems, std::size_t{k_threads}));
     copy_f32_device_kernel<<<grid, k_threads, 0, stream>>>(src, dst, elems);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void hc_contract_to_tap(const __nv_bfloat16* hc_state, uint16_t* taps, int tokens, int hidden,
+                        int hc_count, int num_taps, int tap_slot, cudaStream_t stream) {
+    if (tokens <= 0 || hidden <= 0) return;
+    SEPPIA_CHECK(hc_state != nullptr && taps != nullptr && hc_count > 0 && num_taps > 0 &&
+                     tap_slot >= 0 && tap_slot < num_taps,
+                 "qwen4::hc_contract_to_tap: invalid arguments");
+    const std::size_t total = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden);
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+    hc_contract_to_tap_kernel<<<grid, k_threads, 0, stream>>>(
+        hc_state, reinterpret_cast<__nv_bfloat16*>(taps), tokens, hidden, hc_count, num_taps,
+        tap_slot);
     CUDA_CHECK(cudaGetLastError());
 }
 

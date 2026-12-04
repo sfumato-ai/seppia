@@ -733,6 +733,11 @@ void Qwen4Runtime::emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots) c
     const int split_layer = (state_->has_ple && model_.ple_layer_idx > 0) ? model_.ple_layer_idx : 0;
     for (int il = 0; il < split_layer; ++il) {
         run_layer(c, il, hc_state, 0, state_->dev_pos, false, record_snapshots);
+        const int slot = tap_slot_[static_cast<std::size_t>(il)];
+        if (slot >= 0 && state_->dev_taps != nullptr && !c.is_measuring()) {
+            kernels_q4::hc_contract_to_tap(hc_state.data, state_->dev_taps, m, hidden, hc_count,
+                                           num_taps_, slot, c.stream);
+        }
     }
 }
 
@@ -745,6 +750,11 @@ void Qwen4Runtime::emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots) c
     const int split_layer = (state_->has_ple && model_.ple_layer_idx > 0) ? model_.ple_layer_idx : 0;
     for (int il = split_layer; il < model_.num_layers; ++il) {
         run_layer(c, il, hc_state, 0, state_->dev_pos, false, record_snapshots);
+        const int slot = tap_slot_[static_cast<std::size_t>(il)];
+        if (slot >= 0 && state_->dev_taps != nullptr && !c.is_measuring()) {
+            kernels_q4::hc_contract_to_tap(hc_state.data, state_->dev_taps, m, hidden, hc_count,
+                                           num_taps_, slot, c.stream);
+        }
     }
     if (!c.is_measuring()) {
         seal_step_all_layers(m);
@@ -818,11 +828,14 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
 }
 
 PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
-    (void)drafter;
     const int total = static_cast<int>(req.tokens.size());
     SEPPIA_CHECK(total > 0, "qwen4::prefill: empty prompt");
     SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx,
                  "qwen4::prefill: prompt exceeds max_ctx_tokens");
+
+    draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
+    const bool record_taps =
+        req.record_taps && active_drafter != nullptr && active_drafter->has_taps() && num_taps_ > 0;
 
     const int chunk_cap = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 1024));
     const int hidden = model_.hidden;
@@ -857,6 +870,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
                                   state_->prefill_scratch.capacity_bytes(), stream_.get());
         auto hc_state = c.alloc<__nv_bfloat16>(n, hc_dim);
+        auto taps =
+            record_taps ? c.alloc<uint16_t>(n, num_taps_ * hidden) : nn::Tensor<uint16_t>{};
         {
             auto sc = c.scope();
             nn::Embedding emb{};
@@ -881,6 +896,11 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 state_->ple_ready_event.wait(stream_.get());
             }
             run_layer(c, il, hc_state, pos0, nullptr, true, false);
+            const int slot = tap_slot_[static_cast<std::size_t>(il)];
+            if (record_taps && slot >= 0) {
+                kernels_q4::hc_contract_to_tap(hc_state.data, taps.data, n, hidden, hc_count,
+                                               num_taps_, slot, c.stream);
+            }
         }
 
         if (done + n == total) {
@@ -888,6 +908,11 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             kernels_q4::select_row_bf16(hc_state.data, n - 1, hc_dim, last_hc.data, c.stream);
             auto final_h = run_hc_mix(c, weights_->hc_head, last_hc, nullptr);
             make_lm_head().forward(c, final_h, {state_->dev_logits, 1, model_.vocab_size});
+        }
+
+        if (active_drafter != nullptr) {
+            active_drafter->note_prompt(chunk_toks, record_taps ? taps.data : nullptr, pos0,
+                                        c.stream);
         }
 
         state_->token_history.insert(state_->token_history.end(), chunk_toks.begin(),

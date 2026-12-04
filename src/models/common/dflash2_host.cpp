@@ -29,6 +29,13 @@ std::string read_text_file(const std::filesystem::path& path) {
     return ss.str();
 }
 
+template <class T>
+T json_opt(const nlohmann::json& obj, const char* key, T fallback) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_null()) return fallback;
+    return it->get<T>();
+}
+
 }
 
 int Config::effective_ring_slots(int max_ctx_tokens) const noexcept {
@@ -74,38 +81,40 @@ Config parse_config_json(std::string_view json_text) {
     cfg.intermediate_size = j.at("intermediate_size").get<int>();
     cfg.num_layers = j.at("num_hidden_layers").get<int>();
     cfg.num_attention_heads = j.at("num_attention_heads").get<int>();
-    cfg.num_kv_heads = j.value("num_key_value_heads", cfg.num_attention_heads);
-    cfg.head_dim = j.value("head_dim", cfg.hidden_size / std::max(cfg.num_attention_heads, 1));
+    cfg.num_kv_heads = json_opt<int>(j, "num_key_value_heads", cfg.num_attention_heads);
+    cfg.head_dim =
+        json_opt<int>(j, "head_dim", cfg.hidden_size / std::max(cfg.num_attention_heads, 1));
     cfg.vocab_size = j.at("vocab_size").get<int>();
-    cfg.num_target_layers = j.value("num_target_layers", 0);
-    cfg.sliding_window = j.value("sliding_window", 0);
-    cfg.use_sliding_window = j.value("use_sliding_window", cfg.sliding_window > 0);
-    cfg.is_causal = j.value("is_causal", false);
-    cfg.rms_norm_eps = j.value("rms_norm_eps", 1e-6f);
+    cfg.num_target_layers = json_opt<int>(j, "num_target_layers", 0);
+    cfg.sliding_window = json_opt<int>(j, "sliding_window", 0);
+    cfg.use_sliding_window = json_opt<bool>(j, "use_sliding_window", cfg.sliding_window > 0);
+    cfg.is_causal = json_opt<bool>(j, "is_causal", false);
+    cfg.rms_norm_eps = json_opt<float>(j, "rms_norm_eps", 1e-6f);
 
     if (j.contains("rope_parameters") && j["rope_parameters"].is_object() &&
-        j["rope_parameters"].contains("rope_theta")) {
+        j["rope_parameters"].contains("rope_theta") &&
+        !j["rope_parameters"]["rope_theta"].is_null()) {
         cfg.rope_theta = j["rope_parameters"]["rope_theta"].get<float>();
-    } else if (j.contains("rope_theta")) {
+    } else if (j.contains("rope_theta") && !j["rope_theta"].is_null()) {
         cfg.rope_theta = j["rope_theta"].get<float>();
     }
 
     const nlohmann::json& dc = j.at("dflash_config");
-    cfg.block_size = dc.value("block_size", 8);
+    cfg.block_size = json_opt<int>(dc, "block_size", json_opt<int>(j, "block_size", 8));
     cfg.mask_token_id = dc.at("mask_token_id").get<int32_t>();
-    cfg.conv_kernel_size = dc.value("conv_kernel_size", 0);
-    cfg.conv_group_size = dc.value("conv_group_size", 0);
-    cfg.selector_rank = dc.value("selector_rank", 0);
-    cfg.selector_top_k = dc.value("selector_top_k", 16);
-    if (dc.contains("final_logit_softcapping") && !dc["final_logit_softcapping"].is_null()) {
-        cfg.final_logit_softcapping = dc["final_logit_softcapping"].get<float>();
+    cfg.conv_kernel_size = json_opt<int>(dc, "conv_kernel_size", 0);
+    cfg.conv_group_size = json_opt<int>(dc, "conv_group_size", 0);
+    cfg.selector_rank = json_opt<int>(dc, "selector_rank", 0);
+    cfg.selector_top_k = json_opt<int>(dc, "selector_top_k", 16);
+    cfg.final_logit_softcapping = json_opt<float>(dc, "final_logit_softcapping", 0.0f);
+    cfg.output_multiplier = json_opt<float>(dc, "output_multiplier", 1.0f);
+    cfg.shift_label = json_opt<bool>(dc, "shift_label", false);
+    cfg.valid_vocab_size = json_opt<int>(dc, "valid_vocab_size", 0);
+    if (cfg.num_target_layers == 0) {
+        cfg.num_target_layers = json_opt<int>(dc, "num_target_layers", 0);
     }
-    cfg.output_multiplier = dc.value("output_multiplier", 1.0f);
-    cfg.shift_label = dc.value("shift_label", false);
-    if (dc.contains("valid_vocab_size") && !dc["valid_vocab_size"].is_null()) {
-        cfg.valid_vocab_size = dc["valid_vocab_size"].get<int>();
-    }
-    const std::string mode = dc.value("selector_softcap_mode", std::string("before_correction"));
+    const std::string mode =
+        json_opt<std::string>(dc, "selector_softcap_mode", std::string("before_correction"));
     if (mode == "after_correction") {
         cfg.softcap_mode = SoftcapMode::after_correction;
     } else if (mode == "before_correction") {
@@ -148,7 +157,7 @@ bool is_dflash2_checkpoint(const std::filesystem::path& path) {
         }
         if (j.contains("dflash_config") && j["dflash_config"].is_object()) {
             const auto& dc = j["dflash_config"];
-            if (dc.value("selector_rank", 0) > 0) return true;
+            if (json_opt<int>(dc, "selector_rank", 0) > 0) return true;
         }
     } catch (...) {
         return false;

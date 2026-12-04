@@ -52,6 +52,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
+    tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
@@ -65,6 +66,38 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
         cuda::drain_teardown(state_->ple_copy_stream.get());
     }
     cuda::drain_teardown(stream_.get());
+}
+
+draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
+    draft::SharedWeights sw{};
+    if (weights_ != nullptr) {
+        sw.embed = weights_->embed;
+        sw.embed_norm_dev = nullptr;
+        sw.unembed = weights_->lm_head;
+        sw.valid_vocab_size = model_.vocab_size;
+        sw.embed_on_host = weights_->embed_on_host;
+    }
+    return sw;
+}
+
+void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
+    drafter_ = drafter;
+    graphs_.clear();
+    tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
+    num_taps_ = 0;
+    if (drafter_ != nullptr && drafter_->has_taps()) {
+        const std::span<const int> ids = drafter_->requested_tap_layers();
+        SEPPIA_CHECK(!ids.empty(), "qwen4::bind_drafter: tap drafter reported no target layers");
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            const int layer_id = ids[i];
+            SEPPIA_CHECK(layer_id >= 0 && layer_id < model_.num_layers,
+                         "qwen4::bind_drafter: target tap layer out of range");
+            SEPPIA_CHECK(tap_slot_[static_cast<std::size_t>(layer_id)] < 0,
+                         "qwen4::bind_drafter: duplicate target tap layer");
+            tap_slot_[static_cast<std::size_t>(layer_id)] = static_cast<int>(i);
+        }
+        num_taps_ = static_cast<int>(ids.size());
+    }
 }
 
 void Qwen4Runtime::allocate_state(int ctx_tokens) {
@@ -166,7 +199,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->ple_conv = reinterpret_cast<float*>(state_->ple_state_arena.data());
     }
 
-    if (cfg_.enable_spec) {
+    const bool spec_enabled = (drafter_ != nullptr);
+    if (spec_enabled) {
         const std::size_t conv_b =
             static_cast<std::size_t>(k_max_decode_m) * gdn_conv_layer_elems(model_) * sizeof(float);
         const std::size_t rec_b =
@@ -246,16 +280,22 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t o_hws = b.add("head_ws", hwb.scratch_bytes, k_align);
         const std::size_t o_hct = b.add("head_cnt", hwb.counter_bytes, k_align);
         const std::size_t o_vp =
-            cfg_.enable_spec
+            spec_enabled
                 ? b.add("v_probs",
                         kernels::head::verify_probs_bytes(k_max_decode_m, model_.vocab_size),
                         k_align)
                 : 0;
         const std::size_t o_vr =
-            cfg_.enable_spec
+            spec_enabled
                 ? b.add("v_resid", kernels::head::verify_resid_bytes(model_.vocab_size), k_align)
                 : 0;
         const std::size_t o_ptok = b.add("prop_tok", k_max_decode_m * sizeof(int32_t), k_align);
+        const std::size_t taps_b =
+            num_taps_ > 0
+                ? static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(num_taps_) *
+                      static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t)
+                : 0;
+        const std::size_t o_taps = taps_b > 0 ? b.add("taps", taps_b, k_align) : 0;
         const std::size_t o_mws =
             mwb.scratch_bytes > 0 ? b.add("moe_ws", mwb.scratch_bytes, k_align) : 0;
         const std::size_t o_mct =
@@ -281,10 +321,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->head_counters = reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_hct));
         state_->head_counter_bytes = hwb.counter_bytes;
         state_->verify_probs =
-            cfg_.enable_spec ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_vp)) : nullptr;
+            spec_enabled ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_vp)) : nullptr;
         state_->verify_resid =
-            cfg_.enable_spec ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_vr)) : nullptr;
+            spec_enabled ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_vr)) : nullptr;
         state_->dev_prop_tokens = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_ptok));
+        state_->dev_taps =
+            taps_b > 0 ? reinterpret_cast<uint16_t*>(state_->fixed_io_arena.at(o_taps)) : nullptr;
         state_->moe_scratch = mwb.scratch_bytes > 0 ? state_->fixed_io_arena.at(o_mws) : nullptr;
         state_->moe_scratch_bytes = mwb.scratch_bytes;
         state_->moe_counters =
@@ -307,6 +349,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
+        state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
+        state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
     }
 
     if (state_->has_ple) {
@@ -345,6 +389,7 @@ void Qwen4Runtime::allocate_scratch() {
 
     nn::Ctx mp = nn::Ctx::measure();
     auto hc_state = mp.alloc<__nv_bfloat16>(chunk_cap, hc_dim);
+    if (num_taps_ > 0) (void)mp.alloc<uint16_t>(chunk_cap, num_taps_ * model_.hidden);
     {
         auto sc = mp.scope();
         if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(chunk_cap, 1);

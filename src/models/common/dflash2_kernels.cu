@@ -222,7 +222,7 @@ block_attention_kernel(const __nv_bfloat16* __restrict__ q,
                        const __nv_bfloat16* __restrict__ v_ring, __nv_bfloat16* __restrict__ out,
                        int block_size, int q_heads, int kv_heads,
                        const int64_t* __restrict__ prefix_len_dev, int64_t prefix_len_scalar,
-                       int ring_slots, int sliding_window) {
+                       int ring_slots, int sliding_window, bool is_causal) {
     using Traits = HeadVecTraits<HeadDim>;
     using Vec = typename Traits::Vec;
     constexpr int k_warps = 4;
@@ -248,7 +248,9 @@ block_attention_kernel(const __nv_bfloat16* __restrict__ q,
     const int64_t r_lo = prefix_len - static_cast<int64_t>(ring_slots);
     if (r_lo > k_min) k_min = r_lo;
     const int64_t ctx_count = (prefix_len > k_min) ? (prefix_len - k_min) : 0;
-    const int64_t total_k = ctx_count + static_cast<int64_t>(block_size);
+    const int64_t blk_k =
+        is_causal ? static_cast<int64_t>(qi + 1) : static_cast<int64_t>(block_size);
+    const int64_t total_k = ctx_count + blk_k;
 
     const std::size_t q_off = static_cast<std::size_t>(qi) * static_cast<std::size_t>(q_dim) +
                               static_cast<std::size_t>(qh) * HeadDim +
@@ -648,7 +650,7 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
                      const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size, int q_heads,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
-                     int ring_slots, int sliding_window, Stream stream) {
+                     int ring_slots, int sliding_window, bool is_causal, Stream stream) {
     SEPPIA_CHECK(q != nullptr && k_blk != nullptr && v_blk != nullptr && k_ring != nullptr &&
                      v_ring != nullptr && out != nullptr,
                  "dflash2::block_attention: null pointer");
@@ -659,11 +661,11 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
     if (head_dim == 128) {
         block_attention_kernel<128><<<grid, 128, 0, stream>>>(
             q, k_blk, v_blk, k_ring, v_ring, out, block_size, q_heads, kv_heads, prefix_len_dev,
-            prefix_len, ring_slots, sliding_window);
+            prefix_len, ring_slots, sliding_window, is_causal);
     } else if (head_dim == 64) {
         block_attention_kernel<64><<<grid, 128, 0, stream>>>(
             q, k_blk, v_blk, k_ring, v_ring, out, block_size, q_heads, kv_heads, prefix_len_dev,
-            prefix_len, ring_slots, sliding_window);
+            prefix_len, ring_slots, sliding_window, is_causal);
     } else {
         throw std::invalid_argument("dflash2::block_attention: unsupported head_dim");
     }

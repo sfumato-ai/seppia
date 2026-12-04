@@ -62,6 +62,7 @@ struct SharedWeights {
     const float* embed_norm_dev = nullptr;
     weights::Dense unembed{};
     int valid_vocab_size = 0;
+    bool embed_on_host = false;
 };
 
 class Drafter {
@@ -71,6 +72,7 @@ class Drafter {
     virtual Kind kind() const noexcept = 0;
     virtual std::string_view display_name() const noexcept { return {}; }
     virtual bool has_taps() const noexcept = 0;
+    virtual std::span<const int> requested_tap_layers() const noexcept { return {}; }
     virtual int max_tokens() const noexcept = 0;
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;

@@ -61,4 +61,7 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
 
 void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream_t stream);
 
+void hc_contract_to_tap(const __nv_bfloat16* hc_state, uint16_t* taps, int tokens, int hidden,
+                        int hc_count, int num_taps, int tap_slot, cudaStream_t stream);
+
 }  // namespace seppia::models::qwen4::kernels_q4

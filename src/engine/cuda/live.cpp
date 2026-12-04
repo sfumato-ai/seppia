@@ -5,6 +5,7 @@
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
 #include "engine/host/options.h"
+#include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 
@@ -107,8 +108,17 @@ class LiveEngine final : public Engine {
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         draft::Kind drafter_kind = resolved.profile.drafter;
+        if (runtime_->family_name() != "inkling2" && !resolved.options.overrides.drafter) {
+            if (resolved.options.drafter.weights_path &&
+                dflash2::is_dflash2_checkpoint(*resolved.options.drafter.weights_path)) {
+                drafter_kind = draft::Kind::dflash2;
+            } else if (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::hybrid) {
+                drafter_kind = draft::Kind::none;
+            }
+        }
         if (shared_weights.embed.data == nullptr &&
-            (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::hybrid)) {
+            (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::dflash2 ||
+             drafter_kind == draft::Kind::hybrid)) {
             drafter_kind = draft::Kind::none;
         }
         draft::Settings draft_settings = resolved.options.drafter;

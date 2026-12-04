@@ -1124,17 +1124,22 @@ void dispatch_gemv(const weights::Dense& w, int m, const gpu::Facts& facts,
     });
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict>
+template <weights::DenseFormat Fmt, int K, l2::Evict Evict>
 void launch_gemv_topk(const uint8_t* w, const float* scales, const __nv_bfloat16* x,
                       const int32_t* row_map, int valid_rows, int m, int top_k, int n_blocks,
                       bool use_pdl, Stream stream, float* stage_vals, int32_t* stage_ids) {
-    constexpr int k_u = (Fmt == weights::DenseFormat::bf16) ? k_mma_u_bf16 : k_mma_u_q_proj;
-    launch_dense(gemv_topk_kernel<Fmt, k_head_hidden, k_u, Evict>,
-                 dim3(static_cast<unsigned>(n_blocks)), 128, 0, 1, false, use_pdl, stream, w,
-                 scales, x, row_map, valid_rows, m, top_k, 0u, stage_vals, stage_ids);
+    constexpr int k_span = (Fmt == weights::DenseFormat::bf16) ? 32 : 64;
+    constexpr int k_u_pref = (Fmt == weights::DenseFormat::bf16) ? k_mma_u_bf16 : k_mma_u_q_proj;
+    constexpr int k_u = (K % (k_span * k_u_pref) == 0) ? k_u_pref
+                        : (K % (k_span * 4) == 0)      ? 4
+                        : (K % (k_span * 2) == 0)      ? 2
+                                                       : 1;
+    launch_dense(gemv_topk_kernel<Fmt, K, k_u, Evict>, dim3(static_cast<unsigned>(n_blocks)), 128,
+                 0, 1, false, use_pdl, stream, w, scales, x, row_map, valid_rows, m, top_k, 0u,
+                 stage_vals, stage_ids);
 }
 
-template <l2::Evict Evict>
+template <int K, l2::Evict Evict>
 void dispatch_gemv_topk_fmt(const weights::Dense& w, const __nv_bfloat16* x, int valid_rows, int m,
                             int top_k, int n_blocks, bool use_pdl, Stream stream,
                             float* stage_vals, int32_t* stage_ids) {
@@ -1142,17 +1147,17 @@ void dispatch_gemv_topk_fmt(const weights::Dense& w, const __nv_bfloat16* x, int
     const auto* sc = static_cast<const float*>(w.scales);
     switch (w.format) {
         case weights::DenseFormat::bf16:
-            launch_gemv_topk<weights::DenseFormat::bf16, Evict>(
+            launch_gemv_topk<weights::DenseFormat::bf16, K, Evict>(
                 wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
                 stage_ids);
             break;
         case weights::DenseFormat::fp8:
-            launch_gemv_topk<weights::DenseFormat::fp8, Evict>(
+            launch_gemv_topk<weights::DenseFormat::fp8, K, Evict>(
                 wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
                 stage_ids);
             break;
         case weights::DenseFormat::int8:
-            launch_gemv_topk<weights::DenseFormat::int8, Evict>(
+            launch_gemv_topk<weights::DenseFormat::int8, K, Evict>(
                 wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
                 stage_ids);
             break;
@@ -1281,14 +1286,14 @@ bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept {
     const bool native = w.format == weights::DenseFormat::bf16 ||
                         w.format == weights::DenseFormat::fp8 ||
                         w.format == weights::DenseFormat::int8;
-    return native && w.cols == k_head_hidden;
+    return native && (w.cols == k_head_hidden || w.cols == 2048);
 }
 
 void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int valid_rows, int top_k,
                float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
                const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && stage_vals && stage_ids, "dense::gemv_topk: null argument");
-    SEPPIA_CHECK(supports_gemv_topk(w, m, top_k) && k == k_head_hidden,
+    SEPPIA_CHECK(supports_gemv_topk(w, m, top_k) && k == w.cols,
                  "dense::gemv_topk: unsupported shape or format");
     SEPPIA_CHECK(valid_rows >= top_k && valid_rows <= w.rows,
                  "dense::gemv_topk: invalid valid_rows");
@@ -1297,12 +1302,20 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
-    if (use_l2) {
-        dispatch_gemv_topk_fmt<l2::Evict::first>(w, xp, valid_rows, m, top_k, n_blocks, use_pdl,
-                                                 stream, stage_vals, stage_ids);
+    if (k == 2048) {
+        if (use_l2) {
+            dispatch_gemv_topk_fmt<2048, l2::Evict::first>(w, xp, valid_rows, m, top_k, n_blocks,
+                                                           use_pdl, stream, stage_vals, stage_ids);
+        } else {
+            dispatch_gemv_topk_fmt<2048, l2::Evict::none>(w, xp, valid_rows, m, top_k, n_blocks,
+                                                          use_pdl, stream, stage_vals, stage_ids);
+        }
+    } else if (use_l2) {
+        dispatch_gemv_topk_fmt<k_head_hidden, l2::Evict::first>(
+            w, xp, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals, stage_ids);
     } else {
-        dispatch_gemv_topk_fmt<l2::Evict::none>(w, xp, valid_rows, m, top_k, n_blocks, use_pdl,
-                                                stream, stage_vals, stage_ids);
+        dispatch_gemv_topk_fmt<k_head_hidden, l2::Evict::none>(
+            w, xp, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals, stage_ids);
     }
 }
 

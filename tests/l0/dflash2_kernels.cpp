@@ -81,7 +81,7 @@ void test_grouped_conv(GpuContext& ctx) {
 }
 
 void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int ring_slots,
-                         int sliding_window, uint64_t seed, const char* label) {
+                         int sliding_window, bool is_causal, uint64_t seed, const char* label) {
     Rng rng(seed);
     const int block_size = 8;
     const int q_heads = 32;
@@ -110,22 +110,24 @@ void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int 
         reinterpret_cast<const __nv_bfloat16*>(kr_dev.get()),
         reinterpret_cast<const __nv_bfloat16*>(vr_dev.get()),
         reinterpret_cast<__nv_bfloat16*>(out_dev.get()), block_size, q_heads, kv_heads, head_dim,
-        pos_dev.get(), 0, ring_slots, sliding_window, ctx.stream.get());
+        pos_dev.get(), 0, ring_slots, sliding_window, is_causal, ctx.stream.get());
     ctx.sync();
 
     const auto ref =
         block_attention_ref(to_f64(q_f), to_f64(kb_f), to_f64(vb_f), to_f64(kr_f), to_f64(vr_f),
                             block_size, q_heads, kv_heads, head_dim, prefix_len, ring_slots,
-                            sliding_window);
+                            sliding_window, is_causal);
     OracleCheck chk{label, 1.5e-2, 1e-2, 1.0};
     SEPPIA_TEST_CHECK(chk(bf16_download(out_dev), ref));
 }
 
 void test_block_attention(GpuContext& ctx) {
-    run_block_attn_case(ctx, 128, 0, 256, 256, 201, "dflash2_attn_d128_empty");
-    run_block_attn_case(ctx, 128, 73, 256, 256, 202, "dflash2_attn_d128_mid");
-    run_block_attn_case(ctx, 128, 619, 256, 256, 203, "dflash2_attn_d128_wrap");
-    run_block_attn_case(ctx, 64, 150, 128, 128, 204, "dflash2_attn_d64_wrap");
+    run_block_attn_case(ctx, 128, 0, 256, 256, false, 201, "dflash2_attn_d128_empty");
+    run_block_attn_case(ctx, 128, 73, 256, 256, false, 202, "dflash2_attn_d128_mid");
+    run_block_attn_case(ctx, 128, 619, 256, 256, false, 203, "dflash2_attn_d128_wrap");
+    run_block_attn_case(ctx, 64, 150, 128, 128, false, 204, "dflash2_attn_d64_wrap");
+    run_block_attn_case(ctx, 128, 0, 256, 256, true, 205, "dflash2_attn_d128_causal_empty");
+    run_block_attn_case(ctx, 128, 619, 256, 256, true, 206, "dflash2_attn_d128_causal_wrap");
 }
 
 void test_topk_candidates(GpuContext& ctx) {
