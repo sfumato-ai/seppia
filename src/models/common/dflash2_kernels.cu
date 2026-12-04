@@ -186,43 +186,65 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     const __nv_bfloat16* x_row = x + static_cast<std::size_t>(lx ? g : 0) * static_cast<std::size_t>(cols);
     const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int grp = warp; grp < num_groups; grp += SplitK) {
-        const std::size_t w_off = static_cast<std::size_t>(grp) * 16u + static_cast<std::size_t>(t) * 4u;
-        const uint4 av = valid_a ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(qa_base + w_off, wpol)
-                                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
-        const uint4 bv = valid_b ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(qb_base + w_off, wpol)
-                                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
-        const float sa = valid_a ? __half2float(__ushort_as_half(__ldg(sa_base + grp))) : 0.0f;
-        const float sb = valid_b ? __half2float(__ushort_as_half(__ldg(sb_base + grp))) : 0.0f;
-        const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
-        const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
-        const __nv_bfloat16* x_grp =
-            x_row + static_cast<std::size_t>(grp) * 128u + static_cast<std::size_t>(t) * 32u;
+    auto load_grp = [&](int grp, uint4& av, uint4& bv, float& sa, float& sb) {
+        const std::size_t w_off =
+            static_cast<std::size_t>(grp) * 16u + static_cast<std::size_t>(t) * 4u;
+        av = valid_a
+                 ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
+                       qa_base + w_off, wpol)
+                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+        bv = valid_b
+                 ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
+                       qb_base + w_off, wpol)
+                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+        sa = valid_a ? __half2float(__ushort_as_half(__ldg(sa_base + grp))) : 0.0f;
+        sb = valid_b ? __half2float(__ushort_as_half(__ldg(sb_base + grp))) : 0.0f;
+    };
 
-        float gacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (warp < num_groups) {
+        uint4 av, bv;
+        float sa, sb;
+        load_grp(warp, av, bv, sa, sb);
+        for (int grp = warp; grp < num_groups; grp += SplitK) {
+            uint4 nav, nbv;
+            float nsa = 0.0f, nsb = 0.0f;
+            const int ngrp = grp + SplitK;
+            if (ngrp < num_groups) load_grp(ngrp, nav, nbv, nsa, nsb);
+
+            const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+            const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
+            const __nv_bfloat16* x_grp =
+                x_row + static_cast<std::size_t>(grp) * 128u + static_cast<std::size_t>(t) * 32u;
+
+            float gacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const uint4 xv = lx ? __ldg(reinterpret_cast<const uint4*>(x_grp + s * 8))
-                                : make_uint4(0u, 0u, 0u, 0u);
-            const uint32_t af0[4] = {
-                i4_pair_to_bf16x2(aw[s]), i4_pair_to_bf16x2(bw[s]),
-                i4_pair_to_bf16x2(aw[s] >> 8), i4_pair_to_bf16x2(bw[s] >> 8),
-            };
-            seppia::kernels::mma_m16n8k16_bf16(gacc, af0, xv.x, xv.y);
-            const uint32_t af1[4] = {
-                i4_pair_to_bf16x2(aw[s] >> 16), i4_pair_to_bf16x2(bw[s] >> 16),
-                i4_pair_to_bf16x2(aw[s] >> 24), i4_pair_to_bf16x2(bw[s] >> 24),
-            };
-            seppia::kernels::mma_m16n8k16_bf16(gacc, af1, xv.z, xv.w);
-        }
-        if (valid_a) {
-            acc[0] = fmaf(gacc[0], sa, acc[0]);
-            acc[1] = fmaf(gacc[1], sa, acc[1]);
-        }
-        if (valid_b) {
-            acc[2] = fmaf(gacc[2], sb, acc[2]);
-            acc[3] = fmaf(gacc[3], sb, acc[3]);
+            for (int s = 0; s < 4; ++s) {
+                const uint4 xv = lx ? __ldg(reinterpret_cast<const uint4*>(x_grp + s * 8))
+                                    : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t af0[4] = {
+                    i4_pair_to_bf16x2(aw[s]), i4_pair_to_bf16x2(bw[s]),
+                    i4_pair_to_bf16x2(aw[s] >> 8), i4_pair_to_bf16x2(bw[s] >> 8),
+                };
+                seppia::kernels::mma_m16n8k16_bf16(gacc, af0, xv.x, xv.y);
+                const uint32_t af1[4] = {
+                    i4_pair_to_bf16x2(aw[s] >> 16), i4_pair_to_bf16x2(bw[s] >> 16),
+                    i4_pair_to_bf16x2(aw[s] >> 24), i4_pair_to_bf16x2(bw[s] >> 24),
+                };
+                seppia::kernels::mma_m16n8k16_bf16(gacc, af1, xv.z, xv.w);
+            }
+            if (valid_a) {
+                acc[0] = fmaf(gacc[0], sa, acc[0]);
+                acc[1] = fmaf(gacc[1], sa, acc[1]);
+            }
+            if (valid_b) {
+                acc[2] = fmaf(gacc[2], sb, acc[2]);
+                acc[3] = fmaf(gacc[3], sb, acc[3]);
+            }
+            av = nav;
+            bv = nbv;
+            sa = nsa;
+            sb = nsb;
         }
     }
 
@@ -598,7 +620,7 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
     }
 }
 
-template <int M, int ChunksPerStep, seppia::kernels::l2::Evict Evict>
+template <int M, int ChunksPerStep, bool Gather, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(ChunksPerStep * 128, (ChunksPerStep == 2) ? 4 : 8)
 q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
                             int cols, int valid_vocab, int top_k, const int32_t* __restrict__ q8_qs,
@@ -670,11 +692,10 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
     for (int r0 = static_cast<int>(blockIdx.x) * k_tile_rows; r0 < valid_vocab; r0 += stride) {
         const int row_a = r0 + r_a;
         const int phys_a =
-            (row_a < valid_vocab) ? ((row_map != nullptr) ? __ldg(row_map + row_a) : row_a) : 0;
+            (row_a < valid_vocab) ? (Gather ? __ldg(row_map + row_a) : row_a) : 0;
         const int row_b = r0 + r_b;
-        const int phys_b = (has_b && row_b < valid_vocab)
-                               ? ((row_map != nullptr) ? __ldg(row_map + row_b) : row_b)
-                               : 0;
+        const int phys_b =
+            (has_b && row_b < valid_vocab) ? (Gather ? __ldg(row_map + row_b) : row_b) : 0;
         const std::uintptr_t base_a = w_base + static_cast<std::size_t>(phys_a) * row_bytes;
         const std::uintptr_t base_b = w_base + static_cast<std::size_t>(phys_b) * row_bytes;
 
@@ -2179,8 +2200,14 @@ void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
     const auto* qw = static_cast<const uint32_t*>(w.data);
     const auto* sc = static_cast<const uint16_t*>(w.scales);
-    const bool use_sk8 = (w.rows <= 512) && ((w.cols >> 7) >= 8);
-    if (use_sk8) {
+    const int num_groups = w.cols >> 7;
+    if (w.rows <= 2560 && num_groups == 16) {
+        if (add_to_out) {
+            int4_gemv_bf16_kernel<16, true><<<grid, 512, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
+        } else {
+            int4_gemv_bf16_kernel<16, false><<<grid, 512, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
+        }
+    } else if (w.rows <= 2560 && num_groups >= 8) {
         if (add_to_out) {
             int4_gemv_bf16_kernel<8, true><<<grid, 256, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
         } else {
@@ -2203,17 +2230,33 @@ bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexce
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u);
 }
 
-template <int MM, int Chunks>
-void launch_q6k_topk_cpasync(dim3 grid, cudaStream_t stream, const uint8_t* w_bytes,
-                             const int32_t* row_map, int k, int valid_vocab, int top_k,
-                             const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
-                             int32_t* stage_ids) {
-    auto fn = q6k_topk_mma_cpasync_kernel<MM, Chunks, seppia::kernels::l2::Evict::first>;
+template <int MM, int Chunks, bool Gather>
+void launch_q6k_topk_cpasync_g(dim3 grid, cudaStream_t stream, const uint8_t* w_bytes,
+                               const int32_t* row_map, int k, int valid_vocab, int top_k,
+                               const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                               int32_t* stage_ids) {
+    auto fn = q6k_topk_mma_cpasync_kernel<MM, Chunks, Gather, seppia::kernels::l2::Evict::first>;
     static const cudaError_t carve =
         cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     CUDA_CHECK(carve);
     fn<<<grid, Chunks * 128, 0, stream>>>(w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
                                           q8_d_ws, stage_vals, stage_ids);
+}
+
+template <int MM, int Chunks>
+void launch_q6k_topk_cpasync(dim3 grid, cudaStream_t stream, const uint8_t* w_bytes,
+                             const int32_t* row_map, int k, int valid_vocab, int top_k,
+                             const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                             int32_t* stage_ids) {
+    if (row_map != nullptr) {
+        launch_q6k_topk_cpasync_g<MM, Chunks, true>(grid, stream, w_bytes, row_map, k, valid_vocab,
+                                                    top_k, q8_qs_ws, q8_d_ws, stage_vals,
+                                                    stage_ids);
+    } else {
+        launch_q6k_topk_cpasync_g<MM, Chunks, false>(grid, stream, w_bytes, nullptr, k, valid_vocab,
+                                                     top_k, q8_qs_ws, q8_d_ws, stage_vals,
+                                                     stage_ids);
+    }
 }
 
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
@@ -2235,14 +2278,10 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
     const dim3 grid(static_cast<unsigned>(n_blocks));
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w_bytes) & 15u) == 0u;
-    const int nchunks = k >> 8;
     auto launch = [&](auto mc) {
         constexpr int MM = std::decay_t<decltype(mc)>::value;
         if constexpr (MM >= 4) {
-            if (aligned16 && (nchunks & 1) == 0 && nchunks >= 2) {
-                launch_q6k_topk_cpasync<MM, 2>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
-                                               top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
-            } else if (aligned16) {
+            if (aligned16) {
                 launch_q6k_topk_cpasync<MM, 1>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
                                                top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
             } else {

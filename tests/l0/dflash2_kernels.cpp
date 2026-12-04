@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "core/host/convert.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
@@ -807,11 +808,110 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
     SEPPIA_TEST_CHECK(chk_cn(bf16_download(h_fused), to_f64(bf16_download(h_ref))));
 }
 
+
+template <class Fn>
+double df_graph_avg_us(Stream stream, int iters, Fn&& fn) {
+    for (int i = 0; i < iters; ++i) fn(i);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    for (int i = 0; i < iters; ++i) fn(i);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaEventRecord(ev0, stream));
+    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    CUDA_CHECK(cudaEventRecord(ev1, stream));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
+}
+
+void run_dflash2_bench(GpuContext& ctx) {
+    const Stream s = ctx.stream.get();
+    std::printf("GPU facts: sms=%d sm=%d.%d\n", ctx.facts.sms, ctx.facts.cc_major,
+                ctx.facts.cc_minor);
+    DeviceArray<uint16_t> x(8 * 16384);
+    DeviceArray<uint16_t> out(8 * 16384);
+    CUDA_CHECK(cudaMemset(x.get(), 0x3c, x.bytes()));
+    auto bench_int4 = [&](const char* tag, int rows, int cols, int m) {
+        const std::size_t qbytes = static_cast<std::size_t>(rows) * (cols / 2);
+        const std::size_t sbytes = static_cast<std::size_t>(rows) * (cols / 128) * 2;
+        const std::size_t slot_b = ((qbytes + sbytes) + 4095) & ~std::size_t(4095);
+        const int slots = static_cast<int>(std::max<std::size_t>(2, (192ull << 20) / slot_b + 1));
+        DeviceArray<uint8_t> pool(slot_b * static_cast<std::size_t>(slots));
+        CUDA_CHECK(cudaMemset(pool.get(), 0x11, pool.bytes()));
+        cuda::sync_setup(nullptr);
+        const double us = df_graph_avg_us(s, slots * 4, [&](int it) {
+            uint8_t* base = pool.get() + static_cast<std::size_t>(it % slots) * slot_b;
+            weights::Dense w{base, base + ((qbytes + 255) & ~std::size_t(255)), nullptr, nullptr,
+                             rows, cols, 128, weights::DenseFormat::int4};
+            dflash2::kernels::int4_gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(x.get()), m, w,
+                                             reinterpret_cast<__nv_bfloat16*>(out.get()), false, s);
+        });
+        std::printf("%-28s M=%d | %8.2f us | %7.1f GB/s\n", tag, m, us,
+                    static_cast<double>(qbytes + sbytes) / (us * 1e3));
+    };
+    bench_int4("int4 [2048,6144]", 2048, 6144, 8);
+    bench_int4("int4 [2048,2048]", 2048, 2048, 8);
+    bench_int4("int4 [12288,2048]", 12288, 2048, 8);
+    bench_int4("int4 [2560,2048]", 2560, 2048, 8);
+    bench_int4("int4 [512,2048]", 512, 2048, 8);
+
+    // q6k_lm_head_topk: 65536 shortlist rows, K=2048, M=7 (both row_map != null and identity)
+    const int vocab = 65536;
+    const int cols = 2048;
+    const int m = 7;
+    const int top_k = 16;
+    const std::size_t wbytes = static_cast<std::size_t>(vocab) * (cols / 256) * 210;
+    const int slots = 2;
+    DeviceArray<uint8_t> wpool(wbytes * slots);
+    CUDA_CHECK(cudaMemset(wpool.get(), 0x11, wpool.bytes()));
+    std::vector<int32_t> rmap_h(vocab);
+    for (int i = 0; i < vocab; ++i) rmap_h[i] = i;
+    DeviceArray<int32_t> rmap(rmap_h);
+    const int n_blocks = q6k_topk_blocks(vocab);
+    const int n_q8 = cols / 32;
+    DeviceArray<int32_t> q8_qs(m * n_q8 * 8);
+    DeviceArray<float> q8_d(m * n_q8);
+    DeviceArray<float> st_vals(m * n_blocks * top_k);
+    DeviceArray<int32_t> st_ids(m * n_blocks * top_k);
+    for (bool mapped : {true, false}) {
+        const double us = df_graph_avg_us(s, 8, [&](int it) {
+            weights::Dense w{wpool.get() + static_cast<std::size_t>(it % slots) * wbytes, nullptr,
+                             nullptr, mapped ? rmap.get() : nullptr, vocab, cols, 0,
+                             weights::DenseFormat::q6_k};
+            dflash2::kernels::q6k_lm_head_topk(reinterpret_cast<const __nv_bfloat16*>(x.get()), m,
+                                               cols, w, vocab, top_k, q8_qs.get(), q8_d.get(),
+                                               st_vals.get(), st_ids.get(), s);
+        });
+        std::printf("%-28s M=%d | %8.2f us | %7.1f GB/s\n",
+                    mapped ? "q6k_topk 65K mapped" : "q6k_topk 65K identity", m, us,
+                    static_cast<double>(wbytes) / (us * 1e3));
+    }
+}
+
 }
 
 int main() {
     if (skip_without_gpu()) return 77;
     GpuContext ctx;
+    if (const char* env = std::getenv("SEPPIA_DFLASH2_BENCH");
+        env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+        run_dflash2_bench(ctx);
+        return 0;
+    }
     return seppia::test::run("dflash2_kernels", [&] {
         test_grouped_conv(ctx);
         test_block_attention(ctx);

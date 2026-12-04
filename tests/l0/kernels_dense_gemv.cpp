@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -1365,12 +1366,175 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
     return ok;
 }
 
+template <class Fn>
+double graph_avg_us(Stream stream, int iters, Fn&& fn) {
+    for (int i = 0; i < iters; ++i) fn(i);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    for (int i = 0; i < iters; ++i) fn(i);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaEventRecord(ev0, stream));
+    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    CUDA_CHECK(cudaEventRecord(ev1, stream));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
+}
+
+struct BenchPool {
+    std::size_t data_bytes = 0;
+    std::size_t scale_bytes = 0;
+    std::size_t slot_bytes = 0;
+    int slots = 0;
+    DeviceArray<uint8_t> buf;
+
+    BenchPool(std::size_t data, std::size_t scales)
+        : data_bytes(data), scale_bytes(scales),
+          slot_bytes(((data + scales) + 4095) & ~std::size_t(4095)),
+          slots(static_cast<int>(std::max<std::size_t>(2, (192ull << 20) / slot_bytes + 1))),
+          buf(slot_bytes * static_cast<std::size_t>(slots)) {
+        CUDA_CHECK(cudaMemset(buf.get(), 0x11, buf.bytes()));
+        cuda::sync_setup(nullptr);
+    }
+
+    weights::Dense desc(int slot, int rows, int cols, weights::DenseFormat fmt) {
+        weights::Dense d{};
+        uint8_t* base = buf.get() + static_cast<std::size_t>(slot % slots) * slot_bytes;
+        d.data = base;
+        d.scales = scale_bytes > 0 ? base + ((data_bytes + 255) & ~std::size_t(255)) : nullptr;
+        d.rows = rows;
+        d.cols = cols;
+        d.format = fmt;
+        return d;
+    }
+};
+
+std::size_t dense_bytes(weights::DenseFormat fmt, int rows, int cols) {
+    const std::size_t n = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    switch (fmt) {
+        case weights::DenseFormat::q5_k: return n / 256 * 176;
+        case weights::DenseFormat::q6_k: return n / 256 * 210;
+        default: return n;
+    }
+}
+
+void run_gemv_bench(const GpuContext& ctx) {
+    using F = weights::DenseFormat;
+    const Stream s = ctx.stream.get();
+    std::printf("GPU facts: sms=%d sm=%d.%d\n", ctx.facts.sms, ctx.facts.cc_major,
+                ctx.facts.cc_minor);
+    DeviceArray<uint16_t> x(static_cast<std::size_t>(8) * 16384);
+    DeviceArray<uint16_t> xn(static_cast<std::size_t>(8) * 8192);
+    CUDA_CHECK(cudaMemset(x.get(), 0x3c, x.bytes()));
+    CUDA_CHECK(cudaMemset(xn.get(), 0x3c, xn.bytes()));
+    DeviceArray<uint16_t> out(static_cast<std::size_t>(8) * 262144);
+    DeviceArray<float> tail(64);
+
+    auto report = [&](const char* tag, int m, std::size_t bytes, double us) {
+        std::printf("%-28s M=%d | %8.2f us | %7.1f GB/s\n", tag, m, us,
+                    static_cast<double>(bytes) / (us * 1e3));
+    };
+    auto gemv_case = [&](const char* tag, F fmt, int rows, int cols, int m) {
+        const bool split = fmt == F::q8_0;
+        const std::size_t db = dense_bytes(fmt, rows, cols);
+        const std::size_t sb = split ? static_cast<std::size_t>(rows) * (cols / 32) * 2 : 0;
+        BenchPool pool(db, sb);
+        dense::prepare_q8_1(x.get(), m, cols, dense::q8_1_needs_sum(fmt), s, 0);
+        const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+            dense::gemv_bf16_prepared(x.get(), m, cols, pool.desc(it, rows, cols, fmt), out.get(),
+                                      ctx.facts, ctx.paths, s, 0);
+        });
+        report(tag, m, db + sb, us);
+    };
+
+    for (int m : {8, 1}) {
+        gemv_case("q8_0 [2048,4096]", F::q8_0, 2048, 4096, m);
+        gemv_case("q8_0 [2048,512]", F::q8_0, 2048, 512, m);
+        gemv_case("q8_0 [9216,2048]", F::q8_0, 9216, 2048, m);
+        gemv_case("q5_k [12288,2048]", F::q5_k, 12288, 2048, m);
+        gemv_case("q6_k [248320,2048]", F::q6_k, 248320, 2048, m);
+        {
+            const int rows = 260;
+            const int cols = 8192;
+            const std::size_t db = dense_bytes(F::q8_0, rows, cols);
+            const std::size_t sb = static_cast<std::size_t>(rows) * (cols / 32) * 2;
+            BenchPool pool(db, sb);
+            dense::SiluQ8Spec spec{};
+            spec.silu_rows = 256;
+            spec.tail_rows = 4;
+            spec.pre_scale = 0.25f;
+            spec.tail_scale = 2.0f;
+            spec.q8_in_slot = 0;
+            spec.q8_out_slot = 1;
+            dense::prepare_q8_1(x.get(), m, cols, false, s, 0);
+            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                dense::gemv_silu_q8(x.get(), m, cols, pool.desc(it, rows, cols, F::q8_0), spec,
+                                    true, out.get(), tail.get(), ctx.facts, ctx.paths, s);
+            });
+            report("silu_q8 [260,8192]", m, db + sb, us);
+        }
+        {
+            const int rows = 8192;
+            const int cols = 256;
+            const std::size_t db = dense_bytes(F::q6_k, rows, cols);
+            BenchPool pool(db, 0);
+            dense::GatedMixSpec spec{};
+            spec.groups = 4;
+            spec.group_dim = 2048;
+            spec.q8_in_slot = 1;
+            spec.q8_out_slot = 0;
+            spec.emit_q8 = true;
+            dense::prepare_q8_1(x.get(), m, cols, false, s, 1);
+            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                dense::gemv_gated_mix(x.get(), xn.get(), m, cols,
+                                      pool.desc(it, rows, cols, F::q6_k), spec, true, out.get(),
+                                      ctx.facts, ctx.paths, s);
+            });
+            report("gated_mix q6_k [8192,256]", m, db, us);
+        }
+        {
+            const int rows = 512;
+            const int cols = 2048;
+            const std::size_t db = dense_bytes(F::q8_0, rows, cols);
+            const std::size_t sb = static_cast<std::size_t>(rows) * (cols / 32) * 2;
+            BenchPool pg(db, sb);
+            BenchPool pu(db, sb);
+            dense::prepare_q8_1(x.get(), m, cols, false, s, 0);
+            const double us = graph_avg_us(s, pg.slots * 4, [&](int it) {
+                (void)dense::gemv_swiglu_bf16_prepared(
+                    x.get(), m, cols, pg.desc(it, rows, cols, F::q8_0),
+                    pu.desc(it, rows, cols, F::q8_0), out.get(), ctx.facts, ctx.paths, s, 0, 1);
+            });
+            report("swiglu q8_0 2x[512,2048]", m, 2 * (db + sb), us);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_dense_gemv", [] {
         GpuContext ctx;
+        if (const char* env = std::getenv("SEPPIA_GEMV_BENCH");
+            env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+            run_gemv_bench(ctx);
+            return;
+        }
         Rng rng(20261201);
         bool ok = true;
 

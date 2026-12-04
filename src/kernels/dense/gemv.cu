@@ -1793,11 +1793,18 @@ void launch_mma_cpasync(dim3 grid, bool use_pdl, cudaStream_t stream, const weig
 }
 
 template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
-void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
+void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                          cudaStream_t stream, Epi epi) {
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
     if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
         const int nchunks = w.cols >> 8;
+        if constexpr (Fmt == weights::DenseFormat::q5_k) {
+            if (sms >= 100) {
+                launch_mma_cpasync<Fmt, M, 1, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8,
+                                                                  epi);
+                return;
+            }
+        }
         if ((nchunks & 1) == 0 && nchunks >= 2) {
             launch_mma_cpasync<Fmt, M, 2, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8, epi);
         } else {
@@ -1855,12 +1862,12 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
     if constexpr (M >= 4 && Epi::k_inputs == 1 && Epi::k_scatter) {
         if (w.format == weights::DenseFormat::q5_k) {
             launch_mma_q5q6_fmt<weights::DenseFormat::q5_k, M, Epi, Gather, Evict>(
-                w, q8, use_pdl, stream, epi);
+                w, q8, sms, use_pdl, stream, epi);
             return;
         }
         if (w.format == weights::DenseFormat::q6_k) {
             launch_mma_q5q6_fmt<weights::DenseFormat::q6_k, M, Epi, Gather, Evict>(
-                w, q8, use_pdl, stream, epi);
+                w, q8, sms, use_pdl, stream, epi);
             return;
         }
         if (w.format == weights::DenseFormat::q8_0 &&
@@ -3062,6 +3069,115 @@ gemv_gated_mix_mma_q6k_single_cta_kernel(weights::Dense w, const int32_t* __rest
     }
 }
 
+template <int M, l2::Evict Evict>
+__global__ void __launch_bounds__(512, 2)
+gemv_gated_mix_mma_q6k_16row_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
+                                    const float2* __restrict__ q8_ds,
+                                    const __nv_bfloat16* __restrict__ xn,
+                                    uint16_t* __restrict__ pair_bf16,
+                                    uint32_t* __restrict__ pair_done,
+                                    uint16_t* __restrict__ out_bf16,
+                                    uint16_t* __restrict__ tap_out, std::size_t tap_row_elems,
+                                    std::size_t tap_col_offset, int32_t* __restrict__ q8_qs_out,
+                                    float2* __restrict__ q8_ds_out, int group_dim) {
+    constexpr int k_groups = 4;
+    constexpr int k_grp_bytes = 16 * static_cast<int>(sizeof(BlockQ6_K));
+    constexpr int k_u4 = (k_grp_bytes + 14 + 15) / 16;
+    __shared__ uint4 s_raw[k_groups][k_u4];
+    __shared__ uint8_t s_off[k_groups];
+    __shared__ float s_red[k_groups][4][M][17];
+    __shared__ bool sm_is_last;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = warp >> 2;
+    const int lw = warp & 3;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int d0 = bx * 16;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    const int tid_g = tid & 127;
+    const std::size_t byte_off =
+        (static_cast<std::size_t>(g) * group_dim + d0) * sizeof(BlockQ6_K);
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(w.data) + byte_off;
+    detail::cp_async16_slice<Evict>(&s_raw[g][tid_g], &s_off[g], addr, k_grp_bytes, tid_g, wpol);
+    if (tid_g + 128 < k_u4) {
+        const int o1 = tid_g + 128;
+        detail::cp_async16_slice<Evict>(&s_raw[g][o1], nullptr, addr, k_grp_bytes, o1, wpol);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(s_raw[g]) + s_off[g];
+    const uint8_t* pa = base + rg * sizeof(BlockQ6_K);
+    const uint8_t* pb = base + (rg + 8) * sizeof(BlockQ6_K);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto load_xd = [&](int mi, int blk) { return __ldg(q8_ds + mi * 8 + blk).x; };
+    mma_q6k_smem_block<M>(pa, pb, lw >> 1, lw & 1, rg, t, 8, 0, q8_qs, load_xd, acc);
+
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        s_red[g][lw][m0][rg] = acc[0];
+        s_red[g][lw][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        s_red[g][lw][m1][rg] = acc[1];
+        s_red[g][lw][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    const int pair = bx >> 1;
+    const int half_id = bx & 1;
+    if (tid < M * 16) {
+        const int pm = tid >> 4;
+        const int pr = tid & 15;
+        const int d = d0 + pr;
+        float mix = 0.0f;
+#pragma unroll
+        for (int kg = 0; kg < k_groups; ++kg) {
+            const float gd = s_red[kg][0][pm][pr] + s_red[kg][1][pm][pr] +
+                             s_red[kg][2][pm][pr] + s_red[kg][3][pm][pr];
+            const float sig = 1.0f / (1.0f + expf(-round_bf16(gd)));
+            const std::size_t xn_off =
+                (static_cast<std::size_t>(pm) * k_groups + kg) * group_dim + d;
+            mix = fmaf(__bfloat162float(__ldg(xn + xn_off)), sig, mix);
+        }
+        const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
+        out_bf16[static_cast<std::size_t>(pm) * group_dim + d] = bf_bits;
+        if (tap_out != nullptr) {
+            tap_out[static_cast<std::size_t>(pm) * tap_row_elems + tap_col_offset + d] = bf_bits;
+        }
+        if (q8_qs_out != nullptr) {
+            pair_bf16[(static_cast<std::size_t>(pair) * M + pm) * 32 + half_id * 16 + pr] = bf_bits;
+        }
+    }
+    if (q8_qs_out != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            sm_is_last = (atomicAdd(pair_done + pair, 1u) == 1u);
+        }
+        __syncthreads();
+        if (!sm_is_last) return;
+        if (tid < M * 32) {
+            const int pm = tid >> 5;
+            const int pr = tid & 31;
+            const uint16_t bf_bits =
+                pair_bf16[(static_cast<std::size_t>(pair) * M + pm) * 32 + pr];
+            const std::size_t blk =
+                static_cast<std::size_t>(pm) * static_cast<std::size_t>(group_dim >> 5) + pair;
+            emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, pr);
+        }
+        __syncthreads();
+        if (tid == 0) pair_done[pair] = 0u;
+    }
+}
+
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
 gemv_gated_mix_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
@@ -3111,7 +3227,8 @@ gemv_gated_mix_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
 template <int M, l2::Evict Evict>
 void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
                             const Q8ScratchDev& q8_out, const __nv_bfloat16* xn,
-                            uint16_t* out_bf16, const GatedMixSpec& spec, cudaStream_t stream) {
+                            uint16_t* out_bf16, const GatedMixSpec& spec, int sms,
+                            cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(spec.group_dim >> 5), static_cast<unsigned>(spec.groups));
     auto* tap_u16 = static_cast<uint16_t*>(spec.tap_out);
     int32_t* q8_qs_out = spec.emit_q8 ? q8_out.qs : nullptr;
@@ -3120,6 +3237,15 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
         if (w.format == weights::DenseFormat::q6_k) {
             if (spec.groups == 4 && w.cols == 256 &&
                 (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
+                if (sms >= 100) {
+                    const dim3 sgrid16(static_cast<unsigned>(spec.group_dim >> 4));
+                    auto* pair_u16 = reinterpret_cast<uint16_t*>(q8_in.split_partial);
+                    launch_dense(gemv_gated_mix_mma_q6k_16row_kernel<M, Evict>, sgrid16, 512, 0, 1,
+                                 false, false, stream, w, q8_in.qs, q8_in.ds, xn, pair_u16,
+                                 q8_in.split_done, out_bf16, tap_u16, spec.tap_row_elems,
+                                 spec.tap_col_offset, q8_qs_out, q8_ds_out, spec.group_dim);
+                    return;
+                }
                 const dim3 sgrid(static_cast<unsigned>(spec.group_dim >> 5));
                 launch_dense(gemv_gated_mix_mma_q6k_single_cta_kernel<M, Evict>, sgrid, 1024, 0, 1,
                              false, false, stream, w, q8_in.qs, q8_in.ds, xn, out_bf16, tap_u16,
@@ -3151,16 +3277,17 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
 template <int M>
 void launch_gated_mix(const weights::Dense& w, const Q8ScratchDev& q8_in,
                       const Q8ScratchDev& q8_out, const __nv_bfloat16* xn, uint16_t* out_bf16,
-                      const GatedMixSpec& spec, bool use_l2, cudaStream_t stream) {
+                      const GatedMixSpec& spec, int sms, bool use_l2, cudaStream_t stream) {
 #if SEPPIA_L2_HINTS
     if (use_l2) {
-        launch_gated_mix_evict<M, l2::Evict::first>(w, q8_in, q8_out, xn, out_bf16, spec, stream);
+        launch_gated_mix_evict<M, l2::Evict::first>(w, q8_in, q8_out, xn, out_bf16, spec, sms,
+                                                    stream);
         return;
     }
 #else
     (void)use_l2;
 #endif
-    launch_gated_mix_evict<M, l2::Evict::none>(w, q8_in, q8_out, xn, out_bf16, spec, stream);
+    launch_gated_mix_evict<M, l2::Evict::none>(w, q8_in, q8_out, xn, out_bf16, spec, sms, stream);
 }
 
 template <int M>
@@ -3348,7 +3475,7 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
     dispatch_m(m, "dense::gemv_gated_mix: m must be in 1..8", [&](auto mc) {
         launch_gated_mix<std::decay_t<decltype(mc)>::value>(w, q8_in, q8_out, xn, out_u16, spec,
-                                                            use_l2, stream);
+                                                            facts.sms, use_l2, stream);
     });
 }
 
