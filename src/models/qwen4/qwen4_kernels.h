@@ -16,18 +16,22 @@ void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int 
 void grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16* out, int tokens,
                            int groups, int group_dim, float eps, cudaStream_t stream);
 
-void hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
+bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
                             __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
-                            int hc_count, bool merged_inject, cudaStream_t stream);
+                            int hc_count, bool merged_inject, cudaStream_t stream,
+                            int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
-void hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat16* mixed,
-                int tokens, int hidden, int hc_count, cudaStream_t stream);
+bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat16* mixed,
+                int tokens, int hidden, int hc_count, cudaStream_t stream,
+                uint16_t* taps = nullptr, int num_taps = 0, int tap_slot = -1,
+                int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
-void hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
+bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
                      const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                      const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
-                     int hc_count, float eps, cudaStream_t stream);
+                     int hc_count, float eps, cudaStream_t stream,
+                     int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
 void swiglu_split_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
                        std::size_t count, cudaStream_t stream);
@@ -60,11 +64,7 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
 
 void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream_t stream);
 
-void hc_contract_to_tap(const __nv_bfloat16* hc_state, uint16_t* taps, int tokens, int hidden,
-                        int hc_count, int num_taps, int tap_slot, cudaStream_t stream);
-
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);
-
 }  // namespace seppia::models::qwen4::kernels_q4

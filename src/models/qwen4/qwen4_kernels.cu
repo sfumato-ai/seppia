@@ -35,6 +35,59 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ int32_t pack_q8x4(int32_t q0, int32_t q1, int32_t q2, int32_t q3) {
+    return static_cast<int32_t>((static_cast<uint32_t>(q0) & 0xFFu) |
+                                ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+                                ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+                                ((static_cast<uint32_t>(q3) & 0xFFu) << 24));
+}
+
+__device__ __forceinline__ void emit_q8_1_lane4(Bf16x8 v, int32_t* dst_qs, float2* dst_ds,
+                                                int sub4) {
+    const float f0 = __low2float(v.p0), f1 = __high2float(v.p0);
+    const float f2 = __low2float(v.p1), f3 = __high2float(v.p1);
+    const float f4 = __low2float(v.p2), f5 = __high2float(v.p2);
+    const float f6 = __low2float(v.p3), f7 = __high2float(v.p3);
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
+                       fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    auto qv = [&](float f) { return max(-127, min(127, __float2int_rn(f * inv_d))); };
+    const int32_t q0 = qv(f0), q1 = qv(f1), q2 = qv(f2), q3 = qv(f3);
+    const int32_t q4 = qv(f4), q5 = qv(f5), q6 = qv(f6), q7 = qv(f7);
+    reinterpret_cast<int2*>(dst_qs)[sub4] =
+        make_int2(pack_q8x4(q0, q1, q2, q3), pack_q8x4(q4, q5, q6, q7));
+    int32_t qsum = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+    if (sub4 == 0) *dst_ds = make_float2(d, d * static_cast<float>(qsum));
+}
+
+__device__ __forceinline__ void emit_q8_1_warp32(float xf, int32_t* dst_qs, float2* dst_ds,
+                                                 int lane) {
+    float amax = fabsf(xf);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
+    const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
+    const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
+    const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
+    const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
+    if ((lane & 3) == 0) {
+        dst_qs[lane >> 2] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    int32_t qsum = q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
+    if (lane == 0) *dst_ds = make_float2(d, d * static_cast<float>(qsum));
+}
+
 __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_down_sync(0xffffffffu, v, offset);
@@ -177,7 +230,8 @@ __global__ void __launch_bounds__(k_threads)
 hc_silu_div_and_inject_kernel(const __nv_bfloat16* __restrict__ src,
                               const __nv_bfloat16* __restrict__ raw_inject,
                               __nv_bfloat16* __restrict__ lo_out, float* __restrict__ inject_out,
-                              int lo_dim, int hc_count, bool merged_inject) {
+                              int lo_dim, int hc_count, bool merged_inject,
+                              int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
     const int t = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int src_stride = merged_inject ? (lo_dim + hc_count) : lo_dim;
@@ -185,9 +239,17 @@ hc_silu_div_and_inject_kernel(const __nv_bfloat16* __restrict__ src,
     const std::size_t lo_row = static_cast<std::size_t>(t) * lo_dim;
     const float inv_hc = 1.0f / static_cast<float>(hc_count);
 
-    for (int c = tid; c < lo_dim; c += k_threads) {
-        const float v = __bfloat162float(src[src_row + c]) * inv_hc;
-        lo_out[lo_row + c] = __float2bfloat16_rn(silu_f32(v));
+    if (q8_qs != nullptr && lo_dim == k_threads) {
+        const float v = __bfloat162float(src[src_row + tid]) * inv_hc;
+        const __nv_bfloat16 bf = __float2bfloat16_rn(silu_f32(v));
+        lo_out[lo_row + tid] = bf;
+        const std::size_t blk = static_cast<std::size_t>(t) * 8 + static_cast<std::size_t>(tid >> 5);
+        emit_q8_1_warp32(__bfloat162float(bf), q8_qs + blk * 8, q8_ds + blk, tid & 31);
+    } else {
+        for (int c = tid; c < lo_dim; c += k_threads) {
+            const float v = __bfloat162float(src[src_row + c]) * inv_hc;
+            lo_out[lo_row + c] = __float2bfloat16_rn(silu_f32(v));
+        }
     }
     if (inject_out != nullptr && (merged_inject || raw_inject != nullptr)) {
         const __nv_bfloat16* const inj_src =
@@ -202,7 +264,9 @@ hc_silu_div_and_inject_kernel(const __nv_bfloat16* __restrict__ src,
 
 __global__ void __launch_bounds__(k_threads)
 hc_pre_mix_vec8_kernel(const Bf16x8* __restrict__ xn, const Bf16x8* __restrict__ gate,
-                       Bf16x8* __restrict__ mixed, int tokens, int n_vec, int hc_count) {
+                       Bf16x8* __restrict__ mixed, int tokens, int n_vec, int hc_count,
+                       Bf16x8* __restrict__ taps, int num_taps, int tap_slot,
+                       int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
     const std::size_t total = static_cast<std::size_t>(tokens) * n_vec;
     if (idx >= total) return;
@@ -232,11 +296,23 @@ hc_pre_mix_vec8_kernel(const Bf16x8* __restrict__ xn, const Bf16x8* __restrict__
     out.p2 = __floats2bfloat162_rn(a4 / hc_f, a5 / hc_f);
     out.p3 = __floats2bfloat162_rn(a6 / hc_f, a7 / hc_f);
     mixed[idx] = out;
+    if (taps != nullptr) {
+        const std::size_t tap_off =
+            (t * static_cast<std::size_t>(num_taps) + static_cast<std::size_t>(tap_slot)) *
+                static_cast<std::size_t>(n_vec) +
+            vd;
+        taps[tap_off] = out;
+    }
+    if (q8_qs != nullptr) {
+        const std::size_t blk = idx >> 2;
+        emit_q8_1_lane4(out, q8_qs + blk * 8, q8_ds + blk, static_cast<int>(threadIdx.x) & 3);
+    }
 }
 
 __global__ void __launch_bounds__(k_threads)
 hc_pre_mix_kernel(const __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __restrict__ gate,
-                  __nv_bfloat16* __restrict__ mixed, int tokens, int hidden, int hc_count) {
+                  __nv_bfloat16* __restrict__ mixed, int tokens, int hidden, int hc_count,
+                  __nv_bfloat16* __restrict__ taps, int num_taps, int tap_slot) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
     const std::size_t total = static_cast<std::size_t>(tokens) * hidden;
     if (idx >= total) return;
@@ -250,7 +326,16 @@ hc_pre_mix_kernel(const __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __r
         const float g = sigmoid_f32(__bfloat162float(gate[off]));
         acc = fmaf(x, g, acc);
     }
-    mixed[idx] = __float2bfloat16_rn(acc / static_cast<float>(hc_count));
+    const __nv_bfloat16 out = __float2bfloat16_rn(acc / static_cast<float>(hc_count));
+    mixed[idx] = out;
+    if (taps != nullptr) {
+        const std::size_t tap_off =
+            (static_cast<std::size_t>(t) * static_cast<std::size_t>(num_taps) +
+             static_cast<std::size_t>(tap_slot)) *
+                static_cast<std::size_t>(hidden) +
+            static_cast<std::size_t>(d);
+        taps[tap_off] = out;
+    }
 }
 
 template <bool HasShared, bool BlockIsF32, bool WithNorm>
@@ -262,7 +347,7 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
                             const float* __restrict__ inject_w,
                             const float4* __restrict__ next_norm_w,
                             Bf16x8* __restrict__ hc_norm_out, int hidden, int hc_count,
-                            float eps) {
+                            float eps, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
     const int tc = static_cast<int>(blockIdx.x);
     const int t = tc / hc_count;
     const int c = tc - t * hc_count;
@@ -333,6 +418,12 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
             normed.p3 = __floats2bfloat162_rn(__low2float(h_new.p3) * inv_rms * w1.z,
                                               __high2float(h_new.p3) * inv_rms * w1.w);
             hc_norm_out[hc_vec_off] = normed;
+            if (q8_qs != nullptr) {
+                const std::size_t blk =
+                    static_cast<std::size_t>(tc) * static_cast<std::size_t>(n_vec >> 2) +
+                    static_cast<std::size_t>(tid >> 2);
+                emit_q8_1_lane4(normed, q8_qs + blk * 8, q8_ds + blk, tid & 3);
+            }
         }
     }
 }
@@ -388,11 +479,12 @@ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
 }
 
 template <bool HasShared, bool BlockIsF32, bool WithNorm>
-void launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
+bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                             const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
                             const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                             const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
-                            int hidden, int hc_count, float eps, cudaStream_t stream) {
+                            int hidden, int hc_count, float eps, cudaStream_t stream,
+                            int32_t* q8_qs, float* q8_ds) {
     const unsigned grid = static_cast<unsigned>(tokens * hc_count);
     const bool aligned =
         is_aligned_16(hc_state) &&
@@ -401,20 +493,25 @@ void launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
         (!HasShared || is_aligned_16(shared_out)) &&
         (!WithNorm || (is_aligned_16(next_norm_w) && is_aligned_16(hc_norm_out)));
     if (hidden > 0 && hidden <= 8 * k_threads && (hidden & 7) == 0 && aligned) {
+        const bool emit_q8 = WithNorm && (q8_qs != nullptr) && (q8_ds != nullptr) &&
+                             ((hidden & 255) == 0);
         hc_post_combine_vec8_kernel<HasShared, BlockIsF32, WithNorm>
             <<<grid, k_threads, 0, stream>>>(
                 reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const float4*>(block_f32),
                 reinterpret_cast<const Bf16x8*>(block_bf16),
                 reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit, inject_w,
                 reinterpret_cast<const float4*>(next_norm_w),
-                reinterpret_cast<Bf16x8*>(hc_norm_out), hidden, hc_count, eps);
-    } else {
-        hc_post_combine_scalar_kernel<HasShared, BlockIsF32, WithNorm>
-            <<<grid, k_threads, 0, stream>>>(hc_state, block_f32, block_bf16, shared_out,
-                                             shared_gate_logit, inject_w, next_norm_w, hc_norm_out,
-                                             hidden, hc_count, eps);
+                reinterpret_cast<Bf16x8*>(hc_norm_out), hidden, hc_count, eps,
+                emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return emit_q8;
     }
+    hc_post_combine_scalar_kernel<HasShared, BlockIsF32, WithNorm>
+        <<<grid, k_threads, 0, stream>>>(hc_state, block_f32, block_bf16, shared_out,
+                                         shared_gate_logit, inject_w, next_norm_w, hc_norm_out,
+                                         hidden, hc_count, eps);
     CUDA_CHECK(cudaGetLastError());
+    return false;
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -709,65 +806,6 @@ copy_f32_device_kernel(const float* __restrict__ src, float* __restrict__ dst, s
     dst[idx] = src[idx];
 }
 
-__global__ void __launch_bounds__(k_threads)
-hc_contract_to_tap_vec8_kernel(const Bf16x8* __restrict__ hc_state, Bf16x8* __restrict__ taps,
-                               int tokens, int n_vec, int hc_count, int num_taps, int tap_slot) {
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(tokens) * n_vec;
-    if (idx >= total) return;
-    const std::size_t t = idx / static_cast<std::size_t>(n_vec);
-    const std::size_t vd = idx - t * static_cast<std::size_t>(n_vec);
-    const std::size_t hc_base = t * static_cast<std::size_t>(hc_count) * n_vec + vd;
-
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-    for (int c = 0; c < hc_count; ++c) {
-        const Bf16x8 v = hc_state[hc_base + static_cast<std::size_t>(c) * n_vec];
-        s0 += __low2float(v.p0);
-        s1 += __high2float(v.p0);
-        s2 += __low2float(v.p1);
-        s3 += __high2float(v.p1);
-        s4 += __low2float(v.p2);
-        s5 += __high2float(v.p2);
-        s6 += __low2float(v.p3);
-        s7 += __high2float(v.p3);
-    }
-    const float hc_f = static_cast<float>(hc_count);
-    Bf16x8 out{};
-    out.p0 = __floats2bfloat162_rn(s0 / hc_f, s1 / hc_f);
-    out.p1 = __floats2bfloat162_rn(s2 / hc_f, s3 / hc_f);
-    out.p2 = __floats2bfloat162_rn(s4 / hc_f, s5 / hc_f);
-    out.p3 = __floats2bfloat162_rn(s6 / hc_f, s7 / hc_f);
-    const std::size_t tap_off =
-        (t * static_cast<std::size_t>(num_taps) + static_cast<std::size_t>(tap_slot)) *
-            static_cast<std::size_t>(n_vec) +
-        vd;
-    taps[tap_off] = out;
-}
-
-__global__ void __launch_bounds__(k_threads)
-hc_contract_to_tap_kernel(const __nv_bfloat16* __restrict__ hc_state,
-                          __nv_bfloat16* __restrict__ taps, int tokens, int hidden, int hc_count,
-                          int num_taps, int tap_slot) {
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden);
-    if (idx >= total) return;
-    const std::size_t t = idx / static_cast<std::size_t>(hidden);
-    const std::size_t d = idx - t * static_cast<std::size_t>(hidden);
-    const std::size_t hc_base =
-        t * static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(hidden) + d;
-    float sum = 0.0f;
-    for (int c = 0; c < hc_count; ++c) {
-        sum += __bfloat162float(
-            hc_state[hc_base + static_cast<std::size_t>(c) * static_cast<std::size_t>(hidden)]);
-    }
-    const std::size_t tap_off =
-        (t * static_cast<std::size_t>(num_taps) + static_cast<std::size_t>(tap_slot)) *
-            static_cast<std::size_t>(hidden) +
-        d;
-    taps[tap_off] = __float2bfloat16_rn(sum / static_cast<float>(hc_count));
-}
-
 }  // namespace
 
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
@@ -805,40 +843,57 @@ void grouped_rms_norm_bf16(const __nv_bfloat16* x, const float* w, __nv_bfloat16
     CUDA_CHECK(cudaGetLastError());
 }
 
-void hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
+bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
                             __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
-                            int hc_count, bool merged_inject, cudaStream_t stream) {
-    if (tokens <= 0) return;
+                            int hc_count, bool merged_inject, cudaStream_t stream,
+                            int32_t* q8_qs, float* q8_ds) {
+    if (tokens <= 0) return false;
+    const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && (lo_dim == k_threads);
     hc_silu_div_and_inject_kernel<<<static_cast<unsigned>(tokens), k_threads, 0, stream>>>(
-        src, raw_inject, lo_out, inject_out, lo_dim, hc_count, merged_inject);
+        src, raw_inject, lo_out, inject_out, lo_dim, hc_count, merged_inject,
+        emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr);
     CUDA_CHECK(cudaGetLastError());
+    return emit_q8;
 }
 
-void hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat16* mixed,
-                int tokens, int hidden, int hc_count, cudaStream_t stream) {
-    if (tokens <= 0) return;
-    if ((hidden & 7) == 0 && is_aligned_16(xn) && is_aligned_16(gate) && is_aligned_16(mixed)) {
+bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat16* mixed,
+                int tokens, int hidden, int hc_count, cudaStream_t stream,
+                uint16_t* taps, int num_taps, int tap_slot,
+                int32_t* q8_qs, float* q8_ds) {
+    if (tokens <= 0) return false;
+    const bool write_tap = (taps != nullptr) && (num_taps > 0) && (tap_slot >= 0) &&
+                           (tap_slot < num_taps);
+    const bool tap_aligned = !write_tap || is_aligned_16(taps);
+    if ((hidden & 7) == 0 && is_aligned_16(xn) && is_aligned_16(gate) && is_aligned_16(mixed) &&
+        tap_aligned) {
         const int n_vec = hidden >> 3;
         const std::size_t total = static_cast<std::size_t>(tokens) * n_vec;
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+        const bool emit_q8 = (q8_qs != nullptr) && (q8_ds != nullptr) && ((hidden & 255) == 0);
         hc_pre_mix_vec8_kernel<<<grid, k_threads, 0, stream>>>(
             reinterpret_cast<const Bf16x8*>(xn), reinterpret_cast<const Bf16x8*>(gate),
-            reinterpret_cast<Bf16x8*>(mixed), tokens, n_vec, hc_count);
-    } else {
-        const std::size_t total = static_cast<std::size_t>(tokens) * hidden;
-        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        hc_pre_mix_kernel<<<grid, k_threads, 0, stream>>>(xn, gate, mixed, tokens, hidden,
-                                                          hc_count);
+            reinterpret_cast<Bf16x8*>(mixed), tokens, n_vec, hc_count,
+            write_tap ? reinterpret_cast<Bf16x8*>(taps) : nullptr, num_taps, tap_slot,
+            emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return emit_q8;
     }
+    const std::size_t total = static_cast<std::size_t>(tokens) * hidden;
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+    hc_pre_mix_kernel<<<grid, k_threads, 0, stream>>>(
+        xn, gate, mixed, tokens, hidden, hc_count,
+        write_tap ? reinterpret_cast<__nv_bfloat16*>(taps) : nullptr, num_taps, tap_slot);
     CUDA_CHECK(cudaGetLastError());
+    return false;
 }
 
-void hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
+bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
                      const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                      const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
-                     int hc_count, float eps, cudaStream_t stream) {
-    if (tokens <= 0) return;
+                     int hc_count, float eps, cudaStream_t stream,
+                     int32_t* q8_qs, float* q8_ds) {
+    if (tokens <= 0) return false;
     const bool has_shared = (shared_out != nullptr);
     const bool block_is_f32 = (block_f32 != nullptr);
     const bool with_norm = (next_norm_w != nullptr && hc_norm_out != nullptr);
@@ -850,37 +905,32 @@ void hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
     if (has_shared) {
         if (block_is_f32) {
             if (with_norm) {
-                launch_hc_post_combine<true, true, true>(
+                return launch_hc_post_combine<true, true, true>(
                     hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream);
-            } else {
-                launch_hc_post_combine<true, true, false>(
-                    hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream);
+                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
             }
-        } else {
-            if (with_norm) {
-                launch_hc_post_combine<true, false, true>(
-                    hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream);
-            } else {
-                launch_hc_post_combine<true, false, false>(
-                    hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream);
-            }
+            return launch_hc_post_combine<true, true, false>(
+                hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
         }
-    } else {
-        SEPPIA_CHECK(!block_is_f32, "qwen4::hc_post_combine: unexpected f32 block without shared");
         if (with_norm) {
-            launch_hc_post_combine<false, false, true>(
+            return launch_hc_post_combine<true, false, true>(
                 hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream);
-        } else {
-            launch_hc_post_combine<false, false, false>(
-                hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream);
+                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
         }
+        return launch_hc_post_combine<true, false, false>(
+            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+            next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
     }
+    SEPPIA_CHECK(!block_is_f32, "qwen4::hc_post_combine: unexpected f32 block without shared");
+    if (with_norm) {
+        return launch_hc_post_combine<false, false, true>(
+            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+            next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
+    }
+    return launch_hc_post_combine<false, false, false>(
+        hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+        next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
 }
 
 void swiglu_split_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
@@ -1009,30 +1059,6 @@ void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream
     if (elems == 0) return;
     const unsigned grid = static_cast<unsigned>(math::ceil_div(elems, std::size_t{k_threads}));
     copy_f32_device_kernel<<<grid, k_threads, 0, stream>>>(src, dst, elems);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void hc_contract_to_tap(const __nv_bfloat16* hc_state, uint16_t* taps, int tokens, int hidden,
-                        int hc_count, int num_taps, int tap_slot, cudaStream_t stream) {
-    if (tokens <= 0 || hidden <= 0) return;
-    SEPPIA_CHECK(hc_state != nullptr && taps != nullptr && hc_count > 0 && num_taps > 0 &&
-                     tap_slot >= 0 && tap_slot < num_taps,
-                 "qwen4::hc_contract_to_tap: invalid arguments");
-    if ((hidden & 7) == 0 && is_aligned_16(hc_state) && is_aligned_16(taps)) {
-        const int n_vec = hidden >> 3;
-        const std::size_t total = static_cast<std::size_t>(tokens) * n_vec;
-        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        hc_contract_to_tap_vec8_kernel<<<grid, k_threads, 0, stream>>>(
-            reinterpret_cast<const Bf16x8*>(hc_state), reinterpret_cast<Bf16x8*>(taps), tokens,
-            n_vec, hc_count, num_taps, tap_slot);
-    } else {
-        const std::size_t total =
-            static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden);
-        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        hc_contract_to_tap_kernel<<<grid, k_threads, 0, stream>>>(
-            hc_state, reinterpret_cast<__nv_bfloat16*>(taps), tokens, hidden, hc_count, num_taps,
-            tap_slot);
-    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -880,6 +880,284 @@ bool test_router_softmax(const GpuContext& ctx, Rng& rng, int m, int hidden, int
     return OracleCheck{what, 1e-4, 1e-5, 1.0}(gw, rw) && ok;
 }
 
+DenseMat make_q8_split_dense(Rng& rng, int rows, int cols, double sd) {
+    DenseMat m;
+    m.rows = rows;
+    m.cols = cols;
+    m.fmt = weights::DenseFormat::q8_0;
+    m.ref_vals.resize(static_cast<std::size_t>(rows) * cols);
+    const std::size_t n_blk = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
+    std::vector<uint8_t> qs(static_cast<std::size_t>(rows) * cols);
+    std::vector<uint8_t> ds(n_blk * 2);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < cols / 32; ++b) {
+            const std::size_t gb = static_cast<std::size_t>(r) * (cols / 32) + b;
+            const uint16_t dh = f32_to_f16(static_cast<float>(sd / 64.0 * rng.uniform(0.5, 1.5)));
+            const float df = f16_to_f32(dh);
+            std::memcpy(ds.data() + gb * 2, &dh, 2);
+            for (int j = 0; j < 32; ++j) {
+                const int8_t q = static_cast<int8_t>(static_cast<int>(rng.next() % 255) - 127);
+                qs[gb * 32 + j] = static_cast<uint8_t>(q);
+                m.ref_vals[static_cast<std::size_t>(r) * cols + b * 32 + j] =
+                    static_cast<double>(q) * static_cast<double>(df);
+            }
+        }
+    }
+    m.data.emplace(qs);
+    m.scales.emplace(ds);
+    return m;
+}
+
+bool test_q8_split_plane(const GpuContext& ctx, Rng& rng, int m, int rows, int k) {
+    const DenseMat w = make_q8_split_dense(rng, rows, k, 0.04);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<uint16_t> out_bf16(static_cast<std::size_t>(m) * rows);
+
+    dense::gemv_bf16(dx.get(), m, k, w.desc(), out_bf16.get(), ctx.facts, ctx.paths,
+                     ctx.stream.get());
+    ctx.sync();
+    const auto got = bf16_download(out_bf16);
+    std::vector<double> ref(got.size());
+    for (int i = 0; i < m; ++i) {
+        for (int r = 0; r < rows; ++r) {
+            ref[static_cast<std::size_t>(i) * rows + r] =
+                w.dot(r, &x[static_cast<std::size_t>(i) * k]);
+        }
+    }
+    char what[96];
+    std::snprintf(what, sizeof(what), "q8_0 split-plane M=%d [%d,%d]", m, rows, k);
+    bool ok = true;
+    if (got.size() >= 8) {
+        ok &= check_dp4a_parity(what, got, ref);
+    } else {
+        const auto raw_qs = w.data->download();
+        const auto raw_ds = w.scales->download();
+        const std::size_t n_blk =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(k / 32);
+        std::vector<uint8_t> packed(n_blk * 34);
+        for (std::size_t b = 0; b < n_blk; ++b) {
+            std::memcpy(packed.data() + b * 34, raw_ds.data() + b * 2, 2);
+            std::memcpy(packed.data() + b * 34 + 2, raw_qs.data() + b * 32, 32);
+        }
+        DeviceArray<uint8_t> d_raw(packed);
+        weights::Dense w_raw{d_raw.get(), nullptr, nullptr, nullptr, rows, k, 0,
+                             weights::DenseFormat::q8_0};
+        DeviceArray<uint16_t> out_raw(static_cast<std::size_t>(m) * rows);
+        dense::gemv_bf16(dx.get(), m, k, w_raw, out_raw.get(), ctx.facts, ctx.paths,
+                         ctx.stream.get());
+        ctx.sync();
+        const auto got_raw = bf16_download(out_raw);
+        std::vector<double> raw_d(got_raw.begin(), got_raw.end());
+        ok &= OracleCheck{what, 1.0 / 128.0, 1e-4, 1.0}(got, raw_d);
+    }
+
+    if (m == 1 && rows <= 256) {
+        DeviceArray<uint16_t> dq_out(static_cast<std::size_t>(rows) * k);
+        dense::dequant_rows(w.desc(), dq_out.get(), ctx.stream.get());
+        ctx.sync();
+        const auto dq = bf16_download(dq_out);
+        std::vector<double> rnd(dq.size());
+        for (std::size_t i = 0; i < rnd.size(); ++i) rnd[i] = rbf(w.ref_vals[i]);
+        ok &= OracleCheck{"q8_0 split dequant_rows", 1.0 / 128.0, 1e-5, 0.01}(dq, w.ref_vals, &rnd);
+    }
+    return ok;
+}
+
+bool test_router_softmax_fused(const GpuContext& ctx, Rng& rng, int m, bool ties, bool with_extra) {
+    constexpr int k_hidden = 2048;
+    constexpr int k_experts = 256;
+    constexpr int k_topk = 8;
+    std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_hidden, 0.5);
+    std::vector<float> w = randn_bf16(rng, static_cast<std::size_t>(k_experts) * k_hidden, 0.05);
+    std::vector<float> ew = randn_bf16(rng, static_cast<std::size_t>(k_hidden), 0.05);
+    if (ties) {
+        std::fill(x.begin(), x.end(), 1.0f);
+        std::fill(w.begin(), w.end(), 0.0f);
+        const int tie_ids[] = {0, 7, 31, 32, 33, 64, 128, 191, 255};
+        for (int e : tie_ids) w[static_cast<std::size_t>(e) * k_hidden] = 2.0f;
+    }
+    DeviceArray<uint16_t> dx(to_bf16(x)), dw(to_bf16(w)), dew(to_bf16(ew));
+    DeviceArray<uint16_t> dex(static_cast<std::size_t>(m));
+    DeviceArray<float> wts(static_cast<std::size_t>(m) * k_topk);
+    DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * k_topk);
+
+    const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, ctx.paths, m, k_experts);
+    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+    CUDA_CHECK(cudaMemsetAsync(counters.get(), 0, counters.bytes(), ctx.stream.get()));
+
+    dense::Router args{};
+    args.x_bf16 = dx.get();
+    args.m = m;
+    args.w_bf16 = dw.get();
+    args.bias = nullptr;
+    args.idx = idx.get();
+    args.wts = wts.get();
+    args.hidden = k_hidden;
+    args.experts = k_experts;
+    args.top_k = k_topk;
+    args.use_softmax = true;
+    args.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+    if (with_extra) {
+        args.extra_row_w_bf16 = dew.get();
+        args.extra_row_out_bf16 = dex.get();
+    }
+    dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+    dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+
+    const auto gi = idx.download();
+    const auto gw = wts.download();
+    bool ok = true;
+    std::vector<double> rw(gw.size());
+    for (int i = 0; i < m; ++i) {
+        std::vector<double> logits(k_experts);
+        double max_l = -std::numeric_limits<double>::infinity();
+        for (int e = 0; e < k_experts; ++e) {
+            double l = 0.0;
+            for (int k = 0; k < k_hidden; ++k) {
+                l += static_cast<double>(w[static_cast<std::size_t>(e) * k_hidden + k]) *
+                     x[static_cast<std::size_t>(i) * k_hidden + k];
+            }
+            logits[e] = l;
+            if (l > max_l) max_l = l;
+        }
+        std::vector<int> order(k_experts);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return logits[a] > logits[b]; });
+        double top_sum = 0.0;
+        double top_e[k_topk];
+        for (int r = 0; r < k_topk; ++r) {
+            top_e[r] = std::exp(logits[order[r]] - logits[order[0]]);
+            top_sum += top_e[r];
+        }
+        for (int r = 0; r < k_topk; ++r) {
+            const std::size_t off = static_cast<std::size_t>(i) * k_topk + r;
+            if (gi[off] != order[r]) ok = false;
+            rw[off] = top_e[r] / top_sum;
+        }
+    }
+    char what[96];
+    std::snprintf(what, sizeof(what), "router_softmax_256_fused M=%d%s%s", m, ties ? " ties" : "",
+                  with_extra ? " +extra" : "");
+    std::printf("%s %s: ids %s\n", ok ? "PASS" : "FAIL", what, ok ? "match" : "differ");
+    ok &= OracleCheck{what, 1e-4, 1e-5, 1.0}(gw, rw);
+    if (with_extra) {
+        const auto gex = bf16_download(dex);
+        std::vector<double> rex(static_cast<std::size_t>(m)), rnd(static_cast<std::size_t>(m));
+        for (int i = 0; i < m; ++i) {
+            double s = 0.0;
+            for (int k = 0; k < k_hidden; ++k) {
+                s += static_cast<double>(ew[static_cast<std::size_t>(k)]) *
+                     x[static_cast<std::size_t>(i) * k_hidden + k];
+            }
+            rex[static_cast<std::size_t>(i)] = s;
+            rnd[static_cast<std::size_t>(i)] = rbf(s);
+        }
+        ok &= OracleCheck{"router extra row", 1.0 / 64.0, 2e-5, 0.02}(gex, rex, &rnd);
+    }
+    return ok;
+}
+
+bool test_gemv_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int k) {
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    dense::prepare_q8_1(dx.get(), m, k, true, ctx.stream.get());
+
+    bool ok = true;
+    auto check_mat = [&](const DenseMat& w, const char* tag) {
+        DeviceArray<uint16_t> out(static_cast<std::size_t>(m) * w.rows);
+        dense::gemv_bf16_prepared(dx.get(), m, k, w.desc(), out.get(), ctx.facts, ctx.paths,
+                                  ctx.stream.get());
+        ctx.sync();
+        const auto got = bf16_download(out);
+        std::vector<double> ref(got.size()), rnd(got.size());
+        for (int i = 0; i < m; ++i) {
+            for (int r = 0; r < w.rows; ++r) {
+                const double v = w.dot(r, &x[static_cast<std::size_t>(i) * k]);
+                ref[static_cast<std::size_t>(i) * w.rows + r] = v;
+                rnd[static_cast<std::size_t>(i) * w.rows + r] = rbf(v);
+            }
+        }
+        if (w.fmt == weights::DenseFormat::bf16) {
+            ok &= OracleCheck{tag, 1.0 / 64.0, 2e-5, 0.02}(got, ref, &rnd);
+        } else {
+            ok &= check_dp4a_parity(tag, got, ref);
+        }
+    };
+
+    check_mat(make_q8_split_dense(rng, 512, k, 0.04), "gemv_bf16_prepared q8_0_split");
+    check_mat(make_dense(rng, 256, k, weights::DenseFormat::q4_k, 0.04), "gemv_bf16_prepared q4_k");
+    check_mat(make_dense(rng, 512, k, weights::DenseFormat::q5_k, 0.04), "gemv_bf16_prepared q5_k");
+    check_mat(make_dense(rng, 640, k, weights::DenseFormat::q6_k, 0.04), "gemv_bf16_prepared q6_k");
+    check_mat(make_dense(rng, 256, k, weights::DenseFormat::iq4_xs, 0.04),
+              "gemv_bf16_prepared iq4_xs");
+    check_mat(make_dense(rng, 64, k, weights::DenseFormat::bf16, 0.04),
+              "gemv_bf16_prepared bf16_fallback");
+    return ok;
+}
+
+bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int rows, int k,
+                                    weights::DenseFormat fmt, bool split_q8 = false) {
+    const DenseMat wg =
+        split_q8 ? make_q8_split_dense(rng, rows, k, 0.04) : make_dense(rng, rows, k, fmt, 0.04);
+    const DenseMat wu =
+        split_q8 ? make_q8_split_dense(rng, rows, k, 0.04) : make_dense(rng, rows, k, fmt, 0.04);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
+    DeviceArray<uint16_t> dx(to_bf16(x));
+    DeviceArray<uint16_t> out(static_cast<std::size_t>(m) * rows);
+
+    SEPPIA_TEST_CHECK(dense::supports_gemv_swiglu(wg.desc(), wu.desc(), m));
+    dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get());
+    dense::gemv_swiglu_bf16_prepared(dx.get(), m, k, wg.desc(), wu.desc(), out.get(), ctx.facts,
+                                     ctx.paths, ctx.stream.get());
+    ctx.sync();
+    const auto got = bf16_download(out);
+    DeviceArray<float> g_f32(static_cast<std::size_t>(m) * rows);
+    DeviceArray<float> u_f32(static_cast<std::size_t>(m) * rows);
+    dense::gemv(dx.get(), m, k, wg.desc(), g_f32.get(), ctx.facts, ctx.paths, ctx.stream.get());
+    dense::gemv(dx.get(), m, k, wu.desc(), u_f32.get(), ctx.facts, ctx.paths, ctx.stream.get());
+    ctx.sync();
+    const auto gv = g_f32.download();
+    const auto uv = u_f32.download();
+    std::vector<double> sep_ref(got.size()), sep_rnd(got.size());
+    double err2 = 0.0, ref2 = 0.0;
+    for (int i = 0; i < m; ++i) {
+        for (int r = 0; r < rows; ++r) {
+            const std::size_t idx = static_cast<std::size_t>(i) * rows + r;
+            const double sg = gv[idx];
+            const double su = uv[idx];
+            const double sv = (sg / (1.0 + std::exp(-sg))) * su;
+            sep_ref[idx] = sv;
+            sep_rnd[idx] = rbf(sv);
+            const double g = wg.dot(r, &x[static_cast<std::size_t>(i) * k]);
+            const double u = wu.dot(r, &x[static_cast<std::size_t>(i) * k]);
+            const double rv = (g / (1.0 + std::exp(-g))) * u;
+            const double d = static_cast<double>(got[idx]) - rv;
+            err2 += d * d;
+            ref2 += rv * rv;
+        }
+    }
+    const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+    char what[96];
+    std::snprintf(what, sizeof(what), "gemv_swiglu_bf16_prepared M=%d [%d,%d] %.*s%s", m, rows, k,
+                  static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data(),
+                  split_q8 ? "_split" : "");
+    double sep_err2 = 0.0, sep_ref2 = 0.0;
+    for (std::size_t idx = 0; idx < got.size(); ++idx) {
+        const double d = static_cast<double>(got[idx]) - sep_ref[idx];
+        sep_err2 += d * d;
+        sep_ref2 += sep_ref[idx] * sep_ref[idx];
+    }
+    const double sep_rel_l2 = sep_ref2 > 0.0 ? std::sqrt(sep_err2 / sep_ref2) : std::sqrt(sep_err2);
+    const bool ok = (sep_rel_l2 < 1.0e-2) && (rel_l2 < 2.0e-2);
+    std::printf("%s %s: sep_rel_l2=%.5f f64_rel_l2=%.5f\n", ok ? "PASS" : "FAIL", what,
+                sep_rel_l2, rel_l2);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -953,6 +1231,35 @@ int main() {
         ok &= test_router_softmax(ctx, rng, 2, 256, 37, 4, false);
         ok &= test_router_softmax(ctx, rng, 2, 256, 256, 12, false);
         ok &= test_router_softmax(ctx, rng, 2, 256, 300, 8, false);
+
+        for (int m : {1, 2, 4, 8}) {
+            ok &= test_router_softmax_fused(ctx, rng, m, false, false);
+            ok &= test_router_softmax_fused(ctx, rng, m, false, true);
+        }
+        ok &= test_router_softmax_fused(ctx, rng, 2, true, true);
+
+        for (int m : {1, 8}) {
+            ok &= test_q8_split_plane(ctx, rng, m, 256, 256);
+            ok &= test_q8_split_plane(ctx, rng, m, 512, 2048);
+            ok &= test_q8_split_plane(ctx, rng, m, 260, 8192);
+            ok &= test_q8_split_plane(ctx, rng, m, 2048, 512);
+            ok &= test_q8_split_plane(ctx, rng, m, 2048, 4096);
+            ok &= test_q8_split_plane(ctx, rng, m, 1, 2048);
+            ok &= test_gemv_bf16_prepared(ctx, rng, m, 2048);
+        }
+        for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+                         weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
+                         weights::DenseFormat::iq4_xs}) {
+            for (int m : {1, 8}) {
+                ok &= test_gemv_swiglu_bf16_prepared(ctx, rng, m, 512, 2048, fmt, false);
+            }
+        }
+        for (int m : {1, 8}) {
+            ok &= test_gemv_swiglu_bf16_prepared(ctx, rng, m, 512, 2048,
+                                                 weights::DenseFormat::q8_0, true);
+            ok &= test_gemv_swiglu_bf16_prepared(ctx, rng, m, 640, 2048,
+                                                 weights::DenseFormat::q8_0, true);
+        }
 
         SEPPIA_TEST_CHECK(ok);
     });

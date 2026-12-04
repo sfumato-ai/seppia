@@ -56,6 +56,32 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
+struct Q8Scratch {
+    int32_t* qs = nullptr;
+    float* ds = nullptr;
+};
+
+constexpr bool q8_1_needs_sum(weights::DenseFormat fmt) noexcept {
+    return fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k;
+}
+
+Q8Scratch q8_1_scratch();
+
+bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept;
+
+void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream);
+
+void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                        void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
+                        Stream stream);
+
+bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
+                          int m) noexcept;
+
+void gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w_gate,
+                               const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
+                               const gpu::Paths& paths, Stream stream);
+
 constexpr int gemv_topk_blocks(int valid_rows) noexcept {
     if (valid_rows <= 0) return 0;
     const int tiles = (valid_rows + 63) / 64;
@@ -145,6 +171,8 @@ struct Router {
     int top_k = 8;
     Workspace workspace{};
     bool use_softmax = false;
+    const void* extra_row_w_bf16 = nullptr;
+    void* extra_row_out_bf16 = nullptr;
 };
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);

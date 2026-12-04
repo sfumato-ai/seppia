@@ -420,14 +420,22 @@ void Qwen4Runtime::allocate_scratch() {
         (void)mp.alloc<__nv_bfloat16>(chunk_cap, model_.hidden);
     }
     bool hc_norm_valid = false;
+    bool hc_q8_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
-        run_layer(mp, il, hc_state, hc_norm, hc_norm_valid,
-                  next_layer_norm_w(il, model_.num_layers, false), 0, nullptr, nullptr, true,
-                  false);
+        run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                  next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr, true,
+                  false, false, nullptr);
+    }
+    if (tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)] >= 0) {
+        bool dummy_q8 = false;
+        (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
+                         dummy_q8);
     }
     {
         auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
-        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr);
+        bool dummy_q8 = false;
+        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr, false, false,
+                                  nullptr, 0, -1, dummy_q8);
         make_lm_head().forward(mp, final_h, {nullptr, 1, model_.vocab_size});
     }
     state_->prefill_scratch.resize(std::max(mp.total_bytes(), std::size_t{4096}));

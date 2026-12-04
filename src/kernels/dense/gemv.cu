@@ -954,12 +954,26 @@ constexpr int k_q8_max_inputs = 3;
 constexpr int k_q8_max_m = 8;
 constexpr int k_q8_max_blocks = 512;
 
-struct Q8Scratch {
+struct Q8ScratchDev {
     int32_t* qs = nullptr;
     float2* ds = nullptr;
 };
 
-Q8Scratch q8_scratch_for_current_device() {
+bool dp4a_eligible(const weights::Dense& w) noexcept {
+    if (w.data == nullptr || w.rows <= 0 || w.cols <= 0) return false;
+    if (!supports_dp4a_format(w.format) || ((w.cols & 255) != 0)) return false;
+    if ((w.cols >> 5) > k_q8_max_blocks) return false;
+    if (w.format == weights::DenseFormat::q8_0) {
+        if ((reinterpret_cast<std::uintptr_t>(w.data) & 7u) != 0u) return false;
+        if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
+            return false;
+        }
+        return true;
+    }
+    return (reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u;
+}
+
+Q8ScratchDev q8_scratch_for_current_device() {
     constexpr std::size_t k_qs_bytes = static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m *
                                        k_q8_max_blocks * 8 * sizeof(int32_t);
     constexpr std::size_t k_ds_bytes =
@@ -990,7 +1004,7 @@ Q8Scratch q8_scratch_for_current_device() {
             ptrs[d].store(base, std::memory_order_release);
         }
     }
-    return Q8Scratch{reinterpret_cast<int32_t*>(base),
+    return Q8ScratchDev{reinterpret_cast<int32_t*>(base),
                      reinterpret_cast<float2*>(base + k_qs_bytes)};
 }
 
@@ -1016,11 +1030,53 @@ quantize_x_q8_1_kernel(int cols, int nblocks, int32_t* __restrict__ q8_qs,
     if (lane == 0) q8_ds[out_idx] = make_float2(d, s);
 }
 
+template <int M, bool NeedsSum>
+__global__ void __launch_bounds__(128)
+quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int cols, int nblocks,
+                            int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int total = M * nblocks;
+    if (idx >= total) return;
+    const int m = idx / nblocks;
+    const int b = idx - m * nblocks;
+    float d = 0.0f;
+    float s = 0.0f;
+    quantize_x32_warp<NeedsSum>(x + static_cast<std::size_t>(m) * cols + b * 32,
+                                q8_qs + static_cast<std::size_t>(idx) * 8, d, &s, lane);
+    if (lane == 0) q8_ds[idx] = make_float2(d, s);
+}
+
+template <weights::DenseFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
+__device__ __forceinline__ void dp4a_row_accum(const weights::Dense& w, int phys_row, int sk,
+                                               int nchunks, const int32_t* __restrict__ q8_qs,
+                                               const float2* __restrict__ q8_ds, int nblocks,
+                                               uint64_t wpol, int lane, float (&acc)[M]) {
+    if constexpr (Fmt == weights::DenseFormat::q8_0) {
+        const bool use_512 = (w.scales != nullptr) && ((nchunks & 1) == 0) &&
+                             ((nchunks >> 1) >= WarpsPerRow) &&
+                             ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
+        if (use_512) {
+            const int nchunks512 = nchunks >> 1;
+            for (int cb = sk; cb < nchunks512; cb += WarpsPerRow) {
+                dot512_q8_0_split<M, Evict>(w, phys_row, cb, nchunks512, q8_qs, q8_ds, nblocks,
+                                            wpol, lane, acc);
+            }
+            return;
+        }
+    }
+    for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
+        dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol, lane,
+                                   acc);
+    }
+}
+
 template <weights::DenseFormat Fmt, int M, int WarpsPerRow, class Epi, l2::Evict Evict>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, (M <= 3 ? 4 : 3))
 gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
                  const float2* __restrict__ q8_ds_base, uint32_t zero_opaque, Epi epi) {
-    static_assert(WarpsPerRow == 1 || WarpsPerRow == 4 || WarpsPerRow == 8);
+    static_assert(WarpsPerRow == 1 || WarpsPerRow == 2 || WarpsPerRow == 4 || WarpsPerRow == 8);
     static_assert(WarpsPerRow == 1 || (Epi::k_inputs == 1 && Epi::k_scatter));
     constexpr int k_rows_per_cta = 8 / WarpsPerRow;
 
@@ -1048,10 +1104,8 @@ gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
         const std::size_t in_off = static_cast<std::size_t>(in) * M * nblocks;
         const int32_t* q8_qs = q8_qs_base + in_off * 8;
         const float2* q8_ds = q8_ds_base + in_off;
-        for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
-            dot256_dp4a<Fmt, M, Evict>(w, phys_row, cb, nchunks, q8_qs, q8_ds, nblocks, wpol, lane,
-                                       acc);
-        }
+        dp4a_row_accum<Fmt, M, WarpsPerRow, Evict>(w, phys_row, sk, nchunks, q8_qs, q8_ds, nblocks,
+                                                   wpol, lane, acc);
     }
 
     if constexpr (WarpsPerRow == 1) {
@@ -1091,19 +1145,131 @@ gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
     }
 }
 
+template <weights::DenseFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
+__global__ void __launch_bounds__(256, (M <= 3 ? 4 : 3))
+gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
+                        const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
+                        uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
+    static_assert(WarpsPerRow == 1 || WarpsPerRow == 2 || WarpsPerRow == 4);
+    constexpr int k_rows_per_cta = 4 / WarpsPerRow;
+    constexpr int k_wpr2 = 2 * WarpsPerRow;
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int lr = warp / k_wpr2;
+    const int sub = warp - lr * k_wpr2;
+    const int is_up = (sub >= WarpsPerRow) ? 1 : 0;
+    const int sk = is_up ? (sub - WarpsPerRow) : sub;
+    const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + lr;
+    const bool valid = row < w_gate.rows;
+    const int cols = w_gate.cols;
+    const int nblocks = cols >> 5;
+    const int nchunks = cols >> 8;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    pdl_fence_and_launch(zero_opaque);
+
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+
+    if (valid) {
+        weights::Dense w = w_gate;
+        if (is_up) {
+            w.data = w_up.data;
+            w.scales = w_up.scales;
+        }
+        dp4a_row_accum<Fmt, M, WarpsPerRow, Evict>(w, row, sk, nchunks, q8_qs, q8_ds, nblocks,
+                                                   wpol, lane, acc);
+    }
+
+    __shared__ float sm_red[k_rows_per_cta][2][WarpsPerRow][M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float part = warp_reduce_sum(acc[m]);
+        if (lane == 0) sm_red[lr][is_up][sk][m] = part;
+    }
+    __syncthreads();
+
+    if (static_cast<int>(threadIdx.x) < k_rows_per_cta) {
+        const int r = static_cast<int>(threadIdx.x);
+        const int out_row = static_cast<int>(blockIdx.x) * k_rows_per_cta + r;
+        if (out_row < w_gate.rows) {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float g = 0.0f;
+                float u = 0.0f;
+#pragma unroll
+                for (int k = 0; k < WarpsPerRow; ++k) {
+                    g += sm_red[r][0][k][m];
+                    u += sm_red[r][1][k][m];
+                }
+                const float y = (g / (1.0f + expf(-g))) * u;
+                out_bf16[static_cast<std::size_t>(m) * w_gate.rows + out_row] =
+                    f32_to_bf16_bits(y);
+            }
+        }
+    }
+}
+
 template <int M, class Epi, bool Gather>
-void launch_tile_format(const weights::Dense& w, bool use_pdl, bool use_l2, cudaStream_t stream,
-                        Epi epi) {
-    const int nblocks = w.cols >> 5;
-    const bool use_dp4a = supports_dp4a_format(w.format) && ((w.cols & 255) == 0) &&
-                          (nblocks <= k_q8_max_blocks) &&
-                          ((reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u);
-    if (use_dp4a) {
-        const Q8Scratch q8 = q8_scratch_for_current_device();
+void launch_dp4a_gemv(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
+                      bool use_l2, cudaStream_t stream, Epi epi) {
+    auto launch_evict = [&](auto evict_tag) {
+        constexpr l2::Evict k_evict = std::decay_t<decltype(evict_tag)>::value;
+        auto run_wpr = [&](auto wpr_tag) {
+            constexpr int k_wpr = std::decay_t<decltype(wpr_tag)>::value;
+            constexpr int k_rpc = 8 / k_wpr;
+            const dim3 grid(static_cast<unsigned>((w.rows + k_rpc - 1) / k_rpc));
+            dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
+                constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+                launch_dense(gemv_dp4a_kernel<k_fmt, M, k_wpr, Epi, k_evict>, grid, 256, 0, 1,
+                             false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+            });
+        };
+        if constexpr (Epi::k_allow_splitk && !Gather) {
+            const int nchunks = w.cols >> 8;
+            const int target = (sms > 0 ? sms : 82) * 4;
+            if (w.rows <= target && nchunks >= 8) {
+                run_wpr(std::integral_constant<int, 8>{});
+                return;
+            }
+            if (w.rows <= 2 * target && nchunks >= 4) {
+                run_wpr(std::integral_constant<int, 4>{});
+                return;
+            }
+            if (w.rows <= 4 * target && nchunks >= 2) {
+                run_wpr(std::integral_constant<int, 2>{});
+                return;
+            }
+        }
+        run_wpr(std::integral_constant<int, 1>{});
+    };
+#if SEPPIA_L2_HINTS
+    if constexpr (Epi::k_allow_splitk) {
+        if (use_l2) {
+            launch_evict(std::integral_constant<l2::Evict, l2::Evict::first>{});
+            return;
+        }
+    } else {
+        (void)use_l2;
+    }
+    launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
+#else
+    (void)use_l2;
+    launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
+#endif
+}
+
+template <int M, class Epi, bool Gather>
+void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use_l2,
+                        cudaStream_t stream, Epi epi) {
+    if (dp4a_eligible(w)) {
+        const int nblocks = w.cols >> 5;
+        const Q8ScratchDev q8 = q8_scratch_for_current_device();
         const dim3 qgrid(static_cast<unsigned>((M * nblocks + 3) / 4),
                          static_cast<unsigned>(Epi::k_inputs));
-        const bool needs_sum =
-            w.format == weights::DenseFormat::q4_k || w.format == weights::DenseFormat::q5_k;
+        const bool needs_sum = q8_1_needs_sum(w.format);
         if (needs_sum) {
             quantize_x_q8_1_kernel<M, true, Epi><<<qgrid, 128, 0, stream>>>(
                 w.cols, nblocks, q8.qs, q8.ds, epi);
@@ -1112,47 +1278,7 @@ void launch_tile_format(const weights::Dense& w, bool use_pdl, bool use_l2, cuda
                 w.cols, nblocks, q8.qs, q8.ds, epi);
         }
         CUDA_CHECK(cudaGetLastError());
-
-        auto launch_evict = [&](auto evict_tag) {
-            constexpr l2::Evict k_evict = std::decay_t<decltype(evict_tag)>::value;
-            auto run_wpr = [&](auto wpr_tag) {
-                constexpr int k_wpr = std::decay_t<decltype(wpr_tag)>::value;
-                constexpr int k_rpc = 8 / k_wpr;
-                const dim3 grid(static_cast<unsigned>((w.rows + k_rpc - 1) / k_rpc));
-                dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
-                    constexpr weights::DenseFormat k_fmt =
-                        std::decay_t<decltype(fmt_tag)>::value;
-                    launch_dense(gemv_dp4a_kernel<k_fmt, M, k_wpr, Epi, k_evict>, grid, 256, 0, 1,
-                                 false, use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
-                });
-            };
-            if constexpr (Epi::k_allow_splitk && !Gather) {
-                const int nchunks = w.cols >> 8;
-                if (w.rows <= 288 && nchunks >= 8) {
-                    run_wpr(std::integral_constant<int, 8>{});
-                    return;
-                }
-                if (w.rows <= 512 && nchunks >= 4) {
-                    run_wpr(std::integral_constant<int, 4>{});
-                    return;
-                }
-            }
-            run_wpr(std::integral_constant<int, 1>{});
-        };
-#if SEPPIA_L2_HINTS
-        if constexpr (Epi::k_allow_splitk) {
-            if (use_l2) {
-                launch_evict(std::integral_constant<l2::Evict, l2::Evict::first>{});
-                return;
-            }
-        } else {
-            (void)use_l2;
-        }
-        launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
-#else
-        (void)use_l2;
-        launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
-#endif
+        launch_dp4a_gemv<M, Epi, Gather>(w, q8, sms, use_pdl, use_l2, stream, epi);
         return;
     }
 
@@ -1182,7 +1308,7 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
 
         if (w.format != weights::DenseFormat::bf16 && w.format != weights::DenseFormat::fp8 &&
             w.format != weights::DenseFormat::int8) {
-            launch_tile_format<MM, E, Gather>(w, use_pdl, use_l2, stream, epi);
+            launch_tile_format<MM, E, Gather>(w, facts.sms, use_pdl, use_l2, stream, epi);
             return;
         }
 
@@ -1495,7 +1621,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
             auto epi = make(mc);
             dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
                 constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
-                launch_tile_format<MM, decltype(epi), k_gather>(w, use_pdl, use_l2, stream, epi);
+                launch_tile_format<MM, decltype(epi), k_gather>(w, facts.sms, use_pdl, use_l2, stream, epi);
             });
         });
     }
@@ -1511,6 +1637,121 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream);
+}
+
+Q8Scratch q8_1_scratch() {
+    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+    return Q8Scratch{q8.qs, reinterpret_cast<float*>(q8.ds)};
+}
+
+bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
+    return m >= 1 && m <= k_q8_max_m && dp4a_eligible(w);
+}
+
+void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream) {
+    SEPPIA_CHECK(x_bf16 != nullptr, "dense::prepare_q8_1: null input");
+    SEPPIA_CHECK(m >= 1 && m <= k_q8_max_m, "dense::prepare_q8_1: m must be in 1..8");
+    SEPPIA_CHECK(cols > 0 && (cols & 255) == 0 && (cols >> 5) <= k_q8_max_blocks,
+                 "dense::prepare_q8_1: invalid cols");
+    const int nblocks = cols >> 5;
+    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+    const dim3 qgrid(static_cast<unsigned>((m * nblocks + 3) / 4));
+    const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
+    dispatch_m(m, "dense::prepare_q8_1: m must be in 1..8", [&](auto mc) {
+        constexpr int MM = std::decay_t<decltype(mc)>::value;
+        if (needs_sum) {
+            quantize_x_q8_1_flat_kernel<MM, true>
+                <<<qgrid, 128, 0, stream>>>(xp, cols, nblocks, q8.qs, q8.ds);
+        } else {
+            quantize_x_q8_1_flat_kernel<MM, false>
+                <<<qgrid, 128, 0, stream>>>(xp, cols, nblocks, q8.qs, q8.ds);
+        }
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w,
+                        void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
+                        Stream stream) {
+    if (!can_prepare_q8_1(w, m) || w.cols != cols) {
+        gemv_bf16(x_bf16, m, cols, w, out_bf16, facts, paths, stream);
+        return;
+    }
+    SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
+    validate_dense(w, cols, true);
+    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    dispatch_m(m, "dense::gemv_bf16_prepared: m must be in 1..8", [&](auto mc) {
+        constexpr int MM = std::decay_t<decltype(mc)>::value;
+        GemvEpi<MM> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr,
+                        static_cast<uint16_t*>(out_bf16)};
+        dispatch_bool(w.row_map != nullptr, [&](auto gather_tag) {
+            constexpr bool k_gather = std::decay_t<decltype(gather_tag)>::value;
+            launch_dp4a_gemv<MM, GemvEpi<MM>, k_gather>(w, q8, facts.sms, use_pdl, use_l2, stream,
+                                                        epi);
+        });
+    });
+}
+
+bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
+                          int m) noexcept {
+    return m >= 1 && m <= k_q8_max_m && dp4a_eligible(w_gate) && dp4a_eligible(w_up) &&
+           w_gate.format == w_up.format && w_gate.rows == w_up.rows && w_gate.cols == w_up.cols &&
+           w_gate.row_map == nullptr && w_up.row_map == nullptr;
+}
+
+void gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w_gate,
+                               const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
+                               const gpu::Paths& paths, Stream stream) {
+    (void)x_bf16;
+    SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_swiglu_bf16_prepared: null output");
+    SEPPIA_CHECK(supports_gemv_swiglu(w_gate, w_up, m) && w_gate.cols == cols,
+                 "dense::gemv_swiglu_bf16_prepared: unsupported weights");
+    validate_dense(w_gate, cols, false);
+    validate_dense(w_up, cols, false);
+    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    auto* out_u16 = static_cast<uint16_t*>(out_bf16);
+    const int nchunks = cols >> 8;
+    const int target = (facts.sms > 0 ? facts.sms : 82) * 4;
+    dispatch_m(m, "dense::gemv_swiglu_bf16_prepared: m must be in 1..8", [&](auto mc) {
+        constexpr int MM = std::decay_t<decltype(mc)>::value;
+        auto launch_evict = [&](auto evict_tag) {
+            constexpr l2::Evict k_evict = std::decay_t<decltype(evict_tag)>::value;
+            auto run_wpr = [&](auto wpr_tag) {
+                constexpr int k_wpr = std::decay_t<decltype(wpr_tag)>::value;
+                constexpr int k_rpc = 4 / k_wpr;
+                const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
+                dispatch_dp4a_format(
+                    w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
+                        constexpr weights::DenseFormat k_fmt =
+                            std::decay_t<decltype(fmt_tag)>::value;
+                        launch_dense(gemv_swiglu_dp4a_kernel<k_fmt, MM, k_wpr, k_evict>, grid, 256,
+                                     0, 1, false, use_pdl, stream, w_gate, w_up, q8.qs, q8.ds,
+                                     out_u16, 0u);
+                    });
+            };
+            if (w_gate.rows <= target && nchunks >= 4) {
+                run_wpr(std::integral_constant<int, 4>{});
+            } else if (w_gate.rows <= 2 * target && nchunks >= 2) {
+                run_wpr(std::integral_constant<int, 2>{});
+            } else {
+                run_wpr(std::integral_constant<int, 1>{});
+            }
+        };
+#if SEPPIA_L2_HINTS
+        if (use_l2) {
+            launch_evict(std::integral_constant<l2::Evict, l2::Evict::first>{});
+        } else {
+            launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
+        }
+#else
+        (void)use_l2;
+        launch_evict(std::integral_constant<l2::Evict, l2::Evict::none>{});
+#endif
+    });
 }
 
 bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept {

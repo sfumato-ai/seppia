@@ -132,6 +132,7 @@ struct GraphKey {
     int m = 1;
     int part = 0;
     bool snapshots = false;
+    bool sparse_qsa = false;
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
@@ -295,10 +296,16 @@ class Qwen4Runtime final : public ModelRuntime {
                          nn::Tensor<__nv_bfloat16> out) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                                               nn::Tensor<const __nv_bfloat16> x) const;
-    nn::Tensor<__nv_bfloat16> run_shared_mlp(nn::Ctx& c, const MoeWeights& mw,
-                                             nn::Tensor<const __nv_bfloat16> x) const;
+    void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
+                                  nn::Tensor<const __nv_bfloat16> x,
+                                  nn::Tensor<__nv_bfloat16> out, bool q8_ready) const;
+    nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
+                                                       nn::Tensor<const __nv_bfloat16> x,
+                                                       bool q8_ready) const;
     const float* next_layer_norm_w(int layer_idx, int end_layer,
                                    bool fuse_head_norm) const noexcept;
+    bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
+                                int tokens) const noexcept;
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
@@ -308,27 +315,34 @@ class Qwen4Runtime final : public ModelRuntime {
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                          nn::Tensor<const __nv_bfloat16> hc_state,
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
-                                         float* inject_out) const;
+                                         float* inject_out, bool xn_q8_ready, bool emit_x_q8,
+                                         uint16_t* taps, int num_taps, int tap_slot,
+                                         bool& x_q8_ready) const;
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, bool record_snapshots) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
-                                            nn::Tensor<const __nv_bfloat16> x, bool is_prefill,
-                                            bool record_snapshots) const;
+                                            nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
+                                            bool is_prefill, bool record_snapshots) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
-                                            nn::Tensor<const __nv_bfloat16> x, int pos0,
-                                            const int64_t* pos_dev, const int32_t* mrope_thw,
-                                            bool is_prefill) const;
+                                            nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
+                                            int pos0, const int64_t* pos_dev,
+                                            const int32_t* mrope_thw, bool is_prefill,
+                                            bool sparse_qsa) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
-                             nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
-                             const float* next_norm_w, nn::Tensor<__nv_bfloat16> hc_norm_out,
-                             bool is_prefill) const;
+                             bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
+                             const float* inject_w, const float* next_norm_w,
+                             nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
+                             bool& next_hc_q8_ready, bool is_prefill) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
-                   nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid,
-                   const float* next_norm_w, int pos0, const int64_t* pos_dev,
-                   const int32_t* mrope_thw, bool is_prefill, bool record_snapshots) const;
+                   nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
+                   const float* next_norm_w, bool want_next_hc_q8, int pos0,
+                   const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
+                   bool sparse_qsa, bool record_snapshots, uint16_t* taps_out) const;
 
-    void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots) const;
-    void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots) const;
+    void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots,
+                           bool sparse_qsa = true) const;
+    void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots,
+                           bool sparse_qsa = true) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void rollback_recurrent_to(int accepted_idx);
     void seal_step_all_layers(int m) const;

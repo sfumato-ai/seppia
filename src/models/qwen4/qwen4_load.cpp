@@ -167,6 +167,29 @@ class Loader {
             const auto fmt = storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported quantized dense format for " + std::string(name));
+            if (*fmt == weights::DenseFormat::q8_0 && t.data != nullptr && rows >= 1 &&
+                (cols % 32) == 0) {
+                const std::size_t n_blk =
+                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
+                const std::size_t qs_bytes = static_cast<std::size_t>(rows) * cols;
+                if (t.bytes == n_blk * 34) {
+                    q8_repack_.resize(t.bytes);
+                    const auto* src_bytes = reinterpret_cast<const uint8_t*>(t.data);
+                    uint8_t* qs_dst = q8_repack_.data();
+                    uint8_t* ds_dst = q8_repack_.data() + qs_bytes;
+                    for (std::size_t b = 0; b < n_blk; ++b) {
+                        const uint8_t* blk = src_bytes + b * 34;
+                        std::memcpy(ds_dst + b * 2, blk, 2);
+                        std::memcpy(qs_dst + b * 32, blk + 2, 32);
+                    }
+                    void* d = heap_.alloc(t.bytes, 256);
+                    CUDA_CHECK(cudaMemcpyAsync(d, q8_repack_.data(), t.bytes,
+                                               cudaMemcpyHostToDevice, stream_));
+                    cuda::sync_setup(stream_);
+                    return weights::Dense{d, static_cast<uint8_t*>(d) + qs_bytes, nullptr, nullptr,
+                                          rows, cols, 0, weights::DenseFormat::q8_0};
+                }
+            }
             void* d = raw_upload(t);
             return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
         }
@@ -217,6 +240,56 @@ class Loader {
         }
         cuda::sync_setup(stream_);
         return weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
+    }
+
+    weights::Dense dense_stacked_3(std::string_view n0, int r0, std::string_view n1, int r1,
+                                   std::string_view n2, int r2, int cols) {
+        const checkpoint::TensorInfo& t0 = bundle_.require(n0);
+        const checkpoint::TensorInfo& t1 = bundle_.require(n1);
+        const checkpoint::TensorInfo& t2 = bundle_.require(n2);
+        if (is_float_storage(t0.storage) || t0.storage != t1.storage || t0.storage != t2.storage) {
+            return {};
+        }
+        const auto fmt = storage_to_dense(t0.storage);
+        if (!fmt.has_value()) return {};
+        const int total_rows = r0 + r1 + r2;
+        const std::size_t total_bytes = t0.bytes + t1.bytes + t2.bytes;
+        if (*fmt == weights::DenseFormat::q8_0 && t0.data && t1.data && t2.data &&
+            (cols % 32) == 0) {
+            const std::size_t n_blk =
+                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols / 32);
+            const std::size_t qs_bytes = static_cast<std::size_t>(total_rows) * cols;
+            if (total_bytes == n_blk * 34) {
+                q8_repack_.resize(total_bytes);
+                uint8_t* qs_dst = q8_repack_.data();
+                uint8_t* ds_dst = q8_repack_.data() + qs_bytes;
+                std::size_t boff = 0;
+                const checkpoint::TensorInfo* ts[3] = {&t0, &t1, &t2};
+                const int rs[3] = {r0, r1, r2};
+                for (int i = 0; i < 3; ++i) {
+                    const std::size_t nb =
+                        static_cast<std::size_t>(rs[i]) * static_cast<std::size_t>(cols / 32);
+                    const auto* sb = reinterpret_cast<const uint8_t*>(ts[i]->data);
+                    for (std::size_t b = 0; b < nb; ++b) {
+                        const uint8_t* blk = sb + b * 34;
+                        std::memcpy(ds_dst + (boff + b) * 2, blk, 2);
+                        std::memcpy(qs_dst + (boff + b) * 32, blk + 2, 32);
+                    }
+                    boff += nb;
+                }
+                void* d = heap_.alloc(total_bytes, 256);
+                CUDA_CHECK(cudaMemcpyAsync(d, q8_repack_.data(), total_bytes,
+                                           cudaMemcpyHostToDevice, stream_));
+                cuda::sync_setup(stream_);
+                return weights::Dense{d, static_cast<uint8_t*>(d) + qs_bytes, nullptr, nullptr,
+                                      total_rows, cols, 0, weights::DenseFormat::q8_0};
+            }
+        }
+        auto* d = static_cast<std::byte*>(heap_.alloc(total_bytes, 256));
+        queue_slice(t0, d);
+        queue_slice(t1, d + t0.bytes);
+        queue_slice(t2, d + t0.bytes + t1.bytes);
+        return weights::Dense{d, nullptr, nullptr, nullptr, total_rows, cols, 0, *fmt};
     }
 
     weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden) {
@@ -323,6 +396,7 @@ class Loader {
     bool is_gguf_ = false;
     std::string hf_prefix_;
     std::vector<cuda::UploadSlice> pending_;
+    std::vector<uint8_t> q8_repack_;
 };
 
 HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_prefix,
@@ -486,9 +560,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     const int total_qkv = q_heads * head_dim * 2 + 2 * kv_heads * head_dim;
                     lw.qsa.qkv = ld.dense(gp + "attn_qkv.weight", total_qkv, hidden);
                 } else {
-                    lw.qsa.q = ld.dense(gp + "attn_q.weight", q_heads * head_dim * 2, hidden);
-                    lw.qsa.k = ld.dense(gp + "attn_k.weight", kv_heads * head_dim, hidden);
-                    lw.qsa.v = ld.dense(gp + "attn_v.weight", kv_heads * head_dim, hidden);
+                    lw.qsa.qkv = ld.dense_stacked_3(
+                        gp + "attn_q.weight", q_heads * head_dim * 2, gp + "attn_k.weight",
+                        kv_heads * head_dim, gp + "attn_v.weight", kv_heads * head_dim, hidden);
+                    if (lw.qsa.qkv.data == nullptr) {
+                        lw.qsa.q = ld.dense(gp + "attn_q.weight", q_heads * head_dim * 2, hidden);
+                        lw.qsa.k = ld.dense(gp + "attn_k.weight", kv_heads * head_dim, hidden);
+                        lw.qsa.v = ld.dense(gp + "attn_v.weight", kv_heads * head_dim, hidden);
+                    }
                 }
                 lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, q_heads * head_dim);
                 lw.qsa.q_norm = ld.norm_f32(gp + "attn_q_norm.weight", head_dim, false);
