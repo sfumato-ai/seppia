@@ -27,10 +27,14 @@
 #include <cuda_bf16.h>
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
+#include <initializer_list>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -207,11 +211,38 @@ struct State {
 
     cuda::OwnedStream ple_copy_stream;
     cuda::Event ple_ready_event;
+    cuda::Event ple_consumed_event;
+    std::array<cuda::Event, 2> ple_host_done;
+    std::array<bool, 2> ple_host_in_flight = {false, false};
+    bool ple_dev_in_use = false;
     std::array<cuda::PinnedHost, 2> ple_host_ring;
     cuda::DeviceBuffer ple_dev_raw;
     int ple_ring_slot = 0;
     int ple_max_stage_tokens = 0;
     std::size_t ple_row_bytes = 0;
+    std::vector<int32_t> ple_row_ids;
+    std::vector<int32_t> ple_pretouch_ids;
+    bool ple_pretouch_checked = false;
+    bool ple_pretouch_enabled = true;
+
+    struct PlePretouchWorker {
+        std::thread thread;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<int32_t> rows;
+        const PleHostTable* table = nullptr;
+        uint64_t pending_seq = 0;
+        uint64_t done_seq = 0;
+        bool stop = false;
+
+        PlePretouchWorker() = default;
+        ~PlePretouchWorker() noexcept { shutdown(); }
+        PlePretouchWorker(const PlePretouchWorker&) = delete;
+        PlePretouchWorker& operator=(const PlePretouchWorker&) = delete;
+
+        void submit(const PleHostTable* tbl, std::span<const int32_t> ids);
+        void shutdown() noexcept;
+    } ple_pretouch;
 
     cuda::PinnedHost io_pinned;
     int32_t* host_tokens_pinned = nullptr;
@@ -298,16 +329,33 @@ class Qwen4Runtime final : public ModelRuntime {
 
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
+    struct QuantAct {
+        const void* data = nullptr;
+        const float* scales = nullptr;
+        int rows = 0;
+        int m_pad = 0;
+        int cols = 0;
+        bool is_fp8 = false;
+        bool active = false;
+        bool valid() const noexcept { return active; }
+    };
+
+    int prefill_chunk_cap() const noexcept;
+    QuantAct prepare_prefill_act(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
+                                 std::initializer_list<const weights::Dense*> ws) const;
     void run_linear_bf16(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x,
-                         nn::Tensor<__nv_bfloat16> out) const;
+                         nn::Tensor<__nv_bfloat16> out,
+                         const QuantAct* prefill_act = nullptr) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
-                                              nn::Tensor<const __nv_bfloat16> x) const;
+                                              nn::Tensor<const __nv_bfloat16> x,
+                                              const QuantAct* prefill_act = nullptr) const;
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                   nn::Tensor<const __nv_bfloat16> x,
-                                  nn::Tensor<__nv_bfloat16> out, bool q8_ready) const;
-    nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
-                                                       nn::Tensor<const __nv_bfloat16> x,
-                                                       bool q8_ready) const;
+                                  nn::Tensor<__nv_bfloat16> out, bool q8_ready,
+                                  const QuantAct* prefill_act = nullptr) const;
+    nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(
+        nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
+        const QuantAct* prefill_act = nullptr) const;
     const float* next_layer_norm_w(int layer_idx, int end_layer,
                                    bool fuse_head_norm) const noexcept;
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
@@ -316,6 +364,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
+    void pretouch_ple_async(std::span<const int32_t> tokens,
+                            std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);
 
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,

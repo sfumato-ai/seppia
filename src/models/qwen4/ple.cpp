@@ -2,6 +2,11 @@
 
 #include "core/host/check.h"
 #include "core/host/gguf.h"
+#include "core/host/math.h"
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +83,26 @@ std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view ke
         for (int32_t x : *v) out.push_back(static_cast<uint64_t>(x));
     }
     return out;
+}
+
+void advise_random_range(const std::byte* ptr, std::size_t bytes) noexcept {
+    if (ptr == nullptr || bytes == 0) return;
+#if !defined(_WIN32) && defined(MADV_RANDOM)
+    const std::size_t page = os::page_size_bytes();
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t begin = addr & ~(static_cast<std::uintptr_t>(page) - 1);
+    const std::size_t len = math::align_up(static_cast<std::size_t>(addr - begin) + bytes, page);
+    ::madvise(reinterpret_cast<void*>(begin), len, MADV_RANDOM);
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
+inline void touch_row(const std::byte* src, std::size_t rb) noexcept {
+    const auto* p = reinterpret_cast<const volatile std::byte*>(src);
+    (void)p[0];
+    if (rb > 1) (void)p[rb - 1];
 }
 
 }  // namespace
@@ -297,6 +322,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         total_rows_ = gg->bytes / row_bytes_;
         const os::MappedFile& mf = map_file(gg->file_path);
         SEPPIA_CHECK(gg->file_offset + gg->bytes <= mf.size(), "ple: GGUF table out of bounds");
+        advise_random_range(mf.data() + gg->file_offset, gg->bytes);
         shards_.push_back(Shard{mf.data() + gg->file_offset, 0, total_rows_});
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
@@ -320,6 +346,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const os::MappedFile& mf = map_file(single->file_path);
             SEPPIA_CHECK(single->file_offset + single->bytes <= mf.size(),
                          "ple: safetensors table out of bounds");
+            advise_random_range(mf.data() + single->file_offset, single->bytes);
             shards_.push_back(Shard{mf.data() + single->file_offset, 0, total_rows_});
             return true;
         }
@@ -341,6 +368,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const uint64_t rows = ti->bytes / row_bytes_;
             const os::MappedFile& mf = map_file(ti->file_path);
             SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
+            advise_random_range(mf.data() + ti->file_offset, ti->bytes);
             shards_.push_back(Shard{mf.data() + ti->file_offset, row_cursor, rows});
             row_cursor += rows;
         }
@@ -357,6 +385,16 @@ void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* 
     const std::size_t n = row_ids.size();
     constexpr std::size_t k_prefetch_dist = 8;
 
+    auto find_shard_row = [&](uint64_t r) -> const std::byte* {
+        auto it = std::upper_bound(
+            shards_.begin(), shards_.end(), r,
+            [](uint64_t row, const Shard& sh) { return row < sh.row_begin + sh.row_count; });
+        if (it == shards_.end() || r < it->row_begin || r >= it->row_begin + it->row_count) {
+            return nullptr;
+        }
+        return it->data + (r - it->row_begin) * rb;
+    };
+
     auto gather_range = [&](std::size_t begin, std::size_t end) {
         if (shards_.size() == 1) {
             const Shard& sh = shards_[0];
@@ -367,20 +405,33 @@ void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* 
                 }
                 const uint64_t r = static_cast<uint64_t>(row_ids[i]);
                 SEPPIA_CHECK(r < sh.row_count, "ple: row index out of range");
-                std::memcpy(dst + i * rb, sh.data + r * rb, rb);
+                const std::byte* src = sh.data + r * rb;
+                if (dst != nullptr) {
+                    std::memcpy(dst + i * rb, src, rb);
+                } else {
+                    touch_row(src, rb);
+                }
             }
             return;
         }
         for (std::size_t i = begin; i < end; ++i) {
+            if (i + k_prefetch_dist < end) {
+                const uint64_t pr = static_cast<uint64_t>(row_ids[i + k_prefetch_dist]);
+                if (pr < total_rows_) {
+                    if (const std::byte* psrc = find_shard_row(pr); psrc != nullptr) {
+                        os::prefetch_read(psrc);
+                    }
+                }
+            }
             const uint64_t r = static_cast<uint64_t>(row_ids[i]);
             SEPPIA_CHECK(r < total_rows_, "ple: sharded row index out of range");
-            auto it = std::upper_bound(
-                shards_.begin(), shards_.end(), r,
-                [](uint64_t row, const Shard& sh) { return row < sh.row_begin + sh.row_count; });
-            SEPPIA_CHECK(it != shards_.end() && r >= it->row_begin &&
-                             r < it->row_begin + it->row_count,
-                         "ple: shard lookup failed");
-            std::memcpy(dst + i * rb, it->data + (r - it->row_begin) * rb, rb);
+            const std::byte* src = find_shard_row(r);
+            SEPPIA_CHECK(src != nullptr, "ple: shard lookup failed");
+            if (dst != nullptr) {
+                std::memcpy(dst + i * rb, src, rb);
+            } else {
+                touch_row(src, rb);
+            }
         }
     };
 

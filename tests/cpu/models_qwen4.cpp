@@ -275,12 +275,61 @@ void test_memory_math_and_profiles() {
     SEPPIA_TEST_EQ(fitted_4090, 131072);
 }
 
+void test_ple_host_table_gather_and_pretouch() {
+    const seppia::test::TempDir tmp("seppia_ple_test");
+    const std::filesystem::path st_path = tmp.child("model.safetensors");
+
+    constexpr int k_rows = 32;
+    constexpr int k_cols = 128;
+    const std::size_t data_bytes = static_cast<std::size_t>(k_rows) * k_cols * sizeof(uint16_t);
+    const std::string header =
+        "{\"model.layers.1.ple.ple_embedding.ngram_embedding.weight\":"
+        "{\"dtype\":\"BF16\",\"shape\":[32,128],\"data_offsets\":[0," +
+        std::to_string(data_bytes) + "]}}";
+    const uint64_t hlen = static_cast<uint64_t>(header.size());
+    std::vector<uint16_t> raw(static_cast<std::size_t>(k_rows) * k_cols);
+    for (int r = 0; r < k_rows; ++r) {
+        for (int c = 0; c < k_cols; ++c) {
+            raw[static_cast<std::size_t>(r) * k_cols + c] =
+                static_cast<uint16_t>((r << 8) | (c & 0xFF));
+        }
+    }
+    {
+        std::ofstream out(st_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(raw.data()),
+                  static_cast<std::streamsize>(data_bytes));
+    }
+
+    const checkpoint::Bundle bundle(tmp.path());
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+    q4::PleHostTable table;
+    SEPPIA_TEST_CHECK(table.load_from_bundle(pp, bundle));
+    SEPPIA_TEST_EQ(table.total_rows(), uint64_t{k_rows});
+    SEPPIA_TEST_EQ(table.row_bytes(), static_cast<std::size_t>(k_cols) * sizeof(uint16_t));
+
+    const std::array<int32_t, 5> ids{31, 0, 17, 5, 29};
+    table.gather_rows_raw(ids, nullptr);
+
+    std::vector<uint16_t> gathered(ids.size() * k_cols, 0);
+    table.gather_rows_raw(ids, reinterpret_cast<std::byte*>(gathered.data()));
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        for (int c = 0; c < k_cols; ++c) {
+            const uint16_t expect = static_cast<uint16_t>((ids[i] << 8) | (c & 0xFF));
+            SEPPIA_TEST_EQ(gathered[i * k_cols + c], expect);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     test_classify_and_detect();
     test_layer_pattern();
     test_ple_hash_parity();
+    test_ple_host_table_gather_and_pretouch();
     test_memory_math_and_profiles();
     return 0;
 }

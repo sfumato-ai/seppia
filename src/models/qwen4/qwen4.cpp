@@ -393,9 +393,14 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     if (state_->has_ple) {
         state_->ple_copy_stream = cuda::OwnedStream::create(false);
         state_->ple_ready_event = cuda::Event::create();
+        state_->ple_consumed_event = cuda::Event::create();
+        state_->ple_host_done[0] = cuda::Event::create();
+        state_->ple_host_done[1] = cuda::Event::create();
+        state_->ple_host_in_flight = {false, false};
+        state_->ple_dev_in_use = false;
         state_->ple_row_bytes = weights_->ple_table.row_bytes();
         const int n_heads = weights_->ple_table.params().n_heads;
-        const int chunk_cap = std::max(k_max_decode_m, std::min(cfg_.profile.prefill_chunk_tokens, 1024));
+        const int chunk_cap = std::max(k_max_decode_m, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
         const std::size_t per_tok_bytes = static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
         const std::size_t want_bytes =
             std::min(k_max_ple_ring_bytes, static_cast<std::size_t>(chunk_cap) * per_tok_bytes);
@@ -420,7 +425,7 @@ void Qwen4Runtime::allocate_scratch() {
     const std::size_t decode_bytes = std::max(m0.total_bytes(), m1.total_bytes());
     state_->decode_scratch.resize(std::max(decode_bytes, std::size_t{4096}));
 
-    const int chunk_cap = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 1024));
+    const int chunk_cap = prefill_chunk_cap();
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * model_.hidden;
 
