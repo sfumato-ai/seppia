@@ -236,10 +236,32 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_kernels_blas src/kernels/blas)
   seppia_link(seppia_kernels_blas PUBLIC seppia_core_cuda CUDA::cublasLt)
 
-  foreach(_klib attn dense moe control head)
+  foreach(_klib dense moe control head)
     seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
     seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common seppia_core_cuda)
   endforeach()
+
+  add_library(seppia_kernels_attn STATIC
+    src/kernels/attn/decode_lb.cu
+    src/kernels/attn/decode_m1.cu
+    src/kernels/attn/decode_seal.cu
+    src/kernels/attn/decode_seal_low.cu
+    src/kernels/attn/decode_tc.cu
+    src/kernels/attn/dispatch.cpp
+    src/kernels/attn/gqa_decode.cu
+    src/kernels/attn/gqa_prefill.cu
+    src/kernels/attn/prefill.cu
+    src/kernels/attn/prefill_lb.cu
+    src/kernels/attn/prefill_seal.cu
+    src/kernels/attn/qsa_indexer.cu
+    src/kernels/attn/seal_pack.cu
+  )
+  target_include_directories(seppia_kernels_attn PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  seppia_apply_warnings(seppia_kernels_attn)
+  target_link_libraries(seppia_kernels_attn PUBLIC seppia_kernels_common seppia_core_cuda)
 
 
 
@@ -485,6 +507,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_seal tests/l0/kernels_attn_seal.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_prefill tests/l0/kernels_attn_prefill.cpp seppia_kernels_attn seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_gqa_qsa tests/l0/kernels_gqa_qsa.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_head_sample tests/l0/kernels_head_sample.cpp seppia_kernels_head seppia_gpu_cuda)
     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp seppia_kernels_head seppia_kernels_dense seppia_gpu_cuda)
     seppia_add_test(l0 kernels_draft_block tests/l0/kernels_draft_block.cpp seppia_model_inkling2 seppia_gpu_cuda)
