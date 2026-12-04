@@ -42,17 +42,19 @@ std::optional<weights::DenseFormat> ple_storage_to_dense(weights::Storage s) noe
     }
 }
 
-template <class Fp8Fn, class Int8Fn, class Bf16Fn>
+template <class Fp8Fn, class Q8Fn, class Int8Fn, class Bf16Fn>
 void run_moe_prefill_stage(nn::Ctx& c, const weights::Expert& experts, weights::ExpertFormat fmt,
                            weights::GateUpLayout layout, bool is_gate_up, const uint16_t* in_bf16,
                            int q_rows, int q_cols, int tokens,
                            const kernels::moe::RouteWork& work, uint16_t* out_bf16,
                            const gpu::Facts& facts, const kernels::moe::Shape& shape, Fp8Fn fp8_fn,
-                           Int8Fn int8_fn, Bf16Fn bf16_fn) {
+                           Q8Fn q8_fn, Int8Fn int8_fn, Bf16Fn bf16_fn) {
     const bool use_fp8 =
         kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, facts, shape);
+    const bool use_q8 =
+        !use_fp8 && kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, facts, shape);
     const bool use_int8 =
-        !use_fp8 && !facts.has_fp8 &&
+        !use_fp8 && !use_q8 && !facts.has_fp8 &&
         kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, facts, shape);
     auto tmp = c.scope();
     if (use_fp8) {
@@ -61,6 +63,12 @@ void run_moe_prefill_stage(nn::Ctx& c, const weights::Expert& experts, weights::
         if (c.is_measuring()) return;
         kernels::moe::quantize_fp8(in_bf16, q_rows, q_cols, q_codes.data, q_scales.data, c.stream);
         fp8_fn(experts, q_codes.data, q_scales.data, tokens, work, out_bf16, facts, c.stream);
+    } else if (use_q8) {
+        auto q_codes = c.alloc<int8_t>(q_rows, q_cols);
+        auto q_ds = c.alloc<float>(q_rows, (q_cols / 32) * 2);
+        if (c.is_measuring()) return;
+        kernels::moe::quantize_q8(in_bf16, q_rows, q_cols, q_codes.data, q_ds.data, c.stream);
+        q8_fn(experts, q_codes.data, q_ds.data, tokens, work, out_bf16, facts, c.stream);
     } else if (use_int8) {
         auto q_codes = c.alloc<int8_t>(q_rows, q_cols);
         auto q_scales = c.alloc<float>(q_rows, 1);
@@ -94,6 +102,27 @@ bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Dense*> ws
         if (w != nullptr && kernels::dense::can_prepare_q8_1(*w, tokens)) return true;
     }
     return false;
+}
+
+bool can_prefill_quant_dense(const weights::Dense& w, int m) noexcept {
+    if (m < 64 || w.rows < 64 || w.cols < 256 || (w.cols % 16) != 0 || (w.rows % 16) != 0) {
+        return false;
+    }
+    switch (w.format) {
+        case weights::DenseFormat::q4_0:
+        case weights::DenseFormat::q5_0:
+        case weights::DenseFormat::q8_0:
+        case weights::DenseFormat::iq4_nl:
+        case weights::DenseFormat::mxfp4:
+            return (w.cols % 32) == 0;
+        case weights::DenseFormat::q4_k:
+        case weights::DenseFormat::q5_k:
+        case weights::DenseFormat::q6_k:
+        case weights::DenseFormat::iq4_xs:
+            return (w.cols % 256) == 0;
+        default:
+            return false;
+    }
 }
 
 bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
@@ -130,6 +159,40 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         kernels::dense::gemv_bf16(x.data, x.rows, w.cols, w, out.data, cfg_.facts,
                                   cfg_.profile.precision.paths, c.stream);
         return;
+    }
+    if (can_prefill_quant_dense(w, x.rows) && cfg_.facts.has_fp8) {
+        auto sc = c.scope();
+        const int m_pad = math::align_up(x.rows, 16);
+        auto w_fp8 = c.alloc<uint8_t>(w.rows, w.cols);
+        auto w_scales = c.alloc<float>(w.rows, 1);
+        auto x_fp8 = c.alloc<uint8_t>(m_pad, w.cols);
+        auto x_scales = c.alloc<float>(m_pad, 1);
+        auto y_pad = (m_pad != x.rows) ? c.alloc<__nv_bfloat16>(m_pad, w.rows) : out;
+        auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
+        if (c.is_measuring()) return;
+        kernels::dense::quantize_act_fp8(x.data, x.rows, w.cols, x_fp8.data, x_scales.data,
+                                         c.stream);
+        if (m_pad != x.rows) {
+            CUDA_CHECK(cudaMemsetAsync(
+                x_fp8.data + static_cast<std::size_t>(x.rows) * w.cols, 0,
+                static_cast<std::size_t>(m_pad - x.rows) * w.cols, c.stream));
+        }
+        kernels::dense::dequant_fp8_rows(w, w_fp8.data, w_scales.data, c.stream);
+        const bool ok = kernels::blas::fp8_gemm(
+            x_fp8.data, w.cols, w_fp8.data, w.cols, y_pad.data, w.rows, false, m_pad, w.rows,
+            w.cols, false, blas_ws.data, blas_ws.bytes, c.stream,
+            cfg_.profile.precision.paths.prefill_gemm, cfg_.facts.sms);
+        if (ok) {
+            kernels::dense::scale_bf16_rows_cols(y_pad.data, w.rows, x_scales.data, w_scales.data,
+                                                 x.rows, w.rows, c.stream);
+            if (m_pad != x.rows) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    out.data, y_pad.data,
+                    static_cast<std::size_t>(x.rows) * w.rows * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, c.stream));
+            }
+            return;
+        }
     }
     make_linear(w).forward(c, x, out);
 }
@@ -899,13 +962,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w13_format, lw.moe.experts.gate_up,
                           true, x_u16, tokens, shape.hidden, tokens, work, act_u16, cfg_.facts,
-                          shape, kernels::moe::wgemm_gate_up_fp8, kernels::moe::wgemm_gate_up_int8,
-                          kernels::moe::wgemm_gate_up);
+                          shape, kernels::moe::wgemm_gate_up_fp8, kernels::moe::wgemm_gate_up_q8,
+                          kernels::moe::wgemm_gate_up_int8, kernels::moe::wgemm_gate_up);
     run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w2_format,
                           weights::GateUpLayout::interleaved, false, act_u16, tokens * shape.top_k,
                           shape.inter, tokens, work, down_u16, cfg_.facts, shape,
-                          kernels::moe::wgemm_down_fp8, kernels::moe::wgemm_down_int8,
-                          kernels::moe::wgemm_down);
+                          kernels::moe::wgemm_down_fp8, kernels::moe::wgemm_down_q8,
+                          kernels::moe::wgemm_down_int8, kernels::moe::wgemm_down);
 
     if (!c.is_measuring()) {
         kernels::moe::combine(down_u16, wts.data, tokens,

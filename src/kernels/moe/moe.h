@@ -240,6 +240,20 @@ void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const 
                      int tokens, const RouteWork& work, uint16_t* down_bf16,
                      const gpu::Facts& facts, Stream stream);
 
+bool wgemm_q8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
+                        const gpu::Facts& facts, const Shape& shape = {}) noexcept;
+
+void quantize_q8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, float* out_ds,
+                 Stream stream);
+
+void wgemm_gate_up_q8(const weights::Expert& expert, const int8_t* x_i8, const float* x_ds,
+                      int tokens, const RouteWork& work, uint16_t* act_bf16,
+                      const gpu::Facts& facts, Stream stream);
+
+void wgemm_down_q8(const weights::Expert& expert, const int8_t* act_i8, const float* act_ds,
+                   int tokens, const RouteWork& work, uint16_t* down_bf16,
+                   const gpu::Facts& facts, Stream stream);
+
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
              Stream stream, const Shape& shape = {});
 

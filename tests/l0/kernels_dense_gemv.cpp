@@ -442,6 +442,34 @@ bool test_dequant_and_quantize(const GpuContext& ctx, Rng& rng, weights::DenseFo
     return ok;
 }
 
+
+bool test_dequant_fp8_rows(const GpuContext& ctx, Rng& rng, weights::DenseFormat fmt) {
+    constexpr int k_rows = 70;
+    constexpr int k_cols = 512;
+    const DenseMat w = make_dense(rng, k_rows, k_cols, fmt, 0.05);
+    const weights::Dense wd = w.desc();
+
+    DeviceArray<uint8_t> d_fp8(static_cast<std::size_t>(k_rows) * k_cols);
+    DeviceArray<float> d_fp8_s(k_rows);
+    dense::dequant_fp8_rows(wd, d_fp8.get(), d_fp8_s.get(), ctx.stream.get());
+    ctx.sync();
+
+    const auto h_fp8 = d_fp8.download();
+    const auto h_fp8_s = d_fp8_s.download();
+
+    std::vector<float> got_fp8(w.ref_vals.size());
+    for (int r = 0; r < k_rows; ++r) {
+        for (int c = 0; c < k_cols; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(r) * k_cols + c;
+            got_fp8[idx] = fp8_e4m3_to_f32(h_fp8[idx]) * h_fp8_s[r];
+        }
+    }
+    char what_fp8[64];
+    std::snprintf(what_fp8, sizeof(what_fp8), "dequant_fp8_rows %.*s",
+                  static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data());
+    return OracleCheck{what_fp8, 0.1, 0.06, 0.05}(got_fp8, w.ref_vals);
+}
+
 struct MixCase {
     int nb = 0;
     int q = 1;
@@ -1202,6 +1230,11 @@ int main() {
         for (int m : {1, 2, 3, 8}) ok &= test_router_non_coop(ctx, rng, m, m == 2);
 
         for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+                         weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
+                         weights::DenseFormat::iq4_xs}) {
+            ok &= test_dequant_fp8_rows(ctx, rng, fmt);
+        }
+                for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
                          weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
                          weights::DenseFormat::iq4_xs}) {
             for (int m : {1, 8}) {

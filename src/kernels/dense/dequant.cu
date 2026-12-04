@@ -191,6 +191,44 @@ unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict
     }
 }
 
+
+template <weights::DenseFormat Fmt>
+__global__ void __launch_bounds__(256)
+dequant_tile_fp8_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
+                             float* __restrict__ out_scales) {
+    using Tile = WeightTile<Fmt>;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) >> 5;
+    if (row >= w.rows) return;
+
+    const int cols8 = w.cols >> 3;
+    const int phys_row = w.row_map ? __ldg(w.row_map + row) : row;
+    float amax = 0.0f;
+    for (int i8 = lane; i8 < cols8; i8 += 32) {
+        const int col = i8 * 8;
+        const typename Tile::BlockState st = Tile::load_block(w, phys_row, col / Tile::k_block_k);
+        float f[8];
+        Tile::decode8_f32(st, col % Tile::k_block_k, f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
+    }
+    amax = warp_reduce_max(amax);
+    const float scale = amax * (1.0f / 448.0f);
+    const float inv_s = amax > 0.0f ? (448.0f / amax) : 0.0f;
+    if (lane == 0) out_scales[row] = scale;
+
+    auto* dst = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * w.cols);
+    for (int i8 = lane; i8 < cols8; i8 += 32) {
+        const int col = i8 * 8;
+        const typename Tile::BlockState st = Tile::load_block(w, phys_row, col / Tile::k_block_k);
+        float f[8];
+        Tile::decode8_f32(st, col % Tile::k_block_k, f);
+        dst[i8] = make_uint2(
+            fp8x::f32x4_to_e4m3x4(f[0] * inv_s, f[1] * inv_s, f[2] * inv_s, f[3] * inv_s),
+            fp8x::f32x4_to_e4m3x4(f[4] * inv_s, f[5] * inv_s, f[6] * inv_s, f[7] * inv_s));
+    }
+}
+
 }  // namespace
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
@@ -287,6 +325,26 @@ void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Str
 void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream) {
     launch_unpack_int8<true>(w, out_fp8, w.rows, "dense::unpack_int8_to_fp8: invalid layout",
                              "dense::unpack_int8_to_fp8: null pointer", stream);
+}
+
+void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream) {
+    const char* err = "dense::dequant_fp8_rows: invalid arguments";
+    SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 16 == 0), err);
+    if (w.rows == 0) return;
+    SEPPIA_CHECK(w.data != nullptr && out_fp8 != nullptr && out_scales != nullptr, err);
+    const unsigned grid = static_cast<unsigned>((w.rows + 7) / 8);
+    auto* dst = static_cast<uint8_t*>(out_fp8);
+    dispatch_quant_format(w.format, err, [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        using Tile = WeightTile<k_fmt>;
+        if constexpr (k_fmt == weights::DenseFormat::int4) {
+            SEPPIA_CHECK(w.group_elems == 128 && w.scales != nullptr && (w.cols % 128 == 0), err);
+        } else if constexpr (Tile::k_block_k > 8) {
+            SEPPIA_CHECK((w.cols % Tile::k_block_k) == 0, err);
+        }
+        dequant_tile_fp8_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, dst, out_scales);
+    });
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::dense
