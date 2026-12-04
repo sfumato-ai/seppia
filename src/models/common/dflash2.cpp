@@ -7,6 +7,7 @@
 #include "core/host/convert.h"
 #include "core/host/log.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "core/host/safetensors.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +40,7 @@ struct DraftView {
     const Config* cfg = nullptr;
     int ring_slots = 0;
     int valid_vocab = 0;
+    const int32_t* row_map_dev = nullptr;
     int max_tokens = 0;
     float min_confidence = 0.0f;
     nn::Embedding embed{};
@@ -217,6 +220,9 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 auto q = c.alloc<__nv_bfloat16>(blk, q_dim);
                 auto k = c.alloc<__nv_bfloat16>(blk, kv_dim);
                 auto v_blk = c.alloc<__nv_bfloat16>(blk, kv_dim);
+                const std::size_t attn_ws_bytes = kernels::block_attention_scratch_bytes(
+                    blk, cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim);
+                auto attn_ws = (attn_ws_bytes > 0) ? c.alloc_ws(attn_ws_bytes) : nn::Workspace{};
                 {
                     auto proj_scope = c.scope();
                     auto qkv = c.alloc<__nv_bfloat16>(blk, q_dim + 2 * kv_dim);
@@ -234,7 +240,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                              attn_out.data, blk, cfg.num_attention_heads,
                                              cfg.num_kv_heads, cfg.head_dim,
                                              &v.params->prefix_len, 0, v.ring_slots, sliding,
-                                             cfg.is_causal, c.stream);
+                                             cfg.is_causal, c.stream,
+                                             static_cast<float*>(attn_ws.data), attn_ws.bytes);
                 }
             }
 
@@ -298,7 +305,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     auto unary_logits = c.alloc<float>(num_pred, top_k);
     {
         auto head_scope = c.scope();
-        const weights::Dense& hw = v.lm_head.w;
+        weights::Dense hw = v.lm_head.w;
+        if (v.row_map_dev != nullptr) hw.row_map = v.row_map_dev;
         const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
                                   ? cfg.final_logit_softcapping
                                   : 0.0f;
@@ -313,7 +321,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                                   *v.lm_head.paths, c.stream);
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
-                                    unary_logits.data, c.stream);
+                                    unary_logits.data, c.stream, hw.row_map);
             }
         } else if (kernels::supports_q6k_lm_head_topk(hw, num_pred, top_k)) {
             const int n_blocks = q6k_topk_blocks(v.valid_vocab);
@@ -328,33 +336,35 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                           stage_ids.data, c.stream);
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
-                                    unary_logits.data, c.stream);
+                                    unary_logits.data, c.stream, hw.row_map);
             }
         } else {
-            auto logits = c.alloc<float>(num_pred, v.lm_head.vocab_size());
+            weights::Dense pruned_hw = hw;
+            if (v.valid_vocab < pruned_hw.rows) pruned_hw.rows = v.valid_vocab;
+            auto logits = c.alloc<float>(num_pred, pruned_hw.rows);
             auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
             auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
-            if (seppia::kernels::dense::supports_gemv(hw, num_pred)) {
+            if (seppia::kernels::dense::supports_gemv(pruned_hw, num_pred)) {
                 if (!c.is_measuring()) {
-                    seppia::kernels::dense::gemv(pred_hidden.data, num_pred, hidden, hw,
+                    seppia::kernels::dense::gemv(pred_hidden.data, num_pred, hidden, pruned_hw,
                                                  logits.data, *v.lm_head.facts, *v.lm_head.paths,
                                                  c.stream);
                 }
             } else {
                 const bool need_dequant =
-                    hw.format != weights::DenseFormat::bf16 || hw.row_map != nullptr;
-                auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(hw.rows, hw.cols)
+                    pruned_hw.format != weights::DenseFormat::bf16 || pruned_hw.row_map != nullptr;
+                auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(pruned_hw.rows, pruned_hw.cols)
                                          : nn::Tensor<__nv_bfloat16>{};
                 auto bws = c.alloc_ws(k_blas_ws_bytes);
                 if (!c.is_measuring()) {
-                    const void* w_bf16 = hw.data;
+                    const void* w_bf16 = pruned_hw.data;
                     if (need_dequant) {
-                        seppia::kernels::dense::dequant_rows(hw, w_dq.data, c.stream);
+                        seppia::kernels::dense::dequant_rows(pruned_hw, w_dq.data, c.stream);
                         w_bf16 = w_dq.data;
                     }
                     seppia::kernels::blas::bf16_gemm(
-                        pred_hidden.data, hidden, w_bf16, hidden, logits.data, hw.rows, true,
-                        num_pred, hw.rows, hidden, bws.data, bws.bytes, c.stream,
+                        pred_hidden.data, hidden, w_bf16, hidden, logits.data, pruned_hw.rows, true,
+                        num_pred, pruned_hw.rows, hidden, bws.data, bws.bytes, c.stream,
                         v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
                 }
             }
@@ -362,7 +372,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 kernels::topk_candidates(logits.data, num_pred, v.valid_vocab, logits.cols, top_k,
                                          cfg.output_multiplier, pre_cap, stage_vals.data,
                                          stage_ids.data, cand_ids.data, unary_logits.data,
-                                         c.stream);
+                                         c.stream, hw.row_map);
             }
         }
     }
@@ -976,6 +986,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
+    init_shortlist(stream);
     cuda::sync_setup(stream);
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
@@ -1012,11 +1023,147 @@ draft::Proposal DFlash2::proposal_buffers() const noexcept {
     return p;
 }
 
-void DFlash2::run_draft_pass(nn::Ctx& c) const {
+void DFlash2::init_shortlist(Stream stream) {
+    const int env_vocab = env::integer_or("SEPPIA_DFLASH2_VOCAB", 0);
+    if (env_vocab > 0) {
+        vocab_override_ = std::clamp(env_vocab, cfg_.selector_top_k, valid_vocab_);
+    }
+
+    num_tiers_ = 0;
+    active_tier_ = 0;
+    const bool allow_pruned =
+        (vocab_override_ == 0) && (shared_.unembed.row_map == nullptr) &&
+        (valid_vocab_ > k_shortlist_tier0 + 4096) &&
+        (k_shortlist_tier0 > k_shortlist_hot_slots + cfg_.selector_top_k);
+    if (!allow_pruned) {
+        const int v = (vocab_override_ > 0) ? vocab_override_ : valid_vocab_;
+        tiers_[0] = ShortlistTier{v, v, const_cast<int32_t*>(shared_.unembed.row_map), 0};
+        num_tiers_ = 1;
+        return;
+    }
+
+    constexpr std::array<int, 3> k_candidates = {
+        k_shortlist_tier0, k_shortlist_tier1, k_shortlist_tier2};
+    std::size_t map_elems = 0;
+    for (int tv : k_candidates) {
+        if (tv < valid_vocab_ - 4096 && num_tiers_ < k_max_shortlist_tiers - 1) {
+            tiers_[static_cast<std::size_t>(num_tiers_)] =
+                ShortlistTier{tv, tv - k_shortlist_hot_slots, nullptr, 0};
+            map_elems += static_cast<std::size_t>(tv);
+            ++num_tiers_;
+        }
+    }
+    tiers_[static_cast<std::size_t>(num_tiers_)] = ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0};
+    ++num_tiers_;
+
+    const int pruned_tiers = num_tiers_ - 1;
+    shortlist_map_dev_ =
+        static_cast<int32_t*>(heap_.alloc(map_elems * sizeof(int32_t), 256));
+    const std::size_t hot_pin_bytes =
+        static_cast<std::size_t>(pruned_tiers) * k_shortlist_hot_slots * sizeof(int32_t);
+    auto pinned = cuda::try_pin(hot_pin_bytes);
+    shortlist_hot_pinned_ =
+        pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hot_pin_bytes);
+    hot_mask_.assign(static_cast<std::size_t>(valid_vocab_), 0u);
+
+    std::vector<int32_t> host_init(map_elems);
+    std::size_t off = 0;
+    for (int t = 0; t < pruned_tiers; ++t) {
+        ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+        st.row_map_dev = shortlist_map_dev_ + off;
+        for (int i = 0; i < st.vocab; ++i) {
+            host_init[off + static_cast<std::size_t>(i)] = i;
+        }
+        const uint8_t bit = static_cast<uint8_t>(1u << t);
+        for (int s = 0; s < k_shortlist_hot_slots; ++s) {
+            const int32_t tok = st.hot_offset + s;
+            hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = tok;
+            hot_mask_[static_cast<std::size_t>(tok)] |= bit;
+        }
+        hot_cursor_[static_cast<std::size_t>(t)] = 0;
+        hot_gen_[static_cast<std::size_t>(t)] = 0;
+        off += static_cast<std::size_t>(st.vocab);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), map_elems * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+}
+
+void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
+    if (num_tiers_ <= 1 || vocab_override_ > 0) return;
+    const int special_cut = (valid_vocab_ > 512) ? (valid_vocab_ - 512) : valid_vocab_;
+    const int pruned_tiers = num_tiers_ - 1;
+    for (int32_t raw_id : tokens) {
+        const int32_t id = draft::sanitize_token_id(raw_id);
+        if (id < 0 || id >= valid_vocab_) continue;
+        const bool is_special = (id >= special_cut);
+        const int slot_bit_pos = win_pos_;
+        if (!is_special) {
+            win_pos_ = (win_pos_ + 1) & 31;
+            if (obs_count_ < 32) ++obs_count_;
+        }
+        for (int t = 0; t < pruned_tiers; ++t) {
+            const int hot_base = tiers_[static_cast<std::size_t>(t)].hot_offset;
+            bool covered = (id < hot_base);
+            if (!covered) {
+                const uint8_t bit = static_cast<uint8_t>(1u << t);
+                covered = (hot_mask_[static_cast<std::size_t>(id)] & bit) != 0u;
+                if (!covered) {
+                    const int cur = hot_cursor_[static_cast<std::size_t>(t)];
+                    const int32_t evicted =
+                        hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(cur)];
+                    if (evicted >= 0 && evicted < valid_vocab_) {
+                        hot_mask_[static_cast<std::size_t>(evicted)] &=
+                            static_cast<uint8_t>(~bit);
+                    }
+                    hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(cur)] = id;
+                    hot_mask_[static_cast<std::size_t>(id)] |= bit;
+                    hot_cursor_[static_cast<std::size_t>(t)] =
+                        (cur + 1) & (k_shortlist_hot_slots - 1);
+                    ++hot_gen_[static_cast<std::size_t>(t)];
+                }
+            }
+            if (!is_special) {
+                const uint32_t slot_bit = uint32_t{1} << slot_bit_pos;
+                if (covered) miss_mask_[static_cast<std::size_t>(t)] &= ~slot_bit;
+                else miss_mask_[static_cast<std::size_t>(t)] |= slot_bit;
+            }
+        }
+    }
+
+    int chosen = 0;
+    if (obs_count_ >= 16) {
+        for (int t = 0; t < pruned_tiers; ++t) {
+            const int misses = std::popcount(miss_mask_[static_cast<std::size_t>(t)]);
+            if (misses * 16 > obs_count_) chosen = t + 1;
+            else break;
+        }
+    }
+    active_tier_ = chosen;
+}
+
+void DFlash2::sync_active_shortlist(Stream stream) {
+    if (num_tiers_ <= 1) return;
+    const int t = active_tier_;
+    if (t >= num_tiers_ - 1) return;
+    ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
+    if (st.row_map_dev == nullptr || st.synced_gen == hot_gen_[static_cast<std::size_t>(t)]) return;
+    auto* pin = reinterpret_cast<int32_t*>(shortlist_hot_pinned_.data()) +
+                static_cast<std::size_t>(t) * k_shortlist_hot_slots;
+    std::memcpy(pin, hot_ring_[static_cast<std::size_t>(t)].data(),
+                static_cast<std::size_t>(k_shortlist_hot_slots) * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpyAsync(st.row_map_dev + st.hot_offset, pin,
+                               static_cast<std::size_t>(k_shortlist_hot_slots) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
+}
+
+void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
+    const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
     DraftView dv{};
     dv.cfg = &cfg_;
     dv.ring_slots = ring_slots_;
-    dv.valid_vocab = valid_vocab_;
+    dv.valid_vocab = st.vocab;
+    dv.row_map_dev = st.row_map_dev;
     dv.max_tokens = max_tokens_;
     dv.min_confidence = min_confidence_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
@@ -1057,9 +1204,9 @@ void DFlash2::ensure_graph(Stream stream) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit_chunk(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
     }
-    {
+    for (int t = 0; t < num_tiers_; ++t) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(warm);
+        run_draft_pass(warm, t);
     }
     cuda::sync_setup(stream);
 
@@ -1070,11 +1217,13 @@ void DFlash2::ensure_graph(Stream stream) {
         });
         commit_graphs_[static_cast<std::size_t>(r - 1)].instantiate(stream);
     }
-    draft_graph_.capture(stream, [this, stream]() {
-        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(c);
-    });
-    draft_graph_.instantiate(stream);
+    for (int t = 0; t < num_tiers_; ++t) {
+        draft_graphs_[static_cast<std::size_t>(t)].capture(stream, [this, stream, t]() {
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            run_draft_pass(c, t);
+        });
+        draft_graphs_[static_cast<std::size_t>(t)].instantiate(stream);
+    }
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     cuda::sync_setup(stream);
@@ -1126,19 +1275,24 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
         CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_, anchor_row, row_bytes, cudaMemcpyHostToDevice,
                                    stream));
     }
+    sync_active_shortlist(stream);
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), temperature, seed, stream);
     if (use_cuda_graphs_ && graph_ready_) {
-        draft_graph_.launch(stream);
+        draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(c);
+        run_draft_pass(c, active_tier_);
     }
 }
 
 void DFlash2::reset(Stream stream) {
     last_stream_ = stream;
     length_ = 0;
+    obs_count_ = 0;
+    win_pos_ = 0;
+    miss_mask_.fill(0u);
+    active_tier_ = 0;
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
 }
 
@@ -1146,6 +1300,7 @@ void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_
                           int start_token_pos, Stream stream) {
     last_stream_ = stream;
     if (tokens.empty()) return;
+    observe_tokens(tokens);
     commit_taps_only(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
 }
 
@@ -1155,6 +1310,8 @@ draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temp
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                  "dflash2::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "dflash2::propose: negative token_pos");
+    const std::array<int32_t, 1> anchor_arr{safe_anchor};
+    observe_tokens(anchor_arr);
     launch_draft(safe_anchor, nullptr, token_pos, temperature, seed, stream);
     return proposal_buffers();
 }
@@ -1166,6 +1323,8 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     SEPPIA_CHECK(!verified_tokens.empty(), "dflash2::advance: verified_tokens is empty");
     SEPPIA_CHECK(first_verified_pos >= 1, "dflash2::advance: first_verified_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "dflash2::advance: null verified taps");
+
+    observe_tokens(verified_tokens);
 
     const int commit_rows = static_cast<int>(verified_tokens.size());
     const int commit_start = first_verified_pos - 1;
@@ -1201,8 +1360,9 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), temperature, seed, stream);
         }
+        sync_active_shortlist(stream);
         commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
-        draft_graph_.launch(stream);
+        draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
         length_ = next_pos;
         return proposal_buffers();
     }
@@ -1227,6 +1387,7 @@ void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
     (void)accepted_tokens_dev;
     SEPPIA_CHECK(first_accepted_pos >= 1, "dflash2::finish_round: first_accepted_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "dflash2::finish_round: null verified taps");
+    if (!accepted_tokens.empty()) observe_tokens(accepted_tokens);
     const int commit_rows = static_cast<int>(accepted_tokens.size()) + 1;
     const int commit_start = first_accepted_pos - 1;
     commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);

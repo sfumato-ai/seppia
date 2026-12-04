@@ -18,6 +18,7 @@
 #ifdef SEPPIA_HAS_CUDA
 #include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
+#include "core/cuda/memory.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -34,6 +35,11 @@ inline constexpr int k_max_conv_taps = 4;
 inline constexpr int k_ctx_chunk_rows = 256;
 inline constexpr int k_topk_chunks = 32;
 inline constexpr int k_q6k_topk_max_blocks = 512;
+inline constexpr int k_shortlist_tier0 = 65536;
+inline constexpr int k_shortlist_tier1 = 98304;
+inline constexpr int k_shortlist_tier2 = 151552;
+inline constexpr int k_shortlist_hot_slots = 512;
+inline constexpr int k_max_shortlist_tiers = 4;
 
 constexpr int q6k_topk_blocks(int valid_vocab) noexcept {
     if (valid_vocab <= 0) return 0;
@@ -190,20 +196,24 @@ void store_ring_kv(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16
                    __nv_bfloat16* v_ring, int tokens, int64_t start_pos, int ring_slots,
                    int kv_dim, Stream stream);
 
+std::size_t block_attention_scratch_bytes(int block_size, int q_heads, int kv_heads,
+                                        int head_dim) noexcept;
+
 void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
                      const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size, int q_heads,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
-                     int ring_slots, int sliding_window, bool is_causal, Stream stream);
+                     int ring_slots, int sliding_window, bool is_causal, Stream stream,
+                     float* split_scratch = nullptr, std::size_t split_scratch_bytes = 0);
 
 void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
                 int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
-                float* unary_logits_out, Stream stream);
+                float* unary_logits_out, Stream stream, const int32_t* row_map = nullptr);
 
 void topk_candidates(const float* logits, int rows, int valid_vocab, int row_stride, int top_k,
                      float output_multiplier, float pre_softcap, float* stage_vals,
                      int32_t* stage_ids, int32_t* cand_ids_out, float* unary_logits_out,
-                     Stream stream);
+                     Stream stream, const int32_t* row_map = nullptr);
 
 void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
@@ -270,8 +280,17 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
 
   private:
+    struct ShortlistTier {
+        int vocab = 0;
+        int hot_offset = 0;
+        int32_t* row_map_dev = nullptr;
+        uint32_t synced_gen = 0;
+    };
 
-    void run_draft_pass(nn::Ctx& c) const;
+    void init_shortlist(Stream stream);
+    void observe_tokens(std::span<const int32_t> tokens) noexcept;
+    void sync_active_shortlist(Stream stream);
+    void run_draft_pass(nn::Ctx& c, int tier_idx) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
@@ -287,6 +306,7 @@ class DFlash2 final : public draft::Drafter {
     int ring_slots_ = 0;
     int max_tokens_ = 0;
     int valid_vocab_ = 0;
+    int vocab_override_ = 0;
     int length_ = 0;
     int checkpoint_length_ = 0;
     bool has_checkpoint_ = false;
@@ -314,7 +334,20 @@ class DFlash2 final : public draft::Drafter {
     __nv_bfloat16* commit_taps_stage_dev_ = nullptr;
     bool embed_on_host_ = false;
 
-    cuda::Graph draft_graph_{};
+    std::array<ShortlistTier, k_max_shortlist_tiers> tiers_{};
+    int num_tiers_ = 0;
+    int active_tier_ = 0;
+    int32_t* shortlist_map_dev_ = nullptr;
+    cuda::PinnedHost shortlist_hot_pinned_{};
+    std::vector<uint8_t> hot_mask_;
+    std::array<std::array<int32_t, k_shortlist_hot_slots>, k_max_shortlist_tiers - 1> hot_ring_{};
+    std::array<int, k_max_shortlist_tiers - 1> hot_cursor_{};
+    std::array<uint32_t, k_max_shortlist_tiers - 1> hot_gen_{};
+    int obs_count_ = 0;
+    int win_pos_ = 0;
+    std::array<uint32_t, k_max_shortlist_tiers - 1> miss_mask_{};
+
+    std::array<cuda::Graph, k_max_shortlist_tiers> draft_graphs_{};
     std::array<cuda::Graph, k_max_block_size> commit_graphs_{};
     bool graph_ready_ = false;
 };

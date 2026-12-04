@@ -108,6 +108,11 @@ void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int 
     DeviceArray<uint16_t> out_dev(block_size * q_dim);
     DeviceArray<int64_t> pos_dev(std::vector<int64_t>{prefix_len});
 
+    const std::size_t ws_bytes =
+        dflash2::kernels::block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim);
+    DeviceArray<float> ws_dev(ws_bytes / sizeof(float));
+    DeviceArray<uint16_t> out_split_dev(block_size * q_dim);
+
     dflash2::kernels::block_attention(
         reinterpret_cast<const __nv_bfloat16*>(q_dev.get()),
         reinterpret_cast<const __nv_bfloat16*>(kb_dev.get()),
@@ -116,6 +121,15 @@ void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int 
         reinterpret_cast<const __nv_bfloat16*>(vr_dev.get()),
         reinterpret_cast<__nv_bfloat16*>(out_dev.get()), block_size, q_heads, kv_heads, head_dim,
         pos_dev.get(), 0, ring_slots, sliding_window, is_causal, ctx.stream.get());
+    dflash2::kernels::block_attention(
+        reinterpret_cast<const __nv_bfloat16*>(q_dev.get()),
+        reinterpret_cast<const __nv_bfloat16*>(kb_dev.get()),
+        reinterpret_cast<const __nv_bfloat16*>(vb_dev.get()),
+        reinterpret_cast<const __nv_bfloat16*>(kr_dev.get()),
+        reinterpret_cast<const __nv_bfloat16*>(vr_dev.get()),
+        reinterpret_cast<__nv_bfloat16*>(out_split_dev.get()), block_size, q_heads, kv_heads,
+        head_dim, pos_dev.get(), 0, ring_slots, sliding_window, is_causal, ctx.stream.get(),
+        ws_dev.get(), ws_bytes);
     ctx.sync();
 
     const auto ref =
@@ -124,6 +138,7 @@ void run_block_attn_case(GpuContext& ctx, int head_dim, int64_t prefix_len, int 
                             sliding_window, is_causal);
     OracleCheck chk{label, 1.5e-2, 1e-2, 1.0};
     SEPPIA_TEST_CHECK(chk(bf16_download(out_dev), ref));
+    SEPPIA_TEST_CHECK(chk(bf16_download(out_split_dev), ref));
 }
 
 void test_block_attention(GpuContext& ctx) {
@@ -133,6 +148,7 @@ void test_block_attention(GpuContext& ctx) {
     run_block_attn_case(ctx, 64, 150, 128, 128, false, 204, "dflash2_attn_d64_wrap");
     run_block_attn_case(ctx, 128, 0, 256, 256, true, 205, "dflash2_attn_d128_causal_empty");
     run_block_attn_case(ctx, 128, 619, 256, 256, true, 206, "dflash2_attn_d128_causal_wrap");
+    run_block_attn_case(ctx, 128, 800, 512, 512, false, 207, "dflash2_attn_d128_win512");
 }
 
 void test_topk_candidates(GpuContext& ctx) {
@@ -140,8 +156,6 @@ void test_topk_candidates(GpuContext& ctx) {
     const int rows = 7;
     const int valid_vocab = 200058;
     const int row_stride = 200064;
-    const int top_k = 16;
-
     std::vector<float> logits(static_cast<std::size_t>(rows) * row_stride, 0.0f);
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < valid_vocab; ++c) {
@@ -156,33 +170,35 @@ void test_topk_candidates(GpuContext& ctx) {
     }
 
     DeviceArray<float> logits_dev(logits);
-    DeviceArray<float> stage_vals(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
-    DeviceArray<int32_t> stage_ids(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
-    DeviceArray<int32_t> cand_ids(static_cast<std::size_t>(rows) * top_k);
-    DeviceArray<float> unary_logits(static_cast<std::size_t>(rows) * top_k);
+    for (int top_k : {16, 24}) {
+        DeviceArray<float> stage_vals(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
+        DeviceArray<int32_t> stage_ids(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
+        DeviceArray<int32_t> cand_ids(static_cast<std::size_t>(rows) * top_k);
+        DeviceArray<float> unary_logits(static_cast<std::size_t>(rows) * top_k);
 
-    dflash2::kernels::topk_candidates(logits_dev.get(), rows, valid_vocab, row_stride, top_k, 1.0f, 0.0f,
-                             stage_vals.get(), stage_ids.get(), cand_ids.get(), unary_logits.get(),
-                             ctx.stream.get());
-    ctx.sync();
+        dflash2::kernels::topk_candidates(logits_dev.get(), rows, valid_vocab, row_stride, top_k,
+                                          1.0f, 0.0f, stage_vals.get(), stage_ids.get(),
+                                          cand_ids.get(), unary_logits.get(), ctx.stream.get());
+        ctx.sync();
 
-    const auto got_ids = cand_ids.download();
-    const auto got_vals = unary_logits.download();
+        const auto got_ids = cand_ids.download();
+        const auto got_vals = unary_logits.download();
 
-    for (int r = 0; r < rows; ++r) {
-        std::vector<int32_t> order(static_cast<std::size_t>(valid_vocab));
-        std::iota(order.begin(), order.end(), 0);
-        const float* row_p = logits.data() + static_cast<std::size_t>(r) * row_stride;
-        std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
-                          [row_p](int32_t a, int32_t b) {
-                              if (row_p[a] != row_p[b]) return row_p[a] > row_p[b];
-                              return a < b;
-                          });
-        for (int k = 0; k < top_k; ++k) {
-            const std::size_t idx = static_cast<std::size_t>(r) * top_k + k;
-            SEPPIA_TEST_CHECK(got_ids[idx] < valid_vocab);
-            SEPPIA_TEST_EQ(got_ids[idx], order[static_cast<std::size_t>(k)]);
-            SEPPIA_TEST_NEAR(got_vals[idx], row_p[order[static_cast<std::size_t>(k)]], 1e-6);
+        for (int r = 0; r < rows; ++r) {
+            std::vector<int32_t> order(static_cast<std::size_t>(valid_vocab));
+            std::iota(order.begin(), order.end(), 0);
+            const float* row_p = logits.data() + static_cast<std::size_t>(r) * row_stride;
+            std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                              [row_p](int32_t a, int32_t b) {
+                                  if (row_p[a] != row_p[b]) return row_p[a] > row_p[b];
+                                  return a < b;
+                              });
+            for (int k = 0; k < top_k; ++k) {
+                const std::size_t idx = static_cast<std::size_t>(r) * top_k + k;
+                SEPPIA_TEST_CHECK(got_ids[idx] < valid_vocab);
+                SEPPIA_TEST_EQ(got_ids[idx], order[static_cast<std::size_t>(k)]);
+                SEPPIA_TEST_NEAR(got_vals[idx], row_p[order[static_cast<std::size_t>(k)]], 1e-6);
+            }
         }
     }
 }
@@ -594,6 +610,55 @@ void test_q6k_lm_head_topk(GpuContext& ctx) {
         const auto rv = ref_vals.download();
         for (std::size_t i = 0; i < gv.size(); ++i) {
             SEPPIA_TEST_NEAR(gv[i], rv[i], 1e-4);
+        }
+
+        const int map_len = (tc.valid > 256) ? (tc.valid - 123) : tc.valid;
+        std::vector<int32_t> h_rmap(static_cast<std::size_t>(map_len));
+        for (int i = 0; i < map_len; ++i) {
+            h_rmap[static_cast<std::size_t>(i)] =
+                (i < map_len - 32) ? i : (tc.rows - 1 - (i - (map_len - 32)));
+        }
+        DeviceArray<int32_t> rmap_dev(h_rmap);
+        weights::Dense w_mapped = w_q6k;
+        w_mapped.row_map = rmap_dev.get();
+        const int m_blocks = q6k_topk_blocks(map_len);
+        DeviceArray<float> m_st_vals(static_cast<std::size_t>(tc.m) * m_blocks * tc.top_k);
+        DeviceArray<int32_t> m_st_ids(static_cast<std::size_t>(tc.m) * m_blocks * tc.top_k);
+        DeviceArray<int32_t> m_got_ids(static_cast<std::size_t>(tc.m) * tc.top_k);
+        DeviceArray<float> m_got_vals(static_cast<std::size_t>(tc.m) * tc.top_k);
+        dflash2::kernels::q6k_lm_head_topk(
+            reinterpret_cast<const __nv_bfloat16*>(x_dev.get()), tc.m, tc.cols, w_mapped, map_len,
+            tc.top_k, q8_qs.get(), q8_d.get(), m_st_vals.get(), m_st_ids.get(), ctx.stream.get());
+        dflash2::kernels::topk_merge(m_st_vals.get(), m_st_ids.get(), tc.m, m_blocks, tc.top_k,
+                                     tc.mult, tc.cap, m_got_ids.get(), m_got_vals.get(),
+                                     ctx.stream.get(), w_mapped.row_map);
+        DeviceArray<float> ref_m_logits(static_cast<std::size_t>(tc.m) * tc.rows);
+        seppia::kernels::dense::gemv(x_dev.get(), tc.m, tc.cols, w_q6k, ref_m_logits.get(),
+                                     ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+        const auto all_logits = ref_m_logits.download();
+        const auto mg_ids = m_got_ids.download();
+        const auto mg_vals = m_got_vals.download();
+        for (int r = 0; r < tc.m; ++r) {
+            std::vector<std::pair<float, int32_t>> cand;
+            cand.reserve(static_cast<std::size_t>(map_len));
+            const float* rp = all_logits.data() + static_cast<std::size_t>(r) * tc.rows;
+            for (int i = 0; i < map_len; ++i) {
+                cand.emplace_back(rp[h_rmap[static_cast<std::size_t>(i)]],
+                                  h_rmap[static_cast<std::size_t>(i)]);
+            }
+            std::partial_sort(cand.begin(), cand.begin() + tc.top_k, cand.end(),
+                              [](const auto& a, const auto& b) {
+                                  if (a.first != b.first) return a.first > b.first;
+                                  return a.second < b.second;
+                              });
+            for (int k = 0; k < tc.top_k; ++k) {
+                const std::size_t idx = static_cast<std::size_t>(r) * tc.top_k + k;
+                float ev = cand[static_cast<std::size_t>(k)].first * tc.mult;
+                if (tc.cap > 0.0f) ev = tc.cap * std::tanh(ev / tc.cap);
+                SEPPIA_TEST_EQ(mg_ids[idx], cand[static_cast<std::size_t>(k)].second);
+                SEPPIA_TEST_NEAR(mg_vals[idx], ev, 1e-4);
+            }
         }
     }
 }
