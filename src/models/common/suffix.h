@@ -23,6 +23,19 @@ struct SuffixMatch {
     int count = 0;
     int match_len = 0;
     bool from_corpus = false;
+    int support = 0;
+    int total_ties = 0;
+
+    constexpr bool is_strong() const noexcept {
+        return count > 0 && (from_corpus ? (match_len >= 8) : (match_len >= 7));
+    }
+
+    constexpr bool is_d1_candidate(int min_tokens = 2) const noexcept {
+        if (count < min_tokens) return false;
+        const int min_len = from_corpus ? 5 : 3;
+        if (match_len < min_len) return false;
+        return total_ties <= 1 || support * 2 >= total_ties;
+    }
 };
 
 struct SuffixCorpusHeader {
@@ -88,7 +101,6 @@ class SuffixIndex {
     uint64_t corpus_fp_ = 0;
 };
 
-
 inline constexpr int32_t k_default_image_placeholder_token_id = 200054;
 
 constexpr int32_t sanitize_token_id(
@@ -112,4 +124,4 @@ inline void sanitize_tokens(
     }
 }
 
-}
+}  // namespace seppia::draft

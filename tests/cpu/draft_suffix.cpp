@@ -77,6 +77,25 @@ void test_tier1_longest_and_freq() {
     SEPPIA_TEST_EQ(freq.match_len, 3);
     SEPPIA_TEST_EQ(freq.tokens[0], 77);
     SEPPIA_TEST_EQ(freq.tokens[1], 78);
+    SEPPIA_TEST_EQ(freq.support, 2);
+    SEPPIA_TEST_EQ(freq.total_ties, 4);
+    SEPPIA_TEST_CHECK(!freq.is_strong());
+    SEPPIA_TEST_CHECK(freq.is_d1_candidate(2));
+
+    draft::SuffixMatch split_tie{};
+    split_tie.count = 4;
+    split_tie.match_len = 4;
+    split_tie.support = 1;
+    split_tie.total_ties = 4;
+    SEPPIA_TEST_CHECK(!split_tie.is_d1_candidate(2));
+    split_tie.support = 2;
+    SEPPIA_TEST_CHECK(split_tie.is_d1_candidate(2));
+    split_tie.match_len = 7;
+    SEPPIA_TEST_CHECK(split_tie.is_strong());
+    split_tie.from_corpus = true;
+    SEPPIA_TEST_CHECK(!split_tie.is_strong());
+    split_tie.match_len = 8;
+    SEPPIA_TEST_CHECK(split_tie.is_strong());
 
     idx.save_checkpoint();
     const std::vector<int32_t> extra = {88, 89, 90, 91};

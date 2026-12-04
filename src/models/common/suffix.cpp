@@ -33,6 +33,7 @@ SuffixMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
     const int cap = std::min(max_tokens, k_suffix_max_tokens);
     out.match_len = best_ml;
     out.from_corpus = from_corpus;
+    out.total_ties = n_ties;
 
     std::array<std::size_t, k_max_ties> active = ties;
     int n_active = n_ties;
@@ -67,6 +68,7 @@ SuffixMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
                 best_u = u;
             }
         }
+        if (k == 0) out.support = freqs[static_cast<std::size_t>(best_u)];
         const int32_t pick = vals[static_cast<std::size_t>(best_u)];
         out.tokens[k] = pick;
         out.count = k + 1;
