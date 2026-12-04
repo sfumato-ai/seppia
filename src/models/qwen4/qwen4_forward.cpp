@@ -1241,7 +1241,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         moe_acc = c.alloc<float>(tokens, hidden);
     }
     const cudaStream_t main_stream = c.stream;
-    const bool fork_shared = !is_prefill && !c.is_measuring() && state_->aux_stream;
+    const bool fork_shared = !is_prefill && !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
     if (fork_shared) {
         state_->fork_event.record(main_stream);
         state_->fork_event.wait(state_->aux_stream.get());
