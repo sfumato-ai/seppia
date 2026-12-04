@@ -34,6 +34,34 @@ float median(std::vector<float>& samples) {
     return samples[samples.size() / 2];
 }
 
+void verify_topk_rows(int m, int rows, int top_k, const std::vector<float>& logits_host,
+                      const std::vector<int32_t>& tk_ids, const std::vector<float>& tk_vals) {
+    for (int row_i = 0; row_i < m; ++row_i) {
+        std::vector<std::pair<float, int32_t>> ref_row(static_cast<std::size_t>(rows));
+        const float* rptr = logits_host.data() + static_cast<std::size_t>(row_i) * rows;
+        for (int v = 0; v < rows; ++v) {
+            const float rv = (rptr[v] == 0.0f) ? 0.0f : rptr[v];
+            ref_row[static_cast<std::size_t>(v)] = {rv, v};
+        }
+        auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        };
+        std::partial_sort(ref_row.begin(), ref_row.begin() + top_k, ref_row.end(), cmp);
+        for (int k = 0; k < top_k; ++k) {
+            const std::size_t off =
+                static_cast<std::size_t>(row_i) * static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(k);
+            SEPPIA_TEST_EQ(tk_ids[off], ref_row[static_cast<std::size_t>(k)].second);
+            const float rv_ref = ref_row[static_cast<std::size_t>(k)].first;
+            const float rv_got = tk_vals[off];
+            const float mag = std::max(std::fabs(rv_ref), std::fabs(rv_got));
+            const float ulp = (mag == 0.0f) ? 0.0f : std::ldexp(1.0f, std::ilogb(mag) - 7);
+            SEPPIA_TEST_CHECK(std::fabs(rv_got - rv_ref) <= ulp);
+        }
+    }
+}
+
 struct WeightBundle {
     DeviceArray<uint8_t> data;
     DeviceArray<float> scales;
@@ -159,32 +187,7 @@ void run_synthetic_suite(const GpuContext& ctx) {
                 ctx.sync();
                 const auto tk_ids = got_topk_ids.download();
                 const auto tk_vals = got_topk_vals.download();
-                for (int row_i = 0; row_i < m; ++row_i) {
-                    std::vector<std::pair<float, int32_t>> ref_row(static_cast<std::size_t>(rows));
-                    const float* rptr =
-                        logits_host.data() + static_cast<std::size_t>(row_i) * rows;
-                    for (int v = 0; v < rows; ++v) {
-                        const float rv = (rptr[v] == 0.0f) ? 0.0f : rptr[v];
-                        ref_row[static_cast<std::size_t>(v)] = {rv, v};
-                    }
-                    auto cmp = [](const std::pair<float, int32_t>& a,
-                                  const std::pair<float, int32_t>& b) {
-                        if (a.first != b.first) return a.first > b.first;
-                        return a.second < b.second;
-                    };
-                    std::partial_sort(ref_row.begin(), ref_row.begin() + top_k, ref_row.end(), cmp);
-                    for (int k = 0; k < top_k; ++k) {
-                        const std::size_t off =
-                            static_cast<std::size_t>(row_i) * static_cast<std::size_t>(top_k) +
-                            static_cast<std::size_t>(k);
-                        SEPPIA_TEST_EQ(tk_ids[off], ref_row[static_cast<std::size_t>(k)].second);
-                        const float rv_ref = ref_row[static_cast<std::size_t>(k)].first;
-                        const float rv_got = tk_vals[off];
-                        const float mag = std::max(std::fabs(rv_ref), std::fabs(rv_got));
-                        const float ulp = (mag == 0.0f) ? 0.0f : std::ldexp(1.0f, std::ilogb(mag) - 7);
-                        SEPPIA_TEST_CHECK(std::fabs(rv_got - rv_ref) <= ulp);
-                    }
-                }
+                verify_topk_rows(m, rows, top_k, logits_host, tk_ids, tk_vals);
             }
         }
     }
@@ -410,31 +413,7 @@ void run_real_inkling_suite(const GpuContext& ctx) {
                 const auto tk_ids = tk_ids_dev.download();
                 const auto tk_vals = tk_vals_dev.download();
                 const auto lhost = ref_logits.download();
-                for (int row_i = 0; row_i < k_df_m; ++row_i) {
-                    std::vector<std::pair<float, int32_t>> ref_row(static_cast<std::size_t>(rows));
-                    const float* rptr = lhost.data() + static_cast<std::size_t>(row_i) * rows;
-                    for (int v = 0; v < rows; ++v) {
-                        const float rv = (rptr[v] == 0.0f) ? 0.0f : rptr[v];
-                        ref_row[static_cast<std::size_t>(v)] = {rv, v};
-                    }
-                    auto cmp = [](const std::pair<float, int32_t>& a,
-                                  const std::pair<float, int32_t>& b) {
-                        if (a.first != b.first) return a.first > b.first;
-                        return a.second < b.second;
-                    };
-                    std::partial_sort(ref_row.begin(), ref_row.begin() + k_df_k, ref_row.end(),
-                                      cmp);
-                    for (int k = 0; k < k_df_k; ++k) {
-                        const std::size_t off =
-                            static_cast<std::size_t>(row_i) * k_df_k + static_cast<std::size_t>(k);
-                        SEPPIA_TEST_EQ(tk_ids[off], ref_row[static_cast<std::size_t>(k)].second);
-                        const float rv_ref = ref_row[static_cast<std::size_t>(k)].first;
-                        const float rv_got = tk_vals[off];
-                        const float mag = std::max(std::fabs(rv_ref), std::fabs(rv_got));
-                        const float ulp = (mag == 0.0f) ? 0.0f : std::ldexp(1.0f, std::ilogb(mag) - 7);
-                        SEPPIA_TEST_CHECK(std::fabs(rv_got - rv_ref) <= ulp);
-                    }
-                }
+                verify_topk_rows(k_df_m, rows, k_df_k, lhost, tk_ids, tk_vals);
                 const auto tk_st = stats_dev.download()[0];
                 std::vector<float> tk_base, tk_pruned;
                 const int n_blocks = dense::gemv_topk_blocks(rows);

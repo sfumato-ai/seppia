@@ -1122,16 +1122,14 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
     ctx.sync();
     const auto gv = g_f32.download();
     const auto uv = u_f32.download();
-    std::vector<double> sep_ref(got.size()), sep_rnd(got.size());
+    std::vector<double> sep_ref(got.size());
     double err2 = 0.0, ref2 = 0.0;
     for (int i = 0; i < m; ++i) {
         for (int r = 0; r < rows; ++r) {
             const std::size_t idx = static_cast<std::size_t>(i) * rows + r;
             const double sg = gv[idx];
             const double su = uv[idx];
-            const double sv = (sg / (1.0 + std::exp(-sg))) * su;
-            sep_ref[idx] = sv;
-            sep_rnd[idx] = rbf(sv);
+            sep_ref[idx] = (sg / (1.0 + std::exp(-sg))) * su;
             const double g = wg.dot(r, &x[static_cast<std::size_t>(i) * k]);
             const double u = wu.dot(r, &x[static_cast<std::size_t>(i) * k]);
             const double rv = (g / (1.0 + std::exp(-g))) * u;

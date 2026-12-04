@@ -7,6 +7,7 @@
 #include "core/host/convert.h"
 #include "core/host/math.h"
 #include "core/host/os.h"
+#include "core/host/parse.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime.h>
@@ -14,7 +15,6 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -67,12 +67,6 @@ uint8_t f32_to_e4m3_host(float x) noexcept {
         return static_cast<uint8_t>(sign | 0x7Eu);
     }
     return static_cast<uint8_t>(sign | (e_fp8 << 3) | m_fp8);
-}
-
-std::string to_lower_ascii(std::string_view s) {
-    std::string out(s);
-    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return out;
 }
 
 const checkpoint::TensorInfo* find_first(const checkpoint::Bundle& b,
@@ -560,7 +554,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 }
 
 int rank_mmproj_name(const std::filesystem::path& p) {
-    const std::string low = to_lower_ascii(p.filename().string());
+    const std::string low = parse::ascii_lower(p.filename().string());
     if (low.find("bf16") != std::string::npos) return 0;
     if (low.find("f16") != std::string::npos) return 1;
     if (low.find("f32") != std::string::npos) return 2;
@@ -573,7 +567,7 @@ std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::
     std::vector<std::filesystem::path> matches;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (ec || !entry.is_regular_file(ec)) continue;
-        const std::string name = to_lower_ascii(entry.path().filename().string());
+        const std::string name = parse::ascii_lower(entry.path().filename().string());
         if (name.rfind("mmproj", 0) == 0 && name.size() > 5 &&
             name.compare(name.size() - 5, 5, ".gguf") == 0) {
             matches.push_back(entry.path());

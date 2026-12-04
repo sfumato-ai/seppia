@@ -1,6 +1,7 @@
 #include "serve/telemetry.h"
 
 #include "core/host/os.h"
+#include "core/host/parse.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,11 +18,9 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -31,12 +30,6 @@
 
 namespace seppia::serve::telemetry {
 namespace {
-
-std::string trim_copy(std::string_view sv) {
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
-    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
-    return std::string(sv);
-}
 
 #if defined(__linux__)
 
@@ -48,10 +41,12 @@ std::string read_cpu_name() {
     while (std::getline(in, line)) {
         const std::size_t colon = line.find(':');
         if (colon == std::string::npos) continue;
-        const std::string key = trim_copy(std::string_view(line).substr(0, colon));
-        if (key == "model name") return trim_copy(std::string_view(line).substr(colon + 1));
+        const std::string_view key = parse::trim_ascii(std::string_view(line).substr(0, colon));
+        if (key == "model name") {
+            return std::string(parse::trim_ascii(std::string_view(line).substr(colon + 1)));
+        }
         if (fallback.empty() && (key == "Hardware" || key == "cpu model" || key == "Model Name")) {
-            fallback = trim_copy(std::string_view(line).substr(colon + 1));
+            fallback = std::string(parse::trim_ascii(std::string_view(line).substr(colon + 1)));
         }
     }
     return fallback;
@@ -60,7 +55,7 @@ std::string read_cpu_name() {
 bool parse_meminfo_kb(std::string_view line, const char* prefix, uint64_t& out_bytes) noexcept {
     if (!line.starts_with(prefix)) return false;
     std::string_view rest = line.substr(std::char_traits<char>::length(prefix));
-    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
+    rest = parse::trim_ascii(rest);
     uint64_t kb = 0;
     const auto res = std::from_chars(rest.data(), rest.data() + rest.size(), kb);
     if (res.ec != std::errc{}) return false;
@@ -152,10 +147,10 @@ std::string read_cpu_name() {
             __cpuid(regs, static_cast<int>(0x80000002U + static_cast<unsigned int>(i)));
             std::memcpy(brand.data() + static_cast<std::size_t>(i) * 16, regs, 16);
         }
-        return trim_copy(brand.data());
+        return std::string(parse::trim_ascii(brand.data()));
     }
 #endif
-    return trim_copy(seppia::env::str("PROCESSOR_IDENTIFIER"));
+    return std::string(parse::trim_ascii(seppia::env::str("PROCESSOR_IDENTIFIER")));
 }
 
 uint64_t filetime_u64(const FILETIME& ft) noexcept {
@@ -206,7 +201,7 @@ std::string read_cpu_name() {
     char buf[256]{};
     std::size_t len = sizeof(buf);
     if (::sysctlbyname("machdep.cpu.brand_string", buf, &len, nullptr, 0) == 0 && len > 0) {
-        return trim_copy(std::string_view(buf, strnlen(buf, sizeof(buf))));
+        return std::string(parse::trim_ascii(std::string_view(buf, strnlen(buf, sizeof(buf)))));
     }
 #endif
     return {};

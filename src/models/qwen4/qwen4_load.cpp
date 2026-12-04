@@ -168,27 +168,11 @@ class Loader {
             const auto fmt = storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported quantized dense format for " + std::string(name));
-            if (*fmt == weights::DenseFormat::q8_0 && t.data != nullptr && rows >= 1 &&
-                (cols % 32) == 0) {
-                const std::size_t n_blk =
-                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
-                const std::size_t qs_bytes = static_cast<std::size_t>(rows) * cols;
-                if (t.bytes == n_blk * 34) {
-                    q8_repack_.resize(t.bytes);
-                    const auto* src_bytes = reinterpret_cast<const uint8_t*>(t.data);
-                    uint8_t* qs_dst = q8_repack_.data();
-                    uint8_t* ds_dst = q8_repack_.data() + qs_bytes;
-                    for (std::size_t b = 0; b < n_blk; ++b) {
-                        const uint8_t* blk = src_bytes + b * 34;
-                        std::memcpy(ds_dst + b * 2, blk, 2);
-                        std::memcpy(qs_dst + b * 32, blk + 2, 32);
-                    }
-                    void* d = heap_.alloc(t.bytes, 256);
-                    CUDA_CHECK(cudaMemcpyAsync(d, q8_repack_.data(), t.bytes,
-                                               cudaMemcpyHostToDevice, stream_));
-                    cuda::sync_setup(stream_);
-                    return weights::Dense{d, static_cast<uint8_t*>(d) + qs_bytes, nullptr, nullptr,
-                                          rows, cols, 0, weights::DenseFormat::q8_0};
+            if (*fmt == weights::DenseFormat::q8_0) {
+                const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
+                    std::pair{&t, rows}};
+                if (const auto split = upload_q8_split(part, rows, cols, t.bytes)) {
+                    return *split;
                 }
             }
             void* d = raw_upload(t);
@@ -243,6 +227,40 @@ class Loader {
         return weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
     }
 
+    std::optional<weights::Dense> upload_q8_split(
+        std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
+        int cols, std::size_t total_bytes) {
+        if (total_rows < 1 || (cols % 32) != 0) return std::nullopt;
+        const std::size_t n_blk =
+            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols / 32);
+        if (total_bytes != n_blk * 34) return std::nullopt;
+        for (const auto& [tp, rp] : parts) {
+            if (tp == nullptr || tp->data == nullptr || rp < 0) return std::nullopt;
+        }
+        const std::size_t qs_bytes = static_cast<std::size_t>(total_rows) * cols;
+        q8_repack_.resize(total_bytes);
+        uint8_t* qs_dst = q8_repack_.data();
+        uint8_t* ds_dst = q8_repack_.data() + qs_bytes;
+        std::size_t boff = 0;
+        for (const auto& [tp, rp] : parts) {
+            const std::size_t nb =
+                static_cast<std::size_t>(rp) * static_cast<std::size_t>(cols / 32);
+            const auto* sb = reinterpret_cast<const uint8_t*>(tp->data);
+            for (std::size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = sb + b * 34;
+                std::memcpy(ds_dst + (boff + b) * 2, blk, 2);
+                std::memcpy(qs_dst + (boff + b) * 32, blk + 2, 32);
+            }
+            boff += nb;
+        }
+        void* d = heap_.alloc(total_bytes, 256);
+        CUDA_CHECK(cudaMemcpyAsync(d, q8_repack_.data(), total_bytes, cudaMemcpyHostToDevice,
+                                   stream_));
+        cuda::sync_setup(stream_);
+        return weights::Dense{d, static_cast<uint8_t*>(d) + qs_bytes, nullptr, nullptr, total_rows,
+                              cols, 0, weights::DenseFormat::q8_0};
+    }
+
     weights::Dense dense_stacked_3(std::string_view n0, int r0, std::string_view n1, int r1,
                                    std::string_view n2, int r2, int cols) {
         const checkpoint::TensorInfo& t0 = bundle_.require(n0);
@@ -255,35 +273,11 @@ class Loader {
         if (!fmt.has_value()) return {};
         const int total_rows = r0 + r1 + r2;
         const std::size_t total_bytes = t0.bytes + t1.bytes + t2.bytes;
-        if (*fmt == weights::DenseFormat::q8_0 && t0.data && t1.data && t2.data &&
-            (cols % 32) == 0) {
-            const std::size_t n_blk =
-                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols / 32);
-            const std::size_t qs_bytes = static_cast<std::size_t>(total_rows) * cols;
-            if (total_bytes == n_blk * 34) {
-                q8_repack_.resize(total_bytes);
-                uint8_t* qs_dst = q8_repack_.data();
-                uint8_t* ds_dst = q8_repack_.data() + qs_bytes;
-                std::size_t boff = 0;
-                const checkpoint::TensorInfo* ts[3] = {&t0, &t1, &t2};
-                const int rs[3] = {r0, r1, r2};
-                for (int i = 0; i < 3; ++i) {
-                    const std::size_t nb =
-                        static_cast<std::size_t>(rs[i]) * static_cast<std::size_t>(cols / 32);
-                    const auto* sb = reinterpret_cast<const uint8_t*>(ts[i]->data);
-                    for (std::size_t b = 0; b < nb; ++b) {
-                        const uint8_t* blk = sb + b * 34;
-                        std::memcpy(ds_dst + (boff + b) * 2, blk, 2);
-                        std::memcpy(qs_dst + (boff + b) * 32, blk + 2, 32);
-                    }
-                    boff += nb;
-                }
-                void* d = heap_.alloc(total_bytes, 256);
-                CUDA_CHECK(cudaMemcpyAsync(d, q8_repack_.data(), total_bytes,
-                                           cudaMemcpyHostToDevice, stream_));
-                cuda::sync_setup(stream_);
-                return weights::Dense{d, static_cast<uint8_t*>(d) + qs_bytes, nullptr, nullptr,
-                                      total_rows, cols, 0, weights::DenseFormat::q8_0};
+        if (*fmt == weights::DenseFormat::q8_0) {
+            const std::array<std::pair<const checkpoint::TensorInfo*, int>, 3> parts{
+                std::pair{&t0, r0}, std::pair{&t1, r1}, std::pair{&t2, r2}};
+            if (const auto split = upload_q8_split(parts, total_rows, cols, total_bytes)) {
+                return *split;
             }
         }
         auto* d = static_cast<std::byte*>(heap_.alloc(total_bytes, 256));

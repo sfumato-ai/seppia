@@ -26,14 +26,18 @@ void patch_position(int p, int cols, int& row, int& col) noexcept {
     col = (tile % cols) * 2 + in % 2;
 }
 
-double gelu_tanh_f64(double x) noexcept {
-    constexpr double k_s = 0.79788456080286535588;
-    return 0.5 * x * (1.0 + std::tanh(k_s * (x + 0.044715 * x * x * x)));
-}
-
-double gelu_exact_f64(double x) noexcept {
-    constexpr double k_inv_sqrt2 = 0.70710678118654752440;
-    return 0.5 * x * (1.0 + std::erf(x * k_inv_sqrt2));
+double cosine_bf16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) noexcept {
+    double dot = 0.0;
+    double n1 = 0.0;
+    double n2 = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double va = bf16_to_f32(a[i]);
+        const double vb = bf16_to_f32(b[i]);
+        dot += va * vb;
+        n1 += va * va;
+        n2 += vb * vb;
+    }
+    return dot / (std::sqrt(n1) * std::sqrt(n2));
 }
 
 bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
@@ -618,15 +622,7 @@ int main() {
                 if (is_ref) {
                     ref_bf16 = out;
                 } else {
-                    double dot = 0.0, n1 = 0.0, n2 = 0.0;
-                    for (std::size_t i = 0; i < elems; ++i) {
-                        const double a = bf16_to_f32(ref_bf16[i]);
-                        const double b = bf16_to_f32(out[i]);
-                        dot += a * b;
-                        n1 += a * a;
-                        n2 += b * b;
-                    }
-                    cos = dot / (std::sqrt(n1) * std::sqrt(n2));
+                    cos = cosine_bf16(ref_bf16, out);
                 }
                 std::printf("  [mmproj %s] host=%.1f MiB idle_vram=%.1f MiB after_vram=%.1f MiB "
                             "cold=%.2f ms warm=%.2f ms cos_vs_bf16=%.6f\n",
@@ -646,17 +642,10 @@ int main() {
                 const double ms = enc.last_encode_ms();
                 std::vector<uint16_t> out(elems);
                 CUDA_CHECK(cudaMemcpy(out.data(), buf.data(), elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                double dot = 0.0, n1 = 0.0, n2 = 0.0;
-                for (std::size_t i = 0; i < elems; ++i) {
-                    const double a = bf16_to_f32(ref_bf16[i]);
-                    const double b = bf16_to_f32(out[i]);
-                    dot += a * b; n1 += a * a; n2 += b * b;
-                }
-                std::printf("  [mmproj int4->bf16] warm=%.2f ms cos_vs_bf16=%.6f\n", ms, dot / (std::sqrt(n1) * std::sqrt(n2)));
+                std::printf("  [mmproj int4->bf16] warm=%.2f ms cos_vs_bf16=%.6f\n", ms,
+                            cosine_bf16(ref_bf16, out));
             }
         }
         SEPPIA_TEST_CHECK(ok);
-        (void)gelu_tanh_f64(0.0);
-        (void)gelu_exact_f64(0.0);
     });
 }
