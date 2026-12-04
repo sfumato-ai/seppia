@@ -776,28 +776,21 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
 
     if (!is_prefill) {
-        if (merged_ba && tokens > 1) {
-            auto g_buf = c.alloc<float>(tokens, shape.v_heads);
-            auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
-            if (!c.is_measuring()) {
-                kernels_q4::gdn_compute_gates_strided(ba.data, 2 * shape.v_heads, lw.gdn.a_log,
-                                                      lw.gdn.dt_bias, tokens, shape.v_heads,
-                                                      g_buf.data, beta_buf.data, c.stream,
-                                                      lw.gdn.a_is_neg_exp);
-                kernels::gdn::recurrent_step_snap16(
-                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, g_buf.data,
-                    beta_buf.data, rec_s, rec_s, core_out.data, tokens, c.stream, rec_snap, -1,
-                    snap_tok);
-            }
-        } else if (!c.is_measuring()) {
+        if (!c.is_measuring()) {
+            const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
+            const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
+            const int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
             kernels::gdn::recurrent_step_fused_snap16(
-                shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a.data, b.data,
-                lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
-                tokens, c.stream, rec_snap, -1, snap_tok);
+                shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr, lw.gdn.a_log,
+                lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data, tokens, c.stream,
+                rec_snap, -1, snap_tok, ba_stride);
         }
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
         auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
+        const std::size_t wy_bytes = kernels::gdn::prefill_workspace_bytes(shape, tokens);
+        auto wy_buf =
+            wy_bytes > 0 ? c.alloc<uint8_t>(1, static_cast<int>(wy_bytes)) : nn::Tensor<uint8_t>{};
         if (!c.is_measuring()) {
             if (merged_ba && tokens > 1) {
                 kernels_q4::gdn_compute_gates_strided(ba.data, 2 * shape.v_heads, lw.gdn.a_log,
@@ -810,7 +803,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                             lw.gdn.a_is_neg_exp);
             }
             kernels::gdn::prefill(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, g_buf.data,
-                                  beta_buf.data, rec_s, rec_s, core_out.data, tokens, c.stream);
+                                  beta_buf.data, rec_s, rec_s, core_out.data, tokens, c.stream,
+                                  wy_buf.data, wy_bytes);
         }
     }
 

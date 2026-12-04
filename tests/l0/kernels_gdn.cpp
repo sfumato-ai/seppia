@@ -495,18 +495,265 @@ bool test_rms_norm_gated_sigmoid(GpuContext& ctx, Rng& rng) {
 
 }  // namespace
 
-int main() {
+std::vector<uint16_t> to_f16_bits(const std::vector<float>& v) {
+    std::vector<uint16_t> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const __half h = __float2half_rn(v[i]);
+        const __half_raw r = h;
+        out[i] = r.x;
+    }
+    return out;
+}
+
+std::vector<float> from_f16_bits(const std::vector<uint16_t>& v) {
+    std::vector<float> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        __half_raw r{};
+        r.x = v[i];
+        out[i] = __half2float(__half(r));
+    }
+    return out;
+}
+
+bool test_recurrent_fp16_and_strided_ba(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map) {
+    bool ok = true;
+    gdn::Shape s{};
+    s.head_map = head_map;
+    constexpr int k_tokens = 8;
+    constexpr int k_commit = 3;
+
+    const std::vector<float> qkv_f32 =
+        randn_bf16(rng, static_cast<std::size_t>(k_tokens) * s.qkv_dim(), 0.5);
+    const std::vector<float> a_f32 =
+        randn_bf16(rng, static_cast<std::size_t>(k_tokens) * s.v_heads, 0.8);
+    const std::vector<float> b_f32 =
+        randn_bf16(rng, static_cast<std::size_t>(k_tokens) * s.v_heads, 1.0);
+    const std::vector<float> a_log = randn(rng, s.v_heads, 0.7, -1.0);
+    const std::vector<float> dt_bias = randn(rng, s.v_heads, 0.5, 0.2);
+    const std::vector<float> s0_raw = randn(rng, s.recurrent_state_elems(), 0.2);
+    const std::vector<uint16_t> s0_f16 = to_f16_bits(s0_raw);
+    const std::vector<float> s0 = from_f16_bits(s0_f16);
+
+    std::vector<float> g_f32(static_cast<std::size_t>(k_tokens) * s.v_heads);
+    std::vector<float> beta_f32(static_cast<std::size_t>(k_tokens) * s.v_heads);
+    std::vector<uint16_t> ba_merged(static_cast<std::size_t>(k_tokens) * 2 * s.v_heads);
+    for (int t = 0; t < k_tokens; ++t) {
+        for (int h = 0; h < s.v_heads; ++h) {
+            const std::size_t i = static_cast<std::size_t>(t) * s.v_heads + h;
+            g_f32[i] = static_cast<float>(
+                -std::exp(static_cast<double>(a_log[h])) *
+                softplus_f64(static_cast<double>(a_f32[i]) + static_cast<double>(dt_bias[h])));
+            beta_f32[i] = static_cast<float>(sigmoid_f64(static_cast<double>(b_f32[i])));
+            ba_merged[static_cast<std::size_t>(t) * 2 * s.v_heads + h] = f32_to_bf16(b_f32[i]);
+            ba_merged[static_cast<std::size_t>(t) * 2 * s.v_heads + s.v_heads + h] =
+                f32_to_bf16(a_f32[i]);
+        }
+    }
+
+    const DeltaRef ref = delta_rule_ref(s, qkv_f32, s.qkv_dim(), 0, s.key_dim(), 2 * s.key_dim(),
+                                        g_f32, beta_f32, &s0, k_tokens);
+    const DeltaRef ref_c3 = delta_rule_ref(s, qkv_f32, s.qkv_dim(), 0, s.key_dim(), 2 * s.key_dim(),
+                                           g_f32, beta_f32, &s0, k_commit);
+
+    DeviceArray<uint16_t> d_qkv(to_bf16(qkv_f32));
+    DeviceArray<uint16_t> d_ba(ba_merged);
+    DeviceArray<float> d_a_log(a_log);
+    DeviceArray<float> d_dt(dt_bias);
+    DeviceArray<uint16_t> d_s_f16(s0_f16);
+    DeviceArray<float> d_out(static_cast<std::size_t>(k_tokens) * s.value_dim());
+    DeviceArray<uint16_t> d_snaps(static_cast<std::size_t>(k_tokens) * s.recurrent_state_elems());
+
+    const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+    const auto* k_ptr = q_ptr + s.key_dim();
+    const auto* v_ptr = q_ptr + 2 * s.key_dim();
+    const auto* ba_ptr = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+
+    gdn::recurrent_step_fused_snap16(
+        s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), ba_ptr + s.v_heads, ba_ptr,
+        d_a_log.get(), d_dt.get(), false, reinterpret_cast<const __half*>(d_s_f16.get()),
+        reinterpret_cast<__half*>(d_s_f16.get()), d_out.get(), k_tokens, ctx.stream.get(),
+        reinterpret_cast<__half*>(d_snaps.get()), k_commit, k_tokens - 1, 2 * s.v_heads);
+    ctx.sync();
+
+    ok &= OracleCheck{"recurrent fp16+strided_ba M=8 out", 2e-4, 2e-4, 1.0}(d_out.download(), ref.out);
+    ok &= OracleCheck{"recurrent fp16+strided_ba commit=3 state", 2e-3, 1e-3, 1.0}(
+        from_f16_bits(d_s_f16.download()), ref_c3.state);
+    return ok;
+}
+
+bool test_prefill_fp16_and_odd(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map) {
+    bool ok = true;
+    gdn::Shape s{};
+    s.head_map = head_map;
+    constexpr int k_tokens = 130;
+
+    const std::vector<float> qkv_f32 =
+        randn_bf16(rng, static_cast<std::size_t>(k_tokens) * s.qkv_dim(), 0.5);
+    std::vector<float> g_f32(static_cast<std::size_t>(k_tokens) * s.v_heads);
+    std::vector<float> beta_f32(static_cast<std::size_t>(k_tokens) * s.v_heads);
+    for (std::size_t i = 0; i < g_f32.size(); ++i) {
+        g_f32[i] = static_cast<float>(-rng.uniform(0.01, 0.35));
+        beta_f32[i] = static_cast<float>(rng.uniform(0.05, 0.95));
+    }
+    const std::vector<float> s0_raw = randn(rng, s.recurrent_state_elems(), 0.15);
+    const std::vector<uint16_t> s0_f16 = to_f16_bits(s0_raw);
+    const std::vector<float> s0 = from_f16_bits(s0_f16);
+    const DeltaRef ref = delta_rule_ref(s, qkv_f32, s.qkv_dim(), 0, s.key_dim(), 2 * s.key_dim(),
+                                        g_f32, beta_f32, &s0, k_tokens);
+
+    DeviceArray<uint16_t> d_qkv(to_bf16(qkv_f32));
+    DeviceArray<float> d_g(g_f32);
+    DeviceArray<float> d_beta(beta_f32);
+    DeviceArray<uint16_t> d_s_f16(s0_f16);
+    DeviceArray<float> d_out(static_cast<std::size_t>(k_tokens) * s.value_dim());
+    const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+    const auto* k_ptr = q_ptr + s.key_dim();
+    const auto* v_ptr = q_ptr + 2 * s.key_dim();
+
+    const std::size_t ws_bytes = gdn::prefill_workspace_bytes(s, k_tokens);
+    DeviceArray<uint8_t> d_ws(ws_bytes);
+    gdn::prefill(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g.get(),
+                 d_beta.get(), reinterpret_cast<const __half*>(d_s_f16.get()),
+                 reinterpret_cast<__half*>(d_s_f16.get()), d_out.get(), k_tokens,
+                 ctx.stream.get(), d_ws.get(), ws_bytes);
+    ctx.sync();
+    ok &= OracleCheck{"prefill 2-stage fp16 T=130 out", 1.5e-3, 1.5e-3, 1.0}(d_out.download(), ref.out);
+    ok &= OracleCheck{"prefill 2-stage fp16 T=130 state", 3e-3, 2e-3, 1.0}(
+        from_f16_bits(d_s_f16.download()), ref.state);
+    return ok;
+}
+
+void run_bench(GpuContext& ctx) {
+    gdn::Shape s{};
+    constexpr int k_layers = 30;
+    constexpr int k_iters = 20;
+    const std::size_t st_elems = s.recurrent_state_elems();
+
+    auto time_ms = [&](auto fn) {
+        cudaEvent_t t0, t1;
+        CUDA_CHECK(cudaEventCreate(&t0));
+        CUDA_CHECK(cudaEventCreate(&t1));
+        for (int i = 0; i < 4; ++i) fn();
+        ctx.sync();
+        CUDA_CHECK(cudaEventRecord(t0, ctx.stream.get()));
+        for (int i = 0; i < k_iters; ++i) fn();
+        CUDA_CHECK(cudaEventRecord(t1, ctx.stream.get()));
+        CUDA_CHECK(cudaEventSynchronize(t1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+        CUDA_CHECK(cudaEventDestroy(t0));
+        CUDA_CHECK(cudaEventDestroy(t1));
+        return static_cast<double>(ms) / k_iters;
+    };
+
+    DeviceArray<uint16_t> d_qkv(std::size_t{2048} * s.qkv_dim());
+    DeviceArray<uint16_t> d_ba(std::size_t{8} * 2 * s.v_heads);
+    DeviceArray<float> d_a_log(s.v_heads);
+    DeviceArray<float> d_dt(s.v_heads);
+    DeviceArray<float> d_g(std::size_t{2048} * s.v_heads);
+    DeviceArray<float> d_beta(std::size_t{2048} * s.v_heads);
+    DeviceArray<uint16_t> d_out(std::size_t{2048} * s.value_dim());
+    DeviceArray<float> d_s_f32(std::size_t{k_layers} * st_elems);
+    DeviceArray<uint16_t> d_s_f16(std::size_t{k_layers} * st_elems);
+    DeviceArray<uint16_t> d_snaps(std::size_t{k_layers} * 7 * st_elems);
+
+    const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+    const auto* k_ptr = q_ptr + s.key_dim();
+    const auto* v_ptr = q_ptr + 2 * s.key_dim();
+    const auto* ba_ptr = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+    auto* out_ptr = reinterpret_cast<__nv_bfloat16*>(d_out.get());
+    auto* snaps_ptr = reinterpret_cast<__half*>(d_snaps.get());
+
+    const double m1_f32 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            float* sl = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+            gdn::recurrent_step_fused_snap16(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(),
+                                             s.qkv_dim(), ba_ptr + s.v_heads, ba_ptr, d_a_log.get(),
+                                             d_dt.get(), true, sl, sl, out_ptr, 1, ctx.stream.get(),
+                                             nullptr, -1, 0, 2 * s.v_heads);
+        }
+    });
+    const double m1_f16 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            auto* sl = reinterpret_cast<__half*>(d_s_f16.get()) +
+                       static_cast<std::size_t>(l) * st_elems;
+            gdn::recurrent_step_fused_snap16(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(),
+                                             s.qkv_dim(), ba_ptr + s.v_heads, ba_ptr, d_a_log.get(),
+                                             d_dt.get(), true, sl, sl, out_ptr, 1, ctx.stream.get(),
+                                             nullptr, -1, 0, 2 * s.v_heads);
+        }
+    });
+    const double m8_f32 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            float* sl = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+            __half* sn = snaps_ptr + static_cast<std::size_t>(l) * 7 * st_elems;
+            gdn::recurrent_step_fused_snap16(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(),
+                                             s.qkv_dim(), ba_ptr + s.v_heads, ba_ptr, d_a_log.get(),
+                                             d_dt.get(), true, sl, sl, out_ptr, 8, ctx.stream.get(),
+                                             sn, -1, 7, 2 * s.v_heads);
+        }
+    });
+    const double m8_f16 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            auto* sl = reinterpret_cast<__half*>(d_s_f16.get()) +
+                       static_cast<std::size_t>(l) * st_elems;
+            __half* sn = snaps_ptr + static_cast<std::size_t>(l) * 7 * st_elems;
+            gdn::recurrent_step_fused_snap16(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(),
+                                             s.qkv_dim(), ba_ptr + s.v_heads, ba_ptr, d_a_log.get(),
+                                             d_dt.get(), true, sl, sl, out_ptr, 8, ctx.stream.get(),
+                                             sn, -1, 7, 2 * s.v_heads);
+        }
+    });
+    std::printf("BENCH recurrent 30L: M=1 f32=%.3f ms (%.1f GB/s) f16=%.3f ms (%.1f GB/s) | "
+                "M=8+snap7 f32=%.3f ms f16=%.3f ms\n",
+                m1_f32, 125.829 / m1_f32, m1_f16, 62.915 / m1_f16, m8_f32, m8_f16);
+
+    const std::size_t max_ws = gdn::prefill_workspace_bytes(s, 2048);
+    DeviceArray<uint8_t> d_ws(max_ws);
+    for (int tok : {512, 1024, 2048}) {
+        const double pf1_ms = time_ms([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                auto* sl = reinterpret_cast<__half*>(d_s_f16.get()) +
+                           static_cast<std::size_t>(l) * st_elems;
+                gdn::prefill(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(),
+                             d_g.get(), d_beta.get(), sl, sl, out_ptr, tok, ctx.stream.get());
+            }
+        });
+        const double pf2_ms = time_ms([&] {
+            for (int l = 0; l < k_layers; ++l) {
+                auto* sl = reinterpret_cast<__half*>(d_s_f16.get()) +
+                           static_cast<std::size_t>(l) * st_elems;
+                gdn::prefill(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(),
+                             d_g.get(), d_beta.get(), sl, sl, out_ptr, tok, ctx.stream.get(),
+                             d_ws.get(), max_ws);
+            }
+        });
+        std::printf("BENCH prefill 30L T=%d: 1-stage=%.3f ms (%.3f/L) | 2-stage=%.3f ms (%.3f/L) speedup=%.2fx\n",
+                    tok, pf1_ms, pf1_ms / k_layers, pf2_ms, pf2_ms / k_layers, pf1_ms / pf2_ms);
+    }
+}
+
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_gdn", [] {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+    }
+    return seppia::test::run("kernels_gdn", [bench] {
         GpuContext ctx;
         Rng rng(20261204);
         bool ok = true;
         ok &= test_conv1d(ctx, rng);
         ok &= test_gates_and_recurrent(ctx, rng, gdn::HeadMap::grouped);
         ok &= test_gates_and_recurrent(ctx, rng, gdn::HeadMap::tiled);
+        ok &= test_recurrent_fp16_and_strided_ba(ctx, rng, gdn::HeadMap::grouped);
+        ok &= test_recurrent_fp16_and_strided_ba(ctx, rng, gdn::HeadMap::tiled);
         ok &= test_prefill(ctx, rng, gdn::HeadMap::grouped);
         ok &= test_prefill(ctx, rng, gdn::HeadMap::tiled);
+        ok &= test_prefill_fp16_and_odd(ctx, rng, gdn::HeadMap::grouped);
+        ok &= test_prefill_fp16_and_odd(ctx, rng, gdn::HeadMap::tiled);
         ok &= test_rms_norm_gated_sigmoid(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
+        if (bench) run_bench(ctx);
     });
 }

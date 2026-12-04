@@ -538,9 +538,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const checkpoint::TensorInfo& embed_ti = bundle.require(embed_name);
     if (cfg.policy.is_embed_host) {
         const bool native_quant = !is_float_storage(embed_ti.storage);
-        const weights::DenseFormat efmt =
-            native_quant ? storage_to_dense(embed_ti.storage).value_or(weights::DenseFormat::bf16)
-                         : weights::DenseFormat::bf16;
+        const std::optional<weights::DenseFormat> efmt_opt =
+            native_quant ? storage_to_dense(embed_ti.storage)
+                         : std::optional<weights::DenseFormat>{weights::DenseFormat::bf16};
+        SEPPIA_CHECK(efmt_opt.has_value(), "qwen4 load: unsupported quantized embed storage");
+        const weights::DenseFormat efmt = *efmt_opt;
         const std::size_t host_bytes =
             native_quant ? embed_ti.bytes
                          : (static_cast<std::size_t>(vocab) * hidden * sizeof(uint16_t));
@@ -568,6 +570,40 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             if (embed_ti.storage == weights::Storage::bf16) {
                 uploader.read_host(w->embed_pinned.data(), embed_ti.mapped, embed_ti.file_offset,
                                    bf_bytes, embed_ti.data);
+            } else if (native_quant) {
+                SEPPIA_CHECK(vocab > 0 && (embed_ti.bytes % static_cast<std::size_t>(vocab)) == 0,
+                             "qwen4 load: quantized embed row stride mismatch");
+                const std::size_t row_q_bytes = embed_ti.bytes / static_cast<std::size_t>(vocab);
+                constexpr int k_chunk_rows = 4096;
+                const int max_chunk = std::min(vocab, k_chunk_rows);
+                cuda::DeviceBuffer d_raw(static_cast<std::size_t>(max_chunk) * row_q_bytes);
+                cuda::DeviceBuffer d_bf16(static_cast<std::size_t>(max_chunk) *
+                                          static_cast<std::size_t>(hidden) * sizeof(uint16_t));
+                auto* dst_bf = reinterpret_cast<uint16_t*>(w->embed_pinned.data());
+                for (int r0 = 0; r0 < vocab; r0 += max_chunk) {
+                    const int rows = std::min(max_chunk, vocab - r0);
+                    const std::size_t q_off = static_cast<std::size_t>(r0) * row_q_bytes;
+                    const std::size_t q_bytes = static_cast<std::size_t>(rows) * row_q_bytes;
+                    const cuda::UploadSlice sl{
+                        embed_ti.mapped,
+                        embed_ti.file_offset + q_off,
+                        q_bytes,
+                        d_raw.data(),
+                        embed_ti.mapped ? nullptr : (embed_ti.data ? (embed_ti.data + q_off) : nullptr),
+                    };
+                    uploader.upload(std::span<const cuda::UploadSlice>{&sl, 1}, stream);
+                    kernels::dense::dequant_rows(
+                        weights::Dense{d_raw.data(), nullptr, nullptr, nullptr, rows, hidden, 0,
+                                       efmt},
+                        d_bf16.data(), stream);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        dst_bf + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                        d_bf16.data(),
+                        static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden) *
+                            sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost, stream));
+                }
+                cuda::sync_setup(stream);
             } else {
                 const std::vector<float> vals = bundle.read_f32(embed_name);
                 auto* bf = reinterpret_cast<uint16_t*>(w->embed_pinned.data());
