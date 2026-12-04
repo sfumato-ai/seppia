@@ -65,6 +65,17 @@ __device__ __forceinline__ void store_swizzled_zero_row(uint16_t* dst, int row, 
         make_uint2(0u, 0u);
 }
 
+__device__ __forceinline__ void stage_seal_q_row(uint16_t* dst, int row,
+                                                 const uint16_t* __restrict__ src, int lane) {
+    float q0[4];
+    float q1[4];
+    load_bf16x4(src + 4 * lane, q0);
+    load_bf16x4(src + 128 + 4 * lane, q1);
+    rotate_seal(q0, lane);
+    rotate_seal(q1, lane);
+    store_swizzled_f32x8_as_bf16(dst, row, q0, q1, lane);
+}
+
 __device__ __forceinline__ void store_swizzled_fp8x16_as_bf16(uint16_t* dst, int row, int c,
                                                               const uint4& raw) {
     *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_pf_dch>(row, 2 * c)) =
@@ -84,21 +95,16 @@ __device__ __forceinline__ void load_seal_single_to_smem(
     uint16_t* dst, int row, const void* __restrict__ cache, const void* __restrict__ aux_cache,
     const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int tok,
     int boundary, const uint16_t* __restrict__ lut, int lane) {
-    const int c0 = lane >> 1;
-    const int h0 = (lane & 1) << 2;
-    if (tok < k_seal_sink) {
-        const std::size_t base = (static_cast<std::size_t>(g) * k_seal_sink + tok) * k_gqa_d;
-        const auto* const src = static_cast<const uint16_t*>(sink) + base;
-        *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_pf_dch>(row, c0) + h0) =
-            __ldg(reinterpret_cast<const uint2*>(src + 4 * lane));
-        *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_pf_dch>(row, 16 + c0) + h0) =
-            __ldg(reinterpret_cast<const uint2*>(src + 128 + 4 * lane));
-        return;
-    }
-    if (tok >= boundary) {
-        const int rslot = (tok - k_seal_sink) & (k_seal_ring - 1);
-        const std::size_t base = (static_cast<std::size_t>(g) * k_seal_ring + rslot) * k_gqa_d;
-        const auto* const src = static_cast<const uint16_t*>(win) + base;
+    if (tok < k_seal_sink || tok >= boundary) {
+        const int c0 = lane >> 1;
+        const int h0 = (lane & 1) << 2;
+        const bool is_sink = tok < k_seal_sink;
+        const std::size_t base =
+            is_sink ? (static_cast<std::size_t>(g) * k_seal_sink + tok) * k_gqa_d
+                    : (static_cast<std::size_t>(g) * k_seal_ring +
+                       ((tok - k_seal_sink) & (k_seal_ring - 1))) *
+                          k_gqa_d;
+        const auto* const src = static_cast<const uint16_t*>(is_sink ? sink : win) + base;
         *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_pf_dch>(row, c0) + h0) =
             __ldg(reinterpret_cast<const uint2*>(src + 4 * lane));
         *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_pf_dch>(row, 16 + c0) + h0) =
@@ -280,13 +286,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
             const int t = row_idx / gqa;
             const int h = g * gqa + (row_idx - t * gqa);
             const std::size_t q_off = (static_cast<std::size_t>(t) * q_heads + h) * k_gqa_d;
-            float q0[4];
-            float q1[4];
-            load_bf16x4(q + q_off + 4 * lane, q0);
-            load_bf16x4(q + q_off + 128 + 4 * lane, q1);
-            rotate_seal(q0, lane);
-            rotate_seal(q1, lane);
-            store_swizzled_f32x8_as_bf16(s_q, r, q0, q1, lane);
+            stage_seal_q_row(s_q, r, q + q_off, lane);
         }
         __syncthreads();
     } else {
@@ -535,13 +535,7 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             const int hq = g * gqa + q_local;
             const std::size_t q_off = (static_cast<std::size_t>(qi) * q_heads + hq) * k_gqa_d;
             if constexpr (Tag::k_is_seal) {
-                float q0[4];
-                float q1[4];
-                load_bf16x4(q + q_off + 4 * lane, q0);
-                load_bf16x4(q + q_off + 128 + 4 * lane, q1);
-                rotate_seal(q0, lane);
-                rotate_seal(q1, lane);
-                store_swizzled_f32x8_as_bf16(s_q, r, q0, q1, lane);
+                stage_seal_q_row(s_q, r, q + q_off, lane);
             } else {
                 cp_async16(s_q + swizzle_chunk<k_pf_dch>(r, lane), q + q_off + lane * 8);
             }
