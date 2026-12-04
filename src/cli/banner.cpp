@@ -55,8 +55,9 @@ std::string format_gb(std::size_t bytes) {
     return buf;
 }
 
-std::string drafter_label(draft::Kind kind) {
-    switch (kind) {
+std::string drafter_label(const LiveStats& stats) {
+    if (!stats.drafter_label.empty()) return stats.drafter_label;
+    switch (stats.drafter) {
         case draft::Kind::dspark:  return "DSpark drafter";
         case draft::Kind::dflash2: return "DFlash2 drafter";
         case draft::Kind::suffix:  return "Suffix drafter";
@@ -95,7 +96,7 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
         stats.model_id + " \xc2\xb7 ready in " + ready_buf,
         short_gpu_name(stats.gpu_name) + " \xc2\xb7 " + format_commas(stats.max_ctx_tokens) +
             " tokens \xc2\xb7 " + dense_label + " + " + std::string(kv_label),
-        drafter_label(stats.drafter) + " \xc2\xb7 " + parking_label(stats.parking),
+        drafter_label(stats) + " \xc2\xb7 " + parking_label(stats.parking),
         std::string(url),
     };
 

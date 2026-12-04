@@ -83,31 +83,6 @@ Config load_config(const std::filesystem::path& checkpoint_dir);
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 
-std::vector<double> grouped_conv_ref(std::span<const double> x, std::span<const double> delta,
-                                     std::span<const double> base, int tokens, int hidden,
-                                     int block_size, int taps, int group_size, int delta_row_stride,
-                                     int delta_side_offset);
-
-std::vector<double> block_attention_ref(std::span<const double> q, std::span<const double> k_blk,
-                                        std::span<const double> v_blk,
-                                        std::span<const double> k_ring,
-                                        std::span<const double> v_ring, int block_size,
-                                        int q_heads, int kv_heads, int head_dim,
-                                        int64_t prefix_len, int ring_slots, int sliding_window);
-
-struct SelectorRefResult {
-    std::vector<int32_t> tokens;
-    std::vector<double> scores;
-};
-
-SelectorRefResult selector_walk_ref(std::span<const int32_t> cand_ids,
-                                    std::span<const double> unary_logits,
-                                    std::span<const double> h_sel,
-                                    std::span<const double> pred_codebook,
-                                    std::span<const double> succ_codebook, int32_t anchor_token,
-                                    int slots, int top_k, int rank, double post_softcap,
-                                    double temperature, uint64_t seed);
-
 #ifdef SEPPIA_HAS_CUDA
 
 struct LayerWeights {

@@ -1,6 +1,7 @@
 #include "kernels/dense/dense.h"
 #include "l0_common.h"
 #include "models/common/dflash2.h"
+#include "dflash2_oracle.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

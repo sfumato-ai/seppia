@@ -319,7 +319,7 @@ safetensors::Entry require_tensor(const safetensors::Bundle& bundle, std::string
     } else if (name == "hidden_norm.weight") {
         if (auto e = bundle.find("encoder.output_norm_enc.weight")) return e;
     }
-    throw std::runtime_error("dflash2: missing required tensor  + std::string(name) + ");
+    throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
 }
 
 void check_shape(const safetensors::TensorInfo& info, std::initializer_list<int64_t> want) {
@@ -447,6 +447,7 @@ class HybridDFlash2 final : public draft::Drafter {
     }
 
     draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
+    std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
     bool has_taps() const noexcept override { return true; }
     int max_tokens() const noexcept override { return dflash2_.max_tokens(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }

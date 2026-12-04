@@ -199,26 +199,6 @@ split_qkv_kernel(const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restric
 }
 
 __global__ void __launch_bounds__(256)
-split_kv_kernel(const __nv_bfloat16* __restrict__ kv, __nv_bfloat16* __restrict__ k,
-                __nv_bfloat16* __restrict__ v, int kv_dim) {
-    const int row = static_cast<int>(blockIdx.x);
-    const int total = 2 * kv_dim;
-    const int col = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
-    if (col >= total) return;
-
-    const __nv_bfloat16 val =
-        kv[static_cast<std::size_t>(row) * static_cast<std::size_t>(total) +
-           static_cast<std::size_t>(col)];
-    if (col < kv_dim) {
-        k[static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_dim) +
-          static_cast<std::size_t>(col)] = val;
-    } else {
-        v[static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_dim) +
-          static_cast<std::size_t>(col - kv_dim)] = val;
-    }
-}
-
-__global__ void __launch_bounds__(256)
 store_ring_kv_kernel(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
                      __nv_bfloat16* __restrict__ k_ring, __nv_bfloat16* __restrict__ v_ring,
                      int64_t start_pos, int ring_slots, int kv_dim) {
@@ -660,7 +640,7 @@ void split_kv(const __nv_bfloat16* kv, __nv_bfloat16* k, __nv_bfloat16* v, int t
     SEPPIA_CHECK(kv != nullptr && k != nullptr && v != nullptr, "dflash2::split_kv: null pointer");
     const int total = 2 * kv_dim;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>((total + 255) / 256));
-    split_kv_kernel<<<grid, 256, 0, stream>>>(kv, k, v, kv_dim);
+    split_qkv_kernel<<<grid, 256, 0, stream>>>(kv, nullptr, k, v, 0, kv_dim);
     CUDA_CHECK(cudaGetLastError());
 }
 

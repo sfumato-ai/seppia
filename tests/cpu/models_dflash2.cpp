@@ -2,13 +2,11 @@
 #include "seppia/draft.h"
 #include "test_support.h"
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -126,130 +124,6 @@ void test_checkpoint_detection() {
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.path() / "nonexistent"));
 }
 
-void test_grouped_conv_reference() {
-    const int tokens = 4;
-    const int hidden = 4;
-    const int block_size = 2;
-    const int taps = 2;
-    const int group_size = 2;
-    const int num_groups = hidden / group_size;
-    const int row_stride = 2 * taps * num_groups;
-
-    const std::vector<double> x = {
-        1.0, 2.0, 3.0, 4.0,
-        5.0, 6.0, 7.0, 8.0,
-        2.0, 1.0, 0.5, -1.0,
-        3.0, 2.0, 1.0, 0.0,
-    };
-    const std::vector<double> base = {
-        1.0, 1.0, 1.0, 1.0,
-        0.5, 0.25, -0.5, 0.0,
-    };
-    std::vector<double> delta(static_cast<std::size_t>(tokens * row_stride), 0.0);
-    delta[0 * row_stride + 0] = 0.2;
-    delta[0 * row_stride + 1] = -0.1;
-    delta[1 * row_stride + 0] = 0.0;
-    delta[1 * row_stride + 2] = 0.5;
-    delta[1 * row_stride + 3] = 0.25;
-    delta[2 * row_stride + 2] = 99.0;
-    delta[3 * row_stride + 4 + 0] = 0.5;
-
-    const auto out0 = grouped_conv_ref(x, delta, base, tokens, hidden, block_size, taps, group_size,
-                                       row_stride, 0);
-    SEPPIA_TEST_NEAR(out0[0], 1.2 * 1.0, 1e-12);
-    SEPPIA_TEST_NEAR(out0[1], 1.2 * 2.0, 1e-12);
-    SEPPIA_TEST_NEAR(out0[2], 0.9 * 3.0, 1e-12);
-    SEPPIA_TEST_NEAR(out0[3], 0.9 * 4.0, 1e-12);
-
-    SEPPIA_TEST_NEAR(out0[4], 1.0 * 5.0 + (0.5 + 0.5) * 1.0, 1e-12);
-    SEPPIA_TEST_NEAR(out0[5], 1.0 * 6.0 + (0.25 + 0.5) * 2.0, 1e-12);
-    SEPPIA_TEST_NEAR(out0[6], 1.0 * 7.0 + (-0.5 + 0.25) * 3.0, 1e-12);
-    SEPPIA_TEST_NEAR(out0[7], 1.0 * 8.0 + (0.0 + 0.25) * 4.0, 1e-12);
-
-    SEPPIA_TEST_NEAR(out0[8], 1.0 * 2.0, 1e-12);
-    SEPPIA_TEST_NEAR(out0[12], 1.0 * 3.0 + 0.5 * 2.0, 1e-12);
-
-    const auto out1 = grouped_conv_ref(x, delta, base, tokens, hidden, block_size, taps, group_size,
-                                       row_stride, taps * num_groups);
-    SEPPIA_TEST_NEAR(out1[12], 1.5 * 3.0 + 0.5 * 2.0, 1e-12);
-}
-
-void test_block_attention_reference() {
-    const int block_size = 2;
-    const int q_heads = 2;
-    const int kv_heads = 1;
-    const int head_dim = 4;
-    const int ring_slots = 4;
-    const int sliding_window = 3;
-    const int64_t prefix_len = 5;
-
-    std::vector<double> q(block_size * q_heads * head_dim, 0.0);
-    std::vector<double> k_blk(block_size * kv_heads * head_dim, 0.0);
-    std::vector<double> v_blk(block_size * kv_heads * head_dim, 0.0);
-    std::vector<double> k_ring(ring_slots * kv_heads * head_dim, 0.0);
-    std::vector<double> v_ring(ring_slots * kv_heads * head_dim, 0.0);
-
-    q[0] = 10.0;
-    q[q_heads * head_dim + 0] = 10.0;
-    k_blk[1 * head_dim + 0] = 10.0;
-    v_blk[1 * head_dim + 2] = 7.5;
-    k_ring[(3 % ring_slots) * head_dim + 0] = 1.0;
-    v_ring[(3 % ring_slots) * head_dim + 2] = -3.0;
-
-    const auto out = block_attention_ref(q, k_blk, v_blk, k_ring, v_ring, block_size, q_heads,
-                                         kv_heads, head_dim, prefix_len, ring_slots,
-                                         sliding_window);
-    SEPPIA_TEST_NEAR(out[2], 7.5, 1e-6);
-    SEPPIA_TEST_NEAR(out[q_heads * head_dim + 2], 7.5, 1e-6);
-}
-
-void test_selector_walk_reference() {
-    const int slots = 3;
-    const int top_k = 4;
-    const int rank = 4;
-    const int vocab = 12;
-    const int32_t anchor = 2;
-
-    const std::vector<int32_t> cand_ids = {
-        1, 3, 5, 7,
-        2, 4, 6, 8,
-        0, 9, 10, 11,
-    };
-    const std::vector<double> unary = {
-        1.0, 2.0, 0.5, 0.1,
-        1.5, 0.5, 0.2, 0.0,
-        0.0, 0.0, 0.0, 0.0,
-    };
-    const std::vector<double> h_sel(slots * rank, 1.0);
-    std::vector<double> pred_cb(vocab * rank, 0.0);
-    std::vector<double> succ_cb(vocab * rank, 0.0);
-
-    for (int r = 0; r < rank; ++r) {
-        pred_cb[anchor * rank + r] = 1.0;
-        succ_cb[5 * rank + r] = 2.0;
-        pred_cb[5 * rank + r] = 1.0;
-        succ_cb[8 * rank + r] = 3.0;
-        pred_cb[8 * rank + r] = 1.0;
-        succ_cb[11 * rank + r] = 4.0;
-    }
-
-    const auto res = selector_walk_ref(cand_ids, unary, h_sel, pred_cb, succ_cb, anchor, slots,
-                                       top_k, rank, 30.0, 0.0, 0);
-    SEPPIA_TEST_EQ(res.tokens.size(), std::size_t{3});
-    SEPPIA_TEST_EQ(res.tokens[0], 5);
-    SEPPIA_TEST_EQ(res.tokens[1], 8);
-    SEPPIA_TEST_EQ(res.tokens[2], 11);
-    SEPPIA_TEST_NEAR(res.scores[2], 30.0 * std::tanh((0.5 + 8.0) / 30.0), 1e-12);
-    SEPPIA_TEST_NEAR(res.scores[1 * top_k + 3], 30.0 * std::tanh((0.0 + 12.0) / 30.0), 1e-12);
-    SEPPIA_TEST_NEAR(res.scores[2 * top_k + 3], 30.0 * std::tanh((0.0 + 16.0) / 30.0), 1e-12);
-
-    const auto samp_a = selector_walk_ref(cand_ids, unary, h_sel, pred_cb, succ_cb, anchor, slots,
-                                          top_k, rank, 30.0, 0.8, 42);
-    const auto samp_b = selector_walk_ref(cand_ids, unary, h_sel, pred_cb, succ_cb, anchor, slots,
-                                          top_k, rank, 30.0, 0.8, 42);
-    SEPPIA_TEST_CHECK(samp_a.tokens == samp_b.tokens);
-}
-
 #ifdef SEPPIA_HAS_CUDA
 void test_nn_ctx_measure_sizing() {
     const Config cfg = parse_config_json(k_inkling_dflash2_json);
@@ -277,9 +151,6 @@ int main() {
     return seppia::test::run("models_dflash2", [] {
         test_enum_and_config();
         test_checkpoint_detection();
-        test_grouped_conv_reference();
-        test_block_attention_reference();
-        test_selector_walk_reference();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
 #endif

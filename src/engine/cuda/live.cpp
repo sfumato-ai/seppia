@@ -168,6 +168,7 @@ class LiveEngine final : public Engine {
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
+        if (drafter_) st.drafter_label = std::string(drafter_->display_name());
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
