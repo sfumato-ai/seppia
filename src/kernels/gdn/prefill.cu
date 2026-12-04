@@ -38,9 +38,9 @@ struct alignas(16) PrefillSmem {
     float beta[k_chunk];
     float exp_cg[k_chunk];
     float exp_dec[k_chunk];
-    float inv_sT;
-    float inv_sP;
-    float inv_sDd[2];
+    float inv_st;
+    float inv_sp;
+    float inv_sdd[2];
     union {
         struct {
             uint16_t hi[k_chunk][k_kp];
@@ -122,7 +122,7 @@ __device__ __forceinline__ void load_norm_split_chunk(uint16_t (&dst_hi)[k_chunk
     }
 }
 
-__device__ __forceinline__ void prod_reg16x32_tril(const float (&a)[4][4], float sA,
+__device__ __forceinline__ void prod_reg16x32_tril(const float (&a)[4][4], float s_a,
                                                    const uint16_t (&bh_m)[k_chunk][k_pp],
                                                    const uint16_t (&bl_m)[k_chunk][k_pp], int lane,
                                                    float (&c)[4][4]) {
@@ -131,10 +131,10 @@ __device__ __forceinline__ void prod_reg16x32_tril(const float (&a)[4][4], float
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {
         uint32_t ah[4], al[4];
-        split_f16x2(a[2 * kk][0] * sA, a[2 * kk][1] * sA, ah[0], al[0]);
-        split_f16x2(a[2 * kk][2] * sA, a[2 * kk][3] * sA, ah[1], al[1]);
-        split_f16x2(a[2 * kk + 1][0] * sA, a[2 * kk + 1][1] * sA, ah[2], al[2]);
-        split_f16x2(a[2 * kk + 1][2] * sA, a[2 * kk + 1][3] * sA, ah[3], al[3]);
+        split_f16x2(a[2 * kk][0] * s_a, a[2 * kk][1] * s_a, ah[0], al[0]);
+        split_f16x2(a[2 * kk][2] * s_a, a[2 * kk][3] * s_a, ah[1], al[1]);
+        split_f16x2(a[2 * kk + 1][0] * s_a, a[2 * kk + 1][1] * s_a, ah[2], al[2]);
+        split_f16x2(a[2 * kk + 1][2] * s_a, a[2 * kk + 1][3] * s_a, ah[3], al[3]);
 #pragma unroll
         for (int np = kk; np < 2; ++np) {
             uint32_t bh[4], bl[4];
@@ -289,16 +289,16 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
             }
         }
         const int es = fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(ms[0], ms[1]), fmaxf(ms[2], ms[3]))));
-        const float sA = pow2_f32(es);
+        const float s_a = pow2_f32(es);
         float xt[4][4] = {};
         float qs[4][4] = {};
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
             uint32_t ah[4], al[4];
-            split_f16x2(s[2 * kk][0] * sA, s[2 * kk][1] * sA, ah[0], al[0]);
-            split_f16x2(s[2 * kk][2] * sA, s[2 * kk][3] * sA, ah[1], al[1]);
-            split_f16x2(s[2 * kk + 1][0] * sA, s[2 * kk + 1][1] * sA, ah[2], al[2]);
-            split_f16x2(s[2 * kk + 1][2] * sA, s[2 * kk + 1][3] * sA, ah[3], al[3]);
+            split_f16x2(s[2 * kk][0] * s_a, s[2 * kk][1] * s_a, ah[0], al[0]);
+            split_f16x2(s[2 * kk][2] * s_a, s[2 * kk][3] * s_a, ah[1], al[1]);
+            split_f16x2(s[2 * kk + 1][0] * s_a, s[2 * kk + 1][1] * s_a, ah[2], al[2]);
+            split_f16x2(s[2 * kk + 1][2] * s_a, s[2 * kk + 1][3] * s_a, ah[3], al[3]);
 #pragma unroll
             for (int np = 0; np < 2; ++np) {
                 uint32_t bh[4], bl[4];
@@ -364,7 +364,7 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                     smem.u.p2.t_hi[t][lane] = __half_as_ushort(hi);
                     smem.u.p2.t_lo[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
                 }
-                if (lane == 0) smem.inv_sT = pow2_f32(-et);
+                if (lane == 0) smem.inv_st = pow2_f32(-et);
             } else {
                 float pv[k_chunk];
                 float mp4[4] = {};
@@ -384,7 +384,7 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                     smem.u.p2.p_hi[t][lane] = __half_as_ushort(hi);
                     smem.u.p2.p_lo[t][lane] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
                 }
-                if (lane == 0) smem.inv_sP = pow2_f32(-ep);
+                if (lane == 0) smem.inv_sp = pow2_f32(-ep);
             }
         }
         __syncthreads();
@@ -423,13 +423,13 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                 fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(my[0], my[1]), fmaxf(my[2], my[3]))));
             float dt[4][4] = {};
             prod_reg16x32_tril(yt, pow2_f32(ey), smem.u.p2.t_hi, smem.u.p2.t_lo, lane, dt);
-            const float sYT = pow2_f32(-ey) * smem.inv_sT;
+            const float s_yt = pow2_f32(-ey) * smem.inv_st;
             float md[4] = {};
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
                 for (int q_i = 0; q_i < 4; ++q_i) {
-                    dt[nt][q_i] *= sYT;
+                    dt[nt][q_i] *= s_yt;
                     md[q_i] = fmaxf(md[q_i], fabsf(dt[nt][q_i]));
                 }
             }
@@ -438,7 +438,7 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                 fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(md[0], md[1]), fmaxf(md[2], md[3]))));
             float intra[4][4] = {};
             prod_reg16x32_tril(dt, pow2_f32(ed), smem.u.p2.p_hi, smem.u.p2.p_lo, lane, intra);
-            const float sDP = pow2_f32(-ed) * smem.inv_sP;
+            const float s_dp = pow2_f32(-ed) * smem.inv_sp;
 
             float dd[4][4];
             float mdd[4] = {};
@@ -452,15 +452,15 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                     const std::size_t base0 =
                         (static_cast<std::size_t>(chunk_start + t0) * v_heads + h) * k_head_dim +
                         j0 + v0 + gid;
-                    detail::store_out<OutT>(out + base0, fmaf(intra[nt][0], sDP, e0 * qs[nt][0]));
-                    detail::store_out<OutT>(out + base0 + 8, fmaf(intra[nt][2], sDP, e0 * qs[nt][2]));
+                    detail::store_out<OutT>(out + base0, fmaf(intra[nt][0], s_dp, e0 * qs[nt][0]));
+                    detail::store_out<OutT>(out + base0 + 8, fmaf(intra[nt][2], s_dp, e0 * qs[nt][2]));
                 }
                 if (t1 < valid) {
                     const std::size_t base1 =
                         (static_cast<std::size_t>(chunk_start + t1) * v_heads + h) * k_head_dim +
                         j0 + v0 + gid;
-                    detail::store_out<OutT>(out + base1, fmaf(intra[nt][1], sDP, e1 * qs[nt][1]));
-                    detail::store_out<OutT>(out + base1 + 8, fmaf(intra[nt][3], sDP, e1 * qs[nt][3]));
+                    detail::store_out<OutT>(out + base1, fmaf(intra[nt][1], s_dp, e1 * qs[nt][1]));
+                    detail::store_out<OutT>(out + base1 + 8, fmaf(intra[nt][3], s_dp, e1 * qs[nt][3]));
                 }
                 const float d0 = smem.exp_dec[t0];
                 const float d1 = smem.exp_dec[t1];
@@ -474,14 +474,14 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
 
             const int edd =
                 fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(mdd[0], mdd[1]), fmaxf(mdd[2], mdd[3]))));
-            const float sDd = pow2_f32(edd);
-            if (lane == 0) smem.inv_sDd[w_v] = pow2_f32(-edd);
+            const float s_dd = pow2_f32(edd);
+            if (lane == 0) smem.inv_sdd[w_v] = pow2_f32(-edd);
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int t0 = 8 * nt + 2 * tig;
                 uint32_t h0, l0, h1, l1;
-                split_f16x2(dd[nt][0] * sDd, dd[nt][1] * sDd, h0, l0);
-                split_f16x2(dd[nt][2] * sDd, dd[nt][3] * sDd, h1, l1);
+                split_f16x2(dd[nt][0] * s_dd, dd[nt][1] * s_dd, h0, l0);
+                split_f16x2(dd[nt][2] * s_dd, dd[nt][3] * s_dd, h1, l1);
                 *reinterpret_cast<uint32_t*>(&smem.g.dd.hi[v0 + gid][t0]) = h0;
                 *reinterpret_cast<uint32_t*>(&smem.g.dd.lo[v0 + gid][t0]) = l0;
                 *reinterpret_cast<uint32_t*>(&smem.g.dd.hi[v0 + gid + 8][t0]) = h1;
@@ -506,7 +506,7 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
             }
         }
         const float chunk_decay = expf(smem.cg[valid - 1]);
-        const float s_upd = smem.inv_sDd[w_v] * pow2_f32(-k_k_exp);
+        const float s_upd = smem.inv_sdd[w_v] * pow2_f32(-k_k_exp);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
 #pragma unroll

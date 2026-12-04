@@ -871,8 +871,6 @@ bool test_prefill_moe_int8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& 
     return ok;
 }
 
-
-
 bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                          const ExpertMatrix& w2, weights::GateUpLayout layout, int tokens) {
     constexpr moe::Shape k_sh = moe::Shape::qwen4();

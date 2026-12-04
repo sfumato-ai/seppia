@@ -442,7 +442,6 @@ bool test_dequant_and_quantize(const GpuContext& ctx, Rng& rng, weights::DenseFo
     return ok;
 }
 
-
 bool test_dequant_fp8_rows(const GpuContext& ctx, Rng& rng, weights::DenseFormat fmt) {
     constexpr int k_rows = 70;
     constexpr int k_cols = 512;
@@ -1234,7 +1233,7 @@ int main() {
                          weights::DenseFormat::iq4_xs}) {
             ok &= test_dequant_fp8_rows(ctx, rng, fmt);
         }
-                for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
+        for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
                          weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
                          weights::DenseFormat::iq4_xs}) {
             for (int m : {1, 8}) {

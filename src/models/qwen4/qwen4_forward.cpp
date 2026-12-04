@@ -193,6 +193,7 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             }
             return;
         }
+        perf::state().note("fp8_gemm_fallback", "fp8_gemm unsupported; using bf16 linear");
     }
     make_linear(w).forward(c, x, out);
 }

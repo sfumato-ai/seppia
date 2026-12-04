@@ -191,7 +191,6 @@ unpack_int8_mapped_kernel(const uint4* __restrict__ q, const int32_t* __restrict
     }
 }
 
-
 template <weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(256)
 dequant_tile_fp8_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,

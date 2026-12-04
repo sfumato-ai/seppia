@@ -922,7 +922,6 @@ wgemm_int8_nvfp4_kernel(const Wgemm8BitArgs<int8_t> g) {
         acc, mact, n, pb, n0, warp, lane, c, factor, g.a_scales, g.w, g.out);
 }
 
-
 struct WgemmQ8Args {
     const uint8_t* codes = nullptr;
     const int8_t* a = nullptr;
@@ -1668,15 +1667,15 @@ void run_wgemm_q8(const void* codes, weights::ExpertFormat fmt, weights::GateUpL
     const bool softcap = k_is_up && s.softcap_act;
 
     const int avg_pairs = (tokens * s.top_k + s.experts - 1) / s.experts;
-    const int k_tile_m = (tr == 32) ? 32 : (avg_pairs <= 64 ? 64 : 128);
+    const int tile_m = (tr == 32) ? 32 : (avg_pairs <= 64 ? 64 : 128);
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
                         reinterpret_cast<const float2*>(a_ds), work, out_bf16, s.hidden, s.inter, k};
 
     if (fmt == weights::ExpertFormat::iq4_xs) {
-        launch_wgemm_q8_fmt<weights::ExpertFormat::iq4_xs, k_mode>(split, softcap, k_tile_m, grid,
+        launch_wgemm_q8_fmt<weights::ExpertFormat::iq4_xs, k_mode>(split, softcap, tile_m, grid,
                                                                    stream, g);
     } else {
-        launch_wgemm_q8_fmt<weights::ExpertFormat::q4_k, k_mode>(split, softcap, k_tile_m, grid,
+        launch_wgemm_q8_fmt<weights::ExpertFormat::q4_k, k_mode>(split, softcap, tile_m, grid,
                                                                  stream, g);
     }
 }
@@ -1810,9 +1809,8 @@ void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const 
     });
 }
 
-bool wgemm_q8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
+bool wgemm_q8_supported(weights::ExpertFormat format, weights::GateUpLayout, bool is_up,
                         const gpu::Facts& facts, const Shape& shape) noexcept {
-    (void)layout;
     if (facts.cc() < 80) return false;
     if (format != weights::ExpertFormat::iq4_xs && format != weights::ExpertFormat::q4_k) {
         return false;

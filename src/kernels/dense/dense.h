@@ -98,7 +98,6 @@ void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 
 void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream);
 
-
 void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                        Stream stream);
 
