@@ -8,7 +8,7 @@
 #include "nn/norm.h"
 #include "nn/rope.h"
 #include "nn/tensor.h"
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 #include "test_support.h"
 
 #include <cuda_bf16.h>
@@ -412,17 +412,17 @@ void test_measure_embedding_rope_attn_moe_head() {
   {
     nn::Ctx mc = nn::Ctx::measure();
     const nn::MoE moe{.blas_workspace_bytes = 4096};
-    const nn::Tensor<__nv_bfloat16> x_dec{nullptr, 2, arch::k_hidden};
+    const nn::Tensor<__nv_bfloat16> x_dec{nullptr, 2, seppia::models::inkling2::k_hidden};
     moe.decode(mc, x_dec, nullptr, nullptr, nullptr, nullptr, nullptr);
     const std::size_t dec_bytes = mc.total_bytes();
-    SEPPIA_TEST_CHECK(dec_bytes >= std::size_t(2 * arch::k_top_k) * arch::k_inter * 2);
+    SEPPIA_TEST_CHECK(dec_bytes >= std::size_t(2 * seppia::models::inkling2::k_top_k) * seppia::models::inkling2::k_inter * 2);
 
     nn::Ctx mc_pf = nn::Ctx::measure();
-    const nn::Tensor<__nv_bfloat16> x_pf{nullptr, 16, arch::k_hidden};
+    const nn::Tensor<__nv_bfloat16> x_pf{nullptr, 16, seppia::models::inkling2::k_hidden};
     const float dummy_logits = 0.0f;
     const auto y_pf = moe.prefill(mc_pf, x_pf, &dummy_logits);
     SEPPIA_TEST_EQ(y_pf.rows, 16);
-    SEPPIA_TEST_EQ(y_pf.cols, arch::k_hidden);
+    SEPPIA_TEST_EQ(y_pf.cols, seppia::models::inkling2::k_hidden);
     SEPPIA_TEST_CHECK(mc_pf.total_bytes() > kernels::moe::route_scratch_bytes(16));
   }
 
@@ -430,9 +430,9 @@ void test_measure_embedding_rope_attn_moe_head() {
     nn::Ctx mc = nn::Ctx::measure();
     nn::LmHead head{};
     head.w.rows = 1024;
-    head.w.cols = arch::k_hidden;
+    head.w.cols = seppia::models::inkling2::k_hidden;
     head.w.format = weights::DenseFormat::bf16;
-    const nn::Tensor<__nv_bfloat16> x{nullptr, 2, arch::k_hidden};
+    const nn::Tensor<__nv_bfloat16> x{nullptr, 2, seppia::models::inkling2::k_hidden};
     const auto logits = head(mc, x);
     SEPPIA_TEST_EQ(logits.rows, 2);
     SEPPIA_TEST_EQ(logits.cols, 1024);

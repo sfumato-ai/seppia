@@ -1,4 +1,4 @@
-#include "model/host/nvfp4_reorder.h"
+#include "models/common/nvfp4_reorder.h"
 #include "test_support.h"
 
 #include <bit>

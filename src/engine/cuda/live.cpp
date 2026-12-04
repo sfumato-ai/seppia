@@ -5,8 +5,8 @@
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
 #include "engine/host/options.h"
-#include "model/cuda/data.h"
-#include "model/cuda/runtime.h"
+#include "models/common/model.h"
+#include "models/common/registry.h"
 
 #include <cuda_runtime.h>
 
@@ -99,10 +99,11 @@ class LiveEngine final : public Engine {
 
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr);
 
-        const model::RuntimeConfig cfg = make_runtime_config(
+        register_builtin_models();
+        const models::RuntimeConfig cfg = make_runtime_config(
             resolved, facts, resolved.options.use_pruned_unembed,
             resolved.profile.drafter != draft::Kind::none);
-        runtime_ = std::make_unique<model::Runtime>(cfg, std::move(edit_plan));
+        runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         drafter_ = draft::make(resolved.profile.drafter, resolved.options.drafter, facts,
@@ -267,7 +268,7 @@ class LiveEngine final : public Engine {
                 return on_tokens ? on_tokens(chunk) : true;
             };
 
-            const model::SpecStats dec =
+            const models::SpecStats dec =
                 use_spec
                     ? runtime_->run_spec_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
                                                 stop_ids, *drafter_, emit_cb, cancel)
@@ -336,7 +337,7 @@ class LiveEngine final : public Engine {
 
     std::string model_id_;
     kv::Format kv_format_ = kv::Format::int8;
-    std::unique_ptr<model::Runtime> runtime_;
+    std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
     std::unique_ptr<Session> session_;

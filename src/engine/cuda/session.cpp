@@ -1,5 +1,9 @@
 #include "engine/cuda/session.h"
 
+#include "models/inkling2/inkling2.h"
+
+#include <mutex>
+
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/perf.h"
@@ -16,9 +20,14 @@
 
 namespace seppia {
 
-model::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+void register_builtin_models() {
+    static std::once_flag once;
+    std::call_once(once, [] { models::inkling2::register_family(); });
+}
+
+models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
                                          bool allow_pruned_unembed, bool enable_spec) {
-    model::RuntimeConfig cfg{};
+    models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;
     cfg.facts = facts;
@@ -46,7 +55,7 @@ int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, cons
     return fitted;
 }
 
-Session::Session(model::Runtime& runtime, draft::Drafter* drafter, tier::Store* store,
+Session::Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
                  int min_park_tokens) noexcept
     : runtime_(runtime),
       drafter_(drafter),
@@ -165,14 +174,14 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     }
 
     if (static_cast<std::size_t>(start) < n) {
-        const model::PrefillRequest req{
+        const models::PrefillRequest req{
             .tokens = ids.subspan(static_cast<std::size_t>(start)),
             .images = prompt.images,
             .start_pos = start,
             .record_taps = drafter_ != nullptr && drafter_->has_taps(),
             .cancel = cancel,
         };
-        const model::PrefillResult pre = runtime_.prefill(req, drafter_);
+        const models::PrefillResult pre = runtime_.prefill(req, drafter_);
         if (pre.cancelled) {
             return PrefillOutcome{nullptr, start, reuse, true};
         }

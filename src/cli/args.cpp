@@ -3,7 +3,7 @@
 #include "core/host/os.h"
 #include "core/host/parse.h"
 #include "engine/host/options.h"
-#include "model/host/qcache.h"
+#include "models/common/qcache.h"
 
 #include <algorithm>
 #include <cctype>

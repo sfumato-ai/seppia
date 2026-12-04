@@ -1,3 +1,4 @@
+#include "core/host/log.h"
 #include "engine/host/fake.h"
 #include "serve/http.h"
 #include "text/chat.h"
@@ -516,6 +517,25 @@ void test_adversarial_http_and_sse_boundaries() {
         const auto health = cli.Get("/health");
         SEPPIA_TEST_CHECK(health != nullptr);
         SEPPIA_TEST_EQ(health->status, 200);
+    }
+
+    {
+        log::clear_recent();
+        log::info("serve_logs_probe_info");
+        log::warn("serve_logs_probe_warn");
+        const auto logs_res = cli.Get("/v1/logs");
+        SEPPIA_TEST_CHECK(logs_res != nullptr);
+        SEPPIA_TEST_EQ(logs_res->status, 200);
+        const Json body = Json::parse(logs_res->body);
+        SEPPIA_TEST_CHECK(body.contains("logs") && body["logs"].is_array());
+        bool saw_info = false;
+        bool saw_warn = false;
+        for (const auto& entry : body["logs"]) {
+            if (entry["msg"] == "serve_logs_probe_info" && entry["level"] == "info") saw_info = true;
+            if (entry["msg"] == "serve_logs_probe_warn" && entry["level"] == "warn") saw_warn = true;
+        }
+        SEPPIA_TEST_CHECK(saw_info);
+        SEPPIA_TEST_CHECK(saw_warn);
     }
 
     server.stop();

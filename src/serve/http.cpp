@@ -96,6 +96,17 @@ struct Server::Impl {
             send_json(res, 200, chat.model_card());
         } else if (path == "/v1/stats") {
             send_json(res, 200, chat.live_stats_json());
+        } else if (path == "/v1/logs") {
+            Json arr = Json::array();
+            for (const log::Entry& e : log::recent(200)) {
+                arr.push_back(Json{
+                    {"seq", e.seq},
+                    {"time", e.time},
+                    {"level", e.level},
+                    {"msg", e.message},
+                });
+            }
+            send_json(res, 200, Json{{"logs", std::move(arr)}});
         } else {
             send_json(res, 404, error_body(404, "no route for GET " + path));
         }

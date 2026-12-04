@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 using namespace seppia;
 using namespace seppia::test::l0;
@@ -15,9 +15,9 @@ namespace attn = seppia::kernels::attn;
 
 namespace {
 
-constexpr int k_hq = arch::k_q_heads;
-constexpr int k_hk = arch::k_kv_heads;
-constexpr int k_d = arch::k_head_dim;
+constexpr int k_hq = seppia::models::inkling2::k_q_heads;
+constexpr int k_hk = seppia::models::inkling2::k_kv_heads;
+constexpr int k_d = seppia::models::inkling2::k_head_dim;
 constexpr int k_rel = attn::k_rel_extent;
 constexpr int k_w = attn::k_window;
 constexpr int k_proj_ld = attn::k_proj_cols_full;

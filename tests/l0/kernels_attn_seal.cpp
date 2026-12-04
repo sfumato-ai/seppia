@@ -1,6 +1,6 @@
 #include "kernels/attn/attn.h"
 #include "l0_common.h"
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 #include "seppia/kv.h"
 
 #include <algorithm>
@@ -17,10 +17,10 @@ using namespace seppia;
 using namespace seppia::test::l0;
 namespace attn = seppia::kernels::attn;
 
-constexpr int k_hq = arch::k_q_heads;
-constexpr int k_hkv = arch::k_kv_heads;
+constexpr int k_hq = seppia::models::inkling2::k_q_heads;
+constexpr int k_hkv = seppia::models::inkling2::k_kv_heads;
 constexpr int k_gqa = attn::k_gqa;
-constexpr int k_d = arch::k_head_dim;
+constexpr int k_d = seppia::models::inkling2::k_head_dim;
 constexpr int k_rd = attn::k_rel_dim;
 constexpr int k_re = attn::k_rel_extent;
 constexpr int k_cols = attn::k_proj_cols_full;
@@ -267,7 +267,7 @@ bool test_pack_and_seal_step(const GpuContext& ctx, Rng& rng) {
             ss.format = fmt;
             ss.pos = dpos.get();
             ss.m = 4;
-            for (int fi = 0; fi < arch::k_full_visits; ++fi) {
+            for (int fi = 0; fi < seppia::models::inkling2::k_full_visits; ++fi) {
                 ss.k_cache[fi] = dk_step.get();
                 ss.v_cache[fi] = dv_step.get();
                 ss.aux_cache[fi] = da_step.get();

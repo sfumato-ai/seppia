@@ -2,7 +2,7 @@
 
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
-#include "model/host/nvfp4_reorder.h"
+#include "models/common/nvfp4_reorder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +12,7 @@
 #include <numeric>
 #include <optional>
 #include <vector>
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 using namespace seppia;
 using namespace seppia::test::l0;
@@ -21,7 +21,7 @@ namespace kq = seppia::kernels;
 
 namespace {
 
-constexpr int k_h = arch::k_hidden;
+constexpr int k_h = seppia::models::inkling2::k_hidden;
 
 weights::Storage storage_of(weights::DenseFormat fmt) {
     switch (fmt) {
@@ -655,8 +655,8 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
 }
 
 bool test_router_non_coop(const GpuContext& ctx, Rng& rng, int m, bool ties) {
-    std::vector<float> w = randn_bf16(rng, static_cast<std::size_t>(arch::k_experts) * k_h, 0.02);
-    std::vector<float> bias = randn(rng, arch::k_experts, 0.1);
+    std::vector<float> w = randn_bf16(rng, static_cast<std::size_t>(seppia::models::inkling2::k_experts) * k_h, 0.02);
+    std::vector<float> bias = randn(rng, seppia::models::inkling2::k_experts, 0.1);
     if (ties) {
         const int groups[2][4] = {{5, 40, 41, 127}, {0, 63, 64, 100}};
         for (int g = 0; g < 2; ++g) {
@@ -672,8 +672,8 @@ bool test_router_non_coop(const GpuContext& ctx, Rng& rng, int m, bool ties) {
     }
     const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_h, 1.0);
     DeviceArray<uint16_t> dx(to_bf16(x)), dw(to_bf16(w));
-    DeviceArray<float> db(bias), wts(static_cast<std::size_t>(m) * arch::k_top_k);
-    DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * arch::k_top_k);
+    DeviceArray<float> db(bias), wts(static_cast<std::size_t>(m) * seppia::models::inkling2::k_top_k);
+    DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * seppia::models::inkling2::k_top_k);
 
     gpu::Paths non_coop_paths = ctx.paths;
     non_coop_paths.gates_router = gpu::GatesRouterPath::non_coop;
@@ -697,8 +697,8 @@ bool test_router_non_coop(const GpuContext& ctx, Rng& rng, int m, bool ties) {
     bool ok = true;
     std::vector<double> rw(gw.size());
     for (int i = 0; i < m; ++i) {
-        std::vector<double> s(arch::k_experts), v(arch::k_experts);
-        for (int e = 0; e < arch::k_experts; ++e) {
+        std::vector<double> s(seppia::models::inkling2::k_experts), v(seppia::models::inkling2::k_experts);
+        for (int e = 0; e < seppia::models::inkling2::k_experts; ++e) {
             double l = 0.0;
             for (int k = 0; k < k_h; ++k) {
                 l += static_cast<double>(w[static_cast<std::size_t>(e) * k_h + k]) *
@@ -707,14 +707,14 @@ bool test_router_non_coop(const GpuContext& ctx, Rng& rng, int m, bool ties) {
             s[e] = 1.0 / (1.0 + std::exp(-l));
             v[e] = s[e] + bias[e];
         }
-        std::vector<int> order(arch::k_experts);
+        std::vector<int> order(seppia::models::inkling2::k_experts);
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return v[a] > v[b]; });
         double sum = 0.0;
-        for (int k = 0; k < arch::k_top_k; ++k) sum += s[order[k]];
-        for (int k = 0; k < arch::k_top_k; ++k) {
-            if (gi[static_cast<std::size_t>(i) * arch::k_top_k + k] != order[k]) ok = false;
-            rw[static_cast<std::size_t>(i) * arch::k_top_k + k] = s[order[k]] / (sum + 1e-20) * 8.0;
+        for (int k = 0; k < seppia::models::inkling2::k_top_k; ++k) sum += s[order[k]];
+        for (int k = 0; k < seppia::models::inkling2::k_top_k; ++k) {
+            if (gi[static_cast<std::size_t>(i) * seppia::models::inkling2::k_top_k + k] != order[k]) ok = false;
+            rw[static_cast<std::size_t>(i) * seppia::models::inkling2::k_top_k + k] = s[order[k]] / (sum + 1e-20) * 8.0;
         }
     }
     std::printf("%s router non_coop M=%d%s: ids %s\n", ok ? "PASS" : "FAIL", m,

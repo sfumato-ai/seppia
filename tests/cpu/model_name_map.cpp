@@ -1,4 +1,4 @@
-#include "model/host/name_map.h"
+#include "models/inkling2/name_map.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 namespace {
 
@@ -76,7 +76,7 @@ void test_global_mappings() {
 }
 
 void test_layer_mappings() {
-    for (int l = 0; l < arch::k_layers; ++l) {
+    for (int l = 0; l < seppia::models::inkling2::k_layers; ++l) {
         const std::string ls = std::to_string(l);
         const bool full = (l == 5 || l == 11 || l == 17 || l == 23);
         const bool loop = (l >= 6 && l < 18);

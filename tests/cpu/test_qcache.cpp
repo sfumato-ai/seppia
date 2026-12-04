@@ -1,6 +1,6 @@
 #include "core/host/os.h"
-#include "model/host/name_map.h"
-#include "model/host/qcache.h"
+#include "models/inkling2/name_map.h"
+#include "models/common/qcache.h"
 #include "test_support.h"
 
 #include <cstddef>

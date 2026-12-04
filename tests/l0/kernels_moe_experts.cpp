@@ -2,7 +2,7 @@
 
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/moe.h"
-#include "model/host/nvfp4_reorder.h"
+#include "models/common/nvfp4_reorder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <vector>
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 using namespace seppia;
 using namespace seppia::test::l0;
@@ -20,10 +20,10 @@ namespace kq = seppia::kernels;
 
 namespace {
 
-constexpr int k_h = arch::k_hidden;
-constexpr int k_i = arch::k_inter;
-constexpr int k_topk = arch::k_top_k;
-constexpr int k_e_total = arch::k_experts;
+constexpr int k_h = seppia::models::inkling2::k_hidden;
+constexpr int k_i = seppia::models::inkling2::k_inter;
+constexpr int k_topk = seppia::models::inkling2::k_top_k;
+constexpr int k_e_total = seppia::models::inkling2::k_experts;
 constexpr int k_e_alloc = 10;
 
 double softcap(double x, double c) noexcept { return std::tanh(x / c) * c; }

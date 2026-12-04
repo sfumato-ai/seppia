@@ -1,4 +1,4 @@
-#include "edit/host/parser.h"
+#include "models/inkling2/edit.h"
 #include "test_support.h"
 
 #include "core/host/convert.h"
@@ -12,7 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 namespace {
 
@@ -32,8 +32,8 @@ int main() {
     using namespace seppia::edit;
 
     test::TempDir tmp("seppia_edit_parser_test");
-    constexpr std::size_t k_v = static_cast<std::size_t>(arch::k_visits);
-    constexpr std::size_t k_h = static_cast<std::size_t>(arch::k_hidden);
+    constexpr std::size_t k_v = static_cast<std::size_t>(seppia::models::inkling2::k_visits);
+    constexpr std::size_t k_h = static_cast<std::size_t>(seppia::models::inkling2::k_hidden);
 
     {
         const ParsedPlan p = parse(Settings{});
@@ -53,10 +53,10 @@ int main() {
         attn_w[0] = 0.75f;
 
         std::vector<safetensors::WriteTensor> tensors = {
-            {"attn_dirs", weights::Storage::f32, {arch::k_visits, arch::k_hidden}, as_bytes(attn_dirs)},
-            {"mlp_dirs", weights::Storage::f32, {arch::k_visits, arch::k_hidden}, as_bytes(mlp_dirs)},
-            {"attn_w", weights::Storage::f32, {arch::k_visits}, as_bytes(attn_w)},
-            {"mlp_w", weights::Storage::f32, {arch::k_visits}, as_bytes(mlp_w)},
+            {"attn_dirs", weights::Storage::f32, {seppia::models::inkling2::k_visits, seppia::models::inkling2::k_hidden}, as_bytes(attn_dirs)},
+            {"mlp_dirs", weights::Storage::f32, {seppia::models::inkling2::k_visits, seppia::models::inkling2::k_hidden}, as_bytes(mlp_dirs)},
+            {"attn_w", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(attn_w)},
+            {"mlp_w", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(mlp_w)},
         };
         safetensors::write_file(plain_path, tensors);
 
@@ -99,16 +99,16 @@ int main() {
         std::vector<float> zeros_v(k_v, 0.0f);
 
         std::vector<safetensors::WriteTensor> tensors = {
-            {"attn_dirs", weights::Storage::f32, {arch::k_visits, arch::k_hidden}, as_bytes(dirs)},
-            {"mlp_dirs", weights::Storage::f32, {arch::k_visits, arch::k_hidden}, as_bytes(dirs)},
-            {"attn_weight", weights::Storage::f32, {arch::k_visits}, as_bytes(weight)},
-            {"mlp_weight", weights::Storage::f32, {arch::k_visits}, as_bytes(zeros_v)},
-            {"attn_offset", weights::Storage::f32, {arch::k_visits}, as_bytes(offset)},
-            {"mlp_offset", weights::Storage::f32, {arch::k_visits}, as_bytes(zeros_v)},
-            {"attn_det", weights::Storage::f32, {arch::k_visits, arch::k_hidden}, as_bytes(det)},
-            {"mlp_det", weights::Storage::f32, {arch::k_visits, arch::k_hidden}, as_bytes(det)},
-            {"attn_threshold", weights::Storage::f32, {arch::k_visits}, as_bytes(thresh)},
-            {"mlp_threshold", weights::Storage::f32, {arch::k_visits}, as_bytes(zeros_v)},
+            {"attn_dirs", weights::Storage::f32, {seppia::models::inkling2::k_visits, seppia::models::inkling2::k_hidden}, as_bytes(dirs)},
+            {"mlp_dirs", weights::Storage::f32, {seppia::models::inkling2::k_visits, seppia::models::inkling2::k_hidden}, as_bytes(dirs)},
+            {"attn_weight", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(weight)},
+            {"mlp_weight", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(zeros_v)},
+            {"attn_offset", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(offset)},
+            {"mlp_offset", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(zeros_v)},
+            {"attn_det", weights::Storage::f32, {seppia::models::inkling2::k_visits, seppia::models::inkling2::k_hidden}, as_bytes(det)},
+            {"mlp_det", weights::Storage::f32, {seppia::models::inkling2::k_visits, seppia::models::inkling2::k_hidden}, as_bytes(det)},
+            {"attn_threshold", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(thresh)},
+            {"mlp_threshold", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(zeros_v)},
             {"gate", weights::Storage::f32, {1}, as_bytes(gate)},
         };
         safetensors::write_file(det_path, tensors);
@@ -141,8 +141,8 @@ int main() {
         mlp_alpha[10] = 0.4f;
 
         std::vector<safetensors::WriteTensor> tensors = {
-            {"mlp_vecs", weights::Storage::bf16, {arch::k_visits, arch::k_hidden}, as_bytes(mlp_vecs)},
-            {"mlp_alpha", weights::Storage::f32, {arch::k_visits}, as_bytes(mlp_alpha)},
+            {"mlp_vecs", weights::Storage::bf16, {seppia::models::inkling2::k_visits, seppia::models::inkling2::k_hidden}, as_bytes(mlp_vecs)},
+            {"mlp_alpha", weights::Storage::f32, {seppia::models::inkling2::k_visits}, as_bytes(mlp_alpha)},
         };
         safetensors::write_file(steer_path, tensors);
 

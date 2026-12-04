@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <numeric>
 #include <vector>
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 using namespace seppia;
 using namespace seppia::test::l0;
@@ -15,8 +15,8 @@ namespace head = seppia::kernels::head;
 
 namespace {
 
-constexpr int k_vocab = arch::k_vocab_unpadded;
-constexpr int k_vocab_stride = arch::k_vocab_padded;
+constexpr int k_vocab = seppia::models::inkling2::k_vocab_unpadded;
+constexpr int k_vocab_stride = seppia::models::inkling2::k_vocab_padded;
 
 head::Workspace alloc_ws(int max_m, DeviceArray<uint8_t>& scratch, DeviceArray<uint32_t>& counters) {
     const head::WorkspaceBytes wb = head::workspace_bytes(max_m);

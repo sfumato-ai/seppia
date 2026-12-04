@@ -1,6 +1,6 @@
 #include "l0_common.h"
 
-#include "kernels/vision/vision.h"
+#include "models/inkling2/kernels/vision/vision.h"
 
 #include <algorithm>
 #include <cmath>

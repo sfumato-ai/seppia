@@ -84,6 +84,7 @@ svg,img{display:block;flex:none}
 .status-dot[data-state=ready]{background:var(--accent)}
 .status-dot[data-state=busy]{background:var(--accent);animation:.96s steps(2,end) infinite sf-blink}
 .status-dot[data-state=error]{background:none;box-shadow:inset 0 0 0 1.5px var(--accent-text)}
+.logs-pop{width:min(540px,calc(100vw - 32px));max-height:360px;display:flex;flex-direction:column}.logs-body{margin-top:8px;overflow:auto;font-size:11px;line-height:1.5;max-height:290px}.log-row{display:flex;gap:8px;padding:2px 0;border-bottom:1px solid var(--line);word-break:break-word}.log-row:last-child{border-bottom:0}.log-lvl-warn{color:#d97706}.log-lvl-error{color:var(--accent-text);font-weight:600}
 @keyframes sf-blink{0%,49%{opacity:1}50%,to{opacity:.22}}
 
 .ramp-bar{position:relative;height:6px;margin-top:6px;overflow:hidden;border-radius:1px;background:var(--raised)}
@@ -281,6 +282,9 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         <button id="connect-btn" type="button" aria-haspopup="dialog" class="btn">
           <span data-ico="code"></span><span class="sm-in">Connect</span>
         </button>
+        <button id="logs-btn" type="button" aria-expanded="false" aria-controls="logs-drawer" class="btn">
+          <span class="sm-in">Logs</span>
+        </button>
         <button id="params-btn" type="button" aria-expanded="false" aria-controls="params-drawer" class="btn">
           <span data-ico="sliders"></span><span class="sm-in">Params</span><span id="params-dot" class="dot-accent hidden"></span>
         </button>
@@ -311,6 +315,14 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
           </div>
           <div><label for="param-system" class="mono muted" style="display:block;font-size:11.5px">system prompt</label><textarea id="param-system" rows="3" placeholder="Optional system instructions..." class="field"></textarea></div>
         </div>
+      </div>
+
+      <div id="logs-drawer" class="card popover logs-pop hidden">
+        <div class="row between" style="border-bottom-width:1px;padding-bottom:8px">
+          <span class="sf-label">Server logs</span>
+          <span id="logs-meta" class="mono-num faint" style="font-size:11px">idle</span>
+        </div>
+        <div id="logs-body" class="mono logs-body"></div>
       </div>
     </header>
 
@@ -555,6 +567,48 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
   const setSidebar = (open) => { $('sidebar').classList.toggle('open', open); $('backdrop').classList.toggle('hidden', !open); };
   const setParams = (open) => { $('params-drawer').classList.toggle('hidden', !open); $('params-btn').setAttribute('aria-expanded', String(open)); };
+  let logsTimer = null;
+  const formatError = (e) => {
+    if (e instanceof TypeError) return 'Cannot reach server at ' + location.origin + ' (stopped, restarting, or tunnel closed)';
+    return String(e?.message || e);
+  };
+  async function pollLogs() {
+    if ($('logs-drawer').classList.contains('hidden')) return;
+    try {
+      const r = await fetch('/v1/logs', { cache: 'no-store' });
+      if (!r.ok) { txt('logs-meta', 'HTTP ' + r.status); return; }
+      const data = await r.json();
+      const rows = Array.isArray(data?.logs) ? data.logs : [];
+      const body = $('logs-body');
+      const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+      body.textContent = '';
+      if (!rows.length) {
+        body.appendChild(h('div', { cls: 'faint' }, 'No server logs yet.'));
+      } else {
+        for (const entry of rows) {
+          const lvl = String(entry.level || 'info').toLowerCase();
+          body.appendChild(h('div', { cls: 'log-row' },
+            h('span', { cls: 'faint', style: 'flex:none' }, entry.time || ''),
+            h('span', { cls: 'log-lvl-' + lvl, style: 'flex:none;text-transform:uppercase' }, lvl),
+            h('span', {}, entry.msg || ''),
+          ));
+        }
+      }
+      txt('logs-meta', rows.length + ' lines');
+      if (atBottom) body.scrollTop = body.scrollHeight;
+    } catch (e) {
+      txt('logs-meta', 'unreachable');
+      const body = $('logs-body');
+      body.textContent = '';
+      body.appendChild(h('div', { cls: 'log-lvl-error' }, formatError(e)));
+    }
+  }
+  const setLogs = (open) => {
+    $('logs-drawer').classList.toggle('hidden', !open);
+    $('logs-btn').setAttribute('aria-expanded', String(open));
+    if (open) { setParams(false); pollLogs(); if (!logsTimer) logsTimer = setInterval(pollLogs, 2000); }
+    else if (logsTimer) { clearInterval(logsTimer); logsTimer = null; }
+  };
   const setStatus = (state, label) => { $('top-dot').dataset.state = $('hw-dot').dataset.state = state; txt('top-state', label); txt('hw-status', label); };
   const autoResize = () => { const ta = $('prompt-input'); ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 200) + 'px'; };
 
@@ -771,7 +825,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       const res = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal });
       if (!res.ok) {
         let eMsg = 'HTTP ' + res.status;
-        try { eMsg = (await res.json())?.error?.message || eMsg; } catch (_) {}
+        try {
+          const raw = await res.text();
+          try { eMsg = JSON.parse(raw)?.error?.message || raw.trim() || eMsg; }
+          catch (_) { if (raw.trim()) eMsg = 'HTTP ' + res.status + ': ' + raw.trim(); }
+        } catch (_) {}
         throw new Error(eMsg);
       }
 
@@ -834,7 +892,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       commitReply(false);
     } catch (e) {
       if (e?.name === 'AbortError') (msg.content || msg.reasoning) ? commitReply(true) : ui.wrap.remove();
-      else { msg.error = String(e?.message || e); ui.err.textContent = msg.error; ui.err.classList.remove('hidden'); ui.foot.classList.remove('hidden'); }
+      else { msg.error = formatError(e); ui.err.textContent = msg.error; ui.err.classList.remove('hidden'); ui.foot.classList.remove('hidden'); }
     } finally {
       clearInterval(spinTimer);
       ui.spin.classList.add('hidden'); ui.liveLabel.classList.add('hidden');
@@ -932,7 +990,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
   on('chat-col', 'click', (e) => { const btn = e.target.closest('.code-copy'), pre = btn?.closest('.code-wrap')?.querySelector('pre'); if (pre) copy(pre.textContent || '', btn); });
   on('connect-modal', 'click', (e) => { if (e.target === $('connect-modal')) setConnect(false); });
-  on('params-btn', 'click', (e) => { e.stopPropagation(); setParams($('params-drawer').classList.contains('hidden')); });
+  on('logs-btn', 'click', (e) => { e.stopPropagation(); setLogs($('logs-drawer').classList.contains('hidden')); });
+  on('params-btn', 'click', (e) => { e.stopPropagation(); setLogs(false); setParams($('params-drawer').classList.contains('hidden')); });
   on('param-temp', 'input', () => { cfg.temperature = Number($('param-temp').value); saveCfg(); });
   on('param-max', 'input', () => { const v = parseInt($('param-max').value, 10); cfg.maxTokens = v > 0 ? v : null; saveCfg(); });
   on('param-top-p', 'input', () => { const v = parseFloat($('param-top-p').value); cfg.topP = v > 0 && v <= 1 ? v : null; saveCfg(); });
@@ -948,7 +1007,12 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
   let dragDepth = 0;
   const hasFiles = (e) => hasVision && e.dataTransfer && [...e.dataTransfer.types].includes('Files');
-  document.addEventListener('click', (e) => { const d = $('params-drawer'); if (!d.classList.contains('hidden') && !d.contains(e.target) && !$('params-btn').contains(e.target)) setParams(false); });
+  document.addEventListener('click', (e) => {
+    const pd = $('params-drawer');
+    if (!pd.classList.contains('hidden') && !pd.contains(e.target) && !$('params-btn').contains(e.target)) setParams(false);
+    const ld = $('logs-drawer');
+    if (!ld.classList.contains('hidden') && !ld.contains(e.target) && !$('logs-btn').contains(e.target)) setLogs(false);
+  });
   document.addEventListener('dragenter', (e) => { if (hasFiles(e)) { e.preventDefault(); dragDepth++; $('drop-overlay').classList.remove('hidden'); } });
   document.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
   document.addEventListener('dragleave', () => { if (dragDepth > 0 && --dragDepth === 0) $('drop-overlay').classList.add('hidden'); });
@@ -957,6 +1021,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); newChat(); }
     else if (e.key === 'Escape') {
       if (!$('connect-modal').classList.contains('hidden')) setConnect(false);
+      else if (!$('logs-drawer').classList.contains('hidden')) setLogs(false);
       else if (!$('params-drawer').classList.contains('hidden')) setParams(false);
       else setSidebar(false);
     }

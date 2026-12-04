@@ -5,7 +5,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 #include <cuda_runtime.h>
 
@@ -22,7 +22,7 @@ using namespace seppia::test::l0;
 
 namespace {
 
-constexpr int k_hidden = arch::k_hidden;
+constexpr int k_hidden = seppia::models::inkling2::k_hidden;
 std::filesystem::path find_model_safetensors() {
     const char* env = std::getenv("SEPPIA_MODEL_PATH");
     if (env == nullptr || env[0] == '\0') return {};
@@ -160,8 +160,8 @@ void run_real_inkling_suite(const GpuContext& ctx) {
 
     safetensors::File sf(model_st);
     const auto& t = sf.require("model.llm.unembed.weight");
-    const int rows = arch::k_vocab_padded;
-    const int copy_rows = arch::k_vocab_unpadded;
+    const int rows = seppia::models::inkling2::k_vocab_padded;
+    const int copy_rows = seppia::models::inkling2::k_vocab_unpadded;
     SEPPIA_TEST_CHECK(t.shape.size() == 2 && t.shape[0] >= copy_rows && t.shape[1] == k_hidden);
 
     DeviceArray<uint16_t> w_bf16(static_cast<std::size_t>(rows) * k_hidden);

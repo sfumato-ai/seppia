@@ -14,8 +14,8 @@ seppia (single CLI binary: src/cli)
   │     ├── seppia_engine_host (src/engine/host)     [CUDA-free]
   │     │     ├── seppia_gpu_host (src/gpu/host)     [CUDA-free]
   │     │     ├── seppia_tier_host (src/tier/host)   [CUDA-free]
-  │     │     ├── seppia_draft_host (src/draft/host) [CUDA-free: suffix index]
-  │     │     ├── seppia_edit_host (src/edit/host)   [CUDA-free]
+  │     │     ├── seppia_models_common_host          [CUDA-free: registry, qcache, nvfp4_reorder, suffix]
+  │     │     ├── seppia_model_inkling2_host         [CUDA-free: name_map, edit parser]
   │     │     └── seppia_weights (src/weights)       [CUDA-free]
   │     ├── seppia_text (src/text)                   [CUDA-free]
   │     └── seppia_image (src/image)                 [CUDA-free]
@@ -24,23 +24,19 @@ seppia (single CLI binary: src/cli)
   └── seppia_engine_cuda (src/engine/cuda)           [CUDA .cpp: open_engine, session, validate]
         ├── seppia_engine_host
         ├── seppia_tier_cuda (src/tier/cuda)         [CUDA .cpp: hugepage DMA + event fence]
-        ├── seppia_edit_cuda (src/edit/cuda)         [CUDA .cpp: single packed 16B-aligned DeviceBuffer]
         ├── seppia_gpu_cuda (src/gpu/cuda)           [CUDA .cpp: gpu::read() Facts; inherits SEPPIA_HAS_SM120A]
-        └── seppia_model_cuda (src/model/cuda)       [CUDA .cpp: weights, state, decoder, prefill, graphs, spec, vision]
-              ├── seppia_model_host (src/model/host) [CUDA-free: name_map, nvfp4_reorder]
-              ├── seppia_draft_cuda (src/draft/cuda) [CUDA .cpp: DSpark + make.cpp]
-              │     ├── seppia_draft_host
-              │     ├── seppia_kernels_draft ──▶ seppia_kernels_blas
-              │     └── seppia_kernels_blas
-              ├── seppia_kernels_vision ──────────▶ seppia_kernels_blas
-              ├── seppia_kernels_blas                [STATIC: blas.{h,cpp} -> CUDA::cublasLt]
-              └── seppia_kernels_{attn,dense,moe,control,head}
+        ├── seppia_models_common (src/models/common) [explicit target: ModelRuntime, registry, GraphCache]
+        └── seppia_model_inkling2 (src/models/inkling2) [explicit target: Inkling-2-Mini + vision/draft kernels]
+              ├── seppia_model_inkling2_host
+              ├── seppia_models_common
+              ├── seppia_nn (src/nn)                 [explicit target: Ctx, Tensor, Linear, Mlp, Norm, RoPE, Attn, MoE, Head]
+              └── seppia_kernels_{attn,blas,control,dense,head,moe,norm,rope}
                     ├── seppia_kernels_common        [INTERFACE: .cuh headers only]
                     └── seppia_core_cuda             [CUDA .cpp: check, stream, heap, arena, memory, graph, uploader]
                           └── seppia_core_host       [CUDA-free leaf: zero include/seppia/ deps]
 ```
 
-**CPU-only build (`SEPPIA_ENABLE_CUDA=OFF`, preset `cpu-tests`):** builds every CUDA-free library (`seppia_core_host`, `seppia_weights`, `seppia_gpu_host`, `seppia_tier_host`, `seppia_draft_host`, `seppia_edit_host`, `seppia_model_host`, `seppia_text`, `seppia_image`, `seppia_engine_host`, `seppia_serve`) and all `tests/cpu/*.cpp` targets with zero `#ifdef SEPPIA_ENABLE_CUDA` hacks and zero CUDA headers. Each test links ONLY the library it tests.
+**CPU-only build (`SEPPIA_ENABLE_CUDA=OFF`, preset `cpu-tests`):** builds every CUDA-free library (`seppia_core_host`, `seppia_weights`, `seppia_gpu_host`, `seppia_tier_host`, `seppia_models_common_host`, `seppia_model_inkling2_host`, `seppia_text`, `seppia_image`, `seppia_engine_host`, `seppia_serve`) and all `tests/cpu/*.cpp` targets with zero `#ifdef SEPPIA_ENABLE_CUDA` hacks and zero CUDA headers. Each test links ONLY the library it tests.
 
 ---
 
@@ -50,7 +46,7 @@ seppia (single CLI binary: src/cli)
 | File | Namespace | Key Types & Verbs |
 |---|---|---|
 | `include/seppia/types.h` | `seppia` | `Stream`, `BasicDeviceSpan<Ptr>` (default `rows = 0`), `DeviceSpan`, `ConstDeviceSpan`, `lookup_name()`, `lookup_value()` |
-| `include/seppia/arch.h` | `seppia::arch` | `k_layers`..`k_vocab_unpadded` (Inkling-2-Mini compile-time geometry) |
+| `include/seppia/model_config.h` | `seppia` | `RopeKind`, trivially copyable `ModelConfig` (runtime geometry + `inkling2_mini()` preset) |
 | `include/seppia/kv.h` | `seppia::kv` | `Format`, `Spec`, `CacheView` (plain C arrays, 16B-aligned base pointers), `spec()`, `is_low_bit()`, `blocks()`, `k_bytes()`, `v_bytes()`, `aux_bytes()`, `visit_bytes()`, `total_bytes()`, `name_of()`, `parse()` |
 | `include/seppia/weights.h` | `seppia::weights` | `Container`, `Storage`, `DenseFormat`, `ExpertFormat`, `GateUpLayout`, `Dense` (`group_elems = 0`), `Expert`, `storage_bytes(type, row_elems, rows)`, `name_of()`, `parse_dense()`, `parse_expert()` |
 | `include/seppia/gpu_facts.h` | `seppia::gpu` | `Facts` (`std::array<char, 128> name`, exact `cc == 120` `has_block_scaled_mma`, multi-CTA `has_clusters`, CUDA 12.8 `has_graph_conditionals`), `AttnPath`, `DenseM1Path`, `MoeDownPath`, `MoeMmaPath`, `PrefillGemmPath`, `SlidingPrefillPath`, `GatesRouterPath` (default `non_coop`), `L2HintMode`, `PdlMode`, `Paths` |
@@ -106,10 +102,7 @@ seppia (single CLI binary: src/cli)
 | `src/gpu/cuda/device.cpp` | `seppia_gpu_cuda` [CUDA `.cpp`] | `seppia::gpu` | `gpu::read()` querying all `Facts` once at startup (exact `cc == 120` `SEPPIA_HAS_SM120A`, cluster size `>= 2`, CUDA 12.8 `SWITCH`) |
 | `src/tier/host/{slab,disk}.{h,cpp}` | `seppia_tier_host` [CPU] | `seppia::tier` | `Slab` first-fit gap allocator, LRU eviction, prefix matching, and NVMe disk KV parking tier |
 | `src/tier/cuda/{host_ram.cpp,make.cpp}` | `seppia_tier_cuda` [CUDA `.cpp`] | `seppia::tier` | `HostRam` (2 MiB hugepage pinned slab + per-entry `cuda::Event` fence + optional `spill_tier`) & `tier::make()` |
-| `src/draft/host/{shared.h}` | `seppia_draft_host` [CPU `INTERFACE`] | `seppia::draft` | CPU-testable draft helpers & future n-gram table |
-| `src/draft/cuda/{dspark.h,dspark.cpp,make.cpp}` | `seppia_draft_cuda` [CUDA `.cpp`] | `seppia::draft` | `Dspark` drafter (bucketed graphs, preallocated pinned `note_prompt`, `dspark-*.gguf`) & `draft::make()` |
-| `src/edit/host/{parser.h,parser.cpp}` | `seppia_edit_host` [CPU] | `seppia::edit` | Pure CPU parser for ablation (plain/gated/detected) + steering safetensors + `hash` |
-| `src/edit/cuda/load.cpp` | `seppia_edit_cuda` [CUDA `.cpp`] | `seppia::edit` | `edit::load()` uploading packed 16B-aligned edits into one `DeviceBuffer` |
+
 
 ### `src/kernels/` — Pure Compute Primitives (Zero Alloc, Zero Sync, Zero Mutable `__device__` Mailboxes)
 Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes { scratch_bytes, counter_bytes } workspace_bytes(const gpu::Facts&, const gpu::Paths&, ...)` so transient scratch packs with phase lifetimes while persistent zero-initialized atomic CTA counters get non-aliasing `[0, ∞)` lifetime in `layout::pack_slots()`.
@@ -125,11 +118,12 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `head/{head.h,pruned_unembed.h,select.cu,radix.cu,pruned_unembed.cu}` | `seppia_kernels_head` | `seppia::kernels::head` | Vectorized `argmax`, exact Tensor Core pruned unembed, top-k/top-p radix sampling, Gumbel-max |
 | `vision/{vision.h,vision.cu}` | `seppia_kernels_vision` | `seppia::kernels::vision` | ViT patchify, 2D RoPE, LayerNorm, GELU, tile merge (uses `blas/blas.h`) |
 
-### `src/model/` — Concrete `inkling2_loop` Runtime (100% `.cpp`, Zero `nvcc`!)
+### `src/nn/` & `src/models/` — Reusable Primitives & Multi-Model Runtimes (Explicit Targets, Zero `GLOB`)
 | Folder & Files | Library | Namespace | One-Line Job |
 |---|---|---|---|
-| `src/model/host/{name_map,nvfp4_reorder,qcache}.{h,cpp}` | `seppia_model_host` [CPU] | `seppia::model`, `seppia::qcache` | `inkling2_loop` GGUF validation, canonical ↔ Safetensors ↔ GGUF ↔ GPTQ key maps, bit-exact NVFP4 re-order, and on-disk quantized weight cache |
-| `src/model/cuda/{data.h,workspace.h,weights.cpp,state.cpp,decoder.cpp,prefill.cpp,graphs.cpp,spec.cpp,vision.h,vision.cpp}` | `seppia_model_cuda` [CUDA `.cpp`] | `seppia::model` | `Weights`/`Layer`/`State`/`Buffers`, explicit `Workspace` (disjoint prefill/checkpoint/commit borrow slices + persistent `[0, ∞)` CTA counters), streamed weight load, 48-visit decode & chunked prefill, fixed `[4]` decode graphs, speculative loop, ViT |
+| `src/nn/{ctx,tensor,norm,rope,linear,mlp,embedding,attn,moe,head}.{h,cpp}` | `seppia_nn` | `seppia::nn` | Trivially copyable, non-polymorphic primitives + `nn::Ctx::measure()` / `over()` / RAII `c.scope()` scratch bump allocator |
+| `src/models/common/{model,registry,qcache,nvfp4_reorder,suffix,graph}.{h,cpp}` | `seppia_models_common_host`, `seppia_models_common` | `seppia::models`, `seppia::qcache`, `seppia::draft` | Model-agnostic `ModelRuntime` interface, `config.json` + GGUF auto-detection registry, `GraphCache`, NVFP4 reorder, qcache, suffix index |
+| `src/models/inkling2/{arch,name_map,edit,weights,state,vision,dspark,inkling2}.{h,cpp}` + `kernels/{vision,draft}/` | `seppia_model_inkling2_host`, `seppia_model_inkling2` | `seppia::models::inkling2`, `seppia::draft`, `seppia::edit` | Self-contained Inkling-2-Mini runtime (`nn::Ctx` prefill/decode/vision scratch, SealKV, CUDA 12.8 conditional switch graphs, DSpark + hybrid drafter, edit loader) |
 
 ### `src/text/`, `src/image/`, `src/engine/`, `src/serve/`, `src/cli/`, `web/`
 | Folder & Files | Library | Namespace | One-Line Job |
@@ -138,7 +132,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `src/image/{image.h,image.cpp,resize.cpp,stb_image_impl.cpp}` | `seppia_image` [CPU] | `seppia::image` | PNG/JPEG/GIF/BMP/WebP decode (ARM64-safe `libwebp` config), fast RGB `memcpy`, alpha checkerboard, flat box-filter resize, content-hash token IDs |
 | `src/engine/host/{options,scheduler,fake}.{h,cpp}` | `seppia_engine_host` [CPU] | `seppia` | Single `Options` parser (only non-CLI `getenv` site), FIFO `Scheduler` (`CancelToken` cancellation), `FakeEngine` |
 | `src/engine/cuda/{session.h,session.cpp,live.cpp,validate.h,validate.cpp}` | `seppia_engine_cuda` [CUDA `.cpp`] | `seppia` | 4-tier prefix reuse + `tier::Store` parking, `[seppia:perf]` emit, `open_engine()`, and `validate` logits driver |
-| `src/serve/{http,openai,chat}.{h,cpp}`, `web/index.html` → `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions` (zero-copy `prompt_ids` move), `/health`, `/v1/models`, `GET /v1/stats`, `GET /` seppia chat UI (generated via `${CMAKE_COMMAND} -P` and listed in `seppia_serve` `SOURCES` for Ninja safety) |
+| `src/serve/{http,openai,chat}.{h,cpp}`, `web/index.html` → `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions` (zero-copy `prompt_ids` move), `/health`, `/v1/models`, `GET /v1/stats`, `GET /v1/logs`, `GET /` seppia chat UI (generated via `${CMAKE_COMMAND} -P` and listed in `seppia_serve` `SOURCES` for Ninja safety) |
 | `src/cli/{args,banner,bench_suite}.{h,cpp}`, `commands.h`, `{main,serve,bench,validate}.cpp` | `seppia` [CLI bin] | `seppia::cli`, `seppia::bench` | Unified `seppia` binary (`serve | bench | validate`), `llm-serving-bench v3.3` runner, `std::variant` `ArgParser`, ochre TTY banner |
 
 ---

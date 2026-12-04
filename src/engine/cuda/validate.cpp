@@ -3,8 +3,8 @@
 #include "core/cuda/check.h"
 #include "engine/cuda/session.h"
 #include "engine/host/options.h"
-#include "model/cuda/data.h"
-#include "model/cuda/runtime.h"
+#include "models/common/model.h"
+#include "models/common/registry.h"
 
 #include <cuda_runtime.h>
 
@@ -30,8 +30,9 @@ LogitsSession::LogitsSession(const Options& options) {
 #endif
 
     edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr);
-    const model::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
-    runtime_ = std::make_unique<model::Runtime>(cfg, std::move(edit_plan));
+    register_builtin_models();
+    const models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
+    runtime_ = models::open_model(cfg, std::move(edit_plan));
     runtime_->finalize_ctx_and_graphs(
         fit_ctx_or_throw(resolved.profile, k_auto_fit_margin_bytes, "validate::LogitsSession"));
 }
@@ -49,14 +50,14 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
             "validate::LogitsSession::prefill_logits: prompt exceeds max_ctx_tokens");
     }
     runtime_->reset_state();
-    const model::PrefillRequest req{
+    const models::PrefillRequest req{
         .tokens = ids,
         .images = {},
         .start_pos = 0,
         .record_taps = false,
         .cancel = {},
     };
-    const model::PrefillResult res = runtime_->prefill(req, nullptr);
+    const models::PrefillResult res = runtime_->prefill(req, nullptr);
     std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
     runtime_->copy_logits_to_host(res.last_logits_dev, out);
     return out;

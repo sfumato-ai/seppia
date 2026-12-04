@@ -1,7 +1,7 @@
 #pragma once
 
-#include "seppia/arch.h"
 #include "seppia/edit_visit.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 
 #include <array>
@@ -11,6 +11,7 @@
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace seppia::edit {
 
@@ -39,8 +40,8 @@ struct Settings {
 struct Plan {
     Kind kind = Kind::none;
     uint64_t hash = 0;
-    std::array<Visit, arch::k_visits> attn{};
-    std::array<Visit, arch::k_visits> mlp{};
+    std::vector<Visit> attn;
+    std::vector<Visit> mlp;
     std::unique_ptr<void, void (*)(void*)> device_owner{nullptr, +[](void*) {}};
 
     Plan() noexcept = default;
@@ -51,24 +52,37 @@ struct Plan {
     Plan(Plan&& other) noexcept
         : kind(std::exchange(other.kind, Kind::none)),
           hash(std::exchange(other.hash, 0)),
-          attn(std::exchange(other.attn, {})),
-          mlp(std::exchange(other.mlp, {})),
+          attn(std::move(other.attn)),
+          mlp(std::move(other.mlp)),
           device_owner(std::move(other.device_owner)) {}
 
     Plan& operator=(Plan&& other) noexcept {
         if (this != &other) {
             kind = std::exchange(other.kind, Kind::none);
             hash = std::exchange(other.hash, 0);
-            attn = std::exchange(other.attn, {});
-            mlp = std::exchange(other.mlp, {});
+            attn = std::move(other.attn);
+            mlp = std::move(other.mlp);
             device_owner = std::move(other.device_owner);
         }
         return *this;
     }
 
     bool is_active() const noexcept { return kind != Kind::none; }
+
+    Visit attn_at(int visit) const noexcept {
+        return visit >= 0 && static_cast<std::size_t>(visit) < attn.size()
+                   ? attn[static_cast<std::size_t>(visit)]
+                   : Visit{};
+    }
+
+    Visit mlp_at(int visit) const noexcept {
+        return visit >= 0 && static_cast<std::size_t>(visit) < mlp.size()
+                   ? mlp[static_cast<std::size_t>(visit)]
+                   : Visit{};
+    }
 };
 
-Plan load(const Settings& settings, Stream stream);
+Plan load(const Settings& settings, Stream stream,
+          const ModelConfig& cfg = ModelConfig::inkling2_mini());
 
-}  // namespace seppia::edit
+}

@@ -1,5 +1,4 @@
 #include "core/host/perf.h"
-#include "seppia/arch.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/edit_visit.h"
@@ -29,12 +28,12 @@ int main() {
 
         static_assert(weights::storage_bytes(weights::Storage::nvfp4_ggml, 64, 1) == 36);
         static_assert(weights::storage_bytes(weights::Storage::q4_k, 2304, 2304) == 9ULL * 144 * 2304);
-        static_assert(!weights::storage_bytes(weights::Storage::q4_k, arch::k_inter, 128 * 2304).has_value());
+        static_assert(!weights::storage_bytes(weights::Storage::q4_k, ModelConfig::inkling2_mini().inter_size, 128 * 2304).has_value());
         static_assert(weights::storage_bytes(weights::Storage::q4_k, 256, 0) == 0);
         static_assert(!weights::storage_bytes(weights::Storage::f32, std::numeric_limits<std::size_t>::max() / 2, 2).has_value());
         static_assert(!weights::storage_bytes(static_cast<weights::Storage>(255), 64, 1).has_value());
-        static_assert(weights::storage_bytes(weights::Storage::q5_0, arch::k_inter, 1).has_value());
-        static_assert(weights::storage_bytes(weights::Storage::q8_0, arch::k_inter, 1).has_value());
+        static_assert(weights::storage_bytes(weights::Storage::q5_0, ModelConfig::inkling2_mini().inter_size, 1).has_value());
+        static_assert(weights::storage_bytes(weights::Storage::q8_0, ModelConfig::inkling2_mini().inter_size, 1).has_value());
 
         static_assert(kv::parse("k8v4") == kv::Format::k8v4);
         static_assert(kv::name_of(kv::Format::k8v4) == "k8v4");
@@ -58,9 +57,11 @@ int main() {
 
         edit::Plan a{};
         a.kind = edit::Kind::steer;
+        a.attn.resize(1);
         a.attn[0].steer_alpha = 1.0f;
         edit::Plan b = std::move(a);
-        SEPPIA_TEST_CHECK(!a.is_active() && b.is_active() && a.attn[0].steer_alpha == 0.0f);
+        SEPPIA_TEST_CHECK(!a.is_active() && b.is_active() && a.attn.empty() &&
+                          a.attn_at(0).steer_alpha == 0.0f && b.attn_at(0).steer_alpha == 1.0f);
 
         weights::Policy pol{};
         pol.wproj.push_back(weights::DenseFormat::q4_k);
@@ -75,7 +76,7 @@ int main() {
         SEPPIA_TEST_CHECK(paths.gates_router == gpu::GatesRouterPath::non_coop);
 
         draft::Proposal prop{};
-        prop.logits_stride_elems = arch::k_vocab_padded;
+        prop.logits_stride_elems = ModelConfig::inkling2_mini().vocab_padded;
         SEPPIA_TEST_CHECK(prop.logits_stride_elems % 4 == 0);
 
         perf::State ps{};

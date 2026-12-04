@@ -10,7 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 using namespace seppia;
 using namespace seppia::test::l0;
@@ -20,9 +20,9 @@ namespace moe = seppia::kernels::moe;
 
 namespace {
 
-constexpr int k_h = arch::k_hidden;
-constexpr int k_i = arch::k_inter;
-constexpr int k_topk = arch::k_top_k;
+constexpr int k_h = seppia::models::inkling2::k_hidden;
+constexpr int k_i = seppia::models::inkling2::k_inter;
+constexpr int k_topk = seppia::models::inkling2::k_top_k;
 constexpr int k_e_alloc = 24;
 
 uint64_t hash_dense(const GpuContext& ctx, int m) {
@@ -136,8 +136,8 @@ uint64_t hash_dense(const GpuContext& ctx, int m) {
     const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, ctx.paths, 8);
     DeviceArray<uint8_t> dsc(wb.scratch_bytes);
     DeviceArray<uint32_t> dct(wb.counter_bytes / sizeof(uint32_t));
-    DeviceArray<uint16_t> rw(to_bf16(g.vec_bf16(static_cast<std::size_t>(arch::k_experts) * k_h, 0.04f)));
-    DeviceArray<float> rb(g.vec(arch::k_experts, 0.2f)), rwts(static_cast<std::size_t>(m) * k_topk);
+    DeviceArray<uint16_t> rw(to_bf16(g.vec_bf16(static_cast<std::size_t>(seppia::models::inkling2::k_experts) * k_h, 0.04f)));
+    DeviceArray<float> rb(g.vec(seppia::models::inkling2::k_experts, 0.2f)), rwts(static_cast<std::size_t>(m) * k_topk);
     DeviceArray<int32_t> ridx(static_cast<std::size_t>(m) * k_topk);
     dense::Router ra{};
     ra.x_bf16 = dxin.get();
@@ -183,8 +183,8 @@ uint64_t hash_moe(const GpuContext& ctx, int m) {
             s13(make_scales(n13 / (nv ? 16 : 32), nv)),
             c2(make_codes(n2 / (nv ? 2 : 1), nv)),
             s2(make_scales(n2 / (nv ? 16 : 32), nv));
-        DeviceArray<float> f13(g.vec(arch::k_experts, 1e-4f, 3e-4f)),
-            f2(g.vec(arch::k_experts, 1e-4f, 3e-4f));
+        DeviceArray<float> f13(g.vec(seppia::models::inkling2::k_experts, 1e-4f, 3e-4f)),
+            f2(g.vec(seppia::models::inkling2::k_experts, 1e-4f, 3e-4f));
 
         std::vector<int32_t> idx;
         for (int mi = 0; mi < m; ++mi) {
@@ -232,12 +232,12 @@ uint64_t hash_attn(const GpuContext& ctx, int m) {
     Fnv64 fnv;
 
     constexpr int k_win = attn::k_window;
-    constexpr int k_c = arch::k_kv_heads * arch::k_head_dim;
+    constexpr int k_c = seppia::models::inkling2::k_kv_heads * seppia::models::inkling2::k_head_dim;
     const int p0 = 256;
 
     DeviceArray<float> dproj(g.vec_bf16(static_cast<std::size_t>(m) * attn::k_proj_cols_full, 0.5f)),
-        dqs(g.vec_bf16(arch::k_q_heads * arch::k_head_dim, 0.3f, 1.0f)),
-        drs(g.vec_bf16(arch::k_q_heads * attn::k_rel_dim, 0.3f, 1.0f)),
+        dqs(g.vec_bf16(seppia::models::inkling2::k_q_heads * seppia::models::inkling2::k_head_dim, 0.3f, 1.0f)),
+        drs(g.vec_bf16(seppia::models::inkling2::k_q_heads * attn::k_rel_dim, 0.3f, 1.0f)),
         drp(g.vec_bf16(attn::k_rel_dim * attn::k_rel_extent, 0.5f)),
         dkc(g.vec_bf16(4 * k_c, 0.3f)),
         dvc(g.vec_bf16(4 * k_c, 0.3f)),
@@ -249,7 +249,7 @@ uint64_t hash_attn(const GpuContext& ctx, int m) {
     std::vector<int64_t> kpos(k_win);
     for (int s = 0; s < k_win; ++s) kpos[s] = (s < p0) ? s : -1;
     DeviceArray<int64_t> dkpos(kpos), dpos(std::vector<int64_t>{p0});
-    DeviceArray<uint16_t> dout(static_cast<std::size_t>(m) * arch::k_q_heads * arch::k_head_dim);
+    DeviceArray<uint16_t> dout(static_cast<std::size_t>(m) * seppia::models::inkling2::k_q_heads * seppia::models::inkling2::k_head_dim);
 
     const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, 8, k_win, kv::Format::bf16);
     DeviceArray<uint8_t> asc(wb.scratch_bytes);

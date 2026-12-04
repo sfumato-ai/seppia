@@ -1,0 +1,236 @@
+#pragma once
+
+#include "core/cuda/arena.h"
+#include "core/cuda/graph.h"
+#include "core/cuda/heap.h"
+#include "core/cuda/memory.h"
+#include "core/cuda/stream.h"
+#include "core/host/check.h"
+#include "kernels/control/control.h"
+#include "kernels/head/head.h"
+#include "models/inkling2/arch.h"
+#include "nn/ctx.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/types.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace seppia::models::inkling2 {
+
+struct MappedControlBlock {
+    int32_t chain_tokens[2]{};
+    int32_t selected_width = 0;
+    kernels::control::VerifyRecord verify_record{};
+    int32_t verified_tokens[8]{};
+    int32_t forced_window[8]{};
+};
+
+struct BlockTables {
+    std::array<const float* const*, k_visits> attn_blocks_dev{};
+    std::array<int, k_visits> attn_nblocks{};
+    std::array<const float* const*, k_visits> mlp_blocks_dev{};
+    std::array<int, k_visits> mlp_nblocks{};
+    std::array<const float* const*, k_loop_passes> msg_blocks_dev{};
+    const float* const* final_blocks_dev = nullptr;
+};
+
+struct ResidualBlocks {
+    float* b0 = nullptr;
+    float* b1 = nullptr;
+    std::array<float*, k_loop_passes> b2{};
+    std::array<float*, k_loop_passes> e{};
+    float* hid = nullptr;
+};
+
+struct VisitInputs {
+    float* hid = nullptr;
+    const float* base = nullptr;
+    const float* write = nullptr;
+};
+
+inline ResidualBlocks alloc_residual_blocks(nn::Ctx& c, int rows) {
+    ResidualBlocks rb{};
+    rb.b0 = c.alloc<float>(rows, k_hidden).data;
+    rb.b1 = c.alloc<float>(rows, k_hidden).data;
+    for (int p = 0; p < k_loop_passes; ++p) {
+        rb.b2[static_cast<std::size_t>(p)] = c.alloc<float>(rows, k_hidden).data;
+        rb.e[static_cast<std::size_t>(p)] = c.alloc<float>(rows, k_hidden).data;
+    }
+    rb.hid = c.alloc<float>(rows, k_hidden).data;
+    return rb;
+}
+
+inline VisitInputs visit_inputs(const ResidualBlocks& rb, float* part, float* y2, int v, int l,
+                                int p) noexcept {
+    if (v == 0) return {rb.b0, rb.b0, nullptr};
+    if (l == k_loop_start && p > 0) return {rb.b1, rb.b1, nullptr};
+    float* hid = l == 6    ? rb.b1
+                 : l == 12 ? rb.b2[static_cast<std::size_t>(p)]
+                 : l == 18 ? rb.e[2]
+                           : rb.hid;
+    return {hid, part, y2};
+}
+
+inline kernels::control::Widths pack_verify_widths(std::span<const int> widths) {
+    SEPPIA_CHECK(widths.size() <= 3, "inkling2: too many verify widths");
+    kernels::control::Widths w{};
+    w.n = static_cast<int>(widths.size());
+    for (int i = 0; i < w.n; ++i) w.w[i] = widths[static_cast<std::size_t>(i)];
+    return w;
+}
+
+struct DecodeOut {
+    int m = 0;
+    bool has_history = false;
+    uint16_t* xf = nullptr;
+    float* logits = nullptr;
+    uint16_t* taps = nullptr;
+    float* hist_attn = nullptr;
+    float* hist_mlp = nullptr;
+    float* hist_k = nullptr;
+    float* hist_v = nullptr;
+};
+
+struct State {
+    int max_ctx_tokens = 0;
+    int cap_ctx_tokens = 0;
+    kv::Format kv_format = kv::Format::int8;
+    int length = 0;
+
+    uint16_t* k_ring = nullptr;
+    uint16_t* v_ring = nullptr;
+    int64_t* ring_pos = nullptr;
+    float* conv_k = nullptr;
+    float* conv_v = nullptr;
+    float* conv_attn = nullptr;
+    float* conv_mlp = nullptr;
+
+    std::array<void*, k_full_visits> k_full{};
+    std::array<void*, k_full_visits> v_full{};
+    std::array<void*, k_full_visits> aux_full{};
+    uint16_t* k_sink_full = nullptr;
+    uint16_t* v_sink_full = nullptr;
+    uint16_t* k_win_full = nullptr;
+    uint16_t* v_win_full = nullptr;
+
+    cuda::Heap fixed_heap;
+    std::array<cuda::Heap, k_full_visits> k_heaps{};
+    std::array<cuda::Heap, k_full_visits> v_heaps{};
+    std::array<cuda::Heap, k_full_visits> aux_heaps{};
+
+    static uint16_t* seal_at(uint16_t* base, int fi, int tokens) noexcept {
+        return base ? base + static_cast<std::size_t>(fi) * k_kv_heads * tokens * k_head_dim
+                    : nullptr;
+    }
+    uint16_t* k_sink_at(int fi) const noexcept { return seal_at(k_sink_full, fi, kv::k_seal_sink_tokens); }
+    uint16_t* v_sink_at(int fi) const noexcept { return seal_at(v_sink_full, fi, kv::k_seal_sink_tokens); }
+    uint16_t* k_win_at(int fi) const noexcept { return seal_at(k_win_full, fi, kv::k_seal_ring_tokens); }
+    uint16_t* v_win_at(int fi) const noexcept { return seal_at(v_win_full, fi, kv::k_seal_ring_tokens); }
+    uint16_t* k_ring_at(int ring) const noexcept {
+        return k_ring + static_cast<std::size_t>(ring) * k_window * k_kv_dim;
+    }
+    uint16_t* v_ring_at(int ring) const noexcept {
+        return v_ring + static_cast<std::size_t>(ring) * k_window * k_kv_dim;
+    }
+    int64_t* ring_pos_at(int ring) const noexcept {
+        return ring_pos + static_cast<std::size_t>(ring) * k_window;
+    }
+    float* conv_k_at(int visit) const noexcept {
+        return conv_k + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_kv_dim;
+    }
+    float* conv_v_at(int visit) const noexcept {
+        return conv_v + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_kv_dim;
+    }
+    float* conv_attn_at(int visit) const noexcept {
+        return conv_attn + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_hidden;
+    }
+    float* conv_mlp_at(int visit) const noexcept {
+        return conv_mlp + static_cast<std::size_t>(visit) * (k_conv_k - 1) * k_hidden;
+    }
+
+    kernels::control::StatePtrs control_ptrs() const noexcept;
+    kv::CacheView kv_cache_view() const noexcept;
+    void map_ctx(int fitted_ctx_tokens, Stream stream);
+    std::size_t checkpoint_bytes() const noexcept;
+    void save_checkpoint(void* dst_dev, Stream stream) const;
+    void restore_checkpoint(const void* src_dev, Stream stream);
+    std::vector<ConstDeviceSpan> park_read_spans(const void* ckpt_dev, int tokens) const;
+    std::vector<DeviceSpan> park_write_spans(void* ckpt_dev, int tokens);
+    void compact_tree(int pos0, int m, const uint8_t* path, int path_len,
+                      const kernels::control::VerifyBackup& backup,
+                      const float* const hist[4], Stream stream);
+};
+
+struct ScratchArena {
+    static constexpr std::size_t k_align = 256;
+
+    cuda::Arena arena;
+    cuda::PinnedHost token_stage_host;
+    cuda::Event token_stage_done;
+    bool token_stage_busy = false;
+    bool enable_spec = false;
+    int max_prefill_chunk = 0;
+
+    uint32_t* counters_base = nullptr;
+    std::size_t counters_total_bytes = 0;
+    uint32_t* attn_counters = nullptr;
+    std::size_t attn_counter_bytes = 0;
+    uint32_t* dense_counters = nullptr;
+    std::size_t dense_counter_bytes = 0;
+    uint32_t* moe_counters = nullptr;
+    std::size_t moe_counter_bytes = 0;
+    uint32_t* head_counters = nullptr;
+    std::size_t head_counter_bytes = 0;
+
+    int64_t* pos_dev = nullptr;
+    int64_t* token_dev = nullptr;
+    int32_t* sampled_dev = nullptr;
+    int32_t* verify_width_dev = nullptr;
+    kernels::head::AcceptResult* accept_result_dev = nullptr;
+    std::array<kernels::control::StepUndo, 2> undo{};
+    kernels::control::VerifyBackup backup{};
+    float* checkpoint_logits_dev = nullptr;
+    const float** block_ptr_pool_dev = nullptr;
+
+    std::array<DecodeOut, 4> decode_out{};
+    std::array<BlockTables, 4> decode_tables{};
+    std::array<bool, 4> width_enabled{};
+    BlockTables prefill_tables{};
+
+    void* prefill_base = nullptr;
+    std::size_t prefill_bytes = 0;
+    void* checkpoint_ptr = nullptr;
+    std::size_t checkpoint_bytes = 0;
+    void* decode_base = nullptr;
+    std::size_t decode_bytes = 0;
+
+    cuda::Graph greedy_accept_graph;
+    bool greedy_accept_forced = false;
+    bool has_greedy_accept_graph = false;
+
+    ~ScratchArena() noexcept {
+        if (token_stage_busy) token_stage_done.sync_noexcept();
+    }
+
+    static std::unique_ptr<ScratchArena> create(const gpu::Facts& facts, const gpu::Profile& profile,
+                                                const State& state, bool enable_spec,
+                                                std::size_t prefill_scratch_bytes,
+                                                std::size_t decode_scratch_bytes, Stream stream);
+
+    void reset_counters(Stream stream);
+    void assert_invariants() const;
+
+    const DecodeOut& out(int m) const;
+    const BlockTables& tables(int m) const;
+};
+
+std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stream stream);
+void reset_state(State& state, Stream stream);
+
+}

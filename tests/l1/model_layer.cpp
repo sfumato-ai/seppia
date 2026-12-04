@@ -1,6 +1,6 @@
 #include "l1_common.h"
 
-#include "seppia/arch.h"
+#include "models/inkling2/arch.h"
 
 #include <cstdio>
 #include <vector>
@@ -30,7 +30,7 @@ int main() {
         SEPPIA_TEST_EQ(g1.stats.prompt_tokens, 64);
         SEPPIA_TEST_EQ(g1.stats.generated_tokens, 16);
         for (int32_t tok : g1.tokens) {
-            SEPPIA_TEST_CHECK(tok >= 0 && tok < arch::k_vocab_unpadded);
+            SEPPIA_TEST_CHECK(tok >= 0 && tok < seppia::models::inkling2::k_vocab_unpadded);
         }
 
         const GenOut g2 = run_generate(*engine, prompt, 16, greedy_sampling());
@@ -44,7 +44,7 @@ int main() {
         const GenOut s1 = run_generate(*engine, make_random_ids(102, 48), 8, sampled);
         SEPPIA_TEST_EQ(s1.tokens.size(), std::size_t{8});
         for (int32_t tok : s1.tokens) {
-            SEPPIA_TEST_CHECK(tok >= 0 && tok < arch::k_vocab_unpadded);
+            SEPPIA_TEST_CHECK(tok >= 0 && tok < seppia::models::inkling2::k_vocab_unpadded);
         }
 
         std::printf("PASS model_layer: %s (%s) max_ctx=%d first_tok=%d\n",

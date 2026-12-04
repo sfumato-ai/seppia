@@ -1,7 +1,7 @@
 #pragma once
 
-#include "model/cuda/runtime.h"
 #include "engine/host/options.h"
+#include "models/common/model.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 #include "seppia/tier.h"
@@ -13,8 +13,10 @@
 
 namespace seppia {
 
-model::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
-                                         bool allow_pruned_unembed, bool enable_spec);
+void register_builtin_models();
+
+models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                          bool allow_pruned_unembed, bool enable_spec);
 int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller);
 
 class Session {
@@ -26,7 +28,7 @@ class Session {
         bool cancelled = false;
     };
 
-    Session(model::Runtime& runtime, draft::Drafter* drafter, tier::Store* store,
+    Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
             int min_park_tokens) noexcept;
 
     PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
@@ -39,7 +41,7 @@ class Session {
     void park_live();
     void reset_all();
 
-    model::Runtime& runtime_;
+    models::ModelRuntime& runtime_;
     draft::Drafter* drafter_ = nullptr;
     tier::Store* store_ = nullptr;
     int min_park_tokens_ = 256;
@@ -50,4 +52,4 @@ class Session {
     bool drafter_in_step_ = true;
 };
 
-}  // namespace seppia
+}

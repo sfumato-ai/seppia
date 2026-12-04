@@ -1,5 +1,5 @@
-#include "draft/host/suffix.h"
-#include "kernels/draft/draft.h"
+#include "models/common/suffix.h"
+#include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
 
 #include <cstdint>

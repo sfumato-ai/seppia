@@ -7,8 +7,8 @@
 #include <span>
 #include <vector>
 
-namespace seppia::model {
-class Runtime;
+namespace seppia::models {
+class ModelRuntime;
 }
 
 namespace seppia::validate {
@@ -25,7 +25,7 @@ class LogitsSession {
     std::vector<float> decode_logits(int32_t token, int pos);
 
   private:
-    std::unique_ptr<model::Runtime> runtime_;
+    std::unique_ptr<models::ModelRuntime> runtime_;
 };
 
 }  // namespace seppia::validate

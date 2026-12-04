@@ -1,6 +1,6 @@
 #include "l0_common.h"
 
-#include "kernels/draft/draft.h"
+#include "models/inkling2/kernels/draft/draft.h"
 
 #include <algorithm>
 #include <cmath>
