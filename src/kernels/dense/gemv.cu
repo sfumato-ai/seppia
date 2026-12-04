@@ -976,6 +976,15 @@ Q8Scratch q8_scratch_for_current_device() {
         std::lock_guard<std::mutex> lock(mu);
         base = ptrs[d].load(std::memory_order_relaxed);
         if (base == nullptr) {
+            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+            struct RestoreCaptureMode {
+                cudaStreamCaptureMode mode;
+                bool active;
+                ~RestoreCaptureMode() noexcept {
+                    if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
+                }
+            } restore{prev_mode, swapped};
             bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes);
             base = static_cast<std::byte*>(bufs[d].data());
             ptrs[d].store(base, std::memory_order_release);

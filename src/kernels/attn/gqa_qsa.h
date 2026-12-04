@@ -205,8 +205,8 @@ struct GqaPrefill {
     int kv_len = 0;
     const int32_t* selected_blocks = nullptr;
     int top_blocks = 0;
-    int compress_ratio = 0;
-    int budget_tokens = 0;
+    int compress_ratio = k_qsa_compress_ratio;
+    int budget_tokens = 2048;
     float scale = 0.0f;
     void* out = nullptr;
     GqaShape shape{};

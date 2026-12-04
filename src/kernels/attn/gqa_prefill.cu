@@ -156,6 +156,11 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
                      "gqa_prefill: null kv cache");
     }
 
+    if (args.selected_blocks != nullptr && args.top_blocks > 0) {
+        SEPPIA_CHECK(args.compress_ratio > 0 &&
+                         args.budget_tokens >= args.top_blocks * args.compress_ratio,
+                     "gqa_prefill: invalid sparse QSA parameters");
+    }
     const int kv_len = args.kv_len > 0 ? args.kv_len : (args.pos0 + args.tokens);
     SEPPIA_CHECK(kv_len >= args.pos0 + args.tokens, "gqa_prefill: kv_len < pos0 + tokens");
 

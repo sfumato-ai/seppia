@@ -48,7 +48,7 @@ Four commands are built into the binary: `seppia serve` (OpenAI-compatible HTTP/
 
 ## Build
 
-Requirements: CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+ (CUDA 12.8+ for conditional graph capture, CUDA 13.0+ for Blackwell `sm_120a`). Python is only used by optional test and lint scripts, never by the engine binary.
+Requirements: CMake 3.28+, Ninja, a C++20 compiler, and CUDA Toolkit 12.4+ (CUDA 12.8+ for conditional graph capture and Blackwell `sm_120a`). Python is only used by optional test and lint scripts, never by the engine binary.
 
 ```bash
 git clone https://github.com/sfumato-ai/seppia.git
