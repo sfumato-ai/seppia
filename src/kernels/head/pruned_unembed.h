@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/host/math.h"
-#include "seppia/arch.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -11,7 +10,7 @@
 
 namespace seppia::kernels::head::pruned {
 
-inline constexpr int k_hidden = arch::k_hidden;
+inline constexpr int k_hidden = 2304;
 inline constexpr int k_max_rows = 8;
 inline constexpr int k_words_per_plane = k_hidden / 32;
 inline constexpr int k_k_tiles = k_hidden / 256;

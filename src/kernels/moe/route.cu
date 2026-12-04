@@ -13,9 +13,9 @@
 namespace seppia::kernels::moe {
 namespace {
 
-constexpr int k_experts = arch::k_experts;
-constexpr int k_topk = arch::k_top_k;
-constexpr int k_hidden = arch::k_hidden;
+constexpr int k_experts = 128;
+constexpr int k_topk = 8;
+constexpr int k_hidden = 2304;
 
 __global__ void __launch_bounds__(256)
 topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
@@ -225,20 +225,144 @@ combine_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
     l2::st16<l2::Evict::last>(out + static_cast<std::size_t>(t) * k_row_u4 + c, packed, pol_last);
 }
 
+__global__ void __launch_bounds__(256)
+topk_generic_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
+                    int experts, int top_k, int32_t* __restrict__ idx, float* __restrict__ wts,
+                    int32_t* __restrict__ counts) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* lrow = logits + static_cast<std::size_t>(t) * experts;
+    int32_t* irow = idx + static_cast<std::size_t>(t) * top_k;
+    float* wrow = wts + static_cast<std::size_t>(t) * top_k;
+
+    __shared__ uint64_t sh_key[256];
+    __shared__ float sh_sig[256];
+    __shared__ int picked[32];
+    __shared__ float picked_s[32];
+
+    for (int r = 0; r < top_k; ++r) {
+        uint64_t best_key = 0ULL;
+        float best_sig = 0.0f;
+        for (int e = tid; e < experts; e += 256) {
+            bool used = false;
+            for (int p = 0; p < r; ++p) {
+                if (picked[p] == e) {
+                    used = true;
+                    break;
+                }
+            }
+            if (used) continue;
+            const float s = 1.0f / (1.0f + expf(-lrow[e]));
+            const float b = bias ? bias[e] : 0.0f;
+            const uint32_t o = float_order_key(s + b + 0.0f);
+            const uint64_t key =
+                (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
+            if (key > best_key) {
+                best_key = key;
+                best_sig = s;
+            }
+        }
+        sh_key[tid] = best_key;
+        sh_sig[tid] = best_sig;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s && sh_key[tid + s] > sh_key[tid]) {
+                sh_key[tid] = sh_key[tid + s];
+                sh_sig[tid] = sh_sig[tid + s];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            picked[r] = (experts - 1) - static_cast<int>(sh_key[0] & 0xFFFFu);
+            picked_s[r] = sh_sig[0];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int r = 0; r < top_k; ++r) sum += picked_s[r];
+        const float scale = static_cast<float>(top_k) / (sum + 1e-20f);
+        for (int r = 0; r < top_k; ++r) {
+            irow[r] = picked[r];
+            wrow[r] = picked_s[r] * scale;
+            if (counts != nullptr) atomicAdd(&counts[picked[r]], 1);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+route_generic_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int top_k, int tr,
+                     RouteWork w) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int total_pairs = tokens * top_k;
+    for (int e = tid; e < experts; e += 256) w.counts[e] = 0;
+    __syncthreads();
+    for (int p = tid; p < total_pairs; p += 256) atomicAdd(&w.counts[idx[p]], 1);
+    __syncthreads();
+    if (tid == 0) {
+        int pair_off = 0;
+        int tile_off = 0;
+        for (int e = 0; e < experts; ++e) {
+            const int c = w.counts[e];
+            const int nt = c > 0 ? (c + tr - 1) / tr : 0;
+            for (int i = 0; i < nt; ++i) {
+                w.tiles[tile_off + i] = TileDesc{e, pair_off + i * tr, min(tr, c - i * tr), 0};
+            }
+            w.counts[e] = pair_off;
+            pair_off += c;
+            tile_off += nt;
+        }
+        *w.tiles_n = tile_off;
+    }
+    __syncthreads();
+    for (int p = tid; p < total_pairs; p += 256) {
+        const int e = idx[p];
+        const int pos = atomicAdd(&w.counts[e], 1);
+        w.pair_token[pos] = p / top_k;
+        w.pair_dst[pos] = p;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+combine_generic_kernel(const uint16_t* __restrict__ down, const float* __restrict__ wts, int hidden,
+                       int top_k, uint16_t* __restrict__ out) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* tw = wts + static_cast<std::size_t>(t) * top_k;
+    const uint16_t* base = down + static_cast<std::size_t>(t) * top_k * hidden;
+    uint16_t* dst = out + static_cast<std::size_t>(t) * hidden;
+    for (int c = tid; c < hidden; c += 256) {
+        float acc = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            acc = __fadd_rn(acc, __fmul_rn(bf16_lo_to_f32(base[static_cast<std::size_t>(k) * hidden + c]), tw[k]));
+        }
+        dst[c] = static_cast<uint16_t>(pack_bf16x2(acc, 0.0f) & 0xFFFFu);
+    }
+}
+
 }  // namespace
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, Stream stream) {
+          int32_t* counts, Stream stream, const Shape& shape) {
     SEPPIA_CHECK(tokens >= 0, "moe::topk: negative tokens");
     if (tokens == 0) return;
-    SEPPIA_CHECK(logits_f32 != nullptr && bias_f32 != nullptr && idx != nullptr && wts != nullptr,
+    SEPPIA_CHECK(shape.experts > 0 && shape.top_k > 0 && shape.top_k <= 32 &&
+                     shape.top_k <= shape.experts,
+                 "moe::topk: invalid shape");
+    SEPPIA_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr,
                  "moe::topk: null pointer");
     if (counts != nullptr) {
-        CUDA_CHECK(cudaMemsetAsync(counts, 0, static_cast<std::size_t>(k_experts) * sizeof(int32_t),
-                                   stream));
+        CUDA_CHECK(cudaMemsetAsync(
+            counts, 0, static_cast<std::size_t>(shape.experts) * sizeof(int32_t), stream));
     }
-    topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
-        logits_f32, bias_f32, tokens, idx, wts, counts);
+    if (shape.experts == k_experts && shape.top_k == k_topk && bias_f32 != nullptr) {
+        topk_kernel<<<static_cast<unsigned>((tokens + 7) / 8), 256, 0, stream>>>(
+            logits_f32, bias_f32, tokens, idx, wts, counts);
+    } else {
+        topk_generic_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            logits_f32, bias_f32, tokens, shape.experts, shape.top_k, idx, wts, counts);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -248,23 +372,36 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream)
     SEPPIA_CHECK(idx != nullptr && work.tiles_n != nullptr && work.tiles != nullptr &&
                      work.pair_token != nullptr && work.pair_dst != nullptr,
                  "moe::route: null pointer");
+    const Shape& s = work.shape;
+    SEPPIA_CHECK(s.experts > 0 && s.top_k > 0, "moe::route: invalid shape");
     const int tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
     SEPPIA_CHECK(tr == 32 || tr == 128, "moe::route: tile_rows must be 32 or 128");
-    const int need_tiles = (tokens * k_topk + tr - 1) / tr + k_experts;
+    const int need_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
     SEPPIA_CHECK(work.max_tiles == 0 || work.max_tiles >= need_tiles,
                  "moe::route: work.tiles capacity too small");
-    route_kernel<<<1, 1024, 0, stream>>>(idx, tokens, tr, work);
+    if (s.experts == k_experts && s.top_k == k_topk) {
+        route_kernel<<<1, 1024, 0, stream>>>(idx, tokens, tr, work);
+    } else {
+        SEPPIA_CHECK(work.counts != nullptr, "moe::route: generic route requires counts");
+        route_generic_kernel<<<1, 256, 0, stream>>>(idx, tokens, s.experts, s.top_k, tr, work);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
-             Stream stream) {
+             Stream stream, const Shape& shape) {
     SEPPIA_CHECK(tokens >= 0, "moe::combine: negative tokens");
     if (tokens == 0) return;
+    SEPPIA_CHECK(shape.hidden > 0 && shape.top_k > 0, "moe::combine: invalid shape");
     SEPPIA_CHECK(down_bf16 != nullptr && wts != nullptr && out_bf16 != nullptr,
                  "moe::combine: null pointer");
-    combine_kernel<<<static_cast<unsigned>(tokens), k_hidden / 8, 0, stream>>>(
-        reinterpret_cast<const uint4*>(down_bf16), wts, reinterpret_cast<uint4*>(out_bf16));
+    if (shape.hidden == k_hidden && shape.top_k == k_topk) {
+        combine_kernel<<<static_cast<unsigned>(tokens), k_hidden / 8, 0, stream>>>(
+            reinterpret_cast<const uint4*>(down_bf16), wts, reinterpret_cast<uint4*>(out_bf16));
+    } else {
+        combine_generic_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+            down_bf16, wts, shape.hidden, shape.top_k, out_bf16);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

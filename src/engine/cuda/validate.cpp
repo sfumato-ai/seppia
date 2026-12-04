@@ -5,7 +5,6 @@
 #include "engine/host/options.h"
 #include "model/cuda/data.h"
 #include "model/cuda/runtime.h"
-#include "seppia/arch.h"
 
 #include <cuda_runtime.h>
 
@@ -58,7 +57,7 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
         .cancel = {},
     };
     const model::PrefillResult res = runtime_->prefill(req, nullptr);
-    std::vector<float> out(static_cast<std::size_t>(arch::k_vocab_unpadded));
+    std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
     runtime_->copy_logits_to_host(res.last_logits_dev, out);
     return out;
 }
@@ -68,7 +67,7 @@ std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
         throw std::invalid_argument("validate::LogitsSession::decode_logits: pos out of range");
     }
     const float* logits_dev = runtime_->decode_logits(token, pos);
-    std::vector<float> out(static_cast<std::size_t>(arch::k_vocab_unpadded));
+    std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
     runtime_->copy_logits_to_host(logits_dev, out);
     return out;
 }

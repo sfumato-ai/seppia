@@ -1,18 +1,19 @@
 #pragma once
 
-#include "seppia/arch.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::attn {
 
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_max_splits = 16;
-inline constexpr int k_gqa = arch::k_q_heads / arch::k_kv_heads;
+inline constexpr int k_gqa = 3;
 inline constexpr int k_window = 1024;
 inline constexpr int k_rel_dim = 16;
 inline constexpr int k_rel_extent = 1024;
@@ -21,6 +22,37 @@ inline constexpr int k_proj_cols_full = 8664;
 inline constexpr int k_prefill_key_tile = 64;
 inline constexpr int k_prefill_max_tiles = 64;
 inline constexpr int k_prefill_block_rows = 128;
+
+struct Shape {
+    int q_heads = 24;
+    int kv_heads = 8;
+    int head_dim = 128;
+    int d_rel = 16;
+    int rel_extent = 1024;
+    int hidden = 2304;
+    int num_visits = 48;
+    int full_visits = 8;
+
+    constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
+    constexpr bool is_inkling_fast() const noexcept {
+        return q_heads == 24 && kv_heads == 8 && head_dim == 128 && d_rel == 16 &&
+               rel_extent == 1024 && hidden == 2304 && num_visits == 48 && full_visits == 8;
+    }
+
+    static constexpr Shape from(const ModelConfig& cfg) noexcept {
+        return Shape{
+            .q_heads = cfg.q_heads,
+            .kv_heads = cfg.kv_heads,
+            .head_dim = cfg.head_dim,
+            .d_rel = cfg.d_rel,
+            .rel_extent = cfg.rel_extent,
+            .hidden = cfg.hidden,
+            .num_visits = cfg.effective_visits(),
+            .full_visits = cfg.effective_full_visits(),
+        };
+    }
+};
+static_assert(std::is_trivially_copyable_v<Shape>);
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
@@ -35,7 +67,8 @@ struct Workspace {
 };
 
 WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
-                               int max_m, int max_ctx_tokens, kv::Format format);
+                               int max_m, int max_ctx_tokens, kv::Format format,
+                               const Shape& shape = {});
 
 struct Decode {
     const float* proj = nullptr;
@@ -64,6 +97,7 @@ struct Decode {
     const int8_t* pos_delta = nullptr;
     Workspace workspace{};
     void* out = nullptr;
+    Shape shape{};
 };
 
 void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
@@ -72,11 +106,13 @@ struct SealStep {
     kv::Format format = kv::Format::seal4;
     const int64_t* pos = nullptr;
     int m = 1;
-    void* k_cache[arch::k_full_visits]{};
-    void* v_cache[arch::k_full_visits]{};
-    void* aux_cache[arch::k_full_visits]{};
-    const void* k_win[arch::k_full_visits]{};
-    const void* v_win[arch::k_full_visits]{};
+    int full_visits = 8;
+    void* k_cache[kv::k_max_full_visits]{};
+    void* v_cache[kv::k_max_full_visits]{};
+    void* aux_cache[kv::k_max_full_visits]{};
+    const void* k_win[kv::k_max_full_visits]{};
+    const void* v_win[kv::k_max_full_visits]{};
+    Shape shape{};
 };
 
 void seal_step(const SealStep& args, Stream stream);
@@ -100,6 +136,7 @@ struct CompactKv {
     const void* backup_k = nullptr;
     const void* backup_v = nullptr;
     const int64_t* backup_pos = nullptr;
+    Shape shape{};
 };
 
 void compact_kv(const CompactKv& args, Stream stream);
@@ -111,6 +148,7 @@ struct CompactConv {
     int m = 0;
     int path_len = 0;
     uint8_t path[k_max_decode_m]{};
+    Shape shape{};
 };
 
 void compact_conv(const CompactConv& args, Stream stream);
@@ -128,6 +166,7 @@ struct PackKv {
     void* v_sink = nullptr;
     void* k_win = nullptr;
     void* v_win = nullptr;
+    Shape shape{};
 };
 
 void pack_kv(const PackKv& args, Stream stream);
@@ -156,6 +195,7 @@ struct Prefill {
     const void* proj = nullptr;
     int proj_ld = 0;
     void* out = nullptr;
+    Shape shape{};
 };
 
 void prefill(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
@@ -177,6 +217,7 @@ struct Prep {
     void* k_out = nullptr;
     void* v_out = nullptr;
     bool out_fp8 = false;
+    Shape shape{};
 };
 
 void prep(const Prep& args, Stream stream);

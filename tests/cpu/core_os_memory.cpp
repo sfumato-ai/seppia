@@ -203,14 +203,52 @@ void test_mapped_file_and_home() {
     SEPPIA_TEST_EQ(os::home_dir(), std::filesystem::path("/tmp/seppia-os-home"));
 }
 
+void test_page_size_and_ram_budget() {
+    const std::size_t pg = os::page_size_bytes();
+    SEPPIA_TEST_CHECK(pg >= 4096 && (pg & (pg - 1)) == 0);
+
+    test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", nullptr);
+    const std::size_t real_total = os::ram_total_bytes();
+    const std::size_t real_avail = os::ram_available_bytes();
+    SEPPIA_TEST_CHECK(real_total > 0 && real_avail > 0 && real_avail <= real_total);
+
+    os::set_env("SEPPIA_HOST_RAM_MB", "10");
+    SEPPIA_TEST_EQ(os::ram_total_bytes(), std::size_t{10} << 20);
+    SEPPIA_TEST_CHECK(os::ram_available_bytes() <= (std::size_t{10} << 20));
+    SEPPIA_TEST_CHECK(os::ram_available_bytes() > 0);
+}
+
+void test_readonly_file_and_library() {
+    test::TempDir tmp("os_pread");
+    const auto p = tmp.child("data.bin");
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << "0123456789abcdef";
+    }
+    const os::FileHandle fh = os::open_readonly(p);
+    SEPPIA_TEST_CHECK(fh != os::k_invalid_file);
+    std::byte buf[6]{};
+    os::pread_all(fh, 4, sizeof(buf), buf);
+    SEPPIA_TEST_CHECK(std::memcmp(buf, "456789", 6) == 0);
+    SEPPIA_TEST_THROWS(os::pread_all(fh, 14, 4, buf), std::runtime_error);
+    os::close_file(fh);
+    os::close_file(os::k_invalid_file);
+
+    SEPPIA_TEST_THROWS((void)os::open_readonly(tmp.child("missing.bin")), std::runtime_error);
+    SEPPIA_TEST_CHECK(os::open_library({"nonexistent_seppia_lib_xyz.so"}) == nullptr);
+    SEPPIA_TEST_CHECK(os::library_symbol(nullptr, "sym") == nullptr);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("core_os_memory", [] {
         test_aligned_alloc();
         test_hugepage_alloc();
+        test_page_size_and_ram_budget();
         test_pin_limit_policy();
         test_pageable_fallback_lifecycle();
         test_mapped_file_and_home();
+        test_readonly_file_and_library();
     });
 }

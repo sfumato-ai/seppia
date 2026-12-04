@@ -176,7 +176,9 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
 }  // namespace
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
-        uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+        uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+        const Shape& shape) {
+    SEPPIA_CHECK(shape.is_inkling_fast(), "moe::up: unsupported MoE shape");
     SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
                  "moe::up: null argument");

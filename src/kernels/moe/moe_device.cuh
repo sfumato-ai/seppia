@@ -18,9 +18,10 @@
 
 namespace seppia::kernels::moe::detail {
 
-inline constexpr int k_h = arch::k_hidden;
-inline constexpr int k_i = arch::k_inter;
-inline constexpr int k_topk = arch::k_top_k;
+inline constexpr int k_h = 2304;
+inline constexpr int k_i = 1152;
+inline constexpr int k_experts = 128;
+inline constexpr int k_topk = 8;
 inline constexpr int k_max_m = k_max_decode_m;
 inline constexpr int k_tile = k_tile_rows_decode;
 inline constexpr int k_up_warps = k_h / 128;
@@ -832,7 +833,7 @@ __device__ __forceinline__ void finish_down_split(
     int tile, int m, int warp, int lane, int lo, int hi, const float* __restrict__ wts,
     const float* __restrict__ conv_w, float* __restrict__ conv_state, float* __restrict__ out,
     float* __restrict__ conv_hist, const uint16_t* __restrict__ down_y,
-    uint32_t* __restrict__ arrived, int (&first)[k_topk * k_max_m + arch::k_experts],
+    uint32_t* __restrict__ arrived, int (&first)[k_topk * k_max_m + k_experts],
     float (&sbuf)[k_max_m][k_tile], bool& last, const uint8_t* __restrict__ tree_mask = nullptr) {
     __threadfence();
     __syncthreads();
@@ -842,13 +843,13 @@ __device__ __forceinline__ void finish_down_split(
     __threadfence();
     if (threadIdx.x == 0) arrived[tile] = 0u;
     if (warp == 0) {
-        for (int i = lane; i < arch::k_experts; i += 32) first[i] = k_topk * k_max_m;
+        for (int i = lane; i < k_experts; i += 32) first[i] = k_topk * k_max_m;
         __syncwarp();
         if (lo >= 0) atomicMin(&first[lo], lane);
         if (hi >= 0) atomicMin(&first[hi], lane + 32);
         __syncwarp();
-        if (lo >= 0) first[arch::k_experts + lane] = first[lo];
-        if (hi >= 0) first[arch::k_experts + lane + 32] = first[hi];
+        if (lo >= 0) first[k_experts + lane] = first[lo];
+        if (hi >= 0) first[k_experts + lane + 32] = first[hi];
     }
     __syncthreads();
     if (threadIdx.x < k_tile * m) {
@@ -859,7 +860,7 @@ __device__ __forceinline__ void finish_down_split(
         for (int k = 0; k < k_topk; ++k) {
             const int sl = n * k_topk + k;
             const uint16_t y =
-                __ldcg(&down_y[down_y_offset(tile, first[arch::k_experts + sl], r, n, m)]);
+                __ldcg(&down_y[down_y_offset(tile, first[k_experts + sl], r, n, m)]);
             s = __fadd_rn(s, __fmul_rn(pdl_load_dep_f32(wts + sl), bf16_bits_to_f32(y)));
         }
         sbuf[n][r] = round_bf16(s);
@@ -946,7 +947,7 @@ moe_down_split_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
     constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(k_k);
     __shared__ float part[k_split_warps][32][4];
-    __shared__ int first[k_topk * k_max_m + arch::k_experts];
+    __shared__ int first[k_topk * k_max_m + k_experts];
     __shared__ float sbuf[k_max_m][k_tile];
     __shared__ bool last;
 
@@ -1058,7 +1059,7 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     __shared__ float tile_out[k_tile][k_max_m + 1];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
-    __shared__ uint8_t first_lo_slot[arch::k_experts];
+    __shared__ uint8_t first_lo_slot[k_experts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
 
@@ -1146,7 +1147,7 @@ moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     __shared__ float tile_out[k_tile][k_max_m + 1];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
-    __shared__ uint8_t first_lo_slot[arch::k_experts];
+    __shared__ uint8_t first_lo_slot[k_experts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
 
@@ -1254,7 +1255,7 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
     __shared__ float swts[k_topk * k_max_m];
-    __shared__ uint8_t first_lo_slot[arch::k_experts];
+    __shared__ uint8_t first_lo_slot[k_experts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
 
@@ -1632,7 +1633,7 @@ moe_down_fused8_compact_kernel(const uint16_t* __restrict__ act, const int32_t* 
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
     __shared__ float swts[k_topk * k_max_m];
-    __shared__ uint8_t first_lo_slot[arch::k_experts];
+    __shared__ uint8_t first_lo_slot[k_experts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
 
@@ -1819,7 +1820,7 @@ moe_down_fused16_direct_kernel(const uint16_t* __restrict__ act, const int32_t* 
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
     __shared__ float swts[k_topk * k_max_m];
-    __shared__ uint8_t first_lo_slot[arch::k_experts];
+    __shared__ uint8_t first_lo_slot[k_experts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
 
@@ -1906,7 +1907,7 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
     __shared__ float swts[k_topk * k_max_m];
-    __shared__ uint8_t first_lo_slot[arch::k_experts];
+    __shared__ uint8_t first_lo_slot[k_experts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
     __shared__ int sched[6];

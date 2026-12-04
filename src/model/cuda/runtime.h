@@ -83,6 +83,7 @@ class Runtime {
     const weights::Policy& resolved_policy() const noexcept { return resolved_policy_; }
     uint64_t model_hash() const noexcept { return model_hash_; }
     int max_ctx_tokens() const noexcept { return cfg_.max_ctx_tokens; }
+    int vocab_size() const noexcept { return arch::k_vocab_unpadded; }
     bool has_vision() const noexcept { return vision_ != nullptr; }
     bool has_width(int m) const noexcept;
     std::span<const int> verify_widths() const noexcept;

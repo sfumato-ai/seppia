@@ -338,15 +338,18 @@ int pick_l2_blocks(int num_gates, int m, const Workspace& ws, const gpu::Facts& 
 
 }  // namespace
 
-WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m) {
+WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m,
+                               int experts) {
     (void)facts;
     (void)paths;
     SEPPIA_CHECK(max_m >= 1 && max_m <= k_max_decode_m,
                  "dense::workspace_bytes: max_m must be in 1..8");
-    return WorkspaceBytes{dense_scratch_bytes(max_m), dense_counter_bytes()};
+    SEPPIA_CHECK(experts > 0, "dense::workspace_bytes: experts must be positive");
+    return WorkspaceBytes{dense_scratch_bytes(max_m, experts), dense_counter_bytes()};
 }
 
 void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    SEPPIA_CHECK(args.hidden == k_h, "dense::gates: requires hidden == 2304");
     SEPPIA_CHECK(args.num_gates >= 1 && args.num_gates <= k_max_gates &&
                      args.m >= 1 && args.m <= k_max_decode_m,
                  "dense::gates: num_gates in 1..3, m in 1..8");

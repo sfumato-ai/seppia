@@ -46,6 +46,7 @@ struct KvView {
 struct Attention {
   const gpu::Facts* facts = nullptr;
   const gpu::Paths* paths = nullptr;
+  kernels::attn::Shape shape{};
   int max_ctx_tokens = 0;
   int window = 0;
   bool log_scaling = false;

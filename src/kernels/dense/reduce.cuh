@@ -18,7 +18,7 @@
 
 namespace seppia::kernels::dense::detail {
 
-inline constexpr int k_h = arch::k_hidden;
+inline constexpr int k_h = 2304;
 inline constexpr float k_eps = 1e-6f;
 inline constexpr int k_cl = 16;
 
@@ -59,8 +59,8 @@ template <bool GlobalCg>
 __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict__ logits,
                                                  const float* __restrict__ bias,
                                                  int* __restrict__ idx, float* __restrict__ wts) {
-    constexpr int k_exp = arch::k_experts;
-    constexpr int k_tk = arch::k_top_k;
+    constexpr int k_exp = 128;
+    constexpr int k_tk = 8;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     float s[4];
     uint64_t k[4];
@@ -130,15 +130,16 @@ constexpr std::size_t gates_gated_bytes(int max_m) noexcept {
                           std::size_t{256});
 }
 
-constexpr std::size_t router_logits_bytes(int max_m) noexcept {
-    return math::align_up(static_cast<std::size_t>(max_m) * arch::k_experts * sizeof(float),
+constexpr std::size_t router_logits_bytes(int max_m, int experts = 128) noexcept {
+    return math::align_up(static_cast<std::size_t>(max_m) * static_cast<std::size_t>(experts) *
+                              sizeof(float),
                           std::size_t{256});
 }
 
-constexpr std::size_t dense_scratch_bytes(int max_m) noexcept {
+constexpr std::size_t dense_scratch_bytes(int max_m, int experts = 128) noexcept {
     const std::size_t g_bytes =
         gates_down_bytes(max_m) + gates_ss_bytes(max_m) + gates_gated_bytes(max_m);
-    const std::size_t r_bytes = router_logits_bytes(max_m);
+    const std::size_t r_bytes = router_logits_bytes(max_m, experts);
     return g_bytes > r_bytes ? g_bytes : r_bytes;
 }
 

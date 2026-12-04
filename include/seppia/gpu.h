@@ -3,6 +3,7 @@
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -111,10 +112,12 @@ bool is_supported(weights::ExpertFormat fmt, const Facts& facts) noexcept;
 bool is_supported(VisionFormat fmt, const Facts& facts) noexcept;
 bool is_supported(const Paths& paths, const Facts& facts) noexcept;
 
-Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {});
+Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {},
+             const ModelConfig& model = ModelConfig::inkling2_mini());
 std::string describe(const Precision& p);
-int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes,
-            kv::Format kv, int cap_tokens = 512000) noexcept;
+int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv,
+            int cap_tokens = 512000,
+            const ModelConfig& model = ModelConfig::inkling2_mini()) noexcept;
 
 constexpr std::string_view name_of(Preset preset) noexcept { return lookup_name(k_preset_names, preset); }
 constexpr std::optional<Preset> parse(std::string_view s) noexcept { return lookup_value(k_preset_names, s); }

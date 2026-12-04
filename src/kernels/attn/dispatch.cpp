@@ -34,12 +34,14 @@ namespace {
 
 constexpr std::size_t k_counter_bytes = 256;
 
-constexpr std::size_t decode_scratch_bytes(int max_m) noexcept {
-    constexpr std::size_t k_pstr = static_cast<std::size_t>(arch::k_head_dim + 4);
-    const std::size_t part = static_cast<std::size_t>(arch::k_kv_heads) * k_max_splits * k_gqa *
-                             static_cast<std::size_t>(max_m) * k_pstr * sizeof(float);
-    const std::size_t stage = static_cast<std::size_t>(arch::k_kv_heads) * 2 *
-                              static_cast<std::size_t>(max_m) * arch::k_head_dim * sizeof(uint16_t);
+constexpr std::size_t decode_scratch_bytes(int max_m, const Shape& shape) noexcept {
+    const std::size_t pstr = static_cast<std::size_t>(shape.head_dim + 4);
+    const std::size_t part = static_cast<std::size_t>(shape.kv_heads) * k_max_splits *
+                             static_cast<std::size_t>(shape.gqa()) *
+                             static_cast<std::size_t>(max_m) * pstr * sizeof(float);
+    const std::size_t stage = static_cast<std::size_t>(shape.kv_heads) * 2 *
+                              static_cast<std::size_t>(max_m) *
+                              static_cast<std::size_t>(shape.head_dim) * sizeof(uint16_t);
     return math::align_up(part + stage, std::size_t{256});
 }
 
@@ -54,13 +56,16 @@ void* byte_offset(void* p, std::size_t off) noexcept {
 }  // namespace
 
 WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m,
-                               int max_ctx_tokens, kv::Format format) {
+                               int max_ctx_tokens, kv::Format format, const Shape& shape) {
     (void)facts;
     (void)paths;
     (void)format;
     SEPPIA_CHECK(max_m >= 1 && max_m <= k_max_decode_m, "attn::workspace_bytes: max_m must be in 1..8");
     SEPPIA_CHECK(max_ctx_tokens >= 0, "attn::workspace_bytes: max_ctx_tokens must be non-negative");
-    return WorkspaceBytes{decode_scratch_bytes(max_m), k_counter_bytes};
+    SEPPIA_CHECK(shape.q_heads > 0 && shape.kv_heads > 0 && shape.head_dim > 0 &&
+                     (shape.q_heads % shape.kv_heads) == 0,
+                 "attn::workspace_bytes: invalid attention shape");
+    return WorkspaceBytes{decode_scratch_bytes(max_m, shape), k_counter_bytes};
 }
 
 void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
@@ -80,7 +85,9 @@ void decode(const Decode& args, const gpu::Facts& facts, const gpu::Paths& paths
         SEPPIA_CHECK(args.cache_rows == k_window, "attn::decode: sliding cache_rows must be 1024");
         SEPPIA_CHECK(args.kpos != nullptr, "attn::decode: sliding layer requires kpos");
     }
-    const std::size_t need_scratch = decode_scratch_bytes(args.m);
+    SEPPIA_CHECK(args.shape.q_heads == 24 && args.shape.kv_heads == 8 && args.shape.head_dim == 128,
+                 "attn::decode: unsupported attention shape");
+    const std::size_t need_scratch = decode_scratch_bytes(args.m, args.shape);
     SEPPIA_CHECK(args.workspace.scratch != nullptr && args.workspace.scratch_bytes >= need_scratch,
                  "attn::decode: workspace.scratch too small");
     SEPPIA_CHECK(args.workspace.counters != nullptr && args.workspace.counter_bytes >= k_counter_bytes,
@@ -107,7 +114,11 @@ void seal_step(const SealStep& args, Stream stream) {
     SEPPIA_CHECK(kv::is_sealed(args.format), "attn::seal_step: format must be sealed");
     SEPPIA_CHECK(args.pos != nullptr, "attn::seal_step: null pos");
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "attn::seal_step: m must be in 1..8");
-    for (int i = 0; i < arch::k_full_visits; ++i) {
+    SEPPIA_CHECK(args.full_visits >= 1 && args.full_visits <= kv::k_max_full_visits,
+                 "attn::seal_step: full_visits out of range");
+    SEPPIA_CHECK(args.shape.kv_heads == 8 && args.shape.head_dim == 128,
+                 "attn::seal_step: unsupported attention shape");
+    for (int i = 0; i < args.full_visits; ++i) {
         SEPPIA_CHECK(args.k_cache[i] && args.v_cache[i] && args.aux_cache[i] &&
                          args.k_win[i] && args.v_win[i],
                      "attn::seal_step: null cache or win pointer");
@@ -134,7 +145,9 @@ void pack_kv(const PackKv& args, Stream stream) {
 
 void pack_kv(const kv::CacheView& cache, int full_visit_idx, const void* k_bf16,
              const void* v_bf16, int tokens, int64_t pos0, Stream stream) {
-    SEPPIA_CHECK(full_visit_idx >= 0 && full_visit_idx < arch::k_full_visits,
+    const int limit = cache.full_visits > 0 ? cache.full_visits : kv::k_max_full_visits;
+    SEPPIA_CHECK(full_visit_idx >= 0 && full_visit_idx < limit &&
+                     full_visit_idx < kv::k_max_full_visits,
                  "attn::pack_kv: full_visit_idx out of range");
     SEPPIA_CHECK(pos0 >= 0 && pos0 + tokens <= cache.capacity_tokens,
                  "attn::pack_kv: token range exceeds cache capacity");
@@ -158,6 +171,8 @@ void prefill(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& pat
     SEPPIA_CHECK(args.tokens > 0 && args.q && args.k && args.v && args.rel && args.proj && args.out,
                  "attn::prefill: invalid argument");
     SEPPIA_CHECK(args.proj_ld > 0, "attn::prefill: proj_ld must be positive");
+    SEPPIA_CHECK(args.shape.q_heads == 24 && args.shape.kv_heads == 8 && args.shape.head_dim == 128,
+                 "attn::prefill: unsupported attention shape");
     if (kv::is_sealed(args.format)) {
         SEPPIA_CHECK(args.window == 0, "attn::prefill: sealed KV is full-attention only");
         SEPPIA_CHECK(args.aux && args.k_sink && args.v_sink && args.k_win && args.v_win,
@@ -184,10 +199,10 @@ void prefill(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& pat
         for (int t0 = 0; t0 < args.tokens; t0 += 1024) {
             const int sub_t = std::min(1024, args.tokens - t0);
             Prefill sub = args;
-            sub.q = byte_offset(args.q, static_cast<std::size_t>(t0) * arch::k_q_heads * arch::k_head_dim * sizeof(uint16_t));
-            sub.rel = byte_offset(args.rel, static_cast<std::size_t>(t0) * arch::k_q_heads * k_rel_extent * sizeof(uint16_t));
+            sub.q = byte_offset(args.q, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.head_dim) * sizeof(uint16_t));
+            sub.rel = byte_offset(args.rel, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.rel_extent) * sizeof(uint16_t));
             sub.proj = byte_offset(args.proj, static_cast<std::size_t>(t0) * args.proj_ld * sizeof(uint16_t));
-            sub.out = byte_offset(args.out, static_cast<std::size_t>(t0) * arch::k_q_heads * arch::k_head_dim * sizeof(uint16_t));
+            sub.out = byte_offset(args.out, static_cast<std::size_t>(t0) * static_cast<std::size_t>(args.shape.q_heads) * static_cast<std::size_t>(args.shape.head_dim) * sizeof(uint16_t));
             sub.tokens = sub_t;
             sub.pos0 = args.pos0 + t0;
             detail::prefill_std(sub, facts, paths, stream);

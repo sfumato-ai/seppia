@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -16,7 +17,6 @@ namespace seppia::cuda {
 namespace {
 
 constexpr std::size_t k_hugepage_bytes = std::size_t{2} << 20;
-constexpr std::size_t k_pageable_align_bytes = 64;
 
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {
     if (bytes == 0) return false;
@@ -107,10 +107,8 @@ void DeviceBuffer::reset() noexcept {
     bytes_ = 0;
 }
 
-PinnedHost::PinnedHost(std::size_t bytes, bool allow_pageable) {
+PinnedHost::PinnedHost(std::size_t bytes, UnpinnedTag) {
     if (bytes == 0) throw std::invalid_argument("cuda::PinnedHost: bytes must be nonzero");
-    const bool try_lock = !allow_pageable || os::within_pin_limit(bytes);
-
     if (bytes >= k_hugepage_bytes) {
         const std::size_t aligned = math::align_up(bytes, k_hugepage_bytes);
         void* huge = nullptr;
@@ -120,72 +118,77 @@ PinnedHost::PinnedHost(std::size_t bytes, bool allow_pageable) {
             huge = nullptr;
         }
         if (huge != nullptr) {
-            if (!try_lock) {
-                data_ = static_cast<std::byte*>(huge);
-                bytes_ = bytes;
-                mapped_bytes_ = aligned;
-                backing_ = Backing::hugepage_pageable;
-                is_pinned_ = false;
-                perf::state().note("pinned_host_pageable",
-                                   "exceeded SEPPIA_HOST_PIN_LIMIT_MB; using pageable host memory");
-                return;
-            }
-            const cudaError_t err = cudaHostRegister(huge, aligned, cudaHostRegisterPortable);
-            if (err == cudaSuccess) {
-                data_ = static_cast<std::byte*>(huge);
-                bytes_ = bytes;
-                mapped_bytes_ = aligned;
-                backing_ = Backing::hugepage_registered;
-                is_pinned_ = true;
-                return;
-            }
-            (void)cudaGetLastError();
-            if (allow_pageable && err == cudaErrorMemoryAllocation) {
-                data_ = static_cast<std::byte*>(huge);
-                bytes_ = bytes;
-                mapped_bytes_ = aligned;
-                backing_ = Backing::hugepage_pageable;
-                is_pinned_ = false;
-                perf::state().note("pinned_host_pageable",
-                                   "cudaHostRegister hit OS pin quota; using pageable host memory");
-                return;
-            }
-            os::free_hugepage(huge, aligned);
-            perf::state().note("pinned_no_hugepage", "hugepage registration failed; using cudaHostAlloc");
-        }
-    }
-
-    if (try_lock) {
-        void* ptr = nullptr;
-        const cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable);
-        if (err == cudaSuccess) {
-            data_ = static_cast<std::byte*>(ptr);
+            data_ = static_cast<std::byte*>(huge);
             bytes_ = bytes;
-            mapped_bytes_ = bytes;
-            backing_ = Backing::cuda_pinned;
-            is_pinned_ = true;
+            mapped_bytes_ = aligned;
+            backing_ = Backing::hugepage;
             return;
         }
-        (void)cudaGetLastError();
-        if (!allow_pageable) CUDA_CHECK(err);
     }
-
-    data_ = static_cast<std::byte*>(os::alloc_aligned(bytes, k_pageable_align_bytes));
+    const std::size_t pg = os::page_size_bytes();
+    const std::size_t aligned = math::align_up(bytes, pg);
+    data_ = static_cast<std::byte*>(os::alloc_aligned(aligned, pg));
     bytes_ = bytes;
-    mapped_bytes_ = bytes;
-    backing_ = Backing::aligned_pageable;
+    mapped_bytes_ = aligned;
+    backing_ = Backing::aligned;
+}
+
+PinnedHost PinnedHost::unpinned(std::size_t bytes) { return PinnedHost(bytes, UnpinnedTag{}); }
+
+PinnedHost::PinnedHost(std::size_t bytes, std::size_t headroom_bytes)
+    : PinnedHost(bytes, UnpinnedTag{}) {
+    (void)pin(0, bytes_, headroom_bytes, "host_pin_pageable");
+}
+
+bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes,
+                     const char* perf_key) {
+    unpin();
+    if (!data_ || bytes == 0 || offset_bytes >= bytes_) return true;
+    const std::size_t clamped = std::min(bytes, bytes_ - offset_bytes);
+    const std::size_t pg = os::page_size_bytes();
+    const std::size_t start = (offset_bytes / pg) * pg;
+    const std::size_t end = std::min(mapped_bytes_, math::align_up(offset_bytes + clamped, pg));
+    const std::size_t span = end - start;
+    if (span == 0) return true;
+
+    const std::size_t avail = os::ram_available_bytes();
+    if (avail > 0 && (span > avail || headroom_bytes > avail - span)) {
+        if (perf_key) perf::state().note(perf_key, "low_host_ram");
+        return false;
+    }
+    if (!os::within_pin_limit(span)) {
+        if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+        return false;
+    }
+    const cudaError_t err = cudaHostRegister(data_ + start, span, cudaHostRegisterPortable);
+    if (err == cudaSuccess) {
+        pinned_base_ = data_ + start;
+        pinned_bytes_ = span;
+        is_pinned_ = true;
+        return true;
+    }
+    (void)cudaGetLastError();
+    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+    return false;
+}
+
+void PinnedHost::unpin() noexcept {
+    if (is_pinned_ && pinned_base_ != nullptr) {
+        (void)cudaHostUnregister(pinned_base_);
+    }
+    pinned_base_ = nullptr;
+    pinned_bytes_ = 0;
     is_pinned_ = false;
-    perf::state().note("pinned_host_pageable",
-                       try_lock ? "cudaHostAlloc failed; using aligned pageable host memory"
-                                : "exceeded SEPPIA_HOST_PIN_LIMIT_MB; using aligned pageable host memory");
 }
 
 PinnedHost::~PinnedHost() noexcept { reset(); }
 
 PinnedHost::PinnedHost(PinnedHost&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
+      pinned_base_(std::exchange(other.pinned_base_, nullptr)),
       bytes_(std::exchange(other.bytes_, 0)),
       mapped_bytes_(std::exchange(other.mapped_bytes_, 0)),
+      pinned_bytes_(std::exchange(other.pinned_bytes_, 0)),
       backing_(std::exchange(other.backing_, Backing::none)),
       is_pinned_(std::exchange(other.is_pinned_, false)) {}
 
@@ -193,8 +196,10 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
     if (this != &other) {
         reset();
         data_ = std::exchange(other.data_, nullptr);
+        pinned_base_ = std::exchange(other.pinned_base_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
         mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
+        pinned_bytes_ = std::exchange(other.pinned_bytes_, 0);
         backing_ = std::exchange(other.backing_, Backing::none);
         is_pinned_ = std::exchange(other.is_pinned_, false);
     }
@@ -202,21 +207,15 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
 }
 
 void PinnedHost::reset() noexcept {
+    unpin();
     if (data_ != nullptr) {
         switch (backing_) {
             case Backing::none:
                 break;
-            case Backing::cuda_pinned:
-                (void)cudaFreeHost(data_);
-                break;
-            case Backing::hugepage_registered:
-                (void)cudaHostUnregister(data_);
+            case Backing::hugepage:
                 os::free_hugepage(data_, mapped_bytes_);
                 break;
-            case Backing::hugepage_pageable:
-                os::free_hugepage(data_, mapped_bytes_);
-                break;
-            case Backing::aligned_pageable:
+            case Backing::aligned:
                 os::free_aligned(data_);
                 break;
         }
@@ -225,7 +224,6 @@ void PinnedHost::reset() noexcept {
     bytes_ = 0;
     mapped_bytes_ = 0;
     backing_ = Backing::none;
-    is_pinned_ = false;
 }
 
 MappedHost::MappedHost(std::size_t bytes) {
@@ -274,10 +272,10 @@ void MappedHost::reset() noexcept {
     bytes_ = 0;
 }
 
-std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes, bool allow_pageable) {
-    if (!has_ram_headroom(bytes, headroom_bytes)) return std::nullopt;
+std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes) {
+    if (bytes == 0) return std::nullopt;
     try {
-        return PinnedHost(bytes, allow_pageable);
+        return PinnedHost(bytes, headroom_bytes);
     } catch (...) {
         (void)cudaGetLastError();
         return std::nullopt;
@@ -285,7 +283,7 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
 }
 
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!has_ram_headroom(bytes, headroom_bytes)) return std::nullopt;
+    if (!has_ram_headroom(bytes, headroom_bytes) || !os::within_pin_limit(bytes)) return std::nullopt;
     try {
         return MappedHost(bytes);
     } catch (...) {

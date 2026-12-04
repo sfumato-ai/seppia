@@ -807,8 +807,10 @@ __device__ __forceinline__ Ptr pick4(Ptr const (&p)[4], int t) {
     return t == 0 ? p[0] : (t == 1 ? p[1] : (t == 2 ? p[2] : p[3]));
 }
 
-constexpr int k_conv_row_f4 = (2 * k_conv_c + 2 * arch::k_hidden) / 4;
-constexpr int k_conv_total_f4 = arch::k_visits * k_conv_row_f4;
+constexpr int k_hidden_fast = 2304;
+constexpr int k_visits_fast = 48;
+constexpr int k_conv_row_f4 = (2 * k_conv_c + 2 * k_hidden_fast) / 4;
+constexpr int k_conv_total_f4 = k_visits_fast * k_conv_row_f4;
 
 __global__ void __launch_bounds__(k_nt)
 compact_conv_kernel(Ptr4<float> dst, Ptr4<const float> backup, Ptr4<const float> hist, int m,
@@ -820,7 +822,7 @@ compact_conv_kernel(Ptr4<float> dst, Ptr4<const float> backup, Ptr4<const float>
     const int v = q / k_conv_row_f4;
     const int c = q % k_conv_row_f4;
     constexpr int k_k4 = k_conv_c / 4;
-    constexpr int k_h4 = arch::k_hidden / 4;
+    constexpr int k_h4 = k_hidden_fast / 4;
     int t = 3, col = c - 2 * k_k4 - k_h4, cols = k_h4;
     if (c < k_k4) {
         t = 0; col = c; cols = k_k4;
@@ -884,6 +886,8 @@ void decode_tc(const Decode& args, const gpu::Facts& facts, const gpu::Paths& pa
 namespace seppia::kernels::attn {
 
 void compact_conv(const CompactConv& args, Stream stream) {
+    SEPPIA_CHECK(args.shape.hidden == detail::k_hidden_fast && args.shape.num_visits == detail::k_visits_fast,
+                 "attn::compact_conv: unsupported shape");
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "attn::compact_conv: m out of range");
     SEPPIA_CHECK(args.path_len >= 1 && args.path_len <= args.m,
                  "attn::compact_conv: path_len out of range");

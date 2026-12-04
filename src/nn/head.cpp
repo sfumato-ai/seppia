@@ -2,7 +2,6 @@
 
 #include "core/cuda/check.h"
 #include "kernels/dense/dense.h"
-#include "seppia/arch.h"
 
 #include <cuda_runtime_api.h>
 
@@ -51,7 +50,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
   const gpu::Facts& f = facts ? *facts : default_facts;
   const gpu::Paths& p = paths ? *paths : default_paths;
 
-  if (x.rows <= kernels::dense::k_max_decode_m && in_features() == arch::k_hidden) {
+  if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden) {
     if (c.is_measuring()) return;
     kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
     return;

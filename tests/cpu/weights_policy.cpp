@@ -14,7 +14,7 @@ int main() {
     {
         const LayerOverrides empty = parse_overrides("   ");
         const Policy p = resolve(DenseFormat::int8, false, empty);
-        for (int i = 0; i < arch::k_layers; ++i) {
+        for (int i = 0; i < ModelConfig::inkling2_mini().num_layers; ++i) {
             SEPPIA_TEST_CHECK(p.wproj[i] == DenseFormat::int8);
             SEPPIA_TEST_CHECK(p.wo[i] == DenseFormat::int8);
             SEPPIA_TEST_CHECK(p.w13_expert[i] == ExpertFormat::nvfp4);
@@ -38,7 +38,7 @@ int main() {
             SEPPIA_TEST_CHECK(p.wproj[i] == DenseFormat::int8);
             SEPPIA_TEST_CHECK(p.wo[i] == DenseFormat::int8);
         }
-        for (int i = 18; i < arch::k_layers; ++i) {
+        for (int i = 18; i < ModelConfig::inkling2_mini().num_layers; ++i) {
             SEPPIA_TEST_CHECK(p.wproj[i] == DenseFormat::q4_k);
             SEPPIA_TEST_CHECK(p.wo[i] == DenseFormat::q4_k);
         }
@@ -88,6 +88,18 @@ int main() {
     SEPPIA_TEST_THROWS((void)parse_overrides("foo:bf16");, std::invalid_argument);
     SEPPIA_TEST_THROWS((void)parse_overrides("L0:");, std::invalid_argument);
     SEPPIA_TEST_THROWS((void)parse_overrides("L0:bf16,");, std::invalid_argument);
+
+    {
+        ModelConfig llama32{};
+        llama32.num_layers = 32;
+        const LayerOverrides ov = parse_overrides("L0-3:bf16,L28-31:fp8", llama32);
+        const Policy p = resolve(DenseFormat::int8, false, ov, llama32);
+        SEPPIA_TEST_EQ(p.num_layers(), 32);
+        SEPPIA_TEST_CHECK(p.wproj[0] == DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(p.wproj[15] == DenseFormat::int8);
+        SEPPIA_TEST_CHECK(p.wproj[31] == DenseFormat::fp8);
+        SEPPIA_TEST_THROWS((void)parse_overrides("L32:bf16", llama32);, std::invalid_argument);
+    }
 
     });
 }

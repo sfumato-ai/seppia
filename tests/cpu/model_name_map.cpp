@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "seppia/arch.h"
 
 namespace {
 

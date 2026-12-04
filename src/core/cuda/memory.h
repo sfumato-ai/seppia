@@ -45,7 +45,7 @@ class DeviceBuffer {
 class PinnedHost {
   public:
     PinnedHost() noexcept = default;
-    explicit PinnedHost(std::size_t bytes, bool allow_pageable = true);
+    explicit PinnedHost(std::size_t bytes, std::size_t headroom_bytes = 0);
     ~PinnedHost() noexcept;
 
     PinnedHost(const PinnedHost&) = delete;
@@ -53,24 +53,37 @@ class PinnedHost {
     PinnedHost(PinnedHost&& other) noexcept;
     PinnedHost& operator=(PinnedHost&& other) noexcept;
 
+    static PinnedHost unpinned(std::size_t bytes);
+
+    bool pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes = 0,
+             const char* perf_key = "host_pin_pageable");
+    void unpin() noexcept;
+
     std::byte* data() const noexcept { return data_; }
     std::size_t bytes() const noexcept { return bytes_; }
     bool is_pinned() const noexcept { return is_pinned_; }
+    std::size_t pinned_offset_bytes() const noexcept {
+        return is_pinned_ ? static_cast<std::size_t>(pinned_base_ - data_) : 0;
+    }
+    std::size_t pinned_bytes() const noexcept { return is_pinned_ ? pinned_bytes_ : 0; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
     void reset() noexcept;
 
   private:
     enum class Backing : uint8_t {
         none = 0,
-        cuda_pinned,
-        hugepage_registered,
-        hugepage_pageable,
-        aligned_pageable,
+        hugepage,
+        aligned,
     };
+    struct UnpinnedTag {};
+
+    PinnedHost(std::size_t bytes, UnpinnedTag);
 
     std::byte* data_ = nullptr;
+    std::byte* pinned_base_ = nullptr;
     std::size_t bytes_ = 0;
     std::size_t mapped_bytes_ = 0;
+    std::size_t pinned_bytes_ = 0;
     Backing backing_ = Backing::none;
     bool is_pinned_ = false;
 };
@@ -99,8 +112,7 @@ class MappedHost {
 };
 
 std::optional<PinnedHost> try_pin(std::size_t bytes,
-                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes,
-                                  bool allow_pageable = true);
+                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes);
 std::optional<MappedHost> try_map(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes);
 

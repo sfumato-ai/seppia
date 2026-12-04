@@ -88,7 +88,7 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
     constexpr int k_r = k_h;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, k_k);
     __shared__ float part[k_split_warps][32][4];
-    __shared__ int first[k_topk * k_max_m + arch::k_experts];
+    __shared__ int first[k_topk * k_max_m + k_experts];
     __shared__ float sbuf[k_max_m][k_tile];
     __shared__ bool last;
 
@@ -312,7 +312,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
-          const gpu::Paths& paths, Stream stream) {
+          const gpu::Paths& paths, Stream stream, const Shape& shape) {
+    SEPPIA_CHECK(shape.is_inkling_fast(), "moe::down: unsupported MoE shape");
     down_impl(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, nullptr,
               ws, facts, paths, stream);
 }
@@ -321,7 +322,8 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const weights::Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
                const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
-               Stream stream) {
+               Stream stream, const Shape& shape) {
+    SEPPIA_CHECK(shape.is_inkling_fast(), "moe::down_tree: unsupported MoE shape");
     down_impl(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, tree_mask,
               ws, facts, paths, stream);
 }

@@ -13,7 +13,10 @@ namespace {
 
 constexpr int k_threads = 256;
 constexpr int k_row_vec = k_conv_row_floats / 4;
-constexpr int k_conv_vecs = arch::k_visits * k_row_vec;
+constexpr int k_hidden_fast = 2304;
+constexpr int k_visits_fast = 48;
+constexpr int k_sliding_visits_fast = 40;
+constexpr int k_conv_vecs = k_visits_fast * k_row_vec;
 constexpr int k_ring_vec = (k_kv_dim * 2) / 16;
 
 struct ConvAt {
@@ -27,7 +30,7 @@ __device__ __forceinline__ ConvAt conv_at(int q) {
     const int v = q / k_row_vec;
     const int c = q % k_row_vec;
     constexpr int k_k4 = k_kv_dim / 4;
-    constexpr int k_h4 = arch::k_hidden / 4;
+    constexpr int k_h4 = k_hidden_fast / 4;
     if (c < k_k4) return {0, v, c, k_k4};
     if (c < 2 * k_k4) return {1, v, c - k_k4, k_k4};
     if (c < 2 * k_k4 + k_h4) return {2, v, c - 2 * k_k4, k_h4};
@@ -51,7 +54,7 @@ __device__ __forceinline__ uint4* ring_row(uint16_t* ring, int r, int slot) {
 
 template <bool Save>
 __device__ __forceinline__ void copy_ring_slot(int j, int slot, StatePtrs st, StepUndo undo) {
-    if (j < arch::k_sliding_visits * 2 * k_ring_vec) {
+    if (j < k_sliding_visits_fast * 2 * k_ring_vec) {
         const int r = j / (2 * k_ring_vec);
         const int k = j % (2 * k_ring_vec);
         const bool is_k = k < k_ring_vec;
@@ -62,8 +65,8 @@ __device__ __forceinline__ void copy_ring_slot(int j, int slot, StatePtrs st, St
         else *ring_p = *undo_p;
         return;
     }
-    j -= arch::k_sliding_visits * 2 * k_ring_vec;
-    if (j < arch::k_sliding_visits) {
+    j -= k_sliding_visits_fast * 2 * k_ring_vec;
+    if (j < k_sliding_visits_fast) {
         int64_t& rp = st.ring_pos[static_cast<std::size_t>(j) * k_sliding_window + slot];
         if constexpr (Save) undo.pos[j] = rp;
         else rp = undo.pos[j];
@@ -74,7 +77,7 @@ template <bool Save>
 __device__ __forceinline__ void copy_verify_ring(int j, int p, int commit, int m, StatePtrs st,
                                                  VerifyBackup bk) {
     const int per_ring = m * 2 * k_ring_vec;
-    if (j < arch::k_sliding_visits * per_ring) {
+    if (j < k_sliding_visits_fast * per_ring) {
         const int r = j / per_ring;
         const int k = j % per_ring;
         const int row = k / (2 * k_ring_vec);
@@ -92,8 +95,8 @@ __device__ __forceinline__ void copy_verify_ring(int j, int p, int commit, int m
         else *ring_p = *bk_p;
         return;
     }
-    j -= arch::k_sliding_visits * per_ring;
-    if (j < arch::k_sliding_visits * m) {
+    j -= k_sliding_visits_fast * per_ring;
+    if (j < k_sliding_visits_fast * m) {
         const int r = j / m;
         const int row = j % m;
         if constexpr (!Save) {
@@ -268,6 +271,7 @@ __global__ void verify_publish_kernel(const int32_t* __restrict__ m,
 }
 
 const StatePtrs& checked_state(const StatePtrs& st) {
+    SEPPIA_CHECK(st.geom.is_inkling_fast(), "control: unsupported geometry");
     for (float* c : st.conv) SEPPIA_CHECK(c != nullptr, "control: null conv state");
     SEPPIA_CHECK(st.k_ring != nullptr && st.v_ring != nullptr && st.ring_pos != nullptr,
                  "control: null sliding ring");
@@ -303,7 +307,7 @@ void chain_advance(const int32_t* sampled_dev, int64_t* token_dev, int64_t* pos_
                    int32_t* host_token_mapped, const StatePtrs& state, const StepUndo& undo,
                    Stream stream) {
     SEPPIA_CHECK(sampled_dev && token_dev && pos_dev, "control::chain_advance: null pointer");
-    const int64_t items = k_conv_vecs + arch::k_sliding_visits * (2 * k_ring_vec + 1);
+    const int64_t items = k_conv_vecs + k_sliding_visits_fast * (2 * k_ring_vec + 1);
     chain_advance_kernel<<<blocks_for(items), k_threads, 0, stream>>>(
         sampled_dev, token_dev, pos_dev, position, host_token_mapped, checked_state(state),
         checked_undo(undo));
@@ -311,7 +315,7 @@ void chain_advance(const int32_t* sampled_dev, int64_t* token_dev, int64_t* pos_
 }
 
 void chain_undo(const StatePtrs& state, const StepUndo& undo, int position, Stream stream) {
-    const int64_t items = k_conv_vecs + arch::k_sliding_visits * (2 * k_ring_vec + 1);
+    const int64_t items = k_conv_vecs + k_sliding_visits_fast * (2 * k_ring_vec + 1);
     chain_undo_kernel<<<blocks_for(items), k_threads, 0, stream>>>(checked_state(state),
                                                                    checked_undo(undo), position);
     CUDA_CHECK(cudaGetLastError());
@@ -321,7 +325,7 @@ void verify_save(const StatePtrs& state, const VerifyBackup& backup, const int64
                  int pos_host, int m, Stream stream) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_rows, "control::verify_save: m out of range");
     const int64_t items =
-        2LL * k_conv_vecs + static_cast<int64_t>(arch::k_sliding_visits) * m * (2 * k_ring_vec + 1);
+        2LL * k_conv_vecs + static_cast<int64_t>(k_sliding_visits_fast) * m * (2 * k_ring_vec + 1);
     verify_save_kernel<<<blocks_for(items), k_threads, 0, stream>>>(
         checked_state(state), checked_backup(backup), pos_dev, pos_host, m);
     CUDA_CHECK(cudaGetLastError());
@@ -335,7 +339,7 @@ void verify_rollback(const StatePtrs& state, const VerifyBackup& backup,
                  "control::verify_rollback: commit out of range");
     for (int i = 0; i < 4; ++i) SEPPIA_CHECK(hist[i] != nullptr, "control::verify_rollback: null hist");
     const int64_t items =
-        3LL * k_conv_vecs + static_cast<int64_t>(arch::k_sliding_visits) * m * (2 * k_ring_vec + 1);
+        3LL * k_conv_vecs + static_cast<int64_t>(k_sliding_visits_fast) * m * (2 * k_ring_vec + 1);
     const HistPtrs h{{hist[0], hist[1], hist[2], hist[3]}};
     verify_rollback_kernel<<<blocks_for(items), k_threads, 0, stream>>>(
         checked_state(state), checked_backup(backup), h, pos_dev, pos_host, accepted_dev,

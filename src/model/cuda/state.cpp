@@ -108,6 +108,7 @@ kv::CacheView State::kv_cache_view() const noexcept {
         view.k_win[i] = k_win_at(i);
         view.v_win[i] = v_win_at(i);
     }
+    view.full_visits = arch::k_full_visits;
     view.capacity_tokens = max_ctx_tokens;
     view.format = kv_format;
     return view;

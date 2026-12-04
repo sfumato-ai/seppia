@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <numeric>
 #include <vector>
+#include "seppia/arch.h"
 
 using namespace seppia;
 using namespace seppia::test::l0;

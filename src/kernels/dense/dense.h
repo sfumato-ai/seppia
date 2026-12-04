@@ -1,6 +1,5 @@
 #pragma once
 
-#include "seppia/arch.h"
 #include "seppia/edit_visit.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
@@ -16,6 +15,7 @@ inline constexpr int k_max_mix_blocks = 5;
 inline constexpr int k_max_mix_queries = 4;
 inline constexpr int k_max_gates = 3;
 inline constexpr int k_gate_rank = 64;
+inline constexpr int k_head_hidden = 2304;
 
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
@@ -29,7 +29,8 @@ struct Workspace {
     std::size_t counter_bytes = 0;
 };
 
-WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m);
+WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m,
+                               int experts = 128);
 
 void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments, int nseg,
           float* out, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
@@ -82,6 +83,7 @@ struct Mix {
     int64_t out_copy_stride = 0;
     MixRowCopy copies[2]{};
     int m = 1;
+    int hidden = 2304;
 };
 
 void mix(const Mix& args, const gpu::Paths& paths, Stream stream);
@@ -89,7 +91,7 @@ void mix(const Mix& args, const gpu::Paths& paths, Stream stream);
 void mix_pair(const Mix& primary, const Mix& msg, const gpu::Paths& paths, Stream stream);
 
 void embed(const int64_t* tokens, int m, const void* table_bf16, const float* norm_w, float* out,
-           const gpu::Paths& paths, Stream stream);
+           const gpu::Paths& paths, Stream stream, int hidden = 2304);
 
 void embed(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
            float* out, const gpu::Paths& paths, Stream stream);
@@ -106,6 +108,7 @@ struct Gates {
     const float* norm_w = nullptr;
     void* out_bf16 = nullptr;
     float* out_f32 = nullptr;
+    int hidden = 2304;
     Workspace workspace{};
 };
 
@@ -118,6 +121,9 @@ struct Router {
     const float* bias = nullptr;
     int* idx = nullptr;
     float* wts = nullptr;
+    int hidden = 2304;
+    int experts = 128;
+    int top_k = 8;
     Workspace workspace{};
 };
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "seppia/arch.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 
 #include <cstdint>
@@ -11,9 +11,30 @@ namespace seppia::kernels::control {
 inline constexpr int k_max_decode_rows = 8;
 inline constexpr int k_max_draft_tokens = 7;
 inline constexpr int k_sliding_window = 1024;
-inline constexpr int k_kv_dim = arch::k_kv_heads * arch::k_head_dim;
-inline constexpr int k_conv_cols[4] = {k_kv_dim, k_kv_dim, arch::k_hidden, arch::k_hidden};
-inline constexpr int k_conv_row_floats = 2 * k_kv_dim + 2 * arch::k_hidden;
+inline constexpr int k_kv_dim = 1024;
+inline constexpr int k_conv_cols[4] = {k_kv_dim, k_kv_dim, 2304, 2304};
+inline constexpr int k_conv_row_floats = 2 * k_kv_dim + 2 * 2304;
+
+struct Geometry {
+    int num_visits = 48;
+    int sliding_visits = 40;
+    int hidden = 2304;
+    int kv_dim = 1024;
+
+    constexpr int conv_row_floats() const noexcept { return 2 * kv_dim + 2 * hidden; }
+    constexpr bool is_inkling_fast() const noexcept {
+        return num_visits == 48 && sliding_visits == 40 && hidden == 2304 && kv_dim == 1024;
+    }
+
+    static constexpr Geometry from(const ModelConfig& cfg) noexcept {
+        return Geometry{
+            .num_visits = cfg.effective_visits(),
+            .sliding_visits = cfg.sliding_visits,
+            .hidden = cfg.hidden,
+            .kv_dim = cfg.kv_dim(),
+        };
+    }
+};
 
 using ConditionalHandle = uint64_t;
 
@@ -22,6 +43,7 @@ struct StatePtrs {
     uint16_t* k_ring = nullptr;
     uint16_t* v_ring = nullptr;
     int64_t* ring_pos = nullptr;
+    Geometry geom{};
 };
 
 struct StepUndo {
@@ -50,6 +72,7 @@ struct VerifyRecord {
     int32_t drafts[k_max_draft_tokens]{};
 };
 
+static_assert(std::is_trivially_copyable_v<Geometry>);
 static_assert(std::is_trivially_copyable_v<StatePtrs>);
 static_assert(std::is_trivially_copyable_v<StepUndo>);
 static_assert(std::is_trivially_copyable_v<VerifyBackup>);

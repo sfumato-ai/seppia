@@ -153,13 +153,16 @@ pack_seal_tail_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __rest
     }
 }
 
+constexpr int k_seal_batch_visits = 8;
+
 struct SealStepParams {
     const int64_t* pos;
     int m;
     int kv;
-    void* cache[arch::k_full_visits];
-    void* aux[arch::k_full_visits];
-    const void* win[arch::k_full_visits];
+    int count;
+    void* cache[k_seal_batch_visits];
+    void* aux[k_seal_batch_visits];
+    const void* win[k_seal_batch_visits];
 };
 
 template <int B>
@@ -173,13 +176,13 @@ __global__ void __launch_bounds__(k_pack_nt, 1) seal_step_kernel(const SealStepP
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int item = blockIdx.x * k_pack_nw + warp;
-    const int total = p.m * arch::k_full_visits * k_hkv;
+    const int total = p.m * p.count * k_hkv;
     if (item >= total) return;
 
     const int g = item % k_hkv;
     const int tmp = item / k_hkv;
-    const int fi = tmp % arch::k_full_visits;
-    const int k = tmp / arch::k_full_visits;
+    const int fi = tmp % p.count;
+    const int k = tmp / p.count;
     const int t = p0 - k_seal_delta + k;
     if (t < k_seal_sink) return;
 
@@ -267,7 +270,7 @@ void launch_seal_step(const SealStepParams& p, cudaStream_t stream) {
         return true;
     }();
     (void)attr_ok;
-    const int total_warps = p.m * arch::k_full_visits * k_hkv;
+    const int total_warps = p.m * p.count * k_hkv;
     const unsigned grid = static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw);
     seal_step_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
@@ -310,24 +313,30 @@ void run_pack_seal(const PackKv& args, cudaStream_t stream) {
 
 template <int B_K, int B_V>
 void run_seal_step(const SealStep& args, cudaStream_t stream) {
-    SealStepParams pk{};
-    pk.pos = args.pos;
-    pk.m = args.m;
-    pk.kv = 0;
-    SealStepParams pv{};
-    pv.pos = args.pos;
-    pv.m = args.m;
-    pv.kv = 1;
-    for (int i = 0; i < arch::k_full_visits; ++i) {
-        pk.cache[i] = args.k_cache[i];
-        pk.aux[i] = args.aux_cache[i];
-        pk.win[i] = args.k_win[i];
-        pv.cache[i] = args.v_cache[i];
-        pv.aux[i] = args.aux_cache[i];
-        pv.win[i] = args.v_win[i];
+    for (int base = 0; base < args.full_visits; base += k_seal_batch_visits) {
+        const int n = std::min(k_seal_batch_visits, args.full_visits - base);
+        SealStepParams pk{};
+        pk.pos = args.pos;
+        pk.m = args.m;
+        pk.kv = 0;
+        pk.count = n;
+        SealStepParams pv{};
+        pv.pos = args.pos;
+        pv.m = args.m;
+        pv.kv = 1;
+        pv.count = n;
+        for (int i = 0; i < n; ++i) {
+            const int src = base + i;
+            pk.cache[i] = args.k_cache[src];
+            pk.aux[i] = args.aux_cache[src];
+            pk.win[i] = args.k_win[src];
+            pv.cache[i] = args.v_cache[src];
+            pv.aux[i] = args.aux_cache[src];
+            pv.win[i] = args.v_win[src];
+        }
+        launch_seal_step<B_K>(pk, stream);
+        launch_seal_step<B_V>(pv, stream);
     }
-    launch_seal_step<B_K>(pk, stream);
-    launch_seal_step<B_V>(pv, stream);
 }
 
 }  // namespace

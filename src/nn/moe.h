@@ -22,6 +22,7 @@ struct MoE {
   const float* router_bias = nullptr;
   const gpu::Facts* facts = nullptr;
   const gpu::Paths* paths = nullptr;
+  kernels::moe::Shape shape{};
   std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
 
   kernels::moe::WorkspaceBytes workspace_bytes(int max_m, int max_prefill_tokens) const noexcept;

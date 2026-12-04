@@ -7,6 +7,7 @@
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
+#include "seppia/model_config.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
@@ -62,9 +63,13 @@ int main() {
         SEPPIA_TEST_CHECK(!a.is_active() && b.is_active() && a.attn[0].steer_alpha == 0.0f);
 
         weights::Policy pol{};
-        pol.wproj[0] = weights::DenseFormat::q4_k;
-        pol.wo[0] = weights::DenseFormat::q6_k;
+        pol.wproj.push_back(weights::DenseFormat::q4_k);
+        pol.wo.push_back(weights::DenseFormat::q6_k);
         SEPPIA_TEST_CHECK(pol.wproj[0] != pol.wo[0]);
+
+        constexpr ModelConfig ink = ModelConfig::inkling2_mini();
+        static_assert(ink.hidden == 2304 && ink.num_layers == 24 && ink.gqa() == 3);
+        static_assert(ink.is_moe() && ink.is_looped());
 
         gpu::Paths paths{};
         SEPPIA_TEST_CHECK(paths.gates_router == gpu::GatesRouterPath::non_coop);

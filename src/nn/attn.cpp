@@ -45,7 +45,7 @@ kernels::attn::WorkspaceBytes Attention::workspace_bytes(int max_m,
   const gpu::Paths default_paths{};
   const gpu::Facts& f = facts ? *facts : default_facts;
   const gpu::Paths& p = paths ? *paths : default_paths;
-  return kernels::attn::workspace_bytes(f, p, max_m, max_ctx_tokens, format);
+  return kernels::attn::workspace_bytes(f, p, max_m, max_ctx_tokens, format, shape);
 }
 
 void Attention::decode(Ctx& c, const kernels::attn::Decode& args) const {
@@ -63,7 +63,7 @@ void Attention::decode(Ctx& c, const kernels::attn::Decode& args) const {
   if (call.workspace.scratch == nullptr) {
     const int ctx_rows =
         call.cache_rows > 0 ? static_cast<int>(call.cache_rows) : max_ctx_tokens;
-    const auto wb = kernels::attn::workspace_bytes(f, p, call.m, ctx_rows, call.format);
+    const auto wb = kernels::attn::workspace_bytes(f, p, call.m, ctx_rows, call.format, call.shape);
     auto scratch = c.alloc_ws(wb.scratch_bytes);
     Workspace ctr{};
     const bool alloc_ctr = (call.workspace.counters == nullptr && wb.counter_bytes > 0);
@@ -86,6 +86,7 @@ void Attention::decode(Ctx& c, const kernels::attn::Decode& args) const {
 void Attention::decode(Ctx& c, const kernels::attn::Decode& args, const KvView& kv,
                        std::uint32_t* counters, std::size_t counter_bytes) const {
   kernels::attn::Decode call = args;
+  call.shape = shape;
   bind_kv_decode(call, kv, window, log_scaling);
   if (counters != nullptr) {
     call.workspace.counters = counters;
@@ -105,6 +106,7 @@ void Attention::prefill(Ctx& c, const kernels::attn::Prefill& args) const {
 
 void Attention::prefill(Ctx& c, const kernels::attn::Prefill& args, const KvView& kv) const {
   kernels::attn::Prefill call = args;
+  call.shape = shape;
   bind_kv_prefill(call, kv, window);
   prefill(c, call);
 }
@@ -125,6 +127,7 @@ void Attention::pack_kv(Ctx& c, const KvView& kv, const void* k_bf16, const void
   call.v_sink = kv.v_sink;
   call.k_win = kv.k_win;
   call.v_win = kv.v_win;
+  call.shape = shape;
   kernels::attn::pack_kv(call, c.stream);
 }
 

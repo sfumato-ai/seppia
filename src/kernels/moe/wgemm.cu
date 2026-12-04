@@ -1017,7 +1017,8 @@ int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag)
     constexpr bool k_is_up = k_mode == WgemmMode::up;
     tr = work.tile_rows > 0 ? work.tile_rows : tile_rows(tokens);
     SEPPIA_CHECK(tr == 32 || tr == 128, tag);
-    const int row_tiles = (tokens * k_topk + tr - 1) / tr + arch::k_experts;
+    SEPPIA_CHECK(work.shape.is_inkling_fast(), tag);
+    const int row_tiles = (tokens * k_topk + tr - 1) / tr + k_experts;
     constexpr int k_ne = k_is_up ? 2 * k_i : k_h;
     return (k_ne / k_tn) * row_tiles;
 }

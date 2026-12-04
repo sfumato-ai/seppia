@@ -20,9 +20,9 @@
 
 namespace seppia::kernels::attn::detail {
 
-inline constexpr int k_hq = arch::k_q_heads;
-inline constexpr int k_hkv = arch::k_kv_heads;
-inline constexpr int k_d = arch::k_head_dim;
+inline constexpr int k_hq = 24;
+inline constexpr int k_hkv = 8;
+inline constexpr int k_d = 128;
 inline constexpr int k_conv_c = k_hkv * k_d;
 inline constexpr int k_off_gate = 3072;
 inline constexpr int k_off_rel = 6144;

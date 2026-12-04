@@ -2,21 +2,10 @@
 
 #include "core/cuda/check.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #include <algorithm>
 #include <new>
@@ -47,25 +36,14 @@ struct DriverApi {
 
 const DriverApi& driver() {
     static const DriverApi api = [] {
-#ifdef _WIN32
-        HMODULE lib = LoadLibraryA("nvcuda.dll");
-        if (!lib) throw std::runtime_error("cuda::Heap: cannot load nvcuda.dll");
+        void* lib = os::open_library({"nvcuda.dll", "libcuda.so.1"});
+        if (!lib) throw std::runtime_error("cuda::Heap: cannot load CUDA driver library");
         auto load = [&](auto& fn, const char* sym) {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(lib, sym));
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(os::library_symbol(lib, sym));
             if (!fn) {
                 throw std::runtime_error(std::string("cuda::Heap: missing driver symbol ") + sym);
             }
         };
-#else
-        void* lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (!lib) throw std::runtime_error("cuda::Heap: cannot load libcuda.so.1");
-        auto load = [&](auto& fn, const char* sym) {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(::dlsym(lib, sym));
-            if (!fn) {
-                throw std::runtime_error(std::string("cuda::Heap: missing driver symbol ") + sym);
-            }
-        };
-#endif
         DriverApi d;
         load(d.get_error_name, "cuGetErrorName");
         load(d.mem_create, "cuMemCreate");

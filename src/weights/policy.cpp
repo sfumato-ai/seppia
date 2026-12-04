@@ -3,6 +3,7 @@
 #include "core/host/math.h"
 #include "core/host/parse.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +14,7 @@
 namespace seppia::weights {
 namespace {
 
-int parse_layer_index(std::string_view token, std::string_view full_entry) {
+int parse_layer_index(std::string_view token, int num_layers, std::string_view full_entry) {
     if (token.empty()) {
         throw std::invalid_argument("weights::parse_overrides: empty layer index in '" +
                                     std::string(full_entry) + "'");
@@ -21,22 +22,23 @@ int parse_layer_index(std::string_view token, std::string_view full_entry) {
     int value = -1;
     const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), value);
     if (ec != std::errc{} || ptr != token.data() + token.size() || value < 0 ||
-        value >= arch::k_layers) {
+        value >= num_layers) {
         throw std::invalid_argument("weights::parse_overrides: layer index out of range in '" +
                                     std::string(full_entry) + "'");
     }
     return value;
 }
 
-std::pair<int, int> parse_layer_range(std::string_view range_sv, std::string_view full_entry) {
-    if (range_sv.empty()) return {0, arch::k_layers - 1};
+std::pair<int, int> parse_layer_range(std::string_view range_sv, int num_layers,
+                                      std::string_view full_entry) {
+    if (range_sv.empty()) return {0, num_layers - 1};
     const std::size_t dash = range_sv.find('-');
     if (dash == std::string_view::npos) {
-        const int idx = parse_layer_index(range_sv, full_entry);
+        const int idx = parse_layer_index(range_sv, num_layers, full_entry);
         return {idx, idx};
     }
-    const int lo = parse_layer_index(range_sv.substr(0, dash), full_entry);
-    const int hi = parse_layer_index(range_sv.substr(dash + 1), full_entry);
+    const int lo = parse_layer_index(range_sv.substr(0, dash), num_layers, full_entry);
+    const int hi = parse_layer_index(range_sv.substr(dash + 1), num_layers, full_entry);
     if (lo > hi) {
         throw std::invalid_argument("weights::parse_overrides: inverted layer range in '" +
                                     std::string(full_entry) + "'");
@@ -45,12 +47,13 @@ std::pair<int, int> parse_layer_range(std::string_view range_sv, std::string_vie
 }
 
 void append_runs(std::string& out, std::string_view prefix,
-                 const std::array<DenseFormat, arch::k_layers>& formats) {
+                 const std::vector<DenseFormat>& formats) {
+    const int n = static_cast<int>(formats.size());
     int i = 0;
-    while (i < arch::k_layers) {
+    while (i < n) {
         int j = i + 1;
-        while (j < arch::k_layers && formats[static_cast<std::size_t>(j)] ==
-                                         formats[static_cast<std::size_t>(i)]) {
+        while (j < n &&
+               formats[static_cast<std::size_t>(j)] == formats[static_cast<std::size_t>(i)]) {
             ++j;
         }
         if (!out.empty()) out.push_back(',');
@@ -68,8 +71,15 @@ void append_runs(std::string& out, std::string_view prefix,
 
 }  // namespace
 
-LayerOverrides parse_overrides(std::string_view spec) {
+LayerOverrides parse_overrides(std::string_view spec, const ModelConfig& cfg) {
+    if (cfg.num_layers <= 0) {
+        throw std::invalid_argument("weights::parse_overrides: num_layers must be positive");
+    }
+    const auto n = static_cast<std::size_t>(cfg.num_layers);
     LayerOverrides out{};
+    out.dense.resize(n);
+    out.wproj.resize(n);
+    out.wo.resize(n);
     spec = parse::trim_ascii(spec);
     if (spec.empty()) return out;
 
@@ -97,20 +107,23 @@ LayerOverrides parse_overrides(std::string_view spec) {
         }
 
         if (target == "all") {
-            out.dense.fill(*fmt);
+            std::fill(out.dense.begin(), out.dense.end(), *fmt);
             out.head = *fmt;
         } else if (target == "head") {
             out.head = *fmt;
         } else if (target == "embed") {
             out.embed = *fmt;
         } else if (target.starts_with("wproj")) {
-            const auto [lo, hi] = parse_layer_range(std::string_view(target).substr(5), entry);
+            const auto [lo, hi] =
+                parse_layer_range(std::string_view(target).substr(5), cfg.num_layers, entry);
             for (int i = lo; i <= hi; ++i) out.wproj[static_cast<std::size_t>(i)] = *fmt;
         } else if (target.starts_with("wo")) {
-            const auto [lo, hi] = parse_layer_range(std::string_view(target).substr(2), entry);
+            const auto [lo, hi] =
+                parse_layer_range(std::string_view(target).substr(2), cfg.num_layers, entry);
             for (int i = lo; i <= hi; ++i) out.wo[static_cast<std::size_t>(i)] = *fmt;
         } else if (target.size() >= 2 && target[0] == 'l') {
-            const auto [lo, hi] = parse_layer_range(std::string_view(target).substr(1), entry);
+            const auto [lo, hi] =
+                parse_layer_range(std::string_view(target).substr(1), cfg.num_layers, entry);
             for (int i = lo; i <= hi; ++i) out.dense[static_cast<std::size_t>(i)] = *fmt;
         } else {
             throw std::invalid_argument("weights::parse_overrides: unknown target '" + target +
@@ -123,12 +136,21 @@ LayerOverrides parse_overrides(std::string_view spec) {
     return out;
 }
 
-Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides& overrides) {
+Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides& overrides,
+               const ModelConfig& cfg) {
+    const auto n = static_cast<std::size_t>(cfg.num_layers > 0 ? cfg.num_layers : 0);
     Policy policy{};
-    for (std::size_t i = 0; i < static_cast<std::size_t>(arch::k_layers); ++i) {
-        const DenseFormat layer_dense = overrides.dense[i].value_or(base_dense);
-        policy.wproj[i] = overrides.wproj[i].value_or(layer_dense);
-        policy.wo[i] = overrides.wo[i].value_or(layer_dense);
+    policy.wproj.resize(n);
+    policy.wo.resize(n);
+    policy.w13_expert.resize(n);
+    policy.w2_expert.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const DenseFormat layer_dense =
+            (i < overrides.dense.size() && overrides.dense[i]) ? *overrides.dense[i] : base_dense;
+        policy.wproj[i] =
+            (i < overrides.wproj.size() && overrides.wproj[i]) ? *overrides.wproj[i] : layer_dense;
+        policy.wo[i] =
+            (i < overrides.wo.size() && overrides.wo[i]) ? *overrides.wo[i] : layer_dense;
         policy.w13_expert[i] = ExpertFormat::nvfp4;
         policy.w2_expert[i] = ExpertFormat::nvfp4;
     }
@@ -140,12 +162,15 @@ Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides&
 }
 
 std::string summarize(const Policy& policy) {
+    if (policy.wproj.empty()) return std::string(name_of(policy.head));
     const DenseFormat first = policy.wproj[0];
     bool all_same_proj = true;
-    bool wproj_equals_wo = true;
-    for (std::size_t i = 0; i < static_cast<std::size_t>(arch::k_layers); ++i) {
-        if (policy.wproj[i] != policy.wo[i]) wproj_equals_wo = false;
-        if (policy.wproj[i] != first || policy.wo[i] != first) all_same_proj = false;
+    bool wproj_equals_wo = (policy.wproj.size() == policy.wo.size());
+    for (std::size_t i = 0; i < policy.wproj.size(); ++i) {
+        if (i >= policy.wo.size() || policy.wproj[i] != policy.wo[i]) wproj_equals_wo = false;
+        if (policy.wproj[i] != first || (i < policy.wo.size() && policy.wo[i] != first)) {
+            all_same_proj = false;
+        }
     }
 
     if (all_same_proj && policy.head == first && policy.embed == DenseFormat::bf16) {

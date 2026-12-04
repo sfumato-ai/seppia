@@ -1,6 +1,6 @@
 #pragma once
 
-#include "seppia/arch.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 
 #include <array>
@@ -43,6 +43,7 @@ inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view,
     {"seal2", Format::seal2},
 });
 
+inline constexpr int k_max_full_visits = 128;
 inline constexpr int k_seal_sink_tokens = 128;
 inline constexpr int k_seal_ring_tokens = 256;
 inline constexpr int k_seal_eff_tail_tokens = 240;
@@ -61,20 +62,21 @@ struct Spec {
 };
 static_assert(std::is_trivially_copyable_v<Spec>);
 
-constexpr Spec spec(Format fmt) noexcept {
+constexpr Spec spec(Format fmt, int head_dim = 128) noexcept {
+    const std::size_t d = head_dim > 0 ? static_cast<std::size_t>(head_dim) : std::size_t{0};
     switch (fmt) {
-        case Format::bf16:   return {fmt, false, false, false, 1,  256,  256,   0};
-        case Format::fp8:    return {fmt, false, false, false, 1,  128,  128,   0};
-        case Format::int8:   return {fmt, true,  true,  false, 16, 2080, 2080,   0};
-        case Format::k8v4:   return {fmt, true,  true,  false, 16, 2080, 1024,   0};
-        case Format::fp4:    return {fmt, true,  true,  false, 16, 1152, 1152,   0};
-        case Format::int4:   return {fmt, true,  true,  false, 16, 1056, 1024,   0};
-        case Format::tq4:    return {fmt, true,  true,  false, 16, 1056, 1024,   0};
-        case Format::tq3:    return {fmt, true,  true,  false, 16,  800,  768,   0};
-        case Format::seal4:  return {fmt, true,  true,  false, 16, 1056, 1056, 144};
-        case Format::seal42: return {fmt, true,  true,  false, 16, 1056,  544, 144};
-        case Format::seal3:  return {fmt, true,  true,  false, 16,  800,  800, 144};
-        case Format::seal2:  return {fmt, true,  true,  false, 16,  544,  544, 144};
+        case Format::bf16:   return {fmt, false, false, false, 1,  2 * d,       2 * d,       0};
+        case Format::fp8:    return {fmt, false, false, false, 1,  d,           d,           0};
+        case Format::int8:   return {fmt, true,  true,  false, 16, 16 * d + 32, 16 * d + 32, 0};
+        case Format::k8v4:   return {fmt, true,  true,  false, 16, 16 * d + 32, 8 * d,       0};
+        case Format::fp4:    return {fmt, true,  true,  false, 16, 9 * d,       9 * d,       0};
+        case Format::int4:   return {fmt, true,  true,  false, 16, 8 * d + 32,  8 * d,       0};
+        case Format::tq4:    return {fmt, true,  true,  false, 16, 8 * d + 32,  8 * d,       0};
+        case Format::tq3:    return {fmt, true,  true,  false, 16, 6 * d + 32,  6 * d,       0};
+        case Format::seal4:  return {fmt, true,  true,  false, 16, 8 * d + 32,  8 * d + 32,  144};
+        case Format::seal42: return {fmt, true,  true,  false, 16, 8 * d + 32,  4 * d + 32,  144};
+        case Format::seal3:  return {fmt, true,  true,  false, 16, 6 * d + 32,  6 * d + 32,  144};
+        case Format::seal2:  return {fmt, true,  true,  false, 16, 4 * d + 32,  4 * d + 32,  144};
     }
     return Spec{fmt, false, false, false, 1, 0, 0, 0};
 }
@@ -106,20 +108,23 @@ constexpr int seal_boundary(int tokens) noexcept {
     return stage - k_seal_eff_tail_tokens;
 }
 
-constexpr std::size_t seal_sink_visit_bytes() noexcept {
-    return static_cast<std::size_t>(arch::k_kv_heads) * k_seal_sink_tokens * arch::k_head_dim *
-           sizeof(uint16_t);
+constexpr std::size_t seal_sink_visit_bytes(
+    const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    return static_cast<std::size_t>(cfg.kv_heads) * k_seal_sink_tokens *
+           static_cast<std::size_t>(cfg.head_dim) * sizeof(uint16_t);
 }
 
-constexpr std::size_t seal_win_visit_bytes() noexcept {
-    return static_cast<std::size_t>(arch::k_kv_heads) * k_seal_ring_tokens * arch::k_head_dim *
-           sizeof(uint16_t);
+constexpr std::size_t seal_win_visit_bytes(
+    const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    return static_cast<std::size_t>(cfg.kv_heads) * k_seal_ring_tokens *
+           static_cast<std::size_t>(cfg.head_dim) * sizeof(uint16_t);
 }
 
-constexpr std::size_t fixed_bytes(Format fmt) noexcept {
+constexpr std::size_t fixed_bytes(Format fmt,
+                                  const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
     if (!is_sealed(fmt)) return 0;
-    return static_cast<std::size_t>(arch::k_full_visits) * 2 *
-           (seal_sink_visit_bytes() + seal_win_visit_bytes());
+    return static_cast<std::size_t>(cfg.effective_full_visits()) * 2 *
+           (seal_sink_visit_bytes(cfg) + seal_win_visit_bytes(cfg));
 }
 
 constexpr std::size_t blocks(Format fmt, int tokens) noexcept {
@@ -128,34 +133,43 @@ constexpr std::size_t blocks(Format fmt, int tokens) noexcept {
     return (static_cast<std::size_t>(tokens) + bt - 1) / bt;
 }
 
-constexpr std::size_t k_bytes(Format fmt, int tokens) noexcept {
-    return blocks(fmt, tokens) * static_cast<std::size_t>(arch::k_kv_heads) * spec(fmt).k_block_bytes;
+constexpr std::size_t k_bytes(Format fmt, int tokens,
+                              const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    return blocks(fmt, tokens) * static_cast<std::size_t>(cfg.kv_heads) *
+           spec(fmt, cfg.head_dim).k_block_bytes;
 }
 
-constexpr std::size_t v_bytes(Format fmt, int tokens) noexcept {
-    return blocks(fmt, tokens) * static_cast<std::size_t>(arch::k_kv_heads) * spec(fmt).v_block_bytes;
+constexpr std::size_t v_bytes(Format fmt, int tokens,
+                              const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    return blocks(fmt, tokens) * static_cast<std::size_t>(cfg.kv_heads) *
+           spec(fmt, cfg.head_dim).v_block_bytes;
 }
 
-constexpr std::size_t aux_bytes(Format fmt, int tokens) noexcept {
-    return blocks(fmt, tokens) * static_cast<std::size_t>(arch::k_kv_heads) * spec(fmt).aux_block_bytes;
+constexpr std::size_t aux_bytes(Format fmt, int tokens,
+                                const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    return blocks(fmt, tokens) * static_cast<std::size_t>(cfg.kv_heads) *
+           spec(fmt, cfg.head_dim).aux_block_bytes;
 }
 
-constexpr std::size_t visit_bytes(Format fmt, int tokens) noexcept {
-    return k_bytes(fmt, tokens) + v_bytes(fmt, tokens) + aux_bytes(fmt, tokens);
+constexpr std::size_t visit_bytes(Format fmt, int tokens,
+                                  const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    return k_bytes(fmt, tokens, cfg) + v_bytes(fmt, tokens, cfg) + aux_bytes(fmt, tokens, cfg);
 }
 
-constexpr std::size_t total_bytes(Format fmt, int tokens) noexcept {
-    return static_cast<std::size_t>(arch::k_full_visits) * visit_bytes(fmt, tokens);
+constexpr std::size_t total_bytes(Format fmt, int tokens,
+                                  const ModelConfig& cfg = ModelConfig::inkling2_mini()) noexcept {
+    return static_cast<std::size_t>(cfg.effective_full_visits()) * visit_bytes(fmt, tokens, cfg);
 }
 
 struct CacheView {
-    void* k[arch::k_full_visits]{};
-    void* v[arch::k_full_visits]{};
-    void* aux[arch::k_full_visits]{};
-    void* k_sink[arch::k_full_visits]{};
-    void* v_sink[arch::k_full_visits]{};
-    void* k_win[arch::k_full_visits]{};
-    void* v_win[arch::k_full_visits]{};
+    void* k[k_max_full_visits]{};
+    void* v[k_max_full_visits]{};
+    void* aux[k_max_full_visits]{};
+    void* k_sink[k_max_full_visits]{};
+    void* v_sink[k_max_full_visits]{};
+    void* k_win[k_max_full_visits]{};
+    void* v_win[k_max_full_visits]{};
+    int full_visits = 0;
     int capacity_tokens = 0;
     Format format = Format::int8;
 };

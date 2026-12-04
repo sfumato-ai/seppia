@@ -11,10 +11,14 @@ namespace {
 
 constexpr std::size_t k_gib = std::size_t{1} << 30;
 constexpr int k_min_ctx_tokens = 16;
-constexpr int k_moe_down_tiles = arch::k_hidden / 16;
-constexpr std::size_t k_slide_bias_1024_bytes =
-    std::size_t{1024} * static_cast<std::size_t>(arch::k_q_heads) * std::size_t{1024} *
-    sizeof(uint16_t);
+constexpr int moe_down_tiles(const ModelConfig& model) noexcept {
+    return model.hidden / 16;
+}
+
+constexpr std::size_t slide_bias_1024_bytes(const ModelConfig& model) noexcept {
+    return std::size_t{1024} * static_cast<std::size_t>(model.q_heads) * std::size_t{1024} *
+           sizeof(uint16_t);
+}
 
 bool matches_rtx_3090(const Facts& f) noexcept {
     return f.cc() == 86 && f.vram_bytes >= 20 * k_gib && f.vram_bytes <= 28 * k_gib &&
@@ -38,12 +42,13 @@ std::optional<Preset> detect_preset(const Facts& f) noexcept {
     return std::nullopt;
 }
 
-bool split_mxfp8_down(const Facts& f) noexcept {
+bool split_mxfp8_down(const Facts& f, const ModelConfig& model) noexcept {
     if (f.has_clusters || f.cc() >= 90 || f.sms <= 0) return false;
-    return (k_moe_down_tiles % f.sms) < (f.sms / 2);
+    const int tiles = moe_down_tiles(model);
+    return tiles > 0 && (tiles % f.sms) < (f.sms / 2);
 }
 
-Paths default_paths(const Facts& facts) noexcept {
+Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     Paths paths{};
     paths.attn = facts.has_clusters ? AttnPath::cluster_reduce : AttnPath::atomic_reduce;
     paths.dense_m1 = DenseM1Path::cuda_core;
@@ -51,12 +56,12 @@ Paths default_paths(const Facts& facts) noexcept {
                                ? MoeDownPath::fused_persistent
                                : MoeDownPath::split_k;
     paths.moe_down_mxfp8 =
-        split_mxfp8_down(facts) ? MoeDownPath::split_k : MoeDownPath::fused_persistent;
+        split_mxfp8_down(facts, model) ? MoeDownPath::split_k : MoeDownPath::fused_persistent;
     paths.moe_mma = facts.has_block_scaled_mma ? MoeMmaPath::block_scaled_120a
                                                : MoeMmaPath::bf16_dequant;
     paths.prefill_gemm =
         (facts.cc() == 89) ? PrefillGemmPath::pinned_algo : PrefillGemmPath::heuristic;
-    paths.sliding_prefill = (facts.l2_bytes >= k_slide_bias_1024_bytes)
+    paths.sliding_prefill = (facts.l2_bytes >= slide_bias_1024_bytes(model))
                                 ? SlidingPrefillPath::split_1024_l2
                                 : SlidingPrefillPath::whole_chunk;
     paths.gates_router =
@@ -66,7 +71,7 @@ Paths default_paths(const Facts& facts) noexcept {
     return paths;
 }
 
-Profile build_preset(const Facts& facts, Preset preset, Support support) noexcept {
+Profile build_preset(const Facts& facts, Preset preset, Support support, const ModelConfig& model) noexcept {
     Profile p{};
     p.support = support;
     p.precision.w13_expert = weights::ExpertFormat::nvfp4;
@@ -87,7 +92,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
         return p;
     }
 
-    p.precision.paths = default_paths(facts);
+    p.precision.paths = default_paths(facts, model);
 
     switch (preset) {
         case Preset::rtx_3090:
@@ -125,7 +130,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support) noexcep
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
             p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill =
-                (facts.l2_bytes == 0 || facts.l2_bytes >= k_slide_bias_1024_bytes)
+                (facts.l2_bytes == 0 || facts.l2_bytes >= slide_bias_1024_bytes(model))
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::fixed, 262144};
@@ -211,20 +216,20 @@ bool is_supported(const Paths& paths, const Facts& facts) noexcept {
     return unsupported_path_reason(paths, facts) == nullptr;
 }
 
-Profile pick(const Facts& facts, Preset preset, const Overrides& overrides) {
+Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, const ModelConfig& model) {
     Profile p{};
     if (preset == Preset::auto_pick) {
         if (const auto detected = detect_preset(facts)) {
-            p = build_preset(facts, *detected, Support::tested);
+            p = build_preset(facts, *detected, Support::tested, model);
         } else {
-            p = build_preset(facts, Preset::auto_pick, Support::untested);
+            p = build_preset(facts, Preset::auto_pick, Support::untested, model);
         }
     } else if (preset == Preset::none) {
-        p = build_preset(facts, Preset::none, Support::untested);
+        p = build_preset(facts, Preset::none, Support::untested, model);
     } else {
         const auto detected = detect_preset(facts);
         const Support sup = (detected && *detected == preset) ? Support::tested : Support::untested;
-        p = build_preset(facts, preset, sup);
+        p = build_preset(facts, preset, sup, model);
     }
 
     if (overrides.dense) {
@@ -302,13 +307,13 @@ std::string describe(const Precision& p) {
 }
 
 int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv,
-            int cap_tokens) noexcept {
-    const std::size_t fixed = kv::fixed_bytes(kv);
+            int cap_tokens, const ModelConfig& model) noexcept {
+    const std::size_t fixed = kv::fixed_bytes(kv, model);
     if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes + fixed) return 0;
     const std::size_t avail_bytes = free_vram_bytes - margin_bytes - fixed;
-    const kv::Spec s = kv::spec(kv);
-    const std::size_t block_bytes = static_cast<std::size_t>(arch::k_full_visits) *
-                                    static_cast<std::size_t>(arch::k_kv_heads) *
+    const kv::Spec s = kv::spec(kv, model.head_dim);
+    const std::size_t block_bytes = static_cast<std::size_t>(model.effective_full_visits()) *
+                                    static_cast<std::size_t>(model.kv_heads) *
                                     (s.k_block_bytes + s.v_block_bytes + s.aux_block_bytes);
     if (block_bytes == 0 || s.block_tokens <= 0) return 0;
 

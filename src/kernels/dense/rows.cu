@@ -14,7 +14,7 @@
 namespace seppia::kernels::dense {
 namespace {
 
-constexpr int k_h = arch::k_hidden;
+constexpr int k_h = 2304;
 constexpr float k_eps = 1e-6f;
 constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
 constexpr int k_conv_rows = 64;

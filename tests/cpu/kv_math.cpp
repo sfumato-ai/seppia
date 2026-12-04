@@ -110,7 +110,7 @@ void test_block_boundaries() {
             SEPPIA_TEST_CHECK(kv::v_bytes(fmt, n) % 16 == 0);
             SEPPIA_TEST_CHECK(kv::aux_bytes(fmt, n) == 0);
             SEPPIA_TEST_CHECK(kv::visit_bytes(fmt, n) == kv::k_bytes(fmt, n) + kv::v_bytes(fmt, n) + kv::aux_bytes(fmt, n));
-            SEPPIA_TEST_CHECK(kv::total_bytes(fmt, n) == static_cast<std::size_t>(arch::k_full_visits) * kv::visit_bytes(fmt, n));
+            SEPPIA_TEST_CHECK(kv::total_bytes(fmt, n) == static_cast<std::size_t>(ModelConfig::inkling2_mini().full_visits) * kv::visit_bytes(fmt, n));
         }
     }
 
@@ -164,7 +164,7 @@ void test_512k_and_1m_context_sizing() {
     kv::CacheView view{};
     SEPPIA_TEST_CHECK(view.capacity_tokens == 0);
     SEPPIA_TEST_CHECK(view.format == kv::Format::int8);
-    for (int i = 0; i < arch::k_full_visits; ++i) {
+    for (int i = 0; i < ModelConfig::inkling2_mini().full_visits; ++i) {
         SEPPIA_TEST_CHECK(view.k[i] == nullptr);
         SEPPIA_TEST_CHECK(view.v[i] == nullptr);
         SEPPIA_TEST_CHECK(view.aux[i] == nullptr);
@@ -372,6 +372,23 @@ void test_turboquant_bitplane_and_lut_roundtrip() {
     SEPPIA_TEST_CHECK(mse_tq3 < 0.038);
 }
 
+void test_multi_model_config_sizing() {
+    ModelConfig llama8b{};
+    llama8b.num_layers = 32;
+    llama8b.q_heads = 32;
+    llama8b.kv_heads = 8;
+    llama8b.head_dim = 128;
+    SEPPIA_TEST_EQ(kv::visit_bytes(kv::Format::bf16, 1, llama8b), std::size_t{8 * 512});
+    SEPPIA_TEST_EQ(kv::total_bytes(kv::Format::bf16, 1, llama8b), std::size_t{32 * 8 * 512});
+
+    ModelConfig small_hd64{};
+    small_hd64.num_layers = 12;
+    small_hd64.kv_heads = 4;
+    small_hd64.head_dim = 64;
+    SEPPIA_TEST_EQ(kv::spec(kv::Format::bf16, 64).k_block_bytes, std::size_t{128});
+    SEPPIA_TEST_EQ(kv::total_bytes(kv::Format::bf16, 10, small_hd64), std::size_t{12 * 10 * 4 * 256});
+}
+
 }  // namespace
 
 int main() {
@@ -380,5 +397,6 @@ int main() {
         test_block_boundaries();
         test_512k_and_1m_context_sizing();
         test_turboquant_bitplane_and_lut_roundtrip();
+        test_multi_model_config_sizing();
     });
 }

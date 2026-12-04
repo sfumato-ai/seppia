@@ -184,6 +184,15 @@ int main() {
         const int fitted = fit_ctx(6ULL << 30, 512ULL << 20, kv::Format::k8v4, 512000);
         SEPPIA_TEST_CHECK(fitted > 0 && fitted <= 512000);
         SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::k8v4, fitted) <= (6ULL << 30) - (512ULL << 20));
+
+        ModelConfig llama32{};
+        llama32.num_layers = 32;
+        llama32.q_heads = 32;
+        llama32.kv_heads = 8;
+        llama32.head_dim = 128;
+        const std::size_t llama_block = kv::total_bytes(kv::Format::k8v4, 16, llama32);
+        SEPPIA_TEST_CHECK(llama_block == one_block * 4);
+        SEPPIA_TEST_CHECK(fit_ctx(llama_block * 5 + 1024, 1024, kv::Format::k8v4, 512000, llama32) == 80);
     }
 
     {

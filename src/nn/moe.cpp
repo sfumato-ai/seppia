@@ -1,7 +1,6 @@
 #include "nn/moe.h"
 
 #include "core/cuda/check.h"
-#include "seppia/arch.h"
 
 #include <cuda_runtime_api.h>
 
@@ -46,13 +45,13 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
   const gpu::Paths default_paths{};
   const gpu::Facts& f = facts ? *facts : default_facts;
   const gpu::Paths& p = paths ? *paths : default_paths;
-  return kernels::moe::workspace_bytes(f, p, max_m, max_prefill_tokens);
+  return kernels::moe::workspace_bytes(f, p, max_m, max_prefill_tokens, shape);
 }
 
 void MoE::route_decode(Ctx& c, Tensor<const __nv_bfloat16> x, int* idx, float* wts,
                        const kernels::dense::Workspace& router_ws) const {
   if (x.rows <= 0) return;
-  if (x.rows > kernels::dense::k_max_decode_m || x.cols != arch::k_hidden)
+  if (x.rows > kernels::dense::k_max_decode_m || x.cols != shape.hidden)
     throw std::invalid_argument("MoE::route_decode: shape mismatch");
 
   const gpu::Facts default_facts{};
@@ -63,7 +62,7 @@ void MoE::route_decode(Ctx& c, Tensor<const __nv_bfloat16> x, int* idx, float* w
   auto tmp = c.scope();
   kernels::dense::Workspace ws = router_ws;
   if (ws.scratch == nullptr) {
-    const auto wb = kernels::dense::workspace_bytes(f, p, x.rows);
+    const auto wb = kernels::dense::workspace_bytes(f, p, x.rows, shape.experts);
     auto scratch = c.alloc_ws(wb.scratch_bytes);
     Workspace ctr{};
     const bool alloc_ctr = (ws.counters == nullptr && wb.counter_bytes > 0);
@@ -87,6 +86,9 @@ void MoE::route_decode(Ctx& c, Tensor<const __nv_bfloat16> x, int* idx, float* w
   call.bias = router_bias;
   call.idx = idx;
   call.wts = wts;
+  call.hidden = shape.hidden;
+  call.experts = shape.experts;
+  call.top_k = shape.top_k;
   call.workspace = ws;
   kernels::dense::router(call, f, p, c.stream);
 }
@@ -95,7 +97,7 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
                  const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
                  const std::uint8_t* tree_mask, const kernels::moe::Workspace& ws) const {
   if (x.rows <= 0) return;
-  if (x.rows > kernels::moe::k_max_decode_m || x.cols != arch::k_hidden)
+  if (x.rows > kernels::moe::k_max_decode_m || x.cols != shape.hidden)
     throw std::invalid_argument("MoE::decode: shape mismatch");
 
   const gpu::Facts default_facts{};
@@ -104,10 +106,10 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
   const gpu::Paths& p = paths ? *paths : default_paths;
 
   auto tmp = c.scope();
-  auto act = c.alloc<__nv_bfloat16>(x.rows * arch::k_top_k, arch::k_inter);
+  auto act = c.alloc<__nv_bfloat16>(x.rows * shape.top_k, shape.inter);
   kernels::moe::Workspace mws = ws;
   if (mws.scratch == nullptr) {
-    const auto wb = kernels::moe::workspace_bytes(f, p, x.rows, 0);
+    const auto wb = kernels::moe::workspace_bytes(f, p, x.rows, 0, shape);
     auto scratch = c.alloc_ws(wb.scratch_bytes);
     Workspace ctr{};
     const bool alloc_ctr = (mws.counters == nullptr && wb.counter_bytes > 0);
@@ -126,19 +128,19 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
 
   const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
   auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
-  kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, f, p, c.stream);
+  kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, f, p, c.stream, shape);
   if (tree_mask != nullptr) {
     kernels::moe::down_tree(act_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
-                            conv_hist_f32, tree_mask, mws, f, p, c.stream);
+                            conv_hist_f32, tree_mask, mws, f, p, c.stream, shape);
   } else {
     kernels::moe::down(act_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
-                       conv_hist_f32, mws, f, p, c.stream);
+                       conv_hist_f32, mws, f, p, c.stream, shape);
   }
 }
 
 void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                   Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws) const {
-  if (x.cols != arch::k_hidden || out.rows != x.rows || out.cols != arch::k_hidden)
+  if (x.cols != shape.hidden || out.rows != x.rows || out.cols != shape.hidden)
     throw std::invalid_argument("MoE::prefill: shape mismatch");
   if (x.empty()) return;
   if (router_logits == nullptr && router_w == nullptr)
@@ -151,14 +153,14 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
   const int tokens = x.rows;
 
   auto tmp = c.scope();
-  auto idx = c.alloc<std::int32_t>(tokens, arch::k_top_k);
-  auto wts = c.alloc<float>(tokens, arch::k_top_k);
-  auto act = c.alloc<__nv_bfloat16>(tokens * arch::k_top_k, arch::k_inter);
-  auto down_buf = c.alloc<__nv_bfloat16>(tokens * arch::k_top_k, arch::k_hidden);
+  auto idx = c.alloc<std::int32_t>(tokens, shape.top_k);
+  auto wts = c.alloc<float>(tokens, shape.top_k);
+  auto act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+  auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.hidden);
 
   kernels::moe::Workspace route_ws = ws;
   if (route_ws.scratch == nullptr) {
-    auto rw = c.alloc_ws(kernels::moe::route_scratch_bytes(tokens));
+    auto rw = c.alloc_ws(kernels::moe::route_scratch_bytes(tokens, shape));
     route_ws.scratch = rw.data;
     route_ws.scratch_bytes = rw.bytes;
   }
@@ -166,12 +168,12 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
   const float* logits = router_logits;
   Tensor<float> logits_buf{};
   if (logits == nullptr) {
-    logits_buf = c.alloc<float>(tokens, arch::k_experts);
+    logits_buf = c.alloc<float>(tokens, shape.experts);
     auto blas_scope = c.scope();
     auto blas_ws = c.alloc_ws(blas_workspace_bytes);
     if (!c.is_measuring()) {
-      kernels::blas::bf16_gemm(x.data, arch::k_hidden, router_w, arch::k_hidden, logits_buf.data,
-                               arch::k_experts, true, tokens, arch::k_experts, arch::k_hidden,
+      kernels::blas::bf16_gemm(x.data, shape.hidden, router_w, shape.hidden, logits_buf.data,
+                               shape.experts, true, tokens, shape.experts, shape.hidden,
                                blas_ws.data, blas_ws.bytes, c.stream, p.prefill_gemm, f.sms);
     }
     logits = logits_buf.data;
@@ -179,8 +181,9 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
 
   kernels::moe::RouteWork work{};
   if (!c.is_measuring()) {
-    work = kernels::moe::bind_route_work(route_ws, tokens);
-    kernels::moe::topk(logits, router_bias, tokens, idx.data, wts.data, work.counts, c.stream);
+    work = kernels::moe::bind_route_work(route_ws, tokens, shape);
+    kernels::moe::topk(logits, router_bias, tokens, idx.data, wts.data, work.counts, c.stream,
+                       shape);
     kernels::moe::route(idx.data, tokens, work, c.stream);
   }
 
@@ -189,16 +192,16 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
   auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_buf.data);
 
   run_prefill_stage(c, experts, experts.w13_format, experts.gate_up, true, x_u16, tokens,
-                    arch::k_hidden, tokens, work, act_u16, f, kernels::moe::wgemm_gate_up_fp8,
+                    shape.hidden, tokens, work, act_u16, f, kernels::moe::wgemm_gate_up_fp8,
                     kernels::moe::wgemm_gate_up_int8, kernels::moe::wgemm_gate_up);
   run_prefill_stage(c, experts, experts.w2_format, weights::GateUpLayout::interleaved, false,
-                    act_u16, tokens * arch::k_top_k, arch::k_inter, tokens, work, down_u16, f,
+                    act_u16, tokens * shape.top_k, shape.inter, tokens, work, down_u16, f,
                     kernels::moe::wgemm_down_fp8, kernels::moe::wgemm_down_int8,
                     kernels::moe::wgemm_down);
 
   if (!c.is_measuring()) {
     kernels::moe::combine(down_u16, wts.data, tokens, reinterpret_cast<std::uint16_t*>(out.data),
-                          c.stream);
+                          c.stream, shape);
   }
 }
 

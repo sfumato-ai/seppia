@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/host/math.h"
-#include "seppia/arch.h"
 #include "seppia/draft.h"
 #include "seppia/types.h"
 
