@@ -71,10 +71,10 @@ Session::Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::S
       store_(store),
       min_park_tokens_(std::max(0, min_park_tokens)) {}
 
-void Session::park_live() {
-    if (store_ == nullptr || !has_checkpoint_) return;
+bool Session::park_checkpoint() {
+    if (store_ == nullptr || !has_checkpoint_) return false;
     const int n = static_cast<int>(checkpoint_ids_.size());
-    if (n < min_park_tokens_) return;
+    if (n < min_park_tokens_) return false;
 
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
@@ -88,7 +88,7 @@ void Session::park_live() {
         const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans();
         src.insert(src.end(), draft_spans.begin(), draft_spans.end());
     }
-    (void)store_->park(std::move(entry), src, runtime_.stream());
+    return store_->park(std::move(entry), src, runtime_.stream()).has_value();
 }
 
 void Session::reset_all() {
@@ -131,7 +131,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     if (parked_match.has_value()) {
         const uint64_t restore_id = parked_match->id;
         const std::shared_ptr<const tier::Meta> meta = store_->meta(restore_id);
-        park_live();
+        park_checkpoint();
 
         bool restored = false;
         if (meta != nullptr && !meta->entry.tokens.empty() && meta->entry.tokens.size() < n) {
@@ -176,7 +176,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         last_logits_dev = runtime_.checkpoint_logits_dev();
         reuse = ReuseMode::checkpoint;
     } else {
-        park_live();
+        park_checkpoint();
         reset_all();
         start = 0;
         reuse = ReuseMode::none;

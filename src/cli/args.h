@@ -2,6 +2,8 @@
 
 #include "seppia/engine.h"
 
+#include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -11,17 +13,21 @@
 
 namespace seppia::cli {
 
+inline constexpr std::string_view k_version = "0.3.0";
+
 struct ArgError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
 struct HelpRequested : std::exception {
+    bool all = false;
     const char* what() const noexcept override { return "help"; }
 };
 
 class ArgParser {
   public:
     using Target = std::variant<bool*, std::string*, std::vector<std::string>*, int*, double*>;
+    using Accepts = std::function<bool(std::string_view)>;
 
     ArgParser(std::string prog, std::string description);
 
@@ -36,6 +42,17 @@ class ArgParser {
                 bool required = false);
     void option(std::string name, std::string metavar, std::string help, double* out,
                 bool required = false);
+    void toggle(std::string name, std::string metavar, std::string help, std::string* out,
+                std::string bare, Accepts accepts);
+
+    void advanced_flag(std::string name, std::string help, bool* out);
+    template <class... A>
+    void advanced_option(A&&... a) {
+        option(std::forward<A>(a)...);
+        args_.back().advanced = true;
+    }
+
+    void alias(std::string alias, std::string name, std::optional<std::string> value = std::nullopt);
     void exclusive(std::vector<std::string> names, bool required = false);
 
     void parse_or_throw(int argc, char** argv);
@@ -43,7 +60,8 @@ class ArgParser {
     bool given(std::string_view name) const noexcept;
 
     std::string usage() const;
-    std::string help() const;
+    std::string help(bool all = false) const;
+    std::string suggest(std::string_view token) const;
 
   private:
     struct Arg {
@@ -54,6 +72,15 @@ class ArgParser {
         std::vector<std::string> choices;
         bool required = false;
         bool given = false;
+        bool advanced = false;
+        std::optional<std::string> bare;
+        Accepts accepts;
+    };
+
+    struct Alias {
+        std::string name;
+        std::string canonical;
+        std::optional<std::string> value;
     };
 
     struct Positional {
@@ -73,13 +100,17 @@ class ArgParser {
     void add_option(std::string name, std::string metavar, std::string help, Target target,
                     std::vector<std::string> choices, bool required);
     const Arg* lookup(std::string_view name) const noexcept;
-    Arg* find(std::string_view name);
+    Arg* find(std::string_view name) noexcept;
+    const Alias* find_alias(std::string_view name) const noexcept;
     void store(Arg& arg, const std::string& value);
+    void check_groups(const Arg& arg) const;
+    void finish(const std::vector<std::string>& unrecognized) const;
 
     std::string prog_;
     std::string description_;
     std::vector<Positional> positionals_;
     std::vector<Arg> args_;
+    std::vector<Alias> aliases_;
     std::vector<std::pair<std::size_t, std::string>> sections_;
     std::vector<Group> groups_;
 };
@@ -96,12 +127,8 @@ struct EngineFlags {
     std::string draft_shortlist;
     std::string suffix_corpus;
     double min_confidence = 0.8;
-    bool embed_host = false;
-    bool no_embed_host = false;
-    bool vision = false;
-    bool no_vision = false;
-    std::string vision_path;
-    std::string mmproj_path;
+    std::string embed_host;
+    std::string vision;
     std::string ple_path;
     std::string layer_policy;
     std::string quant_override_dir;
@@ -109,7 +136,7 @@ struct EngineFlags {
     std::string steer;
     double steer_scale = 1.0;
     std::string kv_host_budget;
-    std::string kv_disk_dir;
+    std::string kv_disk;
     std::string kv_disk_budget;
     int min_park_tokens = 256;
     std::string qcache_dir;
@@ -118,6 +145,9 @@ struct EngineFlags {
     int device = 0;
 };
 
+inline constexpr std::size_t k_default_kv_disk_budget_bytes = std::size_t{16} << 30;
+
+std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
 Options build_engine_options(const ArgParser& ap, const EngineFlags& flags);
 

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <utility>
@@ -54,6 +56,32 @@ std::string format_help_row(const std::string& left, const std::string& help) {
     return out;
 }
 
+std::size_t edit_distance(std::string_view a, std::string_view b) {
+    std::vector<std::size_t> row(b.size() + 1);
+    for (std::size_t j = 0; j <= b.size(); ++j) row[j] = j;
+    for (std::size_t i = 1; i <= a.size(); ++i) {
+        std::size_t diag = row[0];
+        row[0] = i;
+        for (std::size_t j = 1; j <= b.size(); ++j) {
+            const std::size_t up = row[j];
+            row[j] = std::min({row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] == b[j - 1] ? 0u : 1u)});
+            diag = up;
+        }
+    }
+    return row[b.size()];
+}
+
+bool is_option_token(std::string_view token) noexcept {
+    if (token.size() < 2 || token[0] != '-') return false;
+    const unsigned char next = static_cast<unsigned char>(token[1]);
+    return !std::isdigit(next) && next != '.';
+}
+
+bool one_of(std::string_view value, std::initializer_list<std::string_view> names) {
+    const std::string lower = parse::ascii_lower(value);
+    return std::find(names.begin(), names.end(), lower) != names.end();
+}
+
 }
 
 ArgParser::ArgParser(std::string prog, std::string description)
@@ -70,12 +98,23 @@ void ArgParser::section(std::string heading) {
 void ArgParser::add_option(std::string name, std::string metavar, std::string help, Target target,
                            std::vector<std::string> choices, bool required) {
     if (!std::holds_alternative<bool*>(target) && metavar.empty()) metavar = upper_metavar(name);
-    args_.push_back(
-        Arg{std::move(name), std::move(metavar), std::move(help), target, std::move(choices), required, false});
+    Arg arg;
+    arg.name = std::move(name);
+    arg.metavar = std::move(metavar);
+    arg.help = std::move(help);
+    arg.target = target;
+    arg.choices = std::move(choices);
+    arg.required = required;
+    args_.push_back(std::move(arg));
 }
 
 void ArgParser::flag(std::string name, std::string help, bool* out) {
     add_option(std::move(name), {}, std::move(help), out, {}, false);
+}
+
+void ArgParser::advanced_flag(std::string name, std::string help, bool* out) {
+    flag(std::move(name), std::move(help), out);
+    args_.back().advanced = true;
 }
 
 void ArgParser::option(std::string name, std::string metavar, std::string help, std::string* out,
@@ -96,6 +135,17 @@ void ArgParser::option(std::string name, std::string metavar, std::string help, 
     add_option(std::move(name), std::move(metavar), std::move(help), out, {}, required);
 }
 
+void ArgParser::toggle(std::string name, std::string metavar, std::string help, std::string* out,
+                       std::string bare, Accepts accepts) {
+    add_option(std::move(name), std::move(metavar), std::move(help), out, {}, false);
+    args_.back().bare = std::move(bare);
+    args_.back().accepts = std::move(accepts);
+}
+
+void ArgParser::alias(std::string alias, std::string name, std::optional<std::string> value) {
+    aliases_.push_back(Alias{std::move(alias), std::move(name), std::move(value)});
+}
+
 void ArgParser::exclusive(std::vector<std::string> names, bool required) {
     groups_.push_back(Group{std::move(names), required});
 }
@@ -104,26 +154,46 @@ const ArgParser::Arg* ArgParser::lookup(std::string_view name) const noexcept {
     for (const Arg& a : args_) {
         if (a.name == name) return &a;
     }
+    if (const Alias* al = find_alias(name)) {
+        for (const Arg& a : args_) {
+            if (a.name == al->canonical) return &a;
+        }
+    }
     return nullptr;
 }
 
-ArgParser::Arg* ArgParser::find(std::string_view name) {
+ArgParser::Arg* ArgParser::find(std::string_view name) noexcept {
     for (Arg& a : args_) {
         if (a.name == name) return &a;
     }
-    std::vector<Arg*> matches;
-    for (Arg& a : args_) {
-        if (a.name.starts_with(name)) matches.push_back(&a);
+    return nullptr;
+}
+
+const ArgParser::Alias* ArgParser::find_alias(std::string_view name) const noexcept {
+    for (const Alias& a : aliases_) {
+        if (a.name == name) return &a;
     }
-    if (matches.size() > 1) {
-        std::string list;
-        for (const Arg* a : matches) {
-            if (!list.empty()) list += ", ";
-            list += a->name;
+    return nullptr;
+}
+
+std::string ArgParser::suggest(std::string_view token) const {
+    std::string best;
+    std::size_t best_dist = std::max<std::size_t>(2, token.size() / 3) + 1;
+    auto consider = [&](const std::string& name, bool visible) {
+        if (!visible) return;
+        const std::size_t d = edit_distance(token, name);
+        if (d < best_dist) {
+            best_dist = d;
+            best = name;
         }
-        throw ArgError("ambiguous option: " + std::string(name) + " could match " + list);
+    };
+    for (const Arg& a : args_) {
+        if (a.name.starts_with(token) && token.size() > 2) return a.name;
     }
-    return matches.empty() ? nullptr : matches[0];
+    for (const Arg& a : args_) consider(a.name, true);
+    for (const Alias& a : aliases_) consider(a.name, a.name.starts_with("--"));
+    for (const std::string_view builtin : {"--help", "--help-all"}) consider(std::string(builtin), true);
+    return best;
 }
 
 void ArgParser::store(Arg& arg, const std::string& value) {
@@ -161,6 +231,18 @@ void ArgParser::store(Arg& arg, const std::string& value) {
         arg.target);
 }
 
+void ArgParser::check_groups(const Arg& arg) const {
+    for (const Group& g : groups_) {
+        if (std::find(g.names.begin(), g.names.end(), arg.name) == g.names.end()) continue;
+        for (const std::string& other : g.names) {
+            const Arg* o = lookup(other);
+            if (other != arg.name && o && o->given) {
+                throw ArgError("argument " + arg.name + ": not allowed with argument " + other);
+            }
+        }
+    }
+}
+
 void ArgParser::parse_or_throw(int argc, char** argv) {
     std::vector<std::string> unrecognized;
     std::size_t next_pos = 0;
@@ -168,14 +250,17 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string token = argv[i];
-        if (!only_positionals && (token == "-h" || token == "--help")) {
-            throw HelpRequested{};
+        if (!only_positionals && (token == "-h" || token == "--help")) throw HelpRequested{};
+        if (!only_positionals && token == "--help-all") {
+            HelpRequested all;
+            all.all = true;
+            throw all;
         }
         if (!only_positionals && token == "--") {
             only_positionals = true;
             continue;
         }
-        if (only_positionals || !token.starts_with("--")) {
+        if (only_positionals || !is_option_token(token)) {
             if (next_pos < positionals_.size()) {
                 *positionals_[next_pos].out = token;
                 positionals_[next_pos].given = true;
@@ -187,43 +272,54 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
         }
 
         std::optional<std::string> inline_value;
-        if (const std::size_t eq = token.find('='); eq != std::string::npos) {
+        if (const std::size_t eq = token.find('='); token.starts_with("--") && eq != std::string::npos) {
             inline_value = token.substr(eq + 1);
             token.resize(eq);
         }
         Arg* arg = find(token);
+        std::optional<std::string> forced;
+        bool aliased = false;
+        if (!arg) {
+            if (const Alias* al = find_alias(token)) {
+                arg = find(al->canonical);
+                forced = al->value;
+                aliased = true;
+            }
+        }
         if (!arg) {
             unrecognized.push_back(argv[i]);
             continue;
         }
-        if (is_flag(*arg)) {
+        if (forced.has_value()) {
+            if (inline_value.has_value()) {
+                throw ArgError("argument " + token + ": ignored explicit argument '" + *inline_value + "'");
+            }
+            store(*arg, *forced);
+        } else if (is_flag(*arg)) {
             if (inline_value.has_value()) {
                 throw ArgError("argument " + arg->name + ": ignored explicit argument '" + *inline_value + "'");
             }
             *std::get<bool*>(arg->target) = true;
         } else if (inline_value.has_value()) {
             store(*arg, *inline_value);
+        } else if (arg->bare.has_value() && !aliased) {
+            if (i + 1 < argc && arg->accepts && arg->accepts(argv[i + 1])) {
+                store(*arg, argv[++i]);
+            } else {
+                store(*arg, *arg->bare);
+            }
         } else {
-            const bool missing_val =
-                i + 1 >= argc ||
-                (std::string_view(argv[i + 1]).starts_with("-") && std::string_view(argv[i + 1]).size() > 1 &&
-                 !std::isdigit(static_cast<unsigned char>(argv[i + 1][1])) && argv[i + 1][1] != '.');
-            if (missing_val) throw ArgError("argument " + arg->name + ": expected one argument");
+            const bool missing_val = i + 1 >= argc || is_option_token(argv[i + 1]);
+            if (missing_val) throw ArgError("argument " + token + ": expected one argument");
             store(*arg, argv[++i]);
         }
-
-        for (const Group& g : groups_) {
-            if (std::find(g.names.begin(), g.names.end(), arg->name) == g.names.end()) continue;
-            for (const std::string& other : g.names) {
-                const Arg* o = lookup(other);
-                if (other != arg->name && o && o->given) {
-                    throw ArgError("argument " + arg->name + ": not allowed with argument " + other);
-                }
-            }
-        }
+        check_groups(*arg);
         arg->given = true;
     }
+    finish(unrecognized);
+}
 
+void ArgParser::finish(const std::vector<std::string>& unrecognized) const {
     for (const Positional& p : positionals_) {
         if (p.required && !p.given) {
             throw ArgError("missing required positional argument: " + p.metavar);
@@ -251,21 +347,26 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
             throw ArgError("one of the arguments " + list + " is required");
         }
     }
-    if (!unrecognized.empty()) {
-        std::string list;
-        for (const std::string& u : unrecognized) {
-            if (!list.empty()) list += ' ';
-            list += u;
+    if (unrecognized.empty()) return;
+    std::string list;
+    std::string hint;
+    for (const std::string& u : unrecognized) {
+        if (!list.empty()) list += ' ';
+        list += u;
+        if (hint.empty() && is_option_token(u)) {
+            const std::string name = u.substr(0, u.find('='));
+            const std::string guess = suggest(name);
+            if (!guess.empty()) hint = " (did you mean " + guess + "?)";
         }
-        throw ArgError("unrecognized arguments: " + list);
     }
+    throw ArgError("unrecognized arguments: " + list + hint);
 }
 
 void ArgParser::parse(int argc, char** argv) {
     try {
         parse_or_throw(argc, argv);
-    } catch (const HelpRequested&) {
-        std::cout << help();
+    } catch (const HelpRequested& h) {
+        std::cout << help(h.all);
         std::exit(0);
     } catch (const ArgError& e) {
         std::cerr << usage() << prog_ << ": error: " << e.what() << "\n";
@@ -288,7 +389,7 @@ std::string ArgParser::usage() const {
     return out;
 }
 
-std::string ArgParser::help() const {
+std::string ArgParser::help(bool all) const {
     std::string out = usage() + "\n" + description_ + "\n";
     if (!positionals_.empty()) {
         out += "\npositional arguments:\n";
@@ -296,31 +397,47 @@ std::string ArgParser::help() const {
             out += format_help_row(p.metavar, p.help);
         }
     }
+    out += "\noptions:\n";
+    out += format_help_row("-h, --help", "show common options and exit");
+    out += format_help_row("--help-all", "show every option, including advanced ones");
+
+    std::size_t hidden = 0;
     std::size_t next_sec = 0;
-    const bool has_leading_sec = !sections_.empty() && sections_[0].first == 0;
-    if (!has_leading_sec) {
-        out += "\noptions:\n  -h, --help            show this help message and exit\n";
-    }
+    std::string pending_heading;
     for (std::size_t i = 0; i < args_.size(); ++i) {
         while (next_sec < sections_.size() && sections_[next_sec].first == i) {
-            out += "\n" + sections_[next_sec].second + ":\n";
-            if (next_sec == 0 && i == 0) {
-                out += "  -h, --help            show this help message and exit\n";
-            }
+            pending_heading = sections_[next_sec].second;
             ++next_sec;
         }
         const Arg& a = args_[i];
-        out += format_help_row(is_flag(a) ? a.name : a.name + " " + a.metavar, a.help);
+        if (a.advanced && !all) {
+            ++hidden;
+            continue;
+        }
+        if (!pending_heading.empty()) {
+            out += "\n" + pending_heading + ":\n";
+            pending_heading.clear();
+        }
+        const std::string left = is_flag(a) ? a.name
+                                 : a.bare.has_value() ? a.name + " [" + a.metavar + "]"
+                                                      : a.name + " " + a.metavar;
+        out += format_help_row(left, a.help);
+    }
+    if (hidden > 0) {
+        out += "\n" + std::to_string(hidden) + " advanced options hidden; run '" + prog_ +
+               " --help-all' to list them.\n";
     }
     return out;
+}
+
+std::filesystem::path default_kv_disk_dir() {
+    if (const std::string env_dir = os::env_var("SEPPIA_KV_DISK_DIR"); !env_dir.empty()) return env_dir;
+    return os::home_dir() / ".cache" / "seppia" / "kv";
 }
 
 void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.positional("MODEL", "model checkpoint directory (Safetensors) or .gguf file", &f.model, false);
     ap.section("engine options");
-    ap.option("--profile", "{" + join_names(gpu::k_preset_names) + "}",
-              "GPU serving profile (default: auto)", &f.profile,
-              enum_choices(gpu::k_preset_names));
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
               "                        dense={" + join_names(weights::k_dense_names) + "}\n"
@@ -329,39 +446,59 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
               &f.quant);
     ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
-    ap.option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
-    ap.option("--drafter", "{" + join_names(draft::k_kind_names) + "}", "speculative drafter kind",
-              &f.drafter, enum_choices(draft::k_kind_names));
+    std::vector<std::string> drafters = enum_choices(draft::k_kind_names);
+    drafters.insert(drafters.begin(), "auto");
+    ap.option("--drafter", "{auto," + join_names(draft::k_kind_names) + "}",
+              "speculative drafter (auto: profile default + DFlash2 discovery)", &f.drafter,
+              std::move(drafters));
     ap.flag("--spec", "shorthand for --drafter dspark", &f.spec);
     ap.exclusive({"--drafter", "--spec"}, false);
-    ap.option("--drafter-path", "PATH", "explicit drafter weights path", &f.drafter_path);
-    ap.option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
-              &f.draft_shortlist);
-    ap.option("--suffix-corpus", "PATH", "read-only mmap Tier-2 suffix corpus cache (.bin)",
+    ap.option("--drafter-path", "PATH", "drafter weights (default: <MODEL>/dflash2 or <MODEL>-DFlash2)",
+              &f.drafter_path);
+    ap.option("--suffix-corpus", "PATH", "Tier-2 suffix corpus from 'seppia suffix-build' (.bin)",
               &f.suffix_corpus);
-    ap.option("--min-confidence", "F", "minimum draft token probability threshold [0, 1]", &f.min_confidence);
-    ap.flag("--embed-host", "keep BF16 embedding table in pinned host memory", &f.embed_host);
-    ap.flag("--no-embed-host", "keep BF16 embedding table in VRAM", &f.no_embed_host);
-    ap.exclusive({"--embed-host", "--no-embed-host"}, false);
-    ap.flag("--vision", "enable vision tower", &f.vision);
-    ap.flag("--no-vision", "disable vision tower", &f.no_vision);
-    ap.exclusive({"--vision", "--no-vision"}, false);
-    ap.option("--vision-path", "PATH", "optional mmproj-*.gguf vision sidecar", &f.vision_path);
-    ap.option("--mmproj", "PATH", "alias for --vision-path", &f.mmproj_path);
-    ap.option("--ple-path", "PATH", "optional external PLE n-gram table checkpoint", &f.ple_path);
-    ap.option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
-    ap.option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides", &f.quant_override_dir);
-    ap.option("--ablate", "PATH", "ablation safetensors path", &f.ablate);
-    ap.option("--steer", "PATH", "steering vector safetensors path", &f.steer);
-    ap.option("--steer-scale", "F", "multiplier for steering alphas (default: 1.0)", &f.steer_scale);
+    ap.toggle("--vision", "auto|on|off|PATH", "vision tower; PATH selects an mmproj-*.gguf sidecar",
+              &f.vision, "on", [](std::string_view v) {
+                  if (one_of(v, {"auto", "on", "off"})) return true;
+                  std::error_code ec;
+                  return parse::ascii_lower(v).ends_with(".gguf") ||
+                         std::filesystem::is_regular_file(std::filesystem::path(v), ec);
+              });
+    ap.alias("--no-vision", "--vision", "off");
+    ap.alias("--vision-path", "--vision");
+    ap.alias("--mmproj", "--vision");
+    ap.toggle("--embed-host", "auto|on|off", "BF16 embedding table in pinned host RAM (bare: on)",
+              &f.embed_host, "on", [](std::string_view v) { return one_of(v, {"auto", "on", "off"}); });
+    ap.alias("--no-embed-host", "--embed-host", "off");
     ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
-    ap.option("--kv-disk-dir", "DIR", "NVMe disk KV parking directory", &f.kv_disk_dir);
-    ap.option("--kv-disk-budget", "SIZE", "NVMe disk KV parking budget", &f.kv_disk_budget);
-    ap.option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)", &f.min_park_tokens);
-    ap.option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
-    ap.flag("--no-qcache", "disable on-disk quantized dense weight cache", &f.no_qcache);
-    ap.flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
+    ap.option("--kv-disk", "off|auto|DIR",
+              "NVMe KV parking (auto: $SEPPIA_KV_DISK_DIR or ~/.cache/seppia/kv)", &f.kv_disk);
+    ap.alias("--kv-disk-dir", "--kv-disk");
+    ap.option("--kv-disk-budget", "SIZE", "NVMe KV parking budget (default: 16gb with --kv-disk)",
+              &f.kv_disk_budget);
     ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
+
+    ap.section("advanced engine options");
+    ap.advanced_option("--profile", "{" + join_names(gpu::k_preset_names) + "}",
+                       "GPU serving profile (default: auto)", &f.profile,
+                       enum_choices(gpu::k_preset_names));
+    ap.advanced_option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
+    ap.advanced_option("--min-confidence", "F", "minimum draft token probability threshold [0, 1]",
+                       &f.min_confidence);
+    ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
+                       &f.draft_shortlist);
+    ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
+    ap.advanced_option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
+    ap.advanced_option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides",
+                       &f.quant_override_dir);
+    ap.advanced_option("--ablate", "PATH", "ablation safetensors path", &f.ablate);
+    ap.advanced_option("--steer", "PATH", "steering vector safetensors path", &f.steer);
+    ap.advanced_option("--steer-scale", "F", "multiplier for steering alphas (default: 1.0)", &f.steer_scale);
+    ap.advanced_option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)",
+                       &f.min_park_tokens);
+    ap.advanced_option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
+    ap.advanced_flag("--no-qcache", "disable on-disk quantized dense weight cache", &f.no_qcache);
+    ap.advanced_flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
 }
 
 Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
@@ -404,7 +541,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     }
     if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
     if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;
-    if (ap.given("--drafter")) {
+    if (ap.given("--drafter") && f.drafter != "auto") {
         opt.overrides.drafter = parse::named("--drafter", f.drafter, draft::k_kind_names);
     } else if (f.spec) {
         opt.overrides.drafter = draft::Kind::dspark;
@@ -412,16 +549,28 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--drafter-path")) opt.drafter.weights_path = f.drafter_path;
     if (ap.given("--draft-shortlist")) opt.drafter.shortlist_path = f.draft_shortlist;
     if (ap.given("--suffix-corpus")) opt.drafter.suffix_corpus_path = f.suffix_corpus;
+    if (opt.drafter.suffix_corpus_path.has_value() && opt.overrides.drafter == draft::Kind::none) {
+        throw ArgError("--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
+                       "not --drafter none");
+    }
     if (ap.given("--min-confidence")) {
         opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
         opt.drafter.min_confidence_explicit = true;
     }
-    if (f.embed_host) opt.overrides.is_embed_host = true;
-    if (f.no_embed_host) opt.overrides.is_embed_host = false;
-    if (f.vision) opt.overrides.has_vision = true;
-    if (f.no_vision) opt.overrides.has_vision = false;
-    if (ap.given("--vision-path")) opt.vision_path = f.vision_path;
-    if (ap.given("--mmproj")) opt.vision_path = f.mmproj_path;
+    if (ap.given("--embed-host")) {
+        const std::string v = parse::ascii_lower(f.embed_host);
+        if (v == "on") opt.overrides.is_embed_host = true;
+        else if (v == "off") opt.overrides.is_embed_host = false;
+        else if (v == "auto") opt.overrides.is_embed_host.reset();
+        else parse::fail("--embed-host", f.embed_host, "expected auto, on, or off");
+    }
+    if (ap.given("--vision")) {
+        const std::string v = parse::ascii_lower(f.vision);
+        if (v == "on") opt.overrides.has_vision = true;
+        else if (v == "off") opt.overrides.has_vision = false;
+        else if (v == "auto") opt.overrides.has_vision.reset();
+        else opt.vision_path = f.vision;
+    }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
     if (ap.given("--layer-policy")) {
         auto saved_dir = opt.weight_overrides.quant_override_dir;
@@ -435,8 +584,19 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--steer")) opt.edit.steer_path = f.steer;
     if (ap.given("--steer-scale")) opt.edit.steer_scale = static_cast<float>(f.steer_scale);
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
-    if (ap.given("--kv-disk-dir")) opt.tier.disk_dir = f.kv_disk_dir;
+    if (ap.given("--kv-disk")) {
+        const std::string v = parse::ascii_lower(f.kv_disk);
+        if (v == "off") {
+            opt.tier.disk_dir.reset();
+            opt.tier.disk_budget_bytes.reset();
+        } else {
+            opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : std::filesystem::path(f.kv_disk);
+        }
+    }
     if (ap.given("--kv-disk-budget")) opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
+    if (opt.tier.disk_dir.has_value() && !opt.tier.disk_budget_bytes.has_value()) {
+        opt.tier.disk_budget_bytes = k_default_kv_disk_budget_bytes;
+    }
     if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
     if (f.no_cuda_graphs) opt.use_cuda_graphs = false;
     if (ap.given("--device")) opt.device_index = f.device;

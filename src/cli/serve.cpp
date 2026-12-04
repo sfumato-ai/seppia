@@ -118,17 +118,17 @@ int serve(int argc, char** argv) {
     ap.section("serve options");
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &host);
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &port);
-    ap.option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)", &max_queue);
-    ap.option("--max-model-len", "N", "override API context limit", &max_model_len);
+    ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)", &max_queue);
+    ap.advanced_option("--max-model-len", "N", "override API context limit", &max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
-    ap.flag("--no-banner", "suppress startup banner", &no_banner);
+    ap.advanced_flag("--no-banner", "suppress startup banner", &no_banner);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
     ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &top_p);
     ap.option("--top-k", "N", "default top_k (0 = off)", &top_k);
-    ap.option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)", &image_max_tokens);
-    ap.option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)", &max_images);
-    ap.option("--max-image-tokens", "N", "max total image tokens across all images in a request (default: 32768)", &max_image_tokens);
+    ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)", &image_max_tokens);
+    ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)", &max_images);
+    ap.advanced_option("--max-image-tokens", "N", "max total image tokens across all images in a request (default: 32768)", &max_image_tokens);
     ap.parse(argc, argv);
 
     if (image_max_tokens < 1 || image_max_tokens > image::k_max_tokens || max_images < 0 || max_image_tokens < 0) {

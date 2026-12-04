@@ -1,19 +1,25 @@
+#include "cli/history.h"
+#include "core/host/os.h"
 #include "models/common/suffix.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
 
 namespace draft = seppia::draft;
 namespace kd = seppia::kernels::draft;
+namespace history = seppia::cli::history;
 
 kd::TreeProposal make_linear_tree(int32_t anchor, const int32_t (&toks)[kd::k_gamma], int m) {
     kd::TreeProposal tp{};
@@ -341,6 +347,224 @@ void test_lookup_latency_budget() {
     SEPPIA_TEST_CHECK(hits >= 16000);
 }
 
+bool redacted(const std::string& input, const std::string& secret) {
+    std::size_t hits = 0;
+    const std::string out = history::scrub(input, &hits);
+    return hits > 0 && out.find(secret) == std::string::npos;
+}
+
+void test_history_scrub() {
+    const std::string tail = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    SEPPIA_TEST_CHECK(redacted("key sk-" + tail + " end", "sk-" + tail));
+    SEPPIA_TEST_CHECK(redacted("ANTHROPIC=sk-ant-api03-" + tail, tail));
+    SEPPIA_TEST_CHECK(redacted("hf_" + tail, tail));
+    SEPPIA_TEST_CHECK(redacted("ghp_" + tail, tail));
+    SEPPIA_TEST_CHECK(redacted("gho_" + tail, tail));
+    SEPPIA_TEST_CHECK(redacted("ghs_" + tail, tail));
+    SEPPIA_TEST_CHECK(redacted("github_pat_11ABCDEFG_" + tail, tail));
+    SEPPIA_TEST_CHECK(redacted("aws AKIAIOSFODNN7EXAMPLE.", "AKIAIOSFODNN7EXAMPLE"));
+    SEPPIA_TEST_CHECK(redacted("xoxb-1234567890-abcdefghij", "xoxb-1234567890"));
+    SEPPIA_TEST_CHECK(redacted("AIzaSyA-" + tail, tail));
+    const std::string jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N";
+    SEPPIA_TEST_CHECK(redacted("auth " + jwt + " ok", "eyJzdWIi"));
+    const std::string pem =
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\nabc\n-----END RSA PRIVATE KEY-----";
+    std::size_t pem_hits = 0;
+    SEPPIA_TEST_EQ(history::scrub("x\n" + pem + "\ny", &pem_hits), std::string("x\n[REDACTED]\ny"));
+    SEPPIA_TEST_EQ(pem_hits, std::size_t{1});
+    SEPPIA_TEST_EQ(history::scrub("Authorization: Bearer abcDEF123456.xyz"),
+                   std::string("Authorization: Bearer [REDACTED]"));
+    SEPPIA_TEST_EQ(history::scrub("api_key=abc123def456"), std::string("api_key=[REDACTED]"));
+    SEPPIA_TEST_EQ(history::scrub("apikey: zz9988yy77"), std::string("apikey: [REDACTED]"));
+    SEPPIA_TEST_EQ(history::scrub("password=hunter22"), std::string("password=[REDACTED]"));
+    SEPPIA_TEST_EQ(history::scrub("{\"secret\": \"s3cr3tvalue\"}"),
+                   std::string("{\"secret\": \"[REDACTED]\"}"));
+    SEPPIA_TEST_EQ(history::scrub("GH_TOKEN=a1b2c3d4e5f6"), std::string("GH_TOKEN=[REDACTED]"));
+    SEPPIA_TEST_EQ(history::scrub("img data:image/png;base64,iVBORw0KGgo= done"),
+                   std::string("img [BLOB] done"));
+    std::string hex;
+    for (int i = 0; i < 40; ++i) hex += "deadbeef0123"[i % 12];
+    for (int i = 0; i < 100; ++i) hex += "0123456789abcdef"[i % 16];
+    SEPPIA_TEST_EQ(history::scrub("sha " + hex + " ok"), std::string("sha [BLOB] ok"));
+
+    const std::string code =
+        "def task_runner(token: str, password: str) -> None:\n"
+        "    token = tok.next()\n"
+        "    max_tokens = 512\n"
+        "    secret = os.environ\n"
+        "    url = f\"Bearer {token}\"\n"
+        "    skip-list task-sk-short ghp_x AKIA123 eyJ.eyJ.x\n"
+        "    path = \"src/models/common/suffix.cpp\"\n"
+        "    print(\"password: Enter your password\")\n";
+    std::size_t hits = 0;
+    SEPPIA_TEST_EQ(history::scrub(code, &hits), code);
+    SEPPIA_TEST_EQ(hits, std::size_t{0});
+}
+
+void test_history_parsers() {
+    SEPPIA_TEST_EQ(history::parse_duration_ms("90d"), int64_t{90} * 86'400'000);
+    SEPPIA_TEST_EQ(history::parse_duration_ms("30d"), int64_t{30} * 86'400'000);
+    SEPPIA_TEST_EQ(history::parse_duration_ms("12h"), int64_t{12} * 3'600'000);
+    SEPPIA_TEST_EQ(history::parse_duration_ms("45m"), int64_t{45} * 60'000);
+    SEPPIA_TEST_EQ(history::parse_duration_ms("2w"), int64_t{14} * 86'400'000);
+    SEPPIA_TEST_THROWS(history::parse_duration_ms("90"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(history::parse_duration_ms("d"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(history::parse_duration_ms("-3d"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(history::parse_duration_ms("5y"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(history::parse_duration_ms("99999999999999999w"), std::invalid_argument);
+    SEPPIA_TEST_EQ(history::parse_count("16M"), int64_t{16'000'000});
+    SEPPIA_TEST_EQ(history::parse_count("500k"), int64_t{500'000});
+    SEPPIA_TEST_EQ(history::parse_count("1234"), int64_t{1234});
+    SEPPIA_TEST_THROWS(history::parse_count("lots"), std::invalid_argument);
+
+    SEPPIA_TEST_EQ(history::parse_iso8601_ms("1970-01-01T00:00:00Z").value_or(-1), int64_t{0});
+    SEPPIA_TEST_EQ(history::parse_iso8601_ms("2024-02-29T12:34:56.789Z").value_or(-1),
+                   int64_t{1709210096789});
+    SEPPIA_TEST_EQ(history::parse_iso8601_ms("2024-02-29T13:34:56.789+01:00").value_or(-1),
+                   int64_t{1709210096789});
+    SEPPIA_TEST_EQ(history::parse_iso8601_ms("2024-02-29T12:34:56.789123Z").value_or(-1),
+                   int64_t{1709210096789});
+    SEPPIA_TEST_CHECK(!history::parse_iso8601_ms("2024-13-01T00:00:00Z"));
+    SEPPIA_TEST_CHECK(!history::parse_iso8601_ms("yesterday"));
+    SEPPIA_TEST_CHECK(!history::parse_iso8601_ms("2024-02-29T12:34:56Zjunk"));
+}
+
+void test_history_claude_line() {
+    history::Filter filter;
+    filter.cutoff_ms = *history::parse_iso8601_ms("2025-01-01T00:00:00Z");
+    const std::string line =
+        R"({"type":"assistant","timestamp":"2025-06-01T10:00:00.000Z","message":{"role":"assistant","content":[)"
+        R"({"type":"thinking","thinking":"hmm deep thought"},)"
+        R"({"type":"text","text":"Let me look at the file."},)"
+        R"({"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la"}}]}})";
+    std::vector<history::Snippet> got = history::parse_claude_line(line, filter);
+    SEPPIA_TEST_EQ(got.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(got[0].text, std::string("Let me look at the file."));
+    SEPPIA_TEST_EQ(got[1].text, std::string(R"(Bash {"command":"ls -la"})"));
+    SEPPIA_TEST_EQ(got[1].tool, std::string("Bash"));
+    SEPPIA_TEST_EQ(got[0].time_ms, *history::parse_iso8601_ms("2025-06-01T10:00:00Z"));
+
+    filter.thinking = true;
+    SEPPIA_TEST_EQ(history::parse_claude_line(line, filter).size(), std::size_t{3});
+    filter.thinking = false;
+    filter.tools = false;
+    SEPPIA_TEST_EQ(history::parse_claude_line(line, filter).size(), std::size_t{1});
+    filter.tools = true;
+
+    const std::string tool_result =
+        R"({"type":"user","timestamp":"2025-06-01T10:00:01Z","message":{"role":"user","content":[)"
+        R"({"type":"tool_result","tool_use_id":"t1","content":"total 0 assistant"}]}})";
+    SEPPIA_TEST_CHECK(history::parse_claude_line(tool_result, filter).empty());
+    const std::string old =
+        R"({"type":"assistant","timestamp":"2024-06-01T10:00:00Z","message":{"content":[{"type":"text","text":"old"}]}})";
+    SEPPIA_TEST_CHECK(history::parse_claude_line(old, filter).empty());
+    SEPPIA_TEST_CHECK(history::parse_claude_line("{not json \"assistant\"", filter).empty());
+}
+
+void test_history_opencode_part() {
+    const history::Filter filter;
+    const std::optional<history::Snippet> text =
+        history::parse_opencode_part(R"({"type":"text","text":"Running the tests now."})", filter);
+    SEPPIA_TEST_CHECK(text.has_value());
+    SEPPIA_TEST_EQ(text->text, std::string("Running the tests now."));
+    const std::optional<history::Snippet> tool = history::parse_opencode_part(
+        R"({"type":"tool","tool":"bash","callID":"c1","state":{"status":"completed",)"
+        R"("input":{"command":"ctest"},"output":"SECRET_OUTPUT_BYTES"}})",
+        filter);
+    SEPPIA_TEST_CHECK(tool.has_value());
+    SEPPIA_TEST_EQ(tool->tool, std::string("bash"));
+    SEPPIA_TEST_EQ(tool->text, std::string(R"(bash {"command":"ctest"})"));
+    SEPPIA_TEST_CHECK(tool->text.find("SECRET_OUTPUT_BYTES") == std::string::npos);
+    SEPPIA_TEST_CHECK(!history::parse_opencode_part(R"({"type":"reasoning","text":"think"})", filter));
+    SEPPIA_TEST_CHECK(!history::parse_opencode_part(R"({"type":"step-start"})", filter));
+    history::Filter thinking;
+    thinking.thinking = true;
+    SEPPIA_TEST_CHECK(history::parse_opencode_part(R"({"type":"reasoning","text":"think"})", thinking));
+}
+
+void write_text(const std::filesystem::path& p, const std::string& text) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary) << text;
+}
+
+void test_history_opencode_storage() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() /
+                          ("seppia_history_" + seppia::os::hex_u64(seppia::os::process_id()));
+    fs::remove_all(root);
+    const fs::path storage = root / "storage";
+    write_text(storage / "message" / "ses_1" / "msg_a.json",
+               R"({"id":"msg_a","sessionID":"ses_1","role":"assistant","time":{"created":2000}})");
+    write_text(storage / "message" / "ses_1" / "msg_b.json",
+               R"({"id":"msg_b","sessionID":"ses_1","role":"user","time":{"created":3000}})");
+    write_text(storage / "message" / "ses_1" / "msg_c.json",
+               R"({"id":"msg_c","sessionID":"ses_1","role":"assistant","time":{"created":500}})");
+    write_text(storage / "part" / "msg_a" / "prt_1.json", R"({"type":"text","text":"first part"})");
+    write_text(storage / "part" / "msg_a" / "prt_2.json",
+               R"({"type":"tool","tool":"read","state":{"input":{"filePath":"a.cpp"},"output":"zz"}})");
+    write_text(storage / "part" / "msg_b" / "prt_3.json", R"({"type":"text","text":"user said"})");
+    write_text(storage / "part" / "msg_c" / "prt_4.json", R"({"type":"text","text":"too old"})");
+    history::Filter filter;
+    filter.cutoff_ms = 1000;
+    const std::vector<history::Snippet> got = history::read_opencode(root, filter);
+    SEPPIA_TEST_EQ(got.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(got[0].text, std::string("first part"));
+    SEPPIA_TEST_EQ(got[1].text, std::string(R"(read {"filePath":"a.cpp"})"));
+    SEPPIA_TEST_EQ(got[0].time_ms, int64_t{2000});
+    fs::remove_all(root);
+}
+
+void test_history_opencode_db() {
+    namespace fs = std::filesystem;
+    void* lib = seppia::os::open_library({"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib",
+                                          "/usr/lib/libsqlite3.dylib", "winsqlite3.dll", "sqlite3.dll"});
+    if (!lib || !history::sqlite_available()) {
+        std::printf("draft_suffix: libsqlite3 not loadable, skipping opencode db test\n");
+        return;
+    }
+    using open_fn = int (*)(const char*, void**, int, const char*);
+    using exec_fn = int (*)(void*, const char*, void*, void*, char**);
+    using close_fn = int (*)(void*);
+    const auto open = reinterpret_cast<open_fn>(seppia::os::library_symbol(lib, "sqlite3_open_v2"));
+    const auto exec = reinterpret_cast<exec_fn>(seppia::os::library_symbol(lib, "sqlite3_exec"));
+    const auto close = reinterpret_cast<close_fn>(seppia::os::library_symbol(lib, "sqlite3_close"));
+    SEPPIA_TEST_CHECK(open && exec && close);
+
+    const fs::path root = fs::temp_directory_path() /
+                          ("seppia_history_db_" + seppia::os::hex_u64(seppia::os::process_id()));
+    fs::remove_all(root);
+    fs::create_directories(root);
+    void* db = nullptr;
+    SEPPIA_TEST_EQ(open((root / "opencode.db").string().c_str(), &db, 6, nullptr), 0);
+    const char* sql =
+        "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);"
+        "CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+        "INSERT INTO message VALUES('m1','s','1000','{\"role\":\"user\"}');"
+        "INSERT INTO message VALUES('m2','s','2000','{\"role\":\"assistant\"}');"
+        "INSERT INTO message VALUES('m3','s','3000','{\"role\":\"assistant\"}');"
+        "INSERT INTO message VALUES('m0','s','10','{\"role\":\"assistant\"}');"
+        "INSERT INTO part VALUES('p1','m1','s',1000,'{\"type\":\"text\",\"text\":\"user words\"}');"
+        "INSERT INTO part VALUES('p2','m2','s',2000,'{\"type\":\"text\",\"text\":\"older answer\"}');"
+        "INSERT INTO part VALUES('p3','m3','s',3000,'{\"type\":\"text\",\"text\":\"newest answer\"}');"
+        "INSERT INTO part VALUES('p4','m3','s',3001,'{\"type\":\"tool\",\"tool\":\"edit\",\"state\":{\"input\":{\"x\":1},\"output\":\"big\"}}');"
+        "INSERT INTO part VALUES('p5','m0','s',10,'{\"type\":\"text\",\"text\":\"ancient\"}');";
+    SEPPIA_TEST_EQ(exec(db, sql, nullptr, nullptr, nullptr), 0);
+    close(db);
+
+    history::Filter filter;
+    filter.cutoff_ms = 100;
+    const std::optional<std::vector<history::Snippet>> got =
+        history::read_opencode_db(root / "opencode.db", filter);
+    SEPPIA_TEST_CHECK(got.has_value());
+    SEPPIA_TEST_EQ(got->size(), std::size_t{3});
+    SEPPIA_TEST_EQ((*got)[0].text, std::string("newest answer"));
+    SEPPIA_TEST_EQ((*got)[1].text, std::string(R"(edit {"x":1})"));
+    SEPPIA_TEST_EQ((*got)[2].text, std::string("older answer"));
+    SEPPIA_TEST_EQ((*got)[2].time_ms, int64_t{2000});
+    SEPPIA_TEST_EQ(history::read_opencode(root, filter).size(), std::size_t{3});
+    fs::remove_all(root);
+}
+
 }  // namespace
 
 int main() {
@@ -349,5 +573,11 @@ int main() {
         test_tier2_mmap_and_validation();
         test_tree_graft_topology();
         test_lookup_latency_budget();
+        test_history_scrub();
+        test_history_parsers();
+        test_history_claude_line();
+        test_history_opencode_part();
+        test_history_opencode_storage();
+        test_history_opencode_db();
     });
 }

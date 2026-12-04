@@ -97,6 +97,16 @@ struct GenerateStats {
     FinishReason finish = FinishReason::stop;
 };
 
+struct WarmStats {
+    int prefix_tokens = 0;
+    int reused_tokens = 0;
+    ReuseMode reuse = ReuseMode::none;
+    double prefill_s = 0.0;
+    bool parked = false;
+    tier::Fingerprint fingerprint{};
+    tier::Stats parking{};
+};
+
 struct LiveStats {
     std::string model_id;
     std::string gpu_name;
@@ -151,8 +161,20 @@ class Engine {
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
         CancelToken cancel = {}) = 0;
+
+    virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
+        const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, {});
+        WarmStats out;
+        out.prefix_tokens = g.prompt_tokens;
+        out.reused_tokens = g.reused_tokens;
+        out.reuse = g.reuse;
+        out.prefill_s = g.prefill_s;
+        out.parking = live_stats().parking;
+        return out;
+    }
 };
 
 std::unique_ptr<Engine> open_engine(const Options& options);
+std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path);
 
 }  // namespace seppia

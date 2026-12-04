@@ -1,9 +1,18 @@
 #include "cli/args.h"
+#include "cli/opencode.h"
+#include "cli/warm.h"
 #include "core/host/os.h"
 #include "engine/host/options.h"
+#include "text/chat.h"
+#include "text/tokenizer.h"
 #include "test_support.h"
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -296,11 +305,241 @@ void test_cli_quant_flags() {
     }
 }
 
+void test_arg_parser() {
+    auto make_args = [](std::initializer_list<const char*> args) {
+        return std::vector<std::string>(args.begin(), args.end());
+    };
+    auto run = [](std::vector<std::string> storage) {
+        std::vector<char*> argv;
+        for (std::string& s : storage) argv.push_back(s.data());
+        cli::ArgParser ap("seppia", "test");
+        cli::EngineFlags flags{};
+        cli::add_engine_flags(ap, flags);
+        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        return cli::build_engine_options(ap, flags);
+    };
+    auto parse = [&](std::initializer_list<const char*> args) { return run(make_args(args)); };
+    auto error_of = [&](std::initializer_list<const char*> args) -> std::string {
+        try {
+            (void)parse(args);
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+        return {};
+    };
+
+    {
+        cli::ArgParser ap("seppia", "test");
+        cli::EngineFlags flags{};
+        cli::add_engine_flags(ap, flags);
+        const std::string common = ap.help();
+        const std::string all = ap.help(true);
+        SEPPIA_TEST_CHECK(common.find("--kv-disk ") != std::string::npos);
+        SEPPIA_TEST_CHECK(common.find("--vision") != std::string::npos);
+        SEPPIA_TEST_CHECK(common.find("--steer-scale") == std::string::npos);
+        SEPPIA_TEST_CHECK(common.find("--no-cuda-graphs") == std::string::npos);
+        SEPPIA_TEST_CHECK(common.find("--help-all") != std::string::npos);
+        SEPPIA_TEST_CHECK(common.find("advanced options hidden") != std::string::npos);
+        SEPPIA_TEST_CHECK(common.find("--mmproj") == std::string::npos);
+        for (const char* name : {"--profile", "--prefill-chunk", "--min-confidence", "--draft-shortlist",
+                                 "--ple-path", "--layer-policy", "--quant-override-dir", "--ablate",
+                                 "--steer", "--steer-scale", "--min-park-tokens", "--qcache-dir",
+                                 "--no-qcache", "--no-cuda-graphs"}) {
+            SEPPIA_TEST_CHECK(common.find(std::string(name) + " ") == std::string::npos);
+            SEPPIA_TEST_CHECK(all.find(name) != std::string::npos);
+        }
+        SEPPIA_TEST_CHECK(all.find("advanced options hidden") == std::string::npos);
+
+        std::vector<std::string> storage = make_args({"seppia", "--help-all"});
+        std::vector<char*> argv;
+        for (std::string& s : storage) argv.push_back(s.data());
+        bool saw_all = false;
+        try {
+            ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        } catch (const cli::HelpRequested& h) {
+            saw_all = h.all;
+        }
+        SEPPIA_TEST_CHECK(saw_all);
+    }
+    {
+        const std::string typo = error_of({"seppia", "model", "--kv-disk-dri", "/tmp/kv"});
+        SEPPIA_TEST_CHECK(typo.find("did you mean --kv-disk-dir") != std::string::npos);
+        const std::string near = error_of({"seppia", "model", "--suffix-corpse", "/tmp/c.bin"});
+        SEPPIA_TEST_CHECK(near.find("did you mean --suffix-corpus") != std::string::npos);
+        SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "--suffix", "/tmp/c.bin"}), cli::ArgError);
+        SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "--drafter-p", "/tmp/d"}), cli::ArgError);
+        SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "-x"}), cli::ArgError);
+    }
+    {
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision"}).overrides.has_vision == true);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--vision", "off"}).overrides.has_vision == false);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-vision"}).overrides.has_vision == false);
+        SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--vision", "auto"}).overrides.has_vision.has_value());
+        const Options vp = parse({"seppia", "model", "--vision", "/m/mmproj-f16.gguf"});
+        SEPPIA_TEST_CHECK(vp.vision_path == std::filesystem::path("/m/mmproj-f16.gguf"));
+        const Options legacy = parse({"seppia", "model", "--vision-path", "/m/side"});
+        SEPPIA_TEST_CHECK(legacy.vision_path == std::filesystem::path("/m/side"));
+        const Options mm = parse({"seppia", "model", "--mmproj=/m/mmproj.gguf"});
+        SEPPIA_TEST_CHECK(mm.vision_path == std::filesystem::path("/m/mmproj.gguf"));
+        const Options bare_then_model = parse({"seppia", "--vision", "model"});
+        SEPPIA_TEST_CHECK(bare_then_model.overrides.has_vision == true);
+        SEPPIA_TEST_CHECK(bare_then_model.model_path == std::filesystem::path("model"));
+    }
+    {
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--embed-host"}).overrides.is_embed_host == true);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--embed-host", "off"}).overrides.is_embed_host == false);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--no-embed-host"}).overrides.is_embed_host == false);
+        SEPPIA_TEST_CHECK(parse({"seppia", "model", "--embed-host=on"}).overrides.is_embed_host == true);
+        SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--embed-host", "auto"}).overrides.is_embed_host.has_value());
+        SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "--embed-host=maybe"}), std::invalid_argument);
+    }
+    {
+        const Options legacy = parse({"seppia", "model", "--kv-disk-dir", "/tmp/kv"});
+        SEPPIA_TEST_CHECK(legacy.tier.disk_dir == std::filesystem::path("/tmp/kv"));
+        SEPPIA_TEST_CHECK(legacy.tier.disk_budget_bytes == cli::k_default_kv_disk_budget_bytes);
+        const Options sized = parse({"seppia", "model", "--kv-disk", "/tmp/kv", "--kv-disk-budget", "2gb"});
+        SEPPIA_TEST_CHECK(sized.tier.disk_budget_bytes == (std::size_t{2} << 30));
+        os::set_env("SEPPIA_KV_DISK_DIR", "/tmp/seppia-kv-env");
+        const Options autod = parse({"seppia", "model", "--kv-disk", "auto"});
+        SEPPIA_TEST_CHECK(autod.tier.disk_dir == std::filesystem::path("/tmp/seppia-kv-env"));
+        const Options off = parse({"seppia", "model", "--kv-disk", "off"});
+        SEPPIA_TEST_CHECK(!off.tier.disk_dir.has_value());
+        os::unset_env("SEPPIA_KV_DISK_DIR");
+        SEPPIA_TEST_CHECK(cli::default_kv_disk_dir().filename() == "kv");
+    }
+    {
+        SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--drafter", "auto"}).overrides.drafter.has_value());
+        const std::string trap = error_of({"seppia", "model", "--drafter", "none", "--suffix-corpus", "/tmp/c.bin"});
+        SEPPIA_TEST_CHECK(trap.find("--suffix-corpus needs a drafter") != std::string::npos);
+        const Options df = parse({"seppia", "model", "--drafter", "dflash2", "--suffix-corpus", "/tmp/c.bin"});
+        SEPPIA_TEST_CHECK(df.overrides.drafter == draft::Kind::dflash2);
+        SEPPIA_TEST_CHECK(df.drafter.suffix_corpus_path == std::filesystem::path("/tmp/c.bin"));
+    }
+    {
+        std::string out;
+        cli::ArgParser ap("seppia suffix-build", "test");
+        ap.option("--out", "PATH", "output", &out, {}, true);
+        ap.alias("-o", "--out");
+        std::vector<std::string> storage = make_args({"seppia", "-o", "/tmp/out.bin"});
+        std::vector<char*> argv;
+        for (std::string& s : storage) argv.push_back(s.data());
+        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        SEPPIA_TEST_CHECK(out == "/tmp/out.bin");
+        SEPPIA_TEST_CHECK(ap.given("--out"));
+    }
+}
+
+constexpr std::string_view k_split_pattern =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+text::ChatFormat make_byte_format() {
+    nlohmann::json vocab = nlohmann::json::object();
+    int32_t next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+        const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        const int32_t cp = visible ? b : next_cp++;
+        std::string utf8;
+        if (cp < 0x80) {
+            utf8.push_back(static_cast<char>(cp));
+        } else {
+            utf8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            utf8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        vocab[utf8] = b;
+    }
+    nlohmann::json added = nlohmann::json::array();
+    int32_t next_id = 256;
+    for (const std::string_view special :
+         {text::k_endoftext, text::k_message_user, text::k_message_model, text::k_message_system,
+          text::k_message_tool, text::k_content_text, text::k_content_image, text::k_end_sampling,
+          text::k_content_thinking, text::k_end_message, text::k_content_tool_error,
+          text::k_content_invoke_tool_json, text::k_content_invoke_tool_text}) {
+        added.push_back({{"id", next_id++}, {"content", std::string(special)}, {"single_word", false},
+                         {"lstrip", false}, {"rstrip", false}, {"normalized", false}, {"special", true}});
+    }
+    const nlohmann::json root = {
+        {"normalizer", nullptr},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           nlohmann::json::array({{{"type", "Split"},
+                                   {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                                   {"behavior", "Isolated"},
+                                   {"invert", false}},
+                                  {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}}})}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"added_tokens", added},
+        {"model",
+         {{"type", "BPE"}, {"ignore_merges", true}, {"byte_fallback", false}, {"dropout", nullptr},
+          {"vocab", vocab}, {"merges", nlohmann::json::array()}}},
+    };
+    return text::ChatFormat::from_parts(
+        text::Tokenizer::from_json(root.dump()),
+        "{%- if tools -%}[tools]{{ tools | tojson }}[/tools]{%- endif -%}"
+        "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}[/]{%- endfor -%}");
+}
+
+void test_warm_prefix() {
+    const text::ChatFormat fmt = make_byte_format();
+    using Json = cli::warm::Json;
+
+    const cli::warm::Plan build = cli::warm::preset("opencode");
+    const cli::warm::Plan plan = cli::warm::preset("opencode-plan");
+    SEPPIA_TEST_CHECK(build.tools.size() == 12);
+    SEPPIA_TEST_CHECK(plan.tools.size() == 10);
+    std::vector<std::string> names;
+    for (const Json& t : build.tools) names.push_back(t["function"]["name"].get<std::string>());
+    for (const char* want : {"bash", "read", "write", "edit", "glob", "grep", "list", "webfetch", "todowrite",
+                             "todoread", "question", "task"}) {
+        SEPPIA_TEST_CHECK(std::find(names.begin(), names.end(), want) != names.end());
+    }
+    SEPPIA_TEST_CHECK(build.messages[0]["content"].get<std::string>().starts_with("You are opencode"));
+
+    const std::vector<int32_t> ids = cli::warm::prefix(fmt, build);
+    const std::string warmed = fmt.decode(ids);
+    SEPPIA_TEST_CHECK(warmed.starts_with("[tools]"));
+    SEPPIA_TEST_CHECK(warmed.find(std::string(cli::opencode::system_prompt())) != std::string::npos);
+
+    const std::string system = build.messages[0]["content"].get<std::string>();
+    for (const Json& msgs : {
+             Json::array({Json{{"role", "system"}, {"content", system}}, Json{{"role", "user"}, {"content", "hi"}}}),
+             Json::array({Json{{"role", "system"}, {"content", system + "\nHere is some useful information"}},
+                          Json{{"role", "user"}, {"content", "fix the bug"}}}),
+         }) {
+        const std::vector<int32_t> turn1 = fmt.render(msgs, build.tools, text::ChatOptions{}).ids;
+        SEPPIA_TEST_CHECK(ids.size() < turn1.size());
+        SEPPIA_TEST_CHECK(std::equal(ids.begin(), ids.end(), turn1.begin()));
+    }
+    SEPPIA_TEST_CHECK(cli::warm::digest(ids) == cli::warm::digest(cli::warm::prefix(fmt, build)));
+    SEPPIA_TEST_CHECK(cli::warm::digest(ids) != cli::warm::digest(cli::warm::prefix(fmt, plan)));
+
+    SEPPIA_TEST_THROWS((void)cli::warm::prefix(fmt, cli::warm::preset("none")), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::warm::preset("cursor"), std::invalid_argument);
+
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "seppia_warm_messages.json";
+    {
+        std::ofstream out(file);
+        out << R"({"messages":[{"role":"system","content":"You are a careful agent."},)"
+               R"({"role":"user","content":"read main.cpp"},{"role":"assistant","content":"ok"}],)"
+               R"("tools":[{"type":"function","function":{"name":"read","parameters":{}}}]})";
+    }
+    const cli::warm::Plan custom = cli::warm::load(file);
+    std::filesystem::remove(file);
+    const std::vector<int32_t> custom_ids = cli::warm::prefix(fmt, custom);
+    const std::string custom_text = fmt.decode(custom_ids);
+    SEPPIA_TEST_CHECK(custom_text.find("[assistant]ok[/]") != std::string::npos);
+    SEPPIA_TEST_CHECK(custom_text.ends_with("[user]"));
+}
+
 int main() {
     return seppia::test::run("engine_options", [] {
         test_ctx_and_budget_parsers();
         test_env_parsing();
         test_validation_and_resolve();
         test_cli_quant_flags();
+        test_arg_parser();
+        test_warm_prefix();
     });
 }

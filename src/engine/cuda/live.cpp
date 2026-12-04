@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/math.h"
+#include "core/host/parse.h"
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
 #include "engine/host/options.h"
@@ -12,11 +13,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -109,12 +113,21 @@ class LiveEngine final : public Engine {
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
-        const bool has_dflash2_path =
-            resolved.options.drafter.weights_path.has_value() &&
-            dflash2::is_dflash2_checkpoint(*resolved.options.drafter.weights_path);
+        draft::Settings draft_settings = resolved.options.drafter;
+        const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
+        const bool wants_dflash2 =
+            !requested || *requested == draft::Kind::dflash2 || *requested == draft::Kind::hybrid;
+        if (!draft_settings.weights_path.has_value() && wants_dflash2) {
+            draft_settings.weights_path = find_dflash2(resolved.options.model_path);
+        }
+        const bool has_dflash2_path = draft_settings.weights_path.has_value() &&
+                                      dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
         const bool has_native_mtp = runtime_->has_native_mtp();
         draft::Kind drafter_kind = resolved.profile.drafter;
-        if (runtime_->family_name() != "inkling2" && !resolved.options.overrides.drafter) {
+        if (!requested && has_dflash2_path && drafter_kind != draft::Kind::none) {
+            drafter_kind = draft::Kind::dflash2;
+        }
+        if (runtime_->family_name() != "inkling2" && !requested) {
             if (has_dflash2_path) {
                 drafter_kind = draft::Kind::dflash2;
             } else if (has_native_mtp) {
@@ -125,12 +138,16 @@ class LiveEngine final : public Engine {
                 drafter_kind = draft::Kind::none;
             }
         }
+        if (draft_settings.suffix_corpus_path.has_value() &&
+            (drafter_kind == draft::Kind::dflash2 || drafter_kind == draft::Kind::dspark ||
+             drafter_kind == draft::Kind::mtp)) {
+            drafter_kind = draft::Kind::hybrid;
+        }
         if (shared_weights.embed.data == nullptr &&
             (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::dflash2 ||
              drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::hybrid)) {
             drafter_kind = draft::Kind::none;
         }
-        draft::Settings draft_settings = resolved.options.drafter;
         if (resolved.options.overrides.draft.has_value()) {
             draft_settings.weight_format = *resolved.options.overrides.draft;
         } else if (drafter_kind == draft::Kind::dflash2 ||
@@ -176,6 +193,7 @@ class LiveEngine final : public Engine {
         fp.drafter_hash = drafter_ ? drafter_->fingerprint_hash() : 0;
         fp.kv_format = kv_format_;
         fp.layout_version = 1;
+        fingerprint_ = fp;
 
         std::size_t drafter_ckpt_bytes = 0;
         if (drafter_) {
@@ -355,6 +373,37 @@ class LiveEngine final : public Engine {
         }
     }
 
+    WarmStats warm_prefix(std::span<const int32_t> prefix) override {
+        if (prefix.empty()) throw std::invalid_argument("LiveEngine::warm_prefix: prefix is empty");
+        if (static_cast<int>(prefix.size()) >= runtime_->max_ctx_tokens()) {
+            throw std::invalid_argument("LiveEngine::warm_prefix: prefix of " + std::to_string(prefix.size()) +
+                                        " tokens does not fit max_ctx " +
+                                        std::to_string(runtime_->max_ctx_tokens()));
+        }
+        if (store_ == nullptr) {
+            throw std::runtime_error("LiveEngine::warm_prefix: KV parking is disabled (pass --kv-disk)");
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            const Session::PrefillOutcome pre = session_->prepare_and_prefill(Prompt{prefix, {}}, {});
+            cuda::sync_download(runtime_->stream());
+            WarmStats out;
+            out.prefix_tokens = static_cast<int>(prefix.size());
+            out.reused_tokens = pre.reused_tokens;
+            out.reuse = pre.reuse;
+            out.prefill_s = seconds_since(t0);
+            out.parked = session_->park_checkpoint();
+            out.fingerprint = fingerprint_;
+            out.parking = store_->stats();
+            refresh_vram_cache();
+            return out;
+        } catch (...) {
+            session_->forget_state();
+            refresh_vram_cache();
+            throw;
+        }
+    }
+
   private:
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
@@ -388,6 +437,7 @@ class LiveEngine final : public Engine {
 
     std::string model_id_;
     kv::Format kv_format_ = kv::Format::int8;
+    tier::Fingerprint fingerprint_{};
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
@@ -398,6 +448,31 @@ class LiveEngine final : public Engine {
 };
 
 }  // namespace
+
+std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
+    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
+    if (dir.filename().empty()) dir = dir.parent_path();
+    const std::string stem = parse::ascii_lower(dir.filename().string());
+    const std::array<std::pair<fs::path, std::string>, 4> wanted{{
+        {dir, "dflash2"},
+        {dir.parent_path(), stem + "-dflash2"},
+        {dir.parent_path(), stem + "_dflash2"},
+        {dir.parent_path(), "dflash2"},
+    }};
+    for (const auto& [root, name] : wanted) {
+        if (root.empty()) continue;
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_directory(ec)) continue;
+            if (parse::ascii_lower(it->path().filename().string()) != name) continue;
+            if (dflash2::is_dflash2_checkpoint(it->path())) return it->path();
+        }
+        ec.clear();
+    }
+    return std::nullopt;
+}
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
     return std::make_unique<LiveEngine>(options);
