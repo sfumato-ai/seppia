@@ -1366,35 +1366,6 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
     return ok;
 }
 
-template <class Fn>
-double graph_avg_us(Stream stream, int iters, Fn&& fn) {
-    for (int i = 0; i < iters; ++i) fn(i);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t exec = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    for (int i = 0; i < iters; ++i) fn(i);
-    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-    CUDA_CHECK(cudaGraphLaunch(exec, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    cudaEvent_t ev0 = nullptr;
-    cudaEvent_t ev1 = nullptr;
-    CUDA_CHECK(cudaEventCreate(&ev0));
-    CUDA_CHECK(cudaEventCreate(&ev1));
-    CUDA_CHECK(cudaEventRecord(ev0, stream));
-    CUDA_CHECK(cudaGraphLaunch(exec, stream));
-    CUDA_CHECK(cudaEventRecord(ev1, stream));
-    CUDA_CHECK(cudaEventSynchronize(ev1));
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-    CUDA_CHECK(cudaEventDestroy(ev0));
-    CUDA_CHECK(cudaEventDestroy(ev1));
-    CUDA_CHECK(cudaGraphExecDestroy(exec));
-    CUDA_CHECK(cudaGraphDestroy(graph));
-    return static_cast<double>(ms) * 1000.0 / static_cast<double>(iters);
-}
-
 struct BenchPool {
     std::size_t data_bytes = 0;
     std::size_t scale_bytes = 0;

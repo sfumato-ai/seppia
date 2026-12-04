@@ -1564,7 +1564,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const bool sparse_qsa = (state_->cur_pos + m) > idx_budget && (idx_budget / idx_ratio) > 0;
 
     if (use_graph) {
-        const GraphKey key{m, 0, record_snapshots, sparse_qsa};
+        const GraphKey key{m, record_snapshots, sparse_qsa};
         const auto r = model::capture_or_replay(graphs_, key, stream_.get(), [&] {
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());

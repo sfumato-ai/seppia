@@ -140,7 +140,6 @@ struct Weights {
 
 struct GraphKey {
     int m = 1;
-    int part = 0;
     bool snapshots = false;
     bool sparse_qsa = false;
     bool operator==(const GraphKey&) const noexcept = default;

@@ -538,6 +538,29 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
     }
 }
 
+__device__ __forceinline__ void radix_select_bin(const uint32_t* hist, uint32_t* meta,
+                                                 int max_bin, uint32_t prefix, uint32_t mask,
+                                                 int shift, uint32_t bmask, int tid) {
+    if (tid == 0) {
+        uint32_t rem = meta[2];
+        uint32_t acc = 0u;
+        uint32_t chosen = 0u;
+        for (int bin = max_bin; bin >= 0; --bin) {
+            const uint32_t c = hist[bin];
+            if (acc + c >= rem) {
+                chosen = static_cast<uint32_t>(bin);
+                rem -= acc;
+                break;
+            }
+            acc += c;
+        }
+        meta[0] = prefix | (chosen << shift);
+        meta[1] = mask | (bmask << shift);
+        meta[2] = rem;
+    }
+    __syncthreads();
+}
+
 __device__ __forceinline__ void bitonic_sort_desc(uint64_t* items, int pad_k, int tid) {
     for (int size = 2; size <= pad_k; size <<= 1) {
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
@@ -585,24 +608,7 @@ __device__ __forceinline__ void radix_select_row_exact(const float* __restrict__
         }
         __syncthreads();
 
-        if (tid == 0) {
-            uint32_t rem = meta[2];
-            uint32_t acc = 0u;
-            uint32_t chosen = 0u;
-            for (int bin = 255; bin >= 0; --bin) {
-                const uint32_t c = hist[bin];
-                if (acc + c >= rem) {
-                    chosen = static_cast<uint32_t>(bin);
-                    rem -= acc;
-                    break;
-                }
-                acc += c;
-            }
-            meta[0] = prefix | (chosen << shift);
-            meta[1] = mask | (0xFFu << shift);
-            meta[2] = rem;
-        }
-        __syncthreads();
+        radix_select_bin(hist, meta, 255, prefix, mask, shift, 0xFFu, tid);
     }
 
     const uint32_t thresh = meta[0];
@@ -644,6 +650,107 @@ __device__ __forceinline__ void radix_select_row_exact(const float* __restrict__
         }
         eq_done += chunk_total;
         __syncthreads();
+    }
+
+    for (int i = k + tid; i < pad_k; i += k_topk_nt) top_items[i] = 0ULL;
+    __syncthreads();
+
+    bitonic_sort_desc(top_items, pad_k, tid);
+    for (int i = tid; i < top_blocks; i += k_topk_nt) {
+        out_row[i] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(top_items[i]));
+    }
+}
+
+__device__ __forceinline__ void select_from_cand_eq(
+    const uint64_t* cand_eq, uint32_t tb, uint32_t n_gt, uint32_t n_eq, int k, int pad_k,
+    int top_blocks, uint32_t* hist, uint64_t* top_items, uint32_t* meta,
+    int32_t* __restrict__ out_row, int tid) {
+    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
+    if (n_eq <= need) {
+        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
+            top_items[n_gt + i] = cand_eq[i];
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            meta[0] = tb << 20;
+            meta[1] = 0xFFF00000u;
+            meta[2] = need;
+            meta[3] = n_gt;
+        }
+        __syncthreads();
+
+        constexpr int k_shifts[3] = {12, 4, 0};
+        constexpr uint32_t k_masks[3] = {0xFFu, 0xFFu, 0x0Fu};
+        constexpr int k_max_bins[3] = {255, 255, 15};
+
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = k_shifts[pass];
+            const uint32_t bmask = k_masks[pass];
+            hist[tid] = 0u;
+            __syncthreads();
+
+            const uint32_t prefix = meta[0];
+            const uint32_t mask = meta[1];
+            for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
+                const uint32_t key = static_cast<uint32_t>(cand_eq[i] >> 32);
+                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & bmask], 1u);
+            }
+            __syncthreads();
+
+            radix_select_bin(hist, meta, k_max_bins[pass], prefix, mask, shift, bmask, tid);
+        }
+
+        const uint32_t thresh_key = meta[0];
+        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
+            const uint64_t item = cand_eq[i];
+            if (static_cast<uint32_t>(item >> 32) > thresh_key) {
+                const uint32_t slot = atomicAdd(&meta[3], 1u);
+                if (slot < static_cast<uint32_t>(k)) top_items[slot] = item;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t filled = meta[3];
+        if (filled < static_cast<uint32_t>(k)) {
+            const uint32_t rem_tie = static_cast<uint32_t>(k) - filled;
+            if (tid == 0) {
+                meta[0] = 0u;
+                meta[1] = 0u;
+                meta[2] = rem_tie;
+            }
+            __syncthreads();
+
+            for (int pass = 3; pass >= 0; --pass) {
+                const int shift = pass * 8;
+                hist[tid] = 0u;
+                __syncthreads();
+
+                const uint32_t prefix = meta[0];
+                const uint32_t mask = meta[1];
+                for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
+                    const uint64_t item = cand_eq[i];
+                    if (static_cast<uint32_t>(item >> 32) == thresh_key) {
+                        const uint32_t lo = static_cast<uint32_t>(item);
+                        if ((lo & mask) == prefix) atomicAdd(&hist[(lo >> shift) & 0xFFu], 1u);
+                    }
+                }
+                __syncthreads();
+
+                radix_select_bin(hist, meta, 255, prefix, mask, shift, 0xFFu, tid);
+            }
+
+            const uint32_t thresh_lo = meta[0];
+            for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
+                const uint64_t item = cand_eq[i];
+                if (static_cast<uint32_t>(item >> 32) == thresh_key &&
+                    static_cast<uint32_t>(item) >= thresh_lo) {
+                    const uint32_t slot = atomicAdd(&meta[3], 1u);
+                    if (slot < static_cast<uint32_t>(k)) top_items[slot] = item;
+                }
+            }
+            __syncthreads();
+        }
     }
 
     for (int i = k + tid; i < pad_k; i += k_topk_nt) top_items[i] = 0ULL;
@@ -783,138 +890,8 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     }
     __syncthreads();
 
-    const uint32_t n_gt = meta[3];
-    const uint32_t n_eq = meta[4];
-    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
-
-    if (n_eq <= need) {
-        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-            top_items[n_gt + i] = cand_eq[i];
-        }
-        __syncthreads();
-    } else {
-        if (tid == 0) {
-            meta[0] = tb << 20;
-            meta[1] = 0xFFF00000u;
-            meta[2] = need;
-            meta[3] = n_gt;
-        }
-        __syncthreads();
-
-        constexpr int k_shifts[3] = {12, 4, 0};
-        constexpr uint32_t k_masks[3] = {0xFFu, 0xFFu, 0x0Fu};
-        constexpr int k_max_bins[3] = {255, 255, 15};
-
-        for (int pass = 0; pass < 3; ++pass) {
-            const int shift = k_shifts[pass];
-            const uint32_t bmask = k_masks[pass];
-            hist[tid] = 0u;
-            __syncthreads();
-
-            const uint32_t prefix = meta[0];
-            const uint32_t mask = meta[1];
-            for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-                const uint32_t key = static_cast<uint32_t>(cand_eq[i] >> 32);
-                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & bmask], 1u);
-            }
-            __syncthreads();
-
-            if (tid == 0) {
-                uint32_t rem = meta[2];
-                uint32_t acc = 0u;
-                uint32_t chosen = 0u;
-                for (int bin = k_max_bins[pass]; bin >= 0; --bin) {
-                    const uint32_t c = hist[bin];
-                    if (acc + c >= rem) {
-                        chosen = static_cast<uint32_t>(bin);
-                        rem -= acc;
-                        break;
-                    }
-                    acc += c;
-                }
-                meta[0] = prefix | (chosen << shift);
-                meta[1] = mask | (bmask << shift);
-                meta[2] = rem;
-            }
-            __syncthreads();
-        }
-
-        const uint32_t thresh_key = meta[0];
-        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-            const uint64_t item = cand_eq[i];
-            if (static_cast<uint32_t>(item >> 32) > thresh_key) {
-                const uint32_t slot = atomicAdd(&meta[3], 1u);
-                if (slot < static_cast<uint32_t>(k)) top_items[slot] = item;
-            }
-        }
-        __syncthreads();
-
-        const uint32_t filled = meta[3];
-        if (filled < static_cast<uint32_t>(k)) {
-            const uint32_t rem_tie = static_cast<uint32_t>(k) - filled;
-            if (tid == 0) {
-                meta[0] = 0u;
-                meta[1] = 0u;
-                meta[2] = rem_tie;
-            }
-            __syncthreads();
-
-            for (int pass = 3; pass >= 0; --pass) {
-                const int shift = pass * 8;
-                hist[tid] = 0u;
-                __syncthreads();
-
-                const uint32_t prefix = meta[0];
-                const uint32_t mask = meta[1];
-                for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-                    const uint64_t item = cand_eq[i];
-                    if (static_cast<uint32_t>(item >> 32) == thresh_key) {
-                        const uint32_t lo = static_cast<uint32_t>(item);
-                        if ((lo & mask) == prefix) atomicAdd(&hist[(lo >> shift) & 0xFFu], 1u);
-                    }
-                }
-                __syncthreads();
-
-                if (tid == 0) {
-                    uint32_t rem = meta[2];
-                    uint32_t acc = 0u;
-                    uint32_t chosen = 0u;
-                    for (int bin = 255; bin >= 0; --bin) {
-                        const uint32_t c = hist[bin];
-                        if (acc + c >= rem) {
-                            chosen = static_cast<uint32_t>(bin);
-                            rem -= acc;
-                            break;
-                        }
-                        acc += c;
-                    }
-                    meta[0] = prefix | (chosen << shift);
-                    meta[1] = mask | (0xFFu << shift);
-                    meta[2] = rem;
-                }
-                __syncthreads();
-            }
-
-            const uint32_t thresh_lo = meta[0];
-            for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-                const uint64_t item = cand_eq[i];
-                if (static_cast<uint32_t>(item >> 32) == thresh_key &&
-                    static_cast<uint32_t>(item) >= thresh_lo) {
-                    const uint32_t slot = atomicAdd(&meta[3], 1u);
-                    if (slot < static_cast<uint32_t>(k)) top_items[slot] = item;
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    for (int i = k + tid; i < pad_k; i += k_topk_nt) top_items[i] = 0ULL;
-    __syncthreads();
-
-    bitonic_sort_desc(top_items, pad_k, tid);
-    for (int i = tid; i < top_blocks; i += k_topk_nt) {
-        out_row[i] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(top_items[i]));
-    }
+    select_from_cand_eq(cand_eq, tb, meta[3], meta[4], k, pad_k, top_blocks, hist, top_items, meta,
+                        out_row, tid);
 }
 
 __global__ void __launch_bounds__(k_topk_nt)
@@ -1165,140 +1142,11 @@ qsa_topk_finalize_kernel(const float* __restrict__ scores, int compress_ratio, i
     const auto* const cand_eq = reinterpret_cast<const uint64_t*>(row_aux + k_topk_aux_eq_off);
     const uint32_t n_gt = g_meta[3];
     const uint32_t n_eq = g_meta[4];
-
     for (uint32_t i = static_cast<uint32_t>(tid); i < n_gt; i += k_topk_nt) {
         top_items[i] = cand_gt[i];
     }
-    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
-
-    if (n_eq <= need) {
-        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-            top_items[n_gt + i] = cand_eq[i];
-        }
-        __syncthreads();
-    } else {
-        if (tid == 0) {
-            meta[0] = g_meta[0] << 20;
-            meta[1] = 0xFFF00000u;
-            meta[2] = need;
-            meta[3] = n_gt;
-        }
-        __syncthreads();
-
-        constexpr int k_shifts[3] = {12, 4, 0};
-        constexpr uint32_t k_masks[3] = {0xFFu, 0xFFu, 0x0Fu};
-        constexpr int k_max_bins[3] = {255, 255, 15};
-
-        for (int pass = 0; pass < 3; ++pass) {
-            const int shift = k_shifts[pass];
-            const uint32_t bmask = k_masks[pass];
-            hist[tid] = 0u;
-            __syncthreads();
-
-            const uint32_t prefix = meta[0];
-            const uint32_t mask = meta[1];
-            for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-                const uint32_t key = static_cast<uint32_t>(cand_eq[i] >> 32);
-                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & bmask], 1u);
-            }
-            __syncthreads();
-
-            if (tid == 0) {
-                uint32_t rem = meta[2];
-                uint32_t acc = 0u;
-                uint32_t chosen = 0u;
-                for (int bin = k_max_bins[pass]; bin >= 0; --bin) {
-                    const uint32_t c = hist[bin];
-                    if (acc + c >= rem) {
-                        chosen = static_cast<uint32_t>(bin);
-                        rem -= acc;
-                        break;
-                    }
-                    acc += c;
-                }
-                meta[0] = prefix | (chosen << shift);
-                meta[1] = mask | (bmask << shift);
-                meta[2] = rem;
-            }
-            __syncthreads();
-        }
-
-        const uint32_t thresh_key = meta[0];
-        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-            const uint64_t item = cand_eq[i];
-            if (static_cast<uint32_t>(item >> 32) > thresh_key) {
-                const uint32_t slot = atomicAdd(&meta[3], 1u);
-                if (slot < static_cast<uint32_t>(k)) top_items[slot] = item;
-            }
-        }
-        __syncthreads();
-
-        const uint32_t filled = meta[3];
-        if (filled < static_cast<uint32_t>(k)) {
-            const uint32_t rem_tie = static_cast<uint32_t>(k) - filled;
-            if (tid == 0) {
-                meta[0] = 0u;
-                meta[1] = 0u;
-                meta[2] = rem_tie;
-            }
-            __syncthreads();
-
-            for (int pass = 3; pass >= 0; --pass) {
-                const int shift = pass * 8;
-                hist[tid] = 0u;
-                __syncthreads();
-
-                const uint32_t prefix = meta[0];
-                const uint32_t mask = meta[1];
-                for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-                    const uint64_t item = cand_eq[i];
-                    if (static_cast<uint32_t>(item >> 32) == thresh_key) {
-                        const uint32_t lo = static_cast<uint32_t>(item);
-                        if ((lo & mask) == prefix) atomicAdd(&hist[(lo >> shift) & 0xFFu], 1u);
-                    }
-                }
-                __syncthreads();
-
-                if (tid == 0) {
-                    uint32_t rem = meta[2];
-                    uint32_t acc = 0u;
-                    uint32_t chosen = 0u;
-                    for (int bin = 255; bin >= 0; --bin) {
-                        const uint32_t c = hist[bin];
-                        if (acc + c >= rem) {
-                            chosen = static_cast<uint32_t>(bin);
-                            rem -= acc;
-                            break;
-                        }
-                        acc += c;
-                    }
-                    meta[0] = prefix | (chosen << shift);
-                    meta[1] = mask | (0xFFu << shift);
-                    meta[2] = rem;
-                }
-                __syncthreads();
-            }
-
-            const uint32_t thresh_lo = meta[0];
-            for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_topk_nt) {
-                const uint64_t item = cand_eq[i];
-                if (static_cast<uint32_t>(item >> 32) == thresh_key &&
-                    static_cast<uint32_t>(item) >= thresh_lo) {
-                    const uint32_t slot = atomicAdd(&meta[3], 1u);
-                    if (slot < static_cast<uint32_t>(k)) top_items[slot] = item;
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    for (int i = k + tid; i < pad_k; i += k_topk_nt) top_items[i] = 0ULL;
-    __syncthreads();
-
-    bitonic_sort_desc(top_items, pad_k, tid);
-    for (int i = tid; i < top_blocks; i += k_topk_nt) {
-        out_row[i] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(top_items[i]));
-    }
+    select_from_cand_eq(cand_eq, g_meta[0], n_gt, n_eq, k, pad_k, top_blocks, hist, top_items, meta,
+                        out_row, tid);
 }
 
 }  // namespace

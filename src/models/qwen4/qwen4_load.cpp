@@ -577,7 +577,6 @@ moe_host::Plan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf
     const int hidden = model.hidden;
 
     std::vector<std::size_t> layer_expert_bytes(static_cast<std::size_t>(num_layers), 0);
-    std::size_t total_expert_bytes = 0;
     for (int il = 0; il < num_layers; ++il) {
         std::size_t b = 0;
         if (is_gguf) {
@@ -602,7 +601,6 @@ moe_host::Plan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf
             }
         }
         layer_expert_bytes[static_cast<std::size_t>(il)] = b;
-        total_expert_bytes += b;
     }
 
     const std::string mtp_gguf_pfx = "blk." + std::to_string(num_layers) + ".";
@@ -641,7 +639,6 @@ moe_host::Plan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf
         non_expert_bytes + k_runtime_base_reserve_bytes +
         (cfg.enable_spec ? k_drafter_reserve_bytes : std::size_t{0}) + kv_est;
 
-    (void)total_expert_bytes;
     return moe_host::plan(layer_expert_bytes, resident_est, cfg.vram_budget_bytes,
                           cfg.moe_host_bytes);
 }
@@ -800,7 +797,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     w->moe_host_layers = moe_plan.host_layers;
     w->moe_host_bytes = moe_plan.host_bytes;
     if (moe_plan.host_layers > 0) {
-        w->moe_mapped.reserve(static_cast<std::size_t>(moe_plan.host_layers) * 2);
+        w->moe_mapped.reserve(static_cast<std::size_t>(moe_plan.host_layers) * 4);
         std::fprintf(stderr,
                      "seppia[qwen4]: moe-host %d/%d layers (%.2f GiB) in pinned host RAM\n",
                      moe_plan.host_layers, model.num_layers,

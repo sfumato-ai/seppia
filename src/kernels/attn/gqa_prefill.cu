@@ -1315,16 +1315,16 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
             args.pos0 >= args.budget_tokens && args.tokens >= 8) {
             void* sp_scratch = nullptr;
             std::size_t sp_bytes = 0;
-            if (args.scratch != nullptr && args.scratch_bytes >= k_unpack_sparse_cap_bytes) {
-                sp_scratch = args.scratch;
-                sp_bytes = args.scratch_bytes;
-            } else if ((sp_scratch = seal_unpack_scratch(k_unpack_sparse_cap_bytes)) != nullptr) {
-                sp_bytes = k_unpack_sparse_cap_bytes;
-            } else if (args.scratch != nullptr && args.scratch_bytes >= k_unpack_default_cap_bytes) {
-                sp_scratch = args.scratch;
-                sp_bytes = args.scratch_bytes;
-            } else if ((sp_scratch = seal_unpack_scratch(k_unpack_default_cap_bytes)) != nullptr) {
-                sp_bytes = k_unpack_default_cap_bytes;
+            for (const std::size_t cap : {k_unpack_sparse_cap_bytes, k_unpack_default_cap_bytes}) {
+                if (args.scratch != nullptr && args.scratch_bytes >= cap) {
+                    sp_scratch = args.scratch;
+                    sp_bytes = args.scratch_bytes;
+                    break;
+                }
+                if ((sp_scratch = seal_unpack_scratch(cap)) != nullptr) {
+                    sp_bytes = cap;
+                    break;
+                }
             }
             if (sp_scratch != nullptr) {
                 bool ran = false;

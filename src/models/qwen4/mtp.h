@@ -146,6 +146,7 @@ class MtpDrafter final : public draft::Drafter {
                          const __nv_bfloat16* host_emb_dev, nn::Tensor<const __nv_bfloat16> hc_in,
                          const int64_t* pos_dev, int draft_vocab, bool stochastic,
                          float temperature, kernels::head::SamplerRng& rng) const;
+    int run_adaptive_tail(int steps, int draft_vocab, Stream stream);
     int32_t run_d1_step(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_cell0,
                         int chain_cell0, int steps, nn::Tensor<const __nv_bfloat16> first_hc_in,
                         const __nv_bfloat16* kv_hc_rows, MtpGraphMode mode, const void* taps_key,
@@ -161,6 +162,7 @@ class MtpDrafter final : public draft::Drafter {
     Qwen4Runtime& rt_;
     std::unique_ptr<MtpWeights> weights_;
     kv::Format kv_fmt_ = kv::Format::fp8;
+    float tau_ = 0.0f;
     int max_ctx_ = 0;
     int max_steps_ = k_default_mtp_steps;
     int vocab_override_ = 0;

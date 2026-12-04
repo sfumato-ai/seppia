@@ -1271,7 +1271,6 @@ __global__ void __launch_bounds__(
         : 1)
 wgemm_q8_kernel(const WgemmQ8Args g) {
     using C = WgemmQ8Cfg<k_tm>;
-    constexpr bool k_expert_loop = false;
 
     extern __shared__ __align__(128) unsigned char smem[];
 
@@ -1286,11 +1285,8 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
     const int tile_idx = blk / ntiles_n;
     const int tiles_n = *g.w.tiles_n;
     if (tile_idx >= tiles_n) return;
-    const TileDesc tile0 = g.w.tiles[tile_idx];
-    const int e = tile0.expert;
-    if constexpr (k_expert_loop) {
-        if (tile_idx > 0 && g.w.tiles[tile_idx - 1].expert == e) return;
-    }
+    const TileDesc tile = g.w.tiles[tile_idx];
+    const int e = tile.expert;
 
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
@@ -1314,12 +1310,8 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
         static_cast<uint32_t>(2 * swizzle_chunk<C::k_kch>(lane & 15, lane >> 4));
     const int ds_cols = g.k / 32;
 
-    const int tile_end = tile_idx + 1;
-    (void)tile_end;
-    {
-        const TileDesc tile = tile0;
 #pragma unroll 1
-        for (int sub = 0; sub < tile.pairs; sub += k_tm) {
+    for (int sub = 0; sub < tile.pairs; sub += k_tm) {
             if (sub > 0) __syncthreads();
             const int pb = tile.pair_begin + sub;
             const int n = min(k_tm, tile.pairs - sub);
@@ -1442,7 +1434,6 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
                         }
                     }
                 }
-            }
         }
     }
 }

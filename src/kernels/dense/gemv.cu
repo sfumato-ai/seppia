@@ -1798,14 +1798,8 @@ void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sm
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
     if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) {
         const int nchunks = w.cols >> 8;
-        if constexpr (Fmt == weights::DenseFormat::q5_k) {
-            if (sms >= 100) {
-                launch_mma_cpasync<Fmt, M, 1, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8,
-                                                                  epi);
-                return;
-            }
-        }
-        if ((nchunks & 1) == 0 && nchunks >= 2) {
+        const bool prefer_1 = (Fmt == weights::DenseFormat::q5_k) && (sms >= 100);
+        if (!prefer_1 && (nchunks & 1) == 0 && nchunks >= 2) {
             launch_mma_cpasync<Fmt, M, 2, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8, epi);
         } else {
             launch_mma_cpasync<Fmt, M, 1, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8, epi);
