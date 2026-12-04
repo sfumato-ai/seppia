@@ -116,7 +116,8 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `control/{control.h,ops.cu}` | `seppia_kernels_control` | `seppia::kernels::control` | Pipelined width-1 chain advance/undo, verify rollback, CUDA conditional switch ops |
 | `draft/{draft.h,device.cuh,rng.cuh,shortlist.h,block.cu,attention.cu,markov.cu,accept.cu,fold.cu}` | `seppia_kernels_draft` | `seppia::kernels::draft` | DSpark kernels (using `common/convert.cuh` + `blas/blas.h`) |
 | `head/{head.h,pruned_unembed.h,select.cu,radix.cu,pruned_unembed.cu}` | `seppia_kernels_head` | `seppia::kernels::head` | Vectorized `argmax`, exact Tensor Core pruned unembed, top-k/top-p radix sampling, Gumbel-max |
-| `vision/{vision.h,vision.cu}` | `seppia_kernels_vision` | `seppia::kernels::vision` | ViT patchify, 2D RoPE, LayerNorm, GELU, tile merge (uses `blas/blas.h`) |
+| `norm/{norm.h,norm.cu}` | `seppia_kernels_norm` | `seppia::kernels::norm` | RMSNorm, LayerNorm, GELU, SiLU, SwiGLU, residual/bias ops |
+| `rope/{rope.h,rope.cu}` | `seppia_kernels_rope` | `seppia::kernels::rope` | Zero-spill NeoX + YaRN rotary embeddings with Cody-Waite `2*pi` reduction |
 
 ### `src/nn/` & `src/models/` — Reusable Primitives & Multi-Model Runtimes (Explicit Targets, Zero `GLOB`)
 | Folder & Files | Library | Namespace | One-Line Job |

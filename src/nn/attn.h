@@ -59,11 +59,6 @@ struct Attention {
 
   void prefill(Ctx& c, const kernels::attn::Prefill& args) const;
   void prefill(Ctx& c, const kernels::attn::Prefill& args, const KvView& kv) const;
-
-  void pack_kv(Ctx& c, const KvView& kv, const void* k_bf16, const void* v_bf16, int tokens,
-               std::int64_t pos0) const;
-
-  void seal_step(Ctx& c, const kernels::attn::SealStep& args) const;
 };
 
 static_assert(std::is_trivially_copyable_v<KvView>);

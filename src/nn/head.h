@@ -54,9 +54,6 @@ struct Sampler {
               std::int32_t* out, std::int64_t stride_elems = 0,
               const kernels::head::Workspace& ws = {}) const;
 
-  void probs(Ctx& c, Tensor<const float> logits, Tensor<float> out_probs,
-             std::int64_t stride_elems = 0, const kernels::head::Workspace& ws = {}) const;
-
   void verify(Ctx& c, Tensor<const float> target_logits, const draft::Proposal& proposal,
               kernels::head::SamplerRng& rng, kernels::head::AcceptResult* out,
               std::int64_t stride_elems = 0,

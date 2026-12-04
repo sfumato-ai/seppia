@@ -1,7 +1,7 @@
 #include "nn/linear.h"
 
-#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
+#include "nn/nn_internal.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,15 +27,6 @@ int effective_chunk(int rows, int chunk_rows) noexcept {
   return (chunk_rows > 0 && chunk_rows < rows) ? chunk_rows : rows;
 }
 
-bool can_use_gemv(const weights::Dense& w, int rows) noexcept {
-  if (rows <= 0 || rows > kernels::dense::k_max_decode_m) return false;
-  const bool native = w.format == weights::DenseFormat::bf16 ||
-                      w.format == weights::DenseFormat::fp8 ||
-                      w.format == weights::DenseFormat::int8;
-  if (!native) return true;
-  return w.cols == 2304 || w.cols == 3072 || w.cols == 9216;
-}
-
 void run_linear(const Linear& lin, Ctx& c, const LinearCall& call) {
   const int rows = call.x.rows;
   const int in_cols = lin.in_features();
@@ -47,14 +38,12 @@ void run_linear(const Linear& lin, Ctx& c, const LinearCall& call) {
     throw std::invalid_argument("Linear::add_to: hidden shape mismatch");
   if (rows <= 0 || in_cols <= 0 || out_cols <= 0) return;
 
-  const gpu::Facts default_facts{};
-  const gpu::Paths default_paths{};
-  const gpu::Facts& facts = lin.facts ? *lin.facts : default_facts;
-  const gpu::Paths& paths = lin.paths ? *lin.paths : default_paths;
+  const gpu::Facts& facts = detail::resolve_facts(lin.facts);
+  const gpu::Paths& paths = detail::resolve_paths(lin.paths);
 
   const int step = effective_chunk(rows, lin.chunk_rows);
   const bool need_norm = call.norm != NormKind::none;
-  const bool use_gemv = can_use_gemv(lin.w, step);
+  const bool use_gemv = detail::can_use_dense_gemv(lin.w, step);
   const bool need_dequant =
       !use_gemv && (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
   const bool need_y_tmp = call.out == OutKind::add_h && (!use_gemv || lin.has_bias());
@@ -142,18 +131,6 @@ void Linear::add_to(Ctx& c, const RmsNorm<__nv_bfloat16, float>& norm,
                     Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h) const {
   run_linear(*this, c,
              {.norm = NormKind::rms_f32, .rms_f32 = &norm, .x = x, .out = OutKind::add_h, .h = h});
-}
-
-void dense_gemm(Ctx& c, const DenseGemm& args) {
-  if (args.m <= 0 || args.n <= 0 || args.k <= 0) return;
-  auto tmp = c.scope();
-  auto ws = c.alloc_ws(args.workspace_bytes);
-  if (c.is_measuring()) return;
-  const int ldx = args.ldx > 0 ? args.ldx : args.k;
-  const int ldw = args.ldw > 0 ? args.ldw : args.k;
-  const int ldy = args.ldy > 0 ? args.ldy : args.n;
-  kernels::blas::bf16_gemm(args.x, ldx, args.w, ldw, args.y, ldy, args.y_f32, args.m, args.n,
-                           args.k, ws.data, ws.bytes, c.stream, args.path, args.sms);
 }
 
 }

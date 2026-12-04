@@ -1,6 +1,6 @@
 # Seppia C++20 and CUDA Coding Style
 
-Seppia is a pure C++20/CUDA inference engine organized into `core/`, `weights/`, `gpu/`, `kernels/`, `nn/`, `models/`, `tier/`, `draft/`, `edit/`, `engine/`, `text/`, `image/`, `serve/`, and `cli/`.
+Seppia is a pure C++20/CUDA inference engine organized into `core/`, `weights/`, `gpu/`, `kernels/`, `nn/`, `models/`, `tier/`, `engine/`, `text/`, `image/`, `serve/`, and `cli/`.
 This guide distills proven systems discipline from **TigerBeetle `TIGER_STYLE`**, **Go / Rust / Abseil**, and **FlashInfer / llama.cpp / vLLM** for explicit bounds, zero-stutter naming, RAII GPU ownership, and zero hot-loop stalls.
 
 ---
@@ -13,12 +13,12 @@ This guide distills proven systems discipline from **TigerBeetle `TIGER_STYLE`**
 core/ -> kernels/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/
   |         |                  ^
   +-> weights/, gpu/ ----------+
-  +-> tier/, draft/, edit/ ----+
+  +-> tier/ -------------------+
 ```
 
 - **Strict layer boundaries:**
   1. `core/`: OS abstraction, `Bump`, layout, math, GGUF, Safetensors, Perf, CUDA RAII, `Arena`, `Heap`, `Graph`, and `PinnedUploader`. Zero ML or model concepts.
-  2. `kernels/`: Hand-tuned CUDA/PTX primitives under `attn/`, `blas/`, `control/`, `dense/`, `draft/`, `head/`, `moe/`, `norm/`, and `vision/`. Never includes `nn/` or `models/`.
+  2. `kernels/`: Hand-tuned CUDA/PTX primitives under `attn/`, `blas/`, `control/`, `dense/`, `head/`, `moe/`, `norm/`, and `rope/`. Never includes `nn/` or `models/`.
   3. `nn/`: Model-agnostic PyTorch-style building blocks. **One primitive per file pair**: `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`. Never dump primitives into a kitchen-sink `nn.cpp`. Keep headers NVCC-free, trivially copyable, and zero-`virtual` with `static_assert(!std::is_polymorphic_v<...>)`.
   4. `models/`:
      - `models/common/`: Shared, 100% model-agnostic runtime orchestration such as `graph.{h,cpp}`. Never includes `models/<family>/`.

@@ -72,6 +72,10 @@ int main() {
         SEPPIA_TEST_EQ(spec1.tokens.size(), std::size_t{32});
         SEPPIA_TEST_EQ(spec1.stats.finish, FinishReason::length);
         SEPPIA_TEST_CHECK(spec1.stats.spec_rounds > 0);
+        SEPPIA_TEST_CHECK(spec1.stats.spec_accepted_tokens > 0);
+        const double accept_rate = static_cast<double>(spec1.stats.spec_accepted_tokens) /
+                                   static_cast<double>(spec1.stats.spec_rounds);
+        SEPPIA_TEST_CHECK(accept_rate >= 0.3);
 
         std::vector<int32_t> follow = prompt;
         follow.insert(follow.end(), spec1.tokens.begin(), spec1.tokens.end());
@@ -94,7 +98,9 @@ int main() {
         std::unique_ptr<validate::LogitsSession> logits_session;
         verify_greedy_parity(plain_opt, prompt, spec1.tokens, plain1.tokens, logits_session);
         verify_greedy_parity(plain_opt, follow, spec2.tokens, plain2.tokens, logits_session);
-        std::printf("PASS model_drafter: DSpark == plain greedy (%d rounds, next-turn reuse=%s)\n",
-                    spec1.stats.spec_rounds, std::string(name_of(spec2.stats.reuse)).c_str());
+        std::printf(
+            "PASS model_drafter: DSpark == plain greedy (%d rounds, %d accepted, %.2f/rnd, next-turn reuse=%s)\n",
+            spec1.stats.spec_rounds, spec1.stats.spec_accepted_tokens, accept_rate,
+            std::string(name_of(spec2.stats.reuse)).c_str());
     });
 }

@@ -14,22 +14,6 @@
 
 namespace seppia::nn {
 
-struct DenseGemm {
-  const __nv_bfloat16* x = nullptr;
-  int ldx = 0;
-  const __nv_bfloat16* w = nullptr;
-  int ldw = 0;
-  void* y = nullptr;
-  int ldy = 0;
-  bool y_f32 = false;
-  int m = 0;
-  int n = 0;
-  int k = 0;
-  gpu::PrefillGemmPath path = gpu::PrefillGemmPath::heuristic;
-  int sms = 0;
-  std::size_t workspace_bytes = kernels::blas::k_default_workspace_bytes;
-};
-
 struct Linear {
   weights::Dense w{};
   const __nv_bfloat16* bias = nullptr;
@@ -74,11 +58,7 @@ struct Linear {
               Tensor<__nv_bfloat16> h) const;
 };
 
-static_assert(std::is_trivially_copyable_v<DenseGemm>);
-static_assert(!std::is_polymorphic_v<DenseGemm>);
 static_assert(std::is_trivially_copyable_v<Linear>);
 static_assert(!std::is_polymorphic_v<Linear>);
-
-void dense_gemm(Ctx& c, const DenseGemm& args);
 
 }

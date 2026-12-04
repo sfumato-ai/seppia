@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/host/math.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -29,14 +31,14 @@ inline constexpr int k_gate_rank = 64;
 inline constexpr int k_block_layers = 6;
 inline constexpr int k_vocab_padded = 201024;
 inline constexpr int k_vocab_unpadded = 200058;
-inline constexpr int k_logits_stride = k_vocab_padded;
+inline constexpr int k_logits_stride = math::align_up(k_vocab_unpadded, 16);
 inline constexpr int k_num_taps = 4;
 inline constexpr int32_t k_image_placeholder_token_id = 200054;
 inline constexpr float k_default_spec_threshold = 0.8f;
 
 inline constexpr std::array<int, 4> k_decode_widths = {1, 2, 4, 8};
 inline constexpr std::array<int, 3> k_verify_widths = {2, 4, 8};
-inline constexpr std::array<int, 3> k_tap_visits = {1, 24, 46};
+inline constexpr std::array<int, 3> k_tap_visits = {5, 23, 41};
 
 constexpr bool is_full_layer(int layer) noexcept {
     return layer == 5 || layer == 11 || layer == 17 || layer == 23;

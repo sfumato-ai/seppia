@@ -14,14 +14,12 @@ src/
 │   └── cuda/          # CUDA RAII, Arena, Heap, Stream, Graph, PinnedUploader
 ├── weights/           # Dense and expert weight policies and storage descriptors
 ├── gpu/               # Hardware facts and runtime precision/path selection
-├── kernels/           # Hand-tuned CUDA/PTX kernels (attn, blas, control, dense, draft, head, moe, norm, vision)
-├── nn/                # Composable primitives: one primitive per file pair (tensor.h, ctx.h, norm.{h,cpp})
+├── kernels/           # Hand-tuned CUDA/PTX kernels (attn, blas, control, dense, head, moe, norm, rope)
+├── nn/                # Composable primitives: one primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, embedding, rope, attn, moe, head)
 ├── models/
-│   ├── common/        # 100% model-agnostic runtime (graph.h, graph.cpp)
+│   ├── common/        # 100% model-agnostic runtime (model.h, registry, graph, qcache, nvfp4_reorder, suffix)
 │   └── <family>/      # Self-contained model family folder + family-only kernels/
 ├── tier/              # KV and weight residency tiers (host RAM, disk, slab)
-├── draft/             # Speculative decoding drafters and suffix trees
-├── edit/              # Structured edit grammar parsers
 ├── engine/            # Session lifecycle, scheduler, and runtime orchestration
 ├── text/              # Tokenizer, Jinja chat templates, streaming UTF-8
 ├── image/             # Native image decode for multimodal prompts

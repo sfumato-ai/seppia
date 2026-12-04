@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <new>
@@ -572,6 +574,23 @@ std::string hex_u64(uint64_t value) {
     char buf[17]{};
     std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
     return std::string(buf, 16);
+}
+
+std::string local_time_hms_ms() {
+    const auto now = std::chrono::system_clock::now();
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &tt);
+#else
+    localtime_r(&tt, &tm_buf);
+#endif
+    char buf[32];
+    const int n = std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d", tm_buf.tm_hour,
+                                tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
 }
 
 std::filesystem::path unique_temp_path(const std::filesystem::path& target) {

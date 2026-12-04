@@ -1,8 +1,6 @@
 #include "nn/moe.h"
 
-#include "core/cuda/check.h"
-
-#include <cuda_runtime_api.h>
+#include "nn/nn_internal.h"
 
 #include <stdexcept>
 
@@ -41,11 +39,8 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
 
 kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
                                                   int max_prefill_tokens) const noexcept {
-  const gpu::Facts default_facts{};
-  const gpu::Paths default_paths{};
-  const gpu::Facts& f = facts ? *facts : default_facts;
-  const gpu::Paths& p = paths ? *paths : default_paths;
-  return kernels::moe::workspace_bytes(f, p, max_m, max_prefill_tokens, shape);
+  return kernels::moe::workspace_bytes(detail::resolve_facts(facts), detail::resolve_paths(paths),
+                                       max_m, max_prefill_tokens, shape);
 }
 
 void MoE::route_decode(Ctx& c, Tensor<const __nv_bfloat16> x, int* idx, float* wts,
@@ -54,30 +49,13 @@ void MoE::route_decode(Ctx& c, Tensor<const __nv_bfloat16> x, int* idx, float* w
   if (x.rows > kernels::dense::k_max_decode_m || x.cols != shape.hidden)
     throw std::invalid_argument("MoE::route_decode: shape mismatch");
 
-  const gpu::Facts default_facts{};
-  const gpu::Paths default_paths{};
-  const gpu::Facts& f = facts ? *facts : default_facts;
-  const gpu::Paths& p = paths ? *paths : default_paths;
+  const gpu::Facts& f = detail::resolve_facts(facts);
+  const gpu::Paths& p = detail::resolve_paths(paths);
 
   auto tmp = c.scope();
   kernels::dense::Workspace ws = router_ws;
-  if (ws.scratch == nullptr) {
-    const auto wb = kernels::dense::workspace_bytes(f, p, x.rows, shape.experts);
-    auto scratch = c.alloc_ws(wb.scratch_bytes);
-    Workspace ctr{};
-    const bool alloc_ctr = (ws.counters == nullptr && wb.counter_bytes > 0);
-    if (alloc_ctr) ctr = c.alloc_ws(wb.counter_bytes);
-    if (c.is_measuring()) return;
-    if (alloc_ctr) CUDA_CHECK(cudaMemsetAsync(ctr.data, 0, ctr.bytes, c.stream));
-    ws.scratch = scratch.data;
-    ws.scratch_bytes = scratch.bytes;
-    if (alloc_ctr) {
-      ws.counters = static_cast<std::uint32_t*>(ctr.data);
-      ws.counter_bytes = ctr.bytes;
-    }
-  } else if (c.is_measuring()) {
-    return;
-  }
+  const auto wb = kernels::dense::workspace_bytes(f, p, x.rows, shape.experts);
+  if (!detail::bind_scratch(c, ws, wb)) return;
 
   kernels::dense::Router call{};
   call.x_bf16 = x.data;
@@ -100,31 +78,14 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
   if (x.rows > kernels::moe::k_max_decode_m || x.cols != shape.hidden)
     throw std::invalid_argument("MoE::decode: shape mismatch");
 
-  const gpu::Facts default_facts{};
-  const gpu::Paths default_paths{};
-  const gpu::Facts& f = facts ? *facts : default_facts;
-  const gpu::Paths& p = paths ? *paths : default_paths;
+  const gpu::Facts& f = detail::resolve_facts(facts);
+  const gpu::Paths& p = detail::resolve_paths(paths);
 
   auto tmp = c.scope();
   auto act = c.alloc<__nv_bfloat16>(x.rows * shape.top_k, shape.inter);
   kernels::moe::Workspace mws = ws;
-  if (mws.scratch == nullptr) {
-    const auto wb = kernels::moe::workspace_bytes(f, p, x.rows, 0, shape);
-    auto scratch = c.alloc_ws(wb.scratch_bytes);
-    Workspace ctr{};
-    const bool alloc_ctr = (mws.counters == nullptr && wb.counter_bytes > 0);
-    if (alloc_ctr) ctr = c.alloc_ws(wb.counter_bytes);
-    if (c.is_measuring()) return;
-    if (alloc_ctr) CUDA_CHECK(cudaMemsetAsync(ctr.data, 0, ctr.bytes, c.stream));
-    mws.scratch = scratch.data;
-    mws.scratch_bytes = scratch.bytes;
-    if (alloc_ctr) {
-      mws.counters = static_cast<std::uint32_t*>(ctr.data);
-      mws.counter_bytes = ctr.bytes;
-    }
-  } else if (c.is_measuring()) {
-    return;
-  }
+  const auto wb = kernels::moe::workspace_bytes(f, p, x.rows, 0, shape);
+  if (!detail::bind_scratch(c, mws, wb)) return;
 
   const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
   auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
@@ -146,10 +107,8 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
   if (router_logits == nullptr && router_w == nullptr)
     throw std::invalid_argument("MoE::prefill: requires router_logits or router_w");
 
-  const gpu::Facts default_facts{};
-  const gpu::Paths default_paths{};
-  const gpu::Facts& f = facts ? *facts : default_facts;
-  const gpu::Paths& p = paths ? *paths : default_paths;
+  const gpu::Facts& f = detail::resolve_facts(facts);
+  const gpu::Paths& p = detail::resolve_paths(paths);
   const int tokens = x.rows;
 
   auto tmp = c.scope();

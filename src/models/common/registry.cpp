@@ -243,7 +243,7 @@ std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan ed
     if (fn == nullptr) {
         const std::string label =
             detected.arch_name.empty() ? std::string(name_of(detected.family)) : detected.arch_name;
-        throw std::runtime_error("models::open_model: unsupported model architecture  + label + ");
+        throw std::runtime_error("models::open_model: unsupported model architecture '" + label + "'");
     }
     RuntimeConfig effective = cfg;
     if (effective.model.hidden == 0) effective.model = detected.config;

@@ -13,11 +13,11 @@ inline constexpr std::string_view k_gguf_arch = "inkling2_loop";
 inline constexpr std::string_view k_legacy_gguf_arch = "inkling2";
 
 constexpr bool is_full_layer(int layer) noexcept {
-    return layer == 5 || layer == 11 || layer == 17 || layer == 23;
+    return seppia::models::inkling2::is_full_layer(layer);
 }
 
 constexpr bool is_loop_layer(int layer) noexcept {
-    return layer >= seppia::models::inkling2::k_loop_start && layer < seppia::models::inkling2::k_loop_end;
+    return seppia::models::inkling2::is_loop_layer(layer);
 }
 
 constexpr bool is_supported_gguf_arch(std::string_view arch) noexcept {

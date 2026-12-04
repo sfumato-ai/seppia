@@ -76,6 +76,7 @@ void unset_env(const char* name);
 
 uint64_t process_id() noexcept;
 std::string hex_u64(uint64_t value);
+std::string local_time_hms_ms();
 std::filesystem::path unique_temp_path(const std::filesystem::path& target);
 
 }  // namespace seppia::os

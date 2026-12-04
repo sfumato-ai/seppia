@@ -126,7 +126,8 @@ void test_detect_config_json() {
         models::RuntimeConfig rc{};
         rc.model_path = tmp;
         (void)models::open_model(rc, edit::Plan{});
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& e) {
+        SEPPIA_TEST_CHECK(std::string_view(e.what()).find("qwen3") != std::string_view::npos);
         threw = true;
     }
     SEPPIA_TEST_CHECK(threw);

@@ -236,6 +236,11 @@ FinishReason finish_reason_of(bool cancel, bool stop, bool len) noexcept {
                   : FinishReason::ctx_limit;
 }
 
+uint32_t* measure_counter_sentinel() noexcept {
+    static uint32_t dummy = 0;
+    return &dummy;
+}
+
 struct TreeSpecRuntime {
     cuda::Graph verify_graph;
     cuda::Graph accept_graph;
@@ -2047,6 +2052,7 @@ class Inkling2Runtime final : public ModelRuntime {
                 auto d_ws_buf = msgs ? c.alloc_ws(dense_wb.scratch_bytes) : nn::Workspace{};
                 auto attn_out = c.alloc<uint16_t>(m, k_q_heads * k_head_dim);
 
+                const bool is_tap = (tap < 3 && v == k_tap_visits[static_cast<std::size_t>(tap)]);
                 if (!c.is_measuring()) {
                     dense::Mix msg_mix{};
                     if (msgs) {
@@ -2074,12 +2080,9 @@ class Inkling2Runtime final : public ModelRuntime {
                                              write, prev_mlp_edit, partial_out, attn_q, attn_nq,
                                              layer.attn_norm3, xin.data, nullptr);
 
-                    if (tap < 3 && v == k_tap_visits[static_cast<std::size_t>(tap)]) {
-                        if (record_taps) {
-                            ap.new_bf16 = out->taps + static_cast<std::size_t>(tap) * k_hidden;
-                            ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * k_hidden;
-                        }
-                        ++tap;
+                    if (is_tap && record_taps) {
+                        ap.new_bf16 = out->taps + static_cast<std::size_t>(tap) * k_hidden;
+                        ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * k_hidden;
                     }
 
                     if (msgs) {
@@ -2107,9 +2110,8 @@ class Inkling2Runtime final : public ModelRuntime {
                         layer.full ? seg_full_ : (single ? seg_sliding_single_ : seg_sliding_multi_);
                     dense::proj(xin.data, m, layer.wproj, segs, num_segs(layer.full), proj_out.data,
                                 cfg_.facts, p_cfg, c.stream);
-                } else if (tap < 3 && v == k_tap_visits[static_cast<std::size_t>(tap)]) {
-                    ++tap;
                 }
+                if (is_tap) ++tap;
 
                 nn::Attention attn_mod{};
                 attn_mod.facts = &cfg_.facts;
@@ -2153,15 +2155,12 @@ class Inkling2Runtime final : public ModelRuntime {
                     kv_view.window = k_window;
                 }
 
-                uint32_t* attn_ctrs = c.is_measuring() ? nullptr : scratch_->attn_counters;
+                uint32_t* attn_ctrs =
+                    c.is_measuring() ? measure_counter_sentinel() : scratch_->attn_counters;
                 const std::size_t attn_ctr_b =
-                    c.is_measuring() ? 0 : scratch_->attn_counter_bytes;
-                if (c.is_measuring()) {
-                    const auto wb = attn_mod.workspace_bytes(m, kv_view.format);
-                    auto ws_tmp = c.scope();
-                    (void)c.alloc_ws(wb.scratch_bytes);
-                } else {
-                    attn_mod.decode(c, a, kv_view, attn_ctrs, attn_ctr_b);
+                    c.is_measuring() ? 256 : scratch_->attn_counter_bytes;
+                attn_mod.decode(c, a, kv_view, attn_ctrs, attn_ctr_b);
+                if (!c.is_measuring()) {
                     if (tree_mask_dev != nullptr) {
                         dense::proj_conv_tree(
                             attn_out.data, m, layer.wo, layer.attn_conv, state_->conv_attn_at(v),
@@ -2239,20 +2238,15 @@ class Inkling2Runtime final : public ModelRuntime {
                 moe_mod.experts = layer.experts;
                 moe_mod.facts = &cfg_.facts;
                 moe_mod.paths = &p_cfg;
-                if (c.is_measuring()) {
-                    const auto wb = moe_mod.workspace_bytes(m, 0);
-                    auto ms = c.scope();
-                    (void)c.alloc<__nv_bfloat16>(m * k_top_k, k_inter);
-                    (void)c.alloc_ws(wb.scratch_bytes);
-                } else {
-                    moe::Workspace mws{};
-                    mws.counters = scratch_->moe_counters;
-                    mws.counter_bytes = scratch_->moe_counter_bytes;
-                    moe_mod.decode(c, xm, idx.data, wts.data, layer.mlp_conv,
-                                   state_->conv_mlp_at(v), y2.data,
-                                   history ? (out->hist_mlp + vu * m * k_hidden) : nullptr,
-                                   tree_mask_dev, mws);
-                }
+                moe::Workspace mws{};
+                mws.counters =
+                    c.is_measuring() ? measure_counter_sentinel() : scratch_->moe_counters;
+                mws.counter_bytes = c.is_measuring() ? 256 : scratch_->moe_counter_bytes;
+                moe_mod.decode(c, xm, idx.data, wts.data, layer.mlp_conv, state_->conv_mlp_at(v),
+                               y2.data,
+                               (!c.is_measuring() && history) ? (out->hist_mlp + vu * m * k_hidden)
+                                                              : nullptr,
+                               tree_mask_dev, mws);
             }
 
             prev_v = v;
@@ -2301,7 +2295,7 @@ class Inkling2Runtime final : public ModelRuntime {
             nn::Ctx m = nn::Ctx::measure();
             nn::Sampler sampler{head::SamplingParams{1.0f, 0, 1.0f, 0.0f}};
             head::Workspace hws{};
-            hws.counters = reinterpret_cast<uint32_t*>(0x100);
+            hws.counters = measure_counter_sentinel();
             hws.counter_bytes = 256;
             head::SamplerRng rng{};
             draft::Proposal prop{};

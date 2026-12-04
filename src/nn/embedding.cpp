@@ -1,8 +1,7 @@
 #include "nn/embedding.h"
 
-#include "core/cuda/check.h"
-#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
+#include "nn/nn_internal.h"
 
 #include <cuda_runtime_api.h>
 
@@ -37,9 +36,8 @@ void Embedding::forward(Ctx& c, const std::int64_t* token_ids, int tokens,
   if (token_ids == nullptr || table.data == nullptr)
     throw std::invalid_argument("Embedding::forward(f32): null pointer");
 
-  const gpu::Paths default_paths{};
-  const gpu::Paths& p = paths ? *paths : default_paths;
-  kernels::dense::embed(token_ids, tokens, table, norm_w, out.data, p, c.stream);
+  kernels::dense::embed(token_ids, tokens, table, norm_w, out.data, detail::resolve_paths(paths),
+                        c.stream);
 }
 
 void Embedding::forward_host(Ctx& c, std::span<const std::int32_t> host_token_ids,

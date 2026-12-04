@@ -56,8 +56,6 @@ static_assert(std::is_trivially_copyable_v<nn::LayerNorm<float, float>>);
 static_assert(!std::is_polymorphic_v<nn::LayerNorm<__nv_bfloat16, __nv_bfloat16>>);
 static_assert(!std::is_polymorphic_v<nn::LayerNorm<float, float>>);
 
-static_assert(std::is_trivially_copyable_v<nn::DenseGemm>);
-static_assert(!std::is_polymorphic_v<nn::DenseGemm>);
 static_assert(std::is_trivially_copyable_v<nn::Linear>);
 static_assert(!std::is_polymorphic_v<nn::Linear>);
 static_assert(std::is_trivially_copyable_v<nn::Mlp>);
@@ -314,12 +312,6 @@ void test_measure_linear_and_mlp() {
     const nn::Tensor<__nv_bfloat16> y{nullptr, 16, 64};
     lin.forward(mc, x, y);
     SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{64 * 128 * 2 + 4096});
-  }
-
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    nn::dense_gemm(mc, {.m = 16, .n = 64, .k = 128, .workspace_bytes = 8192});
-    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{8192});
   }
 
   {
