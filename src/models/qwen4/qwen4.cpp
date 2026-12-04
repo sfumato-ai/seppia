@@ -529,7 +529,7 @@ void Qwen4Runtime::restore_device_checkpoint() {
 std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
     std::vector<ConstDeviceSpan> out;
     if (state_->checkpoint_arena) {
-        out.push_back(ConstDeviceSpan{state_->checkpoint_arena.data(), state_->ckpt_bytes, 1, 0});
+        out.push_back(ConstDeviceSpan{state_->checkpoint_arena.data(), state_->ckpt_bytes, 0, 1});
     }
     const kv::Format fmt = state_->kv_fmt;
     const std::size_t kb = kv::k_bytes(fmt, tokens, model_);
@@ -542,18 +542,18 @@ std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
         static_cast<std::size_t>(math::ceil_div(tokens, ratio)) * static_cast<std::size_t>(idx_hd);
 
     for (int f = 0; f < state_->num_full; ++f) {
-        out.push_back(ConstDeviceSpan{state_->kv_k[f], kb, 1, 0});
-        out.push_back(ConstDeviceSpan{state_->kv_v[f], vb, 1, 0});
-        if (ab > 0 && state_->kv_aux[f]) out.push_back(ConstDeviceSpan{state_->kv_aux[f], ab, 1, 0});
+        out.push_back(ConstDeviceSpan{state_->kv_k[f], kb, 0, 1});
+        out.push_back(ConstDeviceSpan{state_->kv_v[f], vb, 0, 1});
+        if (ab > 0 && state_->kv_aux[f]) out.push_back(ConstDeviceSpan{state_->kv_aux[f], ab, 0, 1});
         if (kv::is_sealed(fmt)) {
             const std::size_t sb = kv::seal_sink_visit_bytes(model_);
             const std::size_t wb = kv::seal_win_visit_bytes(model_);
-            out.push_back(ConstDeviceSpan{state_->kv_k_sink[f], sb, 1, 0});
-            out.push_back(ConstDeviceSpan{state_->kv_v_sink[f], sb, 1, 0});
-            out.push_back(ConstDeviceSpan{state_->kv_k_win[f], wb, 1, 0});
-            out.push_back(ConstDeviceSpan{state_->kv_v_win[f], wb, 1, 0});
+            out.push_back(ConstDeviceSpan{state_->kv_k_sink[f], sb, 0, 1});
+            out.push_back(ConstDeviceSpan{state_->kv_v_sink[f], sb, 0, 1});
+            out.push_back(ConstDeviceSpan{state_->kv_k_win[f], wb, 0, 1});
+            out.push_back(ConstDeviceSpan{state_->kv_v_win[f], wb, 0, 1});
         }
-        out.push_back(ConstDeviceSpan{state_->qsa_k_pool[f], pb, 1, 0});
+        out.push_back(ConstDeviceSpan{state_->qsa_k_pool[f], pb, 0, 1});
     }
     return out;
 }
@@ -563,7 +563,7 @@ std::vector<DeviceSpan> Qwen4Runtime::park_write_spans(int tokens) {
     std::vector<DeviceSpan> out;
     out.reserve(rd.size());
     for (const auto& s : rd) {
-        out.push_back(DeviceSpan{const_cast<void*>(s.ptr), s.row_bytes, s.rows, s.stride_bytes});
+        out.push_back(DeviceSpan{const_cast<void*>(s.ptr), s.row_bytes, s.stride_bytes, s.rows});
     }
     return out;
 }
