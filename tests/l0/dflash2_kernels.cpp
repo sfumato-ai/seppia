@@ -300,10 +300,30 @@ void test_gemv_dflash2_shapes(GpuContext& ctx) {
                 ref[static_cast<std::size_t>(r) * n + row] = acc;
             }
         }
-        OracleCheck chk_bf16{"dflash2_gemv_bf16", 0.25, 2e-2, 1.0};
+        DeviceArray<uint16_t> w_i8_deq(static_cast<std::size_t>(n) * k);
+        seppia::kernels::dense::dequant_rows(wi, w_i8_deq.get(), ctx.stream.get());
+        ctx.sync();
+        const auto w_i8_h = w_i8_deq.download();
+        std::vector<float> w_i8_f(w_i8_h.size());
+        for (std::size_t i = 0; i < w_i8_h.size(); ++i) {
+            const uint32_t bits = static_cast<uint32_t>(w_i8_h[i]) << 16;
+            std::memcpy(&w_i8_f[i], &bits, sizeof(float));
+        }
+        std::vector<double> ref_i8(static_cast<std::size_t>(m) * n, 0.0);
+        for (int r = 0; r < m; ++r) {
+            for (int row = 0; row < n; ++row) {
+                double acc = 0.0;
+                for (int c = 0; c < k; ++c) {
+                    acc += static_cast<double>(x_f[static_cast<std::size_t>(r) * k + c]) *
+                           static_cast<double>(w_i8_f[static_cast<std::size_t>(row) * k + c]);
+                }
+                ref_i8[static_cast<std::size_t>(r) * n + row] = acc;
+            }
+        }
+        OracleCheck chk_bf16{"dflash2_gemv_bf16", 2e-2, 2e-2, 1.0};
         SEPPIA_TEST_CHECK(chk_bf16(out_bf16.download(), ref));
-        OracleCheck chk_i8{"dflash2_gemv_int8", 0.5, 4e-2, 1.0};
-        SEPPIA_TEST_CHECK(chk_i8(out_i8.download(), ref));
+        OracleCheck chk_i8{"dflash2_gemv_int8", 2e-2, 2e-2, 1.0};
+        SEPPIA_TEST_CHECK(chk_i8(out_i8.download(), ref_i8));
     }
 }
 
