@@ -331,14 +331,17 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                             0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w, conv_state,
                             out_f32, conv_hist_f32));
                     }
-                } else if constexpr (k_f == weights::ExpertFormat::q4_k) {
-                    dispatch_bool(use_tree, [&](auto tree_c) {
-                        CUDA_CHECK(pdl_launch(
-                            moe_down_q4k_multi_direct_kernel<
-                                kH, kI, kExperts, std::decay_t<decltype(tree_c)>::value, k_e>,
-                            dim3(kH / 4), dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w,
-                            m, conv_w, conv_state, out_f32, conv_hist_f32, active_tree_mask));
-                    });
+                } else if (k_f == weights::ExpertFormat::q4_k && facts.cc() >= 89) {
+                    if constexpr (k_f == weights::ExpertFormat::q4_k) {
+                        dispatch_bool(use_tree, [&](auto tree_c) {
+                            CUDA_CHECK(pdl_launch(
+                                moe_down_q4k_multi_direct_kernel<
+                                    kH, kI, kExperts, std::decay_t<decltype(tree_c)>::value, k_e>,
+                                dim3(kH / 4), dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts,
+                                w, m, conv_w, conv_state, out_f32, conv_hist_f32,
+                                active_tree_mask));
+                        });
+                    }
                 } else {
                     const int nslots = m * k_topk;
                     const std::size_t q8_bytes =
