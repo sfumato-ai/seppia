@@ -1230,6 +1230,23 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     auto shared_out = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_down.rows);
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
+    nn::Tensor<int32_t> top_idx{};
+    nn::Tensor<float> top_wts{};
+    nn::Tensor<__nv_bfloat16> up_act{};
+    nn::Tensor<float> moe_acc{};
+    if (!is_prefill) {
+        top_idx = c.alloc<int32_t>(tokens, shape.top_k);
+        top_wts = c.alloc<float>(tokens, shape.top_k);
+        up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+        moe_acc = c.alloc<float>(tokens, hidden);
+    }
+    const cudaStream_t main_stream = c.stream;
+    const bool fork_shared = !is_prefill && !c.is_measuring() && state_->aux_stream;
+    if (fork_shared) {
+        state_->fork_event.record(main_stream);
+        state_->fork_event.wait(state_->aux_stream.get());
+        c.stream = state_->aux_stream.get();
+    }
     {
         auto sh_sc = c.scope();
         const bool q8_x =
@@ -1274,20 +1291,19 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         run_linear_bf16_prepared(c, lw.moe.shared_down, gate_buf, shared_out, gate_q8_ready, nullptr,
                                  gate_q8_slot);
     }
+    if (fork_shared) {
+        state_->join_event.record(state_->aux_stream.get());
+        c.stream = main_stream;
+    }
 
     if (!is_prefill) {
-        auto idx = c.alloc<int32_t>(tokens, shape.top_k);
-        auto wts = c.alloc<float>(tokens, shape.top_k);
-        auto act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
-        auto moe_f32 = c.alloc<float>(tokens, hidden);
-
         if (!c.is_measuring()) {
             kernels::dense::Router rcall{};
             rcall.x_bf16 = x.data;
             rcall.m = tokens;
             rcall.w_bf16 = lw.moe.router_w;
-            rcall.idx = idx.data;
-            rcall.wts = wts.data;
+            rcall.idx = top_idx.data;
+            rcall.wts = top_wts.data;
             rcall.hidden = shape.hidden;
             rcall.experts = shape.experts;
             rcall.top_k = shape.top_k;
@@ -1302,21 +1318,22 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
 
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
-            auto* act_u16 = reinterpret_cast<uint16_t*>(act.data);
-            kernels::moe::up(x_u16, tokens, idx.data, lw.moe.experts, act_u16, cfg_.facts,
+            auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
+            kernels::moe::up(x_u16, tokens, top_idx.data, lw.moe.experts, act_u16, cfg_.facts,
                              cfg_.profile.precision.paths, c.stream, shape);
 
             kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                         state_->moe_counters, state_->moe_counter_bytes};
-            kernels::moe::down(act_u16, tokens, idx.data, wts.data, lw.moe.experts, nullptr,
-                               nullptr, moe_f32.data, nullptr, mws, cfg_.facts,
+            kernels::moe::down(act_u16, tokens, top_idx.data, top_wts.data, lw.moe.experts, nullptr,
+                               nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
                                cfg_.profile.precision.paths, c.stream, shape);
+            if (fork_shared) state_->join_event.wait(main_stream);
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
                 emit_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
             next_hc_q8_ready = kernels_q4::hc_post_combine(
-                hc_state.data, moe_f32.data, nullptr, shared_out.data, shared_gate.data, inject_w,
+                hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data, inject_w,
                 next_norm_w, hc_norm_out.data, tokens, hidden, hc_count, model_.rms_norm_eps,
                 c.stream, emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr);
         }
@@ -1475,8 +1492,8 @@ void Qwen4Runtime::seal_step_all_layers(int m) const {
     kernels::attn::gqa_seal_step(st, stream_.get());
 }
 
-void Qwen4Runtime::emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots,
-                                     bool sparse_qsa) const {
+void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
+                                    bool sparse_qsa) const {
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
@@ -1499,32 +1516,10 @@ void Qwen4Runtime::emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots,
         }
     }
 
-    const int split_layer = (state_->has_ple && model_.ple_layer_idx > 0) ? model_.ple_layer_idx : 0;
-    if (split_layer <= 0) return;
-
     auto hc_norm = c.alloc<__nv_bfloat16>(m, hc_dim);
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
-    for (int il = 0; il < split_layer; ++il) {
-        run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
-                  next_layer_norm_w(il, split_layer, false),
-                  next_layer_wants_hc_q8(il, split_layer, false, m), 0, state_->dev_pos, nullptr,
-                  false, sparse_qsa, record_snapshots, state_->dev_taps);
-    }
-}
-
-void Qwen4Runtime::emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots,
-                                     bool sparse_qsa) const {
-    const int hidden = model_.hidden;
-    const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
-    const int hc_dim = hc_count * hidden;
-
-    nn::Tensor<__nv_bfloat16> hc_state{state_->dev_hc_mid, m, hc_dim};
-    auto hc_norm = c.alloc<__nv_bfloat16>(m, hc_dim);
-    bool hc_norm_valid = false;
-    bool hc_q8_valid = false;
-    const int split_layer = (state_->has_ple && model_.ple_layer_idx > 0) ? model_.ple_layer_idx : 0;
-    for (int il = split_layer; il < model_.num_layers; ++il) {
+    for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(il, model_.num_layers, true),
                   next_layer_wants_hc_q8(il, model_.num_layers, true, m), 0, state_->dev_pos,
@@ -1550,8 +1545,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
 
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(),
                                             static_cast<std::size_t>(m));
-    const bool has_split = state_->has_ple && model_.ple_layer_idx > 0;
-    auto stage_ple_now = [&] {
+    stage_embed_if_host(tok_span);
+    if (state_->has_ple) {
         const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
         const int hist_len = static_cast<int>(state_->token_history.size());
         const int take = std::min(n_prev, hist_len);
@@ -1559,11 +1554,6 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
             static_cast<std::size_t>(take));
         stage_ple_async(tok_span, prev_span);
-    };
-
-    stage_embed_if_host(tok_span);
-    if (state_->has_ple && !has_split) {
-        stage_ple_now();
         state_->ple_ready_event.wait(stream_.get());
     }
 
@@ -1574,35 +1564,19 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const bool sparse_qsa = (state_->cur_pos + m) > idx_budget && (idx_budget / idx_ratio) > 0;
 
     if (use_graph) {
-        const GraphKey k0{m, 0, record_snapshots, sparse_qsa};
-        const auto r0 = model::capture_or_replay(graphs_, k0, stream_.get(), [&] {
+        const GraphKey key{m, 0, record_snapshots, sparse_qsa};
+        const auto r = model::capture_or_replay(graphs_, key, stream_.get(), [&] {
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
-            emit_decode_part0(c, m, record_snapshots, sparse_qsa);
+            emit_decode_full(c, m, record_snapshots, sparse_qsa);
         });
-        if (r0.status == model::GraphReplay::fallback) {
+        if (r.status == model::GraphReplay::fallback) {
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                       state_->decode_scratch.capacity_bytes(), stream_.get());
-            emit_decode_part0(c, m, record_snapshots, sparse_qsa);
+            emit_decode_full(c, m, record_snapshots, sparse_qsa);
         }
-        if (has_split) {
-            stage_ple_now();
-            state_->ple_ready_event.wait(stream_.get());
-        }
-        const GraphKey k1{m, 1, record_snapshots, sparse_qsa};
-        const auto r1 = model::capture_or_replay(graphs_, k1, stream_.get(), [&] {
-            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                      state_->decode_scratch.capacity_bytes(), stream_.get());
-            emit_decode_part1(c, m, record_snapshots, sparse_qsa);
-        });
-        if (r1.status == model::GraphReplay::fallback) {
-            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                      state_->decode_scratch.capacity_bytes(), stream_.get());
-            emit_decode_part1(c, m, record_snapshots, sparse_qsa);
-        }
-        const bool ok = (r0.status != model::GraphReplay::fallback) &&
-                        (r1.status != model::GraphReplay::fallback);
-        const char* err = r0.error ? r0.error : (r1.error ? r1.error : "capture_fallback");
+        const bool ok = (r.status != model::GraphReplay::fallback);
+        const char* err = r.error ? r.error : "capture_fallback";
         if (record_snapshots) {
             perf::state().spec_graph.hit(ok, err);
         } else {
@@ -1616,16 +1590,14 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                 perf::state().decode_graph.hit(false, "disabled by config", false);
             }
         }
-        nn::Ctx c0 = nn::Ctx::over(state_->decode_scratch.data(),
-                                   state_->decode_scratch.capacity_bytes(), stream_.get());
-        emit_decode_part0(c0, m, record_snapshots, sparse_qsa);
-        if (has_split) {
-            stage_ple_now();
-            state_->ple_ready_event.wait(stream_.get());
-        }
-        nn::Ctx c1 = nn::Ctx::over(state_->decode_scratch.data(),
-                                   state_->decode_scratch.capacity_bytes(), stream_.get());
-        emit_decode_part1(c1, m, record_snapshots, sparse_qsa);
+        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                  state_->decode_scratch.capacity_bytes(), stream_.get());
+        emit_decode_full(c, m, record_snapshots, sparse_qsa);
+    }
+
+    if (state_->has_ple) {
+        state_->ple_consumed_event.record(stream_.get());
+        state_->ple_dev_in_use = true;
     }
 
     return state_->dev_logits;

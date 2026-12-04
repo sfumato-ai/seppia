@@ -20,7 +20,7 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr std::size_t k_align = 256;
-constexpr std::size_t k_max_ple_ring_bytes = std::size_t{8} << 20;
+constexpr std::size_t k_max_ple_ring_bytes = std::size_t{24} << 20;
 
 struct ArenaPack {
     std::size_t total_bytes = 0;
@@ -51,6 +51,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
+    state_->aux_stream = cuda::OwnedStream::create(false);
+    state_->fork_event = cuda::Event::create();
+    state_->join_event = cuda::Event::create();
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -87,6 +90,9 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
     vision_.reset();
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
+    }
+    if (state_ && state_->aux_stream) {
+        cuda::drain_teardown(state_->aux_stream.get());
     }
     cuda::drain_teardown(stream_.get());
 }
@@ -457,11 +463,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
 void Qwen4Runtime::allocate_scratch() {
     nn::Ctx m0 = nn::Ctx::measure();
-    emit_decode_part0(m0, k_max_decode_m, false);
-    nn::Ctx m1 = nn::Ctx::measure();
-    emit_decode_part1(m1, k_max_decode_m, false);
-    const std::size_t decode_bytes = std::max(m0.total_bytes(), m1.total_bytes());
-    state_->decode_scratch.resize(std::max(decode_bytes, std::size_t{4096}));
+    emit_decode_full(m0, k_max_decode_m, false);
+    state_->decode_scratch.resize(std::max(m0.total_bytes(), std::size_t{4096}));
 
     const int chunk_cap = prefill_chunk_cap();
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
