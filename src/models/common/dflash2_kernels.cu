@@ -473,16 +473,31 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
     }
 }
 
+// Unswizzles [m0|s2, m3|s0, m1|s3, m2|s1] sign-magnitude words to two's-complement int8x4; nz prevents -0 byte carry.
+__device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
+    const uint32_t mags = __byte_perm(word, 0u, 0x1320u) & 0x7F7F7F7Fu;
+    const uint32_t nz = (mags + 0x7F7F7F7Fu) & 0x80808080u;
+    const uint32_t signs = __byte_perm(word, 0u, 0x2031u) & nz;
+    const uint32_t sbit = signs >> 7;
+    const uint32_t mask = signs | (signs - sbit);
+    return (mags ^ mask) + sbit;
+}
+
 template <bool Int8Codebook>
 __device__ __forceinline__ float read_codebook(const void* data, const float* scales, int32_t row,
                                                int col, int rank) {
-    const std::size_t idx =
-        static_cast<std::size_t>(row) * static_cast<std::size_t>(rank) +
-        static_cast<std::size_t>(col);
     if constexpr (Int8Codebook) {
-        const auto* q = static_cast<const int8_t*>(data);
-        return static_cast<float>(q[idx]) * scales[row];
+        const auto* qw = static_cast<const uint32_t*>(data);
+        const std::size_t word_idx =
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(rank >> 2) +
+            static_cast<std::size_t>(col >> 2);
+        const uint32_t unpacked = i8_sm_word_to_i8x4(qw[word_idx]);
+        const int8_t v = static_cast<int8_t>((unpacked >> ((col & 3) * 8)) & 0xFFu);
+        return static_cast<float>(v) * scales[row];
     } else {
+        const std::size_t idx =
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(rank) +
+            static_cast<std::size_t>(col);
         const auto* b = static_cast<const __nv_bfloat16*>(data);
         return __bfloat162float(b[idx]);
     }

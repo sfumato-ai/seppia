@@ -8,6 +8,7 @@
 #include "core/host/log.h"
 #include "core/host/math.h"
 #include "core/host/safetensors.h"
+#include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "models/common/suffix.h"
 #include "nn/ctx.h"
@@ -216,7 +217,36 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
         auto logits = c.alloc<float>(num_pred, v.lm_head.vocab_size());
         auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
         auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
-        v.lm_head.forward(c, pred_hidden, logits);
+        const weights::Dense& hw = v.lm_head.w;
+        const bool native_hw = hw.format == weights::DenseFormat::bf16 ||
+                               hw.format == weights::DenseFormat::fp8 ||
+                               hw.format == weights::DenseFormat::int8;
+        const bool can_gemv =
+            num_pred <= seppia::kernels::dense::k_max_decode_m &&
+            (!native_hw || hw.cols == 2304 || hw.cols == 3072 || hw.cols == 9216);
+        if (can_gemv) {
+            if (!c.is_measuring()) {
+                seppia::kernels::dense::gemv(pred_hidden.data, num_pred, hidden, hw, logits.data,
+                                             *v.lm_head.facts, *v.lm_head.paths, c.stream);
+            }
+        } else {
+            const bool need_dequant =
+                hw.format != weights::DenseFormat::bf16 || hw.row_map != nullptr;
+            auto w_dq = need_dequant ? c.alloc<__nv_bfloat16>(hw.rows, hw.cols)
+                                     : nn::Tensor<__nv_bfloat16>{};
+            auto bws = c.alloc_ws(k_blas_ws_bytes);
+            if (!c.is_measuring()) {
+                const void* w_bf16 = hw.data;
+                if (need_dequant) {
+                    seppia::kernels::dense::dequant_rows(hw, w_dq.data, c.stream);
+                    w_bf16 = w_dq.data;
+                }
+                seppia::kernels::blas::bf16_gemm(
+                    pred_hidden.data, hidden, w_bf16, hidden, logits.data, hw.rows, true, num_pred,
+                    hw.rows, hidden, bws.data, bws.bytes, c.stream,
+                    v.lm_head.paths->prefill_gemm, v.lm_head.facts->sms);
+            }
+        }
         if (!c.is_measuring()) {
             const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
                                       ? cfg.final_logit_softcapping

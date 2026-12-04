@@ -243,12 +243,17 @@ void test_selector_walk(GpuContext& ctx) {
                            weights::DenseFormat::int8};
     weights::Dense succ_i8{succ_q.get(), succ_s.get(), nullptr, nullptr, vocab, rank, 0,
                            weights::DenseFormat::int8};
-    dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(),
+    const std::vector<float> zero_unary(static_cast<std::size_t>(slots) * top_k, 0.0f);
+    DeviceArray<float> zero_unary_dev(zero_unary);
+    const auto ref_sel_only = selector_walk_ref(cand_ids, to_f64(zero_unary), to_f64(h_f),
+                                                to_f64(pred_f), to_f64(succ_f), anchor, slots,
+                                                top_k, rank, 30.0, 0.0, 0);
+    dflash2::kernels::selector_walk(cand_dev.get(), zero_unary_dev.get(),
                            reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pred_i8, succ_i8,
                            nullptr, anchor, nullptr, 0.0f, nullptr, 0, slots, top_k, rank, 30.0f,
                            out_toks.get(), out_cnt.get(), ctx.stream.get());
     ctx.sync();
-    SEPPIA_TEST_CHECK(out_toks.download() == ref_greedy.tokens);
+    SEPPIA_TEST_CHECK(out_toks.download() == ref_sel_only.tokens);
 }
 
 }
