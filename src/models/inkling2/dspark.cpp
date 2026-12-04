@@ -9,6 +9,7 @@
 #include "core/host/parse.h"
 #include "core/host/os.h"
 #include "core/host/perf.h"
+#include "models/common/dflash2.h"
 #include "models/common/suffix.h"
 #include "kernels/dense/dense.h"
 #include "models/inkling2/kernels/draft/shortlist.h"
@@ -1571,11 +1572,21 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
                          "draft::make: DSpark requires shared target weights");
             return std::make_unique<Dspark>(settings, facts, use_cuda_graphs, model_path,
                                             *shared_weights, max_ctx_tokens, stream);
+        case Kind::dflash2:
+            SEPPIA_CHECK(shared_weights != nullptr,
+                         "draft::make: DFlash2 requires shared target weights");
+            return dflash2::make_dflash2(settings, facts, use_cuda_graphs, model_path,
+                                         *shared_weights, max_ctx_tokens, stream);
         case Kind::suffix:
             return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream);
         case Kind::hybrid:
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: hybrid requires shared target weights");
+            if (settings.weights_path.has_value() &&
+                dflash2::is_dflash2_checkpoint(*settings.weights_path)) {
+                return dflash2::make_hybrid_dflash2(settings, facts, use_cuda_graphs, model_path,
+                                                    *shared_weights, max_ctx_tokens, stream);
+            }
             return std::make_unique<HybridDrafter>(settings, facts, use_cuda_graphs, model_path,
                                                    *shared_weights, max_ctx_tokens, stream);
     }

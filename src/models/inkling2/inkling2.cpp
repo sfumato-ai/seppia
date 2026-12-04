@@ -187,6 +187,7 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
         sw.embed = weights_->embed;
         sw.embed_norm_dev = weights_->embed_norm;
         sw.unembed = weights_->unembed;
+        sw.valid_vocab_size = k_vocab_unpadded;
     }
     return sw;
 }
@@ -328,11 +329,9 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
                 has_verify_switch_ = true;
                 perf::state().spec_graph.hit(true);
 
-                if ((drafter_->kind() == draft::Kind::dspark ||
-                     drafter_->kind() == draft::Kind::hybrid) &&
-                    has_width(2) && has_width(4) && has_width(8) &&
+                if (auto* dspark = dynamic_cast<draft::DeviceDrafter*>(drafter_);
+                    dspark != nullptr && has_width(2) && has_width(4) && has_width(8) &&
                     tree_spec_.record_host.data() != nullptr) {
-                    auto* dspark = static_cast<draft::DeviceDrafter*>(drafter_);
                     const auto* tprop = dspark->tree_proposal_dev();
                     if (tprop != nullptr) {
                         for (int wm : {4, 8}) {

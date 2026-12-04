@@ -242,10 +242,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const bool use_greedy_switch = has_verify_switch_ && greedy && (drafter_ == &drafter) &&
                                    (fixed_prop.tokens_dev != nullptr);
     draft::DeviceDrafter* dspark =
-        (use_greedy_switch && !forced &&
-         (drafter.kind() == draft::Kind::dspark || drafter.kind() == draft::Kind::hybrid))
-            ? static_cast<draft::DeviceDrafter*>(&drafter)
-            : nullptr;
+        (use_greedy_switch && !forced) ? dynamic_cast<draft::DeviceDrafter*>(&drafter) : nullptr;
     const bool use_tree_spec = (dspark != nullptr) && tree_spec_.verify_ready &&
                                (tree_spec_.bound_prop == dspark->tree_proposal_dev()) &&
                                (tree_spec_.record_host.data() != nullptr);

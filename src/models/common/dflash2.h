@@ -1,0 +1,299 @@
+#pragma once
+
+#include "seppia/draft.h"
+#include "seppia/gpu_facts.h"
+#include "seppia/types.h"
+#include "seppia/weights.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+#ifdef SEPPIA_HAS_CUDA
+#include "core/cuda/graph.h"
+#include "core/cuda/heap.h"
+#include "nn/linear.h"
+#include "nn/mlp.h"
+#include "nn/norm.h"
+#include "nn/rope.h"
+#include <cuda_bf16.h>
+#endif
+
+namespace seppia::dflash2 {
+
+inline constexpr int k_max_block_size = 16;
+inline constexpr int k_max_top_k = 32;
+inline constexpr int k_max_selector_rank = 1024;
+inline constexpr int k_max_conv_taps = 4;
+inline constexpr int k_ctx_chunk_rows = 256;
+inline constexpr int k_topk_chunks = 32;
+
+enum class SoftcapMode : uint8_t {
+    before_correction = 0,
+    after_correction = 1,
+};
+
+struct Config {
+    int hidden_size = 0;
+    int intermediate_size = 0;
+    int num_layers = 0;
+    int num_attention_heads = 0;
+    int num_kv_heads = 0;
+    int head_dim = 0;
+    int vocab_size = 0;
+    int valid_vocab_size = 0;
+    int num_target_layers = 0;
+    int sliding_window = 0;
+    bool use_sliding_window = false;
+    bool is_causal = false;
+    float rms_norm_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+
+    int block_size = 8;
+    int32_t mask_token_id = 0;
+    int conv_kernel_size = 0;
+    int conv_group_size = 0;
+    int selector_rank = 0;
+    int selector_top_k = 16;
+    float final_logit_softcapping = 0.0f;
+    float output_multiplier = 1.0f;
+    SoftcapMode softcap_mode = SoftcapMode::before_correction;
+    bool shift_label = false;
+    std::vector<int> target_layer_ids;
+
+    int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
+    int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
+    int q_dim() const noexcept { return num_attention_heads * head_dim; }
+    int kv_dim() const noexcept { return num_kv_heads * head_dim; }
+    int conv_num_groups() const noexcept {
+        return conv_group_size > 0 ? hidden_size / conv_group_size : 0;
+    }
+    int conv_proj_out() const noexcept { return 2 * conv_kernel_size * conv_num_groups(); }
+    int effective_ring_slots(int max_ctx_tokens) const noexcept;
+    void validate() const;
+};
+
+Config parse_config_json(std::string_view json_text);
+Config load_config(const std::filesystem::path& checkpoint_dir);
+std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
+bool is_dflash2_checkpoint(const std::filesystem::path& path);
+
+std::vector<double> grouped_conv_ref(std::span<const double> x, std::span<const double> delta,
+                                     std::span<const double> base, int tokens, int hidden,
+                                     int block_size, int taps, int group_size, int delta_row_stride,
+                                     int delta_side_offset);
+
+std::vector<double> block_attention_ref(std::span<const double> q, std::span<const double> k_blk,
+                                        std::span<const double> v_blk,
+                                        std::span<const double> k_ring,
+                                        std::span<const double> v_ring, int block_size,
+                                        int q_heads, int kv_heads, int head_dim,
+                                        int64_t prefix_len, int ring_slots, int sliding_window);
+
+struct SelectorRefResult {
+    std::vector<int32_t> tokens;
+    std::vector<double> scores;
+};
+
+SelectorRefResult selector_walk_ref(std::span<const int32_t> cand_ids,
+                                    std::span<const double> unary_logits,
+                                    std::span<const double> h_sel,
+                                    std::span<const double> pred_codebook,
+                                    std::span<const double> succ_codebook, int32_t anchor_token,
+                                    int slots, int top_k, int rank, double post_softcap,
+                                    double temperature, uint64_t seed);
+
+#ifdef SEPPIA_HAS_CUDA
+
+struct LayerWeights {
+    nn::RmsNorm<__nv_bfloat16> input_norm{};
+    nn::RmsNorm<__nv_bfloat16> post_attn_norm{};
+    nn::RmsNorm<__nv_bfloat16> q_norm{};
+    nn::RmsNorm<__nv_bfloat16> k_norm{};
+    nn::Linear qkv_proj{};
+    nn::Linear kv_proj{};
+    nn::Linear o_proj{};
+    nn::Mlp mlp{};
+    nn::Linear attn_conv_proj{};
+    nn::Linear mlp_conv_proj{};
+    const __nv_bfloat16* attn_conv_base = nullptr;
+    const __nv_bfloat16* mlp_conv_base = nullptr;
+    __nv_bfloat16* k_ring = nullptr;
+    __nv_bfloat16* v_ring = nullptr;
+};
+
+static_assert(std::is_trivially_copyable_v<LayerWeights>);
+static_assert(!std::is_polymorphic_v<LayerWeights>);
+
+struct DeviceParams {
+    int32_t block_ids[k_max_block_size];
+    int64_t prefix_len;
+    float temperature;
+    uint64_t seed;
+    int32_t draft_tokens[k_max_block_size];
+    int32_t draft_count;
+};
+
+static_assert(std::is_trivially_copyable_v<DeviceParams>);
+static_assert(!std::is_polymorphic_v<DeviceParams>);
+
+namespace kernels {
+
+void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
+                int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
+                uint64_t seed, Stream stream);
+
+void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,
+                           Stream stream);
+
+void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv_bfloat16* base,
+                  __nv_bfloat16* out, int tokens, int hidden, int block_size, int taps,
+                  int group_size, int delta_row_stride, int delta_side_offset, bool add_to_out,
+                  Stream stream);
+
+void split_qkv(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
+               int tokens, int q_dim, int kv_dim, Stream stream);
+
+void split_kv(const __nv_bfloat16* kv, __nv_bfloat16* k, __nv_bfloat16* v, int tokens, int kv_dim,
+              Stream stream);
+
+void store_ring_kv(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* k_ring,
+                   __nv_bfloat16* v_ring, int tokens, int64_t start_pos, int ring_slots,
+                   int kv_dim, Stream stream);
+
+void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                     const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
+                     const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size, int q_heads,
+                     int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
+                     int ring_slots, int sliding_window, Stream stream);
+
+void topk_candidates(const float* logits, int rows, int valid_vocab, int row_stride, int top_k,
+                     float output_multiplier, float pre_softcap, float* stage_vals,
+                     int32_t* stage_ids, int32_t* cand_ids_out, float* unary_logits_out,
+                     Stream stream);
+
+void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
+                   const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
+                   const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
+                   float temperature, const uint64_t* seed_dev, uint64_t seed, int slots,
+                   int top_k, int rank, float post_softcap, int32_t* draft_tokens_out,
+                   int32_t* draft_count_out, Stream stream);
+
+}
+
+std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+                                        int unembed_rows,
+                                        weights::DenseFormat unembed_format = weights::DenseFormat::bf16);
+
+std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+                                         int max_chunk_rows = k_ctx_chunk_rows);
+
+class DFlash2 final : public draft::Drafter {
+  public:
+    DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
+            const std::filesystem::path& model_path, const draft::SharedWeights& shared_weights,
+            int max_ctx_tokens, Stream stream);
+    ~DFlash2() noexcept override;
+
+    DFlash2(const DFlash2&) = delete;
+    DFlash2& operator=(const DFlash2&) = delete;
+
+    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    bool has_taps() const noexcept override { return true; }
+    int max_tokens() const noexcept override { return max_tokens_; }
+    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
+    draft::Proposal proposal_buffers() const noexcept override;
+
+    void reset(Stream stream) override;
+    void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                     int start_token_pos, Stream stream) override;
+    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+                            Stream stream) override;
+    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+                            const int32_t* verified_tokens_dev,
+                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                            float temperature, uint64_t seed, Stream stream) override;
+    void finish_round(std::span<const int32_t> accepted_tokens,
+                      const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
+                      int first_accepted_pos, Stream stream) override;
+
+    void save_checkpoint(Stream stream) override;
+    void restore_checkpoint(Stream stream) override;
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
+    std::vector<DeviceSpan> checkpoint_write_spans() override;
+    std::span<const int32_t> context_tokens() const noexcept override;
+    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+
+    const Config& config() const noexcept { return cfg_; }
+    std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
+    std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
+    int length() const noexcept { return length_; }
+
+    void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
+    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+
+  private:
+
+    void run_draft_pass(nn::Ctx& c) const;
+    void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
+                          int64_t start_pos) const;
+    void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
+                      float temperature, uint64_t seed, Stream stream);
+    void ensure_graph(Stream stream);
+
+    Config cfg_{};
+    gpu::Facts facts_{};
+    gpu::Paths paths_{};
+    bool use_cuda_graphs_ = true;
+    weights::DenseFormat weight_format_ = weights::DenseFormat::bf16;
+    int ring_slots_ = 0;
+    int max_tokens_ = 0;
+    int valid_vocab_ = 0;
+    int length_ = 0;
+    int checkpoint_length_ = 0;
+    bool has_checkpoint_ = false;
+    uint64_t fingerprint_hash_ = 0;
+    Stream last_stream_ = nullptr;
+
+    cuda::Heap heap_;
+    draft::SharedWeights shared_{};
+    nn::Linear fc_{};
+    nn::RmsNorm<__nv_bfloat16> hidden_norm_{};
+    nn::RmsNorm<__nv_bfloat16> final_norm_{};
+    nn::RoPE rope_{};
+    nn::Linear selector_proj_{};
+    weights::Dense pred_codebook_{};
+    weights::Dense succ_codebook_{};
+    std::vector<LayerWeights> layers_;
+
+    std::byte* kv_ring_base_ = nullptr;
+    std::size_t kv_ring_bytes_ = 0;
+    std::byte* checkpoint_buf_ = nullptr;
+    void* scratch_base_ = nullptr;
+    std::size_t scratch_bytes_ = 0;
+    DeviceParams* params_dev_ = nullptr;
+
+    cuda::Graph draft_graph_{};
+    bool graph_ready_ = false;
+};
+
+std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
+                                             const gpu::Facts& facts, bool use_cuda_graphs,
+                                             const std::filesystem::path& model_path,
+                                             const draft::SharedWeights& shared_weights,
+                                             int max_ctx_tokens, Stream stream);
+
+std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& settings,
+                                                    const gpu::Facts& facts, bool use_cuda_graphs,
+                                                    const std::filesystem::path& model_path,
+                                                    const draft::SharedWeights& shared_weights,
+                                                    int max_ctx_tokens, Stream stream);
+
+#endif
+
+}
