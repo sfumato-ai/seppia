@@ -23,13 +23,6 @@ struct UploadSlice {
     std::size_t size_bytes = 0;
     void* dst_dev = nullptr;
     const std::byte* host_src = nullptr;
-
-    const std::byte* ptr() const noexcept {
-        if (host_src != nullptr) return host_src;
-        return (file != nullptr && file_offset_bytes <= file->size())
-                   ? (file->data() + file_offset_bytes)
-                   : nullptr;
-    }
 };
 
 struct HostReadSlice {
@@ -38,13 +31,6 @@ struct HostReadSlice {
     std::size_t size_bytes = 0;
     void* dst_host = nullptr;
     const std::byte* host_src = nullptr;
-
-    const std::byte* ptr() const noexcept {
-        if (host_src != nullptr) return host_src;
-        return (file != nullptr && file_offset_bytes <= file->size())
-                   ? (file->data() + file_offset_bytes)
-                   : nullptr;
-    }
 };
 
 struct UploadStats {

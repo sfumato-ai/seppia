@@ -14,6 +14,14 @@
 namespace seppia::cuda {
 namespace {
 
+template <class SliceT>
+const std::byte* slice_ptr(const SliceT& s) noexcept {
+    if (s.host_src != nullptr) return s.host_src;
+    return (s.file != nullptr && s.file_offset_bytes <= s.file->size())
+               ? (s.file->data() + s.file_offset_bytes)
+               : nullptr;
+}
+
 bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes,
                      std::size_t align) noexcept {
     const std::size_t mask = align - 1;
@@ -255,7 +263,7 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
         for (std::size_t idx : order) {
             const UploadSlice& c = slices[idx];
             if (c.file == nullptr) has_host_src = true;
-            CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, c.ptr(), c.size_bytes, cudaMemcpyHostToDevice,
+            CUDA_CHECK(cudaMemcpyAsync(c.dst_dev, slice_ptr(c), c.size_bytes, cudaMemcpyHostToDevice,
                                        stream));
         }
         if (has_host_src) sync_setup(stream);
@@ -401,7 +409,7 @@ void Uploader::read_host_batch(std::span<const HostReadSlice> copies) {
         } else if (plan.kind == JobKind::copy_warm) {
             for (std::size_t k = i; k < j; ++k) {
                 const HostReadSlice& item = copies[order[k]];
-                run_copy(static_cast<std::byte*>(item.dst_host), item.ptr(), item.size_bytes);
+                run_copy(static_cast<std::byte*>(item.dst_host), slice_ptr(item), item.size_bytes);
             }
         } else {
             std::byte* bounce = ensure_host_bounce();

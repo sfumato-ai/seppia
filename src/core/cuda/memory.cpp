@@ -285,11 +285,15 @@ void MappedHost::reset() noexcept {
     bytes_ = 0;
 }
 
-std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!os::has_ram_headroom(bytes, headroom_bytes)) return std::nullopt;
+bool can_reserve_pin(std::size_t bytes, std::size_t headroom_bytes) noexcept {
+    if (!os::has_ram_headroom(bytes, headroom_bytes)) return false;
     const std::size_t limit = os::host_pin_limit_bytes();
     const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
-    if (bytes > limit || cur > limit - bytes) return std::nullopt;
+    return bytes <= limit && cur <= limit - bytes;
+}
+
+std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes) {
+    if (!can_reserve_pin(bytes, headroom_bytes)) return std::nullopt;
     try {
         PinnedHost buf(bytes, headroom_bytes);
         if (!buf.is_pinned()) return std::nullopt;
@@ -301,10 +305,7 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes)
 }
 
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!os::has_ram_headroom(bytes, headroom_bytes)) return std::nullopt;
-    const std::size_t limit = os::host_pin_limit_bytes();
-    const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
-    if (bytes > limit || cur > limit - bytes) return std::nullopt;
+    if (!can_reserve_pin(bytes, headroom_bytes)) return std::nullopt;
     try {
         return MappedHost(bytes);
     } catch (...) {

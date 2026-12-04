@@ -3,11 +3,11 @@
 #include "core/host/check.h"
 #include "core/host/checkpoint.h"
 #include "core/host/convert.h"
-#include "core/host/math.h"
 #include "kernels/dense/dense.h"
 #include "models/inkling2/weights.h"
 #include "core/host/log.h"
 #include "models/inkling2/name_map.h"
+#include "models/common/host_stage.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/qcache.h"
 
@@ -125,64 +125,12 @@ class Loader {
         nvfp4_raw_.shrink_to_fit();
     }
 
-    void flush_host_stage() {
-        if (staged_host_.empty()) return;
-        std::vector<cuda::UploadSlice> slices;
-        slices.reserve(staged_host_.size());
-        for (const StagedHostCopy& c : staged_host_) {
-            slices.push_back(
-                cuda::UploadSlice{nullptr, 0, c.bytes, c.dst_dev, host_stage_.data() + c.off});
-        }
-        uploader_.upload(slices, stream_);
-        staged_host_.clear();
-        host_stage_.clear();
-    }
-
-    void stage_host_bytes(void* dst_dev, const void* src, std::size_t bytes) {
-        if (bytes == 0) return;
-        if (bytes >= k_host_stage_flush_bytes) {
-            const cuda::UploadSlice s{nullptr, 0, bytes, dst_dev,
-                                      static_cast<const std::byte*>(src)};
-            uploader_.upload(std::span<const cuda::UploadSlice>(&s, 1), stream_);
-            return;
-        }
-        const std::size_t off = math::align_up(host_stage_.size(), std::size_t{16});
-        if (off + bytes > k_host_stage_flush_bytes && !staged_host_.empty()) {
-            flush_host_stage();
-        }
-        const std::size_t aligned_off = math::align_up(host_stage_.size(), std::size_t{16});
-        host_stage_.resize(aligned_off + bytes);
-        std::memcpy(host_stage_.data() + aligned_off, src, bytes);
-        staged_host_.push_back(StagedHostCopy{dst_dev, aligned_off, bytes});
-    }
-
     const float* upload_f32(std::span<const float> vals) {
-        const std::size_t bytes = vals.size() * sizeof(float);
-        void* d = heap_.alloc(bytes, 256);
-        stage_host_bytes(d, vals.data(), bytes);
-        return static_cast<const float*>(d);
+        return host_stage_.upload_f32(vals, heap_, uploader_, stream_);
     }
 
     const uint16_t* upload_bf16_from_f32(std::span<const float> vals) {
-        const std::size_t bytes = vals.size() * sizeof(uint16_t);
-        void* d = heap_.alloc(bytes, 256);
-        if (bytes == 0) return static_cast<const uint16_t*>(d);
-        if (bytes >= k_host_stage_flush_bytes) {
-            std::vector<uint16_t> bf(vals.size());
-            for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
-            stage_host_bytes(d, bf.data(), bytes);
-            return static_cast<const uint16_t*>(d);
-        }
-        const std::size_t off = math::align_up(host_stage_.size(), std::size_t{16});
-        if (off + bytes > k_host_stage_flush_bytes && !staged_host_.empty()) {
-            flush_host_stage();
-        }
-        const std::size_t aligned_off = math::align_up(host_stage_.size(), std::size_t{16});
-        host_stage_.resize(aligned_off + bytes);
-        auto* out = reinterpret_cast<uint16_t*>(host_stage_.data() + aligned_off);
-        for (std::size_t i = 0; i < vals.size(); ++i) out[i] = f32_to_bf16(vals[i]);
-        staged_host_.push_back(StagedHostCopy{d, aligned_off, bytes});
-        return static_cast<const uint16_t*>(d);
+        return host_stage_.upload_bf16_from_f32<uint16_t>(vals, heap_, uploader_, stream_);
     }
 
     const float* f32(TensorRole role, int layer = -1, std::size_t expect_numel = 0) {
@@ -212,18 +160,7 @@ class Loader {
         return d;
     }
 
-    void flush() {
-        for (const StagedHostCopy& c : staged_host_) {
-            pending_.push_back(
-                cuda::UploadSlice{nullptr, 0, c.bytes, c.dst_dev, host_stage_.data() + c.off});
-        }
-        if (!pending_.empty()) {
-            uploader_.upload(pending_, stream_);
-            pending_.clear();
-        }
-        staged_host_.clear();
-        host_stage_.clear();
-    }
+    void flush() { host_stage_.flush_to(pending_, uploader_, stream_); }
 
     void* ensure_quant_stage(std::size_t bytes) {
         if (quant_stage_.bytes() < bytes) {
@@ -291,11 +228,8 @@ class Loader {
         const std::size_t start = static_cast<std::size_t>(first_row) * cols;
         const std::size_t count = static_cast<std::size_t>(rows) * cols;
         SEPPIA_CHECK(start + count <= all.size(), "weights: bf16 row slice out of range");
-        std::vector<uint16_t> bf(count);
-        for (std::size_t i = 0; i < count; ++i) bf[i] = f32_to_bf16(all[start + i]);
-        const cuda::UploadSlice s{nullptr, 0, count * sizeof(uint16_t), dst_dev,
-                                  reinterpret_cast<const std::byte*>(bf.data())};
-        uploader_.upload(std::span<const cuda::UploadSlice>(&s, 1), stream_);
+        host_stage_.upload_bf16_to(dst_dev, std::span<const float>(all).subspan(start, count),
+                                   uploader_, stream_);
     }
 
     std::optional<weights::Dense> try_load_gptq(TensorRole role, int layer, int rows, int cols) {
@@ -558,9 +492,8 @@ class Loader {
                             f32_to_bf16(tmp_f32[static_cast<std::size_t>(c)]);
                     }
                 }
-                const cuda::UploadSlice sl{nullptr, 0, tmp_bf16.size() * sizeof(uint16_t), row_dst,
-                                           reinterpret_cast<const std::byte*>(tmp_bf16.data())};
-                uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+                host_stage_.stage_bytes(row_dst, tmp_bf16.data(),
+                                        tmp_bf16.size() * sizeof(uint16_t), uploader_, stream_);
             }
         }
 
@@ -626,33 +559,17 @@ class Loader {
                                     auto&& reorder_fn, const void*& out_w, const void*& out_sc,
                                     const float*& out_fac, weights::ExpertFormat& out_fmt) {
             if (t.storage == weights::Storage::nvfp4_ggml) {
-                const void* raw_ptr = t.data;
-                if (t.mapped != nullptr &&
-                    (t.mapped->prefers_cached_read() ||
-                     !t.mapped->is_cached(static_cast<std::size_t>(t.file_offset), t.bytes))) {
-                    nvfp4_raw_.resize(t.bytes);
-                    uploader_.read_host(nvfp4_raw_.data(), t.mapped, t.file_offset, t.bytes);
-                    raw_ptr = nvfp4_raw_.data();
-                }
+                const void* raw_ptr = model::read_cold_tensor(t, nvfp4_raw_, uploader_);
                 std::vector<uint8_t> codes(static_cast<std::size_t>(k_experts) * rows * (cols / 2));
                 std::vector<uint8_t> scales(static_cast<std::size_t>(k_experts) * rows * (cols / 16));
                 reorder_fn(raw_ptr, codes.data(), scales.data());
-                void* d_codes = heap_.alloc(codes.size(), 256);
-                void* d_scales = heap_.alloc(scales.size(), 256);
-                const std::array<cuda::UploadSlice, 2> nv_slices = {{
-                    {nullptr, 0, codes.size(), d_codes,
-                     reinterpret_cast<const std::byte*>(codes.data())},
-                    {nullptr, 0, scales.size(), d_scales,
-                     reinterpret_cast<const std::byte*>(scales.data())},
-                }};
-                uploader_.upload(nv_slices, stream_);
+                model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
+                                   uploader_, stream_, out_w, out_sc);
                 std::vector<float> gguf_sc;
                 const std::string sc_name = gguf_scale_name(t.name);
                 if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
                 std::vector<float> factors(k_experts);
                 resolve_nvfp4_factors(gguf_sc, k_experts, factors);
-                out_w = d_codes;
-                out_sc = d_scales;
                 out_fac = upload_f32(factors);
                 out_fmt = weights::ExpertFormat::nvfp4;
                 return;
@@ -694,17 +611,8 @@ class Loader {
     Stream stream_ = nullptr;
     const qcache::Archive* qcache_ = nullptr;
     bool is_gguf_ = false;
-    static constexpr std::size_t k_host_stage_flush_bytes = std::size_t{16} << 20;
-
-    struct StagedHostCopy {
-        void* dst_dev = nullptr;
-        std::size_t off = 0;
-        std::size_t bytes = 0;
-    };
-
     std::vector<cuda::UploadSlice> pending_;
-    std::vector<std::byte> host_stage_;
-    std::vector<StagedHostCopy> staged_host_;
+    model::HostStage host_stage_;
     cuda::DeviceBuffer quant_stage_;
     std::vector<std::byte> nvfp4_raw_;
     std::vector<QuantizedRecord> quantized_;
