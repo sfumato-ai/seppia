@@ -123,8 +123,11 @@ void DeviceBuffer::reset() noexcept {
 }
 
 PinnedHost::PinnedHost(std::size_t bytes, UnpinnedTag) {
+    constexpr std::size_t k_huge_bytes = std::size_t{2} << 20;
     mapped_bytes_ = align_page_checked(bytes);
-    data_ = static_cast<std::byte*>(os::alloc_host(mapped_bytes_));
+    data_ = static_cast<std::byte*>(
+        mapped_bytes_ >= k_huge_bytes ? os::alloc_host_huge(mapped_bytes_)
+                                      : os::alloc_host(mapped_bytes_));
     bytes_ = bytes;
 }
 

@@ -736,7 +736,7 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
 }
 
 bool MappedFile::prefers_cached_read() const noexcept {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     return direct_ && size_ > 0 && !path_.empty();
 #else
     return false;
@@ -995,6 +995,33 @@ void* alloc_host(std::size_t bytes) {
     ::madvise(ptr, mapped, MADV_NOHUGEPAGE);
 #endif
     return ptr;
+#endif
+}
+
+void* alloc_host_huge(std::size_t bytes) {
+    if (bytes == 0) throw std::invalid_argument("os::alloc_host_huge: size must be nonzero");
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr std::size_t k_huge_bytes = std::size_t{2} << 20;
+    const std::size_t mapped = round_up_page_checked(bytes);
+    if (mapped < k_huge_bytes || mapped > std::numeric_limits<std::size_t>::max() - k_huge_bytes) {
+        return alloc_host(mapped);
+    }
+    const std::size_t span = mapped + k_huge_bytes;
+    void* raw = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (raw == MAP_FAILED) return alloc_host(mapped);
+    const auto base = reinterpret_cast<std::uintptr_t>(raw);
+    const auto start = (base + k_huge_bytes - 1) & ~(std::uintptr_t{k_huge_bytes} - 1);
+    if (start > base) ::munmap(raw, start - base);
+    if (base + span > start + mapped) {
+        ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
+    }
+    void* ptr = reinterpret_cast<void*>(start);
+    // 2 MiB THP reduces cudaHostRegister pin_user_pages + IOMMU entries 512x vs MADV_NOHUGEPAGE.
+    ::madvise(ptr, mapped, MADV_HUGEPAGE);
+    return ptr;
+#else
+    return alloc_host(bytes);
 #endif
 }
 

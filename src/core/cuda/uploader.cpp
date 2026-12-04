@@ -182,6 +182,9 @@ void Uploader::run_cached(std::byte* dst, const os::MappedFile* file, std::size_
 Uploader::FilePlan Uploader::plan_read(const os::MappedFile* file, std::size_t file_off,
                                        std::size_t bytes) noexcept {
     if (!file || bytes == 0) return {};
+    if (file->prefers_cached_read() && file->prefers_cached_read_cold()) {
+        return {JobKind::read_cached, 0};
+    }
     if (file->is_cached(file_off, bytes)) {
         return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0};
     }

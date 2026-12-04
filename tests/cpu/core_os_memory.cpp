@@ -103,6 +103,21 @@ void test_host_alloc_and_reserve() {
     os::free_host(nullptr, k_2m);
     SEPPIA_TEST_THROWS(os::alloc_host(0), std::invalid_argument);
 
+    void* hp = os::alloc_host_huge(k_2m + pg);
+    SEPPIA_TEST_CHECK(hp != nullptr);
+#if defined(__linux__)
+    SEPPIA_TEST_EQ(reinterpret_cast<std::uintptr_t>(hp) % k_2m, std::uintptr_t{0});
+#else
+    SEPPIA_TEST_EQ(reinterpret_cast<std::uintptr_t>(hp) % pg, std::uintptr_t{0});
+#endif
+    auto* hbytes = static_cast<unsigned char*>(hp);
+    hbytes[0] = 0x55;
+    hbytes[k_2m + pg - 1] = 0xAA;
+    SEPPIA_TEST_EQ(hbytes[0], static_cast<unsigned char>(0x55));
+    SEPPIA_TEST_EQ(hbytes[k_2m + pg - 1], static_cast<unsigned char>(0xAA));
+    os::free_host(hp, k_2m + pg);
+    SEPPIA_TEST_THROWS(os::alloc_host_huge(0), std::invalid_argument);
+
     void* r = os::reserve_host(4 * pg);
     SEPPIA_TEST_CHECK(r != nullptr);
     os::commit_host(r, pg, 2 * pg);

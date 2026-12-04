@@ -85,6 +85,7 @@ void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
 void free_aligned(void* ptr) noexcept;
 
 void* alloc_host(std::size_t bytes);
+void* alloc_host_huge(std::size_t bytes);
 void free_host(void* ptr, std::size_t bytes) noexcept;
 void* reserve_host(std::size_t bytes);
 void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes);
