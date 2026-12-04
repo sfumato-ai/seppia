@@ -1,9 +1,14 @@
 #include "kernels/attn/gqa_common.cuh"
 
+#include "core/cuda/memory.h"
+
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace seppia::kernels::attn {
 namespace {
@@ -249,7 +254,7 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
     }
 }
 
-template <class Tag>
+template <class Tag, bool RotateQOut = Tag::k_is_seal>
 __global__ void __launch_bounds__(k_pf_nt, Tag::k_is_seal ? 1 : 2)
 gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                             int gate_head_stride, int gate_row_stride,
@@ -280,6 +285,8 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
     if constexpr (Tag::k_is_seal) {
         fill_seal_lut<0>(s_lut, tid, k_pf_nt);
         __syncthreads();
+    }
+    if constexpr (RotateQOut) {
         for (int rr = 0; rr < 16; ++rr) {
             const int r = warp * 16 + rr;
             const int row_idx = r0 + r < rows ? (r0 + r) : (rows - 1);
@@ -487,13 +494,13 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
                        static_cast<std::size_t>(h) * gate_head_stride)
                     : nullptr;
             uint16_t* const out_ptr = out + (static_cast<std::size_t>(t) * q_heads + h) * k_gqa_d;
-            gqa_store_out<Tag::k_is_seal>(o0, o1, inv_l_row, gate_ptr, out_ptr, lane);
+            gqa_store_out<RotateQOut>(o0, o1, inv_l_row, gate_ptr, out_ptr, lane);
         }
         __syncwarp();
     }
 }
 
-template <class Tag>
+template <class Tag, bool RotateQOut = Tag::k_is_seal>
 __global__ void __launch_bounds__(k_pf_nt, 2)
 gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                              int gate_head_stride, int gate_row_stride,
@@ -534,7 +541,7 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         if (q_local < gqa) {
             const int hq = g * gqa + q_local;
             const std::size_t q_off = (static_cast<std::size_t>(qi) * q_heads + hq) * k_gqa_d;
-            if constexpr (Tag::k_is_seal) {
+            if constexpr (RotateQOut) {
                 stage_seal_q_row(s_q, r, q + q_off, lane);
             } else {
                 cp_async16(s_q + swizzle_chunk<k_pf_dch>(r, lane), q + q_off + lane * 8);
@@ -543,7 +550,7 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             store_swizzled_zero_row(s_q, r, lane);
         }
     }
-    if constexpr (!Tag::k_is_seal) {
+    if constexpr (!RotateQOut) {
         cp_async_commit();
         cp_async_wait<0>();
     }
@@ -739,11 +746,11 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                 : nullptr;
         uint16_t* const out_ptr =
             out + (static_cast<std::size_t>(qi) * q_heads + hq) * k_gqa_d;
-        gqa_store_out<Tag::k_is_seal>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
+        gqa_store_out<RotateQOut>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
     }
 }
 
-template <class Tag>
+template <class Tag, bool RotateQOut = Tag::k_is_seal>
 void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                      float scale_log2e, cudaStream_t stream) {
     const int gqa = args.shape.gqa();
@@ -757,7 +764,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
             static_cast<std::size_t>(GqaDenseSmem<Tag::k_is_seal>::k_bytes);
         if constexpr (k_smem > 49152) {
             static const bool attr_ok = [] {
-                configure_max_smem(gqa_prefill_dense_tc_kernel<Tag>, k_smem);
+                configure_max_smem(gqa_prefill_dense_tc_kernel<Tag, RotateQOut>, k_smem);
                 return true;
             }();
             (void)attr_ok;
@@ -765,7 +772,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
         const int rows = dense_tokens * gqa;
         const dim3 grid(static_cast<unsigned>((rows + k_pf_br - 1) / k_pf_br),
                         static_cast<unsigned>(args.shape.kv_heads));
-        gqa_prefill_dense_tc_kernel<Tag><<<grid, k_pf_nt, k_smem, stream>>>(
+        gqa_prefill_dense_tc_kernel<Tag, RotateQOut><<<grid, k_pf_nt, k_smem, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, dense_tokens,
@@ -776,11 +783,16 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     if (sparse_tokens > 0) {
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaSparseSmem<Tag::k_is_seal>::k_bytes);
+        static const bool attr_ok = [] {
+            configure_max_smem(gqa_prefill_sparse_tc_kernel<Tag, RotateQOut>, k_smem);
+            return true;
+        }();
+        (void)attr_ok;
         const int q_groups = (gqa + 7) / 8;
         const dim3 grid(static_cast<unsigned>(sparse_tokens),
                         static_cast<unsigned>(args.shape.kv_heads),
                         static_cast<unsigned>(q_groups));
-        gqa_prefill_sparse_tc_kernel<Tag><<<grid, k_pf_nt, k_smem, stream>>>(
+        gqa_prefill_sparse_tc_kernel<Tag, RotateQOut><<<grid, k_pf_nt, k_smem, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, dense_tokens,
@@ -790,7 +802,172 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     }
 }
 
+constexpr int k_unpack_nw = 4;
+constexpr int k_unpack_nt = k_unpack_nw * 32;
+constexpr std::size_t k_unpack_default_cap_bytes = std::size_t{32} << 20;
+constexpr std::size_t k_unpack_min_headroom_bytes = std::size_t{64} << 20;
+
+template <class Tag>
+__global__ void __launch_bounds__(k_unpack_nt, 4)
+seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+                           const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
+                           const void* __restrict__ v_sink, const void* __restrict__ k_win,
+                           const void* __restrict__ v_win, int kv_heads, int kv_len, int boundary,
+                           uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
+    __shared__ uint16_t s_lut[1024];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int idx = static_cast<int>(blockIdx.x);
+    const int h = idx % k_gqa_halves;
+    const int tmp = idx / k_gqa_halves;
+    const int g = tmp % kv_heads;
+    const int bi = tmp / kv_heads;
+    const int t0 = bi * k_seal_blk;
+    if (t0 >= kv_len) return;
+
+    if (t0 < k_seal_sink) {
+        const auto* const ks = static_cast<const uint16_t*>(k_sink) +
+                               static_cast<std::size_t>(g) * k_seal_sink * k_gqa_d + h * 128;
+        const auto* const vs = static_cast<const uint16_t*>(v_sink) +
+                               static_cast<std::size_t>(g) * k_seal_sink * k_gqa_d + h * 128;
+        for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
+            const int t = t0 + slot;
+            if (t >= kv_len) break;
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(t) * kv_heads + g) * k_gqa_d + h * 128 + 4 * lane;
+            *reinterpret_cast<uint2*>(k_out + dst_off) = __ldg(
+                reinterpret_cast<const uint2*>(ks + static_cast<std::size_t>(t) * k_gqa_d + 4 * lane));
+            *reinterpret_cast<uint2*>(v_out + dst_off) = __ldg(
+                reinterpret_cast<const uint2*>(vs + static_cast<std::size_t>(t) * k_gqa_d + 4 * lane));
+        }
+        return;
+    }
+
+    if (t0 >= boundary) {
+        const auto* const kw = static_cast<const uint16_t*>(k_win) +
+                               static_cast<std::size_t>(g) * k_seal_ring * k_gqa_d + h * 128;
+        const auto* const vw = static_cast<const uint16_t*>(v_win) +
+                               static_cast<std::size_t>(g) * k_seal_ring * k_gqa_d + h * 128;
+        for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
+            const int t = t0 + slot;
+            if (t >= kv_len) break;
+            const std::size_t rslot =
+                static_cast<std::size_t>((t - k_seal_sink) & (k_seal_ring - 1));
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(t) * kv_heads + g) * k_gqa_d + h * 128 + 4 * lane;
+            *reinterpret_cast<uint2*>(k_out + dst_off) =
+                __ldg(reinterpret_cast<const uint2*>(kw + rslot * k_gqa_d + 4 * lane));
+            *reinterpret_cast<uint2*>(v_out + dst_off) =
+                __ldg(reinterpret_cast<const uint2*>(vw + rslot * k_gqa_d + 4 * lane));
+        }
+        return;
+    }
+
+    fill_seal_lut<0>(s_lut, tid, k_unpack_nt);
+    __syncthreads();
+
+    constexpr std::size_t k_kblk_bytes = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
+    constexpr std::size_t k_vblk_bytes = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
+    const std::size_t hb = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves + h;
+    const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kblk_bytes;
+    const char* const v_blk = static_cast<const char*>(v_cache) + hb * k_vblk_bytes;
+    const char* const a_blk = static_cast<const char*>(aux_cache) + hb * k_seal_aux_bytes;
+
+    for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
+        const int t = t0 + slot;
+        float xk[4], xv[4];
+        decode_seal_half_token<Tag::k_bk, 0>(k_blk, a_blk, 0, slot, s_lut, lane, xk);
+        decode_seal_half_token<Tag::k_bv, 0>(v_blk, a_blk, 1, slot, s_lut, lane, xv);
+        const std::size_t dst_off =
+            (static_cast<std::size_t>(t) * kv_heads + g) * k_gqa_d + h * 128 + 4 * lane;
+        store_bf16x4(k_out + dst_off, xk);
+        store_bf16x4(v_out + dst_off, xv);
+    }
+}
+
+void* seal_unpack_scratch(std::size_t need_bytes) {
+    static std::mutex mu;
+    static std::array<cuda::DeviceBuffer, 16> bufs;
+    static std::array<std::atomic<void*>, 16> ptrs{};
+    static std::array<std::atomic<std::size_t>, 16> caps{};
+
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= static_cast<int>(bufs.size())) return nullptr;
+    const auto d = static_cast<std::size_t>(dev);
+
+    void* ptr = ptrs[d].load(std::memory_order_acquire);
+    const std::size_t cap = caps[d].load(std::memory_order_acquire);
+    if (ptr != nullptr) return cap >= need_bytes ? ptr : nullptr;
+
+    std::lock_guard<std::mutex> lock(mu);
+    ptr = ptrs[d].load(std::memory_order_relaxed);
+    if (ptr != nullptr) return caps[d].load(std::memory_order_relaxed) >= need_bytes ? ptr : nullptr;
+
+    std::size_t free_b = 0;
+    std::size_t total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return nullptr;
+    std::size_t alloc_b = std::max(need_bytes, k_unpack_default_cap_bytes);
+    if (free_b < alloc_b + k_unpack_min_headroom_bytes) {
+        if (free_b < need_bytes + (k_unpack_min_headroom_bytes / 2)) return nullptr;
+        alloc_b = need_bytes;
+    }
+
+    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+    struct RestoreCaptureMode {
+        cudaStreamCaptureMode mode;
+        bool active;
+        ~RestoreCaptureMode() noexcept {
+            if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
+        }
+    } restore{prev_mode, swapped};
+
+    bufs[d] = cuda::DeviceBuffer(alloc_b);
+    ptr = bufs[d].data();
+    caps[d].store(alloc_b, std::memory_order_release);
+    ptrs[d].store(ptr, std::memory_order_release);
+    return ptr;
+}
+
+template <class Tag>
+void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
+                             float scale_log2e, void* scratch, cudaStream_t stream) {
+    const std::size_t half_elems =
+        static_cast<std::size_t>(kv_len) * static_cast<std::size_t>(args.shape.kv_heads) * k_gqa_d;
+    auto* const k_bf16 = static_cast<uint16_t*>(scratch);
+    auto* const v_bf16 = k_bf16 + half_elems;
+    const int n_blocks = (kv_len + k_seal_blk - 1) / k_seal_blk;
+    const unsigned grid =
+        static_cast<unsigned>(n_blocks * args.shape.kv_heads * k_gqa_halves);
+    const int boundary = kv::seal_boundary(kv_len);
+    seal_unpack_to_bf16_kernel<Tag><<<grid, k_unpack_nt, 0, stream>>>(
+        args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
+        args.v_win, args.shape.kv_heads, kv_len, boundary, k_bf16, v_bf16);
+    CUDA_CHECK(cudaGetLastError());
+
+    GqaPrefill bf16_args = args;
+    bf16_args.format = kv::Format::bf16;
+    bf16_args.k_cache = k_bf16;
+    bf16_args.v_cache = v_bf16;
+    run_gqa_prefill<GqaFmtTag<GqaKvKind::bf16>, true>(bf16_args, kv_len, gate_hs, gate_rs,
+                                                      scale_log2e, stream);
+}
+
 }  // namespace
+
+std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
+                                      const GqaShape& shape) noexcept {
+    if (!kv::is_sealed(format) || kv_len <= 0 || kv_len > k_gqa_prefill_unpack_max_kv ||
+        shape.kv_heads <= 0 || shape.head_dim != k_gqa_head_dim) {
+        return 0;
+    }
+    return std::size_t{2} * static_cast<std::size_t>(kv_len) *
+           static_cast<std::size_t>(shape.kv_heads) * k_gqa_head_dim * sizeof(uint16_t);
+}
 
 void gqa_prefill(const GqaPrefill& args, Stream stream) {
     if (args.tokens <= 0) return;
@@ -822,6 +999,26 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
     const float scale_log2e = attn_scale * k_log2e;
 
     auto s = static_cast<cudaStream_t>(stream);
+    if (kv::is_sealed(args.format)) {
+        const std::size_t need_bytes = gqa_prefill_scratch_bytes(args.format, kv_len, args.shape);
+        void* scratch_ptr = nullptr;
+        if (need_bytes > 0) {
+            if (args.scratch != nullptr && args.scratch_bytes >= need_bytes) {
+                scratch_ptr = args.scratch;
+            } else {
+                scratch_ptr = seal_unpack_scratch(need_bytes);
+            }
+        }
+        if (scratch_ptr != nullptr) {
+            dispatch_gqa_format(args.format, [&](auto tag) {
+                if constexpr (decltype(tag)::k_is_seal) {
+                    run_seal_unpack_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs,
+                                                           scale_log2e, scratch_ptr, s);
+                }
+            });
+            return;
+        }
+    }
     dispatch_gqa_format(args.format, [&](auto tag) {
         run_gqa_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs, scale_log2e, s);
     });

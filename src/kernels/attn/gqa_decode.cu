@@ -101,10 +101,12 @@ pack_gqa_fp8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restri
 }
 
 template <int B>
-__global__ void __launch_bounds__(k_pack_nt, 1)
-pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ src, const uint16_t* __restrict__ win,
-                            int kv_heads, int64_t pos0, int64_t b_start, int n_blocks, int kv,
-                            char* __restrict__ cache, char* __restrict__ aux_cache) {
+__global__ void __launch_bounds__(k_pack_nt, 2)
+pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ k_win,
+                            const uint16_t* __restrict__ v_src, const uint16_t* __restrict__ v_win,
+                            int kv_heads, int64_t pos0, int64_t b_start, int n_blocks, int kv_base,
+                            char* __restrict__ k_cache, char* __restrict__ v_cache,
+                            char* __restrict__ aux_cache) {
     using S = GqaPackBlockSmem<B>;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(B * 256 + 32);
 
@@ -112,6 +114,10 @@ pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ src, const uint16_t* __
     const int total_items = n_blocks * kv_heads * k_gqa_halves;
     const int idx = static_cast<int>(blockIdx.x);
     if (idx >= total_items) return;
+    const int kv = kv_base + static_cast<int>(blockIdx.y);
+    const uint16_t* const src = (kv == 0) ? k_src : v_src;
+    const uint16_t* const win = (kv == 0) ? k_win : v_win;
+    char* const cache = (kv == 0) ? k_cache : v_cache;
 
     const int h = idx % k_gqa_halves;
     const int tmp = idx / k_gqa_halves;
@@ -328,9 +334,39 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     auto* const s_scores = reinterpret_cast<float*>(smc + S::k_scores_off);
     auto* const s_toks = reinterpret_cast<int32_t*>(smc + S::k_toks_off);
 
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int ctx_len = static_cast<int>(p0 + mi + 1);
+    const int cache_len = static_cast<int>(p0 + m);
+    const int boundary = Tag::k_is_seal ? seal_boundary_dev(cache_len) : 0;
+
+    const bool is_sparse =
+        (selected_blocks != nullptr && top_blocks > 0 && ctx_len > budget_tokens);
+    const int n_pool_blocks = ctx_len / compress_ratio;
+    const int tail_start = n_pool_blocks * compress_ratio;
+    const int tail_len = ctx_len - tail_start;
+    const int sel_tokens = top_blocks * compress_ratio;
+    const int total_slots = is_sparse ? (sel_tokens + tail_len) : ctx_len;
+
+    const int eff_splits =
+        (splits == 1 || total_slots <= 16)
+            ? 1
+            : min(splits, (total_slots + 15) / 16);
+    if (splits > 1 && sp >= eff_splits) {
+        if (active_q && lane == 0) {
+            float* const p_row =
+                partials +
+                (static_cast<std::size_t>(mi * q_heads + hq) * splits + sp) * k_part_stride;
+            p_row[k_gqa_d] = k_neg_init;
+            p_row[k_gqa_d + 1] = 0.0f;
+        }
+        return;
+    }
+
     if constexpr (Tag::k_is_seal) {
-        fill_seal_lut<1>(s_lut, tid, k_gqa_nt);
-        __syncthreads();
+        if (boundary > k_seal_sink) {
+            fill_seal_lut<1>(s_lut, tid, k_gqa_nt);
+            __syncthreads();
+        }
     }
 
     float q0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -346,20 +382,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
         }
     }
 
-    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int ctx_len = static_cast<int>(p0 + mi + 1);
-    const int cache_len = static_cast<int>(p0 + m);
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(cache_len) : 0;
-
-    const bool is_sparse =
-        (selected_blocks != nullptr && top_blocks > 0 && ctx_len > budget_tokens);
-    const int n_pool_blocks = ctx_len / compress_ratio;
-    const int tail_start = n_pool_blocks * compress_ratio;
-    const int tail_len = ctx_len - tail_start;
-    const int sel_tokens = top_blocks * compress_ratio;
-    const int total_slots = is_sparse ? (sel_tokens + tail_len) : ctx_len;
-
-    const int chunk = (total_slots + splits - 1) / splits;
+    const int chunk = (total_slots + eff_splits - 1) / eff_splits;
     const int s_lo = sp * chunk;
     const int s_hi = (s_lo + chunk < total_slots) ? (s_lo + chunk) : total_slots;
     const int32_t* const sel_row =
@@ -494,18 +517,22 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
 }
 
 template <int B>
-void launch_pack_gqa_seal_blocks(const uint16_t* src, const uint16_t* win, int kv_heads,
-                                 int64_t pos0, int64_t b_start, int n_blocks, int kv, char* cache,
-                                 char* aux_cache, cudaStream_t stream) {
+void launch_pack_gqa_seal_blocks(const uint16_t* k_src, const uint16_t* k_win,
+                                 const uint16_t* v_src, const uint16_t* v_win, int kv_heads,
+                                 int64_t pos0, int64_t b_start, int n_blocks, int kv_base,
+                                 int kv_count, char* k_cache, char* v_cache, char* aux_cache,
+                                 cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
     static const bool attr_ok = [] {
         configure_max_smem(pack_gqa_seal_blocks_kernel<B>, k_smem);
         return true;
     }();
     (void)attr_ok;
-    const unsigned grid = static_cast<unsigned>(n_blocks * kv_heads * k_gqa_halves);
+    const dim3 grid(static_cast<unsigned>(n_blocks * kv_heads * k_gqa_halves),
+                    static_cast<unsigned>(kv_count));
     pack_gqa_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(
-        src, win, kv_heads, pos0, b_start, n_blocks, kv, cache, aux_cache);
+        k_src, k_win, v_src, v_win, kv_heads, pos0, b_start, n_blocks, kv_base, k_cache, v_cache,
+        aux_cache);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -514,19 +541,29 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
     const int kv_heads = args.shape.kv_heads;
     if (args.pos_dev == nullptr) {
         const int64_t n_end = args.pos0 + args.tokens;
-        const int64_t earliest = std::max<int64_t>(k_seal_sink, args.pos0 - k_seal_eff_tail);
+        const int64_t earliest = std::max<int64_t>(k_seal_sink, args.pos0 - k_seal_delta);
         const int64_t b_start = earliest / k_seal_blk;
-        const int64_t b_end = n_end / k_seal_blk;
+        const int64_t seal_hi =
+            std::max<int64_t>(k_seal_sink, n_end - k_seal_delta + k_seal_blk - 1);
+        const int64_t b_end = seal_hi / k_seal_blk;
         if (b_end > b_start) {
             const int n_blocks = static_cast<int>(b_end - b_start);
-            launch_pack_gqa_seal_blocks<B_K>(
-                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.k_win),
-                kv_heads, args.pos0, b_start, n_blocks, 0, static_cast<char*>(args.k_cache),
-                static_cast<char*>(args.aux_cache), stream);
-            launch_pack_gqa_seal_blocks<B_V>(
-                static_cast<const uint16_t*>(args.v), static_cast<const uint16_t*>(args.v_win),
-                kv_heads, args.pos0, b_start, n_blocks, 1, static_cast<char*>(args.v_cache),
-                static_cast<char*>(args.aux_cache), stream);
+            const auto* const ks = static_cast<const uint16_t*>(args.k);
+            const auto* const kw = static_cast<const uint16_t*>(args.k_win);
+            const auto* const vs = static_cast<const uint16_t*>(args.v);
+            const auto* const vw = static_cast<const uint16_t*>(args.v_win);
+            auto* const kc = static_cast<char*>(args.k_cache);
+            auto* const vc = static_cast<char*>(args.v_cache);
+            auto* const ac = static_cast<char*>(args.aux_cache);
+            if constexpr (B_K == B_V) {
+                launch_pack_gqa_seal_blocks<B_K>(ks, kw, vs, vw, kv_heads, args.pos0, b_start,
+                                                 n_blocks, 0, 2, kc, vc, ac, stream);
+            } else {
+                launch_pack_gqa_seal_blocks<B_K>(ks, kw, vs, vw, kv_heads, args.pos0, b_start,
+                                                 n_blocks, 0, 1, kc, vc, ac, stream);
+                launch_pack_gqa_seal_blocks<B_V>(ks, kw, vs, vw, kv_heads, args.pos0, b_start,
+                                                 n_blocks, 1, 1, kc, vc, ac, stream);
+            }
         }
     }
 
@@ -714,9 +751,13 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
                               : ctx_hi;
     }
 
+    const int q_groups = (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
+    const int base_ctas = std::max(1, args.m * args.shape.kv_heads * q_groups);
+    const int max_sp = std::clamp(128 / base_ctas, 1, k_gqa_max_splits);
+
     int splits = 1;
-    if (has_scratch && eff_keys > 128) {
-        splits = std::min(k_gqa_max_splits, (eff_keys + 127) / 128);
+    if (has_scratch && eff_keys > 16) {
+        splits = std::min(max_sp, (eff_keys + 15) / 16);
     }
 
     auto s = static_cast<cudaStream_t>(stream);

@@ -38,7 +38,7 @@ struct PackBlockSmem {
 };
 
 template <int B>
-__global__ void __launch_bounds__(k_pack_nt, 1)
+__global__ void __launch_bounds__(k_pack_nt, 2)
 pack_seal_blocks_kernel(const uint16_t* __restrict__ src, const uint16_t* __restrict__ win,
                         int64_t pos0, int64_t b_start, int n_blocks, int kv,
                         char* __restrict__ cache, char* __restrict__ aux_cache) {
@@ -279,7 +279,7 @@ void launch_seal_step(const SealStepParams& p, cudaStream_t stream) {
 template <int B_K, int B_V>
 void run_pack_seal(const PackKv& args, cudaStream_t stream) {
     const int64_t n_end = args.pos0 + args.tokens;
-    const int64_t earliest = std::max<int64_t>(k_seal_sink, args.pos0 - k_seal_eff_tail);
+    const int64_t earliest = std::max<int64_t>(k_seal_sink, args.pos0 - k_seal_delta);
     const int64_t b_start = (earliest / k_seal_blk);
     const int64_t b_end = n_end / k_seal_blk;
     if (b_end > b_start) {

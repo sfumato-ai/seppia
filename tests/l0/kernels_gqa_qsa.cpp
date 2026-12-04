@@ -725,6 +725,157 @@ void test_qsa_tc_and_sparse_prefill(const GpuContext& gpu, kv::Format fmt, int t
                 with_gate ? 1 : 0, rel, cos);
 }
 
+
+void test_gqa_seal_chunked_and_multiturn(const GpuContext& gpu, kv::Format fmt, uint64_t seed) {
+    Rng rng(seed);
+    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
+    constexpr int c0 = 237;
+    constexpr int c1 = 363;
+    constexpr int dec_steps = 17;
+    constexpr int c2 = 128;
+    constexpr int total_ctx = c0 + c1 + dec_steps + c2;
+
+    const auto k_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
+    const auto v_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
+    const auto q_turn2 = randn_bf16(rng, static_cast<std::size_t>(c2) * k_hq * k_d, 0.5);
+
+    DeviceArray<uint16_t> d_k(to_bf16(k_all));
+    DeviceArray<uint16_t> d_v(to_bf16(v_all));
+    DeviceArray<uint16_t> d_q(to_bf16(q_turn2));
+    DeviceArray<uint16_t> d_out_auto(static_cast<std::size_t>(c2) * k_hq * k_d);
+    DeviceArray<uint16_t> d_out_ws(static_cast<std::size_t>(c2) * k_hq * k_d);
+
+    PackedKv kv_buf(fmt, total_ctx, k_hkv, k_d);
+
+    auto pack_chunk = [&](int pos0, int toks) {
+        attn::GqaPackKv pk{};
+        pk.format = fmt;
+        pk.k = d_k.get() + static_cast<std::size_t>(pos0) * k_hkv * k_d;
+        pk.v = d_v.get() + static_cast<std::size_t>(pos0) * k_hkv * k_d;
+        pk.tokens = toks;
+        pk.pos0 = pos0;
+        pk.shape = shape;
+        kv_buf.bind(pk);
+        attn::gqa_pack_kv(pk, gpu.stream.get());
+    };
+
+    pack_chunk(0, c0);
+    pack_chunk(c0, c1);
+
+    DeviceArray<int64_t> d_pos(1);
+    for (int p = c0 + c1; p < c0 + c1 + dec_steps; ++p) {
+        d_pos.upload(std::vector<int64_t>{p});
+        attn::GqaPackKv dp{};
+        dp.format = fmt;
+        dp.k = d_k.get() + static_cast<std::size_t>(p) * k_hkv * k_d;
+        dp.v = d_v.get() + static_cast<std::size_t>(p) * k_hkv * k_d;
+        dp.tokens = 1;
+        dp.pos_dev = d_pos.get();
+        dp.shape = shape;
+        kv_buf.bind(dp);
+        attn::gqa_pack_kv(dp, gpu.stream.get());
+
+        attn::GqaSealStep st{};
+        st.format = fmt;
+        st.pos = d_pos.get();
+        st.m = 1;
+        st.layers = 1;
+        st.k_cache[0] = kv_buf.seal->k_cache.get();
+        st.v_cache[0] = kv_buf.seal->v_cache.get();
+        st.aux_cache[0] = kv_buf.seal->aux_cache.get();
+        st.k_win[0] = kv_buf.seal->k_win.get();
+        st.v_win[0] = kv_buf.seal->v_win.get();
+        st.shape = shape;
+        attn::gqa_seal_step(st, gpu.stream.get());
+        gpu.sync();
+    }
+
+    const int turn2_pos0 = c0 + c1 + dec_steps;
+    pack_chunk(turn2_pos0, c2);
+
+    attn::GqaPrefill pre{};
+    pre.q = d_q.get();
+    pre.format = fmt;
+    kv_buf.bind(pre);
+    pre.tokens = c2;
+    pre.pos0 = turn2_pos0;
+    pre.kv_len = total_ctx;
+    pre.out = d_out_auto.get();
+    pre.shape = shape;
+    attn::gqa_prefill(pre, gpu.stream.get());
+
+    const std::size_t ws_b = attn::gqa_prefill_scratch_bytes(fmt, total_ctx, shape);
+    SEPPIA_TEST_CHECK(ws_b > 0);
+    DeviceArray<uint8_t> d_ws(ws_b);
+    pre.scratch = d_ws.get();
+    pre.scratch_bytes = ws_b;
+    pre.out = d_out_ws.get();
+    attn::gqa_prefill(pre, gpu.stream.get());
+    gpu.sync();
+
+    const auto got_auto_u16 = d_out_auto.download();
+    const auto got_ws_u16 = d_out_ws.download();
+    SEPPIA_TEST_CHECK(got_auto_u16 == got_ws_u16);
+
+    const auto ref =
+        cpu_gqa_ref(q_turn2, k_all, v_all, nullptr, k_d, k_hq * k_d, c2, turn2_pos0, k_hq, k_hkv,
+                    k_d, nullptr);
+    const auto got = bf16_download(d_out_ws);
+    const double rel = rel_l2_err(got, ref);
+    const double cos = cosine_sim(got, ref);
+    check_gqa_accuracy(fmt, rel, cos);
+    std::printf("  gqa_multiturn_%s ctx=%d: rel=%.5f cos=%.6f (auto==ws exact)\n",
+                std::string(kv::name_of(fmt)).c_str(), total_ctx, rel, cos);
+}
+
+void test_gqa_short_ctx_decode(const GpuContext& gpu, kv::Format fmt, int total_ctx, int m_decode,
+                               bool use_pos_dev, uint64_t seed) {
+    Rng rng(seed);
+    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
+    const auto k_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
+    const auto v_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
+    const auto q_dec = randn_bf16(rng, static_cast<std::size_t>(m_decode) * k_hq * k_d, 0.5);
+
+    DeviceArray<uint16_t> d_k(to_bf16(k_all));
+    DeviceArray<uint16_t> d_v(to_bf16(v_all));
+    DeviceArray<uint16_t> d_q(to_bf16(q_dec));
+    DeviceArray<uint16_t> d_out(static_cast<std::size_t>(m_decode) * k_hq * k_d);
+
+    PackedKv kv_buf(fmt, total_ctx, k_hkv, k_d);
+    kv_buf.pack_all(gpu, fmt, d_k.get(), d_v.get(), total_ctx, shape);
+
+    const std::size_t scratch_b = attn::gqa_decode_scratch_bytes(m_decode, shape);
+    DeviceArray<uint8_t> d_scratch(scratch_b);
+    const int dec_pos0 = total_ctx - m_decode;
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{dec_pos0});
+
+    attn::GqaDecode dec{};
+    dec.q = d_q.get();
+    dec.m = m_decode;
+    dec.format = fmt;
+    kv_buf.bind(dec);
+    dec.pos0 = use_pos_dev ? 0 : dec_pos0;
+    dec.pos_dev = use_pos_dev ? d_pos.get() : nullptr;
+    dec.max_ctx_tokens = 32768;
+    dec.scratch = d_scratch.get();
+    dec.scratch_bytes = scratch_b;
+    dec.out = d_out.get();
+    dec.shape = shape;
+    attn::gqa_decode(dec, gpu.stream.get());
+    gpu.sync();
+
+    const auto ref =
+        cpu_gqa_ref(q_dec, k_all, v_all, nullptr, k_d, k_hq * k_d, m_decode, dec_pos0, k_hq, k_hkv,
+                    k_d, nullptr);
+    const auto got = bf16_download(d_out);
+    const double rel = rel_l2_err(got, ref);
+    const double cos = cosine_sim(got, ref);
+    check_gqa_accuracy(fmt, rel, cos);
+    std::printf("  gqa_short_dec_%s ctx=%d m=%d pos_dev=%d: rel=%.5f cos=%.6f\n",
+                std::string(kv::name_of(fmt)).c_str(), total_ctx, m_decode, use_pos_dev ? 1 : 0,
+                rel, cos);
+}
+
 template <class Fn>
 double bench_ms(const GpuContext& gpu, Fn&& fn, int warmup = 5, int iters = 20) {
     for (int i = 0; i < warmup; ++i) fn();
@@ -851,6 +1002,73 @@ void run_benchmarks(const GpuContext& gpu) {
         std::printf("  T=%4d qsa_select: full_m=%.3f ms  slice16=%.3f ms\n", T, qsa_full_ms,
                     qsa_s16_ms);
     }
+
+    {
+        constexpr int k_chunks = 4;
+        constexpr int k_chunk = 1024;
+        constexpr int k_tot = k_chunks * k_chunk;
+        const auto k_h = randn_bf16(rng, static_cast<std::size_t>(k_tot) * k_hkv * k_d, 0.5);
+        const auto v_h = randn_bf16(rng, static_cast<std::size_t>(k_tot) * k_hkv * k_d, 0.5);
+        DeviceArray<uint16_t> d_k(to_bf16(k_h));
+        DeviceArray<uint16_t> d_v(to_bf16(v_h));
+        PackedKv kv_buf(kv::Format::seal2, k_tot, k_hkv, k_d);
+        const double pack_ms = bench_ms(gpu, [&] {
+            for (int c = 0; c < k_chunks; ++c) {
+                attn::GqaPackKv pk{};
+                pk.format = kv::Format::seal2;
+                pk.k = d_k.get() + static_cast<std::size_t>(c * k_chunk) * k_hkv * k_d;
+                pk.v = d_v.get() + static_cast<std::size_t>(c * k_chunk) * k_hkv * k_d;
+                pk.tokens = k_chunk;
+                pk.pos0 = c * k_chunk;
+                pk.shape = shape;
+                kv_buf.bind(pk);
+                attn::gqa_pack_kv(pk, gpu.stream.get());
+            }
+        });
+        std::printf("  pack_kv seal2 4x1024 (1 layer): %.3f ms (10 layers est: %.2f ms)\n", pack_ms,
+                    pack_ms * 10.0);
+
+        for (int ctx : {128, 256, 2048}) {
+            for (int m : {1, 8}) {
+                const auto q_h = randn_bf16(rng, static_cast<std::size_t>(m) * k_hq * k_d, 0.5);
+                DeviceArray<uint16_t> d_q(to_bf16(q_h));
+                DeviceArray<uint16_t> d_o(static_cast<std::size_t>(m) * k_hq * k_d);
+                const std::size_t sc_b = attn::gqa_decode_scratch_bytes(m, shape);
+                DeviceArray<uint8_t> d_sc(sc_b);
+                DeviceArray<int64_t> d_pos(std::vector<int64_t>{ctx - m});
+                const double dec_dev_ms = bench_ms(gpu, [&] {
+                    attn::GqaDecode dec{};
+                    dec.q = d_q.get();
+                    dec.m = m;
+                    dec.format = kv::Format::seal2;
+                    kv_buf.bind(dec);
+                    dec.pos_dev = d_pos.get();
+                    dec.max_ctx_tokens = 32768;
+                    dec.scratch = d_sc.get();
+                    dec.scratch_bytes = sc_b;
+                    dec.out = d_o.get();
+                    dec.shape = shape;
+                    attn::gqa_decode(dec, gpu.stream.get());
+                });
+                const double dec_host_ms = bench_ms(gpu, [&] {
+                    attn::GqaDecode dec{};
+                    dec.q = d_q.get();
+                    dec.m = m;
+                    dec.format = kv::Format::seal2;
+                    kv_buf.bind(dec);
+                    dec.pos0 = ctx - m;
+                    dec.scratch = d_sc.get();
+                    dec.scratch_bytes = sc_b;
+                    dec.out = d_o.get();
+                    dec.shape = shape;
+                    attn::gqa_decode(dec, gpu.stream.get());
+                });
+                std::printf(
+                    "  gqa_decode seal2 ctx=%4d M=%d: pos_dev=%.4f ms (10L=%.3f ms) host=%.4f ms\n",
+                    ctx, m, dec_dev_ms, dec_dev_ms * 10.0, dec_host_ms);
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -885,6 +1103,13 @@ int main(int argc, char** argv) {
     test_qsa_tc_and_sparse_prefill(gpu, kv::Format::fp8, 333, 0, 256, true, 303);
     test_qsa_tc_and_sparse_prefill(gpu, kv::Format::seal2, 333, 0, 256, true, 304);
     test_qsa_tc_and_sparse_prefill(gpu, kv::Format::seal3, 405, 368, 256, true, 305);
+
+    test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
+    test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
+    test_gqa_short_ctx_decode(gpu, kv::Format::seal2, 64, 1, true, 403);
+    test_gqa_short_ctx_decode(gpu, kv::Format::seal2, 128, 8, true, 404);
+    test_gqa_short_ctx_decode(gpu, kv::Format::seal2, 256, 8, false, 405);
+    test_gqa_short_ctx_decode(gpu, kv::Format::bf16, 128, 8, true, 406);
 
     std::printf("PASS: kernels_gqa_qsa\n");
     return 0;

@@ -210,10 +210,16 @@ struct GqaPrefill {
     float scale = 0.0f;
     void* out = nullptr;
     GqaShape shape{};
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
 
+inline constexpr int k_gqa_prefill_unpack_max_kv = 16384;
+
+std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
+                                      const GqaShape& shape = {}) noexcept;
 void gqa_prefill(const GqaPrefill& args, Stream stream);
 
 }  // namespace seppia::kernels::attn
