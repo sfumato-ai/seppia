@@ -181,6 +181,7 @@ int serve(int argc, char** argv) {
         }
         srv_opts.images.enabled = engine->has_vision();
         srv_opts.images.limits.max_tokens = image_max_tokens;
+        srv_opts.images.limits.tile_px = engine->vision_tile_px();
         srv_opts.images.max_images = max_images;
         srv_opts.images.max_total_tokens = max_image_tokens;
 

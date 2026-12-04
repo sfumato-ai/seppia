@@ -13,6 +13,7 @@
 #include "models/common/model.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -222,6 +223,8 @@ struct State {
     std::vector<int32_t> ckpt_token_history;
     int cur_pos = 0;
     int ckpt_pos = 0;
+    int64_t rope_pos_delta = 0;
+    int64_t ckpt_rope_pos_delta = 0;
     int last_set_m = 1;
     std::array<int32_t, k_max_decode_m> last_set_tokens{};
 };
@@ -247,7 +250,8 @@ class Qwen4Runtime final : public ModelRuntime {
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return vision_ != nullptr; }
+    int vision_tile_px() const noexcept override { return vk::k_tile; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
@@ -312,15 +316,16 @@ class Qwen4Runtime final : public ModelRuntime {
                                             bool record_snapshots) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
                                             nn::Tensor<const __nv_bfloat16> x, int pos0,
-                                            const int64_t* pos_dev, bool is_prefill) const;
+                                            const int64_t* pos_dev, const int32_t* mrope_thw,
+                                            bool is_prefill) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
                              const float* next_norm_w, nn::Tensor<__nv_bfloat16> hc_norm_out,
                              bool is_prefill) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid,
-                   const float* next_norm_w, int pos0, const int64_t* pos_dev, bool is_prefill,
-                   bool record_snapshots) const;
+                   const float* next_norm_w, int pos0, const int64_t* pos_dev,
+                   const int32_t* mrope_thw, bool is_prefill, bool record_snapshots) const;
 
     void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots) const;
     void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots) const;
@@ -334,6 +339,7 @@ class Qwen4Runtime final : public ModelRuntime {
     cuda::OwnedStream stream_;
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
+    std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;

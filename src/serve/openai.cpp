@@ -332,8 +332,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     ChatRequest req;
     if (!image_parts.empty()) {
-        const int32_t placeholder_id =
-            fmt.tokenizer().token_id(text::k_image_placeholder).value_or(k_fallback_image_placeholder_id);
+        std::optional<int32_t> ph = fmt.tokenizer().token_id(text::k_image_placeholder);
+        if (!ph) ph = fmt.tokenizer().token_id("<|image_pad|>");
+        const int32_t placeholder_id = ph.value_or(k_fallback_image_placeholder_id);
         expand_images(image_parts, image_options, placeholder_id, rendered.ids, req.images);
     }
 

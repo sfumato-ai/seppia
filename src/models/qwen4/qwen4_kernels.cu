@@ -1036,4 +1036,60 @@ void hc_contract_to_tap(const __nv_bfloat16* hc_state, uint16_t* taps, int token
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(k_threads)
+imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
+                        const int32_t* __restrict__ mrope_thw, int q_heads, int total_heads,
+                        int head_dim, int half_dim, float neg_2_log_theta_over_d) {
+    const int token = static_cast<int>(blockIdx.x);
+    const int idx = static_cast<int>(blockIdx.y) * k_threads + static_cast<int>(threadIdx.x);
+    if (idx >= total_heads * half_dim) return;
+
+    const int head = idx / half_dim;
+    const int pair = idx - head * half_dim;
+    const int32_t pos = mrope_thw[static_cast<std::size_t>(token) * 3 + (pair % 3)];
+
+    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
+    constexpr float k_inv_two_pi = 0.15915494309189533577f;
+    constexpr float k_two_pi_hi = 6.28318500518798828125f;
+    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
+    const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
+    const float angle = static_cast<float>(pos) * inv_freq;
+    const float turns = rintf(angle * k_inv_two_pi);
+    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
+    float s = 0.0f;
+    float c = 0.0f;
+    __sincosf(rem, &s, &c);
+
+    __nv_bfloat16* vec =
+        (head < q_heads)
+            ? (q + (static_cast<std::size_t>(token) * q_heads + head) * head_dim)
+            : (k + (static_cast<std::size_t>(token) * (total_heads - q_heads) + (head - q_heads)) *
+                       head_dim);
+    const float x0 = __bfloat162float(vec[pair]);
+    const float x1 = __bfloat162float(vec[pair + half_dim]);
+    vec[pair] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
+    vec[pair + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+}
+
+void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
+                            int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
+                            float rope_theta, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(q != nullptr && mrope_thw != nullptr && q_heads > 0 && head_dim > 0 &&
+                     rotary_dim > 0 && rotary_dim <= head_dim && (rotary_dim % 2) == 0 &&
+                     rope_theta > 1.0f,
+                 "qwen4::apply_imrope_neox_bf16: invalid arguments");
+    const int active_kv = k != nullptr ? kv_heads : 0;
+    const int half_dim = rotary_dim / 2;
+    const int total_heads = q_heads + active_kv;
+    const float neg_2_log_theta_over_d = static_cast<float>(
+        -2.0 * std::log(static_cast<double>(rope_theta)) / static_cast<double>(rotary_dim));
+    const unsigned blocks_y = static_cast<unsigned>(
+        math::ceil_div(static_cast<std::size_t>(total_heads) * half_dim, std::size_t{k_threads}));
+    const dim3 grid(static_cast<unsigned>(tokens), blocks_y);
+    imrope_neox_bf16_kernel<<<grid, k_threads, 0, stream>>>(
+        q, k, mrope_thw, q_heads, total_heads, head_dim, half_dim, neg_2_log_theta_over_d);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4

@@ -101,6 +101,7 @@ struct EngineFlags {
     bool vision = false;
     bool no_vision = false;
     std::string vision_path;
+    std::string mmproj_path;
     std::string ple_path;
     std::string layer_policy;
     std::string quant_override_dir;

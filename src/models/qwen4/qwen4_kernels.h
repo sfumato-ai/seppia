@@ -63,4 +63,8 @@ void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream
 void hc_contract_to_tap(const __nv_bfloat16* hc_state, uint16_t* taps, int tokens, int hidden,
                         int hc_count, int num_taps, int tap_slot, cudaStream_t stream);
 
+void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
+                            int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
+                            float rope_theta, cudaStream_t stream);
+
 }  // namespace seppia::models::qwen4::kernels_q4

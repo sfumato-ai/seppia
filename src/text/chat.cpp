@@ -540,8 +540,16 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
       if (c.is_array()) {
         std::string out;
         for (const auto& item : c) {
-          if (item.is_string()) out += item.get<std::string>();
-          else if (item.is_object() && item.value("type", "") == "text") out += item.value("text", "");
+          if (item.is_string()) {
+            out += item.get<std::string>();
+          } else if (item.is_object()) {
+            const std::string t = item.value("type", "");
+            if (t == "text" || t == "input_text") {
+              out += item.value("text", "");
+            } else if (t == "image" || t == "image_url" || t == "input_image") {
+              out += "<|vision_start|><|image_pad|><|vision_end|>";
+            }
+          }
         }
         return out;
       }

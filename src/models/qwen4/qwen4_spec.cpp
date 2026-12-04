@@ -42,14 +42,15 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
         state_->last_set_tokens[static_cast<std::size_t>(i)] = tokens[static_cast<std::size_t>(i)];
         state_->host_tokens_pinned[i] = tokens[static_cast<std::size_t>(i)];
     }
-    *state_->host_pos_pinned = static_cast<int64_t>(position);
+    state_->host_pos_pinned[0] = static_cast<int64_t>(position);
+    state_->host_pos_pinned[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
     state_->last_set_m = m;
     state_->cur_pos = position;
 
     CUDA_CHECK(cudaMemcpyAsync(state_->dev_tokens, state_->host_tokens_pinned,
                                static_cast<std::size_t>(m) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_.get()));
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned, sizeof(int64_t),
+    CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
                                cudaMemcpyHostToDevice, stream_.get()));
 }
 

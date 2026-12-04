@@ -41,7 +41,7 @@ enum class SlidingPrefillPath : uint8_t { whole_chunk, split_1024_l2 };
 enum class GatesRouterPath : uint8_t { coop_grid, non_coop, cluster_reduce };
 enum class L2HintMode : uint8_t { off, evict_first };
 enum class PdlMode : uint8_t { off, on };
-enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, int8 };
+enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, int8, int4 };
 
 struct Paths {
     AttnPath attn = AttnPath::atomic_reduce;

@@ -60,6 +60,16 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
 
+    if (!cfg_.vision_disabled) {
+        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
+        if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
+        if (vpath.has_value()) {
+            vision_ = std::make_unique<VisionEncoder>(*vpath, cfg_.facts,
+                                                      cfg_.profile.precision.paths,
+                                                      cfg_.profile.precision.vision, stream_.get());
+        }
+    }
+
     const gpu::Paths& paths = cfg_.profile.precision.paths;
     auto& ps = perf::state();
     ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
@@ -73,6 +83,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
     graphs_.clear();
+    vision_.reset();
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
     }
@@ -278,7 +289,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
         ArenaPack b;
         const std::size_t o_tok = b.add("tok", k_max_decode_m * sizeof(int32_t), k_align);
-        const std::size_t o_pos = b.add("pos", sizeof(int64_t), k_align);
+        const std::size_t o_pos = b.add("pos", 2 * sizeof(int64_t), k_align);
         const std::size_t o_emb =
             b.add("emb_stage", static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align);
         const std::size_t o_hc =
@@ -402,6 +413,7 @@ void Qwen4Runtime::allocate_scratch() {
     auto hc_state = mp.alloc<__nv_bfloat16>(chunk_cap, hc_dim);
     auto hc_norm = mp.alloc<__nv_bfloat16>(chunk_cap, hc_dim);
     if (num_taps_ > 0) (void)mp.alloc<uint16_t>(chunk_cap, num_taps_ * model_.hidden);
+    (void)mp.alloc<int32_t>(chunk_cap, 3);
     {
         auto sc = mp.scope();
         if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(chunk_cap, 1);
@@ -410,7 +422,8 @@ void Qwen4Runtime::allocate_scratch() {
     bool hc_norm_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
         run_layer(mp, il, hc_state, hc_norm, hc_norm_valid,
-                  next_layer_norm_w(il, model_.num_layers, false), 0, nullptr, true, false);
+                  next_layer_norm_w(il, model_.num_layers, false), 0, nullptr, nullptr, true,
+                  false);
     }
     {
         auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
@@ -458,6 +471,7 @@ void Qwen4Runtime::reset_state() {
     }
     state_->token_history.clear();
     state_->cur_pos = 0;
+    state_->rope_pos_delta = 0;
 }
 
 std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
@@ -498,6 +512,7 @@ void Qwen4Runtime::save_device_checkpoint() {
                                cudaMemcpyDeviceToDevice, stream_.get()));
     state_->ckpt_token_history = state_->token_history;
     state_->ckpt_pos = state_->cur_pos;
+    state_->ckpt_rope_pos_delta = state_->rope_pos_delta;
 }
 
 void Qwen4Runtime::restore_device_checkpoint() {
@@ -524,6 +539,7 @@ void Qwen4Runtime::restore_device_checkpoint() {
     }
     state_->token_history = state_->ckpt_token_history;
     state_->cur_pos = state_->ckpt_pos;
+    state_->rope_pos_delta = state_->ckpt_rope_pos_delta;
 }
 
 std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {

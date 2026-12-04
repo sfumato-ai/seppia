@@ -169,14 +169,16 @@ bool starts_with_nocase(std::string_view text, std::string_view prefix) noexcept
 
 }  // namespace
 
-int tokens(int height_px, int width_px) noexcept {
-  return ((height_px + k_tile_px - 1) / k_tile_px) * ((width_px + k_tile_px - 1) / k_tile_px);
+int tokens(int height_px, int width_px, int tile_px) noexcept {
+  const int step = tile_px > 0 ? tile_px : k_tile_px;
+  return ((height_px + step - 1) / step) * ((width_px + step - 1) / step);
 }
 
-std::pair<int, int> fit(int height_px, int width_px, int max_tokens) {
-  if (tokens(height_px, width_px) <= max_tokens) return {height_px, width_px};
+std::pair<int, int> fit(int height_px, int width_px, int max_tokens, int tile_px) {
+  const int step = tile_px > 0 ? tile_px : k_tile_px;
+  if (tokens(height_px, width_px, step) <= max_tokens) return {height_px, width_px};
   const double scale =
-      std::sqrt(double(max_tokens) * k_tile_px * k_tile_px / (double(height_px) * double(width_px)));
+      std::sqrt(double(max_tokens) * step * step / (double(height_px) * double(width_px)));
   const bool wide = width_px >= height_px;
   int longer = std::max(1, int(std::floor((wide ? width_px : height_px) * scale)));
   const double ratio = double(wide ? height_px : width_px) / double(wide ? width_px : height_px);
@@ -184,7 +186,7 @@ std::pair<int, int> fit(int height_px, int width_px, int max_tokens) {
     const int shorter = std::max(1, int(std::lround(longer * ratio)));
     const int h = wide ? shorter : longer;
     const int w = wide ? longer : shorter;
-    if (tokens(h, w) <= max_tokens || longer == 1) return {h, w};
+    if (tokens(h, w, step) <= max_tokens || longer == 1) return {h, w};
   }
 }
 
@@ -260,12 +262,15 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
   composite_to_rgb(raw, rgb);
   raw.pixels.reset();
 
-  const auto [out_height_px, out_width_px] = fit(height_px, width_px, std::clamp(limits.max_tokens, 1, k_max_tokens));
+  const int tile_px = limits.tile_px > 0 ? limits.tile_px : k_tile_px;
+  const auto [out_height_px, out_width_px] =
+      fit(height_px, width_px, std::clamp(limits.max_tokens, 1, k_max_tokens), tile_px);
   if (out_height_px != height_px || out_width_px != width_px) {
     rgb = reduce(rgb, height_px, width_px, out_height_px, out_width_px);
   }
   image.width_px = out_width_px;
   image.height_px = out_height_px;
+  image.tile_px = tile_px;
   image.rgb = std::move(rgb);
   image.hash = hash_pixels(image.width_px, image.height_px, image.rgb);
   return image;

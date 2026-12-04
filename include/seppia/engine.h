@@ -143,6 +143,7 @@ class Engine {
     virtual std::string_view model_id() const noexcept = 0;
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual bool has_vision() const noexcept = 0;
+    virtual int vision_tile_px() const noexcept { return 40; }
     virtual LiveStats live_stats() const = 0;
 
     virtual GenerateStats generate(

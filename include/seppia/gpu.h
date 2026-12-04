@@ -44,6 +44,8 @@ inline constexpr auto k_vision_format_names =
         {"bf16", VisionFormat::bf16},
         {"fp8", VisionFormat::fp8},
         {"int8", VisionFormat::int8},
+        {"int4", VisionFormat::int4},
+        {"w4a8", VisionFormat::int4},
     });
 
 enum class CtxMode : uint8_t {

@@ -33,14 +33,15 @@ double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-int image_tile_tokens(const PromptImage& img) noexcept {
+int image_tile_tokens(const PromptImage& img, int tile_px) noexcept {
     if (img.height_px <= 0 || img.width_px <= 0) return 0;
-    const int rows = math::ceil_div(img.height_px, k_image_tile_px);
-    const int cols = math::ceil_div(img.width_px, k_image_tile_px);
+    const int step = tile_px > 0 ? tile_px : k_image_tile_px;
+    const int rows = math::ceil_div(img.height_px, step);
+    const int cols = math::ceil_div(img.width_px, step);
     return rows * cols;
 }
 
-void validate_prompt_images(const Prompt& prompt, bool has_vision) {
+void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) {
     if (!prompt.images.empty() && !has_vision) {
         throw std::invalid_argument("LiveEngine::generate: prompt has images but vision is disabled");
     }
@@ -53,7 +54,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision) {
                                    static_cast<std::size_t>(img.width_px) * 3) {
             throw std::invalid_argument("LiveEngine::generate: invalid prompt image dimensions");
         }
-        const int tokens = image_tile_tokens(img);
+        const int tokens = image_tile_tokens(img, tile_px);
         if (img.token_pos < end || static_cast<int64_t>(img.token_pos) + tokens > n) {
             throw std::invalid_argument("LiveEngine::generate: prompt images overlap or out of bounds");
         }
@@ -67,7 +68,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision) {
     }
     bool covered = negative_count == total_img_tokens;
     for (const PromptImage& img : prompt.images) {
-        const int tokens = image_tile_tokens(img);
+        const int tokens = image_tile_tokens(img, tile_px);
         for (int k = 0; covered && k < tokens; ++k) {
             covered = prompt.ids[static_cast<std::size_t>(img.token_pos + k)] < 0;
         }
@@ -214,6 +215,7 @@ class LiveEngine final : public Engine {
     std::string_view model_id() const noexcept override { return model_id_; }
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
+    int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
     LiveStats live_stats() const override {
         LiveStats out;
@@ -235,7 +237,7 @@ class LiveEngine final : public Engine {
         if (max_new_tokens < 0) {
             throw std::invalid_argument("LiveEngine::generate: max_new_tokens must be non-negative");
         }
-        validate_prompt_images(prompt, runtime_->has_vision());
+        validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();
