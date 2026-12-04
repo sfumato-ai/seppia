@@ -23,6 +23,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <intrin.h>
 #include <io.h>
 #include <malloc.h>
 #include <windows.h>
@@ -85,7 +86,7 @@ ProcMemInfo read_proc_meminfo() noexcept {
 
 }  // namespace
 
-MappedFile::MappedFile(const std::filesystem::path& path) : path_(path) {
+MappedFile::MappedFile(const std::filesystem::path& path, bool populate) : path_(path) {
 #ifdef _WIN32
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -130,6 +131,7 @@ MappedFile::MappedFile(const std::filesystem::path& path) : path_(path) {
                                  std::to_string(err) + ")");
     }
     data_ = static_cast<const std::byte*>(view);
+    if (populate) advise_willneed();
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -150,7 +152,18 @@ MappedFile::MappedFile(const std::filesystem::path& path) : path_(path) {
         ::close(fd);
         return;
     }
-    void* view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    int flags = MAP_PRIVATE;
+#if defined(MAP_POPULATE)
+    if (populate) flags |= MAP_POPULATE;
+#else
+    (void)populate;
+#endif
+    void* view = ::mmap(nullptr, size_, PROT_READ, flags, fd, 0);
+#if defined(MAP_POPULATE)
+    if (view == MAP_FAILED && (flags & MAP_POPULATE) != 0) {
+        view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+#endif
     const int err = errno;
     ::close(fd);
     if (view == MAP_FAILED) {
@@ -190,12 +203,64 @@ void MappedFile::close() noexcept {
     size_ = 0;
 }
 
+void advise_hugepage_range(const std::byte* ptr, std::size_t bytes) noexcept {
+    if (ptr == nullptr || bytes == 0) return;
+#if !defined(_WIN32) && !defined(__APPLE__) && defined(MADV_HUGEPAGE)
+    const std::size_t page = page_size_bytes();
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t begin = addr & ~(static_cast<std::uintptr_t>(page) - 1);
+    const std::size_t len = math::align_up(static_cast<std::size_t>(addr - begin) + bytes, page);
+    ::madvise(reinterpret_cast<void*>(begin), len, MADV_HUGEPAGE);
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
+void prefetch_read(const void* ptr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 1);
+#elif defined(_MSC_VER)
+    _mm_prefetch(static_cast<const char*>(ptr), _MM_HINT_T1);
+#else
+    (void)ptr;
+#endif
+}
+
+void advise_willneed_range(const std::byte* ptr, std::size_t bytes) noexcept {
+    if (ptr == nullptr || bytes == 0) return;
+#ifdef _WIN32
+    WIN32_MEMORY_RANGE_ENTRY entry{};
+    entry.VirtualAddress = const_cast<std::byte*>(ptr);
+    entry.NumberOfBytes = bytes;
+    (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+#else
+    const std::size_t page = page_size_bytes();
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t begin = addr & ~(static_cast<std::uintptr_t>(page) - 1);
+    const std::size_t len = math::align_up(static_cast<std::size_t>(addr - begin) + bytes, page);
+    ::madvise(reinterpret_cast<void*>(begin), len, MADV_WILLNEED);
+#endif
+}
+
 void MappedFile::advise_sequential() const noexcept {
 #ifndef _WIN32
     if (data_ != nullptr && size_ > 0) {
         ::madvise(const_cast<std::byte*>(data_), size_, MADV_SEQUENTIAL);
     }
 #endif
+}
+
+void MappedFile::advise_hugepage(std::size_t offset, std::size_t bytes) const noexcept {
+    if (data_ == nullptr || size_ == 0 || offset >= size_) return;
+    const std::size_t len = (bytes == 0 || bytes > size_ - offset) ? (size_ - offset) : bytes;
+    advise_hugepage_range(data_ + offset, len);
+}
+
+void MappedFile::advise_willneed(std::size_t offset, std::size_t bytes) const noexcept {
+    if (data_ == nullptr || size_ == 0 || offset >= size_) return;
+    const std::size_t len = (bytes == 0 || bytes > size_ - offset) ? (size_ - offset) : bytes;
+    advise_willneed_range(data_ + offset, len);
 }
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {

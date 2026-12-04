@@ -27,6 +27,7 @@ enum class ArchFamily : uint8_t {
     unknown = 0,
     inkling2,
     qwen3,
+    qwen4,
     llama,
     gemma,
     deepseek,
@@ -36,6 +37,7 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"unknown", ArchFamily::unknown},
     {"inkling2", ArchFamily::inkling2},
     {"qwen3", ArchFamily::qwen3},
+    {"qwen4", ArchFamily::qwen4},
     {"llama", ArchFamily::llama},
     {"gemma", ArchFamily::gemma},
     {"deepseek", ArchFamily::deepseek},
@@ -54,6 +56,7 @@ struct DetectedModel {
 struct RuntimeConfig {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
+    std::optional<std::filesystem::path> ple_path;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};

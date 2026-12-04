@@ -123,6 +123,7 @@ struct LiveStats {
 struct Options {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
+    std::optional<std::filesystem::path> ple_path;
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;

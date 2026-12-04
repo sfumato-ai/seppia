@@ -1,0 +1,328 @@
+#pragma once
+
+#include "core/cuda/arena.h"
+#include "core/cuda/heap.h"
+#include "core/cuda/memory.h"
+#include "core/cuda/stream.h"
+#include "kernels/attn/gqa_qsa.h"
+#include "kernels/dense/dense.h"
+#include "kernels/gdn/gdn.h"
+#include "kernels/head/head.h"
+#include "kernels/moe/moe.h"
+#include "models/common/graph.h"
+#include "models/common/model.h"
+#include "models/qwen4/arch.h"
+#include "models/qwen4/ple.h"
+#include "nn/ctx.h"
+#include "nn/embedding.h"
+#include "nn/head.h"
+#include "nn/linear.h"
+#include "nn/mlp.h"
+#include "seppia/draft.h"
+#include "seppia/kv.h"
+#include "seppia/model_config.h"
+#include "seppia/weights.h"
+#include "seppia/weights_policy.h"
+
+#include <cuda_bf16.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace seppia::models::qwen4 {
+
+struct HcWeights {
+    const float* norm = nullptr;
+    weights::Dense down{};
+    weights::Dense up{};
+    weights::Dense inject{};
+    weights::Dense down_inject{};
+
+    bool has_merged_down_inject() const noexcept { return down_inject.data != nullptr; }
+    bool has_inject() const noexcept { return down_inject.data != nullptr || inject.data != nullptr; }
+};
+
+struct GdnWeights {
+    weights::Dense qkv{};
+    weights::Dense z{};
+    weights::Dense qkv_z{};
+    weights::Dense b{};
+    weights::Dense a{};
+    weights::Dense ba{};
+    const float* conv_w = nullptr;
+    const float* a_log = nullptr;
+    const float* dt_bias = nullptr;
+    const float* norm_w = nullptr;
+    weights::Dense out{};
+    bool a_is_neg_exp = false;
+    kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
+};
+
+struct QsaWeights {
+    weights::Dense q{};
+    weights::Dense k{};
+    weights::Dense v{};
+    weights::Dense qkv{};
+    weights::Dense o{};
+    const float* q_norm = nullptr;
+    const float* k_norm = nullptr;
+    weights::Dense idx_q{};
+    weights::Dense idx_k{};
+    weights::Dense idx_qk{};
+    const float* idx_q_norm = nullptr;
+    const float* idx_k_norm = nullptr;
+};
+
+struct PleWeights {
+    weights::Dense key{};
+    weights::Dense value{};
+    const float* norm_key = nullptr;
+    const float* norm_query = nullptr;
+    const float* norm_conv = nullptr;
+    const float* conv_w = nullptr;
+
+    bool valid() const noexcept { return key.data != nullptr && value.data != nullptr; }
+};
+
+struct MoeWeights {
+    const __nv_bfloat16* router_w = nullptr;
+    weights::Expert experts{};
+    weights::Dense shared_gate{};
+    weights::Dense shared_up{};
+    weights::Dense shared_down{};
+    weights::Dense shared_gate_inp{};
+};
+
+struct LayerWeights {
+    int idx = 0;
+    bool full_attn = false;
+    bool has_ple = false;
+    HcWeights hc_attn{};
+    HcWeights hc_mlp{};
+    GdnWeights gdn{};
+    QsaWeights qsa{};
+    PleWeights ple{};
+    MoeWeights moe{};
+};
+
+struct Weights {
+    cuda::Heap heap;
+    cuda::MappedHost embed_mapped;
+    cuda::PinnedHost embed_pinned;
+    weights::Dense embed{};
+    bool embed_on_host = false;
+
+    HcWeights hc_head{};
+    weights::Dense lm_head{};
+    std::vector<LayerWeights> layers;
+
+    PleHostTable ple_table;
+    bool has_ple_table = false;
+
+    weights::Policy resolved_policy{};
+    uint64_t hash = 0;
+};
+
+struct GraphKey {
+    int m = 1;
+    int part = 0;
+    bool operator==(const GraphKey&) const noexcept = default;
+};
+
+struct State {
+    kv::Format kv_fmt = kv::Format::fp8;
+    int max_ctx = 0;
+    int max_qsa_blocks = 0;
+    int num_full = 0;
+    int num_gdn = 0;
+    bool has_ple = false;
+
+    cuda::Arena kv_arena;
+    void* kv_k[kv::k_max_full_visits]{};
+    void* kv_v[kv::k_max_full_visits]{};
+    void* kv_aux[kv::k_max_full_visits]{};
+    void* kv_k_sink[kv::k_max_full_visits]{};
+    void* kv_v_sink[kv::k_max_full_visits]{};
+    void* kv_k_win[kv::k_max_full_visits]{};
+    void* kv_v_win[kv::k_max_full_visits]{};
+
+    cuda::Arena qsa_arena;
+    float* qsa_k_tail[kv::k_max_full_visits]{};
+    uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
+
+    cuda::Arena gdn_arena;
+    std::vector<float*> gdn_conv;
+    std::vector<float*> gdn_rec;
+
+    cuda::Arena ple_state_arena;
+    float* ple_conv = nullptr;
+
+    cuda::Arena snap_arena;
+    std::vector<float*> gdn_conv_snap;
+    std::vector<float*> gdn_rec_snap;
+    float* ple_conv_snap = nullptr;
+
+    cuda::Arena checkpoint_arena;
+    void* ckpt_gdn = nullptr;
+    void* ckpt_ple = nullptr;
+    void* ckpt_qsa_tail = nullptr;
+    float* ckpt_logits = nullptr;
+    std::size_t ckpt_bytes = 0;
+
+    cuda::Arena fixed_io_arena;
+    int32_t* dev_tokens = nullptr;
+    int64_t* dev_pos = nullptr;
+    __nv_bfloat16* dev_embed_stage = nullptr;
+    __nv_bfloat16* dev_hc_mid = nullptr;
+    float* dev_logits = nullptr;
+    int32_t* dev_argmax = nullptr;
+    kernels::head::AcceptResult* dev_accept = nullptr;
+    void* head_scratch = nullptr;
+    std::size_t head_scratch_bytes = 0;
+    uint32_t* head_counters = nullptr;
+    std::size_t head_counter_bytes = 0;
+    float* verify_probs = nullptr;
+    float* verify_resid = nullptr;
+    int32_t* dev_prop_tokens = nullptr;
+    void* moe_scratch = nullptr;
+    std::size_t moe_scratch_bytes = 0;
+    uint32_t* moe_counters = nullptr;
+    std::size_t moe_counter_bytes = 0;
+    void* router_scratch = nullptr;
+    std::size_t router_scratch_bytes = 0;
+    uint32_t* router_counters = nullptr;
+    std::size_t router_counter_bytes = 0;
+
+    cuda::Arena decode_scratch;
+    cuda::Arena prefill_scratch;
+
+    cuda::OwnedStream ple_copy_stream;
+    cuda::Event ple_ready_event;
+    std::array<cuda::PinnedHost, 2> ple_host_ring;
+    cuda::DeviceBuffer ple_dev_raw;
+    int ple_ring_slot = 0;
+    int ple_max_stage_tokens = 0;
+    std::size_t ple_row_bytes = 0;
+
+    cuda::PinnedHost io_pinned;
+    int32_t* host_tokens_pinned = nullptr;
+    int64_t* host_pos_pinned = nullptr;
+    int32_t* host_out_token_pinned = nullptr;
+    kernels::head::AcceptResult* host_accept_pinned = nullptr;
+
+    std::vector<int32_t> token_history;
+    std::vector<int32_t> ckpt_token_history;
+    int cur_pos = 0;
+    int ckpt_pos = 0;
+    int last_set_m = 1;
+    std::array<int32_t, k_max_decode_m> last_set_tokens{};
+};
+
+std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
+                                      Stream stream);
+
+class Qwen4Runtime final : public ModelRuntime {
+  public:
+    Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    ~Qwen4Runtime() noexcept override;
+
+    const ModelConfig& config() const noexcept override { return model_; }
+    const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
+    const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
+    Stream stream() const noexcept override { return stream_.get(); }
+    const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
+    const weights::Policy& resolved_policy() const noexcept override {
+        return weights_->resolved_policy;
+    }
+    uint64_t model_hash() const noexcept override { return weights_->hash; }
+    std::string_view family_name() const noexcept override { return "qwen4"; }
+    int vocab_size() const noexcept override { return model_.vocab_size; }
+    int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
+    kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
+    bool has_vision() const noexcept override { return false; }
+    bool has_drafter() const noexcept override { return drafter_ != nullptr; }
+    bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
+    std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
+
+    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+    void bind_drafter(draft::Drafter* drafter) override { drafter_ = drafter; }
+    void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
+    void reset_state() override;
+
+    void set_inputs(std::span<const int32_t> tokens, int position) override;
+    const float* run_step(int m) override;
+    const float* run_step_eager(int m) override;
+    void run_greedy_step1() override;
+    const float* decode_logits(int32_t token, int position) override;
+
+    PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
+    SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+                               const Sampling& sampling, std::span<const int32_t> stop_ids,
+                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                               CancelToken cancel) override;
+    SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+                              const Sampling& sampling, std::span<const int32_t> stop_ids,
+                              draft::Drafter& drafter,
+                              const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                              CancelToken cancel) override;
+
+    std::size_t checkpoint_bytes() const noexcept override { return state_->ckpt_bytes; }
+    std::size_t full_rows_bytes(int tokens) const noexcept override;
+    void save_device_checkpoint() override;
+    void restore_device_checkpoint() override;
+    std::vector<ConstDeviceSpan> park_read_spans(int tokens) const override;
+    std::vector<DeviceSpan> park_write_spans(int tokens) override;
+    const float* checkpoint_logits_dev() const noexcept override { return state_->ckpt_logits; }
+
+    void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+
+  private:
+    nn::Linear make_linear(const weights::Dense& w) const noexcept;
+    nn::Mlp make_shared_mlp(const MoeWeights& mw) const noexcept;
+    nn::LmHead make_lm_head() const noexcept;
+
+    void allocate_state(int ctx_tokens);
+    void allocate_scratch();
+    void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
+    void stage_embed_if_host(std::span<const int32_t> tokens);
+
+    nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
+                                         nn::Tensor<const __nv_bfloat16> hc_state,
+                                         float* inject_out) const;
+    void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
+                       int tokens, bool record_snapshots) const;
+    nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
+                                            nn::Tensor<const __nv_bfloat16> x, bool is_prefill,
+                                            bool record_snapshots) const;
+    nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
+                                            nn::Tensor<const __nv_bfloat16> x, int pos0,
+                                            const int64_t* pos_dev, bool is_prefill) const;
+    nn::Tensor<__nv_bfloat16> run_moe_layer(nn::Ctx& c, const LayerWeights& lw,
+                                            nn::Tensor<const __nv_bfloat16> x,
+                                            bool is_prefill) const;
+    void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state, int pos0,
+                   const int64_t* pos_dev, bool is_prefill, bool record_snapshots) const;
+
+    void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots) const;
+    void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots) const;
+    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
+    void rollback_recurrent_to(int accepted_idx);
+    void seal_step_all_layers(int m) const;
+
+    RuntimeConfig cfg_{};
+    ModelConfig model_{};
+    edit::Plan edit_plan_{};
+    cuda::OwnedStream stream_;
+    std::unique_ptr<Weights> weights_;
+    std::unique_ptr<State> state_;
+    draft::Drafter* drafter_ = nullptr;
+    model::GraphCache<GraphKey> graphs_;
+    std::vector<int> verify_widths_;
+    bool graphs_enabled_ = true;
+};
+
+}  // namespace seppia::models::qwen4

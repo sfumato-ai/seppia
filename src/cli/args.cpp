@@ -346,6 +346,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.flag("--no-vision", "disable vision tower", &f.no_vision);
     ap.exclusive({"--vision", "--no-vision"}, false);
     ap.option("--vision-path", "PATH", "optional mmproj-*.gguf vision sidecar", &f.vision_path);
+    ap.option("--ple-path", "PATH", "optional external PLE n-gram table checkpoint", &f.ple_path);
     ap.option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
     ap.option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides", &f.quant_override_dir);
     ap.option("--ablate", "PATH", "ablation safetensors path", &f.ablate);
@@ -413,6 +414,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (f.vision) opt.overrides.has_vision = true;
     if (f.no_vision) opt.overrides.has_vision = false;
     if (ap.given("--vision-path")) opt.vision_path = f.vision_path;
+    if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
     if (ap.given("--layer-policy")) {
         auto saved_dir = opt.weight_overrides.quant_override_dir;
         opt.weight_overrides = weights::parse_overrides(f.layer_policy);

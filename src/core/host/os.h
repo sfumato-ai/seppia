@@ -18,7 +18,7 @@ inline constexpr FileHandle k_invalid_file = -1;
 class MappedFile {
   public:
     MappedFile() noexcept = default;
-    explicit MappedFile(const std::filesystem::path& path);
+    explicit MappedFile(const std::filesystem::path& path, bool populate = false);
     ~MappedFile() noexcept;
 
     MappedFile(const MappedFile&) = delete;
@@ -32,6 +32,8 @@ class MappedFile {
     const std::filesystem::path& path() const noexcept { return path_; }
 
     void advise_sequential() const noexcept;
+    void advise_hugepage(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
+    void advise_willneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed_range(const std::byte* ptr, std::size_t bytes = 0) const noexcept;
 
@@ -58,6 +60,9 @@ void free_aligned(void* ptr) noexcept;
 
 void* alloc_hugepage(std::size_t bytes);
 void free_hugepage(void* ptr, std::size_t bytes) noexcept;
+void advise_hugepage_range(const std::byte* ptr, std::size_t bytes) noexcept;
+void advise_willneed_range(const std::byte* ptr, std::size_t bytes) noexcept;
+void prefetch_read(const void* ptr) noexcept;
 std::size_t page_size_bytes() noexcept;
 
 bool within_pin_limit(std::size_t bytes) noexcept;

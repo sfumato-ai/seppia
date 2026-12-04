@@ -1,0 +1,286 @@
+#include "core/host/os.h"
+#include "models/common/registry.h"
+#include "models/qwen4/arch.h"
+#include "models/qwen4/ple.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "test_support.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+namespace q4 = seppia::models::qwen4;
+
+void write_u32(std::vector<std::byte>& buf, uint32_t v) {
+    const auto* p = reinterpret_cast<const std::byte*>(&v);
+    buf.insert(buf.end(), p, p + sizeof(v));
+}
+
+void write_u64(std::vector<std::byte>& buf, uint64_t v) {
+    const auto* p = reinterpret_cast<const std::byte*>(&v);
+    buf.insert(buf.end(), p, p + sizeof(v));
+}
+
+void write_f32(std::vector<std::byte>& buf, float v) {
+    const auto* p = reinterpret_cast<const std::byte*>(&v);
+    buf.insert(buf.end(), p, p + sizeof(v));
+}
+
+void write_gguf_str(std::vector<std::byte>& buf, std::string_view s) {
+    write_u64(buf, static_cast<uint64_t>(s.size()));
+    const auto* p = reinterpret_cast<const std::byte*>(s.data());
+    buf.insert(buf.end(), p, p + s.size());
+}
+
+void write_kv_str(std::vector<std::byte>& buf, std::string_view k, std::string_view v) {
+    write_gguf_str(buf, k);
+    write_u32(buf, 8u);
+    write_gguf_str(buf, v);
+}
+
+void write_kv_u32(std::vector<std::byte>& buf, std::string_view k, uint32_t v) {
+    write_gguf_str(buf, k);
+    write_u32(buf, 4u);
+    write_u32(buf, v);
+}
+
+void write_kv_f32(std::vector<std::byte>& buf, std::string_view k, float v) {
+    write_gguf_str(buf, k);
+    write_u32(buf, 6u);
+    write_f32(buf, v);
+}
+
+void write_kv_u32_arr(std::vector<std::byte>& buf, std::string_view k,
+                      std::span<const uint32_t> vals) {
+    write_gguf_str(buf, k);
+    write_u32(buf, 9u);
+    write_u32(buf, 4u);
+    write_u64(buf, static_cast<uint64_t>(vals.size()));
+    for (uint32_t v : vals) write_u32(buf, v);
+}
+
+void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
+    std::vector<std::byte> buf;
+    const char magic[5] = "GGUF";
+    buf.insert(buf.end(), reinterpret_cast<const std::byte*>(magic),
+               reinterpret_cast<const std::byte*>(magic) + 4);
+    write_u32(buf, 3u);
+    write_u64(buf, 0u);
+    write_u64(buf, 27u);
+
+    write_kv_str(buf, "general.architecture", "qwen4exp");
+    write_kv_u32(buf, "qwen4exp.embedding_length", 2048);
+    write_kv_u32(buf, "qwen4exp.block_count", 40);
+    write_kv_u32(buf, "qwen4exp.attention.head_count", 16);
+    write_kv_u32(buf, "qwen4exp.attention.head_count_kv", 2);
+    write_kv_u32(buf, "qwen4exp.attention.key_length", 256);
+    write_kv_u32(buf, "qwen4exp.expert_feed_forward_length", 512);
+    write_kv_u32(buf, "qwen4exp.expert_shared_feed_forward_length", 512);
+    write_kv_u32(buf, "qwen4exp.expert_count", 256);
+    write_kv_u32(buf, "qwen4exp.expert_used_count", 8);
+    write_kv_u32(buf, "qwen4exp.vocab_size", 248320);
+    write_kv_u32(buf, "qwen4exp.rope.dimension_count", 64);
+    write_kv_f32(buf, "qwen4exp.rope.freq_base", 10000000.0f);
+    write_kv_f32(buf, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    write_kv_u32(buf, "qwen4exp.full_attention_interval", 4);
+    write_kv_u32(buf, "qwen4exp.hyper_connection.count", 4);
+    write_kv_u32(buf, "qwen4exp.hyper_connection.low_rank", 256);
+    write_kv_u32(buf, "qwen4exp.ssm.group_count", 16);
+    write_kv_u32(buf, "qwen4exp.ssm.time_step_rank", 32);
+    write_kv_u32(buf, "qwen4exp.ssm.state_size", 128);
+    write_kv_u32(buf, "qwen4exp.ssm.conv_kernel", 4);
+    write_kv_u32(buf, "qwen4exp.attention.indexer.head_count", 4);
+    write_kv_u32(buf, "qwen4exp.attention.indexer.key_length", 128);
+    write_kv_u32(buf, "qwen4exp.attention.indexer.top_k", 2048);
+    const std::array<uint32_t, 4> cr{0, 0, 0, 4};
+    write_kv_u32_arr(buf, "qwen4exp.attention.compress_ratios", cr);
+    const std::array<uint32_t, 1> ple_l{1};
+    write_kv_u32_arr(buf, "qwen4exp.ple.layers", ple_l);
+    write_kv_u32(buf, "qwen4exp.embedding_length_per_layer_input", 128);
+
+    while ((buf.size() % 32) != 0) buf.push_back(std::byte{0});
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+}
+
+void verify_qwen4_config(const ModelConfig& cfg) {
+    SEPPIA_TEST_EQ(cfg.hidden, 2048);
+    SEPPIA_TEST_EQ(cfg.num_layers, 40);
+    SEPPIA_TEST_EQ(cfg.full_visits, 10);
+    SEPPIA_TEST_EQ(cfg.q_heads, 16);
+    SEPPIA_TEST_EQ(cfg.kv_heads, 2);
+    SEPPIA_TEST_EQ(cfg.head_dim, 256);
+    SEPPIA_TEST_EQ(cfg.rotary_dim, 64);
+    SEPPIA_TEST_EQ(cfg.inter_size, 512);
+    SEPPIA_TEST_EQ(cfg.shared_inter_size, 512);
+    SEPPIA_TEST_EQ(cfg.experts, 256);
+    SEPPIA_TEST_EQ(cfg.top_k, 8);
+    SEPPIA_TEST_EQ(cfg.vocab_size, 248320);
+    SEPPIA_TEST_EQ(cfg.hc_count, 4);
+    SEPPIA_TEST_EQ(cfg.hc_lowrank, 256);
+    SEPPIA_TEST_EQ(cfg.full_attn_interval, 4);
+    SEPPIA_TEST_EQ(cfg.gdn_k_heads, 16);
+    SEPPIA_TEST_EQ(cfg.gdn_v_heads, 32);
+    SEPPIA_TEST_EQ(cfg.gdn_head_dim, 128);
+    SEPPIA_TEST_EQ(cfg.gdn_conv_k, 4);
+    SEPPIA_TEST_EQ(cfg.indexer_q_heads, 4);
+    SEPPIA_TEST_EQ(cfg.indexer_head_dim, 128);
+    SEPPIA_TEST_EQ(cfg.indexer_budget, 2048);
+    SEPPIA_TEST_EQ(cfg.indexer_compress_ratio, 4);
+    SEPPIA_TEST_EQ(cfg.ple_layer_idx, 1);
+    SEPPIA_TEST_EQ(cfg.ple_embed_dim, 2048);
+    SEPPIA_TEST_EQ(cfg.ple_ngram_size, 3);
+    SEPPIA_TEST_EQ(cfg.ple_heads_per_ngram, 8);
+    SEPPIA_TEST_EQ(cfg.ple_conv_k, 4);
+    SEPPIA_TEST_CHECK(cfg.rope_theta > 9999000.0f && cfg.rope_theta < 10001000.0f);
+    SEPPIA_TEST_CHECK(cfg.rms_norm_eps > 0.9e-6f && cfg.rms_norm_eps < 1.1e-6f);
+}
+
+void test_classify_and_detect() {
+    SEPPIA_TEST_CHECK(models::classify_arch("qwen4_moe") == models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(models::classify_arch("qwen4_moe_text") == models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(models::classify_arch("qwen4moe") == models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(models::classify_arch("qwen4exp") == models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(models::classify_arch("Qwen4MoeForConditionalGeneration") ==
+                      models::ArchFamily::qwen4);
+
+    const std::filesystem::path real_meta = "/home/lurenss/inkling-lab/Qwen4-35B-A3B/meta";
+    if (std::filesystem::is_regular_file(real_meta / "config.json")) {
+        const models::DetectedModel det = models::detect_model(real_meta);
+        SEPPIA_TEST_CHECK(det.family == models::ArchFamily::qwen4);
+        verify_qwen4_config(det.config);
+        SEPPIA_TEST_EQ(det.config.ple_eos_token_id, 248044);
+        SEPPIA_TEST_EQ(det.config.ple_image_token_id, 248056);
+    }
+
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() /
+        ("seppia_qwen4_test_" + std::to_string(os::process_id()));
+    std::filesystem::create_directories(tmp);
+    const std::filesystem::path gguf_path = tmp / "qwen4_synth.gguf";
+    write_synthetic_qwen4_gguf(gguf_path);
+    const models::DetectedModel gg = models::detect_model(gguf_path);
+    SEPPIA_TEST_CHECK(gg.family == models::ArchFamily::qwen4);
+    verify_qwen4_config(gg.config);
+    std::filesystem::remove_all(tmp);
+}
+
+void test_layer_pattern() {
+    int n_full = 0;
+    int n_gdn = 0;
+    for (int l = 0; l < 40; ++l) {
+        if (q4::is_full_attn(l)) {
+            SEPPIA_TEST_EQ(q4::full_attn_index(l), n_full);
+            SEPPIA_TEST_EQ((l + 1) % 4, 0);
+            ++n_full;
+        } else {
+            SEPPIA_TEST_EQ(q4::gdn_index(l), n_gdn);
+            ++n_gdn;
+        }
+    }
+    SEPPIA_TEST_EQ(n_full, 10);
+    SEPPIA_TEST_EQ(n_gdn, 30);
+}
+
+void test_ple_hash_parity() {
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+    SEPPIA_TEST_EQ(pp.n_heads, 16);
+    SEPPIA_TEST_EQ(pp.head_dim, 128);
+    SEPPIA_TEST_EQ(pp.multipliers[0], 29530122731463ULL);
+    SEPPIA_TEST_EQ(pp.multipliers[1], 34567581377701ULL);
+    SEPPIA_TEST_EQ(pp.multipliers[2], 28039637850985ULL);
+    SEPPIA_TEST_EQ(pp.head_vocab_sizes[0], 10000019u);
+    SEPPIA_TEST_EQ(pp.head_vocab_sizes[1], 10000079u);
+    SEPPIA_TEST_EQ(pp.head_vocab_sizes[15], 10000339u);
+    SEPPIA_TEST_EQ(pp.head_offsets[0], 0u);
+    SEPPIA_TEST_EQ(pp.head_offsets[1], 10000019u);
+    SEPPIA_TEST_EQ(pp.head_offsets[15], 150002747u);
+    SEPPIA_TEST_EQ(pp.total_rows, 160003584ULL);
+
+    const std::array<int32_t, 6> toks{100, 200, 300, 248044, 400, 500};
+    std::array<int32_t, 6 * 16> rows{};
+    q4::hash_tokens(pp, toks, {}, rows);
+
+    SEPPIA_TEST_EQ(rows[0 * 16 + 0], 2913731);
+    SEPPIA_TEST_EQ(rows[0 * 16 + 7], 79490590);
+    SEPPIA_TEST_EQ(rows[0 * 16 + 8], 81114071);
+    SEPPIA_TEST_EQ(rows[0 * 16 + 15], 150935214);
+
+    SEPPIA_TEST_EQ(rows[1 * 16 + 0], 681080);
+    SEPPIA_TEST_EQ(rows[1 * 16 + 15], 153009237);
+
+    SEPPIA_TEST_EQ(rows[2 * 16 + 0], 7521405);
+    SEPPIA_TEST_EQ(rows[2 * 16 + 15], 155698908);
+
+    SEPPIA_TEST_EQ(rows[3 * 16 + 0], 6455991);
+    SEPPIA_TEST_EQ(rows[3 * 16 + 15], 156871535);
+
+    SEPPIA_TEST_EQ(rows[4 * 16 + 0], 2397995);
+    SEPPIA_TEST_EQ(rows[4 * 16 + 15], 156627850);
+
+    SEPPIA_TEST_EQ(rows[5 * 16 + 0], 822562);
+    SEPPIA_TEST_EQ(rows[5 * 16 + 15], 154627477);
+
+    std::array<int32_t, 6 * 16> step_rows{};
+    for (std::size_t i = 0; i < toks.size(); ++i) {
+        const std::span<const int32_t> prev(toks.data(), i);
+        const std::span<const int32_t> cur(toks.data() + i, 1);
+        const std::span<int32_t> dst(step_rows.data() + i * 16, 16);
+        q4::hash_tokens(pp, cur, prev, dst);
+    }
+    SEPPIA_TEST_CHECK(step_rows == rows);
+}
+
+void test_memory_math_and_profiles() {
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const std::size_t gdn_b = q4::gdn_state_bytes(cfg);
+    SEPPIA_TEST_EQ(gdn_b, std::size_t{30} * (3 * 8192 + 32 * 128 * 128) * sizeof(float));
+
+    const std::size_t ple_conv_b = q4::ple_conv_state_bytes(cfg);
+    SEPPIA_TEST_EQ(ple_conv_b, std::size_t{9} * 8192 * sizeof(float));
+
+    const std::size_t kv_bf16 = q4::kv_cache_bytes(kv::Format::bf16, 4096, cfg);
+    const std::size_t kv_fp8 = q4::kv_cache_bytes(kv::Format::fp8, 4096, cfg);
+    const std::size_t kv_seal2 = q4::kv_cache_bytes(kv::Format::seal2, 4096, cfg);
+    SEPPIA_TEST_EQ(kv_bf16, std::size_t{10} * 4096 * 2 * 256 * 2 * 2);
+    SEPPIA_TEST_EQ(kv_fp8, kv_bf16 / 2);
+    SEPPIA_TEST_CHECK(kv_seal2 < kv_fp8);
+    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::int8) == kv::Format::fp8);
+    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::seal2) == kv::Format::seal2);
+
+    const std::size_t qsa_b = q4::qsa_index_bytes(65536, cfg);
+    SEPPIA_TEST_EQ(qsa_b, std::size_t{10} * (4 * 128 * sizeof(float) + 16384 * 128));
+
+    gpu::Facts f3090{};
+    f3090.cc_major = 8;
+    f3090.cc_minor = 6;
+    f3090.sms = 82;
+    f3090.vram_bytes = std::size_t{24} << 30;
+    f3090.l2_bytes = std::size_t{6} << 20;
+    f3090.has_fp8 = false;
+    const gpu::Profile p3090 = gpu::pick(f3090, gpu::Preset::auto_pick, {}, cfg);
+    SEPPIA_TEST_CHECK(p3090.precision.dense == weights::DenseFormat::int8);
+
+    const int fitted_4090 = gpu::fit_ctx(std::size_t{4} << 30, std::size_t{320} << 20,
+                                         kv::Format::seal2, 131072, cfg);
+    SEPPIA_TEST_EQ(fitted_4090, 131072);
+}
+
+}  // namespace
+
+int main() {
+    test_classify_and_detect();
+    test_layer_pattern();
+    test_ple_hash_parity();
+    test_memory_math_and_profiles();
+    return 0;
+}

@@ -64,19 +64,20 @@ static_assert(std::is_trivially_copyable_v<Spec>);
 
 constexpr Spec spec(Format fmt, int head_dim = 128) noexcept {
     const std::size_t d = head_dim > 0 ? static_cast<std::size_t>(head_dim) : std::size_t{0};
+    const std::size_t h = head_dim >= 128 ? static_cast<std::size_t>(head_dim / 128) : std::size_t{1};
     switch (fmt) {
-        case Format::bf16:   return {fmt, false, false, false, 1,  2 * d,       2 * d,       0};
-        case Format::fp8:    return {fmt, false, false, false, 1,  d,           d,           0};
-        case Format::int8:   return {fmt, true,  true,  false, 16, 16 * d + 32, 16 * d + 32, 0};
-        case Format::k8v4:   return {fmt, true,  true,  false, 16, 16 * d + 32, 8 * d,       0};
-        case Format::fp4:    return {fmt, true,  true,  false, 16, 9 * d,       9 * d,       0};
-        case Format::int4:   return {fmt, true,  true,  false, 16, 8 * d + 32,  8 * d,       0};
-        case Format::tq4:    return {fmt, true,  true,  false, 16, 8 * d + 32,  8 * d,       0};
-        case Format::tq3:    return {fmt, true,  true,  false, 16, 6 * d + 32,  6 * d,       0};
-        case Format::seal4:  return {fmt, true,  true,  false, 16, 8 * d + 32,  8 * d + 32,  144};
-        case Format::seal42: return {fmt, true,  true,  false, 16, 8 * d + 32,  4 * d + 32,  144};
-        case Format::seal3:  return {fmt, true,  true,  false, 16, 6 * d + 32,  6 * d + 32,  144};
-        case Format::seal2:  return {fmt, true,  true,  false, 16, 4 * d + 32,  4 * d + 32,  144};
+        case Format::bf16:   return {fmt, false, false, false, 1,  2 * d,           2 * d,           0};
+        case Format::fp8:    return {fmt, false, false, false, 1,  d,               d,               0};
+        case Format::int8:   return {fmt, true,  true,  false, 16, 16 * d + 32,     16 * d + 32,     0};
+        case Format::k8v4:   return {fmt, true,  true,  false, 16, 16 * d + 32,     8 * d,           0};
+        case Format::fp4:    return {fmt, true,  true,  false, 16, 9 * d,           9 * d,           0};
+        case Format::int4:   return {fmt, true,  true,  false, 16, 8 * d + 32,      8 * d,           0};
+        case Format::tq4:    return {fmt, true,  true,  false, 16, 8 * d + 32,      8 * d,           0};
+        case Format::tq3:    return {fmt, true,  true,  false, 16, 6 * d + 32,      6 * d,           0};
+        case Format::seal4:  return {fmt, true,  true,  false, 16, 8 * d + 32 * h,  8 * d + 32 * h,  144 * h};
+        case Format::seal42: return {fmt, true,  true,  false, 16, 8 * d + 32 * h,  4 * d + 32 * h,  144 * h};
+        case Format::seal3:  return {fmt, true,  true,  false, 16, 6 * d + 32 * h,  6 * d + 32 * h,  144 * h};
+        case Format::seal2:  return {fmt, true,  true,  false, 16, 4 * d + 32 * h,  4 * d + 32 * h,  144 * h};
     }
     return Spec{fmt, false, false, false, 1, 0, 0, 0};
 }

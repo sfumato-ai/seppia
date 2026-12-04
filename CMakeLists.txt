@@ -175,6 +175,16 @@ target_include_directories(seppia_model_inkling2_host PUBLIC
 seppia_apply_warnings(seppia_model_inkling2_host)
 target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_models_common_host seppia_core_host)
 
+add_library(seppia_model_qwen4_host STATIC
+  src/models/qwen4/ple.cpp
+)
+target_include_directories(seppia_model_qwen4_host PUBLIC
+  ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/src
+)
+seppia_apply_warnings(seppia_model_qwen4_host)
+target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_models_common_host seppia_core_host)
+
 seppia_library(seppia_text src/text)
 seppia_link(seppia_text PUBLIC seppia_core_host nlohmann_json::nlohmann_json)
 seppia_link(seppia_text PRIVATE seppia_utf8proc seppia_jinja)
@@ -190,6 +200,7 @@ seppia_link(seppia_engine_host PUBLIC
   seppia_tier_host
   seppia_models_common_host
   seppia_model_inkling2_host
+  seppia_model_qwen4_host
   seppia_weights
 )
 
@@ -395,6 +406,34 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_tier_cuda src/tier/cuda)
   seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
 
+  add_library(seppia_model_qwen4 STATIC
+    src/models/qwen4/qwen4.cpp
+    src/models/qwen4/qwen4_forward.cpp
+    src/models/qwen4/qwen4_kernels.cu
+    src/models/qwen4/qwen4_load.cpp
+    src/models/qwen4/qwen4_spec.cpp
+  )
+  target_include_directories(seppia_model_qwen4 PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+  )
+  seppia_apply_warnings(seppia_model_qwen4)
+  target_link_libraries(seppia_model_qwen4 PUBLIC
+    seppia_model_qwen4_host
+    seppia_models_common
+    seppia_nn
+    seppia_kernels_gdn
+    seppia_kernels_attn
+    seppia_kernels_moe
+    seppia_kernels_dense
+    seppia_kernels_blas
+    seppia_kernels_norm
+    seppia_kernels_rope
+    seppia_kernels_head
+    seppia_kernels_control
+    seppia_core_cuda
+  )
+
   seppia_library(seppia_engine_cuda src/engine/cuda)
   seppia_link(seppia_engine_cuda PUBLIC
     seppia_engine_host
@@ -402,6 +441,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_gpu_cuda
     seppia_models_common
     seppia_model_inkling2
+    seppia_model_qwen4
   )
 
   if(SEPPIA_BUILD_CLI)
@@ -482,6 +522,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu model_nvfp4_reorder tests/cpu/model_nvfp4_reorder.cpp seppia_models_common_host)
   seppia_add_test(cpu qcache tests/cpu/test_qcache.cpp seppia_model_inkling2_host seppia_models_common_host)
   seppia_add_test(cpu models_registry tests/cpu/models_registry.cpp seppia_models_common_host)
+  seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu text_pyjson tests/cpu/text_pyjson.cpp seppia_text)
   seppia_add_test(cpu text_tokenizer tests/cpu/text_tokenizer.cpp seppia_text)
   seppia_add_test(cpu text_stream tests/cpu/text_stream.cpp seppia_text)

@@ -1,6 +1,7 @@
 #include "engine/cuda/session.h"
 
 #include "models/inkling2/inkling2.h"
+#include "models/qwen4/qwen4.h"
 
 #include <mutex>
 
@@ -22,7 +23,10 @@ namespace seppia {
 
 void register_builtin_models() {
     static std::once_flag once;
-    std::call_once(once, [] { models::inkling2::register_family(); });
+    std::call_once(once, [] {
+        models::inkling2::register_family();
+        models::qwen4::register_family();
+    });
 }
 
 models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
@@ -30,6 +34,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;
+    cfg.ple_path = resolved.options.ple_path;
+    cfg.model = ModelConfig{};
     cfg.facts = facts;
     cfg.profile = resolved.profile;
     cfg.policy = resolved.weight_policy;
@@ -41,13 +47,14 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     return cfg;
 }
 
-int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller) {
+int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller,
+                     const ModelConfig& model) {
     if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, profile.precision.kv,
-                                    profile.ctx.tokens);
+                                    profile.ctx.tokens, model);
     if (fitted < 16) {
         throw std::runtime_error(std::string(caller) +
                                  ": insufficient free VRAM to fit minimum context");

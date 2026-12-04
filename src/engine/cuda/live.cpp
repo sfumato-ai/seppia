@@ -106,18 +106,24 @@ class LiveEngine final : public Engine {
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
-        drafter_ = draft::make(resolved.profile.drafter, resolved.options.drafter, facts,
+        draft::Kind drafter_kind = resolved.profile.drafter;
+        if (shared_weights.embed.data == nullptr &&
+            (drafter_kind == draft::Kind::dspark || drafter_kind == draft::Kind::hybrid)) {
+            drafter_kind = draft::Kind::none;
+        }
+        drafter_ = draft::make(drafter_kind, resolved.options.drafter, facts,
                                resolved.options.use_cuda_graphs, resolved.options.model_path,
                                &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());
         runtime_->bind_drafter(drafter_.get());
 
-        runtime_->finalize_ctx_and_graphs(
-            fit_ctx_or_throw(resolved.profile, k_auto_fit_margin_bytes, "open_engine"));
+        runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
+            resolved.profile, k_auto_fit_margin_bytes, "open_engine", runtime_->config()));
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
-        precision.w13_expert = resolved_policy.w13_expert[0];
-        precision.w2_expert = resolved_policy.w2_expert[0];
+        if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
+        if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
+        precision.kv = runtime_->kv_format();
         kv_format_ = precision.kv;
 
         tier::Fingerprint fp{};
@@ -158,7 +164,7 @@ class LiveEngine final : public Engine {
         st.precision_name = gpu::describe(precision);
         st.dense_summary = weights::summarize(resolved_policy);
         st.kv_format = kv_format_;
-        st.kv_bytes = kv::total_bytes(kv_format_, runtime_->max_ctx_tokens());
+        st.kv_bytes = kv::total_bytes(kv_format_, runtime_->max_ctx_tokens(), runtime_->config());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;

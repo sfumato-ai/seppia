@@ -109,6 +109,9 @@ Options options_from_env(Options base) {
     if (!base.vision_path.has_value()) {
         if (const std::string v = env::str("SEPPIA_VISION_PATH"); !v.empty()) base.vision_path = v;
     }
+    if (!base.ple_path.has_value()) {
+        if (const std::string v = env::str("SEPPIA_PLE_PATH"); !v.empty()) base.ple_path = v;
+    }
     if (const std::string v = env::str("SEPPIA_DEVICE"); !v.empty()) {
         base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);
     }
