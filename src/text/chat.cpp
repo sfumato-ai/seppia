@@ -43,6 +43,11 @@ struct FormatData {
   int32_t end_message = -1;
   int32_t end_sampling = -1;
   int32_t endoftext = -1;
+  bool is_chatml = false;
+  int32_t im_start = -1;
+  int32_t im_end = -1;
+  int32_t think_start = -1;
+  int32_t think_end = -1;
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
@@ -414,9 +419,25 @@ std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas) {
 }
 
 ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_template) {
+  const bool has_inkling = tokenizer.token_id(k_message_model).has_value();
+  const bool has_chatml = !has_inkling && tokenizer.token_id("<|im_start|>").has_value() &&
+                          tokenizer.token_id("<|im_end|>").has_value();
   auto data = std::make_shared<detail::FormatData>(detail::FormatData{
-      std::move(tokenizer), JinjaTemplate(chat_template)});
+      std::move(tokenizer), JinjaTemplate(has_chatml ? std::string{} : chat_template)});
   const Tokenizer& tok = data->tokenizer;
+  if (has_chatml) {
+    data->is_chatml = true;
+    data->im_start = require_id(tok, "<|im_start|>");
+    data->im_end = require_id(tok, "<|im_end|>");
+    if (const auto eot = tok.token_id(k_endoftext)) data->endoftext = *eot;
+    if (const auto ts = tok.token_id("<think>")) data->think_start = *ts;
+    if (const auto te = tok.token_id("</think>")) data->think_end = *te;
+    data->stop_ids = {data->im_end};
+    if (data->endoftext >= 0) data->stop_ids.insert(data->endoftext);
+    if (data->think_start >= 0) data->content_kind[data->think_start] = 1;
+    if (data->think_end >= 0) data->content_kind[data->think_end] = 2;
+    return ChatFormat(std::move(data));
+  }
   data->message_model = require_id(tok, k_message_model);
   data->message_user = require_id(tok, k_message_user);
   data->message_system = require_id(tok, k_message_system);
@@ -446,7 +467,9 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_path) {
     const gguf::File file(model_path);
     return from_gguf(file);
   }
-  return from_parts(Tokenizer::load(model_path), os::read_text(model_path / "chat_template.jinja"));
+  const auto jinja_path = model_path / "chat_template.jinja";
+  const std::string tmpl = std::filesystem::exists(jinja_path) ? os::read_text(jinja_path) : std::string{};
+  return from_parts(Tokenizer::load(model_path), tmpl);
 }
 
 const Tokenizer& ChatFormat::tokenizer() const { return data_->tokenizer; }
@@ -457,7 +480,13 @@ std::vector<int32_t> ChatFormat::stop_ids() const {
   return ids;
 }
 
-std::vector<int32_t> ChatFormat::no_thinking_prefill() const { return {data_->message_model, data_->content_text}; }
+std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
+  if (data_->is_chatml) {
+    if (data_->think_start >= 0 && data_->think_end >= 0) return {data_->think_start, data_->think_end};
+    return {};
+  }
+  return {data_->message_model, data_->content_text};
+}
 
 std::string ChatFormat::decode(std::span<const int32_t> ids) const { return data_->tokenizer.decode_lossy(ids); }
 
@@ -505,6 +534,52 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   context["reasoning_effort"] = effort;
 
   RenderedPrompt prompt;
+  if (data_->is_chatml) {
+    auto extract_text = [](const Json& c) -> std::string {
+      if (c.is_string()) return c.get<std::string>();
+      if (c.is_array()) {
+        std::string out;
+        for (const auto& item : c) {
+          if (item.is_string()) out += item.get<std::string>();
+          else if (item.is_object() && item.value("type", "") == "text") out += item.value("text", "");
+        }
+        return out;
+      }
+      return c.is_null() ? std::string{} : c.dump();
+    };
+    const auto& mlist = context["messages"];
+    for (const auto& m : mlist) {
+      std::string role = m.value("role", "user");
+      if (role == "developer") role = "system";
+      prompt.text += "<|im_start|>" + role + "\n";
+      if (role == "assistant") {
+        std::string rc;
+        if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) rc = m["reasoning_content"].get<std::string>();
+        else if (m.contains("reasoning") && m["reasoning"].is_string()) rc = m["reasoning"].get<std::string>();
+        if (data_->think_start >= 0 && data_->think_end >= 0) {
+          prompt.text += "<think>" + rc + "</think>";
+        }
+        prompt.text += extract_text(m.contains("content") ? m["content"] : Json(nullptr));
+      } else {
+        prompt.text += extract_text(m.contains("content") ? m["content"] : Json(nullptr));
+      }
+      prompt.text += "<|im_end|>\n";
+    }
+    prompt.text += "<|im_start|>assistant\n";
+    const bool want_think = py::truthy(options.enable_thinking) &&
+                            (!effort.is_string() || (effort.get<std::string>() != "none" && effort.get<std::string>() != "off"));
+    if (data_->think_start >= 0 && data_->think_end >= 0) {
+      prompt.text += "<think>";
+      if (!want_think) {
+        prompt.text += "</think>";
+        prompt.prefill_ids = {data_->think_start, data_->think_end};
+      } else {
+        prompt.prefill_ids = {data_->think_start};
+      }
+    }
+    prompt.ids = encode_prompt(*data_, prompt.text);
+    return prompt;
+  }
   try {
     prompt.text = data_->chat_template.render(context);
   } catch (const TemplateError& e) {
