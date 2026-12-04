@@ -16,6 +16,7 @@ inline constexpr int k_gqa_nw = 8;
 inline constexpr int k_gqa_nt = k_gqa_nw * 32;
 inline constexpr int k_gqa_tile = 8;
 inline constexpr int k_gqa_d = k_gqa_head_dim;
+inline constexpr int k_gqa_tc_dch = k_gqa_d / 8;
 inline constexpr int k_gqa_halves = k_gqa_seal_halves;
 
 enum class GqaKvKind : int { bf16 = 0, fp8 = 1, seal = 2 };
@@ -39,11 +40,24 @@ struct GqaSmem {
     static constexpr int k_bytes = k_toks_off + k_gqa_tile * 4;
 };
 
+__device__ __forceinline__ void decode_seal_half_aux(const char* __restrict__ aux_half, int kv,
+                                                     int lane, float (&mu)[4]) {
+    const uint32_t u_pack =
+        __ldg(reinterpret_cast<const uint16_t*>(aux_half + kv * 64 + 2 * lane));
+    const float m_val =
+        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(aux_half + 128 + kv * 2)));
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        mu[e] = m_val * static_cast<float>(static_cast<int>((u_pack >> (4 * e)) & 0xFu) - 8);
+    }
+}
+
 template <int B, int LutMode>
-__device__ __forceinline__ void decode_seal_half_token(const char* __restrict__ blk_half,
-                                                       const char* __restrict__ aux_half, int kv,
-                                                       int slot, const uint16_t* __restrict__ lut,
-                                                       int lane, float (&out)[4]) {
+__device__ __forceinline__ void decode_seal_half_with_aux(const char* __restrict__ blk_half,
+                                                          int slot,
+                                                          const uint16_t* __restrict__ lut,
+                                                          int lane, const float (&mu)[4],
+                                                          float (&out)[4]) {
     constexpr int k_nw_tok = 4 * B;
     const auto* const words = reinterpret_cast<const uint32_t*>(blk_half + slot * B * 16);
     // Warp-shuffle circular word broadcast avoids local-memory array indexing spills.
@@ -62,21 +76,143 @@ __device__ __forceinline__ void decode_seal_half_token(const char* __restrict__ 
 
     const float a_sc =
         bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot));
-    const uint32_t u_pack =
-        __ldg(reinterpret_cast<const uint16_t*>(aux_half + kv * 64 + 2 * lane));
-    const float m_val =
-        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(aux_half + 128 + kv * 2)));
-
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint32_t w10 = extract_w10<B>(s0, s1, s2, rel0 + B * e);
         const uint16_t h16 = read_seal_lut<LutMode>(lut, w10, lane);
-        const float mu = m_val * static_cast<float>(static_cast<int>((u_pack >> (4 * e)) & 0xFu) - 8);
-        out[e] = fmaf(a_sc, __half2float(__ushort_as_half(h16)), mu);
+        out[e] = fmaf(a_sc, __half2float(__ushort_as_half(h16)), mu[e]);
     }
 }
 
-template <class Tag>
+template <int B, int LutMode>
+__device__ __forceinline__ void decode_seal_half_token(const char* __restrict__ blk_half,
+                                                       const char* __restrict__ aux_half, int kv,
+                                                       int slot, const uint16_t* __restrict__ lut,
+                                                       int lane, float (&out)[4]) {
+    float mu[4];
+    decode_seal_half_aux(aux_half, kv, lane, mu);
+    decode_seal_half_with_aux<B, LutMode>(blk_half, slot, lut, lane, mu, out);
+}
+
+__device__ __forceinline__ uint32_t gqa_clamped_f16x2(float a, float b) {
+    a = fminf(fmaxf(a, -65504.0f), 65504.0f);
+    b = fminf(fmaxf(b, -65504.0f), 65504.0f);
+    return pack_f16x2(a, b);
+}
+
+__device__ __forceinline__ uint32_t gqa_bf16x2_to_f16x2(uint32_t w) {
+    return gqa_clamped_f16x2(bf16_lo_to_f32(w), bf16_hi_to_f32(w));
+}
+
+__device__ __forceinline__ void gqa_tc_store_f32x8_f16(uint16_t* dst, int row,
+                                                       const float (&v0)[4],
+                                                       const float (&v1)[4], int lane) {
+    const int c0 = lane >> 1;
+    const int h0 = (lane & 1) << 2;
+    *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c0) + h0) =
+        make_uint2(gqa_clamped_f16x2(v0[0], v0[1]), gqa_clamped_f16x2(v0[2], v0[3]));
+    *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 16 + c0) + h0) =
+        make_uint2(gqa_clamped_f16x2(v1[0], v1[1]), gqa_clamped_f16x2(v1[2], v1[3]));
+}
+
+__device__ __forceinline__ void gqa_tc_store_bf16x8_as_f16(uint16_t* dst, int row, int c,
+                                                           const uint4& raw) {
+    *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c)) =
+        make_uint4(gqa_bf16x2_to_f16x2(raw.x), gqa_bf16x2_to_f16x2(raw.y),
+                   gqa_bf16x2_to_f16x2(raw.z), gqa_bf16x2_to_f16x2(raw.w));
+}
+
+__device__ __forceinline__ void gqa_tc_store_zero_row(uint16_t* dst, int row, int lane) {
+    const int c0 = lane >> 1;
+    const int h0 = (lane & 1) << 2;
+    *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c0) + h0) = make_uint2(0u, 0u);
+    *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 16 + c0) + h0) =
+        make_uint2(0u, 0u);
+}
+
+__device__ __forceinline__ void gqa_tc_stage_seal_q_row(uint16_t* dst, int row,
+                                                        const uint16_t* __restrict__ src,
+                                                        int lane) {
+    float q0[4];
+    float q1[4];
+    load_bf16x4(src + 4 * lane, q0);
+    load_bf16x4(src + 128 + 4 * lane, q1);
+    rotate_seal(q0, lane);
+    rotate_seal(q1, lane);
+    gqa_tc_store_f32x8_f16(dst, row, q0, q1, lane);
+}
+
+__device__ __forceinline__ void gqa_tc_stage_bf16_q_row_as_f16(uint16_t* dst, int row,
+                                                               const uint16_t* __restrict__ src,
+                                                               int lane) {
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src + 8 * lane));
+    gqa_tc_store_bf16x8_as_f16(dst, row, lane, raw);
+}
+
+__device__ __forceinline__ void gqa_tc_store_fp8x16_f16(uint16_t* dst, int row, int c,
+                                                        const uint4& raw) {
+    *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 2 * c)) =
+        make_uint4(fp8x::e4m3x2_to_f16x2(raw.x & 0xFFFFu),
+                   fp8x::e4m3x2_to_f16x2(raw.x >> 16),
+                   fp8x::e4m3x2_to_f16x2(raw.y & 0xFFFFu),
+                   fp8x::e4m3x2_to_f16x2(raw.y >> 16));
+    *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 2 * c + 1)) =
+        make_uint4(fp8x::e4m3x2_to_f16x2(raw.z & 0xFFFFu),
+                   fp8x::e4m3x2_to_f16x2(raw.z >> 16),
+                   fp8x::e4m3x2_to_f16x2(raw.w & 0xFFFFu),
+                   fp8x::e4m3x2_to_f16x2(raw.w >> 16));
+}
+
+template <class Tag, bool IsV, int LutMode = 0>
+__device__ __forceinline__ void gqa_tc_load_seal_row(
+    uint16_t* dst, int row, const void* __restrict__ cache, const void* __restrict__ aux_cache,
+    const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int tok,
+    int boundary, const uint16_t* __restrict__ lut, int lane, int& cached_bi, float (&mu0)[4],
+    float (&mu1)[4]) {
+    if (tok < 0) {
+        gqa_tc_store_zero_row(dst, row, lane);
+        return;
+    }
+    if (tok < k_seal_sink || tok >= boundary) {
+        const int c0 = lane >> 1;
+        const int h0 = (lane & 1) << 2;
+        const bool is_sink = tok < k_seal_sink;
+        const std::size_t base =
+            is_sink ? (static_cast<std::size_t>(g) * k_seal_sink + tok) * k_gqa_d
+                    : (static_cast<std::size_t>(g) * k_seal_ring +
+                       ((tok - k_seal_sink) & (k_seal_ring - 1))) *
+                          k_gqa_d;
+        const auto* const src = static_cast<const uint16_t*>(is_sink ? sink : win) + base;
+        const uint2 r0 = __ldg(reinterpret_cast<const uint2*>(src + 4 * lane));
+        const uint2 r1 = __ldg(reinterpret_cast<const uint2*>(src + 128 + 4 * lane));
+        *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c0) + h0) =
+            make_uint2(gqa_bf16x2_to_f16x2(r0.x), gqa_bf16x2_to_f16x2(r0.y));
+        *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 16 + c0) + h0) =
+            make_uint2(gqa_bf16x2_to_f16x2(r1.x), gqa_bf16x2_to_f16x2(r1.y));
+        return;
+    }
+    constexpr int k_bits = IsV ? Tag::k_bv : Tag::k_bk;
+    constexpr int k_kv_slot = IsV ? 1 : 0;
+    constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(k_bits * 256 + 32);
+    const int bi = tok >> 4;
+    const int slot = tok & 15;
+    const std::size_t hb0 = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves;
+    const std::size_t hb1 = hb0 + 1;
+    const auto* const cptr = static_cast<const char*>(cache);
+    const auto* const aptr = static_cast<const char*>(aux_cache);
+    if (bi != cached_bi) {
+        decode_seal_half_aux(aptr + hb0 * k_seal_aux_bytes, k_kv_slot, lane, mu0);
+        decode_seal_half_aux(aptr + hb1 * k_seal_aux_bytes, k_kv_slot, lane, mu1);
+        cached_bi = bi;
+    }
+    float x0[4];
+    float x1[4];
+    decode_seal_half_with_aux<k_bits, LutMode>(cptr + hb0 * k_blk_bytes, slot, lut, lane, mu0, x0);
+    decode_seal_half_with_aux<k_bits, LutMode>(cptr + hb1 * k_blk_bytes, slot, lut, lane, mu1, x1);
+    gqa_tc_store_f32x8_f16(dst, row, x0, x1, lane);
+}
+
+template <class Tag, int LutMode = 1>
 __device__ __forceinline__ void load_gqa_kv_token(const void* __restrict__ k_cache,
                                                   const void* __restrict__ v_cache,
                                                   const void* __restrict__ aux_cache,
@@ -137,14 +273,14 @@ __device__ __forceinline__ void load_gqa_kv_token(const void* __restrict__ k_cac
             const auto* const kc = static_cast<const char*>(k_cache);
             const auto* const vc = static_cast<const char*>(v_cache);
             const auto* const ac = static_cast<const char*>(aux_cache);
-            decode_seal_half_token<Tag::k_bk, 1>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
-                                                 slot, lut, lane, k0);
-            decode_seal_half_token<Tag::k_bk, 1>(kc + hb1 * k_kb, ac + hb1 * k_seal_aux_bytes, 0,
-                                                 slot, lut, lane, k1);
-            decode_seal_half_token<Tag::k_bv, 1>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1,
-                                                 slot, lut, lane, v0);
-            decode_seal_half_token<Tag::k_bv, 1>(vc + hb1 * k_vb, ac + hb1 * k_seal_aux_bytes, 1,
-                                                 slot, lut, lane, v1);
+            decode_seal_half_token<Tag::k_bk, LutMode>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes,
+                                                       0, slot, lut, lane, k0);
+            decode_seal_half_token<Tag::k_bk, LutMode>(kc + hb1 * k_kb, ac + hb1 * k_seal_aux_bytes,
+                                                       0, slot, lut, lane, k1);
+            decode_seal_half_token<Tag::k_bv, LutMode>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes,
+                                                       1, slot, lut, lane, v0);
+            decode_seal_half_token<Tag::k_bv, LutMode>(vc + hb1 * k_vb, ac + hb1 * k_seal_aux_bytes,
+                                                       1, slot, lut, lane, v1);
         }
     }
 
