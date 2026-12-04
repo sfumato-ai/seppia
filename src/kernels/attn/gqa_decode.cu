@@ -13,7 +13,7 @@ using namespace detail;
 constexpr int k_pack_nw = 4;
 constexpr int k_pack_nt = k_pack_nw * 32;
 constexpr int k_seal_batch_layers = 8;
-constexpr int k_part_stride = k_gqa_d + 2;
+constexpr int k_part_stride = k_gqa_d + 4;
 
 __device__ __forceinline__ void pairwise_mean_16_strided(const uint16_t* rows_16, int row_stride,
                                                          int lane, float (&mu)[4]) {

@@ -227,6 +227,7 @@ void test_gqa_dense_format(const GpuContext& gpu, kv::Format fmt, int total_ctx,
             st.v_win[0] = seal->v_win.get();
             st.shape = shape;
             attn::gqa_seal_step(st, gpu.stream.get());
+            gpu.sync();
         }
     } else {
         attn::gqa_pack_kv(pack, gpu.stream.get());
