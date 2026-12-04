@@ -164,6 +164,8 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_CHECK(res->body.find("/v1/stats") != std::string::npos);
         SEPPIA_TEST_CHECK(res->body.find("system-prompt") == std::string::npos);
         SEPPIA_TEST_CHECK(res->body.find("x_completion_tokens") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("DECODE SPEED") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("hud-spark") != std::string::npos);
     }
 
     {
@@ -199,6 +201,18 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(j.at("drafter").at("kind").get<std::string>(), std::string("dspark"));
         SEPPIA_TEST_EQ(j.at("queue").at("max_queue").get<int>(), 2);
         SEPPIA_TEST_CHECK(!j.at("has_vision").get<bool>());
+        const Json& gpu = j.at("gpu");
+        SEPPIA_TEST_CHECK(gpu.contains("util_pct") && (gpu["util_pct"].is_null() || gpu["util_pct"].is_number()));
+        SEPPIA_TEST_CHECK(gpu.contains("power_w") && (gpu["power_w"].is_null() || gpu["power_w"].is_number()));
+        SEPPIA_TEST_CHECK(gpu.contains("power_limit_w") &&
+                          (gpu["power_limit_w"].is_null() || gpu["power_limit_w"].is_number()));
+        SEPPIA_TEST_CHECK(gpu.contains("temp_c") && (gpu["temp_c"].is_null() || gpu["temp_c"].is_number()));
+        const Json& sys = j.at("system");
+        SEPPIA_TEST_CHECK(sys.at("cpu_name").is_string());
+        SEPPIA_TEST_CHECK(sys.contains("cpu_pct") && (sys["cpu_pct"].is_null() || sys["cpu_pct"].is_number()));
+        SEPPIA_TEST_CHECK(sys.at("ram_total_bytes").get<uint64_t>() > 0);
+        SEPPIA_TEST_CHECK(sys.at("ram_used_bytes").get<uint64_t>() <= sys.at("ram_total_bytes").get<uint64_t>());
+        SEPPIA_TEST_CHECK(sys.at("swap_used_bytes").get<uint64_t>() <= sys.at("swap_total_bytes").get<uint64_t>());
     }
 
     {

@@ -8,29 +8,27 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z'/%3E%3Cpath stroke='%23f4efe7' stroke-dasharray='1 1' d='M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wdth,wght@87.5,400;87.5,500;87.5,600;100,400;100,500&family=Host+Grotesk:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Host+Grotesk:wght@400;500;600&display=swap">
 <style>
 :root{
   --font-sans:"Host Grotesk",ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  --font-mono:"Martian Mono",ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
-  --lamp-950:oklch(15% .006 60);--lamp-900:oklch(18.5% .007 60);--lamp-850:oklch(22.5% .008 60);
-  --smoke-700:oklch(33% .009 65);--smoke-600:oklch(45% .01 65);--smoke-500:oklch(60% .01 70);
-  --smoke-400:oklch(70% .01 70);--smoke-300:oklch(82% .01 75);
-  --bone-200:oklch(90% .012 80);--bone-100:oklch(95.5% .012 80);--bone-50:oklch(98.2% .008 80);
-  --cinnabar-400:oklch(70% .175 35);--cinnabar-500:oklch(64% .205 33);--cinnabar-600:oklch(56% .19 32);
-  --bg:var(--lamp-950);--surface:var(--lamp-900);--raised:var(--lamp-850);
-  --line:var(--smoke-700);--line-strong:var(--smoke-600);
-  --text:var(--bone-100);--text-muted:var(--smoke-400);--text-faint:var(--smoke-500);
-  --accent:var(--cinnabar-500);--accent-ink:var(--lamp-950);--accent-text:var(--cinnabar-400);--focus:var(--cinnabar-400);
-  --code-bg:#110e0c;--syn-kw:#f76f4d;--syn-str:#d6a052;--syn-num:#d99b66;--syn-type:#9bb1d6;--syn-cmt:#847f7a;
+  --font-mono:"JetBrains Mono","SF Mono",ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  --bg:#000000;--surface:#0a0a0a;--raised:#141414;
+  --line:#1e1e1e;--line-strong:#2e2e2e;--track:#1f1f1f;
+  --text:#ffffff;--text-muted:#a3a3a3;--text-faint:#737373;
+  --accent:#ffffff;--accent-ink:#000000;--accent-text:#ffffff;--focus:#ffffff;
+  --hud-ink:#ffffff;--hud-area-top:rgba(255,255,255,.22);
+  --code-bg:#070707;--syn-kw:#ffffff;--syn-str:#d4d4d4;--syn-num:#e5e5e5;--syn-type:#a3a3a3;--syn-cmt:#737373;
   --bayer:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 4' shape-rendering='crispEdges'%3E%3Cpath fill='%23000' d='M1 0h1v4H1zM3 0h1v4H3z'/%3E%3Cpath stroke='%23000' stroke-dasharray='1 1' d='M.5 0v4M2.5 0v4M4.5 0v4M6.5 0v4M8.5 0v4M10.5 0v4M5.5 1v3M7.5 1v3'/%3E%3C/svg%3E");
   color-scheme:dark;
 }
 :root[data-theme=light]{
-  --bg:var(--bone-50);--surface:var(--bone-100);--raised:#fff;--line:var(--bone-200);--line-strong:var(--smoke-300);
-  --text:var(--lamp-950);--text-muted:var(--smoke-600);--text-faint:oklch(54% .01 70);
-  --accent-text:var(--cinnabar-600);--focus:var(--cinnabar-600);
-  --code-bg:#efeae0;--syn-kw:#cc361e;--syn-str:#8a5614;--syn-num:#8f461e;--syn-type:#2c4a82;--syn-cmt:#736e69;
+  --bg:#ffffff;--surface:#fafafa;--raised:#f2f2f2;
+  --line:#e5e5e5;--line-strong:#d4d4d4;--track:#e5e5e5;
+  --text:#0a0a0a;--text-muted:#525252;--text-faint:#737373;
+  --accent:#0a0a0a;--accent-ink:#ffffff;--accent-text:#0a0a0a;--focus:#0a0a0a;
+  --hud-ink:#0a0a0a;--hud-area-top:rgba(0,0,0,.14);
+  --code-bg:#f5f5f5;--syn-kw:#0a0a0a;--syn-str:#404040;--syn-num:#262626;--syn-type:#525252;--syn-cmt:#737373;
   color-scheme:light;
 }
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;border:0 solid var(--line)}
@@ -47,7 +45,7 @@ svg,img{display:block;flex:none}
 :is(.prompt-in,.edit-box textarea,.effort-wrap select):focus-visible{outline:none}
 
 .app{display:flex;height:100dvh;width:100vw;overflow:hidden}
-.mono{font-family:var(--font-mono)}.mono-num{font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-stretch:87.5%}
+.mono{font-family:var(--font-mono)}.mono-num{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
 .sf-label{font-family:var(--font-mono);font-size:10.5px;font-weight:500;letter-spacing:.12em;text-transform:uppercase;color:var(--text-faint)}
 .trunc,.hw-dl dd{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .faint{color:var(--text-faint)}.muted{color:var(--text-muted)}
@@ -55,7 +53,7 @@ svg,img{display:block;flex:none}
 .col{display:flex;flex-direction:column}
 
 .backdrop{position:fixed;inset:0;z-index:30;background:#0000008c}
-.sidebar{position:fixed;inset:0 auto 0 0;z-index:40;display:flex;width:256px;flex:none;flex-direction:column;border-right-width:1px;background:var(--bg);transform:translateX(-100%);transition:transform .2s cubic-bezier(.4,0,.2,1)}
+.sidebar{position:fixed;inset:0 auto 0 0;z-index:40;display:flex;width:248px;flex:none;flex-direction:column;border-right-width:1px;background:var(--bg);transform:translateX(-100%);transition:transform .2s cubic-bezier(.4,0,.2,1)}
 .sidebar.open{transform:none}
 .sb-head,.topbar{display:flex;height:48px;flex:none;align-items:center;justify-content:space-between;border-bottom-width:1px}
 .sb-head{padding:0 14px}.sb-new{padding:12px 12px 8px}.sb-foot{flex:none;border-top-width:1px;padding:12px}
@@ -102,7 +100,7 @@ svg,img{display:block;flex:none}
 .btn-new{width:100%;justify-content:space-between;border-color:var(--line-strong);color:var(--text);font-size:12px}
 .btn-new:hover{background:var(--raised)}
 .btn-accent{border:0;background:var(--accent);padding:0 12px;font-size:12px;font-weight:500;color:var(--accent-ink)}
-.btn-accent:hover:not(:disabled){background:var(--cinnabar-400);color:var(--accent-ink)}
+.btn-accent:hover:not(:disabled){opacity:.86;color:var(--accent-ink)}
 .btn-stop{border-color:var(--accent);background:var(--bg);padding:0 12px;font-size:12px;font-weight:500;color:var(--accent-text)}
 .btn-stop:hover{background:var(--raised);border-color:var(--accent);color:var(--accent-text)}
 .chip,.tab{height:28px;gap:6px;border-radius:6px;border-width:1px;background:var(--bg);padding:0 8px;font-size:11px;color:var(--text-muted)}
@@ -191,7 +189,33 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 .sm-in,.sm-fl,.md-in,.lg-in{display:none}
 @media(min-width:640px){.sm-in{display:inline}.sm-fl{display:inline-flex}.chat-col,.footer{padding-inline:24px}.empty{align-items:center;text-align:center}.user-bubble{max-width:80%}}
 @media(min-width:768px){.md-in{display:inline}}
-@media(min-width:1024px){.lg-in{display:inline}.lg-hide{display:none!important}.sidebar{position:static;transform:none}.topbar{padding-inline:24px}.popover{right:24px}}
+.hud-strip{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;border-bottom-width:1px;background:var(--surface);padding:7px 16px;font-size:11px;text-align:left}
+.hud-strip:hover{background:var(--raised)}
+.hud-panel{position:fixed;inset:0 0 0 auto;z-index:40;display:flex;width:min(320px,92vw);flex:none;flex-direction:column;border-left-width:1px;background:var(--surface);transform:translateX(100%);transition:transform .2s cubic-bezier(.4,0,.2,1)}
+.hud-panel.open{transform:none}
+.hud-head{display:flex;height:48px;flex:none;align-items:center;justify-content:space-between;border-bottom-width:1px;padding:0 18px}
+.hud-body{flex:1;overflow-y:auto}
+.hud-sec{padding:18px}
+.hud-sec+.hud-sec{border-top-width:1px}
+.hud-k{font-family:var(--font-mono);font-size:10.5px;font-weight:500;letter-spacing:.12em;text-transform:uppercase;color:var(--text-faint)}
+.hud-hdr{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:14px}
+.hud-hdr-val{font-size:11px;color:var(--text-faint);min-width:0}
+.hud-hero-row{display:flex;align-items:baseline;margin-top:8px}
+.hud-hero{font-size:44px;font-weight:700;line-height:1;letter-spacing:-.035em;color:var(--text)}
+.hud-unit{margin-left:7px;font-size:13px;font-weight:500;color:var(--text-faint)}
+.hud-spark-wrap{width:100%;height:64px;margin:14px 0 14px}
+.hud-spark{display:block;width:100%;height:100%;overflow:visible}
+.hud-meta{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:11px}
+.hud-stat{display:inline-flex;align-items:baseline;gap:5px;white-space:nowrap}
+.hud-submeta{display:flex;align-items:baseline;gap:6px;margin-top:8px;font-size:11px}
+.hud-lbl{color:var(--text-faint)}
+.hud-val{color:var(--text);font-weight:600}
+.hud-bars{display:flex;flex-direction:column;gap:10px}
+.hud-bar-row{display:grid;grid-template-columns:42px minmax(0,1fr) 92px;align-items:center;gap:10px;font-size:11px}
+.hud-track{height:6px;width:100%;overflow:hidden;border-radius:9999px;background:var(--track)}
+.hud-fill{height:100%;width:0%;border-radius:9999px;background:var(--hud-ink);transition:width .25s cubic-bezier(.22,1,.36,1)}
+.hud-bar-val{text-align:right;color:var(--text);white-space:nowrap}
+@media(min-width:1024px){.lg-in{display:inline}.lg-hide{display:none!important}.sidebar,.hud-panel{position:static;transform:none}.hud-panel{width:316px}.topbar{padding-inline:24px}.popover{right:24px}}
 </style>
 <script>try{const t=localStorage.getItem('seppia.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(_){}</script>
 </head>
@@ -245,12 +269,6 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
           <div class="row between" style="gap:8px;font-size:11px"><span class="sf-label">KV</span><span id="hw-kv" class="mono-num muted">—</span></div>
           <div class="ramp-bar"><div id="hw-kv-fill" class="ramp-fill" data-empty="1" style="width:0%"></div></div>
         </div>
-        <dl class="mono-num hw-dl">
-          <dt class="faint">gpu</dt><dd id="hw-gpu">—</dd>
-          <dt class="faint">vram</dt><dd id="hw-vram" class="muted">—</dd>
-          <dt class="faint">speed</dt><dd id="hw-speed">—</dd>
-          <dt class="faint">park</dt><dd id="hw-park" class="muted">—</dd>
-        </dl>
         <details class="hw-more">
           <summary><span>engine</span><span id="hw-prec" class="mono-num trunc" style="max-width:140px">—</span></summary>
           <dl class="mono-num hw-dl">
@@ -258,6 +276,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
             <dt class="faint">prefill</dt><dd id="hw-prefill" class="muted">—</dd>
             <dt class="faint">spec</dt><dd id="hw-spec" class="muted">—</dd>
             <dt class="faint">reuse</dt><dd id="hw-reuse" class="muted">—</dd>
+            <dt class="faint">park</dt><dd id="hw-park" class="muted">—</dd>
             <dt class="faint">vision</dt><dd id="hw-vision" class="muted">—</dd>
           </dl>
         </details>
@@ -289,6 +308,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         <button id="params-btn" type="button" aria-expanded="false" aria-controls="params-drawer" class="btn">
           <span data-ico="sliders"></span><span class="sm-in">Params</span><span id="params-dot" class="dot-accent hidden"></span>
         </button>
+        <button id="hud-btn" type="button" aria-label="Telemetry" aria-expanded="false" aria-controls="hud-panel" class="btn btn-icon lg-hide" data-ico="activity:15"></button>
         <button id="theme-btn" type="button" aria-label="Toggle theme" title="Toggle dark/light theme" class="btn btn-icon">
           <span id="icon-sun" data-ico="sun:16"></span><span id="icon-moon" class="hidden" data-ico="moon:16"></span>
         </button>
@@ -327,6 +347,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       </div>
     </header>
 
+    <button id="hud-strip" type="button" class="hud-strip mono-num lg-hide" aria-controls="hud-panel">
+      <span class="hud-k">DECODE</span>
+      <span id="hud-strip-text" class="trunc" style="color:var(--text)">— tok/s</span>
+    </button>
+
     <main id="scroller" class="scroller">
       <div id="chat-col" class="chat-col">
         <div id="empty-state" class="empty">
@@ -364,6 +389,100 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       </div>
     </footer>
   </div>
+
+  <aside id="hud-panel" class="hud-panel" aria-label="Live telemetry">
+    <div class="hud-head">
+      <div class="row" style="gap:8px">
+        <span class="hud-k">TELEMETRY</span>
+      </div>
+      <div class="row" style="gap:8px">
+        <span id="hud-dot" class="status-dot" data-state="connecting"></span>
+        <span id="hud-state" class="mono-num faint" style="font-size:11px">connecting</span>
+        <button id="hud-close" type="button" aria-label="Close telemetry" class="btn btn-ghost lg-hide" data-ico="close:16"></button>
+      </div>
+    </div>
+    <div class="hud-body">
+      <section class="hud-sec">
+        <div class="hud-k">DECODE SPEED</div>
+        <div class="hud-hero-row mono-num">
+          <span id="hud-tps" class="hud-hero">—</span><span class="hud-unit">tok/s</span>
+        </div>
+        <div class="hud-spark-wrap">
+          <svg id="hud-spark" class="hud-spark" viewBox="0 0 280 64" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="hud-spark-grad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--hud-ink)" stop-opacity="0.22"/>
+                <stop offset="100%" stop-color="var(--hud-ink)" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <path id="hud-spark-area" fill="url(#hud-spark-grad)" d=""/>
+            <path id="hud-spark-line" fill="none" stroke="var(--hud-ink)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" d=""/>
+          </svg>
+        </div>
+        <div class="hud-meta mono-num">
+          <div class="hud-stat"><span class="hud-lbl">tokens</span><span id="hud-tokens" class="hud-val">—</span></div>
+          <div class="hud-stat"><span class="hud-lbl">ttft</span><span id="hud-ttft" class="hud-val">—</span></div>
+          <div class="hud-stat"><span class="hud-lbl">elapsed</span><span id="hud-elapsed" class="hud-val">—</span></div>
+        </div>
+        <div id="hud-spec-row" class="hud-submeta mono-num hidden">
+          <span class="hud-lbl">accept</span><span id="hud-accept" class="hud-val">—</span>
+        </div>
+      </section>
+
+      <section class="hud-sec">
+        <div class="hud-hdr">
+          <span class="hud-k">GPU</span>
+          <span id="hud-gpu-name" class="hud-hdr-val mono-num trunc">—</span>
+        </div>
+        <div class="hud-bars mono-num">
+          <div id="hud-gpu-util-row" class="hud-bar-row hidden">
+            <span class="hud-lbl">util</span>
+            <div class="hud-track"><div id="hud-gpu-util-fill" class="hud-fill"></div></div>
+            <span id="hud-gpu-util-val" class="hud-bar-val">—</span>
+          </div>
+          <div class="hud-bar-row">
+            <span class="hud-lbl">vram</span>
+            <div class="hud-track"><div id="hud-gpu-vram-fill" class="hud-fill"></div></div>
+            <span id="hud-gpu-vram-val" class="hud-bar-val">—</span>
+          </div>
+          <div id="hud-gpu-power-row" class="hud-bar-row hidden">
+            <span class="hud-lbl">power</span>
+            <div class="hud-track"><div id="hud-gpu-power-fill" class="hud-fill"></div></div>
+            <span id="hud-gpu-power-val" class="hud-bar-val">—</span>
+          </div>
+          <div id="hud-gpu-temp-row" class="hud-bar-row hidden">
+            <span class="hud-lbl">temp</span>
+            <div class="hud-track"><div id="hud-gpu-temp-fill" class="hud-fill"></div></div>
+            <span id="hud-gpu-temp-val" class="hud-bar-val">—</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="hud-sec">
+        <div class="hud-hdr">
+          <span class="hud-k">SYSTEM</span>
+          <span id="hud-sys-name" class="hud-hdr-val mono-num trunc">—</span>
+        </div>
+        <div class="hud-bars mono-num">
+          <div id="hud-sys-cpu-row" class="hud-bar-row hidden">
+            <span class="hud-lbl">cpu</span>
+            <div class="hud-track"><div id="hud-sys-cpu-fill" class="hud-fill"></div></div>
+            <span id="hud-sys-cpu-val" class="hud-bar-val">—</span>
+          </div>
+          <div id="hud-sys-ram-row" class="hud-bar-row">
+            <span class="hud-lbl">ram</span>
+            <div class="hud-track"><div id="hud-sys-ram-fill" class="hud-fill"></div></div>
+            <span id="hud-sys-ram-val" class="hud-bar-val">—</span>
+          </div>
+          <div id="hud-sys-swap-row" class="hud-bar-row hidden">
+            <span class="hud-lbl">swap</span>
+            <div class="hud-track"><div id="hud-sys-swap-fill" class="hud-fill"></div></div>
+            <span id="hud-sys-swap-val" class="hud-bar-val">—</span>
+          </div>
+        </div>
+      </section>
+    </div>
+  </aside>
 </div>
 
 <div id="connect-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="connect-title">
@@ -409,6 +528,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     down: '<path d="m6 9 6 6 6-6"/>',
     up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
     stop: '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>',
+    activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   };
 
   const $ = (id) => document.getElementById(id);
@@ -430,7 +550,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
   const emptyEl = $('empty-state'), emptyMetaEl = $('empty-meta');
   let sessions = [], activeId = null, pendingImages = [], controller = null;
-  let model = 'seppia', hasVision = false, lastStats = null, connTab = 'pi';
+  let model = 'seppia', hasVision = false, lastStats = null, connTab = 'pi', hudLive = false, hudHistory = [], hudLastTurn = null;
   const cfg = { enableThinking: true, effort: '', temperature: null, topP: null, maxTokens: null, systemPrompt: '' };
 
   const uid = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -439,6 +559,27 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   const fmtTok = (n) => n == null || Number.isNaN(n) ? '—' : n >= 1048576 && !(n % 1048576) ? (n / 1048576) + 'M' : n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 8192 && !(n % 1024) ? (n / 1024) + 'k' : n >= 10000 ? Math.round(n / 1000) + 'k' : Number(n).toLocaleString('en-US');
   const fmtSec = (s) => s == null || !Number.isFinite(s) ? '' : s < 1 ? Math.round(s * 1000) + ' ms' : s.toFixed(2) + ' s';
   const shortGpu = (s) => s ? String(s).replace(/^(?:NVIDIA\s+(?:GeForce\s+)?|AMD\s+Radeon\s+)/i, '') : '—';
+  const shortCpu = (s) => s ? String(s).replace(/^(?:AMD\s+|Intel\(R\)\s+Core\(TM\)\s+|Intel\s+)/i, '').replace(/\s+\d+-Core Processor$/i, '').replace(/\s+CPU\s*@.*$/i, '').replace(/\(R\)|\(TM\)/g, '').replace(/\s+/g, ' ').trim() : '—';
+  const fmtGbPair = (u, t) => `${(u / 1073741824).toFixed(1)}/${(t / 1073741824).toFixed(1)} GB`;
+  const setBar = (fillId, valId, pct, label) => { $(fillId).style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + '%'; txt(valId, label); };
+  function drawSpark(vals) {
+    const line = $('hud-spark-line'), area = $('hud-spark-area');
+    if (!vals.length) { line.setAttribute('d', ''); area.setAttribute('d', ''); return; }
+    const pts = vals.length === 1 ? [vals[0], vals[0]] : vals;
+    const W = 280, H = 64, padTop = 4, padBot = 2, maxV = Math.max(10, ...pts) * 1.12;
+    const coords = pts.map((v, i) => [(i / (pts.length - 1)) * W, H - padBot - (Math.max(0, v) / maxV) * (H - padTop - padBot)]);
+    const dLine = coords.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+    line.setAttribute('d', dLine);
+    area.setAttribute('d', `${dLine} L${W},${H} L0,${H} Z`);
+  }
+  function updateHudDecode(tps, tokens, ttftS, elapsedS) {
+    txt('hud-tps', tps > 0 ? tps.toFixed(1) : '—');
+    txt('hud-tokens', tokens != null && tokens >= 0 ? fmtTok(tokens) : '—');
+    txt('hud-ttft', ttftS != null && ttftS >= 0 ? ttftS.toFixed(2) + 's' : '—');
+    txt('hud-elapsed', elapsedS != null && elapsedS >= 0 ? elapsedS.toFixed(2) + 's' : '—');
+    const strip = [tps > 0 ? tps.toFixed(1) + ' tok/s' : '— tok/s', tokens > 0 && fmtTok(tokens) + ' tok', ttftS != null && 'ttft ' + ttftS.toFixed(2) + 's'].filter(Boolean).join(' · ');
+    txt('hud-strip-text', strip);
+  }
   const makeTitle = (t) => { const c = String(t || '').replace(/\s+/g, ' ').trim(); return !c ? 'Image prompt' : c.length > 42 ? c.slice(0, 42) + '…' : c; };
   const active = () => sessions.find((s) => s.id === activeId) || null;
   const scrollBottom = () => { const s = $('scroller'); s.scrollTop = s.scrollHeight; };
@@ -566,7 +707,9 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('params-dot').classList.toggle('hidden', !(hasTemp || cfg.topP != null || cfg.maxTokens != null || cfg.systemPrompt?.trim()));
   }
 
-  const setSidebar = (open) => { $('sidebar').classList.toggle('open', open); $('backdrop').classList.toggle('hidden', !open); };
+  const syncBackdrop = () => $('backdrop').classList.toggle('hidden', !$('sidebar').classList.contains('open') && !$('hud-panel').classList.contains('open'));
+  const setSidebar = (open) => { if (open) $('hud-panel').classList.remove('open'); $('sidebar').classList.toggle('open', open); syncBackdrop(); };
+  const setHud = (open) => { if (open) $('sidebar').classList.remove('open'); $('hud-panel').classList.toggle('open', open); $('hud-btn')?.setAttribute('aria-expanded', String(open)); syncBackdrop(); };
   const setParams = (open) => { $('params-drawer').classList.toggle('hidden', !open); $('params-btn').setAttribute('aria-expanded', String(open)); };
   let logsTimer = null;
   const formatError = (e) => {
@@ -610,7 +753,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     if (open) { setParams(false); pollLogs(); if (!logsTimer) logsTimer = setInterval(pollLogs, 2000); }
     else if (logsTimer) { clearInterval(logsTimer); logsTimer = null; }
   };
-  const setStatus = (state, label) => { $('top-dot').dataset.state = $('hw-dot').dataset.state = state; txt('top-state', label); txt('hw-status', label); };
+  const setStatus = (state, label) => { $('top-dot').dataset.state = $('hw-dot').dataset.state = $('hud-dot').dataset.state = state; txt('top-state', label); txt('hw-status', label); txt('hud-state', label); };
   const autoResize = () => { const ta = $('prompt-input'); ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 200) + 'px'; };
 
   function copy(text, btn) {
@@ -804,7 +947,9 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
     controller = new AbortController();
     setBusy(true);
-    let spinIdx = 0, tFirst = null, tThink0 = null, tThink1 = null, userToggled = false, chunks = 0, liveTokens = 0, exactTokens = false, phase = 'running', usage = null;
+    let spinIdx = 0, tFirst = null, tThink0 = null, tThink1 = null, userToggled = false, chunks = 0, liveTokens = 0, exactTokens = false, phase = 'running', usage = null, emaTps = 0;
+    const tokWin = [];
+    hudLive = true; hudHistory = []; drawSpark(hudHistory); updateHudDecode(0, 0, null, 0);
     const spinTimer = setInterval(() => { ui.spin.textContent = RAMP[++spinIdx % RAMP.length]; }, 180);
     const t0 = performance.now(), tools = new Map();
     const fmtThink = (verb, a, b) => `${verb} · ${((b - a) / 1000).toFixed(1)} s · ${msg.reasoning.length} chars`;
@@ -820,7 +965,28 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         'TTFT ' + ttftS.toFixed(2) + ' s',
       ].filter(Boolean).join(' · ');
     };
-    const renderLive = () => { ui.liveLabel.textContent = formatLive(performance.now()); };
+    const renderLive = () => {
+      const now = performance.now();
+      ui.liveLabel.textContent = formatLive(now);
+      const elapsedS = (now - t0) / 1000;
+      const ttftS = tFirst != null ? (tFirst - t0) / 1000 : null;
+      const decodeS = tFirst != null ? (now - tFirst) / 1000 : 0;
+      const avgTps = tFirst != null && decodeS >= 0.05 && liveTokens > 0 ? liveTokens / decodeS : 0;
+      updateHudDecode(avgTps, liveTokens, ttftS, elapsedS);
+      if (tFirst != null && liveTokens > 0) {
+        tokWin.push([now, liveTokens]);
+        while (tokWin.length > 2 && now - tokWin[0][0] > 500) tokWin.shift();
+        const dtWin = (now - tokWin[0][0]) / 1000;
+        const dTokWin = liveTokens - tokWin[0][1];
+        const instTps = dtWin >= 0.08 && dTokWin > 0 ? dTokWin / dtWin : avgTps;
+        if (instTps > 0) {
+          emaTps = emaTps > 0 ? 0.35 * instTps + 0.65 * emaTps : instTps;
+          hudHistory.push(emaTps);
+          if (hudHistory.length > 72) hudHistory.shift();
+          drawSpark(hudHistory);
+        }
+      }
+    };
     renderLive();
     const liveTimer = setInterval(renderLive, 100);
     ui.thinkSummary.addEventListener('click', () => { userToggled = true; });
@@ -830,7 +996,13 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       const ttftS = tFirst != null ? (tFirst - t0) / 1000 : null;
       const decodeS = tFirst != null ? Math.max(0.001, (t1 - tFirst) / 1000) : 0;
       const comp = !aborted && usage?.completion_tokens > 0 ? usage.completion_tokens : (liveTokens || chunks);
-      msg.meta = { ttftS, tokPerSec: decodeS > 0 && comp > 0 ? comp / decodeS : 0, completionTokens: comp, promptTokens: !aborted ? (usage?.prompt_tokens || 0) : 0, aborted };
+      const tps = decodeS > 0 && comp > 0 ? comp / decodeS : 0;
+      msg.meta = { ttftS, tokPerSec: tps, completionTokens: comp, promptTokens: !aborted ? (usage?.prompt_tokens || 0) : 0, aborted };
+      hudLive = false;
+      hudLastTurn = { tps, tokens: comp, ttftS, elapsedS: (t1 - t0) / 1000 };
+      updateHudDecode(hudLastTurn.tps, hudLastTurn.tokens, hudLastTurn.ttftS, hudLastTurn.elapsedS);
+      if (tps > 0 && !hudHistory.length) hudHistory = [tps, tps];
+      drawSpark(hudHistory);
       s.messages.push(msg); s.updatedAt = Date.now(); saveSessions();
       ui.stats.textContent = turnMeta(msg.meta);
       ui.foot.classList.remove('hidden');
@@ -924,7 +1096,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       else { msg.error = formatError(e); ui.err.textContent = msg.error; ui.err.classList.remove('hidden'); ui.foot.classList.remove('hidden'); }
     } finally {
       clearInterval(spinTimer);
-      clearInterval(liveTimer);
+      clearInterval(liveTimer); hudLive = false;
       ui.spin.classList.add('hidden'); ui.liveLabel.classList.add('hidden');
       controller = null; setBusy(false); pollStats(); $('prompt-input').focus();
     }
@@ -942,8 +1114,39 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     txt('hw-queue', run || wait ? `${run} run · ${wait} wait` : 'idle');
 
     const gpuFull = s.gpu?.name || '', gpuShort = shortGpu(gpuFull);
-    txt('hw-gpu', gpuShort); $('hw-gpu').title = gpuFull || '—';
-    txt('hw-vram', s.gpu?.vram_total_bytes > 0 ? `${fmtBytes(s.gpu.vram_used_bytes)} / ${fmtBytes(s.gpu.vram_total_bytes)}` : '—');
+    const vramUsed = Number(s.gpu?.vram_used_bytes || 0), vramTot = Number(s.gpu?.vram_total_bytes || 0);
+    const vramGb = vramTot > 0 ? Math.round(vramTot / 1073741824) + 'GB' : '';
+    txt('hud-gpu-name', [gpuShort !== '—' && gpuShort, vramGb].filter(Boolean).join(' ') || '—');
+    $('hud-gpu-name').title = gpuFull || '—';
+
+    const gUtil = s.gpu?.util_pct;
+    $('hud-gpu-util-row').classList.toggle('hidden', gUtil == null);
+    if (gUtil != null) setBar('hud-gpu-util-fill', 'hud-gpu-util-val', gUtil, `${Math.round(gUtil)}%`);
+
+    if (vramTot > 0) setBar('hud-gpu-vram-fill', 'hud-gpu-vram-val', (vramUsed / vramTot) * 100, fmtGbPair(vramUsed, vramTot));
+    else setBar('hud-gpu-vram-fill', 'hud-gpu-vram-val', 0, '—');
+
+    const gPow = s.gpu?.power_w, gLim = s.gpu?.power_limit_w;
+    $('hud-gpu-power-row').classList.toggle('hidden', gPow == null);
+    if (gPow != null) setBar('hud-gpu-power-fill', 'hud-gpu-power-val', gLim > 0 ? (gPow / gLim) * 100 : 0, gLim > 0 ? `${Math.round(gPow)}/${Math.round(gLim)} W` : `${Math.round(gPow)} W`);
+
+    const gTemp = s.gpu?.temp_c;
+    $('hud-gpu-temp-row').classList.toggle('hidden', gTemp == null);
+    if (gTemp != null) setBar('hud-gpu-temp-fill', 'hud-gpu-temp-val', gTemp, `${Math.round(gTemp)}°C`);
+
+    const sys = s.system || {};
+    txt('hud-sys-name', shortCpu(sys.cpu_name || '') || '—');
+    $('hud-sys-name').title = sys.cpu_name || '—';
+    $('hud-sys-cpu-row').classList.toggle('hidden', sys.cpu_pct == null);
+    if (sys.cpu_pct != null) setBar('hud-sys-cpu-fill', 'hud-sys-cpu-val', sys.cpu_pct, `${Math.round(sys.cpu_pct)}%`);
+
+    const ramUsed = Number(sys.ram_used_bytes || 0), ramTot = Number(sys.ram_total_bytes || 0);
+    if (ramTot > 0) setBar('hud-sys-ram-fill', 'hud-sys-ram-val', (ramUsed / ramTot) * 100, fmtGbPair(ramUsed, ramTot));
+    else setBar('hud-sys-ram-fill', 'hud-sys-ram-val', 0, '—');
+
+    const swapUsed = Number(sys.swap_used_bytes || 0), swapTot = Number(sys.swap_total_bytes || 0);
+    $('hud-sys-swap-row').classList.toggle('hidden', !(swapTot > 0));
+    if (swapTot > 0) setBar('hud-sys-swap-fill', 'hud-sys-swap-val', (swapUsed / swapTot) * 100, fmtGbPair(swapUsed, swapTot));
 
     const kvMax = s.kv?.max_tokens || 0, kvUsed = s.kv?.used_tokens || 0;
     const pct = kvMax > 0 ? Math.max(0, Math.min(100, (kvUsed / kvMax) * 100)) : 0;
@@ -953,8 +1156,15 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     txt('top-ctx', kvMax > 0 ? `· ${fmtTok(kvUsed)} / ${fmtTok(kvMax)} ctx` : '');
 
     const lr = s.last_request || {}, dk = s.drafter?.kind || 'none';
+    if (!hudLive && !hudLastTurn && lr.generated_tokens > 0) {
+      const elS = (lr.ttft_s || 0) + (lr.decode_s || 0);
+      updateHudDecode(lr.decode_tok_s || 0, lr.generated_tokens, lr.ttft_s > 0 ? lr.ttft_s : null, elS > 0 ? elS : null);
+    }
+    const showSpec = dk !== 'none' && lr.spec_tokens_per_round > 0;
+    $('hud-spec-row').classList.toggle('hidden', !showSpec);
+    if (showSpec) txt('hud-accept', lr.spec_tokens_per_round.toFixed(1) + '×');
+
     const park = [s.parking?.host && `${s.parking.host.slots_used} (${fmtBytes(s.parking.host.used_bytes)})`, s.parking?.disk && `disk ${s.parking.disk.slots_used}`].filter(Boolean);
-    txt('hw-speed', lr.decode_tok_s > 0 ? lr.decode_tok_s.toFixed(1) + ' tok/s' : '—');
     txt('hw-park', park.length ? park.join(' · ') : 'off');
     txt('hw-prec', s.precision || s.dense || '—');
     txt('hw-kv-fmt', s.kv?.format || '—');
@@ -1006,7 +1216,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   }
 
   const clicks = {
-    'sb-open': () => setSidebar(true), 'sb-close': () => setSidebar(false), backdrop: () => setSidebar(false),
+    'sb-open': () => setSidebar(true), 'sb-close': () => setSidebar(false), 'hud-btn': () => setHud(true), 'hud-strip': () => setHud(true), 'hud-close': () => setHud(false), backdrop: () => { setSidebar(false); setHud(false); },
     'new-chat': newChat, 'theme-btn': toggleTheme, 'connect-btn': () => setConnect(true), 'connect-close': () => setConnect(false),
     'params-reset': () => { Object.assign(cfg, { temperature: null, topP: null, maxTokens: null, systemPrompt: '' }); saveCfg(); },
     'param-temp-clear': () => { cfg.temperature = null; saveCfg(); },
@@ -1053,12 +1263,13 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       if (!$('connect-modal').classList.contains('hidden')) setConnect(false);
       else if (!$('logs-drawer').classList.contains('hidden')) setLogs(false);
       else if (!$('params-drawer').classList.contains('hidden')) setParams(false);
-      else setSidebar(false);
+      else { setSidebar(false); setHud(false); }
     }
   });
 
   load(); syncTheme(); syncSettings(); renderSessions(); renderChat(); pollStats();
-  setInterval(pollStats, 1500);
+  setInterval(() => { if (!document.hidden) pollStats(); }, 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollStats(); });
 })();
 </script>
 </body>

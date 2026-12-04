@@ -1,4 +1,5 @@
 #include "serve/openai.h"
+#include "serve/telemetry.h"
 
 #include "core/host/log.h"
 #include "seppia/draft.h"
@@ -480,8 +481,14 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
                 {"usage", usage_json(prompt_tokens, completion_tokens)}};
 }
 
+template <class T>
+Json opt_json(const std::optional<T>& v) {
+    return v.has_value() ? Json(*v) : Json();
+}
+
 Json stats_json(const LiveStats& s, const SchedulerStats& q) {
     const GenerateStats& lr = s.last_request;
+    const telemetry::Snapshot tel = telemetry::sample();
     const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
     const double prefill_tok_s = lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
     const double decode_tok_s =
@@ -500,7 +507,18 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q) {
           {"cc", s.gpu_cc},
           {"sms", s.gpu_sms},
           {"vram_used_bytes", s.vram_used_bytes},
-          {"vram_total_bytes", s.vram_total_bytes}}},
+          {"vram_total_bytes", s.vram_total_bytes},
+          {"util_pct", opt_json(tel.gpu.util_pct)},
+          {"power_w", opt_json(tel.gpu.power_w)},
+          {"power_limit_w", opt_json(tel.gpu.power_limit_w)},
+          {"temp_c", opt_json(tel.gpu.temp_c)}}},
+        {"system",
+         {{"cpu_name", tel.system.cpu_name},
+          {"cpu_pct", opt_json(tel.system.cpu_pct)},
+          {"ram_used_bytes", tel.system.ram_used_bytes},
+          {"ram_total_bytes", tel.system.ram_total_bytes},
+          {"swap_used_bytes", tel.system.swap_used_bytes},
+          {"swap_total_bytes", tel.system.swap_total_bytes}}},
         {"ready_s", s.ready_s},
         {"precision", s.precision_name},
         {"dense", s.dense_summary},
