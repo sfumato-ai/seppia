@@ -1,6 +1,11 @@
 #include "cli/args.h"
 #include "cli/commands.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 #include <array>
 #include <cstdio>
 #include <string>
@@ -8,6 +13,28 @@
 #include <utility>
 
 namespace {
+
+#ifdef _WIN32
+// Windows: 1 ms timer granularity and locked-page privilege. Both are best-effort
+// and only affect scheduling/latency of the host side, never the model output.
+void apply_windows_tweaks() {
+    timeBeginPeriod(1);
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        LUID luid{};
+        if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &luid)) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = luid;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        }
+        CloseHandle(token);
+    }
+}
+#else
+void apply_windows_tweaks() {}
+#endif
 
 using Command = int (*)(int, char**);
 
@@ -23,6 +50,7 @@ constexpr std::array<std::pair<std::string_view, Command>, 6> k_commands{{
 }
 
 int main(int argc, char** argv) {
+    apply_windows_tweaks();
     const std::string_view cmd = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
     for (const auto& [name, run] : k_commands) {
         if (cmd == name) return run(argc - 1, argv + 1);

@@ -461,7 +461,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_model_qwen4
   )
 
-  if(SEPPIA_BUILD_CLI)
+if(SEPPIA_BUILD_CLI)
     file(GLOB _seppia_cli_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/cli/*.cpp")
     if(_seppia_cli_sources)
       add_executable(seppia ${_seppia_cli_sources})
@@ -476,7 +476,7 @@ if(SEPPIA_ENABLE_CUDA)
         seppia_engine_cuda
       )
       if(WIN32)
-        target_link_libraries(seppia PRIVATE ws2_32)
+        target_link_libraries(seppia PRIVATE ws2_32 winmm)
       elseif(UNIX AND NOT APPLE)
         set_target_properties(seppia PROPERTIES
           BUILD_RPATH "$ORIGIN"

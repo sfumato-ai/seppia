@@ -96,6 +96,13 @@ struct Server::Impl {
             send_json(res, 200, chat.model_card());
         } else if (path == "/v1/stats") {
             send_json(res, 200, chat.live_stats_json());
+        } else if (path.rfind("/v1/responses/", 0) == 0) {
+            const Json stored = chat.load_stored_response(path.substr(std::string("/v1/responses/").size()));
+            if (stored.is_null()) {
+                send_json(res, 404, error_body(404, "no such response"));
+            } else {
+                send_json(res, 200, stored);
+            }
         } else if (path == "/v1/logs") {
             Json arr = Json::array();
             for (const log::Entry& e : log::recent(200)) {
@@ -114,6 +121,18 @@ struct Server::Impl {
 
     void handle_post(const httplib::Request& req, httplib::Response& res) {
         const std::string path = route_path(req);
+        if (path == "/v1/messages") {
+            chat.handle_messages(req, res);
+            return;
+        }
+        if (path == "/v1/messages/count_tokens") {
+            chat.handle_count_tokens(req, res);
+            return;
+        }
+        if (path == "/v1/responses") {
+            chat.handle_responses(req, res);
+            return;
+        }
         if (path != "/v1/chat/completions") {
             send_json(res, 404, error_body(404, "no route for POST " + path));
             return;

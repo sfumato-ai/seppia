@@ -58,7 +58,8 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                       int prompt_tokens, int completion_tokens);
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
-                     const text::Completion& result, int prompt_tokens, int completion_tokens);
+                     const text::Completion& result, int prompt_tokens, int completion_tokens,
+                     int reasoning_tokens = 0);
 Json stats_json(const LiveStats& stats, const SchedulerStats& queue);
 
 std::string dump(const Json& value);

@@ -110,6 +110,7 @@ class StreamParser {
   bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
   Completion result() const;
   int num_tokens() const noexcept { return num_tokens_; }
+  int reasoning_tokens() const noexcept { return reasoning_tokens_; }
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
   std::size_t pending_utf8_bytes() const noexcept { return pending_utf8_.size(); }
   std::size_t held_stop_bytes() const noexcept { return hold_.size(); }
@@ -201,6 +202,7 @@ class StreamParser {
   std::vector<ToolCall> tool_calls_;
   int tool_call_count_ = 0;
   int num_tokens_ = 0;
+  int reasoning_tokens_ = 0;
   bool saw_stop_token_ = false;
   bool stopped_by_string_ = false;
   std::optional<std::string> finish_reason_;

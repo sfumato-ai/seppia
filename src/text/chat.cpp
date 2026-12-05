@@ -793,6 +793,7 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
   if (state_ == State::Header) {
     if (header_ids_.size() < k_max_header_tokens) header_ids_.push_back(tok);
   } else if (state_ == State::Body) {
+    if (kind_ == Kind::Thinking) ++reasoning_tokens_;
     const std::string text = detok_push(tok);
     if (!text.empty()) route(text, out);
   }

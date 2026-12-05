@@ -239,12 +239,16 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     ids = std::move(expanded);
 }
 
-Json usage_json(int prompt_tokens, int completion_tokens) {
-    return Json{
+Json usage_json(int prompt_tokens, int completion_tokens, int reasoning_tokens = 0) {
+    Json usage{
         {"prompt_tokens", prompt_tokens},
         {"completion_tokens", completion_tokens},
         {"total_tokens", prompt_tokens + completion_tokens},
     };
+    if (reasoning_tokens > 0) {
+        usage["completion_tokens_details"] = Json{{"reasoning_tokens", reasoning_tokens}};
+    }
+    return usage;
 }
 
 Json tier_usage_json(const std::optional<tier::Usage>& u) {
@@ -456,10 +460,18 @@ Json usage_chunk_json(std::string_view id, int64_t created, std::string_view mod
                 {"usage", usage_json(prompt_tokens, completion_tokens)}};
 }
 
+bool blank_text(std::string_view text) {
+    for (const char c : text) {
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t') return false;
+    }
+    return true;
+}
+
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
-                     const text::Completion& result, int prompt_tokens, int completion_tokens) {
+                     const text::Completion& result, int prompt_tokens, int completion_tokens,
+                     int reasoning_tokens) {
     Json message{{"role", "assistant"},
-                 {"content", !result.content.empty() || result.tool_calls.empty() ? Json(result.content) : Json()},
+                 {"content", !result.tool_calls.empty() && blank_text(result.content) ? Json() : Json(result.content)},
                  {"reasoning_content", result.reasoning_content.empty() ? Json() : Json(result.reasoning_content)},
                  {"refusal", nullptr}};
     if (!result.tool_calls.empty()) {
@@ -482,7 +494,7 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
                                    {"logprobs", nullptr},
                                    {"finish_reason",
                                     result.finish_reason.has_value() ? Json(*result.finish_reason) : Json()}}})},
-                {"usage", usage_json(prompt_tokens, completion_tokens)}};
+                {"usage", usage_json(prompt_tokens, completion_tokens, reasoning_tokens)}};
 }
 
 template <class T>
