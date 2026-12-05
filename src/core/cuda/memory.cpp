@@ -181,7 +181,8 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
         os::trim_working_set(std::size_t{256} << 20);
     }
 
-    const cudaError_t err = cudaHostRegister(data_ + start, span, cudaHostRegisterPortable);
+    const cudaError_t err =
+        cudaHostRegister(data_ + start, span, cudaHostRegisterPortable | cudaHostRegisterMapped);
     if (err == cudaSuccess) {
         pinned_base_ = data_ + start;
         pinned_bytes_ = span;
@@ -202,6 +203,16 @@ void PinnedHost::unpin() noexcept {
     pinned_base_ = nullptr;
     pinned_bytes_ = 0;
     is_pinned_ = false;
+}
+
+void* PinnedHost::device_ptr() const noexcept {
+    if (!is_pinned_ || pinned_base_ != data_) return nullptr;
+    void* dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, data_, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return dev;
 }
 
 PinnedHost::~PinnedHost() noexcept { reset(); }

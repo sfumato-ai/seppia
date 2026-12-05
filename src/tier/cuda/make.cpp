@@ -1,6 +1,7 @@
 #include "seppia/tier.h"
 
 #include "core/cuda/check.h"
+#include "core/cuda/memory.h"
 #include "core/host/os.h"
 #include "core/host/perf.h"
 #include "tier/cuda/internal.h"
@@ -94,8 +95,10 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
         constexpr std::size_t k_auto_ram_headroom_bytes = std::size_t{2} << 30;
         const std::size_t ram =
             os::ram_total_bytes() > 0 ? os::ram_total_bytes() : k_fallback_ram_bytes;
-        const std::size_t half_ram = ram / 2;
-        const std::size_t quarter_cap = std::min(ram / 4, k_32_gib);
+        const std::size_t pinned = cuda::PinnedHost::total_pinned_bytes();
+        const auto unpinned = [pinned](std::size_t cap) { return cap > pinned ? cap - pinned : 0; };
+        const std::size_t half_ram = unpinned(ram / 2);
+        const std::size_t quarter_cap = unpinned(std::min(ram / 4, k_32_gib));
         const std::size_t two_full =
             full_snapshot_bytes > std::numeric_limits<std::size_t>::max() / 2
                 ? half_ram

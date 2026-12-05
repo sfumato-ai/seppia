@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -37,6 +38,27 @@ struct ArenaPack {
 
 std::unique_ptr<ModelRuntime> create_qwen4(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
+}
+
+void report_cache(const Weights& w) noexcept {
+    kernels::moe::cache::Stats sum{};
+    int layers = 0;
+    for (const LayerWeights& lw : w.layers) {
+        if (!lw.moe.cache.active()) continue;
+        kernels::moe::cache::Stats s{};
+        if (cudaMemcpy(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return;
+        }
+        sum.hits += s.hits;
+        sum.misses += s.misses;
+        ++layers;
+    }
+    const unsigned long long loads = sum.hits + sum.misses;
+    if (layers == 0 || loads == 0) return;
+    std::fprintf(stderr,
+                 "seppia[qwen4]: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)\n",
+                 100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
+                 sum.misses, layers);
 }
 
 }  // namespace
@@ -95,6 +117,7 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
         cuda::drain_teardown(state_->aux_stream.get());
     }
     cuda::drain_teardown(stream_.get());
+    if (weights_ != nullptr) report_cache(*weights_);
 }
 
 draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {

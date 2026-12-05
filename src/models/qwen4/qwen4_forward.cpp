@@ -1231,11 +1231,14 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto shared_out = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_down.rows);
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
     nn::Tensor<int32_t> top_idx{};
+    nn::Tensor<int32_t> slot_idx{};
     nn::Tensor<float> top_wts{};
     nn::Tensor<__nv_bfloat16> up_act{};
     nn::Tensor<float> moe_acc{};
+    const kernels::moe::cache::Table& cache = lw.moe.cache;
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
+        slot_idx = cache.active() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
@@ -1316,15 +1319,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
+            if (cache.active()) {
+                kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
+                                           slot_idx.data, c.stream);
+                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+            }
 
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-            kernels::moe::up(x_u16, tokens, top_idx.data, lw.moe.experts, act_u16, cfg_.facts,
+            kernels::moe::up(x_u16, tokens, slot_idx.data, lw.moe.experts, act_u16, cfg_.facts,
                              cfg_.profile.precision.paths, c.stream, shape);
 
             kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                         state_->moe_counters, state_->moe_counter_bytes};
-            kernels::moe::down(act_u16, tokens, top_idx.data, top_wts.data, lw.moe.experts, nullptr,
+            kernels::moe::down(act_u16, tokens, slot_idx.data, top_wts.data, lw.moe.experts, nullptr,
                                nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
                                cfg_.profile.precision.paths, c.stream, shape);
             if (fork_shared) state_->join_event.wait(main_stream);
@@ -1372,15 +1380,36 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto* act_u16 = reinterpret_cast<uint16_t*>(act.data);
     auto* down_u16 = reinterpret_cast<uint16_t*>(down_buf.data);
 
-    run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w13_format, lw.moe.experts.gate_up,
-                          true, x_u16, tokens, shape.hidden, tokens, work, act_u16, cfg_.facts,
-                          shape, kernels::moe::wgemm_gate_up_fp8, kernels::moe::wgemm_gate_up_q8,
-                          kernels::moe::wgemm_gate_up_int8, kernels::moe::wgemm_gate_up);
-    run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w2_format,
-                          weights::GateUpLayout::interleaved, false, act_u16, tokens * shape.top_k,
-                          shape.inter, tokens, work, down_u16, cfg_.facts, shape,
-                          kernels::moe::wgemm_down_fp8, kernels::moe::wgemm_down_q8,
-                          kernels::moe::wgemm_down_int8, kernels::moe::wgemm_down);
+    const int unique_max = std::min(shape.experts, tokens * shape.top_k);
+    const int passes = cache.active() ? math::ceil_div(unique_max, cache.slots) : 1;
+    for (int pass = 0; pass < passes; ++pass) {
+        auto pass_scope = c.scope();
+        kernels::moe::RouteWork pass_work = work;
+        if (cache.active()) {
+            const int max_tiles = kernels::moe::tiles_capacity(tokens, shape);
+            auto tiles_ws = c.alloc_ws(static_cast<std::size_t>(max_tiles) *
+                                           sizeof(kernels::moe::TileDesc) +
+                                       sizeof(int32_t));
+            if (!c.is_measuring()) {
+                pass_work.tiles = static_cast<kernels::moe::TileDesc*>(tiles_ws.data);
+                pass_work.tiles_n = reinterpret_cast<int32_t*>(pass_work.tiles + max_tiles);
+                kernels::moe::cache::admit(cache, work, pass, pass_work.tiles,
+                                           pass_work.tiles_n, c.stream);
+                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+            }
+        }
+        run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w13_format,
+                              lw.moe.experts.gate_up, true, x_u16, tokens, shape.hidden, tokens,
+                              pass_work, act_u16, cfg_.facts, shape,
+                              kernels::moe::wgemm_gate_up_fp8, kernels::moe::wgemm_gate_up_q8,
+                              kernels::moe::wgemm_gate_up_int8, kernels::moe::wgemm_gate_up);
+        run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w2_format,
+                              weights::GateUpLayout::interleaved, false, act_u16,
+                              tokens * shape.top_k, shape.inter, tokens, pass_work, down_u16,
+                              cfg_.facts, shape, kernels::moe::wgemm_down_fp8,
+                              kernels::moe::wgemm_down_q8, kernels::moe::wgemm_down_int8,
+                              kernels::moe::wgemm_down);
+    }
 
     if (!c.is_measuring()) {
         kernels::moe::combine(down_u16, wts.data, tokens,

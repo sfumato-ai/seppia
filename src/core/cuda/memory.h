@@ -61,6 +61,7 @@ class PinnedHost {
     void unpin() noexcept;
 
     std::byte* data() const noexcept { return data_; }
+    void* device_ptr() const noexcept;
     std::size_t bytes() const noexcept { return bytes_; }
     bool is_pinned() const noexcept { return is_pinned_; }
     std::size_t pinned_offset_bytes() const noexcept {

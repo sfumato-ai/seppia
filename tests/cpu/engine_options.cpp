@@ -1,6 +1,7 @@
 #include "cli/args.h"
 #include "cli/opencode.h"
 #include "cli/warm.h"
+#include "core/host/math.h"
 #include "core/host/os.h"
 #include "engine/host/options.h"
 #include "models/qwen4/moe_host.h"
@@ -626,26 +627,61 @@ void test_vram_budget_and_moe_host() {
     }
 
     {
+        namespace mh = models::qwen4::moe_host;
         std::vector<std::size_t> layers(40, std::size_t{420} << 20);
         const std::size_t resident = std::size_t{4600} << 20;
-        const auto p24 = models::qwen4::moe_host::plan(layers, resident, std::size_t{23} << 30,
-                                                       std::nullopt);
+        const auto p24 = mh::plan(layers, 256, 64, resident, std::size_t{23} << 30, std::nullopt);
         SEPPIA_TEST_EQ(p24.host_layers, 0);
+        SEPPIA_TEST_EQ(p24.cache_layers, 0);
         SEPPIA_TEST_EQ(p24.host_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(p24.slots_of(0), 256);
 
-        const auto p16 = models::qwen4::moe_host::plan(layers, resident, std::size_t{15} << 30,
-                                                       std::nullopt);
-        SEPPIA_TEST_CHECK(p16.host_layers >= 14 && p16.host_layers <= 16);
-        SEPPIA_TEST_CHECK(!p16.is_host(0));
-        SEPPIA_TEST_CHECK(p16.is_host(39));
+        const auto p16 = mh::plan(layers, 256, 64, resident, std::size_t{15} << 30, std::nullopt);
+        SEPPIA_TEST_EQ(p16.host_layers, 0);
+        SEPPIA_TEST_EQ(p16.cache_layers, 40);
+        SEPPIA_TEST_CHECK(p16.is_cached(0) && p16.is_cached(39));
+        SEPPIA_TEST_CHECK(p16.slots_of(0) >= 160 && p16.slots_of(0) <= 168);
+        std::size_t pool16 = 0;
+        for (int s : p16.slots) pool16 += static_cast<std::size_t>(s) * ((std::size_t{420} << 20) / 256);
+        SEPPIA_TEST_CHECK(resident + pool16 <= (std::size_t{15} << 30));
 
-        const auto p12 = models::qwen4::moe_host::plan(layers, resident, std::size_t{11} << 30,
-                                                       std::nullopt);
-        SEPPIA_TEST_CHECK(p12.host_layers >= 24 && p12.host_layers <= 26);
+        const auto p12 = mh::plan(layers, 256, 64, resident, std::size_t{11} << 30, std::nullopt);
+        SEPPIA_TEST_EQ(p12.cache_layers, 40);
+        SEPPIA_TEST_CHECK(p12.slots_of(0) >= 64 && p12.slots_of(0) < p16.slots_of(0));
 
-        const auto p_explicit = models::qwen4::moe_host::plan(
-            layers, resident, std::size_t{11} << 30, std::size_t{0});
-        SEPPIA_TEST_EQ(p_explicit.host_layers, 0);
+        const auto p8 = mh::plan(layers, 256, 64, resident, std::size_t{8} << 30, std::nullopt);
+        SEPPIA_TEST_CHECK(p8.host_layers > 0 && p8.cache_layers > 0);
+        SEPPIA_TEST_EQ(p8.host_layers + p8.cache_layers, 40);
+        SEPPIA_TEST_EQ(p8.slots_of(0), 64);
+        SEPPIA_TEST_CHECK(p8.is_host(39));
+
+        const auto p_explicit =
+            mh::plan(layers, 256, 64, resident, std::size_t{11} << 30, std::size_t{0});
+        SEPPIA_TEST_EQ(p_explicit.host_layers + p_explicit.cache_layers, 0);
+    }
+    {
+        namespace mh = models::qwen4::moe_host;
+        constexpr std::size_t k_mib = std::size_t{1} << 20;
+        const std::vector<std::size_t> layers(40, std::size_t{416} * k_mib);
+        const std::size_t non_expert = std::size_t{1939} * k_mib;
+        const std::size_t kv_1m_seal2 = std::size_t{3087} * k_mib;
+        const std::size_t kv_128k_seal2 = std::size_t{392} * k_mib;
+        const std::size_t budget_24g = std::size_t{23312} * k_mib;
+        const auto p1m = mh::plan(layers, 256, 64, mh::reserve_bytes(non_expert, kv_1m_seal2, true),
+                                  budget_24g, std::nullopt);
+        SEPPIA_TEST_EQ(p1m.host_layers + p1m.cache_layers, 0);
+        SEPPIA_TEST_EQ(p1m.slots_of(39), 256);
+
+        for (const std::size_t budget : {std::size_t{11516} * k_mib, std::size_t{15612} * k_mib}) {
+            const std::size_t reserve = mh::reserve_bytes(non_expert, kv_128k_seal2, true);
+            const auto p = mh::plan(layers, 256, 64, reserve, budget, std::nullopt);
+            SEPPIA_TEST_EQ(p.cache_layers, 40);
+            std::size_t pools = 0;
+            for (const int s : p.slots) {
+                pools += static_cast<std::size_t>(s) * math::ceil_div(layers[0], std::size_t{256});
+            }
+            SEPPIA_TEST_CHECK(reserve + pools <= budget);
+        }
     }
 }
 

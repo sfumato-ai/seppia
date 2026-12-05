@@ -8,7 +8,9 @@
 #include "core/host/checkpoint.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
 #include "kernels/dense/dense.h"
+#include "kernels/moe/cache.h"
 #include "models/common/host_stage.h"
 #include "models/common/nvfp4_reorder.h"
 #include "seppia/kv.h"
@@ -16,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -26,6 +29,8 @@
 
 namespace seppia::models::qwen4 {
 namespace {
+
+constexpr double k_gib = 1073741824.0;
 
 std::optional<weights::DenseFormat> storage_to_dense(weights::Storage s) noexcept {
     switch (s) {
@@ -357,17 +362,17 @@ class Loader {
 
     weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden,
                                       std::string_view hf_layer_prefix = {},
-                                      std::vector<cuda::MappedHost>* moe_mapped = nullptr) {
+                                      std::vector<cuda::PinnedHost>* moe_pinned = nullptr) {
         weights::Expert ex{};
         ex.gate_up = weights::GateUpLayout::split;
-        const bool on_host = moe_mapped != nullptr;
+        const bool on_host = moe_pinned != nullptr;
 
-        auto alloc_mapped = [&](std::size_t bytes) -> cuda::MappedHost& {
-            auto mapped = cuda::try_map(bytes);
-            SEPPIA_CHECK(mapped.has_value(),
+        auto alloc_host = [&](std::size_t bytes) -> cuda::PinnedHost& {
+            auto pinned = cuda::try_pin(bytes);
+            SEPPIA_CHECK(pinned.has_value() && pinned->device_ptr() != nullptr,
                          "qwen4 load: insufficient pinned host RAM for MoE offload");
-            moe_mapped->push_back(std::move(*mapped));
-            return moe_mapped->back();
+            moe_pinned->push_back(std::move(*pinned));
+            return moe_pinned->back();
         };
 
         auto load_single_3d = [&](const checkpoint::TensorInfo& t, int rows_per_exp, int cols,
@@ -388,9 +393,9 @@ class Loader {
                                                       codes.data(), scales.data());
                 }
                 if (on_host) {
-                    cuda::MappedHost& mc = alloc_mapped(codes.size());
+                    cuda::PinnedHost& mc = alloc_host(codes.size());
                     std::memcpy(mc.data(), codes.data(), codes.size());
-                    cuda::MappedHost& ms = alloc_mapped(scales.size());
+                    cuda::PinnedHost& ms = alloc_host(scales.size());
                     std::memcpy(ms.data(), scales.data(), scales.size());
                     out_w = mc.device_ptr();
                     out_sc = ms.device_ptr();
@@ -413,8 +418,8 @@ class Loader {
             if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
                 const std::vector<float> vals = bundle_.read_f32(t.name);
                 if (on_host) {
-                    cuda::MappedHost& m = alloc_mapped(vals.size() * sizeof(uint16_t));
-                    auto* bf = static_cast<uint16_t*>(m.data());
+                    cuda::PinnedHost& m = alloc_host(vals.size() * sizeof(uint16_t));
+                    auto* bf = reinterpret_cast<uint16_t*>(m.data());
                     for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
                     out_w = m.device_ptr();
                 } else {
@@ -427,7 +432,7 @@ class Loader {
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported expert format for " + t.name);
             if (on_host) {
-                cuda::MappedHost& m = alloc_mapped(t.bytes);
+                cuda::PinnedHost& m = alloc_host(t.bytes);
                 queue_host_slice(t, m.data());
                 out_w = m.device_ptr();
             } else {
@@ -466,8 +471,8 @@ class Loader {
                          "qwen4 load: expert byte alignment mismatch");
             const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
             if (on_host) {
-                cuda::MappedHost& m = alloc_mapped(wg.bytes + wu.bytes);
-                auto* dst = static_cast<std::byte*>(m.data());
+                cuda::PinnedHost& m = alloc_host(wg.bytes + wu.bytes);
+                std::byte* dst = m.data();
                 for (int e = 0; e < num_experts; ++e) {
                     const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
                     const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
@@ -633,14 +638,84 @@ moe_host::Plan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf
                             : std::min(cfg.profile.ctx.tokens, 16384);
     const std::size_t kv_est =
         kv::total_bytes(kv_fmt, ctx_est, model) + kv::fixed_bytes(kv_fmt, model);
-    constexpr std::size_t k_runtime_base_reserve_bytes = std::size_t{1536} << 20;
-    constexpr std::size_t k_drafter_reserve_bytes = std::size_t{1024} << 20;
     const std::size_t resident_est =
-        non_expert_bytes + k_runtime_base_reserve_bytes +
-        (cfg.enable_spec ? k_drafter_reserve_bytes : std::size_t{0}) + kv_est;
+        moe_host::reserve_bytes(non_expert_bytes, kv_est, cfg.enable_spec);
 
-    return moe_host::plan(layer_expert_bytes, resident_est, cfg.vram_budget_bytes,
-                          cfg.moe_host_bytes);
+    const int min_slots = std::min(experts, kernels::moe::k_max_decode_m * model.top_k);
+    return moe_host::plan(layer_expert_bytes, experts, min_slots, resident_est,
+                          cfg.vram_budget_bytes, cfg.moe_host_bytes);
+}
+
+std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* dev) noexcept {
+    if (dev == nullptr) return 0;
+    for (const cuda::PinnedHost& m : pool) {
+        if (m.device_ptr() == dev) return m.bytes();
+    }
+    return 0;
+}
+
+std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, Stream stream) {
+    namespace cache = kernels::moe::cache;
+    weights::Expert& ex = lw.moe.experts;
+    const auto e = static_cast<std::size_t>(experts);
+    const std::array<const void*, cache::k_max_planes> src{
+        ex.w13, ex.w13_scale, ex.w13_factor, ex.w2, ex.w2_scale, ex.w2_factor};
+    const std::array<std::size_t, cache::k_max_planes> total{
+        pinned_bytes(w.moe_pinned, ex.w13),
+        pinned_bytes(w.moe_pinned, ex.w13_scale),
+        ex.w13_factor != nullptr ? e * sizeof(float) : 0,
+        pinned_bytes(w.moe_pinned, ex.w2),
+        pinned_bytes(w.moe_pinned, ex.w2_scale),
+        ex.w2_factor != nullptr ? e * sizeof(float) : 0,
+    };
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
+    }
+    std::size_t vram = cache::bytes(experts, slots);
+    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots);
+    std::array<void*, cache::k_max_planes> dst{};
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        if (src[i] == nullptr) continue;
+        const std::size_t stride = total[i] / e;
+        const std::size_t pool = static_cast<std::size_t>(slots) * stride;
+        dst[i] = w.heap.alloc(pool, 256);
+        vram += pool;
+        t.planes[static_cast<std::size_t>(t.plane_count++)] = cache::Plane{
+            static_cast<const std::byte*>(src[i]), static_cast<std::byte*>(dst[i]), stride};
+    }
+    ex.w13 = dst[0] != nullptr ? dst[0] : ex.w13;
+    ex.w13_scale = dst[1] != nullptr ? dst[1] : ex.w13_scale;
+    ex.w13_factor = dst[2] != nullptr ? static_cast<const float*>(dst[2]) : ex.w13_factor;
+    ex.w2 = dst[3] != nullptr ? dst[3] : ex.w2;
+    ex.w2_scale = dst[4] != nullptr ? dst[4] : ex.w2_scale;
+    ex.w2_factor = dst[5] != nullptr ? static_cast<const float*>(dst[5]) : ex.w2_factor;
+    cache::seed(t, stream);
+    lw.moe.cache = t;
+    return vram;
+}
+
+void build_caches(Weights& w, const moe_host::Plan& plan, int experts, Stream stream) {
+    std::size_t vram = 0;
+    int cached = 0;
+    int slots = 0;
+    for (std::size_t il = 0; il < w.layers.size(); ++il) {
+        if (!plan.is_cached(static_cast<int>(il))) continue;
+        const std::size_t b = cache_layer(w, w.layers[il], experts, plan.slots[il], stream);
+        if (b == 0) {
+            perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
+            continue;
+        }
+        vram += b;
+        slots = plan.slots[il];
+        ++cached;
+    }
+    cuda::sync_setup(stream);
+    if (cached == 0) return;
+    std::fprintf(stderr,
+                 "seppia[qwen4]: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), "
+                 "%.2f GiB pinned host\n",
+                 slots, experts, cached, static_cast<double>(vram) / k_gib,
+                 static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib);
 }
 
 }  // namespace
@@ -796,12 +871,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         plan_moe_residency(bundle, ld.is_gguf(), ld.hf_prefix(), cfg, model);
     w->moe_host_layers = moe_plan.host_layers;
     w->moe_host_bytes = moe_plan.host_bytes;
+    if (moe_plan.host_layers + moe_plan.cache_layers > 0) {
+        w->moe_pinned.reserve(
+            static_cast<std::size_t>(moe_plan.host_layers + moe_plan.cache_layers) * 4);
+    }
     if (moe_plan.host_layers > 0) {
-        w->moe_mapped.reserve(static_cast<std::size_t>(moe_plan.host_layers) * 4);
-        std::fprintf(stderr,
-                     "seppia[qwen4]: moe-host %d/%d layers (%.2f GiB) in pinned host RAM\n",
-                     moe_plan.host_layers, model.num_layers,
-                     static_cast<double>(moe_plan.host_bytes) / static_cast<double>(1ULL << 30));
+        std::fprintf(stderr, "seppia[qwen4]: moe-host %d/%d layers zero-copy in pinned host RAM\n",
+                     moe_plan.host_layers, model.num_layers);
     }
 
     for (int il = 0; il < model.num_layers; ++il) {
@@ -934,8 +1010,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             }
         }
 
-        std::vector<cuda::MappedHost>* host_pool =
-            moe_plan.is_host(il) ? &w->moe_mapped : nullptr;
+        std::vector<cuda::PinnedHost>* host_pool =
+            (moe_plan.is_host(il) || moe_plan.is_cached(il)) ? &w->moe_pinned : nullptr;
         if (ld.is_gguf()) {
             lw.moe.router_w = ld.bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
@@ -960,8 +1036,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     ld.flush();
     uploader.drain();
-    w->heap.trim();
     cuda::sync_setup(stream);
+    build_caches(*w, moe_plan, experts, stream);
+    w->heap.trim();
     ld.release_scratch();
 
     if (model.ple_layer_idx >= 0) {

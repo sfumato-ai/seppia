@@ -8,6 +8,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
 #include "models/common/model.h"
@@ -98,6 +99,7 @@ struct PleWeights {
 struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
+    kernels::moe::cache::Table cache{};
     weights::Dense shared_gate{};
     weights::Dense shared_up{};
     weights::Dense shared_down{};
@@ -120,7 +122,7 @@ struct Weights {
     cuda::Heap heap;
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
-    std::vector<cuda::MappedHost> moe_mapped;
+    std::vector<cuda::PinnedHost> moe_pinned;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
     weights::Dense embed{};
