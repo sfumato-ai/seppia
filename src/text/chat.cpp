@@ -758,6 +758,16 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     return;
   }
   if (const auto kind = fmt.content_kind.find(tok); kind != fmt.content_kind.end()) {
+    if (fmt.is_chatml && state_ == State::Body) {
+      const bool stay_literal = (kind_ == Kind::Thinking && tok != fmt.think_end) ||
+                                (kind_ == Kind::ToolXml && tok != fmt.tool_end && tok != fmt.tool_start);
+      if (stay_literal) {
+        const std::string text = detok_push(tok);
+        if (!text.empty()) route(text, out);
+        return;
+      }
+      if (kind_ == Kind::Text && tok == fmt.tool_end) return;
+    }
     if (state_ == State::Body) {
       end_body(out);
     } else if (state_ == State::Header) {
@@ -1126,6 +1136,7 @@ void StreamParser::push_chatml_text(std::string_view text, std::vector<Delta>& o
   route_text(head, out);
   if (stopped_by_string_) return;
   end_text(out);
+  if (stopped_by_string_) return;
   kind_ = Kind::ToolXml;
   tool_.reset();
   xml_ = XmlState{};

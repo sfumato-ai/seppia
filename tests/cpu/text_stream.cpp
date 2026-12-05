@@ -555,6 +555,24 @@ void test_qwen_fallbacks(const ChatFormat& fmt) {
     SEPPIA_TEST_EQ(run.result.content, "not a call");
     SEPPIA_TEST_EQ(*run.result.finish_reason, "stop");
   }
+  {
+    StreamOptions opts;
+    opts.tools = qwen_tools();
+    StreamParser p = fmt.parser(qwen_prefill(fmt, true), opts);
+    for (const int32_t id : special_ids(
+             fmt, "mentions <tool_call> and </tool_call> in thought</think>"
+                  "<tool_call>\n<function=write>\n<parameter=path>\n/a.md\n</parameter>\n"
+                  "<parameter=content>\n<think>note</think>\n</parameter>\n</function>\n</tool_call><|im_end|>")) {
+      (void)p.feed(id);
+    }
+    (void)p.finish();
+    const Completion r = p.result();
+    SEPPIA_TEST_EQ(r.reasoning_content, "mentions <tool_call> and </tool_call> in thought");
+    SEPPIA_TEST_EQ(r.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(r.tool_calls[0].name, "write");
+    SEPPIA_TEST_EQ(OJson::parse(r.tool_calls[0].arguments).at("content").get<std::string>(), "<think>note</think>");
+    SEPPIA_TEST_EQ(*r.finish_reason, "tool_calls");
+  }
 }
 
 void test_qwen_text(const ChatFormat& fmt) {

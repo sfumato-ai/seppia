@@ -726,6 +726,12 @@ void test_qwen_tool_calls_http() {
     SEPPIA_TEST_CHECK(rendered.find("<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n"
                                     "</tool_call><|im_end|>\n<|im_start|>tool\n/home\n<|im_end|>\n") != std::string::npos);
     SEPPIA_TEST_CHECK(rendered.ends_with("<|im_start|>assistant\n<think>"));
+    Json no_tools = request;
+    no_tools["tool_choice"] = "none";
+    no_tools["stream"] = false;
+    const auto nres = cli.Post("/v1/chat/completions", no_tools.dump(), "application/json");
+    SEPPIA_TEST_CHECK(nres != nullptr && nres->status == 200);
+    SEPPIA_TEST_CHECK(rendered.find("<tools>") == std::string::npos);
     server.stop();
 }
 

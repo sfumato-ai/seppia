@@ -309,8 +309,10 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     const auto messages = body.find("messages");
     const auto tools = body.find("tools");
     static const Json k_absent;
+    const Json* tool_choice = find_non_null(body, "tool_choice");
+    const bool tools_none = tool_choice != nullptr && tool_choice->is_string() && *tool_choice == "none";
     const Json& msg_ref = messages == body.end() ? k_absent : *messages;
-    const Json& tools_ref = tools == body.end() ? k_absent : *tools;
+    const Json& tools_ref = (tools == body.end() || tools_none) ? k_absent : *tools;
 
     std::vector<ImagePart> image_parts = collect_images(msg_ref);
     if (!image_parts.empty() && !image_options.enabled) {
