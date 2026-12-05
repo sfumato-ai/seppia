@@ -55,6 +55,7 @@ struct StreamOptions {
   std::function<std::string()> id_factory;
   bool accumulate = true;
   bool parse_think_tags = false;
+  nlohmann::ordered_json tools;
 };
 
 struct RenderedPrompt {
@@ -117,7 +118,7 @@ class StreamParser {
  private:
   friend class ChatFormat;
   enum class State { Outside, Header, Body };
-  enum class Kind { None, Thinking, Text, ToolJson };
+  enum class Kind { None, Thinking, Text, ToolJson, ToolXml };
 
   struct ToolState {
     int index = 0;
@@ -129,6 +130,22 @@ class StreamParser {
     bool prefix_matched = false;
   };
 
+  struct XmlState {
+    enum class Phase { Open, Function, Value, Raw };
+    Phase phase = Phase::Open;
+    std::string buf;
+    std::string key;
+    std::size_t scanned = 0;
+    bool any_function = false;
+    bool any_param = false;
+  };
+
+  struct Trim {
+    bool started = false;
+    std::string hold;
+    std::string push(std::string_view text);
+  };
+
   StreamParser(std::shared_ptr<const detail::FormatData> fmt, StreamOptions options);
 
   std::string decode_ids(std::span<const int32_t> ids) const;
@@ -136,22 +153,34 @@ class StreamParser {
   std::string detok_flush();
   void begin_body(Kind kind);
   void end_body(std::vector<Delta>& out);
+  void end_text(std::vector<Delta>& out);
   void route(std::string_view text, std::vector<Delta>& out);
+  void route_text(std::string_view text, std::vector<Delta>& out);
   void emit_reasoning(std::string_view text, std::vector<Delta>& out);
   void emit_content(std::string_view text, std::vector<Delta>& out);
   void push_text(std::string_view text, std::vector<Delta>& out);
   void push_think_tagged(std::string_view text, std::vector<Delta>& out);
   void flush_think_tag_buf(std::vector<Delta>& out);
+  void push_chatml_text(std::string_view text, std::vector<Delta>& out);
   void announce_tool(ToolState& t, std::vector<Delta>& out);
   void emit_tool_args(const ToolState& t, std::string_view args, std::vector<Delta>& out);
   void flush_pending_args(ToolState& t, std::vector<Delta>& out);
   void push_tool_text(std::string_view text, std::vector<Delta>& out);
   void close_tool(std::vector<Delta>& out);
+  void push_xml(std::string_view text, std::vector<Delta>& out);
+  bool step_xml(std::vector<Delta>& out);
+  void leave_xml(std::size_t close_at, std::vector<Delta>& out);
+  void close_xml(std::vector<Delta>& out);
+  void open_function(std::string_view name, std::vector<Delta>& out);
+  void emit_param(std::string_view value, std::vector<Delta>& out);
+  void close_function(std::vector<Delta>& out);
+  void close_raw(std::string_view body, std::vector<Delta>& out);
 
   std::shared_ptr<const detail::FormatData> fmt_;
   std::vector<std::string> stop_;
   std::size_t hold_len_ = 0;
   std::function<std::string()> new_id_;
+  nlohmann::ordered_json tools_;
   bool accumulate_ = true;
   bool parse_think_tags_ = false;
   bool in_think_tag_ = false;
@@ -162,7 +191,11 @@ class StreamParser {
   std::string pending_utf8_;
   std::string hold_;
   std::string tag_buf_;
+  std::string tool_tag_buf_;
   std::optional<ToolState> tool_;
+  XmlState xml_;
+  Trim trim_reasoning_;
+  Trim trim_content_;
   std::string reasoning_;
   std::string content_;
   std::vector<ToolCall> tool_calls_;

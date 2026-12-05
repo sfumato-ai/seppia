@@ -2,6 +2,7 @@
 #include "engine/host/fake.h"
 #include "serve/http.h"
 #include "text/chat.h"
+#include "qwen4_template.h"
 #include "test_support.h"
 
 #include <httplib.h>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -35,7 +37,7 @@ std::string utf8_encode(int cp) {
     return out;
 }
 
-text::ChatFormat make_test_chat_format() {
+text::ChatFormat make_chat_format(const std::vector<std::string>& specials, const std::string& tmpl) {
     constexpr const char* k_regex =
         "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
         "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -48,23 +50,6 @@ text::ChatFormat make_test_chat_format() {
         const int cp = visible ? b : next_cp++;
         vocab[utf8_encode(cp)] = b;
     }
-
-    const std::vector<std::string> specials = {
-        std::string(text::k_message_model),
-        std::string(text::k_message_user),
-        std::string(text::k_message_system),
-        std::string(text::k_message_tool),
-        std::string(text::k_content_text),
-        std::string(text::k_content_thinking),
-        std::string(text::k_content_image),
-        std::string(text::k_image_placeholder),
-        std::string(text::k_content_invoke_tool_json),
-        std::string(text::k_content_invoke_tool_text),
-        std::string(text::k_content_tool_error),
-        std::string(text::k_end_message),
-        std::string(text::k_end_sampling),
-        std::string(text::k_endoftext),
-    };
 
     Json added = Json::array();
     int id = 256;
@@ -96,7 +81,26 @@ text::ChatFormat make_test_chat_format() {
           {"merges", Json::array()}}},
     };
 
-    text::Tokenizer tok = text::Tokenizer::from_json(root.dump());
+    return text::ChatFormat::from_parts(text::Tokenizer::from_json(root.dump()), tmpl);
+}
+
+text::ChatFormat make_test_chat_format() {
+    const std::vector<std::string> specials = {
+        std::string(text::k_message_model),
+        std::string(text::k_message_user),
+        std::string(text::k_message_system),
+        std::string(text::k_message_tool),
+        std::string(text::k_content_text),
+        std::string(text::k_content_thinking),
+        std::string(text::k_content_image),
+        std::string(text::k_image_placeholder),
+        std::string(text::k_content_invoke_tool_json),
+        std::string(text::k_content_invoke_tool_text),
+        std::string(text::k_content_tool_error),
+        std::string(text::k_end_message),
+        std::string(text::k_end_sampling),
+        std::string(text::k_endoftext),
+    };
     const std::string tmpl =
         "{%- for m in messages -%}"
         "{%- if m.role == 'user' -%}"
@@ -114,7 +118,61 @@ text::ChatFormat make_test_chat_format() {
         "{%- if add_generation_prompt -%}"
         "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
         "{%- endif -%}";
-    return text::ChatFormat::from_parts(std::move(tok), tmpl);
+    return make_chat_format(specials, tmpl);
+}
+
+text::ChatFormat make_qwen_chat_format() {
+    return make_chat_format({"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>",
+                             "</tool_call>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"},
+                            std::string(test::k_qwen4_chat_template));
+}
+
+struct SseResult {
+    std::string reasoning;
+    std::string content;
+    std::string finish;
+    Json tool_calls = Json::array();
+    bool done = false;
+};
+
+SseResult collect_sse(const std::string& body) {
+    SseResult r;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t nl = body.find('\n', pos);
+        const std::string line = body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = nl == std::string::npos ? body.size() : nl + 1;
+        if (!line.starts_with("data: ")) continue;
+        const std::string payload = line.substr(6);
+        if (payload == "[DONE]") {
+            r.done = true;
+            break;
+        }
+        const Json chunk = Json::parse(payload);
+        if (chunk.at("choices").empty()) continue;
+        const Json& c0 = chunk.at("choices")[0];
+        if (!c0.at("finish_reason").is_null()) r.finish = c0.at("finish_reason").get<std::string>();
+        const Json& d = c0.at("delta");
+        if (d.contains("reasoning_content")) r.reasoning += d["reasoning_content"].get<std::string>();
+        if (d.contains("content") && d["content"].is_string()) r.content += d["content"].get<std::string>();
+        if (!d.contains("tool_calls")) continue;
+        for (const Json& tc : d["tool_calls"]) {
+            const std::size_t index = tc.at("index").get<std::size_t>();
+            if (tc.contains("id")) {
+                SEPPIA_TEST_EQ(index, r.tool_calls.size());
+                SEPPIA_TEST_EQ(tc.at("type").get<std::string>(), std::string("function"));
+                r.tool_calls.push_back(Json{{"id", tc["id"]},
+                                            {"name", tc.at("function").at("name")},
+                                            {"arguments", tc.at("function").at("arguments")}});
+                continue;
+            }
+            SEPPIA_TEST_CHECK(index < r.tool_calls.size());
+            SEPPIA_TEST_CHECK(!tc.at("function").contains("name"));
+            r.tool_calls[index]["arguments"] =
+                r.tool_calls[index]["arguments"].get<std::string>() + tc.at("function").at("arguments").get<std::string>();
+        }
+    }
+    return r;
 }
 
 void test_http_endpoints_and_completions() {
@@ -578,6 +636,128 @@ void test_adversarial_http_and_sse_boundaries() {
     server.stop();
 }
 
+void check_tool_reply(httplib::Client& cli, const Json& request, const std::string& reasoning,
+                      const std::string& content, const std::vector<std::pair<std::string, Json>>& calls) {
+    Json body = request;
+    body["stream"] = false;
+    const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res != nullptr);
+    SEPPIA_TEST_EQ(res->status, 200);
+    const Json j = Json::parse(res->body);
+    const Json& choice = j.at("choices")[0];
+    const Json& msg = choice.at("message");
+    SEPPIA_TEST_EQ(choice.at("finish_reason").get<std::string>(), std::string("tool_calls"));
+    if (content.empty()) {
+        SEPPIA_TEST_CHECK(msg.at("content").is_null());
+    } else {
+        SEPPIA_TEST_EQ(msg.at("content").get<std::string>(), content);
+    }
+    if (!reasoning.empty()) SEPPIA_TEST_EQ(msg.at("reasoning_content").get<std::string>(), reasoning);
+    const Json& tcs = msg.at("tool_calls");
+    SEPPIA_TEST_EQ(tcs.size(), calls.size());
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        SEPPIA_TEST_EQ(tcs[i].at("type").get<std::string>(), std::string("function"));
+        SEPPIA_TEST_CHECK(tcs[i].at("id").get<std::string>().starts_with("call_"));
+        SEPPIA_TEST_EQ(tcs[i].at("function").at("name").get<std::string>(), calls[i].first);
+        SEPPIA_TEST_EQ(Json::parse(tcs[i].at("function").at("arguments").get<std::string>()), calls[i].second);
+    }
+
+    body["stream"] = true;
+    const auto sres = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+    SEPPIA_TEST_CHECK(sres != nullptr);
+    SEPPIA_TEST_EQ(sres->status, 200);
+    const SseResult sse = collect_sse(sres->body);
+    SEPPIA_TEST_CHECK(sse.done);
+    SEPPIA_TEST_EQ(sse.finish, std::string("tool_calls"));
+    SEPPIA_TEST_EQ(sse.content, content);
+    if (!reasoning.empty()) SEPPIA_TEST_EQ(sse.reasoning, reasoning);
+    SEPPIA_TEST_EQ(sse.tool_calls.size(), calls.size());
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        SEPPIA_TEST_CHECK(sse.tool_calls[i].at("id").get<std::string>().starts_with("call_"));
+        SEPPIA_TEST_EQ(sse.tool_calls[i].at("name").get<std::string>(), calls[i].first);
+        SEPPIA_TEST_EQ(Json::parse(sse.tool_calls[i].at("arguments").get<std::string>()), calls[i].second);
+    }
+}
+
+void test_qwen_tool_calls_http() {
+    const text::ChatFormat fmt = make_qwen_chat_format();
+    std::string rendered;
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-tools";
+    cfg.max_ctx_tokens = 65536;
+    cfg.responder = [&](const Prompt& prompt) {
+        rendered = fmt.tokenizer().decode(prompt.ids);
+        return fmt.tokenizer().encode(
+            "\nI will read and list.\n</think>\n\n<tool_call>\n<function=read>\n<parameter=filePath>\n007\n"
+            "</parameter>\n<parameter=offset>\n2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n"
+            "<function=bash>\n<parameter=command>\nprintf 'a\\n\\n'\n</parameter>\n</function>\n</tool_call><|im_end|>",
+            true);
+    };
+    FakeEngine engine(std::move(cfg));
+    serve::Server server(engine, fmt, serve::ServerOptions{});
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    const Json tools = Json::parse(R"([
+        {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {
+          "filePath": {"type": "string"}, "offset": {"type": "integer"}}}}},
+        {"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {
+          "command": {"type": "string"}}}}}])");
+    const Json request = {
+        {"model", "qwen4-tools"},
+        {"tools", tools},
+        {"tool_choice", "auto"},
+        {"parallel_tool_calls", true},
+        {"messages",
+         Json::array({{{"role", "user"}, {"content", "inspect"}},
+                      {{"role", "assistant"},
+                       {"content", nullptr},
+                       {"tool_calls",
+                        Json::array({{{"id", "call_x"},
+                                      {"type", "function"},
+                                      {"function", {{"name", "bash"}, {"arguments", R"({"command":"pwd"})"}}}}})}},
+                      {{"role", "tool"}, {"tool_call_id", "call_x"}, {"content", "/home"}}})},
+    };
+    check_tool_reply(cli, request, "I will read and list.", "",
+                     {{"read", Json{{"filePath", "007"}, {"offset", 2}}}, {"bash", Json{{"command", "printf 'a\\n\\n'"}}}});
+    SEPPIA_TEST_CHECK(rendered.find("<tools>\n{\"function\": {\"name\": \"read\", \"parameters\":") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.find("<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n"
+                                    "</tool_call><|im_end|>\n<|im_start|>tool\n/home\n<|im_end|>\n") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.ends_with("<|im_start|>assistant\n<think>"));
+    server.stop();
+}
+
+void test_inkling_tool_calls_http() {
+    const text::ChatFormat fmt = make_test_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "inkling-tools";
+    cfg.responder = [&](const Prompt&) {
+        std::string reply;
+        reply.append(text::k_message_model).append(text::k_content_text).append("Checking.").append(text::k_end_message);
+        reply.append(text::k_message_model).append("get_weather").append(text::k_content_invoke_tool_json);
+        reply.append(R"({"name":"get_weather","args":{"city":"Paris","days":3}})").append(text::k_end_message);
+        reply.append(text::k_message_model).append("get_time").append(text::k_content_invoke_tool_json);
+        reply.append(R"({"name":"get_time","args":{}})").append(text::k_end_message).append(text::k_end_sampling);
+        return fmt.tokenizer().encode(reply, true);
+    };
+    FakeEngine engine(std::move(cfg));
+    serve::Server server(engine, fmt, serve::ServerOptions{});
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+    const Json request = {
+        {"model", "inkling-tools"},
+        {"tools", Json::parse(R"([{"type": "function", "function": {"name": "get_weather", "parameters": {}}}])")},
+        {"messages", Json::array({{{"role", "user"}, {"content", "weather?"}}})},
+    };
+    check_tool_reply(cli, request, "", "Checking.",
+                     {{"get_weather", Json{{"city", "Paris"}, {"days", 3}}}, {"get_time", Json::object()}});
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -586,5 +766,7 @@ int main() {
         test_queue_full_503();
         test_max_images_truncation();
         test_adversarial_http_and_sse_boundaries();
+        test_qwen_tool_calls_http();
+        test_inkling_tool_calls_http();
     });
 }

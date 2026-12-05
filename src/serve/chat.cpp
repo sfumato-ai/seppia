@@ -264,6 +264,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     text::StreamOptions stream_opts;
     stream_opts.stop = std::move(request.stop);
     stream_opts.accumulate = !request.stream;
+    stream_opts.tools = std::move(request.tools);
     text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream,
                                         request.include_usage);

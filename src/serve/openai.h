@@ -41,6 +41,7 @@ struct ChatRequest {
     int max_new_tokens = 0;
     Sampling sampling{};
     std::vector<std::string> stop;
+    Json tools;
     bool stream = false;
     bool include_usage = false;
 };
