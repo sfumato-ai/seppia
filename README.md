@@ -169,15 +169,39 @@ Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8
 | RTX 3090 | `bf16` (16-bit lossless) | **8,845 tok/s** | **7,667 tok/s** | **7,557 tok/s** | — | — |
 | RTX 3090 | `seal2` (2-bit, `ctx=512K`) | 6,748 tok/s | 6,219 tok/s | 6,188 tok/s | **5,954 tok/s** (`253.7` dec, `B ok`) | **5,304 tok/s** (`270.7–326.2` dec, `21.6 GiB`, `B ok`) |
 
-#### Single-GPU Engine Comparison (`Qwen4-35B-A3B UD-IQ4_XS`, RTX 3090 24 GiB)
+#### Single-GPU Engine Comparison (`Qwen4-35B-A3B UD-IQ4_XS`, Same `benchmark/bench.py`, `vision=off`)
 
-| Engine | Fresh Code Decode | 8K Cold Prefill | Long-Context Cold Prefill | Max Native Context (24 GiB) |
-|---|---:|---:|---:|---:|
-| [llama.cpp](https://github.com/ggml-org/llama.cpp) | — | 4,085 tok/s | — | — |
-| [tqllm 2.0.0](https://github.com/turbo-tan/tqllm) | 278.0 tok/s (MTP) | 4,903 tok/s | 4,387 tok/s (`250K`) | 262K |
-| **`seppia`** | **598.3 tok/s** (`DFlash2`) | **7,667 tok/s** | **5,304 tok/s** (`512K`) | **1,048,576 (1M)** |
+All engines below were measured locally with [`benchmark/bench.py`](benchmark/bench.py) (`Francesco/llm-serving-bench` `v3.3`, `temperature=0.0`, identical untimed warmup, `0%` prefix-cache reuse on cold prefill, **vision tower OFF** on every engine) on the exact same `UD-IQ4_XS` GGUF shards. Full raw numbers, hardware logs, and exact versions live in [`benchmark/metrics.json`](benchmark/metrics.json); regenerate all figures with `python3 scripts/plot_qwen4_competitors.py`.
 
-*Published RTX 3090 `UD-IQ4_XS` numbers for `tqllm 2.0.0` and `llama.cpp` come from the `tqllm` 2.0.0 release card. `seppia` runs on a 300 W RTX 3090 on the same `UD-IQ4_XS` GGUF.*
+- **Exact versions tested:** `seppia v0.5.0`, [Strata](https://github.com/Niko1221/Strata) `0.2.27` (`build 0.1.74.4`), [llama.cpp](https://github.com/ggml-org/llama.cpp) `1.1.1-dev` (`build 12977`, `commit 1579b0254`, `server-cuda`), [vLLM](https://github.com/vllm-project/vllm) `0.34.0`, and [SGLang](https://github.com/sgl-project/sglang) `1.0.0`.
+- **KV cache parity:** `llama.cpp` (`q8_0`, `-fit on`), `Strata` (`int8`), and `seppia` (`kv=int8`) are matched at **8-bit KV, `262K` context**; `seppia` is also shown with `kv=seal2` (`512K`, scaling to `1,048,576` tokens on 24 GiB).
+- **`vLLM 0.34.0` & `SGLang 1.0.0` on 24 GiB `Qwen4-35B-A3B`:** `N/A` — `vLLM` rejects the 2-shard Qwen4 GGUF (`ValueError`) and both require ≥32 GB VRAM for Safetensors (no 0-GiB host-RAM PLE n-gram offload).
+
+<p align="center">
+  <img src="docs/assets/fig_qwen4_3090_competitors.png" alt="Qwen4-35B-A3B RTX 3090 apples-to-apples decode and cold prefill comparison across seppia v0.5.0, Strata 0.2.27, and llama.cpp b12977" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/fig_qwen4_3090_drafters.png" alt="Qwen4-35B-A3B RTX 3090 drafter-tier comparison: Plain, Native MTP, and DFlash2" width="100%">
+</p>
+
+| Engine & Version (RTX 3090 24 GiB, `vision=off`) | Mode | KV / Max Ctx | All Short+Code | `code` (HE) | `math` | `4K` Prefill | `224K` Prefill / Dec |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`llama.cpp` `b12977`** | Plain (`-fit on`) | `q8_0` / `262K` | 101.8 | 88.2 | 114.7 | 2,525 | 2,716 / 36.4 |
+| **`seppia v0.5.0`** | Plain | `int8` / `262K` | **154.8** | **154.3** | **154.3** | **7,844** | **6,507 / 134.3** |
+| **`seppia v0.5.0`** | Native MTP | `int8` / `262K` | 210.2 | 248.1 | 237.2 | 7,135 | 6,417 / 165.9 |
+| **`Strata 0.2.27`** | Native MTP | `int8` / `262K` | 251.5 | 333.8 | 259.4 | 2,846 | 3,540 / 193.7 |
+| **`seppia v0.5.0`** | **`DFlash2`** | **`int8` / `262K`** | **336.0** | **575.3** | **533.1** | **7,755** | **6,448 / 262.6** |
+| **`seppia v0.5.0`** | **`DFlash2`** | **`seal2` / `1M`** | **345.5** | **584.7** | **536.3** | 7,262 | 5,886 / **271.1** |
+| **`vLLM 0.34.0` / `SGLang 1.0.0`** | — | OOM on 24 GiB | N/A | N/A | N/A | N/A | N/A |
+
+*`Strata --mtp off` retained suffix/n-gram speculation (`199.0` all / `268.4` code, above RTX 3090's ~160 tok/s single-token HBM floor), so true no-drafter Plain is marked `N/A` for Strata.*
+
+<p align="center">
+  <img src="docs/assets/fig_qwen4_4090_competitors.png" alt="Qwen4-35B-A3B RTX 4090 decode and cold prefill benchmark via benchmark/bench.py" width="100%">
+</p>
+
+*On RTX 4090 (`vision=off`, `benchmark/bench.py`), `seppia v0.5.0` reaches **884.8 tok/s** `code` (`seal2`), **504.4 tok/s** all short+code (`int8`), **461.3 tok/s** decode at 224K depth, and **17,564 → 15,870 tok/s** cold prefill (`4K → 224K`). RTX 4090 `Strata` and `llama.cpp` bars will be added via the same `benchmark/metrics.json` once the host completes a pending driver/NVML reboot.*
 
 #### 12 GiB & 16 GiB Low-VRAM Support (`--vram-budget`)
 
