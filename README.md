@@ -225,6 +225,30 @@ At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok
   --quant kv=seal2 --embed-host --vram-budget auto --ctx 131072 --port 8003
 ```
 
+#### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU
+
+For coding and long-horizon reasoning where extra quant precision matters, [`Qwen4-35B-A3B UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) takes 34 GiB across two shards (`Q4_K`/`Q5_K`/`Q6_K` experts and `Q8_0` attention/shared weights) and auto-fits on a single 24 GiB GPU with no `--vram-budget` flag. The on-device GPU LRU cache keeps 235–250 of 256 experts per layer in VRAM at a **99.9%** hit rate.
+
+Apples-to-apples on RTX 4090 (`ctx=16,384`, `kv=int8`, `--embed-host`, `bench-v3`):
+
+| Metric | `UD-IQ4_XS` Plain | `UD-Q4_K_XL` Plain | `UD-IQ4_XS` + `DFlash2` | `UD-Q4_K_XL` + `DFlash2` |
+|---|---:|---:|---:|---:|
+| Disk size (2 shards) | 29.8 GiB | 33.8 GiB | 29.8 GiB | 33.8 GiB |
+| VRAM experts / layer | 256 / 256 (resident) | 250 / 256 (**99.9%** hit) | 256 / 256 (resident) | 243 / 256 (**99.9%** hit) |
+| All short+code decode (21 prompts) | 229.7 tok/s | 165.6 tok/s (-28%) | 490.2 tok/s | 292.4 tok/s (-40%) |
+| Code (`HumanEval`) decode | 230.2 tok/s | 175.8 tok/s (-24%) | 865.8 tok/s | **531.9 tok/s** (-39%) |
+| 4K cold prefill (2,056 tok) | 19,231 tok/s | 9,205 tok/s (-52%) | 19,179 tok/s | 8,589 tok/s (-55%) |
+| 4K decode@depth | 207.8 tok/s | 161.9 tok/s (-22%) | 624.5 tok/s | 245.2 tok/s (-61%) |
+| TTFT median | 26.2 ms | 82.7 ms | 26.4 ms | 62.6 ms |
+
+```bash
+# Download UD-Q4_K_XL (34 GiB, 2 shards)
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_XL*" --local-dir ./Qwen4-35B-A3B/UD-Q4_K_XL
+
+# Serve 262K context + DFlash2 + Vision on one 24 GiB GPU (235/256 cached slots/layer, 14 s ready)
+./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2   --vision ./Qwen4-35B-A3B/mmproj-BF16.gguf   --quant kv=seal2,vision=int8 --embed-host --ctx 262144 --port 8003
+```
+
 #### Agent CLI: `warmup`, `suffix-build`, and `doctor`
 
 ```bash
