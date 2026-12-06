@@ -150,8 +150,7 @@ void Heap::ensure_reserved() {
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    constexpr std::size_t k_min_va_bytes = std::size_t{48} << 30;
-    reserve(std::max(total_bytes, k_min_va_bytes));
+    reserve(total_bytes + os::host_mem_info().total_bytes);
 }
 
 void Heap::grow(std::size_t target_bytes) {

@@ -692,7 +692,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     cuda::Uploader uploader;
 
     auto w = std::make_unique<Weights>();
-    w->heap.reserve(std::size_t{20} << 30);
 
     weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
@@ -1045,7 +1044,6 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     cuda::Uploader uploader;
 
     auto w = std::make_unique<MtpWeights>();
-    w->heap.reserve(std::size_t{2} << 30);
 
     weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
