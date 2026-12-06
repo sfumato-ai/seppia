@@ -1205,6 +1205,119 @@ void test_qsa_persistent_grid_stride(const GpuContext& gpu, int m, int n_blocks,
     std::printf("  qsa_persistent_stride blocks=%d m=%d budget=%d: PASS\n", n_blocks, m, budget);
 }
 
+void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, int n_blocks,
+                               int top_blocks, int tie_mode, uint64_t seed) {
+    Rng rng(seed);
+    const int budget = top_blocks * k_qsa_r;
+
+    std::vector<float> q_idx(static_cast<std::size_t>(m) * k_qsa_hq * k_qsa_d, 0.0f);
+    for (int mi = 0; mi < m; ++mi) {
+        for (int h = 0; h < k_qsa_hq; ++h) {
+            const std::size_t off = (static_cast<std::size_t>(mi) * k_qsa_hq + h) * k_qsa_d;
+            if (tie_mode == 0) {
+                q_idx[off + h] = static_cast<float>(1 << (mi & 3));
+                q_idx[off + 4 + ((mi + h) & 3)] = 0.5f;
+            } else {
+                q_idx[off + 0] = 1.0f;
+            }
+        }
+    }
+
+    constexpr float k_exact_e4m3[] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                      8.0f, 10.0f, 12.0f, 14.0f, 16.0f, 20.0f, 24.0f, 28.0f};
+    std::vector<uint8_t> pool_fp8(static_cast<std::size_t>(n_blocks) * k_qsa_d, 0u);
+    std::vector<std::array<double, k_qsa_d>> ref_pool(static_cast<std::size_t>(n_blocks));
+    for (int b = 0; b < n_blocks; ++b) {
+        ref_pool[static_cast<std::size_t>(b)].fill(0.0);
+        if (tie_mode == 0) {
+            for (int d = 0; d < 8; ++d) {
+                const float v = k_exact_e4m3[rng.next() & 15u];
+                const uint8_t enc = f32_to_e4m3(v);
+                pool_fp8[static_cast<std::size_t>(b) * k_qsa_d + d] = enc;
+                ref_pool[static_cast<std::size_t>(b)][d] = static_cast<double>(fp8_e4m3_to_f32(enc));
+            }
+        } else {
+            float v = 1.0f;
+            if (tie_mode == 1 && (b % 199 == 7)) {
+                v = 4.0f;
+            } else if (tie_mode == 2) {
+                if (b % 31 == 3 && b < 3100) {
+                    v = 4.0f;
+                } else if (b < 1400) {
+                    v = 2.0f;
+                } else {
+                    v = 0.5f;
+                }
+            }
+            const uint8_t enc = f32_to_e4m3(v);
+            pool_fp8[static_cast<std::size_t>(b) * k_qsa_d] = enc;
+            ref_pool[static_cast<std::size_t>(b)][0] = static_cast<double>(fp8_e4m3_to_f32(enc));
+        }
+    }
+
+    const int64_t pos0 = static_cast<int64_t>(n_blocks) * k_qsa_r - m;
+    DeviceArray<uint16_t> d_q(to_bf16(q_idx));
+    DeviceArray<uint8_t> d_pool(pool_fp8);
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
+    const std::size_t ws_b = attn::qsa_index_select_scratch_bytes(m, n_blocks);
+    DeviceArray<uint8_t> d_ws(ws_b);
+    DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m) * top_blocks);
+    DeviceArray<int32_t> d_cnt(m);
+
+    attn::QsaIndexSelect sel{};
+    sel.q_idx = d_q.get();
+    sel.k_pool_fp8 = d_pool.get();
+    sel.m = m;
+    sel.q_heads = k_qsa_hq;
+    sel.head_dim = k_qsa_d;
+    sel.compress_ratio = k_qsa_r;
+    sel.budget_tokens = budget;
+    sel.pos_dev = d_pos.get();
+    sel.max_blocks = n_blocks;
+    sel.scratch = d_ws.get();
+    sel.scratch_bytes = ws_b;
+    sel.selected_blocks = d_sel.get();
+    sel.selected_counts = d_cnt.get();
+    attn::qsa_index_select(sel, gpu.stream.get());
+    gpu.sync();
+
+    const auto got_sel = d_sel.download();
+    const auto got_cnt = d_cnt.download();
+    const double inv_sqrt_qsa = 1.0 / std::sqrt(static_cast<double>(k_qsa_d));
+    for (int mi = 0; mi < m; ++mi) {
+        const int n_vis = static_cast<int>((pos0 + mi + 1) / k_qsa_r);
+        const int k_exp = std::min(n_vis, top_blocks);
+        SEPPIA_TEST_EQ(got_cnt[mi], k_exp);
+
+        std::vector<std::pair<double, int>> scored;
+        scored.reserve(static_cast<std::size_t>(n_vis));
+        for (int b = 0; b < n_vis; ++b) {
+            double total = 0.0;
+            for (int h = 0; h < k_qsa_hq; ++h) {
+                const std::size_t q_off = (static_cast<std::size_t>(mi) * k_qsa_hq + h) * k_qsa_d;
+                double dot = 0.0;
+                for (int d = 0; d < 8; ++d) {
+                    dot += static_cast<double>(q_idx[q_off + d]) *
+                           ref_pool[static_cast<std::size_t>(b)][d];
+                }
+                if (dot > 0.0) total += dot;
+            }
+            scored.emplace_back(total * inv_sqrt_qsa, b);
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+
+        const int32_t* const got_row = got_sel.data() + static_cast<std::size_t>(mi) * top_blocks;
+        for (int i = 0; i < k_exp; ++i) {
+            SEPPIA_TEST_EQ(got_row[i], scored[static_cast<std::size_t>(i)].second);
+        }
+    }
+    std::printf("  qsa_fused_exact_%s blocks=%d m=%d top=%d: PASS (bit-exact)\n", tag, n_blocks, m,
+                top_blocks);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1257,6 +1370,11 @@ int main(int argc, char** argv) {
     for (const auto& c : k_grid_cases) {
         test_qsa_persistent_grid_stride(gpu, c.m, c.n_blocks, c.budget, c.seed);
     }
+
+    test_qsa_fused_topk_exact(gpu, "multi_cta", 4, 20000, 512, 0, 260);
+    test_qsa_fused_topk_exact(gpu, "radix_fallback_single", 2, 5000, 512, 1, 261);
+    test_qsa_fused_topk_exact(gpu, "radix_fallback_multi", 4, 20000, 512, 1, 262);
+    test_qsa_fused_topk_exact(gpu, "cand_eq_ties", 4, 20000, 512, 2, 263);
 
     struct SparsePrefillCase { kv::Format fmt; int ctx; int pos0; int budget; bool gate; uint64_t seed; };
     constexpr SparsePrefillCase k_sparse_prefill_cases[] = {
