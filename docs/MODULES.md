@@ -166,6 +166,7 @@ seppia serve /path/to/Inkling-2-Mini \
 |---|---|---|
 | `--quant COMP=FMT[,...]` | All commands | Unified repeatable quantization spec (`dense=<fmt>`, `kv=<fmt>`, `vision={auto,bf16,fp8,int8}`). Legacy `--dense` and `--kv` flags are rejected. |
 | `--ctx N\|auto` | All commands | Fixed context size or `auto` (`auto` fits up to `512K` tokens alongside `--vision` using remaining VRAM). |
+| `--kv-grow on\|off` / `--no-kv-grow` | All commands | Elastic CUDA VMM KV allocation (default: `on`; env `SEPPIA_KV_GROW`). Maps `16K` tokens at boot and expands in `8K` slabs while shrinking/regrowing `moe-cache` slots with zero CUDA Graph recapture. |
 | `--vision` / `--no-vision` | All commands | Enable or disable the ViT tower; `--vision-path` loads an optional `mmproj-*.gguf` sidecar. |
 | `--image-max-tokens N` | `serve` | Per-image cap on `40x40` vision tiles/tokens (default: `4096`); larger images downscale to fit. |
 | `--max-image-tokens N` | `serve` | Total image-token cap across all images in a single request (default: `32768`). |

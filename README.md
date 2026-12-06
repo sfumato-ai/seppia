@@ -226,31 +226,34 @@ At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok
   --quant kv=seal2 --embed-host --vram-budget auto --ctx 131072 --port 8003
 ```
 
-#### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU
+#### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU (`--kv-grow`)
 
-For coding and long-horizon reasoning where extra quant precision matters, [`Qwen4-35B-A3B UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) takes 34 GiB across two shards (`Q4_K`/`Q5_K`/`Q6_K` experts and `Q8_0` attention/shared weights) and auto-fits on a single 24 GiB GPU with no `--vram-budget` flag. The on-device GPU LRU cache keeps 235–250 of 256 experts per layer in VRAM at a **99.9%** hit rate.
+For coding and long-horizon reasoning where extra quant precision matters, [`Qwen4-35B-A3B UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) takes 33.8 GiB across two shards (`Q4_K`, `Q5_K`, and `Q6_K` experts plus `Q8_0` attention and shared weights) and auto-fits on a single 24 GiB GPU with no `--vram-budget` flag.
 
-Apples-to-apples on RTX 4090 (`ctx=16,384`, `kv=int8`, `--embed-host`, `bench-v3`):
+`seppia` ships **elastic CUDA VMM KV growth (`--kv-grow on`, default)** plus native `Q5_K`/`Q6_K` DP4A and Tensor-Core MoE kernels. Even when serving `262K` lossless `bf16` KV context, only `16K` tokens are backed physically at boot and the remaining VRAM stays dedicated to the GPU expert cache (`241–248 / 256` experts resident per layer, `99.8%–99.9%` hit rate). As prompts grow, KV expands in `8K`-token slabs without moving virtual pointers or recapturing CUDA graphs, trimming and regrowing `moe-cache` slots automatically on reset.
 
-| Metric | `UD-IQ4_XS` Plain | `UD-Q4_K_XL` Plain | `UD-IQ4_XS` + `DFlash2` | `UD-Q4_K_XL` + `DFlash2` |
-|---|---:|---:|---:|---:|
-| Disk size (2 shards) | 29.8 GiB | 33.8 GiB | 29.8 GiB | 33.8 GiB |
-| VRAM experts / layer | 256 / 256 (resident) | 250 / 256 (**99.9%** hit) | 256 / 256 (resident) | 243 / 256 (**99.9%** hit) |
-| All short+code decode (21 prompts) | 229.7 tok/s | 165.6 tok/s (-28%) | 490.2 tok/s | 292.4 tok/s (-40%) |
-| Code (`HumanEval`) decode | 230.2 tok/s | 175.8 tok/s (-24%) | 865.8 tok/s | **531.9 tok/s** (-39%) |
-| 4K cold prefill (2,056 tok) | 19,231 tok/s | 9,205 tok/s (-52%) | 19,179 tok/s | 8,589 tok/s (-55%) |
-| 4K decode@depth | 207.8 tok/s | 161.9 tok/s (-22%) | 624.5 tok/s | 245.2 tok/s (-61%) |
-| TTFT median | 26.2 ms | 82.7 ms | 26.4 ms | 62.6 ms |
+Apples-to-apples on RTX 4090 (`ctx=262,144`, lossless `kv=bf16`, `--embed-host`, `vision=off`, 21-prompt `bench_eval`, warm page cache):
+
+| Engine / Mode (`UD-Q4_K_XL`, `256K bf16`) | Sampling | VRAM Experts / Layer | All (21 prompts) | `mt_bench` | `code` | `math` | `4K` Prefill / Dec |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=1.0`, `p=0.95`, `k=20` | ~230 / 256 (95.7% hit) | 272.3 | 246.4 | 336.3 | 294.4 | — |
+| **`seppia`** Native MTP (`--drafter mtp`) | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.8% hit) | **282.2** | **266.2** | **350.6** | **343.3** | — |
+| **`seppia`** **`DFlash2`** | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.8% hit) | **358.9** | **303.6** | **575.1** | **602.7** | — |
+| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=0.0` (greedy) | ~230 / 256 | 282.3 | 266.4 | 335.4 | 304.2 | 2,395 / 259.4 |
+| **`seppia`** Plain (`--drafter none`) | `T=0.0` (greedy) | 248 / 256 (99.9% hit) | **197.8** | 195.8 | 200.7 | 199.7 | — |
+| **`seppia`** Native MTP (`--drafter mtp`) | `T=0.0` (greedy) | 241 / 256 (99.8% hit) | **338.4** | **313.8** | **506.4** | **395.3** | — |
+| **`seppia`** **`DFlash2`** | `T=0.0` (greedy) | 241 / 256 (99.8% hit) | **362.2** | **294.0** | **637.2** | **635.2** | **13,882 / 301.5** |
+
+*`T=1.0` uses exact lossless sparse Leviathan/Chen rejection sampling inside `DFlash2` CUDA graphs (`462.8 tok/s` all and `878.2 tok/s` code on `UD-IQ4_XS`). Pass `--no-kv-grow` to preallocate the full KV window upfront.*
 
 ```bash
 # Download UD-Q4_K_XL (34 GiB, 2 shards)
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_XL*" --local-dir ./Qwen4-35B-A3B/UD-Q4_K_XL
 
-# Serve 262K context + DFlash2 + Vision on one 24 GiB GPU (235/256 cached slots/layer, 14 s ready)
+# Serve 262K lossless bf16 KV + DFlash2 on one 24 GiB GPU (--kv-grow is on by default, 241/256 cached experts)
 ./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --vision ./Qwen4-35B-A3B/mmproj-BF16.gguf \
-  --quant kv=seal2,vision=int8 --embed-host --ctx 262144 --port 8003
+  --quant kv=bf16 --embed-host --ctx 262144 --port 8003
 ```
 
 #### Structured Outputs (`response_format`: `json_object` & `json_schema`)
@@ -258,7 +261,9 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_XL*" --local-dir ./Qw
 `seppia serve` enforces OpenAI `response_format` (`json_object` and `json_schema`, including `enum`, `minItems`, `maxItems`, `additionalProperties`, `$ref`, `anyOf`, and `pattern`) **by default** via vendored [XGrammar](https://github.com/mlc-ai/xgrammar) and a zero-spill GPU logit bitmask kernel. Reasoning inside `<think>...</think>` stays unconstrained, grammar enforcement activates right after `</think>` (or immediately when thinking is disabled), and `DFlash2` / `Hybrid DSpark` speculative verification stays active (`553.9 tok/s` constrained vs `565.5 tok/s` unconstrained on RTX 4090). Pass `--structured-outputs off` (or `--no-structured-outputs`) to disable enforcement and fail loudly with HTTP `400`.
 
 ```bash
-curl -s http://127.0.0.1:8003/v1/chat/completions   -H "Content-Type: application/json"   -d '{
+curl -s http://127.0.0.1:8003/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
     "model": "qwen4-35b-a3b",
     "temperature": 0.7,
     "messages": [{"role": "user", "content": "Classify this scene: astronaut on the moon."}],
