@@ -47,7 +47,6 @@ class Job {
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_}; }
 
     std::optional<Clock::time_point> started_at() const;
-    std::optional<GenerateStats> stats() const;
     JobBatch take(Clock::duration timeout);
 
   private:
@@ -55,7 +54,6 @@ class Job {
 
     void mark_started();
     void push(const std::vector<int32_t>& tokens);
-    void record_stats(const GenerateStats& stats);
     void fail(std::string message);
     void finish();
 
@@ -65,7 +63,6 @@ class Job {
     std::deque<int32_t> tokens_;
     std::optional<std::string> failure_;
     std::optional<Clock::time_point> started_at_;
-    std::optional<GenerateStats> stats_;
     bool end_ = false;
 };
 

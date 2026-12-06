@@ -24,7 +24,6 @@ bool is_valid_utf8(std::string_view bytes) noexcept;
 std::size_t utf8_length(std::string_view text) noexcept;
 std::size_t utf8_offset(std::string_view text, std::size_t index) noexcept;
 
-bool is_number(std::int32_t codepoint) noexcept;
 bool is_decimal(std::int32_t codepoint) noexcept;
 bool is_regex_space(std::int32_t codepoint) noexcept;
 bool is_py_space(std::int32_t codepoint) noexcept;

@@ -1,6 +1,7 @@
 #include "core/cuda/uploader.h"
 
 #include "core/cuda/check.h"
+#include "core/host/math.h"
 #include "core/host/perf.h"
 
 #include <cuda_runtime.h>
@@ -71,10 +72,8 @@ std::size_t coalesce_span(std::span<const SliceT> slices, const std::vector<std:
 }  // namespace
 
 Uploader::Uploader(std::size_t bounce_bytes, int reader_threads)
-    : bounce_bytes_(((bounce_bytes > 0 ? bounce_bytes : k_bounce_bytes) + k_direct_align_bytes -
-                     1) &
-                    ~(k_direct_align_bytes - 1)),
-      threads_(reader_threads > 0 ? reader_threads : 1) {
+    : bounce_bytes_(math::align_up(bounce_bytes, k_direct_align_bytes)),
+      threads_(reader_threads) {
     if (bounce_bytes == 0 || reader_threads <= 0) {
         throw std::invalid_argument(
             "cuda::Uploader: bounce_bytes and reader_threads must be positive");
@@ -200,7 +199,7 @@ Uploader::FilePlan Uploader::plan_read(const os::MappedFile* file, std::size_t f
         return {JobKind::read_cached, 0};
     }
     const std::size_t align = file->direct_align_bytes();
-    if (align > 0 && align <= k_direct_align_bytes && (align & (align - 1)) == 0) {
+    if (align > 0 && align <= k_direct_align_bytes && math::is_pow2(align)) {
         return {JobKind::read_direct, align};
     }
     return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0};
@@ -212,7 +211,7 @@ std::size_t Uploader::fill_from_file(std::byte* dst, const os::MappedFile* file,
     if (plan.kind == JobKind::read_direct) {
         const std::size_t aligned_off = span_start & ~(plan.align - 1);
         const std::size_t read_len =
-            ((span_start - aligned_off) + span_bytes + plan.align - 1) & ~(plan.align - 1);
+            math::align_up((span_start - aligned_off) + span_bytes, plan.align);
         run_direct(dst, file, aligned_off, read_len, plan.align);
         return aligned_off;
     }
@@ -297,7 +296,7 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
                 while (i < order.size()) {
                     const UploadSlice& item = slices[order[i]];
                     if (item.file != nullptr) break;
-                    const std::size_t aligned_used = (used + 15u) & ~std::size_t{15u};
+                    const std::size_t aligned_used = math::align_up(used, 16u);
                     if (aligned_used + item.size_bytes > bounce_bytes_) break;
                     run_copy(slot_buf + aligned_used, item.host_src, item.size_bytes);
                     CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + aligned_used,

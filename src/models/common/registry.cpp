@@ -1,12 +1,13 @@
 #include "models/common/registry.h"
 
 #include "core/host/gguf.h"
+#include "core/host/parse.h"
+#include "models/common/weight_helpers.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -15,15 +16,8 @@
 namespace seppia::models {
 namespace {
 
-std::string to_lower_ascii(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
-    return out;
-}
-
 bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
-    return to_lower_ascii(p.extension().string()) == ext;
+    return parse::ascii_lower(p.extension().string()) == ext;
 }
 
 std::optional<std::filesystem::path> find_single_gguf(const std::filesystem::path& dir) {
@@ -210,22 +204,8 @@ void parse_gguf_config(const std::filesystem::path& gguf_path, DetectedModel& ou
     }
     if (auto v = kv_i("vocab_size", 0); v > 0) cfg.vocab_size = v;
     auto kv_u64_arr = [&](std::string_view suffix) -> std::vector<uint64_t> {
-        std::vector<uint64_t> res;
-        if (pfx.empty()) return res;
-        const gguf::Array* arr = file.kv_array(pfx + std::string(suffix));
-        if (arr == nullptr) return res;
-        if (const auto* v = std::get_if<std::vector<uint32_t>>(&arr->data)) {
-            res.assign(v->begin(), v->end());
-        } else if (const auto* v = std::get_if<std::vector<int32_t>>(&arr->data)) {
-            res.reserve(v->size());
-            for (int32_t x : *v) res.push_back(static_cast<uint64_t>(x));
-        } else if (const auto* v = std::get_if<std::vector<uint64_t>>(&arr->data)) {
-            res = *v;
-        } else if (const auto* v = std::get_if<std::vector<int64_t>>(&arr->data)) {
-            res.reserve(v->size());
-            for (int64_t x : *v) res.push_back(static_cast<uint64_t>(x));
-        }
-        return res;
+        if (pfx.empty()) return {};
+        return model::gguf_u64_array(file, pfx + std::string(suffix));
     };
 
     cfg.rotary_dim = kv_i("rope.dimension_count", cfg.rotary_dim);
@@ -285,7 +265,7 @@ RegistryState& registry_state() {
 
 ArchFamily classify_arch(std::string_view name) noexcept {
     if (name.empty()) return ArchFamily::unknown;
-    const std::string low = to_lower_ascii(name);
+    const std::string low = parse::ascii_lower(name);
     if (low.find("inkling") != std::string::npos) return ArchFamily::inkling2;
     if (low.find("qwen4") != std::string::npos) return ArchFamily::qwen4;
     if (low.find("qwen3") != std::string::npos) return ArchFamily::qwen3;
@@ -333,13 +313,6 @@ void register_factory(ArchFamily family, RuntimeFactory factory) {
     auto& st = registry_state();
     std::lock_guard lock(st.mu);
     if (idx < st.factories.size()) st.factories[idx] = factory;
-}
-
-bool has_factory(ArchFamily family) noexcept {
-    const auto idx = static_cast<std::size_t>(family);
-    auto& st = registry_state();
-    std::lock_guard lock(st.mu);
-    return idx < st.factories.size() && st.factories[idx] != nullptr;
 }
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {

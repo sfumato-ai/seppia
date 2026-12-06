@@ -76,19 +76,6 @@ __device__ __forceinline__ uint32_t e4m3_hi_to_bf16x2(uint32_t word) {
 #endif
 }
 
-__device__ __forceinline__ void unpack_e4m3x16(const uint4& v, float (&out)[16]) {
-    const uint32_t words[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t lo = e4m3_lo_to_bf16x2(words[i]);
-        const uint32_t hi = e4m3_hi_to_bf16x2(words[i]);
-        out[4 * i + 0] = bf16_lo_to_f32(lo);
-        out[4 * i + 1] = bf16_hi_to_f32(lo);
-        out[4 * i + 2] = bf16_lo_to_f32(hi);
-        out[4 * i + 3] = bf16_hi_to_f32(hi);
-    }
-}
-
 }  // namespace detail
 
 template <class MapFn>
@@ -624,12 +611,12 @@ inline constexpr bool k_dp4a_needs_sum =
 
 
 
-namespace detail {
-
 __device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
     // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
     return (u + 0x60606060u) ^ 0x80808080u;
 }
+
+namespace detail {
 
 template <l2::Evict E>
 __device__ __forceinline__ uint32_t ld_u32_stream(const void* ptr, uint64_t pol) {
@@ -669,28 +656,6 @@ __device__ __forceinline__ uint2 ld_u64_stream(const void* ptr, uint64_t pol) {
 #endif
 }
 
-template <l2::Evict E>
-__device__ __forceinline__ void cp_async16_sz(void* smem, const void* gmem, int src_bytes,
-                                              uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    if constexpr (l2::k_hinted<E>) {
-        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
-                     :: "r"(dst), "l"(gmem), "r"(src_bytes), "l"(pol)
-                     : "memory");
-    } else {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-                     :: "r"(dst), "l"(gmem), "r"(src_bytes)
-                     : "memory");
-    }
-#else
-    (void)pol;
-    auto* d = static_cast<uint8_t*>(smem);
-    const auto* s = static_cast<const uint8_t*>(gmem);
-    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : 0u;
-#endif
-}
-
 __device__ __forceinline__ uint32_t lds_u32_u16(const uint8_t* p) {
     const auto* u16p = reinterpret_cast<const uint16_t*>(p);
     return static_cast<uint32_t>(u16p[0]) | (static_cast<uint32_t>(u16p[1]) << 16);
@@ -704,7 +669,7 @@ __device__ __forceinline__ void cp_async16_slice(void* smem, uint8_t* off_out,
     const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
     const int rem = slack + total_bytes - vec_idx * 16;
     const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
-    cp_async16_sz<E>(smem, aligned + vec_idx * 16, sz, pol);
+    l2::cp_async16<E>(smem, aligned + vec_idx * 16, sz, pol);
     if (off_out != nullptr && vec_idx == 0) *off_out = static_cast<uint8_t>(slack);
 }
 
@@ -729,18 +694,6 @@ __device__ __forceinline__ void decode_k4_sc_m_u32(int j, uint32_t s0, uint32_t 
         sc = ((s2 >> sh) & 0x0Fu) | ((((s0 >> sh) >> 6) & 3u) << 4);
         m = (((s2 >> sh) >> 4) & 0x0Fu) | ((((s1 >> sh) >> 6) & 3u) << 4);
     }
-}
-
-__device__ __forceinline__ int32_t pack_iq4nl_4(uint32_t v, int shift) {
-    const uint32_t b0 =
-        static_cast<uint8_t>(iq4nl_value(static_cast<uint8_t>((v >> shift) & 0x0Fu)));
-    const uint32_t b1 =
-        static_cast<uint8_t>(iq4nl_value(static_cast<uint8_t>((v >> (8 + shift)) & 0x0Fu)));
-    const uint32_t b2 =
-        static_cast<uint8_t>(iq4nl_value(static_cast<uint8_t>((v >> (16 + shift)) & 0x0Fu)));
-    const uint32_t b3 =
-        static_cast<uint8_t>(iq4nl_value(static_cast<uint8_t>((v >> (24 + shift)) & 0x0Fu)));
-    return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
 }
 
 }  // namespace detail
@@ -924,8 +877,8 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         const uint32_t vh = __shfl_sync(0xFFFFFFFFu, u1a, half128 * 8 + g);
         const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
         const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
-        const int32_t q_lo = static_cast<int32_t>(detail::q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
-        const int32_t q_hi = static_cast<int32_t>(detail::q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
+        const int32_t q_lo = static_cast<int32_t>(q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
+        const int32_t q_hi = static_cast<int32_t>(q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
         const int sc_lo_idx = half128 * 8 + is + 2 * odd_quad;
         const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
         const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
@@ -960,8 +913,8 @@ __device__ __forceinline__ void dot256_dp4a(const weights::Dense& w, int phys_ro
         const int ls = static_cast<int>(((scales_l >> (4 * ib)) & 0x0Fu) |
                                         (((scales_h >> (2 * ib)) & 3u) << 4));
         const float dl = d * static_cast<float>(ls - 32);
-        const int32_t q_lo = detail::pack_iq4nl_4(v, 0);
-        const int32_t q_hi = detail::pack_iq4nl_4(v, 4);
+        const int32_t q_lo = iq4nl_decode4_nibbles(v & 0x0F0F0F0Fu);
+        const int32_t q_hi = iq4nl_decode4_nibbles((v >> 4) & 0x0F0F0F0Fu);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const std::size_t b = static_cast<std::size_t>(m) * nblocks + blk_base + ib;
@@ -1002,10 +955,6 @@ __device__ __forceinline__ void dot512_q8_0_split(const weights::Dense& w, int p
         dp = __dp4a(static_cast<int32_t>(qw.w), static_cast<int32_t>(xq.w), dp);
         acc[m] = fmaf(d * __ldg(q8_ds + b).x, static_cast<float>(dp), acc[m]);
     }
-}
-
-__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
-    return detail::q6_sub32_u32(u);
 }
 
 __device__ __forceinline__ void unpack_q5k_to_smem(uint32_t hdr, uint32_t vl, int lane,
@@ -1049,8 +998,8 @@ __device__ __forceinline__ void unpack_q6k_to_smem(uint32_t u0, uint32_t u1, boo
     const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
     const int sb_lo = half128 * 4 + odd_quad;
     const int sb_hi = half128 * 4 + odd_quad + 2;
-    sm_w_row[sb_lo * 8 + g] = detail::q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo);
-    sm_w_row[sb_hi * 8 + g] = detail::q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi);
+    sm_w_row[sb_lo * 8 + g] = q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo);
+    sm_w_row[sb_hi * 8 + g] = q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi);
     const uint32_t sc_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + ((lane & 15) >> 2));
     if (lane < 16) {
         const float d = quant_f16_to_f32(
@@ -1191,19 +1140,19 @@ __device__ __forceinline__ void mma_q6k_smem_block(
 
     const int sh_lo = (q == 0) ? 4 : 2;
     run_sub(half * 4 + q,
-            detail::q6_sub32_u32((qla0 & 0x0F0F0F0Fu) | ((qha0 << sh_lo) & 0x30303030u)),
-            detail::q6_sub32_u32((qlb0 & 0x0F0F0F0Fu) | ((qhb0 << sh_lo) & 0x30303030u)),
-            detail::q6_sub32_u32((qla1 & 0x0F0F0F0Fu) | ((qha1 << sh_lo) & 0x30303030u)),
-            detail::q6_sub32_u32((qlb1 & 0x0F0F0F0Fu) | ((qhb1 << sh_lo) & 0x30303030u)));
+            q6_sub32_u32((qla0 & 0x0F0F0F0Fu) | ((qha0 << sh_lo) & 0x30303030u)),
+            q6_sub32_u32((qlb0 & 0x0F0F0F0Fu) | ((qhb0 << sh_lo) & 0x30303030u)),
+            q6_sub32_u32((qla1 & 0x0F0F0F0Fu) | ((qha1 << sh_lo) & 0x30303030u)),
+            q6_sub32_u32((qlb1 & 0x0F0F0F0Fu) | ((qhb1 << sh_lo) & 0x30303030u)));
 
     const uint32_t ha_hi0 = ((q == 0) ? qha0 : (qha0 >> 2)) & 0x30303030u;
     const uint32_t hb_hi0 = ((q == 0) ? qhb0 : (qhb0 >> 2)) & 0x30303030u;
     const uint32_t ha_hi1 = ((q == 0) ? qha1 : (qha1 >> 2)) & 0x30303030u;
     const uint32_t hb_hi1 = ((q == 0) ? qhb1 : (qhb1 >> 2)) & 0x30303030u;
-    run_sub(half * 4 + q + 2, detail::q6_sub32_u32(((qla0 >> 4) & 0x0F0F0F0Fu) | ha_hi0),
-            detail::q6_sub32_u32(((qlb0 >> 4) & 0x0F0F0F0Fu) | hb_hi0),
-            detail::q6_sub32_u32(((qla1 >> 4) & 0x0F0F0F0Fu) | ha_hi1),
-            detail::q6_sub32_u32(((qlb1 >> 4) & 0x0F0F0F0Fu) | hb_hi1));
+    run_sub(half * 4 + q + 2, q6_sub32_u32(((qla0 >> 4) & 0x0F0F0F0Fu) | ha_hi0),
+            q6_sub32_u32(((qlb0 >> 4) & 0x0F0F0F0Fu) | hb_hi0),
+            q6_sub32_u32(((qla1 >> 4) & 0x0F0F0F0Fu) | ha_hi1),
+            q6_sub32_u32(((qlb1 >> 4) & 0x0F0F0F0Fu) | hb_hi1));
 }
 
 template <class Fn>

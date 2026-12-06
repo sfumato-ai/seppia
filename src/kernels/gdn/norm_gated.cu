@@ -3,7 +3,6 @@
 #include "core/cuda/check.h"
 #include "core/host/math.h"
 
-#include <stdexcept>
 
 namespace seppia::kernels::gdn {
 namespace {
@@ -16,7 +15,7 @@ __device__ __forceinline__ float4 load4_f32(const T* p) {
     if constexpr (std::is_same_v<T, float>) {
         return *reinterpret_cast<const float4*>(p);
     } else {
-        return detail::load_bf16x4(p);
+        return load_bf16x4(p);
     }
 }
 
@@ -33,20 +32,20 @@ rms_norm_gated_sigmoid_128_kernel(const ActT* __restrict__ x, const __nv_bfloat1
 
     const std::size_t off = static_cast<std::size_t>(row) * 128 + static_cast<std::size_t>(lane) * 4;
     const float4 xv = load4_f32(x + off);
-    const float ss = warp_reduce_sum(detail::dot4(xv, xv));
+    const float ss = warp_reduce_sum(dot4(xv, xv));
     const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
 
-    const float4 zv = detail::load_bf16x4(z + off);
+    const float4 zv = load_bf16x4(z + off);
     const float4 wv = load4_f32(weight + static_cast<std::size_t>(lane) * 4);
 
-    const float4 yv = make_float4(xv.x * inv * wv.x * detail::sigmoid_f32(zv.x),
-                                  xv.y * inv * wv.y * detail::sigmoid_f32(zv.y),
-                                  xv.z * inv * wv.z * detail::sigmoid_f32(zv.z),
-                                  xv.w * inv * wv.w * detail::sigmoid_f32(zv.w));
+    const float4 yv = make_float4(xv.x * inv * wv.x * sigmoid_f32(zv.x),
+                                  xv.y * inv * wv.y * sigmoid_f32(zv.y),
+                                  xv.z * inv * wv.z * sigmoid_f32(zv.z),
+                                  xv.w * inv * wv.w * sigmoid_f32(zv.w));
     if constexpr (!EmitQ8) {
         (void)q8_qs;
         (void)q8_ds;
-        detail::store_bf16x4(out + off, yv);
+        store_bf16x4(out + off, yv);
     } else {
         const __nv_bfloat162 p0 = __floats2bfloat162_rn(yv.x, yv.y);
         const __nv_bfloat162 p1 = __floats2bfloat162_rn(yv.z, yv.w);
@@ -92,14 +91,14 @@ rms_norm_gated_sigmoid_generic_kernel(const ActT* __restrict__ x,
     const std::size_t base = static_cast<std::size_t>(row) * head_dim;
     float ss = 0.0f;
     for (int d = lane; d < head_dim; d += 32) {
-        const float v = detail::to_f32(x[base + d]);
+        const float v = to_f32(x[base + d]);
         ss = fmaf(v, v, ss);
     }
     const float inv = rsqrtf(warp_reduce_sum(ss) / static_cast<float>(head_dim) + eps);
 
     for (int d = lane; d < head_dim; d += 32) {
-        const float v = detail::to_f32(x[base + d]) * inv * detail::to_f32(weight[d]) *
-                        detail::sigmoid_f32(__bfloat162float(z[base + d]));
+        const float v = to_f32(x[base + d]) * inv * to_f32(weight[d]) *
+                        sigmoid_f32(__bfloat162float(z[base + d]));
         out[base + d] = __float2bfloat16_rn(v);
     }
 }
@@ -108,13 +107,10 @@ template <class ActT, class WeightT>
 void launch_rms_norm_gated_sigmoid(const ActT* x, const __nv_bfloat16* z, const WeightT* weight,
                                    int rows, int head_dim, float eps, __nv_bfloat16* out,
                                    cudaStream_t stream) {
-    if (rows < 0 || head_dim <= 0) {
-        throw std::invalid_argument("gdn::rms_norm_gated_sigmoid: invalid rows or head_dim");
-    }
+    SEPPIA_CHECK(rows >= 0 && head_dim > 0,
+                 "gdn::rms_norm_gated_sigmoid: invalid rows or head_dim");
     if (rows == 0) return;
-    if (!x || !z || !weight || !out) {
-        throw std::invalid_argument("gdn::rms_norm_gated_sigmoid: null pointer");
-    }
+    SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid: null pointer");
     const int blocks = math::ceil_div(rows, k_warps);
     if (head_dim == 128) {
         rms_norm_gated_sigmoid_128_kernel<ActT, WeightT, false>
@@ -157,13 +153,10 @@ void rms_norm_gated_sigmoid(const __nv_bfloat16* x, const __nv_bfloat16* z,
 bool rms_norm_gated_sigmoid_q8(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                                int rows, int head_dim, float eps, __nv_bfloat16* out,
                                int32_t* q8_qs, float* q8_ds, cudaStream_t stream) {
-    if (rows < 0 || head_dim <= 0) {
-        throw std::invalid_argument("gdn::rms_norm_gated_sigmoid_q8: invalid rows or head_dim");
-    }
+    SEPPIA_CHECK(rows >= 0 && head_dim > 0,
+                 "gdn::rms_norm_gated_sigmoid_q8: invalid rows or head_dim");
     if (rows == 0) return false;
-    if (!x || !z || !weight || !out) {
-        throw std::invalid_argument("gdn::rms_norm_gated_sigmoid_q8: null pointer");
-    }
+    SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid_q8: null pointer");
     if (head_dim == 128 && q8_qs != nullptr && q8_ds != nullptr) {
         const int blocks = math::ceil_div(rows, k_warps);
         rms_norm_gated_sigmoid_128_kernel<__nv_bfloat16, float, true>

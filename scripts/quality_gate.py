@@ -149,7 +149,6 @@ class PerfSummary:
     warnings: list[str] = field(default_factory=list)
     decode_graph_states: list[str] = field(default_factory=list)
     spec_graph_states: list[str] = field(default_factory=list)
-    kv_formats: list[str] = field(default_factory=list)
     accept_rates: list[float] = field(default_factory=list)
 
 
@@ -165,9 +164,6 @@ def parse_perf_stderr(stderr_text: str) -> PerfSummary:
             m = re.search(r"spec_graph=(\S+)", line)
             if m:
                 out.spec_graph_states.append(m.group(1))
-            m = re.search(r"kv_format=(\S+)", line)
-            if m:
-                out.kv_formats.append(m.group(1))
             m = re.search(r"accept=([0-9.]+)/rnd", line)
             if m:
                 out.accept_rates.append(float(m.group(1)))
@@ -194,6 +190,7 @@ def detect_binary(explicit: str | None) -> Path:
     candidates = [
         repo_root / "build" / "seppia",
         repo_root / "build" / "dev" / "seppia",
+        repo_root / "build" / "sm120" / "seppia",
         repo_root / "build" / "sm89" / "seppia",
         repo_root / "build" / "sm86" / "seppia",
     ]
@@ -552,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--profile", default="auto", choices=["auto", "3090", "4090", "5090", "none"])
     p.add_argument("--quant", default="dense=int8,kv=k8v4", help="Primary candidate quant spec (default: dense=int8,kv=k8v4).")
     p.add_argument("--extra-dense", default="", help="Optional comma-separated extra dense formats (e.g. fp8 on sm_89).")
-    p.add_argument("--spec-drafter", default="dspark", choices=["dspark", "suffix", "hybrid"], help="Speculative drafter for Check 2.")
+    p.add_argument("--spec-drafter", default="dspark", choices=["dspark", "dflash2", "mtp", "suffix", "hybrid"], help="Speculative drafter for Check 2.")
     p.add_argument("--candidate-extra-args", default="", help="Extra CLI args forwarded to candidate runs.")
     p.add_argument("--spec-extra-args", default="", help="Extra CLI args forwarded to speculative run.")
     p.add_argument("--effort", default="low", help="Reasoning effort level (default: low).")
@@ -837,59 +834,57 @@ def main(argv: list[str] | None = None) -> int:
             long_report = {"enabled": True, "windows": windows_out}
 
         checks: list[dict[str, Any]] = []
+
+        def add_check(group: str, metric: str, meaning: str, measured: str, threshold: str, passed: bool) -> None:
+            checks.append({
+                "group": group,
+                "metric": metric,
+                "meaning": meaning,
+                "measured": measured,
+                "threshold": threshold,
+                "pass": passed,
+            })
+
         for cand in candidates:
             tag = f"{cand['dense']}+{cand['kv']}"
             lr = cand["logits"]
             if lr is not None:
-                checks.append({
-                    "group": f"1. Quant Fidelity ({tag} vs BF16)",
-                    "metric": "Mean KL Divergence",
-                    "meaning": "Average logit distribution distance from unquantized BF16 (lower = closer; 0.0000 = identical)",
-                    "measured": f"{lr['mean_kl']:.5f}",
-                    "threshold": f"<= {args.max_mean_kl:.4f}",
-                    "pass": lr["mean_kl"] <= args.max_mean_kl,
-                })
-                checks.append({
-                    "group": f"1. Quant Fidelity ({tag} vs BF16)",
-                    "metric": "Max Stage KL Divergence",
-                    "meaning": "Worst single-step logit drift from BF16 across prefill + decode (lower = better)",
-                    "measured": f"{lr['max_kl']:.5f}",
-                    "threshold": f"<= {args.max_stage_kl:.4f}",
-                    "pass": lr["max_kl"] <= args.max_stage_kl,
-                })
-                checks.append({
-                    "group": f"1. Quant Fidelity ({tag} vs BF16)",
-                    "metric": "Top-1 Greedy Agreement",
-                    "meaning": "Share of prefill + decode steps picking the exact same argmax token as BF16 (higher = better; 100% = identical)",
-                    "measured": f"{lr['top1_rate'] * 100.0:.2f}% ({lr['top1_matches']}/{lr['stages']})",
-                    "threshold": f">= {args.min_top1 * 100.0:.1f}%",
-                    "pass": lr["top1_rate"] >= args.min_top1,
-                })
-                checks.append({
-                    "group": f"1. Quant Fidelity ({tag} vs BF16)",
-                    "metric": "Logit RMSE / Cosine",
-                    "meaning": "Full-vocab (200K tokens) root-mean-square error (lower = better) and cosine similarity (higher = better; 1.000000 = identical)",
-                    "measured": f"RMSE {lr['mean_rmse']:.4f} / cos {lr['mean_cosine']:.6f}",
-                    "threshold": f"cos >= {args.min_cosine:.4f}",
-                    "pass": lr["mean_cosine"] >= args.min_cosine,
-                })
+                q_grp = f"1. Quant Fidelity ({tag} vs BF16)"
+                add_check(
+                    q_grp, "Mean KL Divergence",
+                    "Average logit distribution distance from unquantized BF16 (lower = closer; 0.0000 = identical)",
+                    f"{lr['mean_kl']:.5f}", f"<= {args.max_mean_kl:.4f}", lr["mean_kl"] <= args.max_mean_kl,
+                )
+                add_check(
+                    q_grp, "Max Stage KL Divergence",
+                    "Worst single-step logit drift from BF16 across prefill + decode (lower = better)",
+                    f"{lr['max_kl']:.5f}", f"<= {args.max_stage_kl:.4f}", lr["max_kl"] <= args.max_stage_kl,
+                )
+                add_check(
+                    q_grp, "Top-1 Greedy Agreement",
+                    "Share of prefill + decode steps picking the exact same argmax token as BF16 (higher = better; 100% = identical)",
+                    f"{lr['top1_rate'] * 100.0:.2f}% ({lr['top1_matches']}/{lr['stages']})",
+                    f">= {args.min_top1 * 100.0:.1f}%", lr["top1_rate"] >= args.min_top1,
+                )
+                add_check(
+                    q_grp, "Logit RMSE / Cosine",
+                    "Full-vocab (200K tokens) root-mean-square error (lower = better) and cosine similarity (higher = better; 1.000000 = identical)",
+                    f"RMSE {lr['mean_rmse']:.4f} / cos {lr['mean_cosine']:.6f}",
+                    f"cos >= {args.min_cosine:.4f}", lr["mean_cosine"] >= args.min_cosine,
+                )
 
-            checks.append({
-                "group": f"1. Greedy Quality ({tag} vs BF16)",
-                "metric": "Exact Answer Accuracy",
-                "meaning": "Deterministic math, code-exec, reasoning, factual & multi-turn tasks solved right (higher = better; 100% = all correct)",
-                "measured": f"{cand['answers_passed']}/{cand['answers_total']} (BF16: {cand['bf16_answers_passed']}/{cand['answers_total']})",
-                "threshold": f">= {args.min_answer_rate * 100.0:.0f}%",
-                "pass": cand["answer_rate"] >= args.min_answer_rate,
-            })
-            checks.append({
-                "group": f"1. Greedy Quality ({tag} vs BF16)",
-                "metric": "Greedy Token Overlap vs BF16",
-                "meaning": "Multi-token greedy sequence agreement with unquantized BF16 (higher = closer; 100% = identical)",
-                "measured": f"{cand['mean_bf16_agreement'] * 100.0:.1f}%",
-                "threshold": "informational",
-                "pass": True,
-            })
+            g_grp = f"1. Greedy Quality ({tag} vs BF16)"
+            add_check(
+                g_grp, "Exact Answer Accuracy",
+                "Deterministic math, code-exec, reasoning, factual & multi-turn tasks solved right (higher = better; 100% = all correct)",
+                f"{cand['answers_passed']}/{cand['answers_total']} (BF16: {cand['bf16_answers_passed']}/{cand['answers_total']})",
+                f">= {args.min_answer_rate * 100.0:.0f}%", cand["answer_rate"] >= args.min_answer_rate,
+            )
+            add_check(
+                g_grp, "Greedy Token Overlap vs BF16",
+                "Multi-token greedy sequence agreement with unquantized BF16 (higher = closer; 100% = identical)",
+                f"{cand['mean_bf16_agreement'] * 100.0:.1f}%", "informational", True,
+            )
 
         if path_verify_report is not None:
             vp_tok = int(path_verify_report["tokens"])
@@ -897,57 +892,45 @@ def main(argv: list[str] | None = None) -> int:
             vp_non = int(path_verify_report["non_argmax"])
             vp_gap = float(path_verify_report["max_gap"])
             vp_valid = 100.0 * (vp_tok - vp_over) / vp_tok if vp_tok else 100.0
-            checks.append({
-                "group": f"2. Speculative Invariance ({args.spec_drafter} vs M=1)",
-                "metric": "Width-1 Argmax Path Invariance",
-                "meaning": "Every speculative token replayed through M=1 logits has 0 violations above BF16 tie margin (100.0% / 0 violations required)",
-                "measured": f"{vp_valid:.2f}% ({vp_over} > {args.tie_margin:.2f} margin, {vp_non}/{vp_tok} ties, max_gap {vp_gap:.4f})",
-                "threshold": f"0 violations, max_gap <= {args.tie_margin:.2f}",
-                "pass": vp_over == 0 and vp_gap <= args.tie_margin,
-            })
+            add_check(
+                f"2. Speculative Invariance ({args.spec_drafter} vs M=1)",
+                "Width-1 Argmax Path Invariance",
+                "Every speculative token replayed through M=1 logits has 0 violations above BF16 tie margin (100.0% / 0 violations required)",
+                f"{vp_valid:.2f}% ({vp_over} > {args.tie_margin:.2f} margin, {vp_non}/{vp_tok} ties, max_gap {vp_gap:.4f})",
+                f"0 violations, max_gap <= {args.tie_margin:.2f}",
+                vp_over == 0 and vp_gap <= args.tie_margin,
+            )
 
-        checks.append({
-            "group": f"2. Speculative Invariance ({args.spec_drafter} vs none)",
-            "metric": "Final Answer & Content Identity",
-            "meaning": "Exact final answer correctness and text identity between speculative and plain greedy decode (100% required)",
-            "measured": (
-                f"{spec_answers_ok}/{len(cases)} ok, {spec_content_exact}/{len(cases)} exact content "
-                f"({avg_tpv:.2f} tok/verify)"
-            ),
-            "threshold": f"{len(cases)}/{len(cases)} ok & exact",
-            "pass": spec_answers_ok == len(cases) and spec_content_exact == len(cases),
-        })
-
-        checks.append({
-            "group": f"2. Speculative Invariance ({args.spec_drafter} vs none)",
-            "metric": "Direct Free-Run Token Identity",
-            "meaning": "Raw token-ID match without tie-margin forgiveness; M=1 GEMV vs M>1 verify BF16 rounding can flip near-ties (100% if --strict-bit-exact)",
-            "measured": f"{spec_match_rate * 100.0:.2f}% ({total_spec_diffs} diffs / {total_spec_tokens} tok)",
-            "threshold": "0 diffs" if args.strict_bit_exact else "informational (guarded by Width-1 Path)",
-            "pass": (total_spec_diffs == 0) if args.strict_bit_exact else True,
-        })
-
-        checks.append({
-            "group": "2. Runtime Fast-Path Health",
-            "metric": "Perf Fallback Warnings",
-            "meaning": "Count of [seppia:perf:warn] fallback alerts emitted on stderr (lower = better; 0 required)",
-            "measured": str(len(all_perf_warnings)),
-            "threshold": "0",
-            "pass": len(all_perf_warnings) == 0,
-        })
+        s_grp = f"2. Speculative Invariance ({args.spec_drafter} vs none)"
+        add_check(
+            s_grp, "Final Answer & Content Identity",
+            "Exact final answer correctness and text identity between speculative and plain greedy decode (100% required)",
+            f"{spec_answers_ok}/{len(cases)} ok, {spec_content_exact}/{len(cases)} exact content ({avg_tpv:.2f} tok/verify)",
+            f"{len(cases)}/{len(cases)} ok & exact",
+            spec_answers_ok == len(cases) and spec_content_exact == len(cases),
+        )
+        add_check(
+            s_grp, "Direct Free-Run Token Identity",
+            "Raw token-ID match without tie-margin forgiveness; M=1 GEMV vs M>1 verify BF16 rounding can flip near-ties (100% if --strict-bit-exact)",
+            f"{spec_match_rate * 100.0:.2f}% ({total_spec_diffs} diffs / {total_spec_tokens} tok)",
+            "0 diffs" if args.strict_bit_exact else "informational (guarded by Width-1 Path)",
+            (total_spec_diffs == 0) if args.strict_bit_exact else True,
+        )
+        add_check(
+            "2. Runtime Fast-Path Health", "Perf Fallback Warnings",
+            "Count of [seppia:perf:warn] fallback alerts emitted on stderr (lower = better; 0 required)",
+            str(len(all_perf_warnings)), "0", len(all_perf_warnings) == 0,
+        )
 
         if long_report["enabled"]:
             wins = long_report["windows"]
             n_ok = sum(1 for w in wins if w["ok"])
             lbls = ",".join(w["label"] for w in wins)
-            checks.append({
-                "group": f"3. Long-Context Sanity ({lbls})",
-                "metric": "Exact Needle Recall",
-                "meaning": "Hidden passkey recall at target context depths under KV quantization (higher = better; 100% ok required)",
-                "measured": f"{n_ok}/{len(wins)} ok",
-                "threshold": f"{len(wins)}/{len(wins)} ok",
-                "pass": n_ok == len(wins),
-            })
+            add_check(
+                f"3. Long-Context Sanity ({lbls})", "Exact Needle Recall",
+                "Hidden passkey recall at target context depths under KV quantization (higher = better; 100% ok required)",
+                f"{n_ok}/{len(wins)} ok", f"{len(wins)}/{len(wins)} ok", n_ok == len(wins),
+            )
 
         overall_pass = all(c["pass"] for c in checks)
         elapsed_s = time.monotonic() - t_start

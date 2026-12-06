@@ -10,8 +10,6 @@ namespace seppia::cuda {
 
 Arena::Arena(std::size_t bytes) { resize(bytes); }
 
-Arena::Arena(const layout::Placement& placement) { resize(placement.total_bytes); }
-
 Arena::~Arena() noexcept { release(); }
 
 Arena::Arena(Arena&& other) noexcept

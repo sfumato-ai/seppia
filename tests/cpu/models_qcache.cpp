@@ -224,7 +224,7 @@ void test_readonly_and_env_defaults() {
 }
 
 int main() {
-    return seppia::test::run("test_qcache", [] {
+    return seppia::test::run("models_qcache", [] {
         test_keys_and_fingerprints();
         test_round_trip_and_atomic_overwrite();
         test_invalidation_cases();

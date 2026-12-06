@@ -1,6 +1,6 @@
 # Performance Engineering & Observability
 
-`seppia` ships three lightweight tools (ported 1:1 from `tela`) so silent fast-path fallbacks, CUDA graph drops, GPU pipeline stalls, and pageable copy traps never go unnoticed:
+`seppia` ships three lightweight tools so silent fast-path fallbacks, CUDA graph drops, GPU pipeline stalls, and pageable copy traps never go unnoticed:
 
 1. **Runtime `[seppia:perf]` telemetry + NVTX3 ranges** — printed automatically on every generation request.
 2. **Static `scripts/perf_lint.py`** — sub-second CI/local analyzer catching hot-path syncs, allocs, static device mailboxes, uncached cuBLASLt calls, and `std::getenv` leaks.
@@ -21,7 +21,7 @@ Every generation request writes one structured summary line to `stderr`:
 | Field | Meaning |
 |---|---|
 | `decode_graph`, `spec_graph`, `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
-| `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`). |
+| `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2`). |
 | `reuse`, `reused`, `prefilled` | Prefix cache hit mode (`extend`, `checkpoint`, `parked`, `none`) and token counts. |
 | `generated`, `accept` | Output tokens and average accepted tokens per speculative round. |
 | `prefill`, `decode`, `ttft`, `total` | Wall-clock stage durations in seconds (lower is better). |
@@ -46,7 +46,7 @@ When `<nvtx3/nvToolsExt.h>` is present at build time (standard CUDA Toolkit, hea
 
 ## 2. Static Perf-Lint (`scripts/perf_lint.py`)
 
-Stdlib-only Python static analyzer scanning `src/` and `include/` in < 0.2 s with **zero baseline file and zero file-level exemptions** (ported 1:1 from `tela` PR #6).
+Stdlib-only Python static analyzer scanning `src/` and `include/` in < 0.2 s with **zero baseline file and zero file-level exemptions**.
 
 ```bash
 # CI gate (default & --strict): fail (exit 1) on ANY violation
@@ -59,7 +59,7 @@ python3 scripts/perf_lint.py --report
 ### Rules Checked
 
 - `device-sync`: `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
-- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/model/`, `src/kernels/`, `src/draft/`, `src/tier/`, `src/edit/`, `src/engine/cuda/`).
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/nn/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/engine/cuda/`).
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
 - `hot-getenv`: uncached `getenv()` / `std::getenv()` anywhere outside `src/cli/` and `src/engine/host/options.cpp`.
 - `static-device-mailbox`: mutable `__device__` global arrays in `src/kernels/` (must come from caller-owned Arena workspace).

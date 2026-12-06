@@ -35,9 +35,6 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      int hc_count, float eps, cudaStream_t stream,
                      int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
-void swiglu_split_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
-                       std::size_t count, cudaStream_t stream);
-
 void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,
                        int tokens, int q_heads, int head_dim, float eps, cudaStream_t stream);
 

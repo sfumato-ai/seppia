@@ -24,15 +24,10 @@ class DeviceBuffer {
     void zero_async(Stream stream);
     void copy_from_host_async(const void* src, std::size_t count_bytes, Stream stream,
                               std::size_t offset_bytes = 0);
-    void copy_to_host_async(void* dst, std::size_t count_bytes, Stream stream,
-                            std::size_t offset_bytes = 0) const;
-    void copy_from_device_async(const void* src, std::size_t count_bytes, Stream stream,
-                                std::size_t offset_bytes = 0);
 
     void* data() const noexcept { return data_; }
     std::size_t bytes() const noexcept { return bytes_; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
-    void* release() noexcept;
     void reset() noexcept;
 
   private:
@@ -64,10 +59,6 @@ class PinnedHost {
     void* device_ptr() const noexcept;
     std::size_t bytes() const noexcept { return bytes_; }
     bool is_pinned() const noexcept { return is_pinned_; }
-    std::size_t pinned_offset_bytes() const noexcept {
-        return is_pinned_ ? static_cast<std::size_t>(pinned_base_ - data_) : 0;
-    }
-    std::size_t pinned_bytes() const noexcept { return is_pinned_ ? pinned_bytes_ : 0; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
     void reset() noexcept;
 

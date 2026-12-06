@@ -63,7 +63,6 @@ class Uploader {
     void read_host_batch(std::span<const HostReadSlice> copies);
     void drain() noexcept;
     void release_gpu() noexcept;
-    bool ready() const noexcept { return ready_; }
 
   private:
     enum class JobKind : uint8_t { copy_warm, read_direct, read_cached };

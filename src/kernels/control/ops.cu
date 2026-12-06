@@ -1,12 +1,12 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "kernels/common/convert.cuh"
 #include "kernels/control/control.h"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace seppia::kernels::control {
 namespace {
@@ -35,11 +35,6 @@ __device__ __forceinline__ ConvAt conv_at(int q) {
     if (c < 2 * k_k4) return {1, v, c - k_k4, k_k4};
     if (c < 2 * k_k4 + k_h4) return {2, v, c - 2 * k_k4, k_h4};
     return {3, v, c - 2 * k_k4 - k_h4, k_h4};
-}
-
-template <class Ptr>
-__device__ __forceinline__ Ptr pick4(Ptr const (&p)[4], int t) {
-    return t == 0 ? p[0] : (t == 1 ? p[1] : (t == 2 ? p[2] : p[3]));
 }
 
 __device__ __forceinline__ float4* conv_row(float* const (&conv)[4], const ConvAt& a, int row) {
@@ -366,9 +361,7 @@ void verify_select(const float* conf_dev, const int32_t* drafts_dev, const int32
                  "control::verify_select: max_draft_tokens out of range");
     SEPPIA_CHECK(drafts_dev && token_dev && m_out_dev, "control::verify_select: null pointer");
 #if CUDART_VERSION < 12080
-    if (handle != 0) {
-        throw std::runtime_error("control::verify_select: CUDA 12.8+ required for conditional handle");
-    }
+    SEPPIA_CHECK(handle == 0, "control::verify_select: CUDA 12.8+ required for conditional handle");
 #endif
     verify_select_kernel<<<1, 32, 0, stream>>>(conf_dev, drafts_dev, count_dev, max_draft_tokens,
                                                threshold, widths, token_dev, m_out_dev, handle);
@@ -386,7 +379,7 @@ void width_select(const int32_t* m_dev, const Widths& widths, ConditionalHandle 
     CUDA_CHECK(cudaGetLastError());
 #else
     (void)stream;
-    throw std::runtime_error("control::width_select: CUDA 12.8+ required for conditional handle");
+    SEPPIA_CHECK(false, "control::width_select: CUDA 12.8+ required for conditional handle");
 #endif
 }
 

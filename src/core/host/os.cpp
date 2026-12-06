@@ -1,8 +1,10 @@
 #include "core/host/os.h"
 
 #include "core/host/math.h"
+#include "core/host/parse.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -14,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -156,7 +159,7 @@ std::size_t round_up_page(std::size_t bytes) noexcept {
 std::size_t round_up_page_checked(std::size_t bytes) {
     const std::size_t pg = page_size_bytes();
     if (bytes > std::numeric_limits<std::size_t>::max() - (pg - 1)) throw std::bad_alloc();
-    return (bytes + pg - 1) / pg * pg;
+    return math::align_up(bytes, pg);
 }
 #endif
 
@@ -173,20 +176,31 @@ std::size_t ram_override_bytes() noexcept {
 struct ProcMemInfo {
     std::size_t total = 0;
     std::size_t available = 0;
+    uint64_t swap_total = 0;
+    uint64_t swap_free = 0;
 };
 
 ProcMemInfo read_proc_meminfo() noexcept {
     ProcMemInfo info;
     try {
         std::ifstream in("/proc/meminfo");
+        std::size_t mem_free = 0;
+        bool has_avail = false;
         for (std::string line; std::getline(in, line);) {
             if (line.rfind("MemTotal:", 0) == 0) {
                 info.total = std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
             } else if (line.rfind("MemAvailable:", 0) == 0) {
                 info.available = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
+                has_avail = true;
+            } else if (line.rfind("MemFree:", 0) == 0) {
+                mem_free = std::strtoull(line.c_str() + 8, nullptr, 10) * 1024ULL;
+            } else if (line.rfind("SwapTotal:", 0) == 0) {
+                info.swap_total = std::strtoull(line.c_str() + 10, nullptr, 10) * 1024ULL;
+            } else if (line.rfind("SwapFree:", 0) == 0) {
+                info.swap_free = std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
             }
-            if (info.total > 0 && info.available > 0) break;
         }
+        if (!has_avail) info.available = mem_free;
     } catch (...) {
     }
     return info;
@@ -376,7 +390,7 @@ struct MappedFile::DirectState {
 
 MappedFile::MappedFile() noexcept = default;
 
-MappedFile::MappedFile(const fs::path& path, bool populate) : path_(path) {
+MappedFile::MappedFile(const fs::path& path) : path_(path) {
     auto direct = std::make_unique<DirectState>();
 #ifdef _WIN32
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -422,7 +436,6 @@ MappedFile::MappedFile(const fs::path& path, bool populate) : path_(path) {
                                  std::to_string(err) + ")");
     }
     data_ = static_cast<const std::byte*>(view);
-    if (populate) advise_willneed();
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -443,18 +456,7 @@ MappedFile::MappedFile(const fs::path& path, bool populate) : path_(path) {
         ::close(fd);
         return;
     }
-    int flags = MAP_PRIVATE;
-#if defined(MAP_POPULATE)
-    if (populate) flags |= MAP_POPULATE;
-#else
-    (void)populate;
-#endif
-    void* view = ::mmap(nullptr, size_, PROT_READ, flags, fd, 0);
-#if defined(MAP_POPULATE)
-    if (view == MAP_FAILED && (flags & MAP_POPULATE) != 0) {
-        view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-    }
-#endif
+    void* view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
     const int err = errno;
     ::close(fd);
     if (view == MAP_FAILED) {
@@ -509,34 +511,12 @@ void prefetch_read(const void* ptr) noexcept {
 #endif
 }
 
-void advise_willneed_range(const std::byte* ptr, std::size_t bytes) noexcept {
-    if (ptr == nullptr || bytes == 0) return;
-#ifdef _WIN32
-    WIN32_MEMORY_RANGE_ENTRY entry{};
-    entry.VirtualAddress = const_cast<std::byte*>(ptr);
-    entry.NumberOfBytes = bytes;
-    (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
-#else
-    const std::size_t page = page_size_bytes();
-    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-    const std::uintptr_t begin = addr & ~(static_cast<std::uintptr_t>(page) - 1);
-    const std::size_t len = math::align_up(static_cast<std::size_t>(addr - begin) + bytes, page);
-    ::madvise(reinterpret_cast<void*>(begin), len, MADV_WILLNEED);
-#endif
-}
-
 void MappedFile::advise_sequential() const noexcept {
 #ifndef _WIN32
     if (data_ != nullptr && size_ > 0) {
         ::madvise(const_cast<std::byte*>(data_), size_, MADV_SEQUENTIAL);
     }
 #endif
-}
-
-void MappedFile::advise_willneed(std::size_t offset, std::size_t bytes) const noexcept {
-    if (data_ == nullptr || size_ == 0 || offset >= size_) return;
-    const std::size_t len = (bytes == 0 || bytes > size_ - offset) ? (size_ - offset) : bytes;
-    advise_willneed_range(data_ + offset, len);
 }
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {
@@ -650,7 +630,7 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
             if (GetFileInformationByHandleEx(h, FileStorageInfo, &storage, sizeof(storage)) &&
                 storage.LogicalBytesPerSector > align) {
                 const std::size_t sector = static_cast<std::size_t>(storage.LogicalBytesPerSector);
-                if ((sector & (sector - 1)) == 0) align = sector;
+                if (math::is_pow2(sector)) align = sector;
             }
             direct_->direct_handle = h;
             direct_->align_bytes.store(align, std::memory_order_release);
@@ -1011,7 +991,7 @@ void* alloc_host_huge(std::size_t bytes) {
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (raw == MAP_FAILED) return alloc_host(mapped);
     const auto base = reinterpret_cast<std::uintptr_t>(raw);
-    const auto start = (base + k_huge_bytes - 1) & ~(std::uintptr_t{k_huge_bytes} - 1);
+    const auto start = math::align_up(base, k_huge_bytes);
     if (start > base) ::munmap(raw, start - base);
     if (base + span > start + mapped) {
         ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
@@ -1220,6 +1200,94 @@ bool within_pin_limit(std::size_t bytes) noexcept { return bytes <= host_pin_lim
 std::size_t ram_total_bytes() noexcept { return host_mem_info().total_bytes; }
 
 std::size_t ram_available_bytes() noexcept { return host_mem_info().available_bytes; }
+
+SwapInfo swap_info() noexcept {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    const ProcMemInfo lm = read_proc_meminfo();
+    return SwapInfo{lm.swap_total, lm.swap_total > lm.swap_free ? lm.swap_total - lm.swap_free : 0};
+#else
+    return {};
+#endif
+}
+
+std::string cpu_name() {
+#if defined(__linux__)
+    std::ifstream in("/proc/cpuinfo");
+    if (!in) return {};
+    std::string line;
+    std::string fallback;
+    while (std::getline(in, line)) {
+        const std::size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string_view key = parse::trim_ascii(std::string_view(line).substr(0, colon));
+        if (key == "model name") {
+            return std::string(parse::trim_ascii(std::string_view(line).substr(colon + 1)));
+        }
+        if (fallback.empty() && (key == "Hardware" || key == "cpu model" || key == "Model Name")) {
+            fallback = std::string(parse::trim_ascii(std::string_view(line).substr(colon + 1)));
+        }
+    }
+    return fallback;
+#elif defined(_WIN32)
+#if defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)
+    int info[4]{};
+    __cpuid(info, static_cast<int>(0x80000000U));
+    if (static_cast<unsigned int>(info[0]) >= 0x80000004U) {
+        std::array<char, 49> brand{};
+        for (int i = 0; i < 3; ++i) {
+            int regs[4]{};
+            __cpuid(regs, static_cast<int>(0x80000002U + static_cast<unsigned int>(i)));
+            std::memcpy(brand.data() + static_cast<std::size_t>(i) * 16, regs, 16);
+        }
+        return std::string(parse::trim_ascii(brand.data()));
+    }
+#endif
+    return std::string(parse::trim_ascii(env_var("PROCESSOR_IDENTIFIER")));
+#elif defined(__APPLE__)
+    char buf[256]{};
+    std::size_t len = sizeof(buf);
+    if (::sysctlbyname("machdep.cpu.brand_string", buf, &len, nullptr, 0) == 0 && len > 0) {
+        return std::string(parse::trim_ascii(std::string_view(buf, strnlen(buf, sizeof(buf)))));
+    }
+    return {};
+#else
+    return {};
+#endif
+}
+
+CpuTicks cpu_ticks() noexcept {
+#if defined(__linux__)
+    try {
+        std::ifstream in("/proc/stat");
+        if (!in) return {};
+        std::string line;
+        if (!std::getline(in, line)) return {};
+        std::istringstream iss(line);
+        std::string tag;
+        iss >> tag;
+        if (tag != "cpu") return {};
+        uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+        if (!(iss >> user >> nice >> sys >> idle)) return {};
+        iss >> iowait >> irq >> softirq >> steal;
+        const uint64_t idle_all = idle + iowait;
+        const uint64_t total = user + nice + sys + idle_all + irq + softirq + steal;
+        return CpuTicks{total, idle_all, total > 0};
+    } catch (...) {
+        return {};
+    }
+#elif defined(_WIN32)
+    auto to_u64 = [](const FILETIME& ft) noexcept {
+        return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+    };
+    FILETIME ft_idle{}, ft_kernel{}, ft_user{};
+    if (!GetSystemTimes(&ft_idle, &ft_kernel, &ft_user)) return {};
+    const uint64_t idle = to_u64(ft_idle);
+    const uint64_t total = to_u64(ft_kernel) + to_u64(ft_user);
+    return CpuTicks{total, idle, total > 0};
+#else
+    return {};
+#endif
+}
 
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept {
     if (bytes == 0) return false;

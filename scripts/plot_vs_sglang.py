@@ -3,12 +3,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
-import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _plot_style import (
+    C_GRAY as C_SGLANG,
+    C_LIGHT_BLUE as C_3090,
+    C_PRIMARY as C_4090,
+    apply_paper_style,
+    save_figure,
+    style_axes,
+)
 
 DEFAULT_DATA = {
     "inkling_2_mini": {
@@ -60,9 +70,6 @@ DEFAULT_DATA = {
     },
 }
 
-C_4090 = "#1f77b4"
-C_3090 = "#aec7e8"
-C_SGLANG = "#8c8c8c"
 
 
 def merge_dict(base: dict, override: dict) -> dict:
@@ -76,20 +83,7 @@ def merge_dict(base: dict, override: dict) -> dict:
 
 
 def render_chart(data: dict, out_path: Path, dpi: int) -> None:
-    mpl.rcParams.update(mpl.rcParamsDefault)
-    plt.rcParams.update({
-        "figure.facecolor": "#ffffff",
-        "axes.facecolor": "#ffffff",
-        "savefig.facecolor": "#ffffff",
-        "font.family": "sans-serif",
-        "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
-        "font.size": 9.5,
-        "axes.edgecolor": "#444444",
-        "axes.linewidth": 0.8,
-        "xtick.color": "#222222",
-        "ytick.color": "#222222",
-        "text.color": "#111111",
-    })
+    apply_paper_style()
 
     fig, (ax1, ax2) = plt.subplots(
         1, 2,
@@ -143,10 +137,7 @@ def render_chart(data: dict, out_path: Path, dpi: int) -> None:
     ax1.set_xlim(x_arr[0] - 0.7, x_arr[-1] + 0.7)
     ax1.set_ylim(0, p1_ylim)
     ax1.set_ylabel("Decode throughput (tok/s, cc=1)", fontsize=9.5)
-    ax1.yaxis.grid(True, linestyle="-", linewidth=0.6, color="#cccccc", alpha=0.55, zorder=1)
-    ax1.set_axisbelow(True)
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
+    style_axes(ax1, grid_color="#cccccc", grid_linewidth=0.6, grid_alpha=0.55, grid_zorder=1)
 
     for g_name, gx in group_centers:
         ax1.text(gx, p1_ylim * 0.951, g_name, ha="center", va="top",
@@ -205,10 +196,7 @@ def render_chart(data: dict, out_path: Path, dpi: int) -> None:
     ax2.set_xlim(x2[0] - 0.65, x2[-1] + 0.65)
     ax2.set_ylim(0, p2_ylim)
     ax2.set_ylabel("Decode throughput (tok/s, cc=1)", fontsize=9.5)
-    ax2.yaxis.grid(True, linestyle="-", linewidth=0.6, color="#cccccc", alpha=0.55, zorder=1)
-    ax2.set_axisbelow(True)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
+    style_axes(ax2, grid_color="#cccccc", grid_linewidth=0.6, grid_alpha=0.55, grid_zorder=1)
 
     ax2.text(
         0.02, 0.97, p2["sglang_note"], transform=ax2.transAxes,
@@ -235,9 +223,7 @@ def render_chart(data: dict, out_path: Path, dpi: int) -> None:
     )
     plt.subplots_adjust(left=0.052, right=0.985, top=0.86, bottom=0.255, wspace=0.21)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.savefig(out_path, dpi=dpi)
-    plt.close(fig)
+    save_figure(fig, out_path, dpi)
 
 
 def main() -> None:

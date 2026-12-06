@@ -96,15 +96,6 @@ class Event {
         if (event_ != nullptr) (void)cudaEventSynchronize(event_);
     }
 
-    bool query() const {
-        if (event_ == nullptr) throw std::logic_error("cuda::Event::query: empty event");
-        const cudaError_t status = cudaEventQuery(event_);
-        if (status == cudaSuccess) return true;
-        if (status == cudaErrorNotReady) return false;
-        CUDA_CHECK(status);
-        return false;
-    }
-
     cudaEvent_t get() const noexcept { return event_; }
     explicit operator bool() const noexcept { return event_ != nullptr; }
 

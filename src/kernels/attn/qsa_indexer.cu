@@ -105,18 +105,11 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
 
         const int half_rot = rotary_dim >> 1;
         const float block_pos = static_cast<float>(b * compress_ratio);
-        // Cody-Waite 2*pi reduction before __sincosf avoids libm local-memory stack spills.
-        constexpr float k_inv_two_pi = 0.15915494309189533577f;
-        constexpr float k_two_pi_hi = 6.28318500518798828125f;
-        constexpr float k_two_pi_lo = 3.019915982909033e-7f;
         for (int pair = lane; pair < half_rot; pair += 32) {
             const float inv_freq = __expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-            const float angle = block_pos * inv_freq;
-            const float turns = rintf(angle * k_inv_two_pi);
-            const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
             float s = 0.0f;
             float c = 0.0f;
-            __sincosf(rem, &s, &c);
+            sincos_cody_waite(block_pos * inv_freq, s, c);
             const float x0 = s_vec[warp][pair];
             const float x1 = s_vec[warp][pair + half_rot];
             s_vec[warp][pair] = fmaf(x0, c, -x1 * s);

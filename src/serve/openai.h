@@ -62,6 +62,5 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
 Json stats_json(const LiveStats& stats, const SchedulerStats& queue);
 
 std::string dump(const Json& value);
-bool truthy(const Json& value);
 
 }  // namespace seppia::serve

@@ -855,11 +855,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaDenseSmem<Tag::k_is_seal>::k_bytes);
         if constexpr (k_smem > 49152) {
-            static const bool attr_ok = [] {
-                configure_max_smem(gqa_prefill_dense_tc_kernel<Tag, RotateQOut>, k_smem);
-                return true;
-            }();
-            (void)attr_ok;
+            set_dynamic_smem_once<gqa_prefill_dense_tc_kernel<Tag, RotateQOut>>(k_smem, true);
         }
         const int rows = dense_tokens * gqa;
         const dim3 grid(static_cast<unsigned>((rows + k_pf_br - 1) / k_pf_br),
@@ -875,11 +871,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     if (sparse_tokens > 0) {
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaSparseSmem<Tag::k_is_seal>::k_bytes);
-        static const bool attr_ok = [] {
-            configure_max_smem(gqa_prefill_sparse_tc_kernel<Tag, RotateQOut>, k_smem);
-            return true;
-        }();
-        (void)attr_ok;
+        set_dynamic_smem_once<gqa_prefill_sparse_tc_kernel<Tag, RotateQOut>>(k_smem, true);
         const int q_groups = (gqa + 7) / 8;
         const dim3 grid(static_cast<unsigned>(sparse_tokens),
                         static_cast<unsigned>(args.shape.kv_heads),
@@ -981,25 +973,18 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     }
 }
 
-void* seal_unpack_scratch(std::size_t need_bytes) {
+void* seal_unpack_scratch(std::size_t need_bytes, cudaStream_t stream) {
     static std::mutex mu;
-    static std::array<cuda::DeviceBuffer, 16> bufs;
-    static std::array<std::atomic<void*>, 16> ptrs{};
-    static std::array<std::atomic<std::size_t>, 16> caps{};
+    static std::array<cuda::DeviceBuffer, k_max_cuda_devices> bufs;
 
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     if (dev < 0 || dev >= static_cast<int>(bufs.size())) return nullptr;
     const auto d = static_cast<std::size_t>(dev);
 
-    void* ptr = ptrs[d].load(std::memory_order_acquire);
-    const std::size_t cap = caps[d].load(std::memory_order_acquire);
-    if (ptr != nullptr && cap >= need_bytes) return ptr;
-
     std::lock_guard<std::mutex> lock(mu);
-    ptr = ptrs[d].load(std::memory_order_relaxed);
-    const std::size_t cur_cap = caps[d].load(std::memory_order_relaxed);
-    if (ptr != nullptr && cur_cap >= need_bytes) return ptr;
+    const std::size_t cur_cap = bufs[d].bytes();
+    if (bufs[d] && cur_cap >= need_bytes) return bufs[d].data();
 
     std::size_t free_b = 0;
     std::size_t total_b = 0;
@@ -1018,11 +1003,12 @@ void* seal_unpack_scratch(std::size_t need_bytes) {
         }
     } restore{prev_mode, swapped};
 
+    if (bufs[d]) {
+        cuda::sync_setup(stream);
+        bufs[d].reset();
+    }
     bufs[d] = cuda::DeviceBuffer(alloc_b);
-    ptr = bufs[d].data();
-    caps[d].store(alloc_b, std::memory_order_release);
-    ptrs[d].store(ptr, std::memory_order_release);
-    return ptr;
+    return bufs[d].data();
 }
 
 template <class Tag>
@@ -1196,11 +1182,7 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
     auto* const d_v_bf16 = d_k_bf16 + half_elems;
 
     constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSparseSmem<true>::k_bytes);
-    static const bool attr_ok = [] {
-        configure_max_smem(gqa_prefill_sparse_tc_kernel<Tag, true>, k_smem);
-        return true;
-    }();
-    (void)attr_ok;
+    set_dynamic_smem_once<gqa_prefill_sparse_tc_kernel<Tag, true>>(k_smem, true);
 
     const int boundary = kv::seal_boundary(kv_len);
     const int gqa = args.shape.gqa();
@@ -1283,6 +1265,11 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
     }
     const int kv_len = args.kv_len > 0 ? args.kv_len : (args.pos0 + args.tokens);
     SEPPIA_CHECK(kv_len >= args.pos0 + args.tokens, "gqa_prefill: kv_len < pos0 + tokens");
+    if (kv::is_sealed(args.format) && kv_len > k_seal_sink + k_seal_ring) {
+        SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr &&
+                         args.aux_cache != nullptr,
+                     "gqa_prefill: null seal cache");
+    }
 
     const int gate_hs = args.gate_head_stride > 0 ? args.gate_head_stride : args.shape.head_dim;
     const int gate_rs =
@@ -1299,7 +1286,7 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
             if (args.scratch != nullptr && args.scratch_bytes >= need_bytes) {
                 scratch_ptr = args.scratch;
             } else {
-                scratch_ptr = seal_unpack_scratch(need_bytes);
+                scratch_ptr = seal_unpack_scratch(need_bytes, s);
             }
         }
         if (scratch_ptr != nullptr) {
@@ -1321,7 +1308,7 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
                     sp_bytes = args.scratch_bytes;
                     break;
                 }
-                if ((sp_scratch = seal_unpack_scratch(cap)) != nullptr) {
+                if ((sp_scratch = seal_unpack_scratch(cap, s)) != nullptr) {
                     sp_bytes = cap;
                     break;
                 }

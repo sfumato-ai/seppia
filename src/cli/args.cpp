@@ -19,10 +19,8 @@ namespace {
 
 std::string upper_metavar(std::string_view name) {
     if (name.starts_with("--")) name.remove_prefix(2);
-    std::string out(name);
-    for (char& ch : out) {
-        ch = ch == '-' ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
+    std::string out = parse::ascii_upper(name);
+    std::replace(out.begin(), out.end(), '-', '_');
     return out;
 }
 
@@ -146,8 +144,8 @@ void ArgParser::alias(std::string alias, std::string name, std::optional<std::st
     aliases_.push_back(Alias{std::move(alias), std::move(name), std::move(value)});
 }
 
-void ArgParser::exclusive(std::vector<std::string> names, bool required) {
-    groups_.push_back(Group{std::move(names), required});
+void ArgParser::exclusive(std::vector<std::string> names) {
+    groups_.push_back(Group{std::move(names)});
 }
 
 const ArgParser::Arg* ArgParser::lookup(std::string_view name) const noexcept {
@@ -334,19 +332,6 @@ void ArgParser::finish(const std::vector<std::string>& unrecognized) const {
     }
     if (!missing.empty()) throw ArgError("the following arguments are required: " + missing);
 
-    for (const Group& g : groups_) {
-        if (!g.required) continue;
-        const bool any_given = std::any_of(g.names.begin(), g.names.end(),
-                                           [&](const std::string& n) { return given(n); });
-        if (!any_given) {
-            std::string list;
-            for (const std::string& n : g.names) {
-                if (!list.empty()) list += ' ';
-                list += n;
-            }
-            throw ArgError("one of the arguments " + list + " is required");
-        }
-    }
     if (unrecognized.empty()) return;
     std::string list;
     std::string hint;
@@ -452,7 +437,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               "speculative drafter (auto: profile default + DFlash2 discovery)", &f.drafter,
               std::move(drafters));
     ap.flag("--spec", "shorthand for --drafter dspark", &f.spec);
-    ap.exclusive({"--drafter", "--spec"}, false);
+    ap.exclusive({"--drafter", "--spec"});
     ap.option("--drafter-path", "PATH", "drafter weights (default: <MODEL>/dflash2 or <MODEL>-DFlash2)",
               &f.drafter_path);
     ap.option("--suffix-corpus", "PATH", "Tier-2 suffix corpus from 'seppia suffix-build' (.bin)",
@@ -515,13 +500,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
         opt.preset = parse::named("--profile", f.profile, gpu::k_preset_names);
     }
     for (const std::string& raw : f.quant) {
-        std::size_t pos = 0;
-        while (pos <= raw.size()) {
-            const std::size_t comma = raw.find(',', pos);
-            const std::string_view item =
-                comma == std::string::npos
-                    ? std::string_view(raw).substr(pos)
-                    : std::string_view(raw).substr(pos, comma - pos);
+        for (const std::string_view item : parse::split(raw, ',')) {
             const std::string_view part = parse::trim_ascii(item);
             if (part.empty()) parse::fail("--quant", raw, "empty entry in quantization spec");
             const std::size_t eq = part.find('=');
@@ -541,8 +520,6 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
             } else {
                 parse::fail("--quant", raw, "unknown component '" + comp + "' (expected dense, draft, kv, vision)");
             }
-            if (comma == std::string::npos) break;
-            pos = comma + 1;
         }
     }
     if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);

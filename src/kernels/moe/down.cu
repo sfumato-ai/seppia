@@ -707,27 +707,24 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                 CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_kernel<kI>, dim3(qgrid), dim3(128), 0,
                                       stream, enable_pdl, act_bf16, nslots, q8_qs, q8_ds));
                 dispatch_bool(use_tree, [&](auto tree_c) {
-                    auto fn = moe_down_q4k_s8_sb_db_kernel<kH, kI, kExperts,
-                                                           std::decay_t<decltype(tree_c)>::value,
-                                                           kE>;
-                    static const cudaError_t carve = cudaFuncSetAttribute(
-                        fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                    CUDA_CHECK(carve);
-                    CUDA_CHECK(pdl_launch(fn, dim3(kH / 16), dim3(128), 0, stream, enable_pdl,
+                    constexpr auto k_fn =
+                        moe_down_q4k_s8_sb_db_kernel<kH, kI, kExperts,
+                                                     std::decay_t<decltype(tree_c)>::value, kE>;
+                    set_smem_carveout_once<k_fn>(100);
+                    CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(128), 0, stream, enable_pdl,
                                           q8_qs, q8_ds, idx, wts, w, m, conv_w, conv_state, out_f32,
                                           conv_hist_f32, active_tree_mask));
                 });
                 return;
             }
             dispatch_bool(use_tree, [&](auto tree_c) {
-                auto fn = moe_down_q4k_bf16_mma_kernel<kH, kI, kExperts,
-                                                       std::decay_t<decltype(tree_c)>::value, kE>;
-                static const cudaError_t carve =
-                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(carve);
-                CUDA_CHECK(pdl_launch(fn, dim3(kH / 16), dim3(256), 0, stream, enable_pdl, act_bf16,
-                                      idx, wts, w, m, conv_w, conv_state, out_f32, conv_hist_f32,
-                                      active_tree_mask));
+                constexpr auto k_fn =
+                    moe_down_q4k_bf16_mma_kernel<kH, kI, kExperts,
+                                                 std::decay_t<decltype(tree_c)>::value, kE>;
+                set_smem_carveout_once<k_fn>(100);
+                CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(256), 0, stream, enable_pdl,
+                                      act_bf16, idx, wts, w, m, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, active_tree_mask));
             });
         }
     } else if (kF == weights::ExpertFormat::q4_k && facts.cc() >= 89) {
@@ -872,19 +869,12 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream, const Shape& shape) {
-    switch (shape.tile_spec()) {
-        case TileSpec::h2304_i1152_e128:
-            down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                       conv_hist_f32, nullptr, ws, facts, paths, stream);
-            return;
-        case TileSpec::h2048_i512_e256:
-            down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, nullptr, ws, facts, paths, stream);
-            return;
-        case TileSpec::unsupported:
-            SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
-            return;
-    }
+    dispatch_tile_spec(shape, "moe::down: unsupported MoE shape", [&](auto dims) {
+        using D = decltype(dims);
+        down_impl<D::k_h, D::k_i, D::k_experts>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
+                                                out_f32, conv_hist_f32, nullptr, ws, facts, paths,
+                                                stream);
+    });
 }
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
@@ -892,19 +882,12 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
                const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
                Stream stream, const Shape& shape) {
-    switch (shape.tile_spec()) {
-        case TileSpec::h2304_i1152_e128:
-            down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                       conv_hist_f32, tree_mask, ws, facts, paths, stream);
-            return;
-        case TileSpec::h2048_i512_e256:
-            down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, tree_mask, ws, facts, paths, stream);
-            return;
-        case TileSpec::unsupported:
-            SEPPIA_CHECK(false, "moe::down_tree: unsupported MoE shape");
-            return;
-    }
+    dispatch_tile_spec(shape, "moe::down_tree: unsupported MoE shape", [&](auto dims) {
+        using D = decltype(dims);
+        down_impl<D::k_h, D::k_i, D::k_experts>(act_bf16, m, idx, wts, expert, conv_w, conv_state,
+                                                out_f32, conv_hist_f32, tree_mask, ws, facts, paths,
+                                                stream);
+    });
 }
 
 }  // namespace seppia::kernels::moe

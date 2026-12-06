@@ -8,8 +8,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -19,14 +17,6 @@ namespace {
 bool is_dflash2_arch_name(std::string_view arch) noexcept {
     return arch == "DFlash2DraftModel" || arch == "DFlash2BeamDraftModel" ||
            arch == "MiniMaxDFlash2DraftModel";
-}
-
-std::string read_text_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    SEPPIA_CHECK(in.good(), "dflash2: failed to open " + path.string());
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
 }
 
 template <class T>
@@ -120,7 +110,7 @@ Config parse_config_json(std::string_view json_text) {
     } else if (mode == "before_correction") {
         cfg.softcap_mode = SoftcapMode::before_correction;
     } else {
-        throw std::invalid_argument("dflash2: unknown selector_softcap_mode  + mode + ");
+        throw std::invalid_argument("dflash2: unknown selector_softcap_mode: " + mode);
     }
     if (dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array()) {
         cfg.target_layer_ids = dc["target_layer_ids"].get<std::vector<int>>();
@@ -130,7 +120,7 @@ Config parse_config_json(std::string_view json_text) {
 }
 
 Config load_config(const std::filesystem::path& checkpoint_dir) {
-    return parse_config_json(read_text_file(checkpoint_dir / "config.json"));
+    return parse_config_json(os::read_text(checkpoint_dir / "config.json"));
 }
 
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path) {
@@ -149,7 +139,7 @@ bool is_dflash2_checkpoint(const std::filesystem::path& path) {
     const auto dir = resolve_checkpoint_dir(path);
     if (!dir.has_value()) return false;
     try {
-        const nlohmann::json j = nlohmann::json::parse(read_text_file(*dir / "config.json"));
+        const nlohmann::json j = nlohmann::json::parse(os::read_text(*dir / "config.json"));
         if (j.contains("architectures") && j["architectures"].is_array()) {
             for (const auto& a : j["architectures"]) {
                 if (a.is_string() && is_dflash2_arch_name(a.get<std::string>())) return true;

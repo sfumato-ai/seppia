@@ -8,6 +8,7 @@
 #include "core/host/log.h"
 #include "models/inkling2/name_map.h"
 #include "models/common/host_stage.h"
+#include "models/common/weight_helpers.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/qcache.h"
 
@@ -36,38 +37,6 @@ using seppia::model::resolve_nvfp4_factors;
 using seppia::model::reorder_nvfp4_gate_up_experts;
 using seppia::model::reorder_nvfp4_down_experts;
 namespace {
-
-std::optional<weights::DenseFormat> storage_to_dense_format(weights::Storage s) noexcept {
-    switch (s) {
-        case weights::Storage::bf16: return weights::DenseFormat::bf16;
-        case weights::Storage::q4_0: return weights::DenseFormat::q4_0;
-        case weights::Storage::q5_0: return weights::DenseFormat::q5_0;
-        case weights::Storage::q8_0: return weights::DenseFormat::q8_0;
-        case weights::Storage::q4_k: return weights::DenseFormat::q4_k;
-        case weights::Storage::q5_k: return weights::DenseFormat::q5_k;
-        case weights::Storage::q6_k: return weights::DenseFormat::q6_k;
-        case weights::Storage::iq4_nl: return weights::DenseFormat::iq4_nl;
-        case weights::Storage::iq4_xs: return weights::DenseFormat::iq4_xs;
-        case weights::Storage::mxfp4: return weights::DenseFormat::mxfp4;
-        default: return std::nullopt;
-    }
-}
-
-std::optional<weights::ExpertFormat> storage_to_expert_format(weights::Storage s) noexcept {
-    switch (s) {
-        case weights::Storage::bf16: return weights::ExpertFormat::bf16;
-        case weights::Storage::q4_0: return weights::ExpertFormat::q4_0;
-        case weights::Storage::q5_0: return weights::ExpertFormat::q5_0;
-        case weights::Storage::q8_0: return weights::ExpertFormat::q8_0;
-        case weights::Storage::q4_k: return weights::ExpertFormat::q4_k;
-        case weights::Storage::q5_k: return weights::ExpertFormat::q5_k;
-        case weights::Storage::q6_k: return weights::ExpertFormat::q6_k;
-        case weights::Storage::iq4_nl: return weights::ExpertFormat::iq4_nl;
-        case weights::Storage::iq4_xs: return weights::ExpertFormat::iq4_xs;
-        case weights::Storage::mxfp4: return weights::ExpertFormat::mxfp4;
-        default: return std::nullopt;
-    }
-}
 
 bool is_float_storage(weights::Storage s) noexcept {
     return s == weights::Storage::bf16 || s == weights::Storage::f16 || s == weights::Storage::f32;
@@ -351,7 +320,7 @@ class Loader {
 
         const checkpoint::TensorInfo& t = require_role(role, layer);
         if (!is_float_storage(t.storage)) {
-            const auto fmt = storage_to_dense_format(t.storage);
+            const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported dense storage format");
             const auto need_row = weights::storage_bytes(t.storage, static_cast<std::size_t>(cols), 1);
             SEPPIA_CHECK(need_row.has_value(), "weights: cols incompatible with block format");
@@ -446,7 +415,7 @@ class Loader {
         }
 
         if (all_same_quant && !is_float_storage(first_st)) {
-            const auto fmt = storage_to_dense_format(first_st);
+            const auto fmt = model::storage_to_dense(first_st);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported wproj segment format");
             const auto row_b = weights::storage_bytes(first_st, k_hidden, 1);
             SEPPIA_CHECK(row_b.has_value(), "weights: invalid wproj row bytes");
@@ -579,7 +548,7 @@ class Loader {
                 out_fmt = weights::ExpertFormat::bf16;
                 return;
             }
-            const auto fmt = storage_to_expert_format(t.storage);
+            const auto fmt = model::storage_to_expert(t.storage);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported gguf expert format");
             out_w = raw_upload(t);
             out_fmt = *fmt;
@@ -836,7 +805,7 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
         const bool direct_copy = !is_float_storage(emb.storage) || emb.storage == weights::Storage::bf16;
         const weights::DenseFormat fmt =
             is_float_storage(emb.storage) ? weights::DenseFormat::bf16 : [&] {
-                const auto f = storage_to_dense_format(emb.storage);
+                const auto f = model::storage_to_dense(emb.storage);
                 SEPPIA_CHECK(f.has_value(), "weights: unsupported host embed format");
                 return *f;
             }();

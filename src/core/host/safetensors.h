@@ -1,32 +1,23 @@
 #pragma once
 
 #include "core/host/os.h"
+#include "core/host/string_map.h"
 #include "seppia/weights.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace seppia::safetensors {
 
-struct StringHash {
-    using is_transparent = void;
-
-    std::size_t operator()(std::string_view s) const noexcept {
-        return std::hash<std::string_view>{}(s);
-    }
-};
-
-template <class V>
-using StringMap = std::unordered_map<std::string, V, StringHash, std::equal_to<>>;
+using seppia::StringHash;
+using seppia::StringMap;
 
 std::optional<weights::Storage> parse_dtype(std::string_view dtype_name) noexcept;
 std::string_view dtype_name_of(weights::Storage storage);
@@ -67,9 +58,6 @@ class File {
     void read_bytes(std::string_view name, void* dst, std::size_t dst_bytes) const;
     std::vector<std::byte> read_bytes(std::string_view name) const;
     std::vector<float> read_f32(std::string_view name) const;
-
-    void advise_sequential() const noexcept { mapped_.advise_sequential(); }
-    void advise_dontneed(const std::byte* ptr = nullptr, std::size_t bytes = 0) const noexcept;
 
   private:
     os::MappedFile mapped_;

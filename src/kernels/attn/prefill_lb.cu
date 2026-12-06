@@ -39,12 +39,6 @@ __device__ __forceinline__ constexpr int swiz_chunk(int c, int data_chunks, int 
     return c < data_chunks ? ((c % lane_chunks) * 32 + (c / lane_chunks)) : c;
 }
 
-__device__ __forceinline__ void mma_u4_f16(float (&c)[4], const uint4& a, uint32_t b0,
-                                           uint32_t b1) {
-    const uint32_t r[4] = {a.x, a.y, a.z, a.w};
-    mma_m16n8k16_f16(c, r, b0, b1);
-}
-
 template <class Codec, bool FusedRel, int Nt>
 __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
     using L = PfLbSmem<Codec, FusedRel, Nt>;
@@ -405,11 +399,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
 template <class Codec, bool FusedRel, int Nt>
 void launch_prefill_lb(const Prefill& args, cudaStream_t stream) {
     using L = PfLbSmem<Codec, FusedRel, Nt>;
-    static const bool attr_ok = [] {
-        configure_max_smem(lb_prefill_kernel<Codec, FusedRel, Nt>, L::k_bytes);
-        return true;
-    }();
-    (void)attr_ok;
+    set_dynamic_smem_once<lb_prefill_kernel<Codec, FusedRel, Nt>>(L::k_bytes, true);
     const dim3 grid(static_cast<unsigned>((k_gqa * args.tokens + L::k_pf_rows - 1) / L::k_pf_rows),
                     static_cast<unsigned>(k_hkv));
     lb_prefill_kernel<Codec, FusedRel, Nt><<<grid, L::k_pf_nt, L::k_bytes, stream>>>(args);

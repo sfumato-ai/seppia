@@ -8,10 +8,12 @@
 #include "core/host/log.h"
 #include "core/host/math.h"
 #include "core/host/os.h"
+#include "core/host/perf.h"
 #include "core/host/safetensors.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
+#include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -46,7 +48,6 @@ struct DraftView {
     nn::Embedding embed{};
     nn::LmHead lm_head{};
     nn::RmsNorm<__nv_bfloat16> final_norm{};
-    nn::RoPE rope{};
     nn::Linear selector_proj{};
     weights::Dense pred_codebook{};
     weights::Dense succ_codebook{};
@@ -60,7 +61,6 @@ struct CommitView {
     int ring_slots = 0;
     nn::Linear fc{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
-    nn::RoPE rope{};
     std::span<const LayerWeights> layers;
 };
 
@@ -86,6 +86,8 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
     }
     if (seppia::kernels::dense::supports_gemv(lin.w, x.rows) && !lin.has_bias()) {
         if (!c.is_measuring()) {
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_forward: missing gpu facts/paths");
             seppia::kernels::dense::gemv_bf16(x.data, x.rows, lin.in_features(), lin.w, y.data,
                                               *lin.facts, *lin.paths, c.stream);
         }
@@ -385,9 +387,9 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                    : 0.0f;
         kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
                                v.succ_codebook, &v.params->block_ids[0], 0, &v.params->temperature,
-                               0.0f, &v.params->seed, 0, num_pred, top_k, rank, post_cap,
-                               v.params->draft_tokens, &v.params->draft_count,
-                               v.params->draft_confidences, v.min_confidence, c.stream);
+                               0.0f, num_pred, top_k, rank, post_cap, v.params->draft_tokens,
+                               &v.params->draft_count, v.params->draft_confidences,
+                               v.min_confidence, c.stream);
     }
 }
 
@@ -563,56 +565,29 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
         "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-dir>");
 }
 
-class HybridDFlash2 final : public draft::Drafter {
+class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
   public:
     HybridDFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                   const std::filesystem::path& model_path,
                   const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
-        : dflash2_(settings, facts, use_cuda_graphs, model_path, shared_weights, max_ctx_tokens,
-                   stream),
-          suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap)) {
-        if (settings.suffix_corpus_path.has_value()) {
-            suffix_.load_corpus(*settings.suffix_corpus_path);
-        }
-        uint64_t fp = math::fnv1a64("seppia.draft.hybrid_dflash2.v1");
-        fp = math::hash_combine(fp, dflash2_.fingerprint_hash());
-        fp = math::hash_combine(fp, suffix_.corpus_fingerprint());
-        fingerprint_hash_ = fp;
+        : SuffixHybridMixin("seppia.draft.hybrid_dflash2.v1", settings, max_ctx_tokens,
+                            draft::k_suffix_placeholder_sentinel, settings, facts, use_cuda_graphs,
+                            model_path, shared_weights, max_ctx_tokens, stream) {
+        placeholder_id_ = inner_.config().mask_token_id;
     }
 
-    draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
-    bool has_taps() const noexcept override { return true; }
-    std::span<const int> requested_tap_layers() const noexcept override {
-        return dflash2_.requested_tap_layers();
-    }
-    int max_tokens() const noexcept override { return dflash2_.max_tokens(); }
-    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
-    draft::Proposal proposal_buffers() const noexcept override {
-        return dflash2_.proposal_buffers();
-    }
-
-    void reset(Stream stream) override {
-        dflash2_.reset(stream);
-        suffix_.reset();
-    }
-
-    void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                     int start_token_pos, Stream stream) override {
-        if (!tokens.empty()) suffix_.append(start_token_pos, tokens);
-        dflash2_.note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
-    }
 
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
-        const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token)};
+        const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
         suffix_.append(token_pos, anchor_arr);
         if (auto match = strong_suffix_match(temperature)) {
-            return dflash2_.override_proposal(
+            return inner_.override_proposal(
                 std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
                 stream);
         }
-        return dflash2_.propose(anchor_token, token_pos, temperature, seed, stream);
+        return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
     }
 
     draft::Proposal advance(std::span<const int32_t> verified_tokens,
@@ -625,63 +600,14 @@ class HybridDFlash2 final : public draft::Drafter {
         if (auto match = strong_suffix_match(temperature)) {
             const int commit_rows = static_cast<int>(verified_tokens.size());
             const int commit_start = first_verified_pos - 1;
-            dflash2_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
-            return dflash2_.override_proposal(
+            inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+            return inner_.override_proposal(
                 std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
                 stream);
         }
-        return dflash2_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
-                                first_verified_pos, temperature, seed, stream);
+        return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                              first_verified_pos, temperature, seed, stream);
     }
-
-    void finish_round(std::span<const int32_t> accepted_tokens,
-                      const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
-                      int first_accepted_pos, Stream stream) override {
-        if (!accepted_tokens.empty()) suffix_.append(first_accepted_pos, accepted_tokens);
-        dflash2_.finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
-                              first_accepted_pos, stream);
-    }
-
-    void save_checkpoint(Stream stream) override {
-        dflash2_.save_checkpoint(stream);
-        suffix_.save_checkpoint();
-    }
-
-    void restore_checkpoint(Stream stream) override {
-        dflash2_.restore_checkpoint(stream);
-        suffix_.restore_checkpoint();
-    }
-
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override {
-        return dflash2_.checkpoint_read_spans();
-    }
-
-    std::vector<DeviceSpan> checkpoint_write_spans() override {
-        return dflash2_.checkpoint_write_spans();
-    }
-
-    std::span<const int32_t> context_tokens() const noexcept override {
-        return dflash2_.context_tokens();
-    }
-
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
-        dflash2_.adopt_checkpoint(ctx_tokens, stream);
-        suffix_.reset();
-        suffix_.save_checkpoint();
-    }
-
-  private:
-    std::optional<draft::SuffixMatch> strong_suffix_match(float temperature) const noexcept {
-        if (temperature > 0.0f) return std::nullopt;
-        const draft::SuffixMatch m = suffix_.lookup(dflash2_.max_tokens());
-        const bool strong = m.from_corpus ? (m.match_len >= 8) : (m.match_len >= 7);
-        if (m.count <= 0 || !strong) return std::nullopt;
-        return m;
-    }
-
-    DFlash2 dflash2_;
-    draft::SuffixIndex suffix_;
-    uint64_t fingerprint_hash_ = 0;
 };
 
 }
@@ -725,8 +651,6 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
                                   unembed_format};
     dv.lm_head.blas_workspace_bytes = k_blas_ws_bytes;
     dv.final_norm = {nullptr, cfg.rms_norm_eps};
-    dv.rope.params.theta = cfg.rope_theta;
-    dv.rope.params.head_dim = cfg.head_dim;
     dv.selector_proj = make_linear_desc(cfg.selector_rank, hidden, weight_format, nullptr, nullptr);
     dv.layers = layers;
 
@@ -753,8 +677,6 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
     cv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
     cv.fc = make_linear_desc(hidden, cfg.num_taps() * hidden, weight_format, nullptr, nullptr);
     cv.hidden_norm = {nullptr, cfg.rms_norm_eps};
-    cv.rope.params.theta = cfg.rope_theta;
-    cv.rope.params.head_dim = cfg.head_dim;
     cv.layers = layers;
 
     nn::Ctx c = nn::Ctx::measure();
@@ -802,8 +724,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     shared_ = shared_weights;
 
-    rope_.params.theta = cfg_.rope_theta;
-    rope_.params.head_dim = cfg_.head_dim;
 
     const std::size_t draft_ws =
         measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed.rows,
@@ -1062,6 +982,9 @@ void DFlash2::init_shortlist(Stream stream) {
     const std::size_t hot_pin_bytes =
         static_cast<std::size_t>(pruned_tiers) * k_shortlist_hot_slots * sizeof(int32_t);
     auto pinned = cuda::try_pin(hot_pin_bytes);
+    if (!pinned) {
+        perf::state().note("unpinned_host", "dflash2: shortlist hot buffer fell back to pageable");
+    }
     shortlist_hot_pinned_ =
         pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hot_pin_bytes);
     hot_mask_.assign(static_cast<std::size_t>(valid_vocab_), 0u);
@@ -1086,6 +1009,7 @@ void DFlash2::init_shortlist(Stream stream) {
     }
     CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), map_elems * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
+    cuda::sync_setup(stream);
 }
 
 void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
@@ -1093,7 +1017,7 @@ void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
     const int special_cut = (valid_vocab_ > 512) ? (valid_vocab_ - 512) : valid_vocab_;
     const int pruned_tiers = num_tiers_ - 1;
     for (int32_t raw_id : tokens) {
-        const int32_t id = draft::sanitize_token_id(raw_id);
+        const int32_t id = draft::sanitize_token_id(raw_id, cfg_.mask_token_id);
         if (id < 0 || id >= valid_vocab_) continue;
         const bool is_special = (id >= special_cut);
         const int slot_bit_pos = win_pos_;
@@ -1167,9 +1091,8 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.max_tokens = max_tokens_;
     dv.min_confidence = min_confidence_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
-    dv.lm_head = {shared_.unembed, &facts_, &paths_, {}, k_blas_ws_bytes};
+    dv.lm_head = {shared_.unembed, &facts_, &paths_, k_blas_ws_bytes};
     dv.final_norm = final_norm_;
-    dv.rope = rope_;
     dv.selector_proj = selector_proj_;
     dv.pred_codebook = pred_codebook_;
     dv.succ_codebook = succ_codebook_;
@@ -1186,7 +1109,6 @@ void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, i
     cv.ring_slots = ring_slots_;
     cv.fc = fc_;
     cv.hidden_norm = hidden_norm_;
-    cv.rope = rope_;
     cv.layers = layers_;
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos);
 }
@@ -1199,7 +1121,7 @@ void DFlash2::ensure_graph(Stream stream) {
                                     sizeof(__nv_bfloat16);
     CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0, stage_bytes, stream));
     kernels::set_advance_params(params_dev_, 0, nullptr, cfg_.mask_token_id, cfg_.block_size, 0, 0,
-                                0.0f, 0, stream);
+                                0.0f, stream);
     for (int r = 1; r <= cfg_.block_size; ++r) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit_chunk(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
@@ -1264,7 +1186,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
 }
 
 void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
-                           float temperature, uint64_t seed, Stream stream) {
+                           float temperature, Stream stream) {
     last_stream_ = stream;
     if (embed_on_host_) {
         SEPPIA_CHECK(anchor_dev == nullptr, "dflash2: host embedding requires host anchor token");
@@ -1277,7 +1199,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     }
     sync_active_shortlist(stream);
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
-                        static_cast<int64_t>(token_pos), temperature, seed, stream);
+                        static_cast<int64_t>(token_pos), temperature, stream);
     if (use_cuda_graphs_ && graph_ready_) {
         draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
     } else {
@@ -1306,13 +1228,14 @@ void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_
 
 draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temperature,
                                  uint64_t seed, Stream stream) {
-    const int32_t safe_anchor = draft::sanitize_token_id(anchor_token);
+    const int32_t safe_anchor = draft::sanitize_token_id(anchor_token, cfg_.mask_token_id);
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                  "dflash2::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "dflash2::propose: negative token_pos");
     const std::array<int32_t, 1> anchor_arr{safe_anchor};
     observe_tokens(anchor_arr);
-    launch_draft(safe_anchor, nullptr, token_pos, temperature, seed, stream);
+    (void)seed;
+    launch_draft(safe_anchor, nullptr, token_pos, temperature, stream);
     return proposal_buffers();
 }
 
@@ -1324,6 +1247,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     SEPPIA_CHECK(first_verified_pos >= 1, "dflash2::advance: first_verified_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "dflash2::advance: null verified taps");
 
+    (void)seed;
     observe_tokens(verified_tokens);
 
     const int commit_rows = static_cast<int>(verified_tokens.size());
@@ -1343,9 +1267,9 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             kernels::set_advance_params(params_dev_, 0, verified_tokens_dev + (commit_rows - 1),
                                         cfg_.mask_token_id, cfg_.block_size,
                                         static_cast<int64_t>(commit_start),
-                                        static_cast<int64_t>(next_pos), temperature, seed, stream);
+                                        static_cast<int64_t>(next_pos), temperature, stream);
         } else {
-            const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back());
+            const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
             SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                          "dflash2::advance: anchor out of range");
             if (embed_on_host_) {
@@ -1358,7 +1282,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             }
             kernels::set_advance_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
-                                        static_cast<int64_t>(next_pos), temperature, seed, stream);
+                                        static_cast<int64_t>(next_pos), temperature, stream);
         }
         sync_active_shortlist(stream);
         commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
@@ -1369,13 +1293,12 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
 
     commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
     if (verified_tokens_dev != nullptr && !embed_on_host_) {
-        launch_draft(0, verified_tokens_dev + (commit_rows - 1), next_pos, temperature, seed,
-                     stream);
+        launch_draft(0, verified_tokens_dev + (commit_rows - 1), next_pos, temperature, stream);
     } else {
-        const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back());
+        const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
         SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                      "dflash2::advance: anchor out of range");
-        launch_draft(safe_anchor, nullptr, next_pos, temperature, seed, stream);
+        launch_draft(safe_anchor, nullptr, next_pos, temperature, stream);
     }
     return proposal_buffers();
 }

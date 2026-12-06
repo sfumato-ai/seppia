@@ -25,12 +25,6 @@ using namespace seppia;
 using namespace seppia::dflash2;
 using namespace seppia::test::l0;
 
-std::vector<double> to_f64(const std::vector<float>& v) {
-    std::vector<double> out(v.size());
-    for (std::size_t i = 0; i < v.size(); ++i) out[i] = static_cast<double>(v[i]);
-    return out;
-}
-
 void test_grouped_conv(GpuContext& ctx) {
     Rng rng(101);
     const int tokens = 8;
@@ -384,7 +378,7 @@ void test_selector_walk(GpuContext& ctx) {
 
     dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(),
                            reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pred_bf16,
-                           succ_bf16, nullptr, anchor, nullptr, 0.0f, nullptr, 0, slots, top_k,
+                           succ_bf16, nullptr, anchor, nullptr, 0.0f, slots, top_k,
                            rank, 30.0f, out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f,
                            ctx.stream.get());
     ctx.sync();
@@ -409,7 +403,7 @@ void test_selector_walk(GpuContext& ctx) {
 
     dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(),
                            reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pred_bf16,
-                           succ_bf16, nullptr, anchor, nullptr, 0.7f, nullptr, 1337, slots, top_k,
+                           succ_bf16, nullptr, anchor, nullptr, 0.7f, slots, top_k,
                            rank, 30.0f, out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f,
                            ctx.stream.get());
     ctx.sync();
@@ -429,7 +423,7 @@ void test_selector_walk(GpuContext& ctx) {
 
     dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(),
                            reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pred_bf16,
-                           succ_bf16, nullptr, anchor, nullptr, 0.0f, nullptr, 0, slots, top_k,
+                           succ_bf16, nullptr, anchor, nullptr, 0.0f, slots, top_k,
                            rank, 30.0f, out_toks.get(), out_cnt.get(), out_conf.get(), 0.35f,
                            ctx.stream.get());
     ctx.sync();
@@ -458,7 +452,7 @@ void test_selector_walk(GpuContext& ctx) {
                                                 top_k, rank, 30.0, 0.0, 0);
     dflash2::kernels::selector_walk(cand_dev.get(), zero_unary_dev.get(),
                            reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pred_i8, succ_i8,
-                           nullptr, anchor, nullptr, 0.0f, nullptr, 0, slots, top_k, rank, 30.0f,
+                           nullptr, anchor, nullptr, 0.0f, slots, top_k, rank, 30.0f,
                            out_toks.get(), out_cnt.get(), nullptr, 0.0f, ctx.stream.get());
     ctx.sync();
     SEPPIA_TEST_CHECK(out_toks.download() == ref_sel_only.tokens);
@@ -477,7 +471,7 @@ void test_selector_walk(GpuContext& ctx) {
                            weights::DenseFormat::int4};
     dflash2::kernels::selector_walk(cand_dev.get(), unary_dev.get(),
                            reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pred_i4, succ_i4,
-                           nullptr, anchor, nullptr, 0.0f, nullptr, 0, slots, top_k, rank, 30.0f,
+                           nullptr, anchor, nullptr, 0.0f, slots, top_k, rank, 30.0f,
                            out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get());
     ctx.sync();
     SEPPIA_TEST_EQ(out_cnt.download()[0], slots);
@@ -695,11 +689,19 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
             reinterpret_cast<__nv_bfloat16*>(v_fused.get()), tokens, q_heads, kv_heads, head_dim,
             eps, theta, pos_dev.get(), 0, ctx.stream.get());
 
-        dflash2::kernels::split_qkv(
-            reinterpret_cast<const __nv_bfloat16*>(qkv_dev.get()),
-            reinterpret_cast<__nv_bfloat16*>(q_ref.get()),
-            reinterpret_cast<__nv_bfloat16*>(k_ref.get()),
-            reinterpret_cast<__nv_bfloat16*>(v_ref.get()), tokens, q_dim, kv_dim, ctx.stream.get());
+        {
+            const auto qkv_u16 = to_bf16(qkv_f);
+            std::vector<uint16_t> q_h(tokens * q_dim), k_h(tokens * kv_dim), v_h(tokens * kv_dim);
+            const int stride = q_dim + 2 * kv_dim;
+            for (int t = 0; t < tokens; ++t) {
+                std::memcpy(q_h.data() + t * q_dim, qkv_u16.data() + t * stride, q_dim * sizeof(uint16_t));
+                std::memcpy(k_h.data() + t * kv_dim, qkv_u16.data() + t * stride + q_dim, kv_dim * sizeof(uint16_t));
+                std::memcpy(v_h.data() + t * kv_dim, qkv_u16.data() + t * stride + q_dim + kv_dim, kv_dim * sizeof(uint16_t));
+            }
+            q_ref.upload(q_h);
+            k_ref.upload(k_h);
+            v_ref.upload(v_h);
+        }
         seppia::kernels::norm::rms_norm(reinterpret_cast<const __nv_bfloat16*>(q_ref.get()),
                                         reinterpret_cast<const __nv_bfloat16*>(qw_dev.get()),
                                         tokens * q_heads, head_dim, eps,
@@ -742,10 +744,16 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
             reinterpret_cast<__nv_bfloat16*>(vr_fused.get()), tokens, kv_heads, head_dim, eps,
             theta, pos_dev.get(), 0, ring_slots, ctx.stream.get());
         DeviceArray<uint16_t> k_tmp(tokens * kv_dim), v_tmp(tokens * kv_dim);
-        dflash2::kernels::split_kv(reinterpret_cast<const __nv_bfloat16*>(kv_dev.get()),
-                                   reinterpret_cast<__nv_bfloat16*>(k_tmp.get()),
-                                   reinterpret_cast<__nv_bfloat16*>(v_tmp.get()), tokens, kv_dim,
-                                   ctx.stream.get());
+        {
+            const auto kv_u16 = to_bf16(kv_f);
+            std::vector<uint16_t> k_h(tokens * kv_dim), v_h(tokens * kv_dim);
+            for (int t = 0; t < tokens; ++t) {
+                std::memcpy(k_h.data() + t * kv_dim, kv_u16.data() + t * 2 * kv_dim, kv_dim * sizeof(uint16_t));
+                std::memcpy(v_h.data() + t * kv_dim, kv_u16.data() + t * 2 * kv_dim + kv_dim, kv_dim * sizeof(uint16_t));
+            }
+            k_tmp.upload(k_h);
+            v_tmp.upload(v_h);
+        }
         seppia::kernels::norm::rms_norm(reinterpret_cast<const __nv_bfloat16*>(k_tmp.get()),
                                         reinterpret_cast<const __nv_bfloat16*>(kw_dev.get()),
                                         tokens * kv_heads, head_dim, eps,
@@ -758,13 +766,19 @@ void test_fused_norm_rope_and_conv(GpuContext& ctx) {
         krargs.params.head_dim = head_dim;
         krargs.params.theta = theta;
         seppia::kernels::rope::apply_neox(krargs, ctx.stream.get());
-        dflash2::kernels::store_ring_kv(
-            reinterpret_cast<const __nv_bfloat16*>(k_tmp.get()),
-            reinterpret_cast<const __nv_bfloat16*>(v_tmp.get()),
-            reinterpret_cast<__nv_bfloat16*>(kr_ref.get()),
-            reinterpret_cast<__nv_bfloat16*>(vr_ref.get()), tokens, prefix, ring_slots, kv_dim,
-            ctx.stream.get());
         ctx.sync();
+        {
+            const auto k_h = k_tmp.download();
+            const auto v_h = v_tmp.download();
+            std::vector<uint16_t> kr_h(ring_slots * kv_dim, 0), vr_h(ring_slots * kv_dim, 0);
+            for (int t = 0; t < tokens; ++t) {
+                const int slot = static_cast<int>((prefix + t) % ring_slots);
+                std::memcpy(kr_h.data() + slot * kv_dim, k_h.data() + t * kv_dim, kv_dim * sizeof(uint16_t));
+                std::memcpy(vr_h.data() + slot * kv_dim, v_h.data() + t * kv_dim, kv_dim * sizeof(uint16_t));
+            }
+            kr_ref.upload(kr_h);
+            vr_ref.upload(vr_h);
+        }
         OracleCheck chk_kr{"dflash2_fused_kv_ring_k", 1e-2, 1e-2, 1.0};
         SEPPIA_TEST_CHECK(chk_kr(bf16_download(kr_fused), to_f64(bf16_download(kr_ref))));
         SEPPIA_TEST_CHECK(vr_fused.download() == vr_ref.download());

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
@@ -43,12 +44,6 @@ struct MoeDims {
     static constexpr int k_split_warps = k_down_groups;
     static constexpr int k_down_tiles = kH / k_tile;
 };
-
-__device__ __forceinline__ float pdl_load_dep_f32(const float* ptr) {
-    float v;
-    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
-    return v;
-}
 
 // On sm_90+ PDL, memory-clobber loads keep dependent reads after griddepcontrol.wait.
 __device__ __forceinline__ uint4 load_ro_u4(const void* ptr) {
@@ -150,17 +145,6 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_z(float (&d)[4], const uint32_
 #endif
 }
 
-__device__ __forceinline__ uint32_t f32_to_i8_byte(float v, float inv_s) {
-    const int q = min(127, max(-127, __float2int_rn(v * inv_s)));
-    return static_cast<uint32_t>(q) & 0xFFu;
-}
-
-__device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, float d,
-                                                  float inv_s) {
-    return f32_to_i8_byte(a, inv_s) | (f32_to_i8_byte(b, inv_s) << 8) |
-           (f32_to_i8_byte(c, inv_s) << 16) | (f32_to_i8_byte(d, inv_s) << 24);
-}
-
 // Positive E4M3 byte (0x00..0x7E) -> exact FP32 on INT32/FP32 pipes (zero HMUL2/HADD2/subnormals).
 __device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
     const float norm = __uint_as_float((u << 20) + 0x3C000000u);
@@ -236,18 +220,13 @@ struct Nvfp4Lut {
     uint32_t h1;
 };
 
-__device__ __forceinline__ uint32_t pack_bf16x2_rn(float lo, float hi) {
-    const __nv_bfloat162 b = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&b);
-}
-
 __device__ __forceinline__ Nvfp4Lut make_nvfp4_lut(float s, float f) {
     const float a = s * f;
     const float b = (1.5f * s) * f;
-    const uint32_t w0 = pack_bf16x2_rn(0.0f, 0.5f * a);
-    const uint32_t w1 = pack_bf16x2_rn(a, b);
-    const uint32_t w2 = pack_bf16x2_rn(2.0f * a, 2.0f * b);
-    const uint32_t w3 = pack_bf16x2_rn(4.0f * a, 4.0f * b);
+    const uint32_t w0 = pack_bf16x2(0.0f, 0.5f * a);
+    const uint32_t w1 = pack_bf16x2(a, b);
+    const uint32_t w2 = pack_bf16x2(2.0f * a, 2.0f * b);
+    const uint32_t w3 = pack_bf16x2(4.0f * a, 4.0f * b);
     return Nvfp4Lut{prmt(w0, w1, 0x6420), prmt(w2, w3, 0x6420),
                     prmt(w0, w1, 0x7531), prmt(w2, w3, 0x7531)};
 }
@@ -1512,18 +1491,6 @@ __device__ __forceinline__ void apply_down_epilogue_m1(int ch, float s0,
     conv_state[2 * kH + ch] = s0;
 }
 
-__device__ __forceinline__ float dot_lut_word(uint32_t w, const Nvfp4Lut& lut,
-                                              const uint32_t* x, float acc) {
-    uint32_t o[4];
-    lut_word(w, lut, o);
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        acc = fmaf(__uint_as_float(o[k] << 16), __uint_as_float(x[k] << 16), acc);
-        acc = fmaf(__uint_as_float(o[k] & 0xFFFF0000u), __uint_as_float(x[k] & 0xFFFF0000u), acc);
-    }
-    return acc;
-}
-
 __device__ __forceinline__ float dot_mxfp8_chunk(const FastChunk<1>& ch,
                                                  const uint32_t (&xv)[16]) {
     const uint32_t words[8] = {ch.q0.x, ch.q0.y, ch.q0.z, ch.q0.w,
@@ -2207,16 +2174,21 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
     }
 }
 
-template <class Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-    if (flag) fn(std::true_type{});
-    else fn(std::false_type{});
-}
+using l2::dispatch_evict;
 
 template <class Fn>
-inline void dispatch_evict(bool evict_first, Fn&& fn) {
-    if (evict_first) fn(std::integral_constant<l2::Evict, l2::Evict::first>{});
-    else fn(std::integral_constant<l2::Evict, l2::Evict::none>{});
+inline void dispatch_tile_spec(const Shape& shape, const char* err, Fn&& fn) {
+    switch (shape.tile_spec()) {
+        case TileSpec::h2304_i1152_e128:
+            fn(MoeDims<2304, 1152, 128>{});
+            return;
+        case TileSpec::h2048_i512_e256:
+            fn(MoeDims<2048, 512, 256>{});
+            return;
+        case TileSpec::unsupported:
+            SEPPIA_CHECK(false, err);
+            return;
+    }
 }
 
 template <class Fn>
@@ -2238,20 +2210,6 @@ inline void dispatch_expert_format(weights::ExpertFormat fmt, Fn&& fn) {
         case weights::ExpertFormat::mxfp4:  fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp4>{}); return;
     }
     SEPPIA_UNREACHABLE();
-}
-
-// 4 nibbles in low 4 bits of each byte -> 4 signed int8 kvalues_iq4nl via two prmt LUTs + blend.
-__device__ __forceinline__ int32_t iq4nl_decode4_nibbles(uint32_t nibs) {
-    constexpr uint32_t k_lut0 = 0xBFAD9881u;
-    constexpr uint32_t k_lut1 = 0xF6EADDCFu;
-    constexpr uint32_t k_lut2 = 0x26190D01u;
-    constexpr uint32_t k_lut3 = 0x71594535u;
-    const uint32_t sel = prmt(nibs | (nibs >> 4), 0u, 0x4420u);
-    const uint32_t sel7 = sel & 0x7777u;
-    const uint32_t lo8 = prmt(k_lut0, k_lut1, sel7);
-    const uint32_t hi8 = prmt(k_lut2, k_lut3, sel7);
-    const uint32_t hi_mask = prmt(0x0000FF00u, 0u, (sel >> 3) & 0x1111u);
-    return static_cast<int32_t>((lo8 & ~hi_mask) | (hi8 & hi_mask));
 }
 
 template <bool kNeed, int kRows, int kBlocks>

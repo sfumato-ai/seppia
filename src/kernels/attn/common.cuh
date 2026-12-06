@@ -5,6 +5,7 @@
 #include "core/host/math.h"
 #include "kernels/attn/attn.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
@@ -46,34 +47,6 @@ inline constexpr float k_neg_init = -1e30f;
 inline constexpr float k_inv_sqrt5 = 1.0f / 2.2360679774997896f;
 inline constexpr float k_inv_3 = 1.0f / 3.0f;
 
-template <class Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-    if (flag) fn(std::true_type{});
-    else fn(std::false_type{});
-}
-
-template <int MinM, int MaxM, class Fn>
-inline void dispatch_m(int m, const char* msg, Fn&& fn) {
-    auto step = [&]<int Cur>(auto&& self, std::integral_constant<int, Cur>) {
-        if (m == Cur) {
-            fn(std::integral_constant<int, Cur>{});
-        } else if constexpr (Cur < MaxM) {
-            self(self, std::integral_constant<int, Cur + 1>{});
-        } else {
-            SEPPIA_CHECK(false, msg);
-        }
-    };
-    step(step, std::integral_constant<int, MinM>{});
-}
-
-template <class Kernel>
-inline void configure_max_smem(Kernel fn, std::size_t smem_bytes) {
-    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(smem_bytes)));
-    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared));
-}
-
 template <class Kernel>
 inline int cached_occupancy_blocks(Kernel fn, std::size_t smem_bytes, int threads) {
     CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -95,31 +68,6 @@ inline uint64_t pack_strict_path(const uint8_t* path, int m, int path_len, const
     }
     if (identity != nullptr) *identity = id;
     return pack;
-}
-
-__device__ __forceinline__ void load_bf16x4(const uint16_t* p, float (&f)[4]) {
-    const uint2 u = *reinterpret_cast<const uint2*>(p);
-    f[0] = bf16_lo_to_f32(u.x);
-    f[1] = bf16_hi_to_f32(u.x);
-    f[2] = bf16_lo_to_f32(u.y);
-    f[3] = bf16_hi_to_f32(u.y);
-}
-
-__device__ __forceinline__ void store_bf16x4(uint16_t* p, const float (&f)[4]) {
-    *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]));
-}
-
-__device__ __forceinline__ uint32_t atomic_add_acq_rel(uint32_t* addr, uint32_t val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    uint32_t old;
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-                 : "=r"(old)
-                 : "l"(addr), "r"(val)
-                 : "memory");
-    return old;
-#else
-    return atomicAdd(addr, val);
-#endif
 }
 
 __host__ __device__ constexpr std::size_t part_bytes(int max_m) noexcept {
@@ -195,44 +143,6 @@ __device__ __forceinline__ float rel_post(float r, float tau, bool log_scaling) 
 
 __device__ __forceinline__ float kv_norm_factor(float ss, bool is_value) {
     return is_value ? rsqrtf(ss / static_cast<float>(k_d) + 1e-6f) : clip_factor(ss, k_clip_qk);
-}
-
-__device__ __forceinline__ void cp_ca16(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
-                 :: "r"(smem_addr(dst)), "l"(src)
-                 : "memory");
-}
-
-__device__ __forceinline__ void cp_ca4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
-                 :: "r"(smem_addr(dst)), "l"(src)
-                 : "memory");
-}
-
-__device__ __forceinline__ void cp_ca4_z(void* dst, const void* src, bool pred) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
-                 :: "r"(smem_addr(dst)), "l"(src), "r"(pred ? 4 : 0)
-                 : "memory");
-}
-
-template <l2::Evict E>
-__device__ __forceinline__ void cp_cg16_z(void* dst, const void* src, bool pred, uint64_t pol) {
-    const uint32_t addr = smem_addr(dst);
-    const int bytes = pred ? 16 : 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if constexpr (l2::k_hinted<E>) {
-        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
-                     :: "r"(addr), "l"(src), "r"(bytes), "l"(pol)
-                     : "memory");
-    } else {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-                     :: "r"(addr), "l"(src), "r"(bytes)
-                     : "memory");
-    }
-#else
-    (void)pol;
-    *static_cast<uint4*>(dst) = pred ? *static_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
-#endif
 }
 
 template <l2::Evict E>
@@ -545,17 +455,17 @@ __device__ __forceinline__ void stage_decode_weights(const DecodeBaseParams& p, 
                                                      bool owner, float* s_qs, float* s_rs,
                                                      float* s_w) {
     for (int i = tid; i < k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(s_qs + 4 * i, p.q_scale + g * k_gqa * k_d + 4 * i);
+        cp_async_ca16(s_qs + 4 * i, p.q_scale + g * k_gqa * k_d + 4 * i);
     }
     for (int i = tid; i < k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(s_rs + 4 * i, p.r_scale + g * k_gqa * k_rel_dim + 4 * i);
+        cp_async_ca16(s_rs + 4 * i, p.r_scale + g * k_gqa * k_rel_dim + 4 * i);
     }
     if (owner) {
         for (int i = tid; i < 2 * k_d; i += k_nt) {
             const int kv = i / k_d;
             const int q = i % k_d;
             const float* w = kv ? p.v_conv : p.k_conv;
-            cp_ca16(s_w + 4 * i,
+            cp_async_ca16(s_w + 4 * i,
                     Full ? (w + (q / (k_d / 4)) * k_conv_c + g * k_d + 4 * (q % (k_d / 4)))
                          : (w + (g * k_d + q) * 4));
         }
@@ -569,17 +479,17 @@ __device__ __forceinline__ void stage_decode_inputs(const DecodeBaseParams& p, i
                                                     float* s_dyn) {
     constexpr int k_rows = k_gqa * M;
     for (int i = tid; i < M * k_gqa * k_d / 4; i += k_nt) {
-        cp_ca16(s_q + 4 * i,
+        cp_async_ca16(s_q + 4 * i,
                 p.proj + static_cast<std::size_t>(i / (k_gqa * k_d / 4)) * proj_cols +
                     g * k_gqa * k_d + 4 * (i % (k_gqa * k_d / 4)));
     }
     for (int i = tid; i < M * k_gqa * k_rel_dim / 4; i += k_nt) {
-        cp_ca16(s_rel + 4 * i,
+        cp_async_ca16(s_rel + 4 * i,
                 p.proj + static_cast<std::size_t>(i / (k_gqa * k_rel_dim / 4)) * proj_cols +
                     k_off_rel + g * k_gqa * k_rel_dim + 4 * (i % (k_gqa * k_rel_dim / 4)));
     }
     for (int i = tid; i < k_rows; i += k_nt) {
-        cp_ca4(s_sink + i,
+        cp_async4(s_sink + i,
                p.proj + static_cast<std::size_t>(i / k_gqa) * proj_cols + k_off_sink +
                    g * k_gqa + (i % k_gqa));
     }
@@ -588,19 +498,19 @@ __device__ __forceinline__ void stage_decode_inputs(const DecodeBaseParams& p, i
             const int j = i / (2 * k_d / 4);
             const int kv = (i / (k_d / 4)) % 2;
             const int q = i % (k_d / 4);
-            cp_ca16(s_st + 4 * i, (kv ? p.conv_v : p.conv_k) + j * k_conv_c + g * k_d + 4 * q);
+            cp_async_ca16(s_st + 4 * i, (kv ? p.conv_v : p.conv_k) + j * k_conv_c + g * k_d + 4 * q);
         }
         for (int i = tid; i < M * 2 * k_d / 4; i += k_nt) {
             const int m = i / (2 * k_d / 4);
             const int kv = (i / (k_d / 4)) % 2;
             const int q = i % (k_d / 4);
-            cp_ca16(s_x + 4 * i,
+            cp_async_ca16(s_x + 4 * i,
                     p.proj + static_cast<std::size_t>(m) * proj_cols + (kv ? k_off_v : k_off_k) +
                         g * k_d + 4 * q);
         }
         if constexpr (Full) {
             for (int i = tid; i < M * 2; i += k_nt) {
-                cp_ca16(s_dyn + 4 * i,
+                cp_async_ca16(s_dyn + 4 * i,
                         p.proj + static_cast<std::size_t>(i / 2) * proj_cols +
                             ((i % 2) ? k_off_vdyn : k_off_kdyn) + g * 4);
             }

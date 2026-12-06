@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 // Requires CUDA 13.4+ ptxas (13.1 left cache_hint operands uninitialized on some fills).
 #ifndef SEPPIA_L2_HINTS
@@ -25,6 +26,19 @@ enum class Evict : uint8_t {
 
 template <Evict E>
 inline constexpr bool k_hinted = (SEPPIA_L2_HINTS != 0) && (E != Evict::none);
+
+template <class Fn>
+inline void dispatch_evict(bool evict_first, Fn&& fn) {
+#if SEPPIA_L2_HINTS
+    if (evict_first) {
+        fn(std::integral_constant<Evict, Evict::first>{});
+        return;
+    }
+#else
+    (void)evict_first;
+#endif
+    fn(std::integral_constant<Evict, Evict::none>{});
+}
 
 template <Evict E>
 __device__ __forceinline__ uint64_t policy() {
@@ -153,6 +167,28 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, uint64_
 #else
     (void)pol;
     *static_cast<uint4*>(smem) = *static_cast<const uint4*>(gmem);
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, int src_bytes,
+                                           uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    if constexpr (k_hinted<E>) {
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+                     :: "r"(dst), "l"(gmem), "r"(src_bytes), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(dst), "l"(gmem), "r"(src_bytes)
+                     : "memory");
+    }
+#else
+    (void)pol;
+    auto* d = static_cast<uint8_t*>(smem);
+    const auto* s = static_cast<const uint8_t*>(gmem);
+    for (int i = 0; i < 16; ++i) d[i] = (i < src_bytes) ? s[i] : 0u;
 #endif
 }
 

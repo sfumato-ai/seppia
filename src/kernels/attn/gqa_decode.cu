@@ -462,10 +462,10 @@ __device__ __forceinline__ void gqa_tc_accum_v(const uint16_t* s_v, uint32_t pb0
             va, s_v + swizzle_chunk<k_gqa_tc_dch>((lane & 7) + ((lane >> 4) << 3),
                                                   dt * 2 + ((lane >> 3) & 1)));
         if constexpr (ConvertBf16) {
-            va[0] = gqa_bf16x2_to_f16x2(va[0]);
-            va[1] = gqa_bf16x2_to_f16x2(va[1]);
-            va[2] = gqa_bf16x2_to_f16x2(va[2]);
-            va[3] = gqa_bf16x2_to_f16x2(va[3]);
+            va[0] = bf16x2_to_f16x2_clamped(va[0]);
+            va[1] = bf16x2_to_f16x2_clamped(va[1]);
+            va[2] = bf16x2_to_f16x2_clamped(va[2]);
+            va[3] = bf16x2_to_f16x2_clamped(va[3]);
         }
         mma_m16n8k16_f16(o[dt], va, pb0, pb1);
     }
@@ -1326,11 +1326,7 @@ void launch_pack_gqa_seal_blocks(const uint16_t* k_src, const uint16_t* k_win,
                                  int kv_count, char* k_cache, char* v_cache, char* aux_cache,
                                  cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
-    static const bool attr_ok = [] {
-        configure_max_smem(pack_gqa_seal_blocks_kernel<B>, k_smem);
-        return true;
-    }();
-    (void)attr_ok;
+    set_dynamic_smem_once<pack_gqa_seal_blocks_kernel<B>>(k_smem, true);
     const dim3 grid(static_cast<unsigned>(n_blocks * kv_heads * k_gqa_halves),
                     static_cast<unsigned>(kv_count));
     pack_gqa_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(
@@ -1350,6 +1346,9 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
             std::max<int64_t>(k_seal_sink, n_end - k_seal_delta + k_seal_blk - 1);
         const int64_t b_end = seal_hi / k_seal_blk;
         if (b_end > b_start) {
+            SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr &&
+                             args.aux_cache != nullptr,
+                         "gqa_pack_kv: null seal cache");
             const int n_blocks = static_cast<int>(b_end - b_start);
             const auto* const ks = static_cast<const uint16_t*>(args.k);
             const auto* const kw = static_cast<const uint16_t*>(args.k_win);
@@ -1386,11 +1385,7 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
 template <int B>
 void launch_gqa_seal_step(const GqaSealStepParams& p, cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
-    static const bool attr_ok = [] {
-        configure_max_smem(gqa_seal_step_kernel<B>, k_smem);
-        return true;
-    }();
-    (void)attr_ok;
+    set_dynamic_smem_once<gqa_seal_step_kernel<B>>(k_smem, true);
     const int total_warps = p.m * p.count * p.kv_heads * k_gqa_halves;
     const unsigned grid = static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw);
     gqa_seal_step_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(p);
@@ -1457,11 +1452,7 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
     } else {
         constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSmem<Tag::k_is_seal>::k_bytes);
         if constexpr (Tag::k_is_seal) {
-            static const bool attr_ok = [] {
-                configure_max_smem(gqa_decode_kernel<Tag>, k_smem);
-                return true;
-            }();
-            (void)attr_ok;
+            set_dynamic_smem_once<gqa_decode_kernel<Tag>>(k_smem, true);
         }
         const int scalar_q_groups = (gqa + k_gqa_nw - 1) / k_gqa_nw;
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
@@ -1555,6 +1546,16 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
         SEPPIA_CHECK(args.k_sink != nullptr && args.v_sink != nullptr && args.k_win != nullptr &&
                          args.v_win != nullptr,
                      "gqa_decode: null seal sink/win");
+        const int64_t ctx_bound =
+            args.pos_dev != nullptr
+                ? (args.max_ctx_tokens > 0 ? static_cast<int64_t>(args.max_ctx_tokens)
+                                           : static_cast<int64_t>(k_seal_sink + k_seal_ring + 1))
+                : (args.pos0 + args.m);
+        if (ctx_bound > k_seal_sink + k_seal_ring) {
+            SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr &&
+                             args.aux_cache != nullptr,
+                         "gqa_decode: null seal cache");
+        }
     } else {
         SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr,
                      "gqa_decode: null kv cache");

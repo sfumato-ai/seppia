@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -17,6 +18,7 @@ inline constexpr int k_suffix_max_probe = 64;
 inline constexpr int k_suffix_hist_cap = 524288;
 inline constexpr uint32_t k_suffix_corpus_version = 1;
 inline constexpr uint32_t k_suffix_endian_tag = 0x01020304u;
+inline constexpr int32_t k_suffix_placeholder_sentinel = std::numeric_limits<int32_t>::max();
 
 struct SuffixMatch {
     int32_t tokens[k_suffix_max_tokens] = {};
@@ -55,7 +57,8 @@ static_assert(sizeof(SuffixCorpusHeader) == 64);
 
 class SuffixIndex {
   public:
-    explicit SuffixIndex(int cap_tokens = k_suffix_hist_cap);
+    explicit SuffixIndex(int cap_tokens = k_suffix_hist_cap,
+                         int32_t placeholder_id = k_suffix_placeholder_sentinel);
 
     void load_corpus(const std::filesystem::path& path);
     bool has_corpus() const noexcept { return corpus_entries_ > 0; }
@@ -84,6 +87,7 @@ class SuffixIndex {
     SuffixMatch lookup_tier2(std::span<const int32_t> ctx, int max_tokens) const noexcept;
 
     int cap_tokens_ = k_suffix_hist_cap;
+    int32_t placeholder_id_ = k_suffix_placeholder_sentinel;
     int origin_pos_ = 0;
     uint32_t gen_ = 1;
     std::vector<int32_t> hist_;
@@ -101,10 +105,7 @@ class SuffixIndex {
     uint64_t corpus_fp_ = 0;
 };
 
-inline constexpr int32_t k_default_image_placeholder_token_id = 200054;
-
-constexpr int32_t sanitize_token_id(
-    int32_t token_id, int32_t placeholder_id = k_default_image_placeholder_token_id) noexcept {
+constexpr int32_t sanitize_token_id(int32_t token_id, int32_t placeholder_id) noexcept {
     return token_id < 0 ? placeholder_id : token_id;
 }
 
@@ -115,13 +116,12 @@ inline bool has_negative_tokens(std::span<const int32_t> tokens) noexcept {
     return false;
 }
 
-inline void sanitize_tokens(
-    std::span<const int32_t> src, std::vector<int32_t>& dst,
-    int32_t placeholder_id = k_default_image_placeholder_token_id) {
+inline void sanitize_tokens(std::span<const int32_t> src, std::vector<int32_t>& dst,
+                            int32_t placeholder_id) {
     dst.resize(src.size());
     for (std::size_t i = 0; i < src.size(); ++i) {
         dst[i] = sanitize_token_id(src[i], placeholder_id);
     }
 }
 
-}  // namespace seppia::draft
+}

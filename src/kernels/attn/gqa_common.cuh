@@ -94,32 +94,22 @@ __device__ __forceinline__ void decode_seal_half_token(const char* __restrict__ 
     decode_seal_half_with_aux<B, LutMode>(blk_half, slot, lut, lane, mu, out);
 }
 
-__device__ __forceinline__ uint32_t gqa_clamped_f16x2(float a, float b) {
-    a = fminf(fmaxf(a, -65504.0f), 65504.0f);
-    b = fminf(fmaxf(b, -65504.0f), 65504.0f);
-    return pack_f16x2(a, b);
-}
-
-__device__ __forceinline__ uint32_t gqa_bf16x2_to_f16x2(uint32_t w) {
-    return gqa_clamped_f16x2(bf16_lo_to_f32(w), bf16_hi_to_f32(w));
-}
-
 __device__ __forceinline__ void gqa_tc_store_f32x8_f16(uint16_t* dst, int row,
                                                        const float (&v0)[4],
                                                        const float (&v1)[4], int lane) {
     const int c0 = lane >> 1;
     const int h0 = (lane & 1) << 2;
     *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c0) + h0) =
-        make_uint2(gqa_clamped_f16x2(v0[0], v0[1]), gqa_clamped_f16x2(v0[2], v0[3]));
+        make_uint2(clamped_f16x2(v0[0], v0[1]), clamped_f16x2(v0[2], v0[3]));
     *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 16 + c0) + h0) =
-        make_uint2(gqa_clamped_f16x2(v1[0], v1[1]), gqa_clamped_f16x2(v1[2], v1[3]));
+        make_uint2(clamped_f16x2(v1[0], v1[1]), clamped_f16x2(v1[2], v1[3]));
 }
 
 __device__ __forceinline__ void gqa_tc_store_bf16x8_as_f16(uint16_t* dst, int row, int c,
                                                            const uint4& raw) {
     *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c)) =
-        make_uint4(gqa_bf16x2_to_f16x2(raw.x), gqa_bf16x2_to_f16x2(raw.y),
-                   gqa_bf16x2_to_f16x2(raw.z), gqa_bf16x2_to_f16x2(raw.w));
+        make_uint4(bf16x2_to_f16x2_clamped(raw.x), bf16x2_to_f16x2_clamped(raw.y),
+                   bf16x2_to_f16x2_clamped(raw.z), bf16x2_to_f16x2_clamped(raw.w));
 }
 
 __device__ __forceinline__ void gqa_tc_store_zero_row(uint16_t* dst, int row, int lane) {
@@ -186,9 +176,9 @@ __device__ __forceinline__ void gqa_tc_load_seal_row(
         const uint2 r0 = __ldg(reinterpret_cast<const uint2*>(src + 4 * lane));
         const uint2 r1 = __ldg(reinterpret_cast<const uint2*>(src + 128 + 4 * lane));
         *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c0) + h0) =
-            make_uint2(gqa_bf16x2_to_f16x2(r0.x), gqa_bf16x2_to_f16x2(r0.y));
+            make_uint2(bf16x2_to_f16x2_clamped(r0.x), bf16x2_to_f16x2_clamped(r0.y));
         *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, 16 + c0) + h0) =
-            make_uint2(gqa_bf16x2_to_f16x2(r1.x), gqa_bf16x2_to_f16x2(r1.y));
+            make_uint2(bf16x2_to_f16x2_clamped(r1.x), bf16x2_to_f16x2_clamped(r1.y));
         return;
     }
     constexpr int k_bits = IsV ? Tag::k_bv : Tag::k_bk;

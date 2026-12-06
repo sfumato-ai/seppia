@@ -24,11 +24,14 @@ constexpr T align_up(T value, U alignment) noexcept {
     return ceil_div(value, a) * a;
 }
 
-constexpr uint64_t splitmix64(uint64_t x) noexcept {
-    x += 0x9e3779b97f4a7c15ULL;
+constexpr uint64_t fmix64(uint64_t x) noexcept {
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
+}
+
+constexpr uint64_t splitmix64(uint64_t x) noexcept {
+    return fmix64(x + 0x9e3779b97f4a7c15ULL);
 }
 
 constexpr uint64_t fnv1a64(std::string_view text, uint64_t seed = k_fnv1a64_offset) noexcept {

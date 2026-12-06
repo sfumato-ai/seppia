@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-# llm-serving-bench v3.3: single-stream serving speed of any OpenAI-compatible server (stdlib only, greedy, streamed, timed on the wire).
-# Prompts come from the HF dataset Francesco/llm-serving-bench (pinned revision), downloaded once into a cache folder:
-#   short  60 prompts: Spec-Bench (6 tasks x 10, first turn)      code  20 prompts: HumanEval 0-19
-#   long   LongBench v2, one Code Repository Understanding question, repository cut from the middle to fill each window.
-#          Request 1 times the prefill; request 2 continues the chat and times decode at that depth.
-# Before timing it warms up: one short request and one ~4K-token prompt, untimed.
-#   python3 bench.py --url http://127.0.0.1:8003/v1 --out result.json [--windows 32K,224K,512K] [--short-only] [--label "3090 A on"]
-import argparse, json, os, re, statistics, subprocess, time, urllib.error, urllib.request
+import argparse
+import json
+import os
+import re
+import statistics
+import subprocess
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 DATASET, REVISION = "Francesco/llm-serving-bench", "v3.3"
@@ -27,14 +28,17 @@ ap.add_argument("--limit", type=int, default=0, help="first N prompts of each sh
 args = ap.parse_args()
 URL, CACHE = args.url.rstrip("/"), Path(args.cache)
 
-# [Agent] Download each file once; later runs read the cache, so the timed part never touches the network.
 CACHE.mkdir(parents=True, exist_ok=True)
 for name in FILES:
     if not (CACHE / name).exists():
         with urllib.request.urlopen(f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/{name}") as r:
             (CACHE / (name + ".part")).write_bytes(r.read())
         (CACHE / (name + ".part")).rename(CACHE / name)
-rows = lambda name: [json.loads(l) for l in open(CACHE / name)]
+
+
+def load_rows(name):
+    with open(CACHE / name, encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
 
 
 def ask(messages, max_tokens):
@@ -62,14 +66,14 @@ def ask(messages, max_tokens):
     return {"prompt": p, "out": n, "ttft": round(ttft, 3), "decode": decode and round(decode, 1), "text": text}
 
 
-def rate(rs):  # token-weighted decode speed: all tokens after the first over all decode seconds
+def rate(rs):
     rs = [r for r in rs if r["decode"]]
     return round(sum(r["out"] - 1 for r in rs) / sum((r["out"] - 1) / r["decode"] for r in rs), 1) if rs else None
 
 
 def long_prompt(s, budget_chars):
     ctx = s["context"]
-    if len(ctx) > budget_chars:  # LongBench's truncation: keep the start and the end, cut the middle
+    if len(ctx) > budget_chars:
         ctx = ctx[: budget_chars // 2] + ctx[-budget_chars // 2:]
     choices = "".join(f"\n({k}) {v}" for k, v in s["choices"].items())
     return ("Please read the following text and answer the question below.\n\n<text>\n" + ctx + "\n</text>\n\n"
@@ -85,22 +89,22 @@ def gpu():
         return ""
 
 
-info = json.load(urllib.request.urlopen(f"{URL}/models"))
-MODEL = (info.get("data") or [{}])[0].get("id", "default")  # [Agent] vLLM wants the served model name in every request
+with urllib.request.urlopen(f"{URL}/models") as r:
+    info = json.load(r)
+MODEL = (info.get("data") or [{}])[0].get("id", "default")
 max_len = max((m.get("max_model_len") or 0) for m in info.get("data", [{}])) or None
-long_row = rows("long.jsonl")[0]
+long_row = load_rows("long.jsonl")[0]
 res = {"bench": "llm-serving-bench v3.3", "dataset": f"{DATASET}@{REVISION}", "label": args.label, "url": URL, "server": info,
        "date": time.strftime("%Y-%m-%d %H:%M"), "short": {}, "long": {}}
 
-ask([{"role": "user", "content": "Say hi."}], 8)  # warm-up 1
-probe = ask([{"role": "user", "content": long_prompt(long_row, 12_000)}], 8)  # warm-up 2: ~4K tokens
-# [Agent] Tokens per character from two prompt sizes: the difference cancels the template and question tokens, so the cut fills the window (one probe alone left it ~6 % short).
+ask([{"role": "user", "content": "Say hi."}], 8)
+probe = ask([{"role": "user", "content": long_prompt(long_row, 12_000)}], 8)
 small = ask([{"role": "user", "content": long_prompt(long_row, 4_000)}], 1)
 per_char = (probe["prompt"] - small["prompt"]) / 8_000
 print(f"warm-up done ({probe['prompt']} tokens in the 4K prompt)", flush=True)
 
 by_cat = {}
-for r in rows("short.jsonl") + rows("code.jsonl"):
+for r in load_rows("short.jsonl") + load_rows("code.jsonl"):
     by_cat.setdefault(r["category"], []).append(r)
 if args.limit:
     by_cat = {c: rs[: args.limit] for c, rs in by_cat.items()}
@@ -113,10 +117,8 @@ for cat, rs in by_cat.items():
     print(f"{cat:18s} decode {res['short'][cat]['decode_tok_s']} tok/s", flush=True)
 res["short_all_decode_tok_s"] = rate([o for c in res["short"].values() for o in c["rows"]])
 
-# [Agent] Agent sessions: each user turn (system prompt, issue, then tool outputs) is sent with the recorded agent replies before it,
-# as a coding agent resends its conversation; a server that keeps the previous turn's cache only reads what is new.
 res["agent"] = []
-for s_ in rows("agent.jsonl")[: args.limit or None]:
+for s_ in load_rows("agent.jsonl")[: args.limit or None]:
     turns = [i for i, m in enumerate(s_["messages"]) if m["role"] == "user"]
     res["agent"].append([{k: v for k, v in ask(s_["messages"][: i + 1], s_["max_tokens"]).items() if k != "text"} for i in turns])
 agent_turns = [o for session in res["agent"] for o in session]
@@ -136,21 +138,20 @@ if not args.short_only:
         try:
             runs = []
             for i in range(n_runs):
-                # [Agent] A tag in front makes every run a new prompt, so no run is served from another run's prefix cache.
                 msgs = [{"role": "user", "content": f"[run {i + 1} of {n_runs}]\n" + prompt}]
                 a = ask(msgs, long_row["max_tokens"])
                 b = ask(msgs + [{"role": "assistant", "content": a["text"]}, {"role": "user", "content": "Explain your answer step by step."}],
                         long_row["max_tokens"])
                 runs.append((a, b))
             r1, r2 = runs[0]
-        except urllib.error.HTTPError as e:  # the server refuses a prompt longer than its context
+        except urllib.error.HTTPError as e:
             res["long"][key] = f"does not fit ({e.code})"
             continue
-        except Exception as e:  # [Agent] a server that crashes or hangs up on a long prompt is a result, not a script error
+        except Exception as e:
             res["long"][key] = f"failed ({type(e).__name__}: {str(e)[:80]})"
             print(f"long {key}: {res['long'][key]}", flush=True)
             continue
-        m = re.search(r"correct answer is \(?([A-D])\)?", r1["text"])  # [Agent] score only when an answer letter is there; a model still thinking at max_tokens has none
+        m = re.search(r"correct answer is \(?([A-D])\)?", r1["text"])
         letter = m.group(1) if m else None
         pre = [a["prompt"] / a["ttft"] for a, _ in runs]
         dec = [b["decode"] for _, b in runs if b["decode"]]
@@ -163,7 +164,8 @@ if not args.short_only:
                              "correct": None if letter is None else letter == long_row["answer"], "answer_text": r1["text"][:300]}
         print(f"long {key}: {res['long'][key]}", flush=True)
 res["gpu_end"] = gpu()
-json.dump(res, open(args.out, "w"), indent=1)
+with open(args.out, "w", encoding="utf-8") as f:
+    json.dump(res, f, indent=1)
 
 print(f"\n**llm-serving-bench v3.3** {args.label} ({res['date']}, GPU {res['gpu_end']})\n")
 print("| set | decode tok/s | TTFT s, median / p90 |\n|---|---|---|")

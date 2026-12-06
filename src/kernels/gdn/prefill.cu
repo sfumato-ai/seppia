@@ -6,7 +6,6 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
-#include <stdexcept>
 #include <type_traits>
 
 namespace seppia::kernels::gdn {
@@ -201,9 +200,9 @@ __device__ __forceinline__ void load_norm_split_chunk(uint16_t (&dst_hi)[k_chunk
         if (r < valid) {
             const __nv_bfloat16* row = src + static_cast<std::size_t>(chunk_start + r) * stride +
                                        static_cast<std::size_t>(hk) * k_head_dim;
-            const float4 v0 = detail::load_bf16x4(row + hl * 4);
-            const float4 v1 = detail::load_bf16x4(row + 64 + hl * 4);
-            const float ss = half_warp_reduce_sum(detail::dot4(v0, v0) + detail::dot4(v1, v1));
+            const float4 v0 = load_bf16x4(row + hl * 4);
+            const float4 v1 = load_bf16x4(row + 64 + hl * 4);
+            const float ss = half_warp_reduce_sum(dot4(v0, v0) + dot4(v1, v1));
             const float inv = rsqrtf(ss + eps) * extra_scale;
             if (inv_out && hl == 0) inv_out[r] = inv;
             split_store4(&dst_hi[r][hl * 4], &dst_lo[r][hl * 4], v0, inv);
@@ -1014,9 +1013,7 @@ void launch_prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
                     std::size_t workspace_bytes) {
     detail::validate_delta_shape(shape, q, k, v, q_stride, k_stride, v_stride, out, tokens);
     if (tokens == 0) return;
-    if (!g || !beta) {
-        throw std::invalid_argument("gdn::prefill: null g or beta pointer");
-    }
+    SEPPIA_CHECK(g && beta, "gdn::prefill: null g or beta pointer");
     if (shape.head_dim != k_head_dim) {
         if constexpr (std::is_same_v<StateT, float>) {
             recurrent_step(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in,
@@ -1028,15 +1025,11 @@ void launch_prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
         return;
     }
 
-    if (shape.head_map == HeadMap::tiled) {
-        dispatch_prefill_kernel<StateT, OutT, true>(shape, q, k, v, q_stride, k_stride, v_stride, g,
-                                                    beta, state_in, state_out, out, tokens, stream,
-                                                    workspace, workspace_bytes);
-    } else {
-        dispatch_prefill_kernel<StateT, OutT, false>(shape, q, k, v, q_stride, k_stride, v_stride,
-                                                     g, beta, state_in, state_out, out, tokens,
-                                                     stream, workspace, workspace_bytes);
-    }
+    dispatch_bool(shape.head_map == HeadMap::tiled, [&](auto tiled_c) {
+        dispatch_prefill_kernel<StateT, OutT, decltype(tiled_c)::value>(
+            shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in, state_out, out,
+            tokens, stream, workspace, workspace_bytes);
+    });
 }
 
 }  // namespace

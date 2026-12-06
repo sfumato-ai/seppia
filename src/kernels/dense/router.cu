@@ -76,7 +76,7 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
         cp_async16(&xs[0][0] + k * 8, x + static_cast<std::size_t>(k) * 8);
     }
     cp_async_commit();
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    cp_async_wait_all();
     __syncthreads();
 
     float acc[M];
@@ -137,8 +137,8 @@ void launch_router_sync(const Router& args, bool use_pdl, Stream stream) {
     const bool coop = (Mode == RouterSync::coop_grid);
 
     auto go = [&](auto mc) {
-        constexpr int MM = decltype(mc)::value;
-        launch_dense(router_kernel<Cl, MM, Mode>, dim3(static_cast<unsigned>(Cl)),
+        constexpr int k_m = decltype(mc)::value;
+        launch_dense(router_kernel<Cl, k_m, Mode>, dim3(static_cast<unsigned>(Cl)),
                      32 * k_experts / Cl, 0, cluster_dim, coop, use_pdl, stream, x, w, args.bias,
                      args.idx, args.wts, ws_logits, 0u);
     };
@@ -522,17 +522,13 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             auto* ex_w = static_cast<const __nv_bfloat16*>(args.extra_row_w_bf16);
             auto* ex_o = static_cast<__nv_bfloat16*>(args.extra_row_out_bf16);
             dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
-                constexpr int MM = std::decay_t<decltype(mc)>::value;
-                const unsigned k_grid = (MM == 1 ? 128u : 64u) + (ex_w != nullptr ? 1u : 0u);
-                if (use_l2) {
-                    launch_dense(router_softmax_256_fused_kernel<MM, l2::Evict::first>,
-                                 dim3(k_grid), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                constexpr int k_m = std::decay_t<decltype(mc)>::value;
+                const unsigned grid_x = (k_m == 1 ? 128u : 64u) + (ex_w != nullptr ? 1u : 0u);
+                l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                    launch_dense(router_softmax_256_fused_kernel<k_m, decltype(ev_c)::value>,
+                                 dim3(grid_x), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
                                  ws_logits, args.workspace.counters, args.idx, args.wts, 0u);
-                } else {
-                    launch_dense(router_softmax_256_fused_kernel<MM, l2::Evict::none>,
-                                 dim3(k_grid), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
-                                 ws_logits, args.workspace.counters, args.idx, args.wts, 0u);
-                }
+                });
             });
             return;
         }
@@ -544,14 +540,11 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             auto* xp = static_cast<const __nv_bfloat16*>(args.x_bf16);
             auto* wp = static_cast<const __nv_bfloat16*>(args.w_bf16);
             dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
-                constexpr int MM = std::decay_t<decltype(mc)>::value;
-                if (use_l2) {
-                    router_generic_logits_vec_kernel<MM, l2::Evict::first><<<grid, 128, 0, stream>>>(
-                        xp, wp, hidden_u4, args.experts, ws_logits);
-                } else {
-                    router_generic_logits_vec_kernel<MM, l2::Evict::none><<<grid, 128, 0, stream>>>(
-                        xp, wp, hidden_u4, args.experts, ws_logits);
-                }
+                constexpr int k_m = std::decay_t<decltype(mc)>::value;
+                l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                    router_generic_logits_vec_kernel<k_m, decltype(ev_c)::value>
+                        <<<grid, 128, 0, stream>>>(xp, wp, hidden_u4, args.experts, ws_logits);
+                });
             });
         } else {
             const dim3 grid(static_cast<unsigned>((args.experts + 7) / 8),

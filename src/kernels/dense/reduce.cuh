@@ -4,6 +4,7 @@
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
@@ -21,27 +22,6 @@ namespace seppia::kernels::dense::detail {
 inline constexpr int k_h = 2304;
 inline constexpr float k_eps = 1e-6f;
 inline constexpr int k_cl = 16;
-
-template <class Fn>
-void dispatch_bool(bool flag, Fn&& fn) {
-    if (flag) fn(std::true_type{});
-    else fn(std::false_type{});
-}
-
-template <class Fn>
-void dispatch_m(int m, const char* err, Fn&& fn) {
-    switch (m) {
-        case 1: fn(std::integral_constant<int, 1>{}); break;
-        case 2: fn(std::integral_constant<int, 2>{}); break;
-        case 3: fn(std::integral_constant<int, 3>{}); break;
-        case 4: fn(std::integral_constant<int, 4>{}); break;
-        case 5: fn(std::integral_constant<int, 5>{}); break;
-        case 6: fn(std::integral_constant<int, 6>{}); break;
-        case 7: fn(std::integral_constant<int, 7>{}); break;
-        case 8: fn(std::integral_constant<int, 8>{}); break;
-        default: SEPPIA_CHECK(false, err);
-    }
-}
 
 inline gpu::GatesRouterPath resolve_gates_router_mode(const gpu::Facts& facts,
                                                       const gpu::Paths& paths) noexcept {
@@ -69,7 +49,7 @@ __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict_
         const int e = r * 32 + lane;
         const float l = GlobalCg ? __ldcg(logits + e) : logits[e];
         const float b = __ldg(bias + e);
-        s[r] = 1.0f / (1.0f + expf(-l));
+        s[r] = sigmoid_f32(l);
         const uint32_t o = float_order_key(s[r] + b + 0.0f);
         k[r] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_exp - 1 - e);
     }
@@ -168,19 +148,19 @@ __device__ __forceinline__ void transpose_stage(float (&t)[P], uint32_t mask, in
 
 template <int Lanes, int N>
 __device__ __forceinline__ float reduce_scatter(const float (&in)[N]) {
-    constexpr int P = pow2_ceil(N);
-    static_assert(P <= Lanes);
+    constexpr int k_pow2 = pow2_ceil(N);
+    static_assert(k_pow2 <= Lanes);
     const uint32_t mask = lane_group_mask<Lanes>();
     const int lane = threadIdx.x & 31;
-    float t[P];
+    float t[k_pow2];
 #pragma unroll
-    for (int i = 0; i < P; ++i) t[i] = i < N ? in[i] : 0.0f;
+    for (int i = 0; i < k_pow2; ++i) t[i] = i < N ? in[i] : 0.0f;
 #pragma unroll
-    for (int o = Lanes / 2; o >= P; o >>= 1) {
+    for (int o = Lanes / 2; o >= k_pow2; o >>= 1) {
 #pragma unroll
-        for (int i = 0; i < P; ++i) t[i] += __shfl_xor_sync(mask, t[i], o);
+        for (int i = 0; i < k_pow2; ++i) t[i] += __shfl_xor_sync(mask, t[i], o);
     }
-    transpose_stage<P / 2>(t, mask, lane);
+    transpose_stage<k_pow2 / 2>(t, mask, lane);
     return t[0];
 }
 

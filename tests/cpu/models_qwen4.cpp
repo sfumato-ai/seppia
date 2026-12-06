@@ -4,6 +4,7 @@
 #include "models/qwen4/ple.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "gguf_writer.h"
 #include "test_support.h"
 
 #include <array>
@@ -19,96 +20,40 @@ namespace {
 using namespace seppia;
 namespace q4 = seppia::models::qwen4;
 
-void write_u32(std::vector<std::byte>& buf, uint32_t v) {
-    const auto* p = reinterpret_cast<const std::byte*>(&v);
-    buf.insert(buf.end(), p, p + sizeof(v));
-}
-
-void write_u64(std::vector<std::byte>& buf, uint64_t v) {
-    const auto* p = reinterpret_cast<const std::byte*>(&v);
-    buf.insert(buf.end(), p, p + sizeof(v));
-}
-
-void write_f32(std::vector<std::byte>& buf, float v) {
-    const auto* p = reinterpret_cast<const std::byte*>(&v);
-    buf.insert(buf.end(), p, p + sizeof(v));
-}
-
-void write_gguf_str(std::vector<std::byte>& buf, std::string_view s) {
-    write_u64(buf, static_cast<uint64_t>(s.size()));
-    const auto* p = reinterpret_cast<const std::byte*>(s.data());
-    buf.insert(buf.end(), p, p + s.size());
-}
-
-void write_kv_str(std::vector<std::byte>& buf, std::string_view k, std::string_view v) {
-    write_gguf_str(buf, k);
-    write_u32(buf, 8u);
-    write_gguf_str(buf, v);
-}
-
-void write_kv_u32(std::vector<std::byte>& buf, std::string_view k, uint32_t v) {
-    write_gguf_str(buf, k);
-    write_u32(buf, 4u);
-    write_u32(buf, v);
-}
-
-void write_kv_f32(std::vector<std::byte>& buf, std::string_view k, float v) {
-    write_gguf_str(buf, k);
-    write_u32(buf, 6u);
-    write_f32(buf, v);
-}
-
-void write_kv_u32_arr(std::vector<std::byte>& buf, std::string_view k,
-                      std::span<const uint32_t> vals) {
-    write_gguf_str(buf, k);
-    write_u32(buf, 9u);
-    write_u32(buf, 4u);
-    write_u64(buf, static_cast<uint64_t>(vals.size()));
-    for (uint32_t v : vals) write_u32(buf, v);
-}
-
 void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
-    std::vector<std::byte> buf;
-    const char magic[5] = "GGUF";
-    buf.insert(buf.end(), reinterpret_cast<const std::byte*>(magic),
-               reinterpret_cast<const std::byte*>(magic) + 4);
-    write_u32(buf, 3u);
-    write_u64(buf, 0u);
-    write_u64(buf, 27u);
-
-    write_kv_str(buf, "general.architecture", "qwen4exp");
-    write_kv_u32(buf, "qwen4exp.embedding_length", 2048);
-    write_kv_u32(buf, "qwen4exp.block_count", 40);
-    write_kv_u32(buf, "qwen4exp.attention.head_count", 16);
-    write_kv_u32(buf, "qwen4exp.attention.head_count_kv", 2);
-    write_kv_u32(buf, "qwen4exp.attention.key_length", 256);
-    write_kv_u32(buf, "qwen4exp.expert_feed_forward_length", 512);
-    write_kv_u32(buf, "qwen4exp.expert_shared_feed_forward_length", 512);
-    write_kv_u32(buf, "qwen4exp.expert_count", 256);
-    write_kv_u32(buf, "qwen4exp.expert_used_count", 8);
-    write_kv_u32(buf, "qwen4exp.vocab_size", 248320);
-    write_kv_u32(buf, "qwen4exp.rope.dimension_count", 64);
-    write_kv_f32(buf, "qwen4exp.rope.freq_base", 10000000.0f);
-    write_kv_f32(buf, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
-    write_kv_u32(buf, "qwen4exp.full_attention_interval", 4);
-    write_kv_u32(buf, "qwen4exp.hyper_connection.count", 4);
-    write_kv_u32(buf, "qwen4exp.hyper_connection.low_rank", 256);
-    write_kv_u32(buf, "qwen4exp.ssm.group_count", 16);
-    write_kv_u32(buf, "qwen4exp.ssm.time_step_rank", 32);
-    write_kv_u32(buf, "qwen4exp.ssm.state_size", 128);
-    write_kv_u32(buf, "qwen4exp.ssm.conv_kernel", 4);
-    write_kv_u32(buf, "qwen4exp.attention.indexer.head_count", 4);
-    write_kv_u32(buf, "qwen4exp.attention.indexer.key_length", 128);
-    write_kv_u32(buf, "qwen4exp.attention.indexer.top_k", 2048);
+    test::GgufWriter w;
+    w.header(0, 27);
+    w.kv_str("general.architecture", "qwen4exp");
+    w.kv_u32("qwen4exp.embedding_length", 2048);
+    w.kv_u32("qwen4exp.block_count", 40);
+    w.kv_u32("qwen4exp.attention.head_count", 16);
+    w.kv_u32("qwen4exp.attention.head_count_kv", 2);
+    w.kv_u32("qwen4exp.attention.key_length", 256);
+    w.kv_u32("qwen4exp.expert_feed_forward_length", 512);
+    w.kv_u32("qwen4exp.expert_shared_feed_forward_length", 512);
+    w.kv_u32("qwen4exp.expert_count", 256);
+    w.kv_u32("qwen4exp.expert_used_count", 8);
+    w.kv_u32("qwen4exp.vocab_size", 248320);
+    w.kv_u32("qwen4exp.rope.dimension_count", 64);
+    w.kv_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    w.kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.kv_u32("qwen4exp.full_attention_interval", 4);
+    w.kv_u32("qwen4exp.hyper_connection.count", 4);
+    w.kv_u32("qwen4exp.hyper_connection.low_rank", 256);
+    w.kv_u32("qwen4exp.ssm.group_count", 16);
+    w.kv_u32("qwen4exp.ssm.time_step_rank", 32);
+    w.kv_u32("qwen4exp.ssm.state_size", 128);
+    w.kv_u32("qwen4exp.ssm.conv_kernel", 4);
+    w.kv_u32("qwen4exp.attention.indexer.head_count", 4);
+    w.kv_u32("qwen4exp.attention.indexer.key_length", 128);
+    w.kv_u32("qwen4exp.attention.indexer.top_k", 2048);
     const std::array<uint32_t, 4> cr{0, 0, 0, 4};
-    write_kv_u32_arr(buf, "qwen4exp.attention.compress_ratios", cr);
+    w.kv_u32_array("qwen4exp.attention.compress_ratios", cr);
     const std::array<uint32_t, 1> ple_l{1};
-    write_kv_u32_arr(buf, "qwen4exp.ple.layers", ple_l);
-    write_kv_u32(buf, "qwen4exp.embedding_length_per_layer_input", 128);
-
-    while ((buf.size() % 32) != 0) buf.push_back(std::byte{0});
-    std::ofstream f(path, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    w.kv_u32_array("qwen4exp.ple.layers", ple_l);
+    w.kv_u32("qwen4exp.embedding_length_per_layer_input", 128);
+    w.pad_to(32);
+    w.write_to(path);
 }
 
 void verify_qwen4_config(const ModelConfig& cfg) {

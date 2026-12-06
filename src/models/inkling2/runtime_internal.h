@@ -11,6 +11,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/moe.h"
 #include "models/common/model.h"
+#include "models/common/spec_helpers.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/edit.h"
@@ -103,34 +104,11 @@ inline kernels::dense::Mix make_mix_args(int m, const float* const* blocks, int 
     return p;
 }
 
-inline bool is_stop_token(int32_t tok, std::span<const int32_t> stop_ids) noexcept {
-    for (int32_t s : stop_ids) {
-        if (tok == s) return true;
-    }
-    return false;
-}
-
-inline kernels::head::SamplingParams make_sampling_params(const Sampling& sampling) noexcept {
-    kernels::head::SamplingParams p{};
-    p.temperature = sampling.temperature;
-    p.top_k = sampling.top_k.value_or(0);
-    p.top_p = sampling.top_p;
-    p.softcap = 0.0f;
-    return p;
-}
-
 inline void hist_ptrs_for(const DecodeOut& out, const float* (&ptrs)[4]) noexcept {
     ptrs[0] = out.hist_k;
     ptrs[1] = out.hist_v;
     ptrs[2] = out.hist_attn;
     ptrs[3] = out.hist_mlp;
-}
-
-inline FinishReason finish_reason_of(bool cancel, bool stop, bool len) noexcept {
-    return cancel ? FinishReason::cancelled
-           : stop ? FinishReason::stop
-           : len  ? FinishReason::length
-                  : FinishReason::ctx_limit;
 }
 
 inline uint32_t* measure_counter_sentinel() noexcept {

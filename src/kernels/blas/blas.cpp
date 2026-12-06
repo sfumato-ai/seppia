@@ -1,6 +1,7 @@
 #include "kernels/blas/blas.h"
 
 #include "core/cuda/check.h"
+#include "core/host/check.h"
 #include "core/host/perf.h"
 
 #include <cublasLt.h>
@@ -311,12 +312,9 @@ CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_
 
 bool run_gemm(const Gemm& g, Stream stream) {
     if (g.m == 0 || g.n == 0 || g.k == 0) return true;
-    if (g.m < 0 || g.n < 0 || g.k < 0) {
-        throw std::invalid_argument("blas::run_gemm: negative dims");
-    }
-    if (g.w == nullptr || g.x == nullptr || g.y == nullptr) {
-        throw std::invalid_argument("blas::run_gemm: null matrix pointer");
-    }
+    SEPPIA_CHECK(g.m >= 0 && g.n >= 0 && g.k >= 0, "blas::run_gemm: negative dims");
+    SEPPIA_CHECK(g.w != nullptr && g.x != nullptr && g.y != nullptr,
+                 "blas::run_gemm: null matrix pointer");
 
     const int64_t ldw = g.ldw > 0 ? g.ldw : g.k;
     const int64_t ldx = g.ldx > 0 ? g.ldx : g.k;

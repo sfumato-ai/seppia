@@ -2,7 +2,10 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/bump.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
+#include "models/common/weight_helpers.h"
 #include "core/host/os.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/norm/norm.h"
@@ -21,7 +24,7 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-constexpr std::size_t k_align = 256;
+constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr int k_conf_top_k = 8;
 constexpr int k_adaptive_mtp_steps = 5;
 constexpr float k_default_mtp_tau = 0.95f;
@@ -54,18 +57,7 @@ float topk_peak_prob(const float* vals, int k) noexcept {
     return 1.0f / sum;
 }
 
-struct ArenaPack {
-    std::size_t total_bytes = 0;
 
-    std::size_t add(std::size_t bytes, std::size_t align = k_align) noexcept {
-        total_bytes = math::align_up(total_bytes, align);
-        const std::size_t off = total_bytes;
-        total_bytes += bytes;
-        return off;
-    }
-
-    std::size_t finish() const noexcept { return math::align_up(total_bytes, k_align); }
-};
 
 int resolve_mtp_steps(const draft::Settings& settings, float tau) {
     const int def = (tau > 0.0f) ? k_adaptive_mtp_steps : k_default_mtp_steps;
@@ -181,24 +173,28 @@ int MtpDrafter::hc_dim() const noexcept {
     return hc_count * rt_.model_.hidden;
 }
 
+int32_t MtpDrafter::image_token_id() const noexcept {
+    return rt_.model_.ple_image_token_id > 0 ? rt_.model_.ple_image_token_id : 248056;
+}
+
 void MtpDrafter::allocate_fixed_buffers() {
     const int hidden = rt_.model_.hidden;
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
 
-    ArenaPack b;
-    const std::size_t o_hc_cur = b.add(static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16));
-    const std::size_t o_pending = b.add(static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16));
-    const std::size_t o_ckpt = b.add(static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16));
-    const std::size_t o_emb = b.add(static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
-    const std::size_t o_tok = b.add(static_cast<std::size_t>(k_mtp_kv_chunk) * sizeof(int32_t));
+    Bump b = Bump::measure();
+    const std::size_t o_hc_cur = model::bump_offset(b, static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16));
+    const std::size_t o_pending = model::bump_offset(b, static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16));
+    const std::size_t o_ckpt = model::bump_offset(b, static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16));
+    const std::size_t o_emb = model::bump_offset(b, static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16));
+    const std::size_t o_tok = model::bump_offset(b, static_cast<std::size_t>(k_mtp_kv_chunk) * sizeof(int32_t));
     const std::size_t o_draft_tok =
-        b.add(static_cast<std::size_t>(k_max_mtp_steps) * sizeof(int32_t));
+        model::bump_offset(b, static_cast<std::size_t>(k_max_mtp_steps) * sizeof(int32_t));
     const std::size_t o_override_tok =
-        b.add(static_cast<std::size_t>(draft::k_suffix_max_tokens) * sizeof(int32_t));
-    const std::size_t o_stage = b.add(k_stage_conf_off + 128);
+        model::bump_offset(b, static_cast<std::size_t>(draft::k_suffix_max_tokens) * sizeof(int32_t));
+    const std::size_t o_stage = model::bump_offset(b, k_stage_conf_off + 128);
 
-    fixed_arena_.resize(b.finish());
+    fixed_arena_.resize(b.used_bytes(k_align_bytes));
     dev_hc_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_hc_cur));
     dev_pending_hc_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_pending));
     dev_ckpt_hc_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_ckpt));
@@ -210,6 +206,9 @@ void MtpDrafter::allocate_fixed_buffers() {
 
     constexpr std::size_t k_io_bytes = 4096;
     auto pinned = cuda::try_pin(k_io_bytes);
+    if (!pinned) {
+        perf::state().note("unpinned_host", "qwen4::mtp: IO staging buffer fell back to pageable");
+    }
     io_pinned_ = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_io_bytes);
     std::byte* p = io_pinned_.data();
     host_tok_stage_ = reinterpret_cast<int32_t*>(p);
@@ -223,7 +222,7 @@ void MtpDrafter::ensure_stochastic_logits() {
     const std::size_t bytes = math::align_up(static_cast<std::size_t>(max_steps_) *
                                                  static_cast<std::size_t>(rt_.model_.vocab_size) *
                                                  sizeof(float),
-                                             k_align);
+                                             k_align_bytes);
     logits_arena_.resize(bytes);
     dev_draft_logits_ = reinterpret_cast<float*>(logits_arena_.data());
 }
@@ -253,17 +252,17 @@ void MtpDrafter::allocate_scratch() {
 
 void MtpDrafter::ensure_allocated(int ctx_tokens) {
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4::MtpDrafter: ctx_tokens must be >= 16");
-    if (max_ctx_ == ctx_tokens && kv_k_ != nullptr && kv_v_ != nullptr) return;
+    if (max_ctx_tokens_ == ctx_tokens && kv_k_ != nullptr && kv_v_ != nullptr) return;
 
     draft_graphs_.clear();
-    max_ctx_ = ctx_tokens;
-    kv_k_bytes_ = kv::k_bytes(kv_fmt_, max_ctx_, rt_.model_);
-    kv_v_bytes_ = kv::v_bytes(kv_fmt_, max_ctx_, rt_.model_);
+    max_ctx_tokens_ = ctx_tokens;
+    kv_k_bytes_ = kv::k_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
+    kv_v_bytes_ = kv::v_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
 
-    ArenaPack b;
-    const std::size_t o_k = b.add(kv_k_bytes_);
-    const std::size_t o_v = b.add(kv_v_bytes_);
-    kv_arena_.resize(b.finish());
+    Bump b = Bump::measure();
+    const std::size_t o_k = model::bump_offset(b, kv_k_bytes_);
+    const std::size_t o_v = model::bump_offset(b, kv_v_bytes_);
+    kv_arena_.resize(b.used_bytes(k_align_bytes));
     kv_k_ = kv_arena_.at(o_k);
     kv_v_ = kv_arena_.at(o_v);
 
@@ -317,7 +316,7 @@ int MtpDrafter::active_draft_vocab() const noexcept {
 }
 
 void MtpDrafter::stage_single_host_embed(int32_t token, Stream stream) {
-    const int32_t safe = draft::sanitize_token_id(token);
+    const int32_t safe = draft::sanitize_token_id(token, image_token_id());
     SEPPIA_CHECK(safe >= 0 && safe < rt_.model_.vocab_size, "qwen4::mtp: token id out of range");
     const std::size_t rb = static_cast<std::size_t>(rt_.model_.hidden) * sizeof(uint16_t);
     const auto* base = static_cast<const std::byte*>(rt_.weights_->embed.data);
@@ -333,9 +332,9 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
 
     const int64_t rope_delta = rt_.state_->rope_pos_delta;
     for (int i = 0; i < n_kv; ++i) {
-        host_step_stage_->kv_toks[i] = draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)]);
+        host_step_stage_->kv_toks[i] = draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)], image_token_id());
     }
-    host_step_stage_->anchor_tok = draft::sanitize_token_id(anchor_token);
+    host_step_stage_->anchor_tok = draft::sanitize_token_id(anchor_token, image_token_id());
     host_step_stage_->kv_pos[0] = static_cast<int64_t>(kv_cell0);
     host_step_stage_->kv_pos[1] = static_cast<int64_t>(kv_cell0) + rope_delta;
     for (int j = 0; j < steps; ++j) {
@@ -690,7 +689,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
             dec.v_cache = kv_v_;
             dec.pos0 = 0;
             dec.pos_dev = pos_dev;
-            dec.max_ctx_tokens = max_ctx_;
+            dec.max_ctx_tokens = max_ctx_tokens_;
             dec.selected_blocks = nullptr;
             dec.top_blocks = 0;
             dec.scratch = dec_ws.data;
@@ -781,7 +780,7 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
                               int cell0, Stream stream) {
     const int total = static_cast<int>(tokens.size());
     if (total <= 0) return;
-    SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= max_ctx_, "qwen4::mtp: KV pairs exceed max_ctx");
+    SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= max_ctx_tokens_, "qwen4::mtp: KV pairs exceed max_ctx");
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const int rope_delta = static_cast<int>(rt_.state_->rope_pos_delta);
@@ -792,7 +791,7 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
         const int n = std::min(k_mtp_kv_chunk, total - done);
         for (int i = 0; i < n; ++i) {
             host_tok_stage_[i] =
-                draft::sanitize_token_id(tokens[static_cast<std::size_t>(done + i)]);
+                draft::sanitize_token_id(tokens[static_cast<std::size_t>(done + i)], image_token_id());
         }
         const int32_t* tok_dev = nullptr;
         if (!rt_.weights_->embed_on_host) {
@@ -815,7 +814,7 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
                              int start_token_pos, Stream stream) {
     const int n = static_cast<int>(tokens.size());
     if (n <= 0 || taps_bf16_dev == nullptr) return;
-    ensure_allocated(std::max(max_ctx_, rt_.state_->max_ctx));
+    ensure_allocated(std::max(max_ctx_tokens_, rt_.state_->max_ctx));
     observe_tokens(tokens);
 
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
@@ -843,8 +842,8 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
 draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
                                       nn::Tensor<const __nv_bfloat16> first_hc_in,
                                       float temperature, uint64_t seed, Stream stream) {
-    if (cell0 < 0 || cell0 >= max_ctx_) return make_greedy_proposal(dev_draft_tokens_, 0);
-    const int steps = std::min(max_steps_, max_ctx_ - cell0);
+    if (cell0 < 0 || cell0 >= max_ctx_tokens_) return make_greedy_proposal(dev_draft_tokens_, 0);
+    const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
     if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
 
     auto s = static_cast<cudaStream_t>(stream);
@@ -856,7 +855,7 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
 
     stage_step_inputs(anchor_token, {}, 0, cell0, steps, stream);
 
-    const float tau = (!stochastic && max_steps_ > 1) ? resolve_mtp_tau() : 0.0f;
+    const float tau = (!stochastic && max_steps_ > 1) ? tau_ : 0.0f;
     float* const h_conf = conf_vals_host(host_tok_stage_);
     const float* const d_conf = conf_vals_dev(dev_step_stage_);
     int produced = steps;
@@ -884,7 +883,7 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
         }
     } else {
         produced = 0;
-        int32_t cur_tok = draft::sanitize_token_id(anchor_token);
+        int32_t cur_tok = draft::sanitize_token_id(anchor_token, image_token_id());
         for (int j = 0; j < steps; ++j) {
             stage_single_host_embed(cur_tok, stream);
             const int64_t* pos_ptr = dev_step_stage_->step_pos + static_cast<std::size_t>(j) * 2;
@@ -923,7 +922,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     const std::array<int32_t, 1> anchor_arr{anchor_token};
     observe_tokens(anchor_arr);
     const int cell0 = token_pos - 1;
-    if (cell0 < 0 || pending_hc_pos_ != cell0 || cell0 >= max_ctx_) {
+    if (cell0 < 0 || pending_hc_pos_ != cell0 || cell0 >= max_ctx_tokens_) {
         return make_greedy_proposal(dev_draft_tokens_, 0);
     }
 
@@ -932,7 +931,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     const nn::Tensor<const __nv_bfloat16> pending_hc{dev_pending_hc_, 1, hc_dim};
 
     if (temperature <= 0.0f && !rt_.weights_->embed_on_host && graphs_enabled_) {
-        const int steps = std::min(max_steps_, max_ctx_ - cell0);
+        const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
         if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
         const int draft_vocab = active_draft_vocab();
         auto s = static_cast<cudaStream_t>(stream);
@@ -970,8 +969,8 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
 
     if (temperature <= 0.0f && !rt_.weights_->embed_on_host && graphs_enabled_ &&
         accepted <= k_max_decode_m) {
-        const int steps = (chain_cell0 >= 0 && chain_cell0 < max_ctx_)
-                              ? std::min(max_steps_, max_ctx_ - chain_cell0)
+        const int steps = (chain_cell0 >= 0 && chain_cell0 < max_ctx_tokens_)
+                              ? std::min(max_steps_, max_ctx_tokens_ - chain_cell0)
                               : 0;
         if (steps <= 0) {
             if (accepted > 0) {
@@ -1076,9 +1075,9 @@ int32_t MtpDrafter::propose_d1(int32_t anchor_token, int token_pos, Stream strea
     const std::array<int32_t, 1> anchor_arr{anchor_token};
     observe_tokens(anchor_arr);
     const int cell0 = token_pos - 1;
-    SEPPIA_CHECK(cell0 >= 0 && pending_hc_pos_ == cell0 && cell0 < max_ctx_,
+    SEPPIA_CHECK(cell0 >= 0 && pending_hc_pos_ == cell0 && cell0 < max_ctx_tokens_,
                  "qwen4::mtp::propose_d1: invalid pending state");
-    const int steps = std::min(max_steps_, max_ctx_ - cell0);
+    const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
     return run_d1_step(anchor_token, {}, 0, cell0, steps, {dev_pending_hc_, 1, hc_dim()}, nullptr,
                        MtpGraphMode::propose_d1, nullptr, stream);
 }
@@ -1092,10 +1091,10 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
     const int accepted = static_cast<int>(verified_tokens.size()) - 1;
     const int cell0 = first_verified_pos - 1;
     const int chain_cell0 = cell0 + accepted;
-    SEPPIA_CHECK(chain_cell0 >= 0 && chain_cell0 < max_ctx_,
+    SEPPIA_CHECK(chain_cell0 >= 0 && chain_cell0 < max_ctx_tokens_,
                  "qwen4::mtp::advance_d1: anchor cell out of range");
 
-    const int steps = std::min(max_steps_, max_ctx_ - chain_cell0);
+    const int steps = std::min(max_steps_, max_ctx_tokens_ - chain_cell0);
     const int hd = hc_dim();
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
     const nn::Tensor<const __nv_bfloat16> anchor_hc{
@@ -1107,8 +1106,8 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
 }
 
 draft::Proposal MtpDrafter::continue_after_d1(int cell0, Stream stream) {
-    if (cell0 < 0 || cell0 >= max_ctx_) return make_greedy_proposal(dev_draft_tokens_, 0);
-    const int steps = std::min(max_steps_, max_ctx_ - cell0);
+    if (cell0 < 0 || cell0 >= max_ctx_tokens_) return make_greedy_proposal(dev_draft_tokens_, 0);
+    const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
     if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
 
     if (steps > 1) {
@@ -1172,7 +1171,7 @@ void MtpDrafter::finish_round(std::span<const int32_t> accepted_tokens, const in
 }
 
 void MtpDrafter::commit_pending_kv(int32_t token, int cell, Stream stream) {
-    if (cell < 0 || pending_hc_pos_ != cell || cell >= max_ctx_) return;
+    if (cell < 0 || pending_hc_pos_ != cell || cell >= max_ctx_tokens_) return;
     const std::array<int32_t, 1> arr{token};
     commit_verified_kv(arr, reinterpret_cast<const uint16_t*>(dev_pending_hc_), cell, stream);
 }
@@ -1182,7 +1181,7 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens,
     if (tokens.empty() || taps_bf16_dev == nullptr) return;
     observe_tokens(tokens);
     const int n = static_cast<int>(tokens.size());
-    if (cell0 < 0 || cell0 + n > max_ctx_) return;
+    if (cell0 < 0 || cell0 + n > max_ctx_tokens_) return;
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
     if (!rt_.weights_->embed_on_host && graphs_enabled_ && n <= k_max_decode_m) {
         const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
@@ -1267,52 +1266,34 @@ void MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
 
 HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings,
                                    int max_ctx_tokens)
-    : mtp_(rt, settings, max_ctx_tokens),
-      suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap)),
-      stop_d1_enabled_(env::integer_or("SEPPIA_HYBRID_STOP_D1", 1) != 0) {
-    if (settings.suffix_corpus_path.has_value()) {
-        suffix_.load_corpus(*settings.suffix_corpus_path);
-    }
-    uint64_t fp = math::fnv1a64("seppia.qwen4.hybrid_mtp.v1");
-    fp = math::hash_combine(fp, mtp_.fingerprint_hash());
-    fp = math::hash_combine(fp, suffix_.corpus_fingerprint());
-    fingerprint_hash_ = fp;
-}
-
-void HybridMtpDrafter::reset(Stream stream) {
-    mtp_.reset(stream);
-    suffix_.reset();
-}
-
-void HybridMtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                                   int start_token_pos, Stream stream) {
-    if (!tokens.empty()) suffix_.append(start_token_pos, tokens);
-    mtp_.note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
-}
+    : SuffixHybridMixin("seppia.qwen4.hybrid_mtp.v1", settings, max_ctx_tokens,
+                        rt.config().ple_image_token_id > 0 ? rt.config().ple_image_token_id : 248056,
+                        rt, settings, max_ctx_tokens),
+      stop_d1_enabled_(env::integer_or("SEPPIA_HYBRID_STOP_D1", 1) != 0) {}
 
 draft::Proposal HybridMtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
                                           uint64_t seed, Stream stream) {
-    const std::array<int32_t, 1> anchor_arr{draft::sanitize_token_id(anchor_token)};
+    const std::array<int32_t, 1> anchor_arr{draft::sanitize_token_id(anchor_token, placeholder_id_)};
     suffix_.append(token_pos, anchor_arr);
     if (temperature <= 0.0f) {
         const draft::SuffixMatch m = suffix_.lookup(draft::k_suffix_max_tokens);
         if (m.is_strong()) {
-            mtp_.commit_pending_kv(anchor_token, token_pos - 1, stream);
-            return mtp_.override_proposal(
+            inner_.commit_pending_kv(anchor_token, token_pos - 1, stream);
+            return inner_.override_proposal(
                 std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
         }
         const int cell0 = token_pos - 1;
-        if (stop_d1_enabled_ && m.is_d1_candidate(2) && mtp_.has_pending_hc(cell0) &&
-            cell0 < mtp_.max_ctx()) {
-            const int32_t d1 = mtp_.propose_d1(anchor_token, token_pos, stream);
+        if (stop_d1_enabled_ && m.is_d1_candidate(2) && inner_.has_pending_hc(cell0) &&
+            cell0 < inner_.max_ctx()) {
+            const int32_t d1 = inner_.propose_d1(anchor_token, token_pos, stream);
             if (d1 == m.tokens[0]) {
-                return mtp_.override_proposal(
+                return inner_.override_proposal(
                     std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
             }
-            return mtp_.continue_after_d1(cell0, stream);
+            return inner_.continue_after_d1(cell0, stream);
         }
     }
-    return mtp_.propose(anchor_token, token_pos, temperature, seed, stream);
+    return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
 }
 
 draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_tokens,
@@ -1325,65 +1306,28 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
     if (temperature <= 0.0f) {
         const draft::SuffixMatch m = suffix_.lookup(draft::k_suffix_max_tokens);
         if (m.is_strong()) {
-            mtp_.commit_verified_kv(verified_tokens, verified_taps_bf16_dev, first_verified_pos - 1,
-                                    stream);
-            return mtp_.override_proposal(
+            inner_.commit_verified_kv(verified_tokens, verified_taps_bf16_dev,
+                                      first_verified_pos - 1, stream);
+            return inner_.override_proposal(
                 std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
         }
         if (stop_d1_enabled_ && m.is_d1_candidate(2)) {
             const int accepted = static_cast<int>(verified_tokens.size()) - 1;
             const int cell_anchor = first_verified_pos - 1 + accepted;
-            if (cell_anchor >= 0 && cell_anchor < mtp_.max_ctx()) {
-                const int32_t d1 = mtp_.advance_d1(verified_tokens, verified_taps_bf16_dev,
-                                                   first_verified_pos, stream);
+            if (cell_anchor >= 0 && cell_anchor < inner_.max_ctx()) {
+                const int32_t d1 = inner_.advance_d1(verified_tokens, verified_taps_bf16_dev,
+                                                     first_verified_pos, stream);
                 if (d1 == m.tokens[0]) {
-                    return mtp_.override_proposal(
+                    return inner_.override_proposal(
                         std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)),
                         stream);
                 }
-                return mtp_.continue_after_d1(cell_anchor, stream);
+                return inner_.continue_after_d1(cell_anchor, stream);
             }
         }
     }
-    return mtp_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
-                        first_verified_pos, temperature, seed, stream);
-}
-
-void HybridMtpDrafter::finish_round(std::span<const int32_t> accepted_tokens,
-                                    const int32_t* accepted_tokens_dev,
-                                    const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
-                                    Stream stream) {
-    if (!accepted_tokens.empty()) suffix_.append(first_accepted_pos, accepted_tokens);
-    mtp_.finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
-                      first_accepted_pos, stream);
-}
-
-void HybridMtpDrafter::save_checkpoint(Stream stream) {
-    mtp_.save_checkpoint(stream);
-    suffix_.save_checkpoint();
-}
-
-void HybridMtpDrafter::restore_checkpoint(Stream stream) {
-    mtp_.restore_checkpoint(stream);
-    suffix_.restore_checkpoint();
-}
-
-std::vector<ConstDeviceSpan> HybridMtpDrafter::checkpoint_read_spans() const {
-    return mtp_.checkpoint_read_spans();
-}
-
-std::vector<DeviceSpan> HybridMtpDrafter::checkpoint_write_spans() {
-    return mtp_.checkpoint_write_spans();
-}
-
-std::span<const int32_t> HybridMtpDrafter::context_tokens() const noexcept {
-    return mtp_.context_tokens();
-}
-
-void HybridMtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
-    mtp_.adopt_checkpoint(ctx_tokens, stream);
-    suffix_.reset();
-    suffix_.save_checkpoint();
+    return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                          first_verified_pos, temperature, seed, stream);
 }
 
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,

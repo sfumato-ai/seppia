@@ -1,5 +1,6 @@
 #include "core/host/gguf.h"
 
+#include "core/host/check.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"
 
@@ -68,7 +69,7 @@ std::size_t min_elem_bytes(ValueType t) noexcept {
         case ValueType::string:  return 8;
         case ValueType::array:   return 12;
     }
-    return 1;
+    SEPPIA_UNREACHABLE();
 }
 
 ValueType parse_value_type(Cursor& c, uint32_t raw) {
@@ -403,10 +404,6 @@ std::vector<float> File::read_f32(std::string_view name) const {
     const TensorInfo& t = require(name);
     return decode_scalar_f32(t.storage, t.data, t.bytes, t.numel(),
                              "gguf " + mapped_.path().string() + ": tensor " + t.name, false);
-}
-
-void File::advise_dontneed(const std::byte* ptr, std::size_t bytes) const noexcept {
-    mapped_.advise_dontneed_range(ptr, bytes);
 }
 
 }  // namespace seppia::gguf

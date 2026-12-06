@@ -36,6 +36,9 @@ class CudaDisk final : public Store {
                                  Stream stream) override {
         const std::size_t total_bytes = validate_spans(src, "CudaDisk", "park");
         std::vector<std::byte> host(total_bytes);
+        if (total_bytes > 0) {
+            perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
+        }
         copy_spans_d2h(host.data(), src, stream);
         if (total_bytes > 0) cuda::sync_download(stream);
         return inner_->park_bytes(std::move(entry), host);
@@ -52,6 +55,9 @@ class CudaDisk final : public Store {
         std::vector<std::byte> host(dst_bytes);
         if (!inner_->restore_bytes(id, host)) return false;
 
+        if (dst_bytes > 0) {
+            perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
+        }
         copy_spans_h2d(host.data(), dst, stream);
         if (dst_bytes > 0) cuda::sync_setup(stream);
         return true;

@@ -73,16 +73,17 @@ __device__ __forceinline__ void apply_neox_rope_pair(float x0, float x1, int pai
 __global__ void __launch_bounds__(32)
 set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
                   const int32_t* __restrict__ anchor_dev, int32_t mask_token_id, int block_size,
-                  int64_t prefix_len, float temperature, uint64_t seed) {
+                  int64_t commit_start_pos, bool write_commit_pos, int64_t prefix_len,
+                  float temperature) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
         const int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
         params->block_ids[tid] = (tid == 0) ? a : mask_token_id;
     }
     if (tid == 0) {
+        if (write_commit_pos) params->commit_start_pos = commit_start_pos;
         params->prefix_len = prefix_len;
         params->temperature = temperature;
-        params->seed = seed;
         params->draft_count = block_size - 1;
     }
 }
@@ -90,25 +91,6 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
 __global__ void __launch_bounds__(32)
 set_commit_pos_kernel(DeviceParams* __restrict__ params, int64_t commit_start_pos) {
     if (threadIdx.x == 0) params->commit_start_pos = commit_start_pos;
-}
-
-__global__ void __launch_bounds__(32)
-set_advance_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
-                          const int32_t* __restrict__ anchor_dev, int32_t mask_token_id,
-                          int block_size, int64_t commit_start_pos, int64_t prefix_len,
-                          float temperature, uint64_t seed) {
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid < block_size) {
-        const int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
-        params->block_ids[tid] = (tid == 0) ? a : mask_token_id;
-    }
-    if (tid == 0) {
-        params->commit_start_pos = commit_start_pos;
-        params->prefix_len = prefix_len;
-        params->temperature = temperature;
-        params->seed = seed;
-        params->draft_count = block_size - 1;
-    }
 }
 
 __global__ void __launch_bounds__(32)
@@ -303,6 +285,64 @@ quantize_x_q8_1_dflash2_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
     if (lane == 0) q8_d[idx] = d;
 }
 
+template <int M, int Threads>
+__device__ __forceinline__ void q6k_topk_write_stage(const float (&sm_vals)[M][k_max_top_k],
+                                                     const int32_t (&sm_ids)[M][k_max_top_k],
+                                                     int top_k, int tid, float* __restrict__ stage_vals,
+                                                     int32_t* __restrict__ stage_ids) {
+    const int n_blocks = static_cast<int>(gridDim.x);
+    const int blk = static_cast<int>(blockIdx.x);
+    for (int i = tid; i < M * top_k; i += Threads) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        const std::size_t out_idx =
+            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
+             static_cast<std::size_t>(blk)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        stage_vals[out_idx] = sm_vals[pm][pk];
+        stage_ids[out_idx] = sm_ids[pm][pk];
+    }
+}
+
+template <int M, int RedStride>
+__device__ __forceinline__ void q6k_topk_ballot_insert(float (&red_row)[M][RedStride],
+                                                       float (&sm_vals)[M][k_max_top_k],
+                                                       int32_t (&sm_ids)[M][k_max_top_k],
+                                                       float (&sm_kth_val)[M],
+                                                       int32_t (&sm_kth_id)[M], float sum, int r0,
+                                                       int valid_vocab, int top_k, int tid,
+                                                       int lane) {
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    float v = -INFINITY;
+    bool pass = false;
+    if (pm < M && (r0 + pr) < valid_vocab) {
+        v = __bfloat162float(__float2bfloat16_rn(sum));
+        pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
+    }
+    const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFu, pass);
+    if (warp_mask != 0u) {
+        if (pm < M) red_row[pm][pr] = v;
+        __syncwarp();
+        if (pr == 0 && pm < M) {
+            uint32_t mm = (lane == 0) ? (warp_mask & 0xFFFFu) : (warp_mask >> 16);
+            while (mm != 0u) {
+                const int ri = __ffs(static_cast<int>(mm)) - 1;
+                mm &= (mm - 1u);
+                const float cv = red_row[pm][ri];
+                const int cid = r0 + ri;
+                if (seppia::kernels::common::topk_better(cv, cid, sm_kth_val[pm], sm_kth_id[pm])) {
+                    seppia::kernels::common::insert_topk_smem(sm_vals[pm], sm_ids[pm], top_k, cv,
+                                                              cid);
+                    sm_kth_val[pm] = sm_vals[pm][top_k - 1];
+                    sm_kth_id[pm] = sm_ids[pm][top_k - 1];
+                }
+            }
+        }
+    }
+}
+
 template <int M, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
@@ -427,19 +467,7 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
     }
     __syncthreads();
 
-    const int n_blocks = static_cast<int>(gridDim.x);
-    const int blk = static_cast<int>(blockIdx.x);
-    for (int i = tid; i < M * top_k; i += 256) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
-        const std::size_t out_idx =
-            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
-             static_cast<std::size_t>(blk)) *
-                static_cast<std::size_t>(top_k) +
-            static_cast<std::size_t>(pk);
-        stage_vals[out_idx] = sm_vals[0][pm][pk];
-        stage_ids[out_idx] = sm_ids[0][pm][pk];
-    }
+    q6k_topk_write_stage<M, 256>(sm_vals[0], sm_ids[0], top_k, tid, stage_vals, stage_ids);
 }
 
 template <int M, seppia::kernels::l2::Evict Evict>
@@ -573,51 +601,16 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
 
         const int pm = tid >> 4;
         const int pr = tid & 15;
-        float v = -INFINITY;
-        bool pass = false;
-        if (pm < M && (r0 + pr) < valid_vocab) {
-            const float sum = sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
-                              sm.red[3][pm][pr];
-            v = __bfloat162float(__float2bfloat16_rn(sum));
-            pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
-        }
-        const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFu, pass);
-        if (warp_mask != 0u) {
-            if (pm < M) sm.red[0][pm][pr] = v;
-            __syncwarp();
-            if (pr == 0 && pm < M) {
-                uint32_t mm = (lane == 0) ? (warp_mask & 0xFFFFu) : (warp_mask >> 16);
-                while (mm != 0u) {
-                    const int ri = __ffs(static_cast<int>(mm)) - 1;
-                    mm &= (mm - 1u);
-                    const float cv = sm.red[0][pm][ri];
-                    const int cid = r0 + ri;
-                    if (seppia::kernels::common::topk_better(cv, cid, sm_kth_val[pm],
-                                                             sm_kth_id[pm])) {
-                        seppia::kernels::common::insert_topk_smem(sm_vals[pm], sm_ids[pm], top_k,
-                                                                  cv, cid);
-                        sm_kth_val[pm] = sm_vals[pm][top_k - 1];
-                        sm_kth_id[pm] = sm_ids[pm][top_k - 1];
-                    }
-                }
-            }
-        }
+        const float sum = (pm < M && (r0 + pr) < valid_vocab)
+                              ? (sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
+                                 sm.red[3][pm][pr])
+                              : 0.0f;
+        q6k_topk_ballot_insert<M>(sm.red[0], sm_vals, sm_ids, sm_kth_val, sm_kth_id, sum, r0,
+                                  valid_vocab, top_k, tid, lane);
         __syncthreads();
     }
 
-    const int n_blocks = static_cast<int>(gridDim.x);
-    const int blk = static_cast<int>(blockIdx.x);
-    for (int i = tid; i < M * top_k; i += 128) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
-        const std::size_t out_idx =
-            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
-             static_cast<std::size_t>(blk)) *
-                static_cast<std::size_t>(top_k) +
-            static_cast<std::size_t>(pk);
-        stage_vals[out_idx] = sm_vals[pm][pk];
-        stage_ids[out_idx] = sm_ids[pm][pk];
-    }
+    q6k_topk_write_stage<M, 128>(sm_vals, sm_ids, top_k, tid, stage_vals, stage_ids);
 }
 
 template <int M, int ChunksPerStep, bool Gather, seppia::kernels::l2::Evict Evict>
@@ -736,51 +729,12 @@ q6k_topk_mma_cpasync_kernel(const uint8_t* __restrict__ w_data, const int32_t* _
 
         const float sum = seppia::kernels::dense::mma_cpasync_reduce_row<M, k_warps>(
             sm.red, acc, tid, warp, rg, t, r0, valid_vocab);
-        const int pm = tid >> 4;
-        const int pr = tid & 15;
-        float v = -INFINITY;
-        bool pass = false;
-        if (pm < M && (r0 + pr) < valid_vocab) {
-            v = __bfloat162float(__float2bfloat16_rn(sum));
-            pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
-        }
-        const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFu, pass);
-        if (warp_mask != 0u) {
-            if (pm < M) sm.red[0][pm][pr] = v;
-            __syncwarp();
-            if (pr == 0 && pm < M) {
-                uint32_t mm = (lane == 0) ? (warp_mask & 0xFFFFu) : (warp_mask >> 16);
-                while (mm != 0u) {
-                    const int ri = __ffs(static_cast<int>(mm)) - 1;
-                    mm &= (mm - 1u);
-                    const float cv = sm.red[0][pm][ri];
-                    const int cid = r0 + ri;
-                    if (seppia::kernels::common::topk_better(cv, cid, sm_kth_val[pm],
-                                                             sm_kth_id[pm])) {
-                        seppia::kernels::common::insert_topk_smem(sm_vals[pm], sm_ids[pm], top_k,
-                                                                  cv, cid);
-                        sm_kth_val[pm] = sm_vals[pm][top_k - 1];
-                        sm_kth_id[pm] = sm_ids[pm][top_k - 1];
-                    }
-                }
-            }
-        }
+        q6k_topk_ballot_insert<M>(sm.red[0], sm_vals, sm_ids, sm_kth_val, sm_kth_id, sum, r0,
+                                  valid_vocab, top_k, tid, lane);
         __syncthreads();
     }
 
-    const int n_blocks = static_cast<int>(gridDim.x);
-    const int blk = static_cast<int>(blockIdx.x);
-    for (int i = tid; i < M * top_k; i += k_threads) {
-        const int pm = i / top_k;
-        const int pk = i - pm * top_k;
-        const std::size_t out_idx =
-            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
-             static_cast<std::size_t>(blk)) *
-                static_cast<std::size_t>(top_k) +
-            static_cast<std::size_t>(pk);
-        stage_vals[out_idx] = sm_vals[pm][pk];
-        stage_ids[out_idx] = sm_ids[pm][pk];
-    }
+    q6k_topk_write_stage<M, k_threads>(sm_vals, sm_ids, top_k, tid, stage_vals, stage_ids);
 }
 
 __global__ void __launch_bounds__(256)
@@ -1143,49 +1097,6 @@ grouped_conv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __
     } else {
         out[row_off + static_cast<std::size_t>(col)] = fin;
     }
-}
-
-__global__ void __launch_bounds__(256)
-split_qkv_kernel(const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ q,
-                 __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, int q_dim,
-                 int kv_dim) {
-    const int row = static_cast<int>(blockIdx.x);
-    const int total = q_dim + 2 * kv_dim;
-    const int col = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
-    if (col >= total) return;
-
-    const __nv_bfloat16 val =
-        qkv[static_cast<std::size_t>(row) * static_cast<std::size_t>(total) +
-            static_cast<std::size_t>(col)];
-    if (col < q_dim) {
-        q[static_cast<std::size_t>(row) * static_cast<std::size_t>(q_dim) +
-          static_cast<std::size_t>(col)] = val;
-    } else if (col < q_dim + kv_dim) {
-        k[static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_dim) +
-          static_cast<std::size_t>(col - q_dim)] = val;
-    } else {
-        v[static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_dim) +
-          static_cast<std::size_t>(col - q_dim - kv_dim)] = val;
-    }
-}
-
-__global__ void __launch_bounds__(256)
-store_ring_kv_kernel(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
-                     __nv_bfloat16* __restrict__ k_ring, __nv_bfloat16* __restrict__ v_ring,
-                     int64_t start_pos, int ring_slots, int kv_dim) {
-    const int row = static_cast<int>(blockIdx.x);
-    const int col = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
-    if (col >= kv_dim) return;
-
-    const int64_t slot = (start_pos + static_cast<int64_t>(row)) % static_cast<int64_t>(ring_slots);
-    const std::size_t src =
-        static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_dim) +
-        static_cast<std::size_t>(col);
-    const std::size_t dst =
-        static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
-        static_cast<std::size_t>(col);
-    k_ring[dst] = k[src];
-    v_ring[dst] = v[src];
 }
 
 constexpr int k_attn_bc = 16;
@@ -2143,11 +2054,11 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                uint64_t seed, Stream stream) {
+                Stream stream) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2::set_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
-                                            block_size, prefix_len, temperature, seed);
+                                            block_size, 0, false, prefix_len, temperature);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2161,13 +2072,13 @@ void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream s
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        uint64_t seed, Stream stream) {
+                        Stream stream) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size &&
                      commit_start_pos >= 0,
                  "dflash2::set_advance_params: invalid arguments");
-    set_advance_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev,
-                                                    mask_token_id, block_size, commit_start_pos,
-                                                    prefix_len, temperature, seed);
+    set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
+                                            block_size, commit_start_pos, true, prefix_len,
+                                            temperature);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2279,18 +2190,18 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(w_bytes) & 15u) == 0u;
     auto launch = [&](auto mc) {
-        constexpr int MM = std::decay_t<decltype(mc)>::value;
-        if constexpr (MM >= 4) {
+        constexpr int k_m = std::decay_t<decltype(mc)>::value;
+        if constexpr (k_m >= 4) {
             if (aligned16) {
-                launch_q6k_topk_cpasync<MM, 1>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
+                launch_q6k_topk_cpasync<k_m, 1>(grid, stream, w_bytes, w.row_map, k, valid_vocab,
                                                top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
             } else {
-                q6k_topk_mma_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 128, 0, stream>>>(
+                q6k_topk_mma_kernel<k_m, seppia::kernels::l2::Evict::first><<<grid, 128, 0, stream>>>(
                     w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
                     stage_ids);
             }
         } else {
-            q6k_topk_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 256, 0, stream>>>(
+            q6k_topk_kernel<k_m, seppia::kernels::l2::Evict::first><<<grid, 256, 0, stream>>>(
                 w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
                 stage_ids);
         }
@@ -2414,40 +2325,6 @@ void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv
     CUDA_CHECK(cudaGetLastError());
 }
 
-void split_qkv(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
-               int tokens, int q_dim, int kv_dim, Stream stream) {
-    if (tokens <= 0) return;
-    SEPPIA_CHECK(qkv != nullptr && q != nullptr && k != nullptr && v != nullptr,
-                 "dflash2::split_qkv: null pointer");
-    const int total = q_dim + 2 * kv_dim;
-    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>((total + 255) / 256));
-    split_qkv_kernel<<<grid, 256, 0, stream>>>(qkv, q, k, v, q_dim, kv_dim);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void split_kv(const __nv_bfloat16* kv, __nv_bfloat16* k, __nv_bfloat16* v, int tokens, int kv_dim,
-              Stream stream) {
-    if (tokens <= 0) return;
-    SEPPIA_CHECK(kv != nullptr && k != nullptr && v != nullptr, "dflash2::split_kv: null pointer");
-    const int total = 2 * kv_dim;
-    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>((total + 255) / 256));
-    split_qkv_kernel<<<grid, 256, 0, stream>>>(kv, nullptr, k, v, 0, kv_dim);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void store_ring_kv(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* k_ring,
-                   __nv_bfloat16* v_ring, int tokens, int64_t start_pos, int ring_slots,
-                   int kv_dim, Stream stream) {
-    if (tokens <= 0) return;
-    SEPPIA_CHECK(k != nullptr && v != nullptr && k_ring != nullptr && v_ring != nullptr &&
-                     ring_slots > 0 && kv_dim > 0,
-                 "dflash2::store_ring_kv: invalid arguments");
-    const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>((kv_dim + 255) / 256));
-    store_ring_kv_kernel<<<grid, 256, 0, stream>>>(k, v, k_ring, v_ring, start_pos, ring_slots,
-                                                   kv_dim);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 std::size_t block_attention_scratch_bytes(int block_size, int q_heads, int kv_heads,
                                         int head_dim) noexcept {
     if (block_size <= 0 || q_heads <= 0 || kv_heads <= 0 || (q_heads % kv_heads) != 0) return 0;
@@ -2547,12 +2424,9 @@ void topk_candidates(const float* logits, int rows, int valid_vocab, int row_str
 void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
                    const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
-                   float temperature, const uint64_t* seed_dev, uint64_t seed, int slots,
-                   int top_k, int rank, float post_softcap, int32_t* draft_tokens_out,
-                   int32_t* draft_count_out, float* draft_confidences_out, float conf_threshold,
-                   Stream stream) {
-    (void)seed_dev;
-    (void)seed;
+                   float temperature, int slots, int top_k, int rank, float post_softcap,
+                   int32_t* draft_tokens_out, int32_t* draft_count_out,
+                   float* draft_confidences_out, float conf_threshold, Stream stream) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,

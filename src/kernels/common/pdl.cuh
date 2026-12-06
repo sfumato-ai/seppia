@@ -58,6 +58,25 @@ __device__ __forceinline__ int64_t pdl_load_dep_i64(const int64_t* ptr) {
     return static_cast<int64_t>(v);
 }
 
+__device__ __forceinline__ float pdl_load_dep_f32(const float* ptr) {
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ uint32_t atomic_add_acq_rel(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "l"(addr), "r"(val)
+                 : "memory");
+    return old;
+#else
+    return atomicAdd(addr, val);
+#endif
+}
+
 template <class... Params, class... Args>
 cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t smem_bytes,
                        cudaStream_t stream, bool enable_pdl, Args&&... args) {

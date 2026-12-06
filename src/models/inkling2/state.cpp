@@ -22,7 +22,7 @@
 namespace seppia::models::inkling2 {
 namespace {
 
-constexpr std::size_t k_ckpt_align = 256;
+constexpr std::size_t k_ckpt_align_bytes = 256;
 constexpr std::size_t k_ring_bytes =
     static_cast<std::size_t>(k_sliding_visits) * k_window * k_kv_dim * sizeof(uint16_t);
 constexpr std::size_t k_pos_bytes =
@@ -183,30 +183,32 @@ DecodeOut layout_decode_out(Bump& b, int m, bool has_history) {
 std::size_t measure_decode_out(int m, bool has_history) {
     Bump b = Bump::measure();
     (void)layout_decode_out(b, m, has_history);
-    return b.used_bytes(ScratchArena::k_align);
+    return b.used_bytes(ScratchArena::k_align_bytes);
 }
 
 std::size_t undo_bytes() noexcept {
-    constexpr std::size_t a = ScratchArena::k_align;
+    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
     return math::align_up(static_cast<std::size_t>(k_visits) * kernels::control::k_conv_row_floats *
                               sizeof(float),
-                          a) +
+                          k_align_bytes) +
            2 * math::align_up(static_cast<std::size_t>(k_sliding_visits) * k_kv_dim *
                                   sizeof(uint16_t),
-                              a) +
-           math::align_up(static_cast<std::size_t>(k_sliding_visits) * sizeof(int64_t), a);
+                              k_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_sliding_visits) * sizeof(int64_t),
+                          k_align_bytes);
 }
 
 std::size_t backup_bytes() noexcept {
-    constexpr std::size_t a = ScratchArena::k_align;
+    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
     return 2 * math::align_up(static_cast<std::size_t>(k_visits) * 3 * k_kv_dim * sizeof(float),
-                              a) +
+                              k_align_bytes) +
            2 * math::align_up(static_cast<std::size_t>(k_visits) * 3 * k_hidden * sizeof(float),
-                              a) +
+                              k_align_bytes) +
            2 * math::align_up(static_cast<std::size_t>(k_sliding_visits) * 8 * k_kv_dim *
                                   sizeof(uint16_t),
-                              a) +
-           math::align_up(static_cast<std::size_t>(k_sliding_visits) * 8 * sizeof(int64_t), a);
+                              k_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_sliding_visits) * 8 * sizeof(int64_t),
+                          k_align_bytes);
 }
 
 }
@@ -261,9 +263,9 @@ std::size_t State::checkpoint_bytes() const noexcept {
     std::size_t total = 0;
     for (const CheckpointPart& part : checkpoint_parts(*this)) {
         if (part.bytes == 0) continue;
-        total = math::align_up(total, k_ckpt_align) + part.bytes;
+        total = math::align_up(total, k_ckpt_align_bytes) + part.bytes;
     }
-    return math::align_up(total, k_ckpt_align);
+    return math::align_up(total, k_ckpt_align_bytes);
 }
 
 void State::save_checkpoint(void* dst_dev, Stream stream) const {
@@ -272,7 +274,7 @@ void State::save_checkpoint(void* dst_dev, Stream stream) const {
     std::size_t off = 0;
     for (const CheckpointPart& part : checkpoint_parts(*this)) {
         if (part.bytes == 0) continue;
-        off = math::align_up(off, k_ckpt_align);
+        off = math::align_up(off, k_ckpt_align_bytes);
         CUDA_CHECK(cudaMemcpyAsync(dst + off, part.ptr, part.bytes, cudaMemcpyDeviceToDevice, stream));
         off += part.bytes;
     }
@@ -284,7 +286,7 @@ void State::restore_checkpoint(const void* src_dev, Stream stream) {
     std::size_t off = 0;
     for (const CheckpointPart& part : checkpoint_parts(*this)) {
         if (part.bytes == 0) continue;
-        off = math::align_up(off, k_ckpt_align);
+        off = math::align_up(off, k_ckpt_align_bytes);
         CUDA_CHECK(cudaMemcpyAsync(part.ptr, src + off, part.bytes, cudaMemcpyDeviceToDevice, stream));
         off += part.bytes;
     }
@@ -447,25 +449,25 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     const auto moe_wb = kernels::moe::workspace_bytes(facts, profile.precision.paths, max_m, 0);
     const auto head_wb = kernels::head::workspace_bytes(max_m);
 
-    sc->attn_counter_bytes = math::align_up(attn_wb.counter_bytes, k_align);
-    sc->dense_counter_bytes = math::align_up(dense_wb.counter_bytes, k_align);
-    sc->moe_counter_bytes = math::align_up(moe_wb.counter_bytes, k_align);
-    sc->head_counter_bytes = math::align_up(head_wb.counter_bytes, k_align);
+    sc->attn_counter_bytes = math::align_up(attn_wb.counter_bytes, k_align_bytes);
+    sc->dense_counter_bytes = math::align_up(dense_wb.counter_bytes, k_align_bytes);
+    sc->moe_counter_bytes = math::align_up(moe_wb.counter_bytes, k_align_bytes);
+    sc->head_counter_bytes = math::align_up(head_wb.counter_bytes, k_align_bytes);
     sc->counters_total_bytes = sc->attn_counter_bytes + sc->dense_counter_bytes +
                                sc->moe_counter_bytes + sc->head_counter_bytes;
 
     const std::size_t active_sets = 1 + (enable_spec ? k_decode_widths.size() : 1);
     const std::size_t ptr_pool_bytes =
-        math::align_up(active_sets * count_block_ptrs_per_set() * sizeof(const float*), k_align);
+        math::align_up(active_sets * count_block_ptrs_per_set() * sizeof(const float*), k_align_bytes);
 
     const std::size_t ctrl_bytes =
-        math::align_up(sizeof(int64_t), k_align) + math::align_up(8 * sizeof(int64_t), k_align) +
-        math::align_up(8 * sizeof(int32_t), k_align) + math::align_up(sizeof(int32_t), k_align) +
-        math::align_up(sizeof(kernels::head::AcceptResult), k_align) + 2 * undo_bytes() +
+        math::align_up(sizeof(int64_t), k_align_bytes) + math::align_up(8 * sizeof(int64_t), k_align_bytes) +
+        math::align_up(8 * sizeof(int32_t), k_align_bytes) + math::align_up(sizeof(int32_t), k_align_bytes) +
+        math::align_up(sizeof(kernels::head::AcceptResult), k_align_bytes) + 2 * undo_bytes() +
         (enable_spec ? backup_bytes() : 0);
 
     const std::size_t ckpt_logits_bytes =
-        math::align_up(static_cast<std::size_t>(k_logits_stride) * sizeof(float), k_align);
+        math::align_up(static_cast<std::size_t>(k_logits_stride) * sizeof(float), k_align_bytes);
 
     std::array<std::size_t, k_decode_widths.size()> dec_out_bytes{};
     for (int s = 0; s < static_cast<int>(k_decode_widths.size()); ++s) {
@@ -475,9 +477,9 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         }
     }
 
-    const std::size_t pf_bytes = math::align_up(prefill_scratch_bytes, k_align);
-    const std::size_t ckpt_bytes = math::align_up(state.checkpoint_bytes(), k_align);
-    const std::size_t dec_bytes = math::align_up(decode_scratch_bytes, k_align);
+    const std::size_t pf_bytes = math::align_up(prefill_scratch_bytes, k_align_bytes);
+    const std::size_t ckpt_bytes = math::align_up(state.checkpoint_bytes(), k_align_bytes);
+    const std::size_t dec_bytes = math::align_up(decode_scratch_bytes, k_align_bytes);
 
     constexpr int k_life_prefill_end = 10;
     constexpr int k_life_ckpt_start = 10;
@@ -486,44 +488,44 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     constexpr int k_life_inf = 100;
 
     enum SlotId : int {
-        k_slot_counters = 0,
-        k_slot_ctrl,
-        k_slot_ptrs,
-        k_slot_ckpt_logits,
-        k_slot_out0,
-        k_slot_out1,
-        k_slot_out2,
-        k_slot_out3,
-        k_slot_out4,
-        k_slot_prefill,
-        k_slot_ckpt,
-        k_slot_decode,
-        k_slot_count,
+        counters = 0,
+        ctrl,
+        ptrs,
+        ckpt_logits,
+        out0,
+        out1,
+        out2,
+        out3,
+        out4,
+        prefill,
+        ckpt,
+        decode,
+        slot_count,
     };
 
-    std::array<layout::Slot, k_slot_count> slots{};
-    slots[k_slot_counters] = {sc->counters_total_bytes, 0, k_life_inf, k_align};
-    slots[k_slot_ctrl] = {ctrl_bytes, 0, k_life_inf, k_align};
-    slots[k_slot_ptrs] = {ptr_pool_bytes, 0, k_life_inf, k_align};
-    slots[k_slot_ckpt_logits] = {ckpt_logits_bytes, 0, k_life_inf, k_align};
-    slots[k_slot_out0] = {dec_out_bytes[0], 0, k_life_inf, k_align};
-    slots[k_slot_out1] = {dec_out_bytes[1], 0, k_life_inf, k_align};
-    slots[k_slot_out2] = {dec_out_bytes[2], 0, k_life_inf, k_align};
-    slots[k_slot_out3] = {dec_out_bytes[3], 0, k_life_inf, k_align};
-    slots[k_slot_out4] = {dec_out_bytes[4], 0, k_life_inf, k_align};
-    slots[k_slot_prefill] = {pf_bytes, 0, k_life_prefill_end, k_align};
-    slots[k_slot_ckpt] = {ckpt_bytes, k_life_ckpt_start, k_life_decode_end, k_align};
-    slots[k_slot_decode] = {dec_bytes, k_life_decode_start, k_life_decode_end, k_align};
+    std::array<layout::Slot, slot_count> slots{};
+    slots[counters] = {sc->counters_total_bytes, 0, k_life_inf, k_align_bytes};
+    slots[ctrl] = {ctrl_bytes, 0, k_life_inf, k_align_bytes};
+    slots[ptrs] = {ptr_pool_bytes, 0, k_life_inf, k_align_bytes};
+    slots[ckpt_logits] = {ckpt_logits_bytes, 0, k_life_inf, k_align_bytes};
+    slots[out0] = {dec_out_bytes[0], 0, k_life_inf, k_align_bytes};
+    slots[out1] = {dec_out_bytes[1], 0, k_life_inf, k_align_bytes};
+    slots[out2] = {dec_out_bytes[2], 0, k_life_inf, k_align_bytes};
+    slots[out3] = {dec_out_bytes[3], 0, k_life_inf, k_align_bytes};
+    slots[out4] = {dec_out_bytes[4], 0, k_life_inf, k_align_bytes};
+    slots[prefill] = {pf_bytes, 0, k_life_prefill_end, k_align_bytes};
+    slots[ckpt] = {ckpt_bytes, k_life_ckpt_start, k_life_decode_end, k_align_bytes};
+    slots[decode] = {dec_bytes, k_life_decode_start, k_life_decode_end, k_align_bytes};
 
-    const layout::Placement placed = layout::pack_slots(slots, k_align);
+    const layout::Placement placed = layout::pack_slots(slots, k_align_bytes);
     sc->arena.resize(placed);
     CUDA_CHECK(cudaMemsetAsync(sc->arena.data(), 0, sc->arena.capacity_bytes(), stream));
 
     auto slot_ptr = [&](int id) -> void* { return sc->arena.at(placed.offsets[id]); };
 
     {
-        Bump b = Bump::over(slot_ptr(k_slot_counters), sc->counters_total_bytes);
-        sc->counters_base = static_cast<uint32_t*>(slot_ptr(k_slot_counters));
+        Bump b = Bump::over(slot_ptr(counters), sc->counters_total_bytes);
+        sc->counters_base = static_cast<uint32_t*>(slot_ptr(counters));
         sc->attn_counters = sc->attn_counter_bytes > 0
                                 ? reinterpret_cast<uint32_t*>(b.alloc<std::byte>(sc->attn_counter_bytes))
                                 : nullptr;
@@ -540,7 +542,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     }
 
     {
-        Bump b = Bump::over(slot_ptr(k_slot_ctrl), ctrl_bytes);
+        Bump b = Bump::over(slot_ptr(ctrl), ctrl_bytes);
         sc->pos_dev = b.alloc<int64_t>(1);
         sc->token_dev = b.alloc<int64_t>(8);
         sc->sampled_dev = b.alloc<int32_t>(8);
@@ -569,19 +571,19 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         }
     }
 
-    sc->checkpoint_logits_dev = static_cast<float*>(slot_ptr(k_slot_ckpt_logits));
-    sc->block_ptr_pool_dev = static_cast<const float**>(slot_ptr(k_slot_ptrs));
-    sc->prefill_base = slot_ptr(k_slot_prefill);
+    sc->checkpoint_logits_dev = static_cast<float*>(slot_ptr(ckpt_logits));
+    sc->block_ptr_pool_dev = static_cast<const float**>(slot_ptr(ptrs));
+    sc->prefill_base = slot_ptr(prefill);
     sc->prefill_bytes = pf_bytes;
-    sc->checkpoint_ptr = slot_ptr(k_slot_ckpt);
+    sc->checkpoint_ptr = slot_ptr(ckpt);
     sc->checkpoint_bytes = state.checkpoint_bytes();
-    sc->decode_base = slot_ptr(k_slot_decode);
+    sc->decode_base = slot_ptr(decode);
     sc->decode_bytes = dec_bytes;
 
     for (int s = 0; s < static_cast<int>(k_decode_widths.size()); ++s) {
         const auto su = static_cast<std::size_t>(s);
         if (!sc->width_enabled[su]) continue;
-        Bump b = Bump::over(slot_ptr(k_slot_out0 + s), dec_out_bytes[su]);
+        Bump b = Bump::over(slot_ptr(out0 + s), dec_out_bytes[su]);
         sc->decode_out[su] = layout_decode_out(b, k_decode_widths[su], s > 0);
     }
 

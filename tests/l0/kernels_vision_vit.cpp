@@ -21,8 +21,8 @@ void patch_position(int p, int cols, int& row, int& col) noexcept {
 }
 
 bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
-    const int rows = (height + vk::k_tile - 1) / vk::k_tile;
-    const int cols = (width + vk::k_tile - 1) / vk::k_tile;
+    const int rows = (height + vk::k_tile_px - 1) / vk::k_tile_px;
+    const int cols = (width + vk::k_tile_px - 1) / vk::k_tile_px;
     const int patches = 4 * rows * cols;
     const int out_rows = patches + 5;
     std::vector<uint8_t> rgb(static_cast<std::size_t>(height) * width * 3);
@@ -43,8 +43,8 @@ bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
         for (int e = 0; e < vk::k_patch_dim; ++e) {
             uint16_t want = 0;
             if (p < patches) {
-                const int y = row * vk::k_patch + e / 60;
-                const int x = col * vk::k_patch + (e / 3) % vk::k_patch;
+                const int y = row * vk::k_patch_px + e / 60;
+                const int x = col * vk::k_patch_px + (e / 3) % vk::k_patch_px;
                 const int c = e % 3;
                 const float v =
                     (y < height && x < width)

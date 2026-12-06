@@ -10,6 +10,8 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
+#include "models/common/weight_helpers.h"
+#include "nn/moe.h"
 #include "kernels/rope/rope.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/qwen4_kernels.h"
@@ -25,61 +27,6 @@
 
 namespace seppia::models::qwen4 {
 namespace {
-
-std::optional<weights::DenseFormat> ple_storage_to_dense(weights::Storage s) noexcept {
-    switch (s) {
-        case weights::Storage::bf16:   return weights::DenseFormat::bf16;
-        case weights::Storage::q4_0:   return weights::DenseFormat::q4_0;
-        case weights::Storage::q5_0:   return weights::DenseFormat::q5_0;
-        case weights::Storage::q8_0:   return weights::DenseFormat::q8_0;
-        case weights::Storage::q4_k:   return weights::DenseFormat::q4_k;
-        case weights::Storage::q5_k:   return weights::DenseFormat::q5_k;
-        case weights::Storage::q6_k:   return weights::DenseFormat::q6_k;
-        case weights::Storage::iq4_nl: return weights::DenseFormat::iq4_nl;
-        case weights::Storage::iq4_xs: return weights::DenseFormat::iq4_xs;
-        case weights::Storage::mxfp4:  return weights::DenseFormat::mxfp4;
-        default:                       return std::nullopt;
-    }
-}
-
-template <class Fp8Fn, class Q8Fn, class Int8Fn, class Bf16Fn>
-void run_moe_prefill_stage(nn::Ctx& c, const weights::Expert& experts, weights::ExpertFormat fmt,
-                           weights::GateUpLayout layout, bool is_gate_up, const uint16_t* in_bf16,
-                           int q_rows, int q_cols, int tokens,
-                           const kernels::moe::RouteWork& work, uint16_t* out_bf16,
-                           const gpu::Facts& facts, const kernels::moe::Shape& shape, Fp8Fn fp8_fn,
-                           Q8Fn q8_fn, Int8Fn int8_fn, Bf16Fn bf16_fn) {
-    const bool use_fp8 =
-        kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, facts, shape);
-    const bool use_q8 =
-        !use_fp8 && kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, facts, shape);
-    const bool use_int8 =
-        !use_fp8 && !use_q8 && !facts.has_fp8 &&
-        kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, facts, shape);
-    auto tmp = c.scope();
-    if (use_fp8) {
-        auto q_codes = c.alloc<uint8_t>(q_rows, q_cols);
-        auto q_scales = c.alloc<float>(q_rows, 1);
-        if (c.is_measuring()) return;
-        kernels::moe::quantize_fp8(in_bf16, q_rows, q_cols, q_codes.data, q_scales.data, c.stream);
-        fp8_fn(experts, q_codes.data, q_scales.data, tokens, work, out_bf16, facts, c.stream);
-    } else if (use_q8) {
-        auto q_codes = c.alloc<int8_t>(q_rows, q_cols);
-        auto q_ds = c.alloc<float>(q_rows, (q_cols / 32) * 2);
-        if (c.is_measuring()) return;
-        kernels::moe::quantize_q8(in_bf16, q_rows, q_cols, q_codes.data, q_ds.data, c.stream);
-        q8_fn(experts, q_codes.data, q_ds.data, tokens, work, out_bf16, facts, c.stream);
-    } else if (use_int8) {
-        auto q_codes = c.alloc<int8_t>(q_rows, q_cols);
-        auto q_scales = c.alloc<float>(q_rows, 1);
-        if (c.is_measuring()) return;
-        kernels::moe::quantize_int8(in_bf16, q_rows, q_cols, q_codes.data, q_scales.data, c.stream);
-        int8_fn(experts, q_codes.data, q_scales.data, tokens, work, out_bf16, facts, c.stream);
-    } else {
-        if (c.is_measuring()) return;
-        bf16_fn(experts, in_bf16, tokens, work, out_bf16, facts, c.stream);
-    }
-}
 
 bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                       std::initializer_list<const weights::Dense*> ws) {
@@ -405,8 +352,10 @@ bool Qwen4Runtime::next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fus
 
 void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const int32_t> ids) {
     if (tbl == nullptr || ids.empty()) return;
+    std::exception_ptr pending_err;
     {
         std::lock_guard<std::mutex> lock(mu);
+        if (err) pending_err = std::exchange(err, nullptr);
         if (stop) return;
         if (!thread.joinable()) {
             thread = std::thread([this] {
@@ -422,11 +371,17 @@ void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const i
                         cur_tbl = table;
                         local_rows.swap(rows);
                     }
-                    if (cur_tbl != nullptr && !local_rows.empty()) {
-                        cur_tbl->gather_rows_raw(local_rows, nullptr);
+                    std::exception_ptr step_err;
+                    try {
+                        if (cur_tbl != nullptr && !local_rows.empty()) {
+                            cur_tbl->gather_rows_raw(local_rows, nullptr);
+                        }
+                    } catch (...) {
+                        step_err = std::current_exception();
                     }
                     {
                         std::lock_guard<std::mutex> lk(mu);
+                        if (step_err && !err) err = step_err;
                         done_seq = seq;
                     }
                 }
@@ -436,6 +391,7 @@ void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const i
         rows.assign(ids.begin(), ids.end());
         ++pending_seq;
     }
+    if (pending_err) std::rethrow_exception(pending_err);
     cv.notify_one();
 }
 
@@ -642,7 +598,7 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
     auto ple_emb = c.alloc<__nv_bfloat16>(tokens, pp.embed_dim);
     if (!c.is_measuring()) {
         const weights::Storage st = weights_->ple_table.storage();
-        if (const auto dfmt = ple_storage_to_dense(st); dfmt.has_value()) {
+        if (const auto dfmt = model::storage_to_dense(st); dfmt.has_value()) {
             weights::Dense raw_d{state_->ple_dev_raw.data(), nullptr, nullptr, nullptr,
                                  tokens * pp.n_heads,        pp.head_dim, 0,   *dfmt};
             kernels::dense::dequant_rows(raw_d, ple_emb.data, c.stream);
@@ -1287,7 +1243,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             auto up_sc = c.scope();
             auto up_buf = run_linear_bf16_prepared(c, lw.moe.shared_up, x, q8_x, &qx_sh);
             if (!c.is_measuring()) {
-                kernels_q4::swiglu_split_bf16(gate_buf.data, up_buf.data, gate_buf.data,
+                kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
                                               gate_buf.numel(), c.stream);
             }
         }
@@ -1348,72 +1304,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         return;
     }
 
-    auto logits = c.alloc<float>(tokens, shape.experts);
-    {
-        auto bscope = c.scope();
-        auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
-        if (!c.is_measuring()) {
-            kernels::blas::bf16_gemm(x.data, hidden, lw.moe.router_w, hidden, logits.data,
-                                     shape.experts, true, tokens, shape.experts, hidden,
-                                     blas_ws.data, blas_ws.bytes, c.stream,
-                                     cfg_.profile.precision.paths.prefill_gemm, cfg_.facts.sms);
-        }
-    }
-
-    auto idx = c.alloc<int32_t>(tokens, shape.top_k);
-    auto wts = c.alloc<float>(tokens, shape.top_k);
-    auto route_ws = c.alloc_ws(kernels::moe::route_scratch_bytes(tokens, shape));
-    auto act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
-    auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-
-    kernels::moe::RouteWork work{};
-    if (!c.is_measuring()) {
-        kernels::moe::Workspace mws{route_ws.data, route_ws.bytes, nullptr, 0};
-        work = kernels::moe::bind_route_work(mws, tokens, shape);
-        kernels::moe::topk(logits.data, nullptr, tokens, idx.data, wts.data, work.counts, c.stream,
-                           shape, true);
-        kernels::moe::route(idx.data, tokens, work, c.stream);
-    }
-
-    const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
-    auto* act_u16 = reinterpret_cast<uint16_t*>(act.data);
-    auto* down_u16 = reinterpret_cast<uint16_t*>(down_buf.data);
-
-    const int unique_max = std::min(shape.experts, tokens * shape.top_k);
-    const int passes = cache.active() ? math::ceil_div(unique_max, cache.slots) : 1;
-    for (int pass = 0; pass < passes; ++pass) {
-        auto pass_scope = c.scope();
-        kernels::moe::RouteWork pass_work = work;
-        if (cache.active()) {
-            const int max_tiles = kernels::moe::tiles_capacity(tokens, shape);
-            auto tiles_ws = c.alloc_ws(static_cast<std::size_t>(max_tiles) *
-                                           sizeof(kernels::moe::TileDesc) +
-                                       sizeof(int32_t));
-            if (!c.is_measuring()) {
-                pass_work.tiles = static_cast<kernels::moe::TileDesc*>(tiles_ws.data);
-                pass_work.tiles_n = reinterpret_cast<int32_t*>(pass_work.tiles + max_tiles);
-                kernels::moe::cache::admit(cache, work, pass, pass_work.tiles,
-                                           pass_work.tiles_n, c.stream);
-                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
-            }
-        }
-        run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w13_format,
-                              lw.moe.experts.gate_up, true, x_u16, tokens, shape.hidden, tokens,
-                              pass_work, act_u16, cfg_.facts, shape,
-                              kernels::moe::wgemm_gate_up_fp8, kernels::moe::wgemm_gate_up_q8,
-                              kernels::moe::wgemm_gate_up_int8, kernels::moe::wgemm_gate_up);
-        run_moe_prefill_stage(c, lw.moe.experts, lw.moe.experts.w2_format,
-                              weights::GateUpLayout::interleaved, false, act_u16,
-                              tokens * shape.top_k, shape.inter, tokens, pass_work, down_u16,
-                              cfg_.facts, shape, kernels::moe::wgemm_down_fp8,
-                              kernels::moe::wgemm_down_q8, kernels::moe::wgemm_down_int8,
-                              kernels::moe::wgemm_down);
-    }
+    const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                      &cfg_.profile.precision.paths, shape};
+    moe.prefill(c, x, nullptr, moe_bf16, {}, cache.active() ? &cache : nullptr, true);
 
     if (!c.is_measuring()) {
-        kernels::moe::combine(down_u16, wts.data, tokens,
-                              reinterpret_cast<uint16_t*>(moe_bf16.data), c.stream, shape);
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
                                     shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
                                     tokens, hidden, hc_count, model_.rms_norm_eps, c.stream);
@@ -1669,8 +1565,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         for (int c_pos = 0; c_pos < full_len;) {
             if (img_idx < req.images.size() && c_pos == req.images[img_idx].token_pos) {
                 const PromptImage& im = req.images[img_idx++];
-                const int ny = math::ceil_div(im.height_px, vk::k_tile);
-                const int nx = math::ceil_div(im.width_px, vk::k_tile);
+                const int ny = math::ceil_div(im.height_px, vk::k_tile_px);
+                const int nx = math::ceil_div(im.width_px, vk::k_tile_px);
                 const int n_im = ny * nx;
                 for (int j = 0; j < n_im && c_pos + j < full_len; ++j) {
                     const std::size_t off = static_cast<std::size_t>(c_pos + j) * 3;

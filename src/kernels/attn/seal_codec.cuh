@@ -375,10 +375,6 @@ __device__ __forceinline__ void attend_seal_block_direct(
     }
 }
 
-__device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t u) {
-    return pack_f16x2(bf16_lo_to_f32(u), bf16_hi_to_f32(u));
-}
-
 template <int Ntn, class QFragFn, class FixFn>
 __device__ __forceinline__ void attend_bf16_block(const uint16_t* k_blk, const uint16_t* v_blk,
                                                   int valid_keys, QFragFn&& qfrag, FixFn&& fix,

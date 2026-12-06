@@ -18,6 +18,16 @@ namespace seppia::test {
 
 inline constexpr int k_skip_code = 77;
 
+inline std::filesystem::path golden_path(std::string_view rel) {
+    const std::filesystem::path from_file =
+        std::filesystem::path(__FILE__).parent_path().parent_path() / "golden" / rel;
+    if (std::filesystem::exists(from_file)) return from_file;
+    const std::filesystem::path from_cwd =
+        std::filesystem::current_path() / "tests" / "golden" / rel;
+    if (std::filesystem::exists(from_cwd)) return from_cwd;
+    return std::filesystem::current_path().parent_path() / "tests" / "golden" / rel;
+}
+
 struct Failure : std::runtime_error {
     using std::runtime_error::runtime_error;
 };

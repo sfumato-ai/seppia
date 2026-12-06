@@ -4,6 +4,7 @@
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
 #include "models/common/graph.h"
+#include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/qwen4_internal.h"
 #include "seppia/draft.h"
@@ -109,7 +110,7 @@ class MtpDrafter final : public draft::Drafter {
     std::span<const int32_t> context_tokens() const noexcept override;
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
-    int max_ctx() const noexcept { return max_ctx_; }
+    int max_ctx() const noexcept { return max_ctx_tokens_; }
     bool has_pending_hc(int cell) const noexcept { return cell >= 0 && pending_hc_pos_ == cell; }
     void resize_ctx(int fitted_ctx_tokens);
     void commit_pending_kv(int32_t token, int cell, Stream stream);
@@ -124,6 +125,7 @@ class MtpDrafter final : public draft::Drafter {
 
   private:
     int hc_dim() const noexcept;
+    int32_t image_token_id() const noexcept;
     void ensure_allocated(int ctx_tokens);
     void ensure_stochastic_logits();
     void allocate_fixed_buffers();
@@ -163,7 +165,7 @@ class MtpDrafter final : public draft::Drafter {
     std::unique_ptr<MtpWeights> weights_;
     kv::Format kv_fmt_ = kv::Format::fp8;
     float tau_ = 0.0f;
-    int max_ctx_ = 0;
+    int max_ctx_tokens_ = 0;
     int max_steps_ = k_default_mtp_steps;
     int vocab_override_ = 0;
     bool graphs_enabled_ = true;
@@ -210,7 +212,7 @@ class MtpDrafter final : public draft::Drafter {
     std::vector<int32_t> ckpt_ctx_meta_;
 };
 
-class HybridMtpDrafter final : public draft::Drafter {
+class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
   public:
     HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int max_ctx_tokens);
     ~HybridMtpDrafter() noexcept override = default;
@@ -218,45 +220,24 @@ class HybridMtpDrafter final : public draft::Drafter {
     HybridMtpDrafter(const HybridMtpDrafter&) = delete;
     HybridMtpDrafter& operator=(const HybridMtpDrafter&) = delete;
 
-    draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
     std::string_view display_name() const noexcept override {
         return "Qwen4 MTP + Suffix drafter";
     }
-    bool has_taps() const noexcept override { return true; }
-    std::span<const int> requested_tap_layers() const noexcept override { return {}; }
     int max_tokens() const noexcept override {
-        return std::max(mtp_.max_tokens(), draft::k_suffix_max_tokens);
+        return std::max(inner_.max_tokens(), draft::k_suffix_max_tokens);
     }
-    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
-    draft::Proposal proposal_buffers() const noexcept override { return mtp_.proposal_buffers(); }
 
-    void reset(Stream stream) override;
-    void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                     int start_token_pos, Stream stream) override;
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override;
     draft::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* verified_tokens_dev,
                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                             float temperature, uint64_t seed, Stream stream) override;
-    void finish_round(std::span<const int32_t> accepted_tokens,
-                      const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
-                      int first_accepted_pos, Stream stream) override;
 
-    void save_checkpoint(Stream stream) override;
-    void restore_checkpoint(Stream stream) override;
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override;
-    std::vector<DeviceSpan> checkpoint_write_spans() override;
-    std::span<const int32_t> context_tokens() const noexcept override;
-    void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
-
-    void resize_ctx(int fitted_ctx_tokens) { mtp_.resize_ctx(fitted_ctx_tokens); }
+    void resize_ctx(int fitted_ctx_tokens) { inner_.resize_ctx(fitted_ctx_tokens); }
 
   private:
-    MtpDrafter mtp_;
-    draft::SuffixIndex suffix_;
     bool stop_d1_enabled_ = true;
-    uint64_t fingerprint_hash_ = 0;
 };
 
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,

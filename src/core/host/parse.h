@@ -14,6 +14,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace seppia::parse {
 
@@ -30,6 +31,36 @@ inline std::string ascii_lower(std::string_view text) {
     std::string out(text);
     for (char& ch : out) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+inline std::string ascii_upper(std::string_view text) {
+    std::string out(text);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+inline bool starts_with_icase(std::string_view text, std::string_view prefix) noexcept {
+    if (text.size() < prefix.size()) return false;
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const auto a = static_cast<unsigned char>(text[i]);
+        const auto b = static_cast<unsigned char>(prefix[i]);
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
+inline std::vector<std::string_view> split(std::string_view text, char delim = ',') {
+    std::vector<std::string_view> out;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        const std::size_t sep = text.find(delim, pos);
+        out.push_back(sep == std::string_view::npos ? text.substr(pos) : text.substr(pos, sep - pos));
+        if (sep == std::string_view::npos) break;
+        pos = sep + 1;
     }
     return out;
 }

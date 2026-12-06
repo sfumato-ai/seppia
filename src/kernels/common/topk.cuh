@@ -55,7 +55,7 @@ __device__ __forceinline__ void block_sigmoid_topk_256(const float* __restrict__
                 }
             }
             if (used) continue;
-            const float s = 1.0f / (1.0f + expf(-lrow[e]));
+            const float s = sigmoid_f32(lrow[e]);
             const float b = bias ? bias[e] : 0.0f;
             const uint32_t o = float_order_key(s + b + 0.0f);
             const uint64_t key =
@@ -224,25 +224,11 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
 
     float local_max = neg_inf;
     for (int e = tid; e < experts; e += 256) local_max = fmaxf(local_max, lrow[e]);
-    const float wmax = warp_reduce_max(local_max);
-    if (lane == 0) sm_max[warp] = wmax;
-    __syncthreads();
-    float bmax = (lane < 8) ? sm_max[lane] : neg_inf;
-    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 4));
-    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 2));
-    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 1));
-    const float row_max = __shfl_sync(0xFFFFFFFFu, bmax, 0);
+    const float row_max = block_reduce_max_256(local_max, sm_max, neg_inf);
 
     float local_sum = 0.0f;
     for (int e = tid; e < experts; e += 256) local_sum += expf(lrow[e] - row_max);
-    const float wsum = warp_reduce_sum(local_sum);
-    if (lane == 0) sm_sum[warp] = wsum;
-    __syncthreads();
-    float bsum = (lane < 8) ? sm_sum[lane] : 0.0f;
-    bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 4);
-    bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 2);
-    bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 1);
-    const float total_p = __shfl_sync(0xFFFFFFFFu, bsum, 0);
+    const float total_p = block_reduce_sum_256(local_sum, sm_sum);
     const float inv_sum = total_p > 0.0f ? (1.0f / total_p) : 0.0f;
 
     __shared__ int32_t picked[k_max_generic_topk];

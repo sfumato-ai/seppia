@@ -65,11 +65,6 @@ class SseTransport final {
     Clock::time_point last_write_;
 };
 
-void send_json(httplib::Response& res, int status, const Json& body) {
-    res.status = status;
-    res.set_content(dump(body), "application/json");
-}
-
 void send_error(httplib::Response& res, int status, std::string_view message,
                 const std::optional<std::string>& param = std::nullopt) {
     send_json(res, status, error_body(status, message, param));
@@ -164,6 +159,11 @@ void log_disconnect(const Exchange& x) {
 }
 
 }  // namespace
+
+void send_json(httplib::Response& res, int status, const Json& body) {
+    res.status = status;
+    res.set_content(dump(body), "application/json");
+}
 
 ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
     : engine_(engine),

@@ -25,8 +25,8 @@ head::Workspace alloc_ws(int max_m, DeviceArray<uint8_t>& scratch, DeviceArray<u
     return head::Workspace{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
 }
 
-float apply_softcap(float x, float softcap) noexcept {
-    return softcap > 0.0f ? (std::tanh(x / softcap) * softcap) : x;
+float apply_softcap(float x, float cap) noexcept {
+    return cap > 0.0f ? softcap(x, cap) : x;
 }
 
 std::vector<double> probs_oracle(const std::vector<float>& logits, int n,

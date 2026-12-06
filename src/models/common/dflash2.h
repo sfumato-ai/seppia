@@ -22,7 +22,6 @@
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
-#include "nn/rope.h"
 #include <cuda_bf16.h>
 #endif
 
@@ -124,7 +123,6 @@ struct DeviceParams {
     int64_t prefix_len;
     int64_t commit_start_pos;
     float temperature;
-    uint64_t seed;
     int32_t draft_tokens[k_max_block_size];
     float draft_confidences[k_max_block_size];
     int32_t draft_count;
@@ -137,14 +135,14 @@ namespace kernels {
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                uint64_t seed, Stream stream);
+                Stream stream);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        uint64_t seed, Stream stream);
+                        Stream stream);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -186,16 +184,6 @@ void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv
                   int group_size, int delta_row_stride, int delta_side_offset, bool add_to_out,
                   Stream stream);
 
-void split_qkv(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
-               int tokens, int q_dim, int kv_dim, Stream stream);
-
-void split_kv(const __nv_bfloat16* kv, __nv_bfloat16* k, __nv_bfloat16* v, int tokens, int kv_dim,
-              Stream stream);
-
-void store_ring_kv(const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* k_ring,
-                   __nv_bfloat16* v_ring, int tokens, int64_t start_pos, int ring_slots,
-                   int kv_dim, Stream stream);
-
 std::size_t block_attention_scratch_bytes(int block_size, int q_heads, int kv_heads,
                                         int head_dim) noexcept;
 
@@ -218,10 +206,9 @@ void topk_candidates(const float* logits, int rows, int valid_vocab, int row_str
 void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
                    const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
-                   float temperature, const uint64_t* seed_dev, uint64_t seed, int slots,
-                   int top_k, int rank, float post_softcap, int32_t* draft_tokens_out,
-                   int32_t* draft_count_out, float* draft_confidences_out, float conf_threshold,
-                   Stream stream);
+                   float temperature, int slots, int top_k, int rank, float post_softcap,
+                   int32_t* draft_tokens_out, int32_t* draft_count_out,
+                   float* draft_confidences_out, float conf_threshold, Stream stream);
 
 }
 
@@ -294,7 +281,7 @@ class DFlash2 final : public draft::Drafter {
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
-                      float temperature, uint64_t seed, Stream stream);
+                      float temperature, Stream stream);
     void ensure_graph(Stream stream);
 
     Config cfg_{};
@@ -318,7 +305,6 @@ class DFlash2 final : public draft::Drafter {
     nn::Linear fc_{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm_{};
     nn::RmsNorm<__nv_bfloat16> final_norm_{};
-    nn::RoPE rope_{};
     nn::Linear selector_proj_{};
     weights::Dense pred_codebook_{};
     weights::Dense succ_codebook_{};

@@ -155,8 +155,7 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                     false);
     ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
                             "heuristic cuBLASLt", false);
-    ps.sliding_l2_split.hit(paths.sliding_prefill == gpu::SlidingPrefillPath::split_1024_l2,
-                            "whole chunk", false);
+    ps.sliding_l2_split.hit(false, "whole chunk", false);
     ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
 
     cuda::sync_setup(stream_.get());

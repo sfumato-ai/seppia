@@ -75,7 +75,7 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
     const Stream s = stream_.get();
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
-    const head::SamplingParams sp = make_sampling_params(sampling);
+    const head::SamplingParams sp = to_sampling_params(sampling);
     head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
 
     int pos = start_pos;
@@ -145,7 +145,7 @@ SpecStats Inkling2Runtime::run_plain_decode(
     const Stream s = stream_.get();
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
-    const head::SamplingParams sp = make_sampling_params(sampling);
+    const head::SamplingParams sp = to_sampling_params(sampling);
     head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
 
     sample_one_row(first_logits_dev, sp, rng, scratch_->sampled_dev, s);
@@ -380,10 +380,10 @@ void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, con
                                      edit_.attn_at(v), part, layer.mlp_query, 1, layer.mlp_norm,
                                      xm.data, nullptr);
             if (history) {
-                mp.copies[0] = dense::MixRowCopy{proj_out + k_seg_begin[k_seg_k], r_rows,
+                mp.copies[0] = dense::MixRowCopy{proj_out + k_seg_begin[seg_index(Seg::k)], r_rows,
                                                  out->hist_k + vu * m * k_kv_dim, k_kv_dim,
                                                  k_kv_dim};
-                mp.copies[1] = dense::MixRowCopy{proj_out + k_seg_begin[k_seg_v], r_rows,
+                mp.copies[1] = dense::MixRowCopy{proj_out + k_seg_begin[seg_index(Seg::v)], r_rows,
                                                  out->hist_v + vu * m * k_kv_dim, k_kv_dim,
                                                  k_kv_dim};
             }

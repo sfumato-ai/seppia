@@ -2,7 +2,7 @@
 #include "engine/host/fake.h"
 #include "serve/http.h"
 #include "text/chat.h"
-#include "qwen4_template.h"
+#include "test_chat_format.h"
 #include "test_support.h"
 
 #include <httplib.h>
@@ -22,86 +22,8 @@ namespace {
 using namespace seppia;
 using Json = nlohmann::json;
 
-std::string utf8_encode(int cp) {
-    std::string out;
-    if (cp < 0x80) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    return out;
-}
-
-text::ChatFormat make_chat_format(const std::vector<std::string>& specials, const std::string& tmpl) {
-    constexpr const char* k_regex =
-        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-        "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-        "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-
-    Json vocab = Json::object();
-    int next_cp = 256;
-    for (int b = 0; b < 256; ++b) {
-        const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-        const int cp = visible ? b : next_cp++;
-        vocab[utf8_encode(cp)] = b;
-    }
-
-    Json added = Json::array();
-    int id = 256;
-    for (const std::string& tok : specials) {
-        added.push_back(Json{{"id", id++}, {"content", tok}, {"special", true}});
-    }
-
-    Json root = {
-        {"version", "1.0"},
-        {"normalizer", nullptr},
-        {"pre_tokenizer",
-         {{"type", "Sequence"},
-          {"pretokenizers",
-           Json::array({
-               {{"type", "Split"},
-                {"pattern", {{"Regex", k_regex}}},
-                {"behavior", "Isolated"},
-                {"invert", false}},
-               {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
-           })}}},
-        {"decoder", {{"type", "ByteLevel"}}},
-        {"added_tokens", added},
-        {"model",
-         {{"type", "BPE"},
-          {"ignore_merges", true},
-          {"byte_fallback", false},
-          {"dropout", nullptr},
-          {"vocab", vocab},
-          {"merges", Json::array()}}},
-    };
-
-    return text::ChatFormat::from_parts(text::Tokenizer::from_json(root.dump()), tmpl);
-}
-
 text::ChatFormat make_test_chat_format() {
-    const std::vector<std::string> specials = {
-        std::string(text::k_message_model),
-        std::string(text::k_message_user),
-        std::string(text::k_message_system),
-        std::string(text::k_message_tool),
-        std::string(text::k_content_text),
-        std::string(text::k_content_thinking),
-        std::string(text::k_content_image),
-        std::string(text::k_image_placeholder),
-        std::string(text::k_content_invoke_tool_json),
-        std::string(text::k_content_invoke_tool_text),
-        std::string(text::k_content_tool_error),
-        std::string(text::k_end_message),
-        std::string(text::k_end_sampling),
-        std::string(text::k_endoftext),
-    };
-    const std::string tmpl =
+    constexpr std::string_view k_tmpl =
         "{%- for m in messages -%}"
         "{%- if m.role == 'user' -%}"
         "<|message_user|>"
@@ -118,14 +40,10 @@ text::ChatFormat make_test_chat_format() {
         "{%- if add_generation_prompt -%}"
         "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
         "{%- endif -%}";
-    return make_chat_format(specials, tmpl);
+    return test::make_inkling_chat_format(k_tmpl);
 }
 
-text::ChatFormat make_qwen_chat_format() {
-    return make_chat_format({"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>",
-                             "</tool_call>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"},
-                            std::string(test::k_qwen4_chat_template));
-}
+text::ChatFormat make_qwen_chat_format() { return test::make_qwen_chat_format(); }
 
 struct SseResult {
     std::string reasoning;

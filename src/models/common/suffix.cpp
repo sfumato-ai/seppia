@@ -99,13 +99,14 @@ int compare_rev_pos(const int32_t* toks, uint32_t a, uint32_t b, int max_depth) 
 }
 
 int compare_rev_query(const int32_t* toks, uint32_t pos, std::span<const int32_t> ctx,
-                      int max_depth) noexcept {
+                      int max_depth, int32_t placeholder_id) noexcept {
     const std::size_t qlen = ctx.size();
     const int lim = std::min<int>(max_depth, static_cast<int>(qlen));
     for (int d = 0; d < lim; ++d) {
         const bool p_ok = static_cast<uint32_t>(d) <= pos;
         const int32_t vp = p_ok ? toks[pos - static_cast<uint32_t>(d)] : -1;
-        const int32_t vq = sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(d)]);
+        const int32_t vq =
+            sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(d)], placeholder_id);
         if (vp != vq) return vp < vq ? -1 : 1;
         if (vp < 0) return 0;
     }
@@ -113,23 +114,26 @@ int compare_rev_query(const int32_t* toks, uint32_t pos, std::span<const int32_t
 }
 
 int rev_match_len(const int32_t* toks, uint32_t pos, std::span<const int32_t> ctx,
-                  int max_depth) noexcept {
+                  int max_depth, int32_t placeholder_id) noexcept {
     const std::size_t qlen = ctx.size();
     const int lim = std::min<int>(max_depth, static_cast<int>(qlen));
     int ml = 0;
     while (ml < lim && static_cast<uint32_t>(ml) <= pos) {
         const int32_t vp = toks[pos - static_cast<uint32_t>(ml)];
         if (vp < 0) break;
-        if (vp != sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(ml)])) break;
+        if (vp != sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(ml)], placeholder_id)) {
+            break;
+        }
         ++ml;
     }
     return ml;
 }
 
-}  // namespace
+}
 
-SuffixIndex::SuffixIndex(int cap_tokens)
+SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
     : cap_tokens_(std::max(cap_tokens, 64)),
+      placeholder_id_(placeholder_id),
       head_(static_cast<std::size_t>(k_suffix_buckets), -1),
       head_gen_(static_cast<std::size_t>(k_suffix_buckets), 0) {}
 
@@ -243,7 +247,7 @@ void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
     prev_.reserve(old_n + tokens.size());
     for (int32_t id : tokens) {
         const int idx = static_cast<int>(hist_.size());
-        hist_.push_back(sanitize_token_id(id));
+        hist_.push_back(sanitize_token_id(id, placeholder_id_));
         prev_.push_back(-1);
         index_pos(idx);
     }
@@ -273,9 +277,9 @@ SuffixMatch SuffixIndex::lookup_tier1(std::span<const int32_t> ctx, int max_toke
     if (ctx.size() < 3 || hist_.size() < 4) return empty;
 
     const std::size_t qlen = ctx.size();
-    const int32_t t0 = sanitize_token_id(ctx[qlen - 1]);
-    const int32_t t1 = sanitize_token_id(ctx[qlen - 2]);
-    const int32_t t2 = sanitize_token_id(ctx[qlen - 3]);
+    const int32_t t0 = sanitize_token_id(ctx[qlen - 1], placeholder_id_);
+    const int32_t t1 = sanitize_token_id(ctx[qlen - 2], placeholder_id_);
+    const int32_t t2 = sanitize_token_id(ctx[qlen - 3], placeholder_id_);
     const uint32_t h = hash3(t2, t1, t0) & static_cast<uint32_t>(k_suffix_buckets - 1);
     if (head_gen_[h] != gen_) return empty;
 
@@ -299,7 +303,7 @@ SuffixMatch SuffixIndex::lookup_tier1(std::span<const int32_t> ctx, int max_toke
         int ml = 3;
         while (ml < max_back &&
                hist_[static_cast<std::size_t>(p - ml)] ==
-                   sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(ml)])) {
+                   sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(ml)], placeholder_id_)) {
             ++ml;
         }
         if (ml > best_ml) {
@@ -324,7 +328,7 @@ SuffixMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx, int max_toke
         const uint64_t mid = lo + (hi - lo) / 2;
         const uint32_t p = corpus_sa_[mid];
         if (p < corpus_tokens_n_ &&
-            compare_rev_query(corpus_tokens_, p, ctx, k_suffix_max_match) < 0) {
+            compare_rev_query(corpus_tokens_, p, ctx, k_suffix_max_match, placeholder_id_) < 0) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -334,11 +338,11 @@ SuffixMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx, int max_toke
     int best_ml = 0;
     if (lo < corpus_entries_ && corpus_sa_[lo] < corpus_tokens_n_) {
         best_ml = std::max(best_ml,
-                           rev_match_len(corpus_tokens_, corpus_sa_[lo], ctx, k_suffix_max_match));
+                           rev_match_len(corpus_tokens_, corpus_sa_[lo], ctx, k_suffix_max_match, placeholder_id_));
     }
     if (lo > 0 && corpus_sa_[lo - 1] < corpus_tokens_n_) {
         best_ml = std::max(
-            best_ml, rev_match_len(corpus_tokens_, corpus_sa_[lo - 1], ctx, k_suffix_max_match));
+            best_ml, rev_match_len(corpus_tokens_, corpus_sa_[lo - 1], ctx, k_suffix_max_match, placeholder_id_));
     }
     if (best_ml < 3) return empty;
 
@@ -349,7 +353,7 @@ SuffixMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx, int max_toke
         if (static_cast<uint64_t>(p) + 1 >= corpus_tokens_n_ || corpus_tokens_[p + 1] < 0) {
             return true;
         }
-        if (rev_match_len(corpus_tokens_, p, ctx, k_suffix_max_match) < best_ml) return false;
+        if (rev_match_len(corpus_tokens_, p, ctx, k_suffix_max_match, placeholder_id_) < best_ml) return false;
         if (n_ties < k_max_ties) ties[static_cast<std::size_t>(n_ties++)] = p;
         return n_ties < k_max_ties;
     };

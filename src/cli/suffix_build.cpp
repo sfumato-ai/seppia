@@ -61,9 +61,10 @@ struct Tally {
 
 class Corpus {
   public:
-    Corpus(const text::Tokenizer& tok, std::size_t budget) : tok_(tok), budget_(budget) {}
+    Corpus(const text::Tokenizer& tok, std::size_t budget_tokens)
+        : tok_(tok), budget_tokens_(budget_tokens) {}
 
-    bool full() const noexcept { return full_; }
+    bool is_full() const noexcept { return full_; }
     const std::vector<int32_t>& tokens() const noexcept { return tokens_; }
 
     void add(std::string_view raw, const std::string& tool, Tally& tally) {
@@ -79,7 +80,7 @@ class Corpus {
             ++tally.short_;
             return;
         }
-        if (tokens_.size() + ids.size() + 1 > budget_) {
+        if (tokens_.size() + ids.size() + 1 > budget_tokens_) {
             full_ = true;
             return;
         }
@@ -92,7 +93,7 @@ class Corpus {
 
   private:
     const text::Tokenizer& tok_;
-    std::size_t budget_;
+    std::size_t budget_tokens_;
     std::vector<int32_t> tokens_;
     std::unordered_set<std::size_t> seen_;
     bool full_ = false;
@@ -160,10 +161,10 @@ int suffix_build(int argc, char** argv) {
         filter.cutoff_ms = history::now_ms() - history::parse_duration_ms(since);
         filter.tools = !no_tools;
         filter.thinking = thinking;
-        const int64_t budget = history::parse_count(max_tokens);
+        const int64_t budget_tokens = history::parse_count(max_tokens);
 
         const text::Tokenizer tok = text::Tokenizer::load(model);
-        Corpus corpus(tok, static_cast<std::size_t>(budget));
+        Corpus corpus(tok, static_cast<std::size_t>(budget_tokens));
         std::vector<Tally> tallies;
         tallies.reserve(3);
 
@@ -196,7 +197,7 @@ int suffix_build(int argc, char** argv) {
                              return a.snippet.time_ms > b.snippet.time_ms;
                          });
         for (const Tagged& t : history_snippets) {
-            if (corpus.full()) break;
+            if (corpus.is_full()) break;
             corpus.add(t.snippet.text, t.snippet.tool, *t.tally);
         }
 
@@ -210,7 +211,7 @@ int suffix_build(int argc, char** argv) {
             redactions += t.redactions;
         }
         std::printf("suffix-build: total    %zu snippets, %zu tokens%s, %zu redactions -> %s (%.2f MiB)\n",
-                    snippets, corpus.tokens().size(), corpus.full() ? " (budget reached)" : "",
+                    snippets, corpus.tokens().size(), corpus.is_full() ? " (budget reached)" : "",
                     redactions, out_path.c_str(), static_cast<double>(out_bytes) / (1024.0 * 1024.0));
         return 0;
     } catch (const std::exception& e) {

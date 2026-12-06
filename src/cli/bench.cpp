@@ -24,19 +24,6 @@ const std::vector<std::pair<std::string, std::string>> k_bench_prompts = {
     {"code", "Write a Python module implementing an LRU cache with O(1) get/put, type hints and unit tests."},
 };
 
-double median(std::vector<double> values) {
-    if (values.empty()) return 0.0;
-    std::sort(values.begin(), values.end());
-    const std::size_t n = values.size();
-    return n % 2 == 1 ? values[n / 2] : 0.5 * (values[n / 2 - 1] + values[n / 2]);
-}
-
-void write_json_file(const std::filesystem::path& path, const nlohmann::ordered_json& j) {
-    std::ofstream out(path);
-    if (!out) throw std::runtime_error("cannot open JSON output file: " + path.string());
-    out << j.dump(2) << "\n";
-}
-
 void warmup_engine(Engine& engine, const text::ChatFormat& fmt, const std::string& effort,
                    const bench::LongItem* long_item) {
     const std::vector<int32_t> stop = fmt.stop_ids();
@@ -97,7 +84,7 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
             }
         }
 
-        const double med = median(rates);
+        const double med = bench::median(rates);
         nlohmann::ordered_json entry;
         entry["decode_tok_s"] = med;
         entry["runs"] = rates;
@@ -122,7 +109,7 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
         std::fflush(stdout);
     }
 
-    if (!json_out.empty()) write_json_file(json_out, report);
+    if (!json_out.empty()) bench::write_json(json_out, report);
     std::printf("%s\n", report.dump().c_str());
     return 0;
 }
@@ -222,7 +209,7 @@ int bench(int argc, char** argv) {
 
         bench::print_report(report);
         if (!json_out.empty()) {
-            write_json_file(json_out, bench::report_json(report));
+            bench::write_json(json_out, bench::report_json(report));
         }
         return 0;
     } catch (const std::exception& e) {

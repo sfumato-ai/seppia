@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 1-command NVIDIA Nsight Systems profiler for seppia (ported 1:1 from tela).
+# 1-command NVIDIA Nsight Systems profiler for seppia.
 # Usage: scripts/profile_nsys.sh [-o <report_prefix>] -- seppia [args...]
 set -euo pipefail
 

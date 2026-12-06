@@ -1,35 +1,26 @@
 #pragma once
 
 #include "core/host/os.h"
+#include "core/host/string_map.h"
 #include "seppia/weights.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
 namespace seppia::gguf {
 
 inline constexpr uint32_t k_version_v3 = 3;
-inline constexpr std::size_t k_default_alignment = 32;
+inline constexpr std::size_t k_default_alignment_bytes = 32;
 
-struct StringHash {
-    using is_transparent = void;
-
-    std::size_t operator()(std::string_view s) const noexcept {
-        return std::hash<std::string_view>{}(s);
-    }
-};
-
-template <class V>
-using StringMap = std::unordered_map<std::string, V, StringHash, std::equal_to<>>;
+using seppia::StringHash;
+using seppia::StringMap;
 
 enum class ValueType : uint32_t {
     uint8 = 0,
@@ -137,13 +128,10 @@ class File {
     std::vector<std::byte> read_bytes(std::string_view name) const;
     std::vector<float> read_f32(std::string_view name) const;
 
-    void advise_sequential() const noexcept { mapped_.advise_sequential(); }
-    void advise_dontneed(const std::byte* ptr = nullptr, std::size_t bytes = 0) const noexcept;
-
   private:
     os::MappedFile mapped_;
     uint32_t version_ = 0;
-    std::size_t alignment_ = k_default_alignment;
+    std::size_t alignment_ = k_default_alignment_bytes;
     uint64_t data_offset_ = 0;
     StringMap<Value> kv_;
     std::vector<TensorInfo> tensors_;

@@ -40,4 +40,16 @@ Read your full `git diff` end-to-end before committing and verify every gate:
 3. `ptxas -v`: `0` spill stores and `0` spill loads on every touched `.cu` kernel.
 4. `python3 scripts/perf_lint.py --strict`: `0` violations with all category self-checks non-empty.
 5. Full relevant CPU and GPU test suites pass (`flock -w 900 /tmp/seppia_4090.lock` on RTX 4090).
-6. For any new model, drafter, or compression codec, verify 3-level parity: (1) tensor-by-tensor parity against an official PyTorch/FP64 reference oracle on real weights (`cosine > 0.9999` and exact token IDs), (2) lossless greedy bit-equivalence vs `--drafter none`, and (3) real measured GPU acceptance/tok/s gain.
+6. Run `python3 ~/.agents/skills/unslop/scripts/style_scan.py . --include-tests` (0 tokens, `<0.4 s`).
+
+---
+
+## Known Mistakes
+
+Real recurring bugs and style drift caught by `BIG_CHIEF_UNSLOP` — never repeat these:
+
+- **Naming & units:** never use banned vague verbs (`put`, `place`, `do_work`) or nouns as functions (`gib()`, `row()`, `str()`, `compact()`). Always use full units last (`_bytes`, `_tokens`, `_px`, `_ms`, `_s`, `_rows`, `_tok_s` — never `_b` or bare counts like `k_align`, `max_ctx`, `budget`). All `constexpr` constants are `k_snake_case` (never `kCamelCase`, `warp_size`, `MM`, `P`, `kk`); enum values are `snake_case`; booleans start with `is_`/`has_`; type aliases are `PascalCase` (`Json`, `OpenFn`); capability predicates use `supports_*`.
+- **Layout & portability:** 4-space indentation everywhere (never 2-space); keep `.h` NVCC-free (`Stream`, no `<cuda_runtime.h>` in host headers); zero `_WIN32` or narrow `fopen`/`ofstream` leaks outside `core/host/os.*`; explicit source lists in `CMakeLists.txt` (zero `GLOB`).
+- **Async DMA, scratch & CUDA:** never pass stack-local `std::vector` to `cudaMemcpyAsync` and return before sync (UAF); never hide growing static `DeviceBuffer` caches that `cudaFree` while async kernels may still read them or store `cap` before `ptr` — pass caller-owned `nn::Ctx`/`Arena` workspace; never exit CUDA graph capture mode to call `cudaMalloc` + stream-0 `cudaMemset`; index `cudaFuncSetAttribute` caches by `device_id`; route all pinned host allocations through `reserve_pin_quota` atomically; emit `perf::state().note(...)` on every pageable/unpinned/BF16 fallback.
+- **Hot loops, threads & boundaries:** zero `std::map`, `std::getenv`, or duplicate full-prompt tokenization on hot paths; wrap every `std::thread` body in `try/catch` (`std::exception_ptr`) so `SEPPIA_CHECK` never triggers `std::terminate()`; validate all public kernel entry points with `SEPPIA_CHECK` (null pointers + grid bounds) and check `tensor.data != nullptr` on direct-I/O bundles.
+- **Cross-family & tests:** never hardcode one model's special token ID as a default in `models/common/`; never ship test-only oracles/doubles in `src/`, toy CPU simulators that call zero production code, `# [Agent]` comments, or unreferenced golden JSONs.

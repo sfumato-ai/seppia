@@ -1,5 +1,7 @@
 #include "cli/args.h"
+#include "cli/bench_suite.h"
 #include "cli/commands.h"
+#include "core/host/parse.h"
 #include "engine/cuda/validate.h"
 #include "seppia/engine.h"
 #include "text/chat.h"
@@ -73,13 +75,6 @@ nlohmann::json load_json(const std::filesystem::path& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open " + path.string());
     return nlohmann::json::parse(in);
-}
-
-void write_json(const std::filesystem::path& path, const nlohmann::ordered_json& doc) {
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
-    std::ofstream out(path);
-    if (!out) throw std::runtime_error("cannot write " + path.string());
-    out << doc.dump(2) << "\n";
 }
 
 int32_t argmax_token(std::span<const float> logits) {
@@ -190,10 +185,8 @@ StageMetrics compare_full_logits(std::span<const float> ref, std::span<const flo
 
 bool matches_filter(const std::string& name, const std::string& filter) {
     if (filter.empty()) return true;
-    for (std::size_t b = 0; b <= filter.size();) {
-        const std::size_t e = std::min(filter.find(',', b), filter.size());
-        if (e > b && name.find(filter.substr(b, e - b)) != std::string::npos) return true;
-        b = e + 1;
+    for (const std::string_view part : parse::split(filter, ',')) {
+        if (!part.empty() && name.find(part) != std::string::npos) return true;
     }
     return false;
 }
@@ -231,8 +224,8 @@ void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, To
 }
 
 void run_generate(const Options& opt, const std::vector<nlohmann::json>& cases, Totals& tot) {
+    auto engine = open_engine(opt);
     for (const auto& c : cases) {
-        auto engine = open_engine(opt);
         const std::string name = c.at("name").get<std::string>();
         const std::vector<int32_t> ids = c.at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<int32_t> want = c.at("greedy_tokens").get<std::vector<int32_t>>();
@@ -270,8 +263,7 @@ PathGapResult check_token_gaps(validate::LogitsSession& session, std::span<const
         if (k > 0) {
             logits = session.decode_logits(out[k - 1], static_cast<int>(prompt.size() + k - 1));
         }
-        const int32_t best = static_cast<int32_t>(
-            std::max_element(logits.begin(), logits.end()) - logits.begin());
+        const int32_t best = argmax_token(logits);
         if (best == out[k]) continue;
         ++r.non_argmax;
         if (r.first_diff < 0) r.first_diff = static_cast<int>(k);
@@ -301,23 +293,23 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
     opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, std::max(cur, needed)};
 
     std::vector<std::vector<int32_t>> emitted(cases.size());
-    for (std::size_t i = 0; i < cases.size(); ++i) {
-        Options run_opt = opt;
-        run_opt.overrides.drafter = with_spec ? draft::Kind::dspark : draft::Kind::none;
-        auto engine = open_engine(run_opt);
+    {
+        auto engine = open_engine(opt);
         Sampling greedy;
         greedy.temperature = 0.0f;
-        const std::vector<int32_t> ids = cases[i].at("prompt_ids").get<std::vector<int32_t>>();
-        const GenerateStats st = engine->generate(
-            Prompt{ids, {}}, path_tokens, greedy, {},
-            [&](std::span<const int32_t> chunk) {
-                emitted[i].insert(emitted[i].end(), chunk.begin(), chunk.end());
-                return true;
-            });
-        const std::string name = cases[i].at("name").get<std::string>();
-        std::printf("%-22s generated %zu tokens at %.1f tok/s%s\n", name.c_str(), emitted[i].size(),
-                    st.decode_s > 0.0 ? static_cast<double>(st.generated_tokens) / st.decode_s : 0.0,
-                    with_spec ? (", " + std::to_string(st.spec_rounds) + " rounds").c_str() : "");
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            const std::vector<int32_t> ids = cases[i].at("prompt_ids").get<std::vector<int32_t>>();
+            const GenerateStats st = engine->generate(
+                Prompt{ids, {}}, path_tokens, greedy, {},
+                [&](std::span<const int32_t> chunk) {
+                    emitted[i].insert(emitted[i].end(), chunk.begin(), chunk.end());
+                    return true;
+                });
+            const std::string name = cases[i].at("name").get<std::string>();
+            std::printf("%-22s generated %zu tokens at %.1f tok/s%s\n", name.c_str(), emitted[i].size(),
+                        st.decode_s > 0.0 ? static_cast<double>(st.generated_tokens) / st.decode_s : 0.0,
+                        with_spec ? (", " + std::to_string(st.spec_rounds) + " rounds").c_str() : "");
+        }
     }
 
     opt.overrides.drafter = draft::Kind::none;
@@ -492,7 +484,7 @@ int run_compare_logits(const Options& opt, const std::filesystem::path& ref_path
         doc["min_cosine"] = tot.min_cosine;
         doc["max_abs_diff"] = tot.max_diff;
         doc["cases"] = std::move(case_reports);
-        write_json(json_out, doc);
+        bench::write_json(json_out, doc);
     }
     return ok ? 0 : 1;
 }
@@ -550,7 +542,7 @@ int run_gen_prompts(const Options& opt, const std::filesystem::path& prompts_pat
     doc["gpu_name"] = live.gpu_name;
     doc["max_ctx_tokens"] = engine->max_ctx_tokens();
     doc["items"] = std::move(items);
-    if (!json_out.empty()) write_json(json_out, doc);
+    if (!json_out.empty()) bench::write_json(json_out, doc);
     return 0;
 }
 
@@ -596,7 +588,7 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
                                      ? static_cast<double>(gaps.other) / static_cast<double>(gaps.tokens)
                                      : 0.0;
         doc["cases"] = std::move(case_reports);
-        write_json(json_out, doc);
+        bench::write_json(json_out, doc);
     }
     return ok ? 0 : 1;
 }
@@ -732,7 +724,9 @@ int validate(int argc, char** argv) {
                 opt.overrides.prefill_chunk_tokens = manifest.value("prefill_chunk", 2048);
             }
             opt.overrides.has_vision = false;
-            opt.overrides.drafter = (generate_mode && with_spec) ? draft::Kind::dspark : draft::Kind::none;
+            if (!(generate_mode || path_tokens > 0) || !with_spec) {
+                opt.overrides.drafter = draft::Kind::none;
+            }
 
             const std::string_view active_kv = kv::name_of(*opt.overrides.kv);
             std::printf("== %s model, %.*s full-attention KV\n",

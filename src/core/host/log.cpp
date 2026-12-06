@@ -1,5 +1,6 @@
 #include "core/host/log.h"
 
+#include "core/host/check.h"
 #include "core/host/os.h"
 
 #include <spdlog/sinks/stdout_color_sinks.h>
@@ -44,7 +45,7 @@ spdlog::level::level_enum to_spdlog(Level level) noexcept {
         case Level::error: return spdlog::level::err;
         case Level::off:   return spdlog::level::off;
     }
-    return spdlog::level::info;
+    SEPPIA_UNREACHABLE();
 }
 
 }

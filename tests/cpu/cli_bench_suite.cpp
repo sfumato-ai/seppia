@@ -1,6 +1,7 @@
 #include "cli/bench_suite.h"
 #include "core/host/os.h"
 #include "engine/host/fake.h"
+#include "test_chat_format.h"
 #include "test_support.h"
 
 #include <nlohmann/json.hpp>
@@ -17,84 +18,8 @@ namespace {
 using namespace seppia;
 using Json = nlohmann::json;
 
-std::string utf8_encode(int cp) {
-    std::string out;
-    if (cp < 0x80) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    return out;
-}
-
 text::ChatFormat make_test_chat_format() {
-    constexpr const char* k_regex =
-        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-        "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-        "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-
-    Json vocab = Json::object();
-    int next_cp = 256;
-    for (int b = 0; b < 256; ++b) {
-        const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-        const int cp = visible ? b : next_cp++;
-        vocab[utf8_encode(cp)] = b;
-    }
-
-    const std::vector<std::string> specials = {
-        std::string(text::k_message_model),
-        std::string(text::k_message_user),
-        std::string(text::k_message_system),
-        std::string(text::k_message_tool),
-        std::string(text::k_content_text),
-        std::string(text::k_content_thinking),
-        std::string(text::k_content_image),
-        std::string(text::k_image_placeholder),
-        std::string(text::k_content_invoke_tool_json),
-        std::string(text::k_content_invoke_tool_text),
-        std::string(text::k_content_tool_error),
-        std::string(text::k_end_message),
-        std::string(text::k_end_sampling),
-        std::string(text::k_endoftext),
-    };
-
-    Json added = Json::array();
-    int id = 256;
-    for (const std::string& tok : specials) {
-        added.push_back(Json{{"id", id++}, {"content", tok}, {"special", true}});
-    }
-
-    Json root = {
-        {"version", "1.0"},
-        {"normalizer", nullptr},
-        {"pre_tokenizer",
-         {{"type", "Sequence"},
-          {"pretokenizers",
-           Json::array({
-               {{"type", "Split"},
-                {"pattern", {{"Regex", k_regex}}},
-                {"behavior", "Isolated"},
-                {"invert", false}},
-               {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
-           })}}},
-        {"decoder", {{"type", "ByteLevel"}}},
-        {"added_tokens", added},
-        {"model",
-         {{"type", "BPE"},
-          {"ignore_merges", true},
-          {"byte_fallback", false},
-          {"dropout", nullptr},
-          {"vocab", vocab},
-          {"merges", Json::array()}}},
-    };
-
-    text::Tokenizer tok = text::Tokenizer::from_json(root.dump());
-    const std::string tmpl =
+    constexpr std::string_view k_tmpl =
         "{%- for m in messages -%}"
         "{%- if m.role == 'system' -%}"
         "<|message_system|><|content_text|>{{ m.content }}<|end_message|>"
@@ -105,7 +30,7 @@ text::ChatFormat make_test_chat_format() {
         "{%- endif -%}"
         "{%- endfor -%}"
         "{%- if add_generation_prompt -%}<|message_model|><|content_text|>{%- endif -%}";
-    return text::ChatFormat::from_parts(std::move(tok), tmpl);
+    return test::make_inkling_chat_format(k_tmpl);
 }
 
 void write_text_file(const std::filesystem::path& path, std::string_view body) {
@@ -337,7 +262,7 @@ void test_runner_with_fake_engine() {
 }  // namespace
 
 int main() {
-    return seppia::test::run("test_bench_suite", [] {
+    return seppia::test::run("cli_bench_suite", [] {
         test_cache_dir_precedence();
         test_ensure_suite_download_and_cache_hit();
         test_parsers_and_loader();

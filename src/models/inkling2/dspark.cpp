@@ -1,3 +1,4 @@
+#include "models/common/spec_helpers.h"
 #include "models/inkling2/dspark.h"
 
 #include "core/cuda/check.h"
@@ -429,7 +430,11 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         }
         w1_host_ = std::move(*mapped);
         if (w1.storage == weights::Storage::bf16) {
-            std::memcpy(w1_host_.data(), w1.data, w1_bytes);
+            if (w1.data != nullptr) {
+                std::memcpy(w1_host_.data(), w1.data, w1_bytes);
+            } else {
+                bundle.read_bytes(w1.name, w1_host_.data(), w1_bytes);
+            }
         } else {
             const std::vector<float> vals = bundle.read_f32(w1.name);
             auto* dst = static_cast<uint16_t*>(w1_host_.data());
@@ -713,16 +718,16 @@ void Dspark::capture_graphs(Stream stream) {
     run_small_commit(stream);
     cuda::sync_setup(stream);
 
+    bucket_graphs_.clear();
+    bucket_graphs_.reserve(buckets.size());
     for (int b : buckets) {
-        cuda::Graph g;
-        g.capture(stream, [&] { run_draft(b, false, stream); });
-        g.instantiate(stream);
-        draft_graphs_.emplace(b, std::move(g));
-
-        cuda::Graph gt;
-        gt.capture(stream, [&] { run_draft(b, true, stream); });
-        gt.instantiate(stream);
-        draft_tree_graphs_.emplace(b, std::move(gt));
+        BucketGraphs bg{};
+        bg.bucket = b;
+        bg.draft.capture(stream, [&] { run_draft(b, false, stream); });
+        bg.draft.instantiate(stream);
+        bg.draft_tree.capture(stream, [&] { run_draft(b, true, stream); });
+        bg.draft_tree.instantiate(stream);
+        bucket_graphs_.push_back(std::move(bg));
     }
     commit_graph_.capture(stream, [&] { run_small_commit(stream); });
     commit_graph_.instantiate(stream);
@@ -868,7 +873,7 @@ void Dspark::set_context_rows(int rows, Stream stream) {
 void Dspark::note_tokens(std::span<const int32_t> tokens, Stream stream) {
     add_scratch_.clear();
     for (int32_t raw : tokens) {
-        const int32_t tok = sanitize_token_id(raw);
+        const int32_t tok = sanitize_token_id(raw, models::inkling2::k_image_placeholder_token_id);
         if (tok >= 0 && tok < vocab_ && !short_in_[static_cast<std::size_t>(tok)] &&
             short_extra_count_ + static_cast<int>(add_scratch_.size()) < k_context_rows) {
             short_in_[static_cast<std::size_t>(tok)] = 1;
@@ -889,12 +894,11 @@ void Dspark::mark_global_written(int begin_pos, int end_pos) noexcept {
                             (begin_pos / ctx_) != ((end_pos - 1) / ctx_);
 }
 
-int Dspark::bucket_for(int pos) const noexcept {
-    for (const auto& [b, g] : draft_graphs_) {
-        (void)g;
-        if (b >= pos + k_block) return b;
+int Dspark::bucket_index_for(int pos) const noexcept {
+    for (std::size_t i = 0; i < bucket_graphs_.size(); ++i) {
+        if (bucket_graphs_[i].bucket >= pos + k_block) return static_cast<int>(i);
     }
-    return ctx_;
+    return -1;
 }
 
 std::size_t Dspark::checkpoint_total_bytes() const noexcept {
@@ -976,12 +980,12 @@ void Dspark::run_draft(int bucket, bool tree_mode, Stream stream) {
 void Dspark::launch_draft(int pos, float temperature, Stream stream) {
     mark_global_written(pos, pos + k_block);
     const bool tree_mode = (temperature <= 0.0f) && tree_enabled_at(pos);
-    const int bucket = bucket_for(pos);
-    const auto& graphs = tree_mode ? draft_tree_graphs_ : draft_graphs_;
-    if (const auto it = graphs.find(bucket); it != graphs.end()) {
-        it->second.launch(stream);
+    const int idx = bucket_index_for(pos);
+    if (idx >= 0) {
+        const auto& bg = bucket_graphs_[static_cast<std::size_t>(idx)];
+        (tree_mode ? bg.draft_tree : bg.draft).launch(stream);
     } else {
-        run_draft(bucket, tree_mode, stream);
+        run_draft(ctx_, tree_mode, stream);
     }
 }
 
@@ -1012,16 +1016,14 @@ bool Dspark::has_round_binding(const kd::RoundInputs& in) const noexcept {
 void Dspark::bind_round(const kd::RoundInputs& in, Stream stream) {
     SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= kd::k_max_round_widths,
                  "draft::dspark::bind_round: invalid width count");
-    advance_graphs_.clear();
+    for (auto& bg : bucket_graphs_) bg.advance.reset();
     round_ = in;
     round_bound_ = true;
     if (!use_cuda_graphs_) return;
-    for (const auto& [b, g] : draft_graphs_) {
-        (void)g;
-        cuda::Graph ag;
-        ag.capture(stream, [&] { run_advance(b, stream); });
-        ag.instantiate(stream);
-        advance_graphs_.emplace(b, std::move(ag));
+    for (auto& bg : bucket_graphs_) {
+        const int b = bg.bucket;
+        bg.advance.capture(stream, [&] { run_advance(b, stream); });
+        bg.advance.instantiate(stream);
     }
     cuda::sync_setup(stream);
 }
@@ -1030,10 +1032,11 @@ Proposal Dspark::advance_device(int round_start_pos, Stream stream) {
     last_stream_ = stream;
     SEPPIA_CHECK(round_bound_, "draft::dspark::advance_device: round not bound");
     mark_global_written(round_start_pos, round_start_pos + 2 * k_block);
-    const int bucket = bucket_for(round_start_pos + k_block);
-    if (const auto it = advance_graphs_.find(bucket); it != advance_graphs_.end()) {
-        it->second.launch(stream);
+    const int idx = bucket_index_for(round_start_pos + k_block);
+    if (idx >= 0 && bucket_graphs_[static_cast<std::size_t>(idx)].advance.is_ready()) {
+        bucket_graphs_[static_cast<std::size_t>(idx)].advance.launch(stream);
     } else {
+        const int bucket = (idx >= 0) ? bucket_graphs_[static_cast<std::size_t>(idx)].bucket : ctx_;
         run_advance(bucket, stream);
     }
     return make_proposal();
@@ -1107,7 +1110,7 @@ void Dspark::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_b
 Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                          Stream stream) {
     last_stream_ = stream;
-    const int32_t safe_anchor = sanitize_token_id(anchor_token);
+    const int32_t safe_anchor = sanitize_token_id(anchor_token, models::inkling2::k_image_placeholder_token_id);
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                  "draft::dspark::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "draft::dspark::propose: negative token_pos");
@@ -1139,7 +1142,7 @@ Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
         CUDA_CHECK(cudaMemcpyAsync(&params_->anchor, verified_tokens_dev + (commit_rows - 1),
                                    sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
     } else {
-        const int32_t safe_anchor = sanitize_token_id(verified_tokens.back());
+        const int32_t safe_anchor = sanitize_token_id(verified_tokens.back(), models::inkling2::k_image_placeholder_token_id);
         SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < vocab_,
                      "draft::dspark::advance: anchor out of range");
         kd::set_inputs(params_, safe_anchor, next_pos, temperature, stream);
@@ -1257,7 +1260,7 @@ class SuffixDrafter final : public Drafter {
   public:
     SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream)
         : max_tokens_(std::clamp(settings.max_tokens, 1, kd::k_gamma)),
-          suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap)),
+          suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap), models::inkling2::k_image_placeholder_token_id),
           buf_dev_(static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t)),
           upload_done_(cuda::Event::create(cudaEventDisableTiming)),
           last_stream_(stream) {
@@ -1308,7 +1311,7 @@ class SuffixDrafter final : public Drafter {
         (void)temperature;
         (void)seed;
         last_stream_ = stream;
-        const int32_t safe = sanitize_token_id(anchor_token);
+        const int32_t safe = sanitize_token_id(anchor_token, models::inkling2::k_image_placeholder_token_id);
         suffix_.append(token_pos, std::span<const int32_t>(&safe, 1));
         return match_and_upload(stream);
     }
@@ -1413,47 +1416,26 @@ class SuffixDrafter final : public Drafter {
     Stream last_stream_ = nullptr;
 };
 
-class HybridDrafter final : public DeviceDrafter {
+class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDrafter> {
   public:
     HybridDrafter(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                   const std::filesystem::path& model_path, const SharedWeights& shared_weights,
                   int max_ctx_tokens, Stream stream)
-        : dspark_(settings, facts, use_cuda_graphs, model_path, shared_weights, max_ctx_tokens,
-                  stream, true),
-          suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap)) {
-        if (settings.suffix_corpus_path.has_value()) {
-            suffix_.load_corpus(*settings.suffix_corpus_path);
-        }
-        uint64_t fp =
-            math::hash_combine(dspark_.fingerprint_hash(), static_cast<uint64_t>(Kind::hybrid));
-        fp = math::hash_combine(fp, suffix_.corpus_fingerprint());
-        fingerprint_hash_ = fp;
-    }
-
-    Kind kind() const noexcept override { return Kind::hybrid; }
-    bool has_taps() const noexcept override { return dspark_.has_taps(); }
-    int max_tokens() const noexcept override { return dspark_.max_tokens(); }
-    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
-    Proposal proposal_buffers() const noexcept override { return dspark_.proposal_buffers(); }
+        : SuffixHybridMixin("seppia.draft.hybrid.v1", settings, max_ctx_tokens,
+                            models::inkling2::k_image_placeholder_token_id, settings, facts, use_cuda_graphs,
+                            model_path, shared_weights, max_ctx_tokens, stream) {}
 
     void reset(Stream stream) override {
-        dspark_.reset(stream);
-        suffix_.reset();
+        SuffixHybridMixin::reset(stream);
         last_grafted_ = false;
-    }
-
-    void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                     int start_token_pos, Stream stream) override {
-        suffix_.append(start_token_pos, tokens);
-        dspark_.note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
     }
 
     Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                      Stream stream) override {
         last_temperature_ = temperature;
-        const int32_t safe = sanitize_token_id(anchor_token);
+        const int32_t safe = sanitize_token_id(anchor_token, placeholder_id_);
         suffix_.append(token_pos, std::span<const int32_t>(&safe, 1));
-        Proposal prop = dspark_.propose(anchor_token, token_pos, temperature, seed, stream);
+        Proposal prop = inner_.propose(anchor_token, token_pos, temperature, seed, stream);
         maybe_graft(stream);
         return prop;
     }
@@ -1463,9 +1445,9 @@ class HybridDrafter final : public DeviceDrafter {
                      float temperature, uint64_t seed, Stream stream) override {
         last_temperature_ = temperature;
         suffix_.append(first_verified_pos, verified_tokens);
-        Proposal prop = dspark_.advance(verified_tokens, verified_tokens_dev,
-                                        verified_taps_bf16_dev, first_verified_pos, temperature,
-                                        seed, stream);
+        Proposal prop = inner_.advance(verified_tokens, verified_tokens_dev,
+                                       verified_taps_bf16_dev, first_verified_pos, temperature,
+                                       seed, stream);
         maybe_graft(stream);
         return prop;
     }
@@ -1474,58 +1456,39 @@ class HybridDrafter final : public DeviceDrafter {
                       const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                       Stream stream) override {
         last_grafted_ = false;
-        if (!accepted_tokens.empty()) suffix_.append(first_accepted_pos, accepted_tokens);
-        dspark_.finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
-                             first_accepted_pos, stream);
-    }
-
-    void save_checkpoint(Stream stream) override {
-        dspark_.save_checkpoint(stream);
-        suffix_.save_checkpoint();
+        SuffixHybridMixin::finish_round(accepted_tokens, accepted_tokens_dev,
+                                        verified_taps_bf16_dev, first_accepted_pos, stream);
     }
 
     void restore_checkpoint(Stream stream) override {
-        dspark_.restore_checkpoint(stream);
-        suffix_.restore_checkpoint();
+        SuffixHybridMixin::restore_checkpoint(stream);
         last_grafted_ = false;
     }
 
-    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override {
-        return dspark_.checkpoint_read_spans();
-    }
-    std::vector<DeviceSpan> checkpoint_write_spans() override {
-        return dspark_.checkpoint_write_spans();
-    }
-    std::span<const int32_t> context_tokens() const noexcept override {
-        return dspark_.context_tokens();
-    }
-
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
-        dspark_.adopt_checkpoint(ctx_tokens, stream);
-        suffix_.reset();
-        suffix_.save_checkpoint();
+        SuffixHybridMixin::adopt_checkpoint(ctx_tokens, stream);
         last_grafted_ = false;
     }
 
     const kd::TreeProposal* tree_proposal_dev() const noexcept override {
-        return dspark_.tree_proposal_dev();
+        return inner_.tree_proposal_dev();
     }
     bool tree_enabled_at(int pos) const noexcept override {
-        return last_grafted_ || dspark_.tree_enabled_at(pos);
+        return last_grafted_ || inner_.tree_enabled_at(pos);
     }
     bool has_round_binding(const kd::RoundInputs& in) const noexcept override {
-        return dspark_.has_round_binding(in);
+        return inner_.has_round_binding(in);
     }
     void bind_round(const kd::RoundInputs& in, Stream stream) override {
-        dspark_.bind_round(in, stream);
+        inner_.bind_round(in, stream);
     }
     Proposal advance_device(int round_start_pos, Stream stream) override {
-        return dspark_.advance_device(round_start_pos, stream);
+        return inner_.advance_device(round_start_pos, stream);
     }
     void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
                            Stream stream) override {
-        const int first_pos = dspark_.length() + 1;
-        dspark_.finish_overlapped(tokens, committed_rows, stream);
+        const int first_pos = inner_.length() + 1;
+        inner_.finish_overlapped(tokens, committed_rows, stream);
         last_grafted_ = false;
         if (!tokens.empty()) {
             suffix_.append(first_pos, tokens);
@@ -1536,24 +1499,18 @@ class HybridDrafter final : public DeviceDrafter {
   private:
     void maybe_graft(Stream stream) {
         last_grafted_ = false;
-        if (last_temperature_ > 0.0f) return;
-        const SuffixMatch m = suffix_.lookup(dspark_.max_tokens());
-        const bool strong = m.from_corpus ? (m.match_len >= 8) : (m.match_len >= 7);
-        if (m.count <= 0 || !strong) return;
-
+        const auto m = strong_suffix_match(last_temperature_);
+        if (!m.has_value()) return;
         kd::SuffixGraft sg{};
-        sg.count = std::min(m.count, kd::k_gamma);
-        sg.match_len = m.match_len;
+        sg.count = std::min(m->count, kd::k_gamma);
+        sg.match_len = m->match_len;
         sg.strong_upgrade = 1;
-        for (int i = 0; i < sg.count; ++i) sg.tokens[i] = m.tokens[i];
+        for (int i = 0; i < sg.count; ++i) sg.tokens[i] = m->tokens[i];
         last_grafted_ = true;
-        kd::tree_graft_suffix(dspark_.mutable_tree_proposal_dev(), sg, stream,
-                              dspark_.pdl_enabled());
+        kd::tree_graft_suffix(inner_.mutable_tree_proposal_dev(), sg, stream,
+                              inner_.pdl_enabled());
     }
 
-    Dspark dspark_;
-    SuffixIndex suffix_;
-    uint64_t fingerprint_hash_ = 0;
     float last_temperature_ = 0.0f;
     bool last_grafted_ = false;
 };

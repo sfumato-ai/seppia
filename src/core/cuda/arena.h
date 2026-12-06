@@ -10,7 +10,6 @@ class Arena {
   public:
     Arena() noexcept = default;
     explicit Arena(std::size_t bytes);
-    explicit Arena(const layout::Placement& placement);
     ~Arena() noexcept;
 
     Arena(const Arena&) = delete;

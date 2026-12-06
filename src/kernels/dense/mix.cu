@@ -70,10 +70,6 @@ __device__ __forceinline__ float4 u4_to_f4(uint4 u) {
                        __uint_as_float(u.z), __uint_as_float(u.w));
 }
 
-__device__ __forceinline__ float dot4(float4 a, float4 b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-}
-
 // Explicit FMA order matches reference kernel rounding bit-for-bit on output RMS norms.
 __device__ __forceinline__ float sumsq4(float4 a) {
     return __fmaf_rn(a.w, a.w, __fmaf_rn(a.z, a.z, __fmaf_rn(a.x, a.x, __fmul_rn(a.y, a.y))));
@@ -85,10 +81,6 @@ __device__ __forceinline__ float sumsq4_fma(float4 v) {
 
 __device__ __forceinline__ float4 scale4(float4 a, float s) {
     return make_float4(a.x * s, a.y * s, a.z * s, a.w * s);
-}
-
-__device__ __forceinline__ void store_bf16x4(__nv_bfloat16* p, float4 v) {
-    *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
 }
 
 template <int Ns>
@@ -608,18 +600,18 @@ __global__ void __launch_bounds__(k_mix_t_pf) mix_pair_prefill_kernel(MixKernelA
 
 template <int M>
 __device__ __forceinline__ float reduce_scatter_8(const float (&in)[M]) {
-    constexpr int P = pow2_ceil(M);
-    static_assert(P <= 8);
+    constexpr int k_pow2 = pow2_ceil(M);
+    static_assert(k_pow2 <= 8);
     const int sub = static_cast<int>(threadIdx.x) & 7;
-    float t[P];
+    float t[k_pow2];
 #pragma unroll
-    for (int i = 0; i < P; ++i) t[i] = i < M ? in[i] : 0.0f;
+    for (int i = 0; i < k_pow2; ++i) t[i] = i < M ? in[i] : 0.0f;
 #pragma unroll
-    for (int o = 4; o >= P; o >>= 1) {
+    for (int o = 4; o >= k_pow2; o >>= 1) {
 #pragma unroll
-        for (int i = 0; i < P; ++i) t[i] += __shfl_xor_sync(0xFFFFFFFFu, t[i], o);
+        for (int i = 0; i < k_pow2; ++i) t[i] += __shfl_xor_sync(0xFFFFFFFFu, t[i], o);
     }
-    transpose_stage<P / 2>(t, 0xFFFFFFFFu, sub);
+    transpose_stage<k_pow2 / 2>(t, 0xFFFFFFFFu, sub);
     return t[0];
 }
 
@@ -1375,24 +1367,14 @@ void launch_mix_ns_q(int m, const MixKernelArgs& a, bool use_pdl, Stream stream)
 }
 
 template <int Ns>
-void launch_mix_q(int q, int m, const MixKernelArgs& a, bool use_pdl, Stream stream) {
-    switch (q) {
-        case 1: launch_mix_ns_q<Ns, 1>(m, a, use_pdl, stream); break;
-        case 2: launch_mix_ns_q<Ns, 2>(m, a, use_pdl, stream); break;
-        case 3: launch_mix_ns_q<Ns, 3>(m, a, use_pdl, stream); break;
-        case 4: launch_mix_ns_q<Ns, 4>(m, a, use_pdl, stream); break;
-        default: SEPPIA_CHECK(false, "dense::mix: queries_count must be in 1..4");
-    }
-}
-
-template <int Ns>
 void launch_pair_q(int q, int m, const MixKernelArgs& a, const MixKernelArgs& b, bool use_pdl,
                    Stream stream) {
+    SEPPIA_CHECK(q == 1 || q == 3, "dense::mix_pair: primary queries_count must be 1 or 3");
     const bool pf = m > k_max_decode_m && !has_mix_edit(a) && !has_mix_edit(b) &&
                     !a.new_bf16 && !b.new_bf16 && !a.out_copy && !b.out_copy &&
                     !a.out_bf16 && !b.out_bf16 && a.out_f32 && b.out_f32;
-    auto go = [&](auto qc) {
-        constexpr int k_q = decltype(qc)::value;
+    dispatch_bool(q == 1, [&](auto q1_c) {
+        constexpr int k_q = decltype(q1_c)::value ? 1 : 3;
         if (pf) {
             launch_dense(mix_pair_prefill_kernel<Ns, k_q>, dim3(static_cast<unsigned>(2 * m)),
                          k_mix_t_pf, 0, 1, false, false, stream, a, b);
@@ -1400,10 +1382,7 @@ void launch_pair_q(int q, int m, const MixKernelArgs& a, const MixKernelArgs& b,
             launch_dense(mix_pair_kernel<Ns, k_q>, dim3(static_cast<unsigned>(2 * m)), k_mix_t_dec,
                          0, 1, false, use_pdl, stream, a, b);
         }
-    };
-    if (q == 1) go(std::integral_constant<int, 1>{});
-    else if (q == 3) go(std::integral_constant<int, 3>{});
-    else SEPPIA_CHECK(false, "dense::mix_pair: primary queries_count must be 1 or 3");
+    });
 }
 
 MixKernelArgs validate_mix_args(const Mix& p) {
@@ -1488,15 +1467,7 @@ RouterL2Args make_router_l2_args(const Router& args) {
 
 template <class Fn>
 void dispatch_ns(int ns, const char* err, Fn&& fn) {
-    switch (ns) {
-        case 1: fn(std::integral_constant<int, 1>{}); break;
-        case 2: fn(std::integral_constant<int, 2>{}); break;
-        case 3: fn(std::integral_constant<int, 3>{}); break;
-        case 4: fn(std::integral_constant<int, 4>{}); break;
-        case 5: fn(std::integral_constant<int, 5>{}); break;
-        case 6: fn(std::integral_constant<int, 6>{}); break;
-        default: SEPPIA_CHECK(false, err);
-    }
+    dispatch_m<1, 6>(ns, err, std::forward<Fn>(fn));
 }
 
 template <class Fn>
@@ -1525,32 +1496,25 @@ int max_active_l2_blocks() {
     return n;
 }
 
-template <int M, bool HasCopies>
-void launch_mix_router_hc(int ns, const MixKernelArgs& ma, const RouterL2Args& rt,
-                          uint32_t* counters, bool use_pdl, Stream stream) {
-    constexpr int k_cl = 32;
-    dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
-        constexpr int k_ns = decltype(ns_c)::value;
-        if constexpr (M <= 2 && !HasCopies) {
-            launch_dense(mix_router_local_kernel<k_ns, k_cl, M>, dim3(k_cl), k_l2_nt, 0, 1, false,
-                         use_pdl, stream, ma, rt, counters);
-        } else {
-            launch_dense(mix_router_kernel<k_ns, k_cl, M, HasCopies>,
-                         dim3(static_cast<unsigned>(M + k_cl)), k_l2_nt, 0, 1, false, use_pdl,
-                         stream, ma, rt, counters);
-        }
-    });
-}
-
 template <int M>
 void launch_mix_router_m(int ns, const MixKernelArgs& ma, const RouterL2Args& rt,
                          uint32_t* counters, bool use_pdl, Stream stream) {
+    constexpr int k_cl = 32;
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
-    if (has_copies) {
-        launch_mix_router_hc<M, true>(ns, ma, rt, counters, use_pdl, stream);
-    } else {
-        launch_mix_router_hc<M, false>(ns, ma, rt, counters, use_pdl, stream);
-    }
+    dispatch_bool(has_copies, [&](auto hc_c) {
+        constexpr bool k_hc = decltype(hc_c)::value;
+        dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
+            constexpr int k_ns = decltype(ns_c)::value;
+            if constexpr (M <= 2 && !k_hc) {
+                launch_dense(mix_router_local_kernel<k_ns, k_cl, M>, dim3(k_cl), k_l2_nt, 0, 1,
+                             false, use_pdl, stream, ma, rt, counters);
+            } else {
+                launch_dense(mix_router_kernel<k_ns, k_cl, M, k_hc>,
+                             dim3(static_cast<unsigned>(M + k_cl)), k_l2_nt, 0, 1, false, use_pdl,
+                             stream, ma, rt, counters);
+            }
+        });
+    });
 }
 
 template <int M>
@@ -1579,25 +1543,9 @@ void launch_mix_pair_gates_m(int ns, int q, int sms, const MixKernelArgs& ma,
         }
     };
     dispatch_ns(ns, "dense::mix_pair_gates: invalid nblocks", [&](auto ns_c) {
-        if (q == 1) run_ns_q(ns_c, std::integral_constant<int, 1>{});
-        else run_ns_q(ns_c, std::integral_constant<int, 3>{});
-    });
-}
-
-template <int M, bool HasCopies>
-void launch_mix_gate_router_hc(int ns, const MixKernelArgs& ma, const GateL2Args& ga,
-                               const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
-                               bool use_pdl, Stream stream) {
-    constexpr int k_b = 32;
-    const dim3 grid(static_cast<unsigned>(2 * M + k_b));
-    dispatch_ns(ns, "dense::mix_gate_router: invalid nblocks", [&](auto ns_c) {
-        constexpr int k_ns = decltype(ns_c)::value;
-        if constexpr (k_ns >= 2) {
-            launch_dense(mix_gate_router_kernel<k_ns, k_b, M, HasCopies>, grid, k_l2_nt, 0, 1,
-                         false, use_pdl, stream, ma, ga, rt, ws_norm, counters);
-        } else {
-            SEPPIA_CHECK(false, "dense::mix_gate_router: invalid nblocks");
-        }
+        dispatch_bool(q == 1, [&](auto q1_c) {
+            run_ns_q(ns_c, std::integral_constant<int, decltype(q1_c)::value ? 1 : 3>{});
+        });
     });
 }
 
@@ -1605,12 +1553,20 @@ template <int M>
 void launch_mix_gate_router_m(int ns, const MixKernelArgs& ma, const GateL2Args& ga,
                               const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
                               bool use_pdl, Stream stream) {
+    constexpr int k_b = 32;
+    const dim3 grid(static_cast<unsigned>(2 * M + k_b));
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
-    if (has_copies) {
-        launch_mix_gate_router_hc<M, true>(ns, ma, ga, rt, ws_norm, counters, use_pdl, stream);
-    } else {
-        launch_mix_gate_router_hc<M, false>(ns, ma, ga, rt, ws_norm, counters, use_pdl, stream);
-    }
+    dispatch_bool(has_copies, [&](auto hc_c) {
+        dispatch_ns(ns, "dense::mix_gate_router: invalid nblocks", [&](auto ns_c) {
+            constexpr int k_ns = decltype(ns_c)::value;
+            if constexpr (k_ns >= 2) {
+                launch_dense(mix_gate_router_kernel<k_ns, k_b, M, decltype(hc_c)::value>, grid,
+                             k_l2_nt, 0, 1, false, use_pdl, stream, ma, ga, rt, ws_norm, counters);
+            } else {
+                SEPPIA_CHECK(false, "dense::mix_gate_router: invalid nblocks");
+            }
+        });
+    });
 }
 
 // Explicit __fadd_rn/__fmul_rn and ATen BW = 512 / last_pow2(M) tree preserve bit-exact embed RMS norm.
@@ -1693,9 +1649,6 @@ __global__ void __launch_bounds__(256) embed_quant_kernel(const int64_t* __restr
     __shared__ float warp_ss[8];
     const int m = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-
     pdl_wait();
     pdl_launch_dependents();
     const int tok = static_cast<int>(pdl_load_dep_i64(tokens + m));
@@ -1714,16 +1667,8 @@ __global__ void __launch_bounds__(256) embed_quant_kernel(const int64_t* __restr
             ss = __fadd_rn(ss, __fmul_rn(val, val));
         }
     }
-    ss = warp_reduce_sum(ss);
-    if (lane == 0) warp_ss[warp] = ss;
-    __syncthreads();
-    if (warp == 0) {
-        float v = lane < 8 ? warp_ss[lane] : 0.0f;
-        v = warp_reduce_sum(v);
-        if (lane == 0) warp_ss[0] = rsqrtf(__fadd_rn(__fmul_rn(v, 1.0f / k_h), k_eps));
-    }
-    __syncthreads();
-    const float total_ss = warp_ss[0];
+    const float total_ss =
+        rsqrtf(__fadd_rn(__fmul_rn(block_reduce_sum_256(ss, warp_ss), 1.0f / k_h), k_eps));
     float* dst = out + static_cast<std::size_t>(m) * k_h;
     for (int col = tid * 4; col < k_h; col += 256 * 4) {
         const float4 x = *reinterpret_cast<const float4*>(row_buf + col);
@@ -1744,8 +1689,8 @@ void launch_router_fast_l2(const Router& args, bool use_pdl, Stream stream) {
     const RouterL2Args rt = make_router_l2_args(args);
     uint32_t* cnt_rt = args.workspace.counters + router_counter_slot<32>();
     auto go = [&](auto mc) {
-        constexpr int MM = decltype(mc)::value;
-        launch_dense(router_fast_kernel<32, MM>, dim3(32u), k_l2_nt, 0, 1, false, use_pdl, stream,
+        constexpr int k_m = decltype(mc)::value;
+        launch_dense(router_fast_kernel<32, k_m>, dim3(32u), k_l2_nt, 0, 1, false, use_pdl, stream,
                      rt, cnt_rt);
     };
     dispatch_m(args.m, "dense::router: m must be in 1..8", go);
@@ -1773,7 +1718,11 @@ void mix(const Mix& args, const gpu::Paths& paths, Stream stream) {
     const MixKernelArgs a = validate_mix_args(args);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on);
     dispatch_ns(args.nblocks + 1, "dense::mix: invalid nblocks", [&](auto ns_c) {
-        launch_mix_q<decltype(ns_c)::value>(args.queries_count, args.m, a, use_pdl, stream);
+        dispatch_m<1, 4>(args.queries_count, "dense::mix: queries_count must be in 1..4",
+                         [&](auto q_c) {
+                             launch_mix_ns_q<decltype(ns_c)::value, decltype(q_c)::value>(
+                                 args.m, a, use_pdl, stream);
+                         });
     });
 }
 
@@ -1918,16 +1867,7 @@ embed_bf16_generic_kernel(const int64_t* __restrict__ tokens,
         ss += v * v;
     }
     __shared__ float sm[8];
-    const float wsum = group_reduce_sum<32>(ss);
-    if ((tid & 31) == 0) sm[tid >> 5] = wsum;
-    __syncthreads();
-    if (tid < 32) {
-        float total = tid < 8 ? sm[tid] : 0.0f;
-        total = group_reduce_sum<32>(total);
-        if (tid == 0) sm[0] = rsqrtf(total / static_cast<float>(hidden) + k_eps);
-    }
-    __syncthreads();
-    const float inv = sm[0];
+    const float inv = rsqrtf(block_reduce_sum_256(ss, sm) / static_cast<float>(hidden) + k_eps);
     for (int i = tid; i < hidden; i += 256) {
         dst[i] = __bfloat162float(src[i]) * inv * norm_w[i];
     }

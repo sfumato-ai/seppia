@@ -33,8 +33,6 @@ struct PleParams {
     static PleParams from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle);
 };
 
-uint64_t splitmix64(uint64_t value) noexcept;
-
 void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
                  std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows) noexcept;
 

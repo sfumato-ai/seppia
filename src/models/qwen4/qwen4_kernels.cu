@@ -4,6 +4,7 @@
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/fp8x.cuh"
 
 #include <cuda_fp16.h>
 
@@ -89,16 +90,19 @@ __device__ __forceinline__ void emit_q8_1_warp32(float xf, int32_t* dst_qs, floa
     if (lane == 0) *dst_ds = make_float2(d, d * static_cast<float>(qsum));
 }
 
+template <int k_n_threads = k_threads>
 __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
+#pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_down_sync(0xffffffffu, v, offset);
     }
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
     if (lane == 0) smem[warp] = v;
     __syncthreads();
     if (warp == 0) {
-        float acc = (lane < (k_threads >> 5)) ? smem[lane] : 0.0f;
+        float acc = (lane < (k_n_threads >> 5)) ? smem[lane] : 0.0f;
+#pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             acc += __shfl_down_sync(0xffffffffu, acc, offset);
         }
@@ -131,28 +135,16 @@ __device__ __forceinline__ __nv_bfloat162 combine_pair(__nv_bfloat162 h_pair, fl
     return h_new;
 }
 
+template <class VecT>
 __global__ void __launch_bounds__(k_threads)
-broadcast_hc_init_vec8_kernel(const Bf16x8* __restrict__ embed, Bf16x8* __restrict__ hc_state,
-                              int tokens, int n_vec, int hc_count) {
+broadcast_hc_init_kernel(const VecT* __restrict__ embed, VecT* __restrict__ hc_state, int tokens,
+                         int width, int hc_count) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(tokens) * hc_count * n_vec;
+    const std::size_t total = static_cast<std::size_t>(tokens) * hc_count * width;
     if (idx >= total) return;
-    const std::size_t d = idx % static_cast<std::size_t>(n_vec);
-    const std::size_t t = idx / (static_cast<std::size_t>(hc_count) * n_vec);
-    hc_state[idx] = embed[t * static_cast<std::size_t>(n_vec) + d];
-}
-
-__global__ void __launch_bounds__(k_threads)
-broadcast_hc_init_kernel(const __nv_bfloat16* __restrict__ embed,
-                         __nv_bfloat16* __restrict__ hc_state, int tokens, int hidden,
-                         int hc_count) {
-    const std::size_t idx =
-        static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(tokens) * hc_count * hidden;
-    if (idx >= total) return;
-    const std::size_t d = idx % static_cast<std::size_t>(hidden);
-    const std::size_t t = idx / (static_cast<std::size_t>(hc_count) * hidden);
-    hc_state[idx] = embed[t * static_cast<std::size_t>(hidden) + d];
+    const std::size_t d = idx % static_cast<std::size_t>(width);
+    const std::size_t t = idx / (static_cast<std::size_t>(hc_count) * width);
+    hc_state[idx] = embed[t * static_cast<std::size_t>(width) + d];
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -560,34 +552,6 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
 }
 
 __global__ void __launch_bounds__(k_threads)
-swiglu_split_vec8_kernel(const Bf16x8* gate, const Bf16x8* __restrict__ up,
-                         Bf16x8* out, std::size_t n_vec) {
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    if (idx >= n_vec) return;
-    const Bf16x8 gv = gate[idx];
-    const Bf16x8 uv = up[idx];
-    Bf16x8 yv{};
-    yv.p0 = __floats2bfloat162_rn(silu_f32(__low2float(gv.p0)) * __low2float(uv.p0),
-                                  silu_f32(__high2float(gv.p0)) * __high2float(uv.p0));
-    yv.p1 = __floats2bfloat162_rn(silu_f32(__low2float(gv.p1)) * __low2float(uv.p1),
-                                  silu_f32(__high2float(gv.p1)) * __high2float(uv.p1));
-    yv.p2 = __floats2bfloat162_rn(silu_f32(__low2float(gv.p2)) * __low2float(uv.p2),
-                                  silu_f32(__high2float(gv.p2)) * __high2float(uv.p2));
-    yv.p3 = __floats2bfloat162_rn(silu_f32(__low2float(gv.p3)) * __low2float(uv.p3),
-                                  silu_f32(__high2float(gv.p3)) * __high2float(uv.p3));
-    out[idx] = yv;
-}
-
-__global__ void __launch_bounds__(k_threads)
-swiglu_split_scalar_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* __restrict__ up,
-                           __nv_bfloat16* out, std::size_t count) {
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    if (idx >= count) return;
-    const float g = __bfloat162float(gate[idx]);
-    out[idx] = __float2bfloat16_rn(silu_f32(g) * __bfloat162float(up[idx]));
-}
-
-__global__ void __launch_bounds__(k_threads)
 q_extract_rmsnorm_kernel(const __nv_bfloat16* __restrict__ qg, const float* __restrict__ q_norm_w,
                          __nv_bfloat16* __restrict__ q_out, int head_dim, float eps) {
     __shared__ float smem[k_threads >> 5];
@@ -618,73 +582,35 @@ q_extract_rmsnorm_kernel(const __nv_bfloat16* __restrict__ qg, const float* __re
     }
 }
 
+template <class VecT>
 __global__ void __launch_bounds__(k_threads)
-split_cols_vec8_kernel(const Bf16x8* __restrict__ src, Bf16x8* __restrict__ dst_a,
-                       Bf16x8* __restrict__ dst_b, int tokens, int vec_a, int vec_b) {
-    const int stride = vec_a + vec_b;
+split_cols_kernel(const VecT* __restrict__ src, VecT* __restrict__ dst_a, VecT* __restrict__ dst_b,
+                  int tokens, int width_a, int width_b) {
+    const int stride = width_a + width_b;
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
     const std::size_t total = static_cast<std::size_t>(tokens) * stride;
     if (idx >= total) return;
     const int t = static_cast<int>(idx / static_cast<std::size_t>(stride));
     const int c = static_cast<int>(idx - static_cast<std::size_t>(t) * stride);
-    if (c < vec_a) {
-        dst_a[static_cast<std::size_t>(t) * vec_a + c] = src[idx];
-    } else {
-        dst_b[static_cast<std::size_t>(t) * vec_b + (c - vec_a)] = src[idx];
-    }
+    if (c < width_a) dst_a[static_cast<std::size_t>(t) * width_a + c] = src[idx];
+    else dst_b[static_cast<std::size_t>(t) * width_b + (c - width_a)] = src[idx];
 }
 
+template <class VecT>
 __global__ void __launch_bounds__(k_threads)
-split_cols_bf16_kernel(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst_a,
-                       __nv_bfloat16* __restrict__ dst_b, int tokens, int cols_a, int cols_b) {
-    const int stride = cols_a + cols_b;
+split_qkv_kernel(const VecT* __restrict__ src, VecT* __restrict__ dst_q, VecT* __restrict__ dst_k,
+                 VecT* __restrict__ dst_v, int tokens, int width_q, int width_k, int width_v) {
+    const int stride = width_q + width_k + width_v;
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
     const std::size_t total = static_cast<std::size_t>(tokens) * stride;
     if (idx >= total) return;
     const int t = static_cast<int>(idx / static_cast<std::size_t>(stride));
     const int c = static_cast<int>(idx - static_cast<std::size_t>(t) * stride);
-    if (c < cols_a) {
-        dst_a[static_cast<std::size_t>(t) * cols_a + c] = src[idx];
+    if (c < width_q) dst_q[static_cast<std::size_t>(t) * width_q + c] = src[idx];
+    else if (c < width_q + width_k) {
+        dst_k[static_cast<std::size_t>(t) * width_k + (c - width_q)] = src[idx];
     } else {
-        dst_b[static_cast<std::size_t>(t) * cols_b + (c - cols_a)] = src[idx];
-    }
-}
-
-__global__ void __launch_bounds__(k_threads)
-split_qkv_vec8_kernel(const Bf16x8* __restrict__ src, Bf16x8* __restrict__ dst_q,
-                      Bf16x8* __restrict__ dst_k, Bf16x8* __restrict__ dst_v, int tokens,
-                      int vec_q, int vec_k, int vec_v) {
-    const int stride = vec_q + vec_k + vec_v;
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(tokens) * stride;
-    if (idx >= total) return;
-    const int t = static_cast<int>(idx / static_cast<std::size_t>(stride));
-    const int c = static_cast<int>(idx - static_cast<std::size_t>(t) * stride);
-    if (c < vec_q) {
-        dst_q[static_cast<std::size_t>(t) * vec_q + c] = src[idx];
-    } else if (c < vec_q + vec_k) {
-        dst_k[static_cast<std::size_t>(t) * vec_k + (c - vec_q)] = src[idx];
-    } else {
-        dst_v[static_cast<std::size_t>(t) * vec_v + (c - vec_q - vec_k)] = src[idx];
-    }
-}
-
-__global__ void __launch_bounds__(k_threads)
-split_qkv_bf16_kernel(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst_q,
-                      __nv_bfloat16* __restrict__ dst_k, __nv_bfloat16* __restrict__ dst_v,
-                      int tokens, int cols_q, int cols_k, int cols_v) {
-    const int stride = cols_q + cols_k + cols_v;
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(tokens) * stride;
-    if (idx >= total) return;
-    const int t = static_cast<int>(idx / static_cast<std::size_t>(stride));
-    const int c = static_cast<int>(idx - static_cast<std::size_t>(t) * stride);
-    if (c < cols_q) {
-        dst_q[static_cast<std::size_t>(t) * cols_q + c] = src[idx];
-    } else if (c < cols_q + cols_k) {
-        dst_k[static_cast<std::size_t>(t) * cols_k + (c - cols_q)] = src[idx];
-    } else {
-        dst_v[static_cast<std::size_t>(t) * cols_v + (c - cols_q - cols_k)] = src[idx];
+        dst_v[static_cast<std::size_t>(t) * width_v + (c - width_q - width_k)] = src[idx];
     }
 }
 
@@ -799,27 +725,12 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
     }
 }
 
-__device__ __forceinline__ float e4m3_to_f32_dev(uint8_t b) {
-    const uint32_t sign = (static_cast<uint32_t>(b) & 0x80u) << 24;
-    const uint32_t exp = (b >> 3) & 0x0Fu;
-    const uint32_t man = b & 0x07u;
-    if (exp == 0u) {
-        if (man == 0u) return __uint_as_float(sign);
-        const float sub = static_cast<float>(man) * (1.0f / 512.0f);
-        return sign ? -sub : sub;
-    }
-    if (exp == 15u && man == 7u) return 0.0f;
-    const uint32_t f_exp = (exp + 120u) << 23;
-    const uint32_t f_man = man << 20;
-    return __uint_as_float(sign | f_exp | f_man);
-}
-
 __global__ void __launch_bounds__(k_threads)
 dequant_ple_fp8_kernel(const uint8_t* __restrict__ src, float scale, int elems,
                        __nv_bfloat16* __restrict__ dst) {
     const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (idx >= elems) return;
-    dst[idx] = __float2bfloat16_rn(e4m3_to_f32_dev(src[idx]) * scale);
+    dst[idx] = __float2bfloat16_rn(seppia::kernels::fp8x::e4m3x2_to_f32x2(src[idx]).x * scale);
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -924,28 +835,6 @@ rollback_recurrent_batched_kernel(const RollbackRegion* __restrict__ regions, in
     else rollback_copy_tile<float>(sm_reg.snap_base, snap_off, dst, rem, tid);
 }
 
-template <int k_n_threads>
-__device__ __forceinline__ float block_reduce_sum_n(float v, float* smem) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, offset);
-    }
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float acc = (lane < (k_n_threads >> 5)) ? smem[lane] : 0.0f;
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            acc += __shfl_down_sync(0xffffffffu, acc, offset);
-        }
-        if (lane == 0) smem[0] = acc;
-    }
-    __syncthreads();
-    return smem[0];
-}
-
 __device__ __forceinline__ float softplus_f32(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
@@ -988,7 +877,7 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
     const int tid = static_cast<int>(threadIdx.x);
     const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
     const float inv_rms =
-        rsqrtf(block_reduce_sum_n<k_n_threads>(v * v, smem) / static_cast<float>(head_dim) + eps);
+        rsqrtf(block_reduce_sum<k_n_threads>(v * v, smem) / static_cast<float>(head_dim) + eps);
     const float w = (tid < head_dim && norm_w != nullptr) ? norm_w[tid] : 1.0f;
     const __nv_bfloat16 normed =
         (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
@@ -1467,13 +1356,13 @@ void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int 
         const int n_vec = hidden >> 3;
         const std::size_t total = static_cast<std::size_t>(tokens) * hc_count * n_vec;
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        broadcast_hc_init_vec8_kernel<<<grid, k_threads, 0, stream>>>(
+        broadcast_hc_init_kernel<Bf16x8><<<grid, k_threads, 0, stream>>>(
             reinterpret_cast<const Bf16x8*>(embed), reinterpret_cast<Bf16x8*>(hc_state), tokens,
             n_vec, hc_count);
     } else {
         const std::size_t total = static_cast<std::size_t>(tokens) * hc_count * hidden;
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        broadcast_hc_init_kernel<<<grid, k_threads, 0, stream>>>(embed, hc_state, tokens, hidden,
+        broadcast_hc_init_kernel<__nv_bfloat16><<<grid, k_threads, 0, stream>>>(embed, hc_state, tokens, hidden,
                                                                  hc_count);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1599,22 +1488,6 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
         next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
 }
 
-void swiglu_split_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
-                       std::size_t count, cudaStream_t stream) {
-    if (count == 0) return;
-    if ((count & 7u) == 0u && is_aligned_16(gate) && is_aligned_16(up) && is_aligned_16(out)) {
-        const std::size_t n_vec = count >> 3;
-        const unsigned grid = static_cast<unsigned>(math::ceil_div(n_vec, std::size_t{k_threads}));
-        swiglu_split_vec8_kernel<<<grid, k_threads, 0, stream>>>(
-            reinterpret_cast<const Bf16x8*>(gate), reinterpret_cast<const Bf16x8*>(up),
-            reinterpret_cast<Bf16x8*>(out), n_vec);
-    } else {
-        const unsigned grid = static_cast<unsigned>(math::ceil_div(count, std::size_t{k_threads}));
-        swiglu_split_scalar_kernel<<<grid, k_threads, 0, stream>>>(gate, up, out, count);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
 void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,
                        int tokens, int q_heads, int head_dim, float eps, cudaStream_t stream) {
     if (tokens <= 0) return;
@@ -1632,13 +1505,13 @@ void split_cols_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_a, __nv_bfloat
         const int vec_b = cols_b >> 3;
         const std::size_t total = static_cast<std::size_t>(tokens) * (vec_a + vec_b);
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        split_cols_vec8_kernel<<<grid, k_threads, 0, stream>>>(
+        split_cols_kernel<Bf16x8><<<grid, k_threads, 0, stream>>>(
             reinterpret_cast<const Bf16x8*>(src), reinterpret_cast<Bf16x8*>(dst_a),
             reinterpret_cast<Bf16x8*>(dst_b), tokens, vec_a, vec_b);
     } else {
         const std::size_t total = static_cast<std::size_t>(tokens) * (cols_a + cols_b);
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        split_cols_bf16_kernel<<<grid, k_threads, 0, stream>>>(src, dst_a, dst_b, tokens, cols_a,
+        split_cols_kernel<__nv_bfloat16><<<grid, k_threads, 0, stream>>>(src, dst_a, dst_b, tokens, cols_a,
                                                                cols_b);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1655,14 +1528,14 @@ void split_qkv_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_q, __nv_bfloat1
         const int vec_v = cols_v >> 3;
         const std::size_t total = static_cast<std::size_t>(tokens) * (vec_q + vec_k + vec_v);
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        split_qkv_vec8_kernel<<<grid, k_threads, 0, stream>>>(
+        split_qkv_kernel<Bf16x8><<<grid, k_threads, 0, stream>>>(
             reinterpret_cast<const Bf16x8*>(src), reinterpret_cast<Bf16x8*>(dst_q),
             reinterpret_cast<Bf16x8*>(dst_k), reinterpret_cast<Bf16x8*>(dst_v), tokens, vec_q,
             vec_k, vec_v);
     } else {
         const std::size_t total = static_cast<std::size_t>(tokens) * (cols_q + cols_k + cols_v);
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        split_qkv_bf16_kernel<<<grid, k_threads, 0, stream>>>(src, dst_q, dst_k, dst_v, tokens,
+        split_qkv_kernel<__nv_bfloat16><<<grid, k_threads, 0, stream>>>(src, dst_q, dst_k, dst_v, tokens,
                                                               cols_q, cols_k, cols_v);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1780,41 +1653,22 @@ void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* m
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class VecT>
 __global__ void __launch_bounds__(k_threads)
-mtp_concat_eh_vec8_kernel(const Bf16x8* __restrict__ e_norm, const Bf16x8* __restrict__ h_norm,
-                          Bf16x8* __restrict__ out, int total_rows, int n_vec, int hc_count) {
+mtp_concat_eh_kernel(const VecT* __restrict__ e_norm, const VecT* __restrict__ h_norm,
+                     VecT* __restrict__ out, int total_rows, int width, int hc_count) {
     const std::size_t idx =
         static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
-    const std::size_t total = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(n_vec);
+    const std::size_t total = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(width);
     if (idx >= total) return;
-    const int row = static_cast<int>(idx / static_cast<std::size_t>(n_vec));
-    const int v = static_cast<int>(idx % static_cast<std::size_t>(n_vec));
+    const int row = static_cast<int>(idx / static_cast<std::size_t>(width));
+    const int d = static_cast<int>(idx % static_cast<std::size_t>(width));
     const int t = row / hc_count;
-    const std::size_t out_row = static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * n_vec);
-    out[out_row + static_cast<std::size_t>(v)] =
-        e_norm[static_cast<std::size_t>(t) * static_cast<std::size_t>(n_vec) +
-               static_cast<std::size_t>(v)];
-    out[out_row + static_cast<std::size_t>(n_vec + v)] = h_norm[idx];
-}
-
-__global__ void __launch_bounds__(k_threads)
-mtp_concat_eh_kernel(const __nv_bfloat16* __restrict__ e_norm,
-                     const __nv_bfloat16* __restrict__ h_norm, __nv_bfloat16* __restrict__ out,
-                     int total_rows, int hidden, int hc_count) {
-    const std::size_t idx =
-        static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
-    const std::size_t total =
-        static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden);
-    if (idx >= total) return;
-    const int row = static_cast<int>(idx / static_cast<std::size_t>(hidden));
-    const int d = static_cast<int>(idx % static_cast<std::size_t>(hidden));
-    const int t = row / hc_count;
-    const std::size_t out_row =
-        static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * hidden);
+    const std::size_t out_row = static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * width);
     out[out_row + static_cast<std::size_t>(d)] =
-        e_norm[static_cast<std::size_t>(t) * static_cast<std::size_t>(hidden) +
+        e_norm[static_cast<std::size_t>(t) * static_cast<std::size_t>(width) +
                static_cast<std::size_t>(d)];
-    out[out_row + static_cast<std::size_t>(hidden + d)] = h_norm[idx];
+    out[out_row + static_cast<std::size_t>(width + d)] = h_norm[idx];
 }
 
 void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm,
@@ -1830,14 +1684,14 @@ void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm
         const std::size_t total =
             static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(n_vec);
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        mtp_concat_eh_vec8_kernel<<<grid, k_threads, 0, stream>>>(
+        mtp_concat_eh_kernel<Bf16x8><<<grid, k_threads, 0, stream>>>(
             reinterpret_cast<const Bf16x8*>(e_norm), reinterpret_cast<const Bf16x8*>(h_norm),
             reinterpret_cast<Bf16x8*>(out), total_rows, n_vec, hc_count);
     } else {
         const std::size_t total =
             static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden);
         const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
-        mtp_concat_eh_kernel<<<grid, k_threads, 0, stream>>>(e_norm, h_norm, out, total_rows,
+        mtp_concat_eh_kernel<__nv_bfloat16><<<grid, k_threads, 0, stream>>>(e_norm, h_norm, out, total_rows,
                                                              hidden, hc_count);
     }
     CUDA_CHECK(cudaGetLastError());

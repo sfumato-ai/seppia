@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
     stage_decode_weights<Full>(p, g, tid, owner, sm + L::k_qs, sm + L::k_rs, sm + L::k_w);
     if (owner) {
         for (int i = tid; i < k_rel_dim * 2; i += k_nt) {
-            cp_ca16(sm + L::k_relp0 + 4 * i, p.rel_proj + (i / 2) * k_rel_extent + 4 * (i % 2));
+            cp_async_ca16(sm + L::k_relp0 + 4 * i, p.rel_proj + (i / 2) * k_rel_extent + 4 * (i % 2));
         }
     }
 
@@ -145,14 +145,15 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             const int ch = i % (k_d / 8);
             const int j = base + key;
             const bool ok = j < l_old;
-            cp_cg16_z<Evict>(kvs + kv_off(st, key, kv, ch),
-                             (kv ? vc : kc) + (static_cast<std::size_t>(ok ? j : 0) * k_hkv + g) * k_d + ch * 8,
-                             ok, kvpol);
+            l2::cp_async16<Evict>(
+                kvs + kv_off(st, key, kv, ch),
+                (kv ? vc : kc) + (static_cast<std::size_t>(ok ? j : 0) * k_hkv + g) * k_d + ch * 8,
+                ok ? 16 : 0, kvpol);
         }
         if constexpr (!Full) {
             for (int i = tid; i < k_kt; i += k_nt) {
                 const bool ok = (base + i) < l_old;
-                cp_ca4_z(kps + st * k_kt + i, p.kpos + (ok ? (base + i) : 0), ok);
+                cp_async4_z(kps + st * k_kt + i, p.kpos + (ok ? (base + i) : 0), ok);
             }
         }
         const int dbase = dbase_of(base);
@@ -162,7 +163,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                 const int e = i % k_ne;
                 const int d = dbase + e;
                 const bool ok = d >= 0 && d < k_rel_extent;
-                cp_ca4_z(srp + (st * k_rel_dim + c2) * (k_kt + k_max_decode_m) + e,
+                cp_async4_z(srp + (st * k_rel_dim + c2) * (k_kt + k_max_decode_m) + e,
                          p.rel_proj + c2 * k_rel_extent + (ok ? d : 0), ok);
             }
         }
@@ -190,9 +191,9 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
             for (int n = 0; n < k_raw_per_thread; ++n) {
                 const int j = base + rkey0 + 16 * n;
                 const bool ok = j < l_old;
-                cp_cg16_z<Evict>(dst + 16 * n * k_d,
-                                 rrow0 + static_cast<std::size_t>(ok ? j : 0) * k_hkv * k_d, ok,
-                                 kvpol);
+                l2::cp_async16<Evict>(dst + 16 * n * k_d,
+                                      rrow0 + static_cast<std::size_t>(ok ? j : 0) * k_hkv * k_d,
+                                      ok ? 16 : 0, kvpol);
             }
         }
         cp_async_commit();
@@ -207,7 +208,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         for (int i = tid; i < k_rows * k_od / 4; i += k_nt) {
             const int row = i / (k_od / 4);
             const int part_i = i % (k_od / 4);
-            cp_ca16(sm + L::k_gate + 4 * i,
+            cp_async_ca16(sm + L::k_gate + 4 * i,
                     p.proj + static_cast<std::size_t>(row / k_gqa) * proj_cols + k_off_gate +
                         (g * k_gqa + row % k_gqa) * k_d + rank * k_od + 4 * part_i);
         }
@@ -221,7 +222,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
         cp_async_wait<k_nraw>();
         __syncthreads();
     } else {
-        asm volatile("cp.async.wait_all;" ::: "memory");
+        cp_async_wait_all();
         __syncthreads();
         if (tile_rank * k_kt < l_old) issue_bf16(0, tile_rank * k_kt);
     }
@@ -801,11 +802,6 @@ template <class T>
 struct Ptr4 {
     T* p[4];
 };
-
-template <class Ptr>
-__device__ __forceinline__ Ptr pick4(Ptr const (&p)[4], int t) {
-    return t == 0 ? p[0] : (t == 1 ? p[1] : (t == 2 ? p[2] : p[3]));
-}
 
 constexpr int k_hidden_fast = 2304;
 constexpr int k_visits_fast = 48;

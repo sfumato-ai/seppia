@@ -95,7 +95,7 @@ seal_decode_kernel(const SealDecodeParams p) {
                                  f32(L::k_sink), f32(L::k_st), f32(L::k_x), f32(L::k_dyn));
     auto* const lut = reinterpret_cast<uint16_t*>(smc + L::k_lut);
     fill_seal_lut<LutMode>(lut, tid, k_nt);
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    cp_async_wait_all();
     __syncthreads();
 
     const TreePack tree = TreePack::load<M, Tree>(p.tree_mask, p.pos_delta);
@@ -202,7 +202,6 @@ seal_decode_kernel(const SealDecodeParams p) {
     const int nb_seal_far = min(nb_seal_end, max(nb_sink, nb_far_raw));
     const int stride = active_cs * k_nw;
 
-    // Unified dense BF16 pass (own + sink + ring) keeps instruction count and live regs minimal.
     {
         const int nb_tail = nb_total - nb_seal_end;
         const int own_cnt = (owner && warp == k_nw - 1) ? 1 : 0;

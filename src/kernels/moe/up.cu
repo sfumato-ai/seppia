@@ -383,14 +383,13 @@ template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_spli
 void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
                                 int m, const gpu::Facts& facts, bool enable_pdl, uint16_t* out_bf16,
                                 Stream stream) {
-    auto fn = moe_up_q8_multi_cpasync_kernel<kH, kI, kExperts, k_fmt, k_split, k_softcap, E>;
-    static const cudaError_t carve =
-        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    CUDA_CHECK(carve);
+    constexpr auto k_fn =
+        moe_up_q8_multi_cpasync_kernel<kH, kI, kExperts, k_fmt, k_split, k_softcap, E>;
+    set_smem_carveout_once<k_fn>(100);
     const int sms = facts.sms > 0 ? facts.sms : 128;
     const int max_tasks = m * k_topk * kI;
     const int grid_x = std::min(sms * 2, (max_tasks + 19) / 20);
-    CUDA_CHECK(pdl_launch(fn, dim3(grid_x), dim3(640), 0, stream, enable_pdl, x_bf16, idx, w, m,
+    CUDA_CHECK(pdl_launch(k_fn, dim3(grid_x), dim3(640), 0, stream, enable_pdl, x_bf16, idx, w, m,
                           out_bf16));
 }
 
@@ -565,29 +564,13 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
         uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
         const Shape& shape) {
-    switch (shape.tile_spec()) {
-        case TileSpec::h2304_i1152_e128:
-            if (shape.softcap_act) {
-                up_impl<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream);
-            } else {
-                up_impl<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                                stream);
-            }
-            return;
-        case TileSpec::h2048_i512_e256:
-            if (shape.softcap_act) {
-                up_impl<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                              stream);
-            } else {
-                up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream);
-            }
-            return;
-        case TileSpec::unsupported:
-            SEPPIA_CHECK(false, "moe::up: unsupported MoE shape");
-            return;
-    }
+    dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
+        using D = decltype(dims);
+        dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+            up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
+                x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
+        });
+    });
 }
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,

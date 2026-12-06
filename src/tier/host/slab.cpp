@@ -1,6 +1,7 @@
 #include "tier/host/slab.h"
 
 #include "core/host/math.h"
+#include "tier/host/prefix.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -17,9 +18,8 @@ Slab::Slab(std::size_t budget_bytes, std::size_t align_bytes)
 
 std::size_t Slab::align_size(std::size_t bytes) const noexcept {
     if (bytes == 0) return 0;
-    const std::size_t mask = align_bytes_ - 1;
-    if (bytes > std::size_t(-1) - mask) return std::size_t(-1);
-    return (bytes + mask) & ~mask;
+    if (bytes > std::size_t(-1) - (align_bytes_ - 1)) return std::size_t(-1);
+    return math::align_up(bytes, align_bytes_);
 }
 
 std::optional<std::size_t> Slab::find_gap(std::size_t need_bytes) const {
@@ -63,12 +63,7 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
 
     for (std::size_t i = slots_.size(); i > 0; --i) {
         const std::size_t idx = i - 1;
-        const auto& existing_tokens = slots_[idx].meta->entry.tokens;
-        const bool is_exact = existing_tokens == entry.tokens;
-        const bool is_strict_prefix =
-            existing_tokens.size() < entry.tokens.size() &&
-            std::equal(existing_tokens.begin(), existing_tokens.end(), entry.tokens.begin());
-        if (is_exact || is_strict_prefix) {
+        if (is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
             SlabEvicted ev = erase_at(idx, true);
             if (evicted_out) evicted_out->push_back(std::move(ev));
         }
@@ -130,22 +125,7 @@ std::vector<SlabEvicted> Slab::clear() {
 
 std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt,
                                              int min_tokens) const {
-    const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
-    const Slot* best = nullptr;
-    for (const Slot& s : slots_) {
-        const auto& toks = s.meta->entry.tokens;
-        if (toks.size() < min_len || toks.size() >= prompt.size()) continue;
-        if (best && toks.size() <= best->meta->entry.tokens.size()) continue;
-        if (std::equal(toks.begin(), toks.end(), prompt.begin())) {
-            best = &s;
-        }
-    }
-    if (!best) return std::nullopt;
-    return PrefixMatch{
-        best->id,
-        static_cast<int>(best->meta->entry.tokens.size()),
-        Location::host_ram,
-    };
+    return find_longest_prefix(slots_, prompt, min_tokens, Location::host_ram);
 }
 
 std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {

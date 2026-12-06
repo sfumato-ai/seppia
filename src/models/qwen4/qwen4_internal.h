@@ -31,6 +31,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <exception>
 #include <cstddef>
 #include <initializer_list>
 #include <cstdint>
@@ -247,6 +248,7 @@ struct State {
         uint64_t pending_seq = 0;
         uint64_t done_seq = 0;
         bool stop = false;
+        std::exception_ptr err;
 
         PlePretouchWorker() = default;
         ~PlePretouchWorker() noexcept { shutdown(); }
@@ -297,7 +299,7 @@ class Qwen4Runtime final : public ModelRuntime {
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    int vision_tile_px() const noexcept override { return vk::k_tile; }
+    int vision_tile_px() const noexcept override { return vk::k_tile_px; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }

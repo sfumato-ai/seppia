@@ -82,17 +82,21 @@ inline constexpr std::array<int, k_visits> k_full_index = [] {
     return out;
 }();
 
-enum Seg : int {
-    k_seg_q = 0,
-    k_seg_gate = 1,
-    k_seg_rel = 2,
-    k_seg_sink = 3,
-    k_seg_k = 4,
-    k_seg_v = 5,
-    k_seg_k_dyn = 6,
-    k_seg_v_dyn = 7,
-    k_num_segs = 8,
+enum class Seg : int {
+    q = 0,
+    gate = 1,
+    rel = 2,
+    sink = 3,
+    k = 4,
+    v = 5,
+    k_dyn = 6,
+    v_dyn = 7,
+    count = 8,
 };
+
+inline constexpr int k_num_segs = static_cast<int>(Seg::count);
+
+constexpr int seg_index(Seg s) noexcept { return static_cast<int>(s); }
 
 inline constexpr std::array<int, k_num_segs> k_seg_rows = {
     k_q_heads * k_head_dim,
@@ -113,10 +117,10 @@ inline constexpr std::array<int, k_num_segs + 1> k_seg_begin = [] {
     return b;
 }();
 
-inline constexpr int k_proj_rows_sliding = k_seg_begin[k_seg_k_dyn];
+inline constexpr int k_proj_rows_sliding = k_seg_begin[seg_index(Seg::k_dyn)];
 inline constexpr int k_proj_rows_full = k_seg_begin[k_num_segs];
 
-constexpr int num_segs(bool full) noexcept { return full ? k_num_segs : k_seg_k_dyn; }
+constexpr int num_segs(bool full) noexcept { return full ? k_num_segs : seg_index(Seg::k_dyn); }
 constexpr int proj_rows(bool full) noexcept { return full ? k_proj_rows_full : k_proj_rows_sliding; }
 
 constexpr int width_slot(int m) noexcept {

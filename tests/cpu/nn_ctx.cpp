@@ -6,7 +6,6 @@
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
-#include "nn/rope.h"
 #include "nn/tensor.h"
 #include "models/inkling2/arch.h"
 #include "test_support.h"
@@ -62,8 +61,6 @@ static_assert(std::is_trivially_copyable_v<nn::Mlp>);
 static_assert(!std::is_polymorphic_v<nn::Mlp>);
 static_assert(std::is_trivially_copyable_v<nn::Embedding>);
 static_assert(!std::is_polymorphic_v<nn::Embedding>);
-static_assert(std::is_trivially_copyable_v<nn::RoPE>);
-static_assert(!std::is_polymorphic_v<nn::RoPE>);
 static_assert(std::is_trivially_copyable_v<nn::KvView>);
 static_assert(!std::is_polymorphic_v<nn::KvView>);
 static_assert(std::is_trivially_copyable_v<nn::Attention>);
@@ -76,380 +73,366 @@ static_assert(std::is_trivially_copyable_v<nn::Sampler>);
 static_assert(!std::is_polymorphic_v<nn::Sampler>);
 
 void test_tensor_views_and_slices() {
-  nn::Tensor<__nv_bfloat16> null_t{nullptr, 16, 64};
-  SEPPIA_TEST_CHECK(!null_t.empty());
-  SEPPIA_TEST_CHECK(!null_t.has_data());
-  SEPPIA_TEST_EQ(null_t.numel(), std::size_t{1024});
-  SEPPIA_TEST_EQ(null_t.bytes(), std::size_t{2048});
+    nn::Tensor<__nv_bfloat16> null_t{nullptr, 16, 64};
+    SEPPIA_TEST_CHECK(!null_t.empty());
+    SEPPIA_TEST_CHECK(!null_t.has_data());
+    SEPPIA_TEST_EQ(null_t.numel(), std::size_t{1024});
+    SEPPIA_TEST_EQ(null_t.bytes(), std::size_t{2048});
 
-  const auto null_slice = null_t.slice(4, 8);
-  SEPPIA_TEST_CHECK(null_slice.data == nullptr);
-  SEPPIA_TEST_EQ(null_slice.rows, 8);
-  SEPPIA_TEST_EQ(null_slice.cols, 64);
+    const auto null_slice = null_t.slice(4, 8);
+    SEPPIA_TEST_CHECK(null_slice.data == nullptr);
+    SEPPIA_TEST_EQ(null_slice.rows, 8);
+    SEPPIA_TEST_EQ(null_slice.cols, 64);
 
-  const auto zero_slice = null_t.slice(16, 0);
-  SEPPIA_TEST_CHECK(zero_slice.data == nullptr);
-  SEPPIA_TEST_CHECK(zero_slice.empty());
+    const auto zero_slice = null_t.slice(16, 0);
+    SEPPIA_TEST_CHECK(zero_slice.data == nullptr);
+    SEPPIA_TEST_CHECK(zero_slice.empty());
 
-  SEPPIA_TEST_THROWS((void)null_t.slice(-1, 4), std::out_of_range);
-  SEPPIA_TEST_THROWS((void)null_t.slice(0, -1), std::out_of_range);
-  SEPPIA_TEST_THROWS((void)null_t.slice(12, 8), std::out_of_range);
-  SEPPIA_TEST_THROWS((void)null_t.slice(17, 0), std::out_of_range);
-  SEPPIA_TEST_THROWS((void)null_t.slice(1, INT_MAX), std::out_of_range);
+    SEPPIA_TEST_THROWS((void)null_t.slice(-1, 4), std::out_of_range);
+    SEPPIA_TEST_THROWS((void)null_t.slice(0, -1), std::out_of_range);
+    SEPPIA_TEST_THROWS((void)null_t.slice(12, 8), std::out_of_range);
+    SEPPIA_TEST_THROWS((void)null_t.slice(17, 0), std::out_of_range);
+    SEPPIA_TEST_THROWS((void)null_t.slice(1, INT_MAX), std::out_of_range);
 
-  std::vector<__nv_bfloat16> storage(16 * 64);
-  nn::Tensor<__nv_bfloat16> live{storage.data(), 16, 64};
-  SEPPIA_TEST_CHECK(live.has_data());
-  SEPPIA_TEST_CHECK(live.row(3) == storage.data() + 3 * 64);
+    std::vector<__nv_bfloat16> storage(16 * 64);
+    nn::Tensor<__nv_bfloat16> live{storage.data(), 16, 64};
+    SEPPIA_TEST_CHECK(live.has_data());
+    SEPPIA_TEST_CHECK(live.row(3) == storage.data() + 3 * 64);
 
-  const auto sub = live.slice(5, 6);
-  SEPPIA_TEST_CHECK(sub.data == storage.data() + 5 * 64);
-  SEPPIA_TEST_EQ(sub.rows, 6);
-  SEPPIA_TEST_EQ(sub.cols, 64);
+    const auto sub = live.slice(5, 6);
+    SEPPIA_TEST_CHECK(sub.data == storage.data() + 5 * 64);
+    SEPPIA_TEST_EQ(sub.rows, 6);
+    SEPPIA_TEST_EQ(sub.cols, 64);
 
-  const auto empty_sub = live.slice(5, 0);
-  SEPPIA_TEST_CHECK(empty_sub.data == nullptr);
-  SEPPIA_TEST_EQ(empty_sub.rows, 0);
+    const auto empty_sub = live.slice(5, 0);
+    SEPPIA_TEST_CHECK(empty_sub.data == nullptr);
+    SEPPIA_TEST_EQ(empty_sub.rows, 0);
 
-  const auto f32_view = live.view_as<float>(16, 32);
-  SEPPIA_TEST_CHECK(static_cast<const void*>(f32_view.data) == static_cast<const void*>(live.data));
-  SEPPIA_TEST_EQ(f32_view.rows, 16);
-  SEPPIA_TEST_EQ(f32_view.cols, 32);
-  SEPPIA_TEST_EQ(f32_view.bytes(), live.bytes());
+    const auto f32_view = live.view_as<float>(16, 32);
+    SEPPIA_TEST_CHECK(static_cast<const void*>(f32_view.data) == static_cast<const void*>(live.data));
+    SEPPIA_TEST_EQ(f32_view.rows, 16);
+    SEPPIA_TEST_EQ(f32_view.cols, 32);
+    SEPPIA_TEST_EQ(f32_view.bytes(), live.bytes());
 
-  SEPPIA_TEST_THROWS((void)live.view_as<float>(16, 33), std::invalid_argument);
-  SEPPIA_TEST_THROWS((void)live.view_as<float>(-1, 32), std::invalid_argument);
-  SEPPIA_TEST_THROWS((void)live.view_as<float>(16, -1), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)live.view_as<float>(16, 33), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)live.view_as<float>(-1, 32), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)live.view_as<float>(16, -1), std::invalid_argument);
 
-  const nn::Tensor<const __nv_bfloat16> const_view = live;
-  SEPPIA_TEST_CHECK(const_view.data == live.data);
-  SEPPIA_TEST_EQ(const_view.rows, live.rows);
-  SEPPIA_TEST_EQ(const_view.cols, live.cols);
+    const nn::Tensor<const __nv_bfloat16> const_view = live;
+    SEPPIA_TEST_CHECK(const_view.data == live.data);
+    SEPPIA_TEST_EQ(const_view.rows, live.rows);
+    SEPPIA_TEST_EQ(const_view.cols, live.cols);
 }
 
 void test_coded_tensor() {
-  alignas(16) std::byte codes[64]{};
-  alignas(16) std::byte scales[16]{};
-  const std::int32_t row_map[2]{0, 1};
-  const weights::Dense dense{
-      .data = codes,
-      .scales = scales,
-      .zeros = nullptr,
-      .row_map = row_map,
-      .rows = 2,
-      .cols = 32,
-      .group_elems = 32,
-      .format = weights::DenseFormat::int4,
-  };
-  const nn::CodedTensor coded = nn::CodedTensor::from(dense);
-  SEPPIA_TEST_CHECK(!coded.empty());
-  SEPPIA_TEST_CHECK(coded.has_data());
-  const weights::Dense roundtrip = coded.view();
-  SEPPIA_TEST_CHECK(roundtrip.data == dense.data);
-  SEPPIA_TEST_CHECK(roundtrip.scales == dense.scales);
-  SEPPIA_TEST_CHECK(roundtrip.zeros == dense.zeros);
-  SEPPIA_TEST_CHECK(roundtrip.row_map == dense.row_map);
-  SEPPIA_TEST_EQ(roundtrip.rows, dense.rows);
-  SEPPIA_TEST_EQ(roundtrip.cols, dense.cols);
-  SEPPIA_TEST_EQ(roundtrip.group_elems, dense.group_elems);
-  SEPPIA_TEST_EQ(roundtrip.format, dense.format);
+    alignas(16) std::byte codes[64]{};
+    alignas(16) std::byte scales[16]{};
+    const std::int32_t row_map[2]{0, 1};
+    const weights::Dense dense{
+          .data = codes,
+          .scales = scales,
+          .zeros = nullptr,
+          .row_map = row_map,
+          .rows = 2,
+          .cols = 32,
+          .group_elems = 32,
+          .format = weights::DenseFormat::int4,
+    };
+    const nn::CodedTensor coded = nn::CodedTensor::from(dense);
+    SEPPIA_TEST_CHECK(!coded.empty());
+    SEPPIA_TEST_CHECK(coded.has_data());
+    const weights::Dense roundtrip = coded.view();
+    SEPPIA_TEST_CHECK(roundtrip.data == dense.data);
+    SEPPIA_TEST_CHECK(roundtrip.scales == dense.scales);
+    SEPPIA_TEST_CHECK(roundtrip.zeros == dense.zeros);
+    SEPPIA_TEST_CHECK(roundtrip.row_map == dense.row_map);
+    SEPPIA_TEST_EQ(roundtrip.rows, dense.rows);
+    SEPPIA_TEST_EQ(roundtrip.cols, dense.cols);
+    SEPPIA_TEST_EQ(roundtrip.group_elems, dense.group_elems);
+    SEPPIA_TEST_EQ(roundtrip.format, dense.format);
 }
 
 void test_ctx_measure_and_scope_peak() {
-  nn::Ctx mc = nn::Ctx::measure();
-  SEPPIA_TEST_CHECK(mc.is_measuring());
-  SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{0});
+    nn::Ctx mc = nn::Ctx::measure();
+    SEPPIA_TEST_CHECK(mc.is_measuring());
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{0});
 
-  const auto zero_t = mc.alloc<float>(0, 64);
-  SEPPIA_TEST_CHECK(zero_t.empty());
-  SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{0});
+    const auto zero_t = mc.alloc<float>(0, 64);
+    SEPPIA_TEST_CHECK(zero_t.empty());
+    SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{0});
 
-  const auto zero_ws = mc.alloc_ws(0);
-  SEPPIA_TEST_CHECK(zero_ws.data == nullptr && zero_ws.bytes == 0);
-  SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{0});
-
-  {
-    auto outer = mc.scope();
-    const auto a = mc.alloc<__nv_bfloat16>(16, 64);
-    SEPPIA_TEST_CHECK(a.data == nullptr && a.rows == 16 && a.cols == 64);
-    SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048});
+    const auto zero_ws = mc.alloc_ws(0);
+    SEPPIA_TEST_CHECK(zero_ws.data == nullptr && zero_ws.bytes == 0);
+    SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{0});
 
     {
-      auto branch_a = mc.scope();
-      const auto b = mc.alloc<float>(32, 64);
-      SEPPIA_TEST_CHECK(b.data == nullptr);
-      SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048 + 8192});
-    }
-    SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048});
+        auto outer = mc.scope();
+        const auto a = mc.alloc<__nv_bfloat16>(16, 64);
+        SEPPIA_TEST_CHECK(a.data == nullptr && a.rows == 16 && a.cols == 64);
+        SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048});
 
-    {
-      auto branch_b = mc.scope();
-      const auto ws = mc.alloc_ws(1000);
-      SEPPIA_TEST_CHECK(ws.data == nullptr && ws.bytes == 1000);
-      SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048 + 1000});
-    }
-    SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048});
-  }
+        {
+            auto branch_a = mc.scope();
+            const auto b = mc.alloc<float>(32, 64);
+            SEPPIA_TEST_CHECK(b.data == nullptr);
+            SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048 + 8192});
+        }
+        SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048});
 
-  SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{0});
-  SEPPIA_TEST_EQ(mc.peak_bytes, std::size_t{2048 + 8192});
-  SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{10240});
-  SEPPIA_TEST_EQ(mc.total_bytes(4096), std::size_t{12288});
+        {
+            auto branch_b = mc.scope();
+            const auto ws = mc.alloc_ws(1000);
+            SEPPIA_TEST_CHECK(ws.data == nullptr && ws.bytes == 1000);
+            SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048 + 1000});
+        }
+        SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{2048});
+    }
+
+    SEPPIA_TEST_EQ(mc.scratch.offset, std::size_t{0});
+    SEPPIA_TEST_EQ(mc.peak_bytes, std::size_t{2048 + 8192});
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{10240});
+    SEPPIA_TEST_EQ(mc.total_bytes(4096), std::size_t{12288});
 }
 
 void test_ctx_over_pointers_and_lifo() {
-  SEPPIA_TEST_THROWS((void)nn::Ctx::over(nullptr, 1024, nullptr), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)nn::Ctx::over(nullptr, 1024, nullptr), std::invalid_argument);
 
-  alignas(256) std::byte buf[4096]{};
-  nn::Ctx c = nn::Ctx::over(buf, sizeof(buf), nullptr);
-  SEPPIA_TEST_CHECK(!c.is_measuring());
+    alignas(256) std::byte buf[4096]{};
+    nn::Ctx c = nn::Ctx::over(buf, sizeof(buf), nullptr);
+    SEPPIA_TEST_CHECK(!c.is_measuring());
 
-  const auto a = c.alloc<float>(1, 3);
-  SEPPIA_TEST_CHECK(reinterpret_cast<std::byte*>(a.data) == buf);
-  SEPPIA_TEST_EQ(c.scratch.offset, std::size_t{12});
-
-  std::byte* reused_ptr = nullptr;
-  {
-    auto s = c.scope();
-    const auto b = c.alloc<float>(1, 10);
-    reused_ptr = reinterpret_cast<std::byte*>(b.data);
-    SEPPIA_TEST_CHECK(reused_ptr == buf + 256);
-    SEPPIA_TEST_EQ(c.scratch.offset, std::size_t{256 + 40});
-  }
-  SEPPIA_TEST_EQ(c.scratch.offset, std::size_t{12});
-
-  {
-    auto s1 = c.scope();
-    auto s2 = std::move(s1);
-    const auto b2 = c.alloc<std::byte>(1, 100);
-    SEPPIA_TEST_CHECK(b2.data == reused_ptr);
-    s2.rewind();
+    const auto a = c.alloc<float>(1, 3);
+    SEPPIA_TEST_CHECK(reinterpret_cast<std::byte*>(a.data) == buf);
     SEPPIA_TEST_EQ(c.scratch.offset, std::size_t{12});
-  }
 
-  {
-    auto s1 = c.scope();
-    (void)c.alloc<__nv_bfloat16>(8, 64);
-    auto s2 = c.scope();
-    (void)c.alloc<__nv_bfloat16>(8, 64);
-    s1.rewind();
-    SEPPIA_TEST_THROWS(s2.rewind(), std::logic_error);
-  }
+    std::byte* reused_ptr = nullptr;
+    {
+        auto s = c.scope();
+        const auto b = c.alloc<float>(1, 10);
+        reused_ptr = reinterpret_cast<std::byte*>(b.data);
+        SEPPIA_TEST_CHECK(reused_ptr == buf + 256);
+        SEPPIA_TEST_EQ(c.scratch.offset, std::size_t{256 + 40});
+    }
+    SEPPIA_TEST_EQ(c.scratch.offset, std::size_t{12});
 
-  SEPPIA_TEST_THROWS((void)c.alloc_ws(8192), std::runtime_error);
+    {
+        auto s1 = c.scope();
+        auto s2 = std::move(s1);
+        const auto b2 = c.alloc<std::byte>(1, 100);
+        SEPPIA_TEST_CHECK(b2.data == reused_ptr);
+        s2.rewind();
+        SEPPIA_TEST_EQ(c.scratch.offset, std::size_t{12});
+    }
+
+    {
+        auto s1 = c.scope();
+        (void)c.alloc<__nv_bfloat16>(8, 64);
+        auto s2 = c.scope();
+        (void)c.alloc<__nv_bfloat16>(8, 64);
+        s1.rewind();
+        SEPPIA_TEST_THROWS(s2.rewind(), std::logic_error);
+    }
+
+    SEPPIA_TEST_THROWS((void)c.alloc_ws(8192), std::runtime_error);
 }
 
 void test_tap_and_measuring_ops() {
-  struct Record {
-    int slot = -1;
-    int rows = -1;
-    int row_begin = -1;
-    int calls = 0;
-  };
-  Record rec{};
-  const nn::Tap tap{
-      [](void* p, int slot, const __nv_bfloat16*, int rows, int row_begin, cudaStream_t) {
-        auto* r = static_cast<Record*>(p);
-        r->slot = slot;
-        r->rows = rows;
-        r->row_begin = row_begin;
-        ++r->calls;
-      },
-      &rec,
-      10,
-  };
-  SEPPIA_TEST_CHECK(tap.active());
-  const nn::Tap shifted = tap.shift(5);
-  shifted.emit(2, nn::Tensor<const __nv_bfloat16>{nullptr, 7, 16}, 3, nullptr);
-  SEPPIA_TEST_EQ(rec.calls, 1);
-  SEPPIA_TEST_EQ(rec.slot, 17);
-  SEPPIA_TEST_EQ(rec.rows, 7);
-  SEPPIA_TEST_EQ(rec.row_begin, 3);
+    struct Record {
+        int slot = -1;
+        int rows = -1;
+        int row_begin = -1;
+        int calls = 0;
+    };
+    Record rec{};
+    const nn::Tap tap{
+          [](void* p, int slot, const __nv_bfloat16*, int rows, int row_begin, cudaStream_t) {
+              auto* r = static_cast<Record*>(p);
+              r->slot = slot;
+              r->rows = rows;
+              r->row_begin = row_begin;
+              ++r->calls;
+          },
+          &rec,
+          10,
+    };
+    SEPPIA_TEST_CHECK(tap.active());
+    const nn::Tap shifted = tap.shift(5);
+    shifted.emit(2, nn::Tensor<const __nv_bfloat16>{nullptr, 7, 16}, 3, nullptr);
+    SEPPIA_TEST_EQ(rec.calls, 1);
+    SEPPIA_TEST_EQ(rec.slot, 17);
+    SEPPIA_TEST_EQ(rec.rows, 7);
+    SEPPIA_TEST_EQ(rec.row_begin, 3);
 
-  const nn::Tap inactive{};
-  SEPPIA_TEST_CHECK(!inactive.active());
-  inactive.emit(0, nn::Tensor<const __nv_bfloat16>{nullptr, 4, 4}, 0, nullptr);
+    const nn::Tap inactive{};
+    SEPPIA_TEST_CHECK(!inactive.active());
+    inactive.emit(0, nn::Tensor<const __nv_bfloat16>{nullptr, 4, 4}, 0, nullptr);
 
-  nn::Ctx mc = nn::Ctx::measure();
-  const nn::Tensor<__nv_bfloat16> x{nullptr, 8, 64};
-  const auto y1 = nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}(mc, x);
-  const auto y2 = nn::LayerNorm<__nv_bfloat16>{nullptr, nullptr, 1e-5f}(mc, x);
-  nn::add_inplace(mc, y1, y2);
-  SEPPIA_TEST_EQ(y1.rows, 8);
-  SEPPIA_TEST_EQ(y1.cols, 64);
-  SEPPIA_TEST_EQ(y2.rows, 8);
-  SEPPIA_TEST_EQ(y2.cols, 64);
-  SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{2048});
+    nn::Ctx mc = nn::Ctx::measure();
+    const nn::Tensor<__nv_bfloat16> x{nullptr, 8, 64};
+    const auto y1 = nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}(mc, x);
+    const auto y2 = nn::LayerNorm<__nv_bfloat16>{nullptr, nullptr, 1e-5f}(mc, x);
+    nn::add_inplace(mc, y1, y2);
+    SEPPIA_TEST_EQ(y1.rows, 8);
+    SEPPIA_TEST_EQ(y1.cols, 64);
+    SEPPIA_TEST_EQ(y2.rows, 8);
+    SEPPIA_TEST_EQ(y2.cols, 64);
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{2048});
 
-  const nn::Tensor<__nv_bfloat16> bad{nullptr, 7, 64};
-  SEPPIA_TEST_THROWS((nn::RmsNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
-  SEPPIA_TEST_THROWS((nn::LayerNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
-  SEPPIA_TEST_THROWS(nn::add_inplace(mc, bad, x), std::invalid_argument);
+    const nn::Tensor<__nv_bfloat16> bad{nullptr, 7, 64};
+    SEPPIA_TEST_THROWS((nn::RmsNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
+    SEPPIA_TEST_THROWS((nn::LayerNorm<__nv_bfloat16>{}.forward(mc, x, bad)), std::invalid_argument);
+    SEPPIA_TEST_THROWS(nn::add_inplace(mc, bad, x), std::invalid_argument);
 }
 
 void test_measure_linear_and_mlp() {
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    nn::Linear lin{};
-    lin.w.rows = 128;
-    lin.w.cols = 2304;
-    lin.w.format = weights::DenseFormat::bf16;
-    const nn::Tensor<__nv_bfloat16> x{nullptr, 4, 2304};
-    const auto y = lin(mc, x);
-    SEPPIA_TEST_EQ(y.rows, 4);
-    SEPPIA_TEST_EQ(y.cols, 128);
-    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{4 * 128 * 2 + 4 * 128 * 4});
-  }
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        nn::Linear lin{};
+        lin.w.rows = 128;
+        lin.w.cols = 2304;
+        lin.w.format = weights::DenseFormat::bf16;
+        const nn::Tensor<__nv_bfloat16> x{nullptr, 4, 2304};
+        const auto y = lin(mc, x);
+        SEPPIA_TEST_EQ(y.rows, 4);
+        SEPPIA_TEST_EQ(y.cols, 128);
+        SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{4 * 128 * 2 + 4 * 128 * 4});
+    }
 
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    nn::Linear lin{};
-    lin.w.rows = 64;
-    lin.w.cols = 128;
-    lin.w.format = weights::DenseFormat::int4;
-    lin.blas_workspace_bytes = 4096;
-    const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 128};
-    const nn::Tensor<__nv_bfloat16> y{nullptr, 16, 64};
-    lin.forward(mc, x, y);
-    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{64 * 128 * 2 + 4096});
-  }
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        nn::Linear lin{};
+        lin.w.rows = 64;
+        lin.w.cols = 128;
+        lin.w.format = weights::DenseFormat::int4;
+        lin.blas_workspace_bytes = 4096;
+        const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 128};
+        const nn::Tensor<__nv_bfloat16> y{nullptr, 16, 64};
+        lin.forward(mc, x, y);
+        SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{64 * 128 * 2 + 4096});
+    }
 
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    nn::Linear fc1{};
-    fc1.w.rows = 256;
-    fc1.w.cols = 64;
-    fc1.blas_workspace_bytes = 2048;
-    nn::Linear fc2{};
-    fc2.w.rows = 64;
-    fc2.w.cols = 128;
-    fc2.blas_workspace_bytes = 2048;
-    const nn::Mlp fused{.fc1 = fc1, .fc2 = fc2, .act = nn::Activation::swiglu};
-    const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 64};
-    const auto y = fused(mc, x);
-    SEPPIA_TEST_EQ(y.rows, 16);
-    SEPPIA_TEST_EQ(y.cols, 64);
-    SEPPIA_TEST_CHECK(mc.total_bytes() >= std::size_t{16 * 256 * 2 + 16 * 128 * 2 + 2048});
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        nn::Linear fc1{};
+        fc1.w.rows = 256;
+        fc1.w.cols = 64;
+        fc1.blas_workspace_bytes = 2048;
+        nn::Linear fc2{};
+        fc2.w.rows = 64;
+        fc2.w.cols = 128;
+        fc2.blas_workspace_bytes = 2048;
+        const nn::Mlp fused{.fc1 = fc1, .fc2 = fc2, .act = nn::Activation::swiglu};
+        const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 64};
+        const auto y = fused(mc, x);
+        SEPPIA_TEST_EQ(y.rows, 16);
+        SEPPIA_TEST_EQ(y.cols, 64);
+        SEPPIA_TEST_CHECK(mc.total_bytes() >= std::size_t{16 * 256 * 2 + 16 * 128 * 2 + 2048});
 
-    nn::Linear gate{};
-    gate.w.rows = 128;
-    gate.w.cols = 64;
-    gate.blas_workspace_bytes = 2048;
-    nn::Linear up{};
-    up.w.rows = 128;
-    up.w.cols = 64;
-    up.blas_workspace_bytes = 2048;
-    const nn::Mlp split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::swiglu};
-    SEPPIA_TEST_CHECK(split.is_split_gate());
-    nn::Ctx mc2 = nn::Ctx::measure();
-    const nn::Tensor<__nv_bfloat16> h{nullptr, 16, 64};
-    split.add_to(mc2, nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}, h);
-    SEPPIA_TEST_CHECK(mc2.total_bytes() >= std::size_t{16 * 64 * 2 + 16 * 128 * 4 + 2048});
+        nn::Linear gate{};
+        gate.w.rows = 128;
+        gate.w.cols = 64;
+        gate.blas_workspace_bytes = 2048;
+        nn::Linear up{};
+        up.w.rows = 128;
+        up.w.cols = 64;
+        up.blas_workspace_bytes = 2048;
+        const nn::Mlp split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::swiglu};
+        SEPPIA_TEST_CHECK(split.is_split_gate());
+        nn::Ctx mc2 = nn::Ctx::measure();
+        const nn::Tensor<__nv_bfloat16> h{nullptr, 16, 64};
+        split.add_to(mc2, nn::RmsNorm<__nv_bfloat16>{nullptr, 1e-6f}, h);
+        SEPPIA_TEST_CHECK(mc2.total_bytes() >= std::size_t{16 * 64 * 2 + 16 * 128 * 4 + 2048});
 
-    const nn::Mlp bad_split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::gelu_tanh};
-    SEPPIA_TEST_THROWS(bad_split.forward(mc2, x, h), std::invalid_argument);
-  }
+        const nn::Mlp bad_split{.fc1 = gate, .up = up, .fc2 = fc2, .act = nn::Activation::gelu_tanh};
+        SEPPIA_TEST_THROWS(bad_split.forward(mc2, x, h), std::invalid_argument);
+    }
 }
 
-void test_measure_embedding_rope_attn_moe_head() {
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    nn::Embedding emb{};
-    emb.table.rows = 1024;
-    emb.table.cols = 64;
-    emb.table.format = weights::DenseFormat::bf16;
-    const auto out = emb(mc, static_cast<const std::int32_t*>(nullptr), 12);
-    SEPPIA_TEST_EQ(out.rows, 12);
-    SEPPIA_TEST_EQ(out.cols, 64);
-    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{12 * 64 * 2});
+void test_measure_embedding_attn_moe_head() {
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        nn::Embedding emb{};
+        emb.table.rows = 1024;
+        emb.table.cols = 64;
+        emb.table.format = weights::DenseFormat::bf16;
+        const auto out = emb(mc, static_cast<const std::int32_t*>(nullptr), 12);
+        SEPPIA_TEST_EQ(out.rows, 12);
+        SEPPIA_TEST_EQ(out.cols, 64);
+        SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{12 * 64 * 2});
 
-    const std::int32_t host_ids[3]{0, 1, 2};
-    const auto host_out = emb.forward_host(mc, host_ids);
-    SEPPIA_TEST_EQ(host_out.rows, 3);
-    SEPPIA_TEST_EQ(host_out.cols, 64);
-    SEPPIA_TEST_THROWS((void)emb(mc, static_cast<const std::int64_t*>(nullptr), 4),
-                       std::invalid_argument);
-  }
+        const std::int32_t host_ids[3]{0, 1, 2};
+        const auto host_out = emb.forward_host(mc, host_ids);
+        SEPPIA_TEST_EQ(host_out.rows, 3);
+        SEPPIA_TEST_EQ(host_out.cols, 64);
+        SEPPIA_TEST_THROWS((void)emb(mc, static_cast<const std::int64_t*>(nullptr), 4),
+                           std::invalid_argument);
+    }
 
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    const nn::RoPE rope{.params = {.theta = 10000.0f, .head_dim = 64, .rotary_dim = 32}};
-    SEPPIA_TEST_EQ(rope.head_dim(), 64);
-    SEPPIA_TEST_EQ(rope.rotary_dim(), 32);
-    const nn::Tensor<__nv_bfloat16> q{nullptr, 8, 4 * 64};
-    const nn::Tensor<__nv_bfloat16> k{nullptr, 8, 2 * 64};
-    rope.apply(mc, q, k, 4, 2, 10);
-    const nn::Tensor<__nv_bfloat16> qkv{nullptr, 8, (4 + 2 * 2) * 64};
-    rope.apply_qkv(mc, qkv, 4, 2, 10);
-    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{0});
-    SEPPIA_TEST_THROWS(rope.apply(mc, q, k, 3, 2, 0), std::invalid_argument);
-  }
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        const nn::Attention attn{.max_ctx_tokens = 2048, .window = 0, .log_scaling = true};
+        const nn::KvView kv{.format = kv::Format::seal4, .capacity_rows = 2048};
+        SEPPIA_TEST_CHECK(kv.is_sealed());
+        SEPPIA_TEST_CHECK(!kv.is_sliding());
+        const auto wb = attn.workspace_bytes(4, kv::Format::seal4);
+        kernels::attn::Decode d{};
+        d.m = 4;
+        attn.decode(mc, d, kv);
+        SEPPIA_TEST_EQ(mc.total_bytes(), math::align_up(wb.scratch_bytes, std::size_t{256}) +
+                                             math::align_up(wb.counter_bytes, std::size_t{256}));
+        d.m = kernels::attn::k_max_decode_m + 1;
+        SEPPIA_TEST_THROWS(attn.decode(mc, d, kv), std::invalid_argument);
+    }
 
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    const nn::Attention attn{.max_ctx_tokens = 2048, .window = 0, .log_scaling = true};
-    const nn::KvView kv{.format = kv::Format::seal4, .capacity_rows = 2048};
-    SEPPIA_TEST_CHECK(kv.is_sealed());
-    SEPPIA_TEST_CHECK(!kv.is_sliding());
-    const auto wb = attn.workspace_bytes(4, kv::Format::seal4);
-    kernels::attn::Decode d{};
-    d.m = 4;
-    attn.decode(mc, d, kv);
-    SEPPIA_TEST_EQ(mc.total_bytes(), math::align_up(wb.scratch_bytes, std::size_t{256}) +
-                                         math::align_up(wb.counter_bytes, std::size_t{256}));
-    d.m = kernels::attn::k_max_decode_m + 1;
-    SEPPIA_TEST_THROWS(attn.decode(mc, d, kv), std::invalid_argument);
-  }
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        const nn::MoE moe{.blas_workspace_bytes = 4096};
+        const nn::Tensor<__nv_bfloat16> x_dec{nullptr, 2, seppia::models::inkling2::k_hidden};
+        moe.decode(mc, x_dec, nullptr, nullptr, nullptr, nullptr, nullptr);
+        const std::size_t dec_bytes = mc.total_bytes();
+        SEPPIA_TEST_CHECK(dec_bytes >= std::size_t(2 * seppia::models::inkling2::k_top_k) * seppia::models::inkling2::k_inter * 2);
 
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    const nn::MoE moe{.blas_workspace_bytes = 4096};
-    const nn::Tensor<__nv_bfloat16> x_dec{nullptr, 2, seppia::models::inkling2::k_hidden};
-    moe.decode(mc, x_dec, nullptr, nullptr, nullptr, nullptr, nullptr);
-    const std::size_t dec_bytes = mc.total_bytes();
-    SEPPIA_TEST_CHECK(dec_bytes >= std::size_t(2 * seppia::models::inkling2::k_top_k) * seppia::models::inkling2::k_inter * 2);
+        nn::Ctx mc_pf = nn::Ctx::measure();
+        const nn::Tensor<__nv_bfloat16> x_pf{nullptr, 16, seppia::models::inkling2::k_hidden};
+        const float dummy_logits = 0.0f;
+        const auto y_pf = moe.prefill(mc_pf, x_pf, &dummy_logits);
+        SEPPIA_TEST_EQ(y_pf.rows, 16);
+        SEPPIA_TEST_EQ(y_pf.cols, seppia::models::inkling2::k_hidden);
+        SEPPIA_TEST_CHECK(mc_pf.total_bytes() > kernels::moe::route_scratch_bytes(16));
+    }
 
-    nn::Ctx mc_pf = nn::Ctx::measure();
-    const nn::Tensor<__nv_bfloat16> x_pf{nullptr, 16, seppia::models::inkling2::k_hidden};
-    const float dummy_logits = 0.0f;
-    const auto y_pf = moe.prefill(mc_pf, x_pf, &dummy_logits);
-    SEPPIA_TEST_EQ(y_pf.rows, 16);
-    SEPPIA_TEST_EQ(y_pf.cols, seppia::models::inkling2::k_hidden);
-    SEPPIA_TEST_CHECK(mc_pf.total_bytes() > kernels::moe::route_scratch_bytes(16));
-  }
+    {
+        nn::Ctx mc = nn::Ctx::measure();
+        nn::LmHead head{};
+        head.w.rows = 1024;
+        head.w.cols = seppia::models::inkling2::k_hidden;
+        head.w.format = weights::DenseFormat::bf16;
+        const nn::Tensor<__nv_bfloat16> x{nullptr, 2, seppia::models::inkling2::k_hidden};
+        const auto logits = head(mc, x);
+        SEPPIA_TEST_EQ(logits.rows, 2);
+        SEPPIA_TEST_EQ(logits.cols, 1024);
+        SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{2 * 1024 * 4});
 
-  {
-    nn::Ctx mc = nn::Ctx::measure();
-    nn::LmHead head{};
-    head.w.rows = 1024;
-    head.w.cols = seppia::models::inkling2::k_hidden;
-    head.w.format = weights::DenseFormat::bf16;
-    const nn::Tensor<__nv_bfloat16> x{nullptr, 2, seppia::models::inkling2::k_hidden};
-    const auto logits = head(mc, x);
-    SEPPIA_TEST_EQ(logits.rows, 2);
-    SEPPIA_TEST_EQ(logits.cols, 1024);
-    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{2 * 1024 * 4});
-
-    nn::Ctx mc_s = nn::Ctx::measure();
-    const nn::Sampler sampler{.params = {.temperature = 0.8f, .top_k = 40, .top_p = 0.9f}};
-    const auto wb = nn::Sampler::workspace_bytes(2);
-    kernels::head::SamplerRng rng{42, 0};
-    sampler.sample(mc_s, logits, rng, nullptr);
-    SEPPIA_TEST_EQ(mc_s.total_bytes(), math::align_up(wb.scratch_bytes, std::size_t{256}) +
-                                           math::align_up(wb.counter_bytes, std::size_t{256}));
-  }
+        nn::Ctx mc_s = nn::Ctx::measure();
+        const nn::Sampler sampler{.params = {.temperature = 0.8f, .top_k = 40, .top_p = 0.9f}};
+        const auto wb = nn::Sampler::workspace_bytes(2);
+        kernels::head::SamplerRng rng{42, 0};
+        sampler.sample(mc_s, logits, rng, nullptr);
+        SEPPIA_TEST_EQ(mc_s.total_bytes(), math::align_up(wb.scratch_bytes, std::size_t{256}) +
+                                               math::align_up(wb.counter_bytes, std::size_t{256}));
+    }
 }
 
 }
 
 int main() {
-  return seppia::test::run("nn_ctx", [] {
-    test_tensor_views_and_slices();
-    test_coded_tensor();
-    test_ctx_measure_and_scope_peak();
-    test_ctx_over_pointers_and_lifo();
-    test_tap_and_measuring_ops();
-    test_measure_linear_and_mlp();
-    test_measure_embedding_rope_attn_moe_head();
-  });
+    return seppia::test::run("nn_ctx", [] {
+        test_tensor_views_and_slices();
+        test_coded_tensor();
+        test_ctx_measure_and_scope_peak();
+        test_ctx_over_pointers_and_lifo();
+        test_tap_and_measuring_ops();
+        test_measure_linear_and_mlp();
+        test_measure_embedding_attn_moe_head();
+    });
 }

@@ -36,7 +36,7 @@ python3 scripts/perf_lint.py --report
 
 Red flags blocked unless routed through `core/cuda` semantic helpers, reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers:
 - `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
-- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/models/`, `src/model/`, `src/kernels/`, `src/draft/`, `src/tier/`, `src/edit/`, or `src/engine/cuda/`.
+- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/models/`, `src/kernels/`, `src/tier/`, or `src/engine/cuda/`.
 - Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
 - Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/` and `src/engine/host/options.cpp`.
 - Mutable `__device__` global mailboxes in `src/kernels/`. Pass caller-owned Arena workspace pointers instead.

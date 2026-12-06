@@ -1551,106 +1551,56 @@ void launch_refine3(int m, const Index& idx, const ScratchView& sv, Stream strea
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <weights::DenseFormat Fmt>
-void launch_pipeline(const __nv_bfloat16* x_bf16, int m, const weights::Dense& w, const Index& idx,
-                     int32_t* out, const ScratchView& sv, Stream stream, Stats* stats_dev) {
+template <weights::DenseFormat Fmt, bool IsTopK>
+void launch_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, const weights::Dense& w,
+                     const Index& idx, int32_t* ids_out, float* vals_out, const ScratchView& sv,
+                     Stream stream, Stats* stats_dev) {
     const int rows = idx.rows;
     const auto* w_data = static_cast<const uint8_t*>(w.data);
     const auto* w_scales = static_cast<const float*>(w.scales);
     const unsigned filter_grid =
         static_cast<unsigned>(std::min(k_pass1_ctas, (rows + 255) / 256));
 
-    prep_query_kernel<<<static_cast<unsigned>(m), 288, 0, stream>>>(x_bf16, idx.mu, sv.hdr);
-    CUDA_CHECK(cudaGetLastError());
-
-    if (m == 1) {
-        const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
-        const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
-        const auto* m012 = reinterpret_cast<const float4*>(idx.meta012);
-        const auto* m2b = reinterpret_cast<const float2*>(idx.meta2b);
-
-        pass1_plane01_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
-            p01, m012, m2b, rows, sv.hdr, sv.est);
-        CUDA_CHECK(cudaGetLastError());
-
-        seed_exact_kernel<Fmt><<<1u, 256, 0, stream>>>(x_bf16, w_data, w_scales, rows, sv.hdr);
-        CUDA_CHECK(cudaGetLastError());
-
-        filter_kernel<2><<<filter_grid, 256, 0, stream>>>(
-            idx.r2_w, sv.est, 1, rows, sv.hdr, sv.surv2_rows, sv.surv2_masks);
-        CUDA_CHECK(cudaGetLastError());
-
-        refine_plane2_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
-            p2, m012, idx.r3_w, rows, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows, sv.surv3_masks);
-        CUDA_CHECK(cudaGetLastError());
-
-        launch_refine3<1>(1, idx, sv, stream);
-    } else {
-        auto run_multi = [&](auto cap) {
-            constexpr int k_cap = decltype(cap)::value;
-            launch_pass1_m<k_cap>(m, idx, sv, stream);
-            seed_exact_kernel<Fmt><<<static_cast<unsigned>(m), 256, 0, stream>>>(
-                x_bf16, w_data, w_scales, rows, sv.hdr);
-            CUDA_CHECK(cudaGetLastError());
-            filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
-                idx.r3_w, sv.est, m, rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
-            CUDA_CHECK(cudaGetLastError());
-            launch_refine3<k_cap>(m, idx, sv, stream);
-        };
-        if (m == 2) run_multi(std::integral_constant<int, 2>{});
-        else if (m <= 4) run_multi(std::integral_constant<int, 4>{});
-        else run_multi(std::integral_constant<int, 8>{});
-    }
-
-    verify_finalize_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
-        x_bf16, m, w_data, w_scales, rows, sv.hdr, sv.surv4_rows, sv.surv4_masks, out, stats_dev);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-
-template <weights::DenseFormat Fmt>
-void launch_topk_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, const weights::Dense& w,
-                          const Index& idx, int32_t* ids_out, float* vals_out,
-                          const ScratchView& sv, Stream stream, Stats* stats_dev) {
-    const int rows = idx.rows;
-    const auto* w_data = static_cast<const uint8_t*>(w.data);
-    const auto* w_scales = static_cast<const float*>(w.scales);
-    const unsigned filter_grid =
-        static_cast<unsigned>(std::min(k_pass1_ctas, (rows + 255) / 256));
-
-    prep_query_kernel<<<static_cast<unsigned>(m), 288, 0, stream>>>(x_bf16, idx.mu, sv.hdr);
-    CUDA_CHECK(cudaGetLastError());
-
-    if (m == 1) {
-        const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
-        const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
-        const auto* m012 = reinterpret_cast<const float4*>(idx.meta012);
-        const auto* m2b = reinterpret_cast<const float2*>(idx.meta2b);
-
-        pass1_plane01_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
-            p01, m012, m2b, rows, sv.hdr, sv.est);
-        CUDA_CHECK(cudaGetLastError());
-
-        seed_topk_exact_kernel<Fmt><<<1u, 256, 0, stream>>>(
-            x_bf16, w_data, w_scales, rows, top_k, sv.hdr);
-        CUDA_CHECK(cudaGetLastError());
-
-        filter_kernel<2><<<filter_grid, 256, 0, stream>>>(
-            idx.r2_w, sv.est, 1, rows, sv.hdr, sv.surv2_rows, sv.surv2_masks);
-        CUDA_CHECK(cudaGetLastError());
-
-        refine_plane2_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
-            p2, m012, idx.r3_w, rows, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows, sv.surv3_masks);
-        CUDA_CHECK(cudaGetLastError());
-
-        launch_refine3<1>(1, idx, sv, stream);
-    } else {
-        auto run_multi = [&](auto cap) {
-            constexpr int k_cap = decltype(cap)::value;
-            launch_pass1_m<k_cap>(m, idx, sv, stream);
-            seed_topk_exact_kernel<Fmt><<<static_cast<unsigned>(m), 256, 0, stream>>>(
+    auto launch_seed = [&](unsigned blocks) {
+        if constexpr (IsTopK) {
+            seed_topk_exact_kernel<Fmt><<<blocks, 256, 0, stream>>>(
                 x_bf16, w_data, w_scales, rows, top_k, sv.hdr);
-            CUDA_CHECK(cudaGetLastError());
+        } else {
+            seed_exact_kernel<Fmt><<<blocks, 256, 0, stream>>>(x_bf16, w_data, w_scales, rows,
+                                                               sv.hdr);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    };
+
+    prep_query_kernel<<<static_cast<unsigned>(m), 288, 0, stream>>>(x_bf16, idx.mu, sv.hdr);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (m == 1) {
+        const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
+        const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
+        const auto* m012 = reinterpret_cast<const float4*>(idx.meta012);
+        const auto* m2b = reinterpret_cast<const float2*>(idx.meta2b);
+
+        pass1_plane01_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
+            p01, m012, m2b, rows, sv.hdr, sv.est);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_seed(1u);
+
+        filter_kernel<2><<<filter_grid, 256, 0, stream>>>(
+            idx.r2_w, sv.est, 1, rows, sv.hdr, sv.surv2_rows, sv.surv2_masks);
+        CUDA_CHECK(cudaGetLastError());
+
+        refine_plane2_b1_m1_kernel<<<k_pass1_ctas, 256, 0, stream>>>(
+            p2, m012, idx.r3_w, rows, sv.hdr, sv.est, sv.surv2_rows, sv.surv3_rows, sv.surv3_masks);
+        CUDA_CHECK(cudaGetLastError());
+
+        launch_refine3<1>(1, idx, sv, stream);
+    } else {
+        auto run_multi = [&](auto cap) {
+            constexpr int k_cap = decltype(cap)::value;
+            launch_pass1_m<k_cap>(m, idx, sv, stream);
+            launch_seed(static_cast<unsigned>(m));
             filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
                 idx.r3_w, sv.est, m, rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
             CUDA_CHECK(cudaGetLastError());
@@ -1661,9 +1611,17 @@ void launch_topk_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, const w
         else run_multi(std::integral_constant<int, 8>{});
     }
 
-    verify_finalize_topk_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
-        x_bf16, m, top_k, w_data, w_scales, rows, sv.hdr, sv.surv4_rows, sv.surv4_masks,
-        sv.topk_vals_stage, sv.topk_ids_stage, ids_out, vals_out, stats_dev);
+    if constexpr (IsTopK) {
+        verify_finalize_topk_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
+            x_bf16, m, top_k, w_data, w_scales, rows, sv.hdr, sv.surv4_rows, sv.surv4_masks,
+            sv.topk_vals_stage, sv.topk_ids_stage, ids_out, vals_out, stats_dev);
+    } else {
+        (void)top_k;
+        (void)vals_out;
+        verify_finalize_kernel<Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
+            x_bf16, m, w_data, w_scales, rows, sv.hdr, sv.surv4_rows, sv.surv4_masks, ids_out,
+            stats_dev);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1751,7 +1709,8 @@ void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
 
     dispatch_format(w.format, [&](auto fmt_tag) {
-        launch_pipeline<decltype(fmt_tag)::value>(x, m, w, idx, out, sv, stream, stats_dev);
+        launch_pipeline<decltype(fmt_tag)::value, false>(x, m, 1, w, idx, out, nullptr, sv, stream,
+                                                         stats_dev);
     });
 }
 
@@ -1771,8 +1730,8 @@ void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const I
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
 
     dispatch_format(w.format, [&](auto fmt_tag) {
-        launch_topk_pipeline<decltype(fmt_tag)::value>(x, m, top_k, w, idx, ids_out, vals_out, sv,
-                                                       stream, stats_dev);
+        launch_pipeline<decltype(fmt_tag)::value, true>(x, m, top_k, w, idx, ids_out, vals_out, sv,
+                                                        stream, stats_dev);
     });
 }
 

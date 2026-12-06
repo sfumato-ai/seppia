@@ -145,6 +145,26 @@ SEPPIA_HD int8_t iq4nl_value(uint8_t idx) {
     return static_cast<int8_t>((w >> (8u * (u & 7u))) & 0xFFu);
 }
 
+#ifdef __CUDACC__
+// 4 packed 4-bit selectors -> 4 signed int8 kvalues_iq4nl via two prmt LUTs + high-bit blend.
+__device__ __forceinline__ uint32_t iq4nl_sel_to_s8x4(uint32_t sel) {
+    constexpr uint32_t k_lut0 = 0xBFAD9881u;
+    constexpr uint32_t k_lut1 = 0xF6EADDCFu;
+    constexpr uint32_t k_lut2 = 0x26190D01u;
+    constexpr uint32_t k_lut3 = 0x71594535u;
+    const uint32_t sel7 = sel & 0x7777u;
+    const uint32_t lo8 = __byte_perm(k_lut0, k_lut1, sel7);
+    const uint32_t hi8 = __byte_perm(k_lut2, k_lut3, sel7);
+    const uint32_t hi_mask = __byte_perm(0x0000FF00u, 0u, (sel >> 3) & 0x1111u);
+    return (lo8 & ~hi_mask) | (hi8 & hi_mask);
+}
+
+__device__ __forceinline__ int32_t iq4nl_decode4_nibbles(uint32_t nibs) {
+    const uint32_t sel = __byte_perm(nibs | (nibs >> 4), 0u, 0x4420u);
+    return static_cast<int32_t>(iq4nl_sel_to_s8x4(sel));
+}
+#endif
+
 SEPPIA_HD int8_t mxfp4_value(uint8_t idx) {
     constexpr uint64_t k_mag = 0x0C08060403020100ULL;
     const uint8_t u = idx & 0x0Fu;

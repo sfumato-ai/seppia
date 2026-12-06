@@ -27,10 +27,8 @@ struct IndexBytes {
     std::size_t plane3_bytes = 0;
     std::size_t meta012_bytes = 0;
     std::size_t meta2b_bytes = 0;
-    std::size_t r23_w_bytes = 0;
     std::size_t meta3_bytes = 0;
     std::size_t mu_bytes = 0;
-    std::size_t mu_acc_bytes = 0;
     std::size_t total_bytes = 0;
 };
 
@@ -88,7 +86,7 @@ constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
         math::align_up(static_cast<std::size_t>(k_hidden) * sizeof(float), k_align_bytes);
     const std::size_t acc_b =
         math::align_up(static_cast<std::size_t>(k_hidden) * sizeof(double), k_align_bytes);
-    return IndexBytes{p01, p1, p1, m4, m2, 2 * rw, m4, mu_b, acc_b,
+    return IndexBytes{p01, p1, p1, m4, m2, m4, mu_b,
                       p01 + 2 * p1 + 2 * m4 + m2 + 2 * rw + mu_b + acc_b};
 }
 

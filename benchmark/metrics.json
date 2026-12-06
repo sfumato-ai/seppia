@@ -5549,7 +5549,7 @@
       "strata-3090": {
         "bench": "llm-serving-bench v3.3",
         "dataset": "Francesco/llm-serving-bench@v3.3",
-        "label": "strata 0.2.27 (build 0.1.74.4; python 3.12.15 at /home/zuppif/.local/share/strata/components/control/0.1.74.4/python/bin/python3.12), Qwen4-35B-A3B UD-IQ4_XS, ctx=262144",
+        "label": "strata 0.2.27 (build 0.1.74.4), Qwen4-35B-A3B UD-IQ4_XS, ctx=262144",
         "url": "http://127.0.0.1:8080/v1",
         "server": {
           "object": "list",

@@ -83,11 +83,7 @@ LayerOverrides parse_overrides(std::string_view spec, const ModelConfig& cfg) {
     spec = parse::trim_ascii(spec);
     if (spec.empty()) return out;
 
-    std::size_t pos = 0;
-    while (pos <= spec.size()) {
-        const std::size_t comma = spec.find(',', pos);
-        const std::string_view raw_entry =
-            comma == std::string_view::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
+    for (const std::string_view raw_entry : parse::split(spec, ',')) {
         const std::string_view entry = parse::trim_ascii(raw_entry);
         if (entry.empty()) {
             throw std::invalid_argument("weights::parse_overrides: empty entry in '" +
@@ -130,8 +126,6 @@ LayerOverrides parse_overrides(std::string_view spec, const ModelConfig& cfg) {
                                         "'");
         }
 
-        if (comma == std::string_view::npos) break;
-        pos = comma + 1;
     }
     return out;
 }

@@ -19,13 +19,6 @@ namespace seppia::bench {
 inline constexpr std::string_view k_suite_version = "v3.3";
 inline constexpr std::string_view k_base_url =
     "https://huggingface.co/datasets/Francesco/llm-serving-bench/resolve/v3.3";
-inline constexpr std::array<std::string_view, 4> k_suite_files = {
-    "short.jsonl",
-    "code.jsonl",
-    "agent.jsonl",
-    "long.jsonl",
-};
-
 struct WindowSpec {
     std::string label;
     int tokens = 0;
@@ -179,6 +172,9 @@ AgentResult run_agent(Engine& engine, const text::ChatFormat& fmt,
                       const std::vector<AgentSession>& sessions, const RunConfig& cfg);
 LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem& item,
                     const RunConfig& cfg);
+
+double median(std::vector<double> values);
+void write_json(const std::filesystem::path& path, const nlohmann::ordered_json& doc);
 
 void print_report(const SuiteReport& report);
 nlohmann::ordered_json report_json(const SuiteReport& report);

@@ -31,7 +31,7 @@ struct HostMemInfo {
 class MappedFile {
   public:
     MappedFile() noexcept;
-    explicit MappedFile(const std::filesystem::path& path, bool populate = false);
+    explicit MappedFile(const std::filesystem::path& path);
     ~MappedFile() noexcept;
 
     MappedFile(const MappedFile&) = delete;
@@ -45,7 +45,6 @@ class MappedFile {
     const std::filesystem::path& path() const noexcept { return path_; }
 
     void advise_sequential() const noexcept;
-    void advise_willneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed_range(const std::byte* ptr, std::size_t bytes = 0) const noexcept;
 
@@ -93,7 +92,6 @@ void decommit_host(void* base, std::size_t offset_bytes, std::size_t bytes) noex
 void release_host(void* ptr, std::size_t bytes) noexcept;
 void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 
-void advise_willneed_range(const std::byte* ptr, std::size_t bytes) noexcept;
 void prefetch_read(const void* ptr) noexcept;
 std::size_t page_size_bytes() noexcept;
 
@@ -105,8 +103,22 @@ void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 bool within_pin_limit(std::size_t bytes) noexcept;
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept;
 
+struct CpuTicks {
+    uint64_t total = 0;
+    uint64_t idle = 0;
+    bool valid = false;
+};
+
+struct SwapInfo {
+    uint64_t total_bytes = 0;
+    uint64_t used_bytes = 0;
+};
+
 std::size_t ram_total_bytes() noexcept;
 std::size_t ram_available_bytes() noexcept;
+SwapInfo swap_info() noexcept;
+std::string cpu_name();
+CpuTicks cpu_ticks() noexcept;
 
 bool is_tty(int fd) noexcept;
 bool is_tty_stdout() noexcept;

@@ -23,7 +23,6 @@ struct GqaShape {
     int head_dim = k_gqa_head_dim;
 
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
-    constexpr int seal_halves() const noexcept { return head_dim / 128; }
 };
 static_assert(std::is_trivially_copyable_v<GqaShape>);
 static_assert(!std::is_polymorphic_v<GqaShape>);

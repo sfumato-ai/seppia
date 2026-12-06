@@ -3,7 +3,6 @@
 #include "core/cuda/check.h"
 #include "core/host/math.h"
 
-#include <stdexcept>
 
 namespace seppia::kernels::gdn {
 namespace {
@@ -22,7 +21,7 @@ __device__ __forceinline__ void load_weights(const WeightT* __restrict__ weight,
         w[2] = v.z;
         w[3] = v.w;
     } else if constexpr (k_conv == 4 && std::is_same_v<WeightT, __nv_bfloat16>) {
-        const float4 v = detail::load_bf16x4(weight + static_cast<std::size_t>(c) * 4);
+        const float4 v = load_bf16x4(weight + static_cast<std::size_t>(c) * 4);
         w[0] = v.x;
         w[1] = v.y;
         w[2] = v.z;
@@ -31,7 +30,7 @@ __device__ __forceinline__ void load_weights(const WeightT* __restrict__ weight,
         const std::size_t base = static_cast<std::size_t>(c) * k_conv;
 #pragma unroll
         for (int j = 0; j < k_conv; ++j) {
-            w[j] = detail::to_f32(weight[base + j]);
+            w[j] = to_f32(weight[base + j]);
         }
     }
 }
@@ -67,7 +66,7 @@ conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __restr
         }
         acc = fmaf(w[k_conv - 1], xt, acc);
         if (out) {
-            out[idx] = __float2bfloat16_rn(detail::silu_f32(acc));
+            out[idx] = __float2bfloat16_rn(silu_f32(acc));
         }
 
 #pragma unroll
@@ -135,7 +134,7 @@ conv1d_prefill_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __rest
             acc = fmaf(w[j], hist[j], acc);
         }
         acc = fmaf(w[k_conv - 1], xt, acc);
-        out[idx] = __float2bfloat16_rn(detail::silu_f32(acc));
+        out[idx] = __float2bfloat16_rn(silu_f32(acc));
 
 #pragma unroll
         for (int j = 0; j < k_conv - 2; ++j) {
@@ -199,19 +198,11 @@ template <class WeightT>
 void launch_conv1d(const __nv_bfloat16* x, const WeightT* weight, const float* state_in,
                    float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
                    cudaStream_t stream, float* state_snapshots, int commit_tokens) {
-    if (tokens < 0 || channels <= 0) {
-        throw std::invalid_argument("gdn::conv1d_silu: invalid tokens or channels");
-    }
-    if (conv_k < 2 || conv_k > 4) {
-        throw std::invalid_argument("gdn::conv1d_silu: conv_k must be in [2, 4]");
-    }
-    if (commit_tokens > tokens) {
-        throw std::invalid_argument("gdn::conv1d_silu: commit_tokens exceeds tokens");
-    }
+    SEPPIA_CHECK(tokens >= 0 && channels > 0, "gdn::conv1d_silu: invalid tokens or channels");
+    SEPPIA_CHECK(conv_k >= 2 && conv_k <= 4, "gdn::conv1d_silu: conv_k must be in [2, 4]");
+    SEPPIA_CHECK(commit_tokens <= tokens, "gdn::conv1d_silu: commit_tokens exceeds tokens");
     if (tokens == 0) return;
-    if (!x || !weight) {
-        throw std::invalid_argument("gdn::conv1d_silu: null x or weight pointer");
-    }
+    SEPPIA_CHECK(x && weight, "gdn::conv1d_silu: null x or weight pointer");
     const int eff_commit = commit_tokens < 0 ? tokens : commit_tokens;
     switch (conv_k) {
         case 2:

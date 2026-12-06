@@ -1,5 +1,6 @@
 #include "core/host/log.h"
 #include "models/common/registry.h"
+#include "gguf_writer.h"
 #include "test_support.h"
 
 #include <cstdint>
@@ -13,68 +14,19 @@ namespace {
 
 using namespace seppia;
 
-void write_u32(std::vector<std::byte>& buf, uint32_t v) {
-    const auto* p = reinterpret_cast<const std::byte*>(&v);
-    buf.insert(buf.end(), p, p + sizeof(v));
-}
-
-void write_u64(std::vector<std::byte>& buf, uint64_t v) {
-    const auto* p = reinterpret_cast<const std::byte*>(&v);
-    buf.insert(buf.end(), p, p + sizeof(v));
-}
-
-void write_f32(std::vector<std::byte>& buf, float v) {
-    const auto* p = reinterpret_cast<const std::byte*>(&v);
-    buf.insert(buf.end(), p, p + sizeof(v));
-}
-
-void write_gguf_str(std::vector<std::byte>& buf, std::string_view s) {
-    write_u64(buf, static_cast<uint64_t>(s.size()));
-    const auto* p = reinterpret_cast<const std::byte*>(s.data());
-    buf.insert(buf.end(), p, p + s.size());
-}
-
-void write_kv_str(std::vector<std::byte>& buf, std::string_view k, std::string_view v) {
-    write_gguf_str(buf, k);
-    write_u32(buf, 8u);
-    write_gguf_str(buf, v);
-}
-
-void write_kv_u32(std::vector<std::byte>& buf, std::string_view k, uint32_t v) {
-    write_gguf_str(buf, k);
-    write_u32(buf, 4u);
-    write_u32(buf, v);
-}
-
-void write_kv_f32(std::vector<std::byte>& buf, std::string_view k, float v) {
-    write_gguf_str(buf, k);
-    write_u32(buf, 6u);
-    write_f32(buf, v);
-}
-
 void write_synthetic_gguf(const std::filesystem::path& path, std::string_view arch) {
-    std::vector<std::byte> buf;
-    const char magic[4] = {'G', 'G', 'U', 'F'};
-    buf.insert(buf.end(), reinterpret_cast<const std::byte*>(magic),
-               reinterpret_cast<const std::byte*>(magic) + 4);
-    write_u32(buf, 3u);
-    write_u64(buf, 0u);
-    write_u64(buf, 7u);
-
+    test::GgufWriter w;
+    w.header(0, 7);
     const std::string pfx = std::string(arch) + ".";
-    write_kv_str(buf, "general.architecture", arch);
-    write_kv_u32(buf, pfx + "block_count", 28u);
-    write_kv_u32(buf, pfx + "embedding_length", 2048u);
-    write_kv_u32(buf, pfx + "attention.head_count", 16u);
-    write_kv_u32(buf, pfx + "attention.head_count_kv", 8u);
-    write_kv_u32(buf, pfx + "feed_forward_length", 6144u);
-    write_kv_f32(buf, pfx + "rope.freq_base", 1000000.0f);
-
-    while (buf.size() % 32 != 0) buf.push_back(std::byte{0});
-
-    std::ofstream f(path, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-    SEPPIA_TEST_CHECK(f.good());
+    w.kv_str("general.architecture", arch);
+    w.kv_u32(pfx + "block_count", 28u);
+    w.kv_u32(pfx + "embedding_length", 2048u);
+    w.kv_u32(pfx + "attention.head_count", 16u);
+    w.kv_u32(pfx + "attention.head_count_kv", 8u);
+    w.kv_u32(pfx + "feed_forward_length", 6144u);
+    w.kv_f32(pfx + "rope.freq_base", 1000000.0f);
+    w.pad_to(32);
+    w.write_to(path);
 }
 
 void test_classify_arch() {

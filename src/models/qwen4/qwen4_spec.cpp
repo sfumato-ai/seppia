@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "models/common/spec_helpers.h"
 #include "models/qwen4/qwen4_kernels.h"
 
 #include <cuda_runtime.h>
@@ -14,23 +15,22 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-bool is_stop_token(int32_t tok, std::span<const int32_t> stop_ids) noexcept {
-    for (int32_t s : stop_ids) {
-        if (tok == s) return true;
+int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sampler& sampler,
+                          kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
+                          const float* logits_dev) {
+    nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), stream);
+    if (sampler.params.temperature <= 0.0f) {
+        sampler.argmax(c, {logits_dev, 1, vocab_size}, st.dev_argmax, vocab_size, hws);
+    } else {
+        sampler.sample(c, {logits_dev, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
     }
-    return false;
+    CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);
+    return *st.host_out_token_pinned;
 }
 
-kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexcept {
-    kernels::head::SamplingParams p{};
-    p.temperature = s.temperature;
-    p.top_k = s.top_k.value_or(0);
-    p.top_p = s.top_p;
-    p.softcap = 0.0f;
-    return p;
 }
-
-}  // namespace
 
 void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     const int m = static_cast<int>(tokens.size());
@@ -107,19 +107,8 @@ SpecStats Qwen4Runtime::run_plain_decode(
         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
             return sampling.forced[static_cast<std::size_t>(gen_idx)];
         }
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), stream_.get());
-        if (sampler.params.temperature <= 0.0f) {
-            sampler.argmax(c, {logits_dev, 1, model_.vocab_size}, state_->dev_argmax,
-                           model_.vocab_size, hws);
-        } else {
-            sampler.sample(c, {logits_dev, 1, model_.vocab_size}, rng, state_->dev_argmax,
-                           model_.vocab_size, hws);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
-                                   sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
-        cuda::sync_download(stream_.get());
-        return *state_->host_out_token_pinned;
+        return sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
+                                 logits_dev);
     };
 
     const float* logits = first_logits_dev;
@@ -183,23 +172,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const kernels::head::VerifyScratch vsc{state_->verify_probs, state_->verify_resid, nullptr,
                                            nullptr};
 
-    auto sample_first = [&](const float* logits_dev) -> int32_t {
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), stream_.get());
-        if (sampler.params.temperature <= 0.0f) {
-            sampler.argmax(c, {logits_dev, 1, model_.vocab_size}, state_->dev_argmax,
-                           model_.vocab_size, hws);
-        } else {
-            sampler.sample(c, {logits_dev, 1, model_.vocab_size}, rng, state_->dev_argmax,
-                           model_.vocab_size, hws);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
-                                   sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
-        cuda::sync_download(stream_.get());
-        return *state_->host_out_token_pinned;
-    };
-
-    int32_t anchor = sample_first(first_logits_dev);
+    int32_t anchor =
+        sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
+                          first_logits_dev);
     ++stats.generated_tokens;
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
@@ -280,7 +255,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (k_draft == 0) {
             const float* logits = decode_logits(anchor, round_pos);
             pos = round_pos + 1;
-            const int32_t next_tok = sample_first(logits);
+            const int32_t next_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws, logits);
             ++stats.generated_tokens;
             ++stats.rounds;
             bool hit_cancel = false;
@@ -293,10 +268,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const bool hit_ctx = pos >= state_->max_ctx;
             if (hit_cancel || hit_stop || hit_len || hit_ctx || cancel.is_requested()) {
                 drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, stream_.get());
-                if (hit_cancel || cancel.is_requested()) stats.finish = FinishReason::cancelled;
-                else if (hit_stop) stats.finish = FinishReason::stop;
-                else if (hit_len) stats.finish = FinishReason::length;
-                else stats.finish = FinishReason::ctx_limit;
+                stats.finish = finish_reason_of(hit_cancel || cancel.is_requested(), hit_stop, hit_len);
                 break;
             }
             const std::array<int32_t, 1> verified{next_tok};
@@ -374,10 +346,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, taps_dev, round_pos + 1, stream_.get());
-            if (hit_cancel) stats.finish = FinishReason::cancelled;
-            else if (hit_stop) stats.finish = FinishReason::stop;
-            else if (hit_len) stats.finish = FinishReason::length;
-            else stats.finish = FinishReason::ctx_limit;
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
         }
 

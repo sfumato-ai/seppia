@@ -236,10 +236,6 @@ std::vector<float> File::read_f32(std::string_view name) const {
     return decode_tensor_f32(require(name));
 }
 
-void File::advise_dontneed(const std::byte* ptr, std::size_t bytes) const noexcept {
-    mapped_.advise_dontneed_range(ptr, bytes);
-}
-
 Bundle::Bundle(const std::filesystem::path& path) : path_(path) {
     namespace fs = std::filesystem;
     fs::path index_path;

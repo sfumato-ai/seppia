@@ -2,6 +2,7 @@
 #include "core/host/convert.h"
 #include "core/host/gguf.h"
 #include "core/host/math.h"
+#include "gguf_writer.h"
 #include "test_support.h"
 
 #include <cstddef>
@@ -16,97 +17,59 @@ namespace {
 
 using namespace seppia;
 
-struct ByteWriter {
-    std::vector<std::byte> buf;
-
-    template <class T>
-    void pod(T v) {
-        const std::size_t off = buf.size();
-        buf.resize(off + sizeof(T));
-        std::memcpy(buf.data() + off, &v, sizeof(T));
-    }
-
-    void raw(const void* p, std::size_t n) {
-        const std::size_t off = buf.size();
-        buf.resize(off + n);
-        if (n > 0) std::memcpy(buf.data() + off, p, n);
-    }
-
-    void str(std::string_view s) {
-        pod<uint64_t>(s.size());
-        raw(s.data(), s.size());
-    }
-
-    void pad_to(std::size_t alignment) {
-        const std::size_t target = math::align_up(buf.size(), alignment);
-        buf.resize(target, std::byte{0});
-    }
-
-    void write_to(const std::filesystem::path& path) const {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(buf.data()),
-                  static_cast<std::streamsize>(buf.size()));
-    }
-};
-
-void write_kv_header(ByteWriter& w, std::string_view key, gguf::ValueType type) {
-    w.str(key);
-    w.pod<uint32_t>(static_cast<uint32_t>(type));
-}
-
 void test_all_13_kv_types_and_nvfp4_and_alignment() {
     test::TempDir tmp("seppia_gguf_full");
     const auto path = tmp.child("synthetic.gguf");
 
-    ByteWriter w;
+    test::GgufWriter w;
     w.raw("GGUF", 4);
     w.pod<uint32_t>(3);
     w.pod<uint64_t>(4);
     w.pod<uint64_t>(14);
 
-    write_kv_header(w, "general.alignment", gguf::ValueType::uint32);
+    w.kv_header("general.alignment", gguf::ValueType::uint32);
     w.pod<uint32_t>(64);
 
-    write_kv_header(w, "k.u8", gguf::ValueType::uint8);
+    w.kv_header("k.u8", gguf::ValueType::uint8);
     w.pod<uint8_t>(200);
 
-    write_kv_header(w, "k.i8", gguf::ValueType::int8);
+    w.kv_header("k.i8", gguf::ValueType::int8);
     w.pod<int8_t>(-42);
 
-    write_kv_header(w, "k.u16", gguf::ValueType::uint16);
+    w.kv_header("k.u16", gguf::ValueType::uint16);
     w.pod<uint16_t>(60000);
 
-    write_kv_header(w, "k.i16", gguf::ValueType::int16);
+    w.kv_header("k.i16", gguf::ValueType::int16);
     w.pod<int16_t>(-12345);
 
-    write_kv_header(w, "k.u32", gguf::ValueType::uint32);
+    w.kv_header("k.u32", gguf::ValueType::uint32);
     w.pod<uint32_t>(3000000000u);
 
-    write_kv_header(w, "k.i32", gguf::ValueType::int32);
+    w.kv_header("k.i32", gguf::ValueType::int32);
     w.pod<int32_t>(-999999);
 
-    write_kv_header(w, "k.f32", gguf::ValueType::float32);
+    w.kv_header("k.f32", gguf::ValueType::float32);
     w.pod<float>(3.5f);
 
-    write_kv_header(w, "k.bool", gguf::ValueType::bool_);
+    w.kv_header("k.bool", gguf::ValueType::bool_);
     w.pod<uint8_t>(1);
 
-    write_kv_header(w, "k.str", gguf::ValueType::string);
+    w.kv_header("k.str", gguf::ValueType::string);
     w.str("generic_arch");
 
-    write_kv_header(w, "k.arr_str", gguf::ValueType::array);
+    w.kv_header("k.arr_str", gguf::ValueType::array);
     w.pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::string));
     w.pod<uint64_t>(2);
     w.str("tok_a");
     w.str("tok_b");
 
-    write_kv_header(w, "k.u64", gguf::ValueType::uint64);
+    w.kv_header("k.u64", gguf::ValueType::uint64);
     w.pod<uint64_t>(9000000000000ULL);
 
-    write_kv_header(w, "k.i64", gguf::ValueType::int64);
+    w.kv_header("k.i64", gguf::ValueType::int64);
     w.pod<int64_t>(-9000000000000LL);
 
-    write_kv_header(w, "k.f64", gguf::ValueType::float64);
+    w.kv_header("k.f64", gguf::ValueType::float64);
     w.pod<double>(2.718281828);
 
     w.str("t.f32");
@@ -208,7 +171,7 @@ void test_default_alignment_and_rejections() {
     test::TempDir tmp("seppia_gguf_err");
 
     {
-        ByteWriter w;
+        test::GgufWriter w;
         w.raw("GGUF", 4);
         w.pod<uint32_t>(2);
         w.pod<uint64_t>(0);
@@ -219,7 +182,7 @@ void test_default_alignment_and_rejections() {
     }
 
     {
-        ByteWriter w;
+        test::GgufWriter w;
         w.raw("GGUF", 4);
         w.pod<uint32_t>(3);
         w.pod<uint64_t>(1);
@@ -238,7 +201,7 @@ void test_default_alignment_and_rejections() {
     }
 
     {
-        ByteWriter w;
+        test::GgufWriter w;
         w.raw("GGUF", 4);
         w.pod<uint32_t>(3);
         w.pod<uint64_t>(1);
@@ -256,7 +219,7 @@ void test_default_alignment_and_rejections() {
     }
 
     {
-        ByteWriter w;
+        test::GgufWriter w;
         w.raw("GGUF", 4);
         w.pod<uint32_t>(3);
         w.pod<uint64_t>(0);
@@ -273,7 +236,7 @@ void test_default_alignment_and_rejections() {
 
 void write_single_f32_gguf(const std::filesystem::path& path, std::string_view tensor_name,
                            const std::vector<float>& vals) {
-    ByteWriter w;
+    test::GgufWriter w;
     w.raw("GGUF", 4);
     w.pod<uint32_t>(3);
     w.pod<uint64_t>(1);

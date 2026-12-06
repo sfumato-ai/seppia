@@ -53,7 +53,7 @@ class ArgParser {
     }
 
     void alias(std::string alias, std::string name, std::optional<std::string> value = std::nullopt);
-    void exclusive(std::vector<std::string> names, bool required = false);
+    void exclusive(std::vector<std::string> names);
 
     void parse_or_throw(int argc, char** argv);
     void parse(int argc, char** argv);
@@ -93,7 +93,6 @@ class ArgParser {
 
     struct Group {
         std::vector<std::string> names;
-        bool required = false;
     };
 
     static bool is_flag(const Arg& arg) noexcept { return std::holds_alternative<bool*>(arg.target); }

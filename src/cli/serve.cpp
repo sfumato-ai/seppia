@@ -65,14 +65,6 @@ constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Lev
     {"off", log::Level::off},
 });
 
-std::optional<log::Level> parse_log_level(std::string_view raw) {
-    const std::string lower = parse::ascii_lower(parse::trim_ascii(raw));
-    for (const auto& [name, level] : k_log_levels) {
-        if (lower == name) return level;
-    }
-    return std::nullopt;
-}
-
 Sampling generation_defaults(const std::filesystem::path& model_path) {
     Sampling s;
     if (!std::filesystem::is_directory(model_path)) return s;
@@ -143,17 +135,22 @@ int serve(int argc, char** argv) {
         std::cerr << "seppia serve: error: --top-p must be in (0, 1]\n";
         return 2;
     }
+    if (ap.given("--top-k") && top_k < 0) {
+        std::cerr << "seppia serve: error: --top-k must be >= 0 (0 = off)\n";
+        return 2;
+    }
     if (max_queue < 0 || port < 0 || port > 65535) {
         std::cerr << "seppia serve: error: invalid --port or --max-queue\n";
         return 2;
     }
 
-    const auto parsed_level = parse_log_level(log_level);
-    if (!parsed_level.has_value()) {
+    try {
+        const std::string lower = parse::ascii_lower(parse::trim_ascii(log_level));
+        log::init(parse::named("--log-level", log_level, k_log_levels, lower));
+    } catch (const std::invalid_argument&) {
         std::cerr << "seppia serve: error: unknown --log-level '" << log_level << "'\n";
         return 2;
     }
-    log::init(*parsed_level);
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif

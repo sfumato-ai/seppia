@@ -5,6 +5,7 @@
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
+#include "text/pyjson.h"
 
 #include <algorithm>
 #include <climits>
@@ -183,11 +184,6 @@ std::vector<ImagePart> collect_images(const Json& messages) {
 void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& options,
                    int32_t placeholder_id, std::vector<int32_t>& ids,
                    std::vector<PromptImage>& images) {
-    if (static_cast<int64_t>(parts.size()) > options.max_images) {
-        throw BadRequest("the request has " + std::to_string(parts.size()) + " images; at most " +
-                             std::to_string(options.max_images) + " are accepted",
-                         "messages");
-    }
     const auto placeholders = std::count(ids.begin(), ids.end(), placeholder_id);
     if (placeholders != static_cast<std::ptrdiff_t>(parts.size())) {
         throw BadRequest(
@@ -258,20 +254,6 @@ Json tier_usage_json(const std::optional<tier::Usage>& u) {
 
 }  // namespace
 
-bool truthy(const Json& value) {
-    switch (value.type()) {
-        case Json::value_t::null:            return false;
-        case Json::value_t::boolean:         return value.get<bool>();
-        case Json::value_t::number_integer:  return value.get<int64_t>() != 0;
-        case Json::value_t::number_unsigned: return value.get<uint64_t>() != 0;
-        case Json::value_t::number_float:    return value.get<double>() != 0.0;
-        case Json::value_t::string:          return !value.get_ref<const std::string&>().empty();
-        case Json::value_t::array:
-        case Json::value_t::object:          return !value.empty();
-        default:                             return true;
-    }
-}
-
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults, const ImageOptions& image_options) {
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
@@ -279,7 +261,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     }
 
     Json kwargs = Json::object();
-    if (const auto it = body.find("chat_template_kwargs"); it != body.end() && truthy(*it)) {
+    if (const auto it = body.find("chat_template_kwargs"); it != body.end() && text::py::truthy(*it)) {
         if (!it->is_object()) {
             throw BadRequest("'chat_template_kwargs' must be an object", "chat_template_kwargs");
         }
@@ -383,9 +365,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         if (!st->is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");
         req.stream = st->get<bool>();
     }
-    if (const auto it = body.find("stream_options"); it != body.end() && truthy(*it)) {
+    if (const auto it = body.find("stream_options"); it != body.end() && text::py::truthy(*it)) {
         if (!it->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");
-        if (const auto u = it->find("include_usage"); u != it->end()) req.include_usage = truthy(*u);
+        if (const auto u = it->find("include_usage"); u != it->end()) req.include_usage = text::py::truthy(*u);
     }
 
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));

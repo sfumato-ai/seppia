@@ -1,5 +1,7 @@
 #include "engine/host/fake.h"
 
+#include "image/image.h"
+
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
@@ -10,7 +12,6 @@
 namespace seppia {
 namespace {
 
-constexpr int k_image_tile_px = 40;
 constexpr auto k_cancel_poll_slice = std::chrono::milliseconds(5);
 
 LiveStats populate_default_stats(const FakeConfig& cfg) {
@@ -68,10 +69,7 @@ bool FakeEngine::sleep_cancellable(double delay_s, CancelToken cancel) {
 }
 
 int FakeEngine::image_tile_tokens(const PromptImage& img) noexcept {
-    if (img.height_px <= 0 || img.width_px <= 0) return 0;
-    const int rows = (img.height_px + k_image_tile_px - 1) / k_image_tile_px;
-    const int cols = (img.width_px + k_image_tile_px - 1) / k_image_tile_px;
-    return rows * cols;
+    return image::tokens(img.height_px, img.width_px);
 }
 
 GenerateStats FakeEngine::generate(

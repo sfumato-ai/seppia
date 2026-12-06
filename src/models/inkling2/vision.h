@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
+#include "models/common/vision_host.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <vector>
 
 namespace seppia::models::inkling2 {
 
@@ -52,8 +51,7 @@ struct VisionEpilogueOffsets {
 
 struct VisionWeights {
     gpu::VisionFormat format = gpu::VisionFormat::bf16;
-    cuda::PinnedHost host_pinned;
-    std::vector<std::byte> host_fallback;
+    vision_host::WeightStorage storage;
     std::array<float, kernels::vision::k_rope_freqs> inv_freq{};
     VisionPrologueOffsets prologue{};
     VisionLayerOffsets layer{};
@@ -65,10 +63,6 @@ struct VisionWeights {
     std::size_t epilogue_off = 0;
     std::size_t epilogue_bytes = 0;
     std::size_t host_bytes = 0;
-
-    const std::byte* host_base() const noexcept {
-        return host_pinned ? static_cast<const std::byte*>(host_pinned.data()) : host_fallback.data();
-    }
 };
 
 bool has_vision_weights(const std::filesystem::path& path);
@@ -89,9 +83,7 @@ class VisionEncoder {
     gpu::Facts facts_{};
     gpu::Paths paths_{};
     VisionWeights weights_;
-    cuda::OwnedStream copy_stream_;
-    std::array<cuda::Event, 2> h2d_done_;
-    std::array<cuda::Event, 2> compute_done_;
+    vision_host::LayerStreamer streamer_;
 };
 
 }

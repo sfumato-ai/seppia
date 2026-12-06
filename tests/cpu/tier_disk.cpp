@@ -187,7 +187,7 @@ void test_persistence_across_reopen() {
 }
 
 int main() {
-    return seppia::test::run("test_disk_tier", [] {
+    return seppia::test::run("tier_disk", [] {
         test_round_trip_and_prefix();
         test_lru_eviction_and_supersede();
         test_persistence_across_reopen();

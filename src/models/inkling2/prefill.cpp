@@ -4,6 +4,7 @@
 #include "core/cuda/stream.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
 #include "models/common/suffix.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "nn/moe.h"
@@ -30,8 +31,8 @@ namespace dense = kernels::dense;
 int image_token_count(const PromptImage& img) {
     SEPPIA_CHECK(img.height_px > 0 && img.width_px > 0 && img.rgb != nullptr,
                  "inkling2: invalid PromptImage");
-    const int rows = math::ceil_div(img.height_px, kernels::vision::k_tile);
-    const int cols = math::ceil_div(img.width_px, kernels::vision::k_tile);
+    const int rows = math::ceil_div(img.height_px, kernels::vision::k_tile_px);
+    const int cols = math::ceil_div(img.width_px, kernels::vision::k_tile_px);
     return rows * cols;
 }
 
@@ -312,6 +313,7 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
         scratch_->token_stage_done.record(c.stream);
         scratch_->token_stage_busy = true;
     } else {
+        perf::state().note("pageable_h2d", "inkling2::prefill: token stage fell back to pageable");
         CUDA_CHECK(cudaMemcpyAsync(tokens_i32.data, chunk_tokens.data(), tok_bytes,
                                    cudaMemcpyHostToDevice, c.stream));
         cuda::sync_setup(c.stream);
@@ -405,11 +407,11 @@ void Inkling2Runtime::prefill_visit_attn(
         }
 
         constexpr DensePart k_wproj_parts[5] = {
-            {k_seg_begin[k_seg_q], k_seg_begin[k_seg_k], 0},
-            {k_seg_begin[k_seg_k], k_seg_begin[k_seg_v], 1},
-            {k_seg_begin[k_seg_v], k_seg_begin[k_seg_k_dyn], 2},
-            {k_seg_begin[k_seg_k_dyn], k_seg_begin[k_seg_v_dyn], 1},
-            {k_seg_begin[k_seg_v_dyn], k_seg_begin[k_num_segs], 2},
+            {k_seg_begin[seg_index(Seg::q)], k_seg_begin[seg_index(Seg::k)], 0},
+            {k_seg_begin[seg_index(Seg::k)], k_seg_begin[seg_index(Seg::v)], 1},
+            {k_seg_begin[seg_index(Seg::v)], k_seg_begin[seg_index(Seg::k_dyn)], 2},
+            {k_seg_begin[seg_index(Seg::k_dyn)], k_seg_begin[seg_index(Seg::v_dyn)], 1},
+            {k_seg_begin[seg_index(Seg::v_dyn)], k_seg_begin[k_num_segs], 2},
         };
         const DensePart single_part{0, r_rows, 0};
         const int n_wproj_parts = single ? 1 : (layer.full ? 5 : 3);
@@ -537,9 +539,9 @@ void Inkling2Runtime::prefill_visit_attn(
                 at.window = k_window;
             }
 
-            dense::conv_state_update(state_->conv_k_at(v), proj.data + k_seg_begin[k_seg_k], r_rows,
+            dense::conv_state_update(state_->conv_k_at(v), proj.data + k_seg_begin[seg_index(Seg::k)], r_rows,
                                      t_len, k_kv_dim, c.stream);
-            dense::conv_state_update(state_->conv_v_at(v), proj.data + k_seg_begin[k_seg_v], r_rows,
+            dense::conv_state_update(state_->conv_v_at(v), proj.data + k_seg_begin[seg_index(Seg::v)], r_rows,
                                      t_len, k_kv_dim, c.stream);
 
             at.rel = rel16.data;

@@ -3,14 +3,13 @@
 #include "core/host/check.h"
 #include "core/host/gguf.h"
 #include "core/host/math.h"
-
-#ifndef _WIN32
-#include <sys/mman.h>
-#endif
+#include "models/common/weight_helpers.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -21,8 +20,6 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr uint64_t k_splitmix_gamma = 0x9E3779B97F4A7C15ULL;
-constexpr uint64_t k_splitmix_m1 = 0xBF58476D1CE4E5B9ULL;
-constexpr uint64_t k_splitmix_m2 = 0x94D049BB133111EBULL;
 constexpr uint64_t k_prime_stride = 10007ULL;
 
 bool is_prime_u64(uint64_t v) noexcept {
@@ -67,38 +64,6 @@ std::vector<uint64_t> read_u64_tensor(const checkpoint::Bundle& bundle, std::str
     return out;
 }
 
-std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view key) {
-    std::vector<uint64_t> out;
-    const gguf::Array* arr = file.kv_array(key);
-    if (arr == nullptr) return out;
-    if (const auto* v = std::get_if<std::vector<uint64_t>>(&arr->data)) {
-        out = *v;
-    } else if (const auto* v = std::get_if<std::vector<int64_t>>(&arr->data)) {
-        out.reserve(v->size());
-        for (int64_t x : *v) out.push_back(static_cast<uint64_t>(x));
-    } else if (const auto* v = std::get_if<std::vector<uint32_t>>(&arr->data)) {
-        out.assign(v->begin(), v->end());
-    } else if (const auto* v = std::get_if<std::vector<int32_t>>(&arr->data)) {
-        out.reserve(v->size());
-        for (int32_t x : *v) out.push_back(static_cast<uint64_t>(x));
-    }
-    return out;
-}
-
-void advise_random_range(const std::byte* ptr, std::size_t bytes) noexcept {
-    if (ptr == nullptr || bytes == 0) return;
-#if !defined(_WIN32) && defined(MADV_RANDOM)
-    const std::size_t page = os::page_size_bytes();
-    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-    const std::uintptr_t begin = addr & ~(static_cast<std::uintptr_t>(page) - 1);
-    const std::size_t len = math::align_up(static_cast<std::size_t>(addr - begin) + bytes, page);
-    ::madvise(reinterpret_cast<void*>(begin), len, MADV_RANDOM);
-#else
-    (void)ptr;
-    (void)bytes;
-#endif
-}
-
 inline void touch_row(const std::byte* src, std::size_t rb) noexcept {
     const auto* p = reinterpret_cast<const volatile std::byte*>(src);
     (void)p[0];
@@ -106,13 +71,6 @@ inline void touch_row(const std::byte* src, std::size_t rb) noexcept {
 }
 
 }  // namespace
-
-uint64_t splitmix64(uint64_t value) noexcept {
-    value += k_splitmix_gamma;
-    value = (value ^ (value >> 30)) * k_splitmix_m1;
-    value = (value ^ (value >> 27)) * k_splitmix_m2;
-    return value ^ (value >> 31);
-}
 
 PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_index) {
     PleParams p{};
@@ -137,7 +95,7 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
     const uint64_t base_seed = seed + k_prime_stride * static_cast<uint64_t>(ple_index);
     for (int i = 0; i < p.ngram_size; ++i) {
         const uint64_t v = base_seed + k_splitmix_gamma * static_cast<uint64_t>(i + 1);
-        p.multipliers[static_cast<std::size_t>(i)] = 2 * (splitmix64(v) % half_bound) + 1;
+        p.multipliers[static_cast<std::size_t>(i)] = 2 * (math::splitmix64(v) % half_bound) + 1;
     }
 
     const uint64_t base_vocab =
@@ -164,9 +122,9 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
         const gguf::File& f = *bundle.gguf();
         const std::string arch(f.kv_string("general.architecture").value_or("qwen4exp"));
         const std::string pfx = arch + ".";
-        const auto mults = gguf_u64_array(f, pfx + "ple.layer_multipliers");
-        const auto offs = gguf_u64_array(f, pfx + "ple.head_offsets");
-        const auto vocs = gguf_u64_array(f, pfx + "ple.head_vocab_sizes");
+        const auto mults = model::gguf_u64_array(f, pfx + "ple.layer_multipliers");
+        const auto offs = model::gguf_u64_array(f, pfx + "ple.head_offsets");
+        const auto vocs = model::gguf_u64_array(f, pfx + "ple.head_vocab_sizes");
         if (mults.size() >= static_cast<std::size_t>(p.ngram_size)) {
             for (int i = 0; i < p.ngram_size; ++i) {
                 p.multipliers[static_cast<std::size_t>(i)] = mults[static_cast<std::size_t>(i)];
@@ -307,7 +265,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         if (auto it = file_idx.find(key); it != file_idx.end()) {
             return owned_files_[it->second];
         }
-        owned_files_.emplace_back(path, true);
+        owned_files_.emplace_back(path);
         const std::size_t idx = owned_files_.size() - 1;
         file_idx.emplace(key, idx);
         return owned_files_[idx];
@@ -322,7 +280,6 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         total_rows_ = gg->bytes / row_bytes_;
         const os::MappedFile& mf = map_file(gg->file_path);
         SEPPIA_CHECK(gg->file_offset + gg->bytes <= mf.size(), "ple: GGUF table out of bounds");
-        advise_random_range(mf.data() + gg->file_offset, gg->bytes);
         shards_.push_back(Shard{mf.data() + gg->file_offset, 0, total_rows_});
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
@@ -346,7 +303,6 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const os::MappedFile& mf = map_file(single->file_path);
             SEPPIA_CHECK(single->file_offset + single->bytes <= mf.size(),
                          "ple: safetensors table out of bounds");
-            advise_random_range(mf.data() + single->file_offset, single->bytes);
             shards_.push_back(Shard{mf.data() + single->file_offset, 0, total_rows_});
             return true;
         }
@@ -368,7 +324,6 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const uint64_t rows = ti->bytes / row_bytes_;
             const os::MappedFile& mf = map_file(ti->file_path);
             SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
-            advise_random_range(mf.data() + ti->file_offset, ti->bytes);
             shards_.push_back(Shard{mf.data() + ti->file_offset, row_cursor, rows});
             row_cursor += rows;
         }
@@ -447,15 +402,32 @@ void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* 
         return;
     }
     const std::size_t chunk = (n + threads - 1) / threads;
+    std::mutex err_mu;
+    std::exception_ptr err_ptr;
     std::vector<std::thread> workers;
     workers.reserve(threads - 1);
     for (std::size_t t = 1; t < threads; ++t) {
         const std::size_t b = t * chunk;
         const std::size_t e = std::min(n, b + chunk);
-        if (b < e) workers.emplace_back([&, b, e] { gather_range(b, e); });
+        if (b < e) {
+            workers.emplace_back([&, b, e] {
+                try {
+                    gather_range(b, e);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err_ptr) err_ptr = std::current_exception();
+                }
+            });
+        }
     }
-    gather_range(0, std::min(n, chunk));
+    try {
+        gather_range(0, std::min(n, chunk));
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (!err_ptr) err_ptr = std::current_exception();
+    }
     for (auto& w : workers) w.join();
+    if (err_ptr) std::rethrow_exception(err_ptr);
 }
 
 }  // namespace seppia::models::qwen4

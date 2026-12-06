@@ -70,9 +70,9 @@ int main() {
         pol.wo.push_back(weights::DenseFormat::q6_k);
         SEPPIA_TEST_CHECK(pol.wproj[0] != pol.wo[0]);
 
-        constexpr ModelConfig ink = ModelConfig::inkling2_mini();
-        static_assert(ink.hidden == 2304 && ink.num_layers == 24 && ink.gqa() == 3);
-        static_assert(ink.is_moe() && ink.is_looped());
+        constexpr ModelConfig k_ink = ModelConfig::inkling2_mini();
+        static_assert(k_ink.hidden == 2304 && k_ink.num_layers == 24 && k_ink.gqa() == 3);
+        static_assert(k_ink.is_moe() && k_ink.is_looped());
 
         gpu::Paths paths{};
         SEPPIA_TEST_CHECK(paths.gates_router == gpu::GatesRouterPath::non_coop);

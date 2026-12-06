@@ -3,6 +3,7 @@
 #include "core/host/math.h"
 #include "core/host/os.h"
 #include "core/host/perf.h"
+#include "tier/host/prefix.h"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +23,7 @@ constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
 constexpr uint32_t k_version = 1;
 constexpr std::size_t k_header_bytes = 80;
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
-constexpr uint64_t k_max_drafter_context = uint64_t{1} << 20;
+constexpr uint64_t k_max_drafter_context_tokens = uint64_t{1} << 20;
 
 struct FileHeader {
     Fingerprint fingerprint{};
@@ -150,22 +151,7 @@ class DiskStore final : public Store {
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
                                            int min_tokens) const override {
         std::lock_guard lock(mu_);
-        const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
-        const Slot* best = nullptr;
-        for (const Slot& s : slots_) {
-            const auto& toks = s.meta->entry.tokens;
-            if (toks.size() < min_len || toks.size() >= prompt.size()) continue;
-            if (best && toks.size() <= best->meta->entry.tokens.size()) continue;
-            if (std::equal(toks.begin(), toks.end(), prompt.begin())) {
-                best = &s;
-            }
-        }
-        if (!best) return std::nullopt;
-        return PrefixMatch{
-            best->id,
-            static_cast<int>(best->meta->entry.tokens.size()),
-            Location::disk,
-        };
+        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk);
     }
 
     std::shared_ptr<const Meta> meta(uint64_t id) const override {
@@ -191,13 +177,8 @@ class DiskStore final : public Store {
         const std::filesystem::path target = entry_path(entry.tokens);
         for (std::size_t i = slots_.size(); i > 0; --i) {
             const std::size_t idx = i - 1;
-            const auto& existing_tokens = slots_[idx].meta->entry.tokens;
-            const bool is_exact = existing_tokens == entry.tokens;
-            const bool is_strict_prefix =
-                existing_tokens.size() < entry.tokens.size() &&
-                std::equal(existing_tokens.begin(), existing_tokens.end(), entry.tokens.begin());
             const bool same_path = slots_[idx].file_path == target;
-            if (is_exact || is_strict_prefix || same_path) {
+            if (same_path || is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
                 erase_at_locked(idx, !same_path);
             }
         }
@@ -348,7 +329,7 @@ class DiskStore final : public Store {
 
         const auto hdr = decode_header(raw_hdr);
         if (!hdr.has_value() || hdr->fingerprint != fingerprint_) return std::nullopt;
-        if (hdr->token_count > k_max_tokens || hdr->drafter_context_count > k_max_drafter_context) {
+        if (hdr->token_count > k_max_tokens || hdr->drafter_context_count > k_max_drafter_context_tokens) {
             return std::nullopt;
         }
 

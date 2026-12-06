@@ -39,11 +39,6 @@ std::optional<Clock::time_point> Job::started_at() const {
     return started_at_;
 }
 
-std::optional<GenerateStats> Job::stats() const {
-    std::lock_guard lock(mu_);
-    return stats_;
-}
-
 JobBatch Job::take(Clock::duration timeout) {
     std::unique_lock lock(mu_);
     cv_.wait_for(lock, timeout, [&] { return !tokens_.empty() || failure_.has_value() || end_; });
@@ -67,11 +62,6 @@ void Job::push(const std::vector<int32_t>& tokens) {
         tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
     }
     cv_.notify_all();
-}
-
-void Job::record_stats(const GenerateStats& stats) {
-    std::lock_guard lock(mu_);
-    stats_ = stats;
 }
 
 void Job::fail(std::string message) {
@@ -200,7 +190,6 @@ void Scheduler::run_job(Job& job) {
         const Prompt prompt{job.prompt_ids, job.images};
         const GenerateStats st = engine_.generate(
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token());
-        job.record_stats(st);
         char fields[256];
         std::snprintf(fields, sizeof(fields),
                       "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",

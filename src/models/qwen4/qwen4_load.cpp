@@ -12,6 +12,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
 #include "models/common/host_stage.h"
+#include "models/common/weight_helpers.h"
 #include "models/common/nvfp4_reorder.h"
 #include "seppia/kv.h"
 
@@ -30,52 +31,13 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-constexpr double k_gib = 1073741824.0;
-
-std::optional<weights::DenseFormat> storage_to_dense(weights::Storage s) noexcept {
-    switch (s) {
-        case weights::Storage::bf16:   return weights::DenseFormat::bf16;
-        case weights::Storage::q4_0:   return weights::DenseFormat::q4_0;
-        case weights::Storage::q5_0:   return weights::DenseFormat::q5_0;
-        case weights::Storage::q8_0:   return weights::DenseFormat::q8_0;
-        case weights::Storage::q4_k:   return weights::DenseFormat::q4_k;
-        case weights::Storage::q5_k:   return weights::DenseFormat::q5_k;
-        case weights::Storage::q6_k:   return weights::DenseFormat::q6_k;
-        case weights::Storage::iq4_nl: return weights::DenseFormat::iq4_nl;
-        case weights::Storage::iq4_xs: return weights::DenseFormat::iq4_xs;
-        case weights::Storage::mxfp4:  return weights::DenseFormat::mxfp4;
-        default:                       return std::nullopt;
-    }
-}
-
-std::optional<weights::ExpertFormat> storage_to_expert(weights::Storage s) noexcept {
-    switch (s) {
-        case weights::Storage::bf16:   return weights::ExpertFormat::bf16;
-        case weights::Storage::q4_0:   return weights::ExpertFormat::q4_0;
-        case weights::Storage::q5_0:   return weights::ExpertFormat::q5_0;
-        case weights::Storage::q8_0:   return weights::ExpertFormat::q8_0;
-        case weights::Storage::q4_k:   return weights::ExpertFormat::q4_k;
-        case weights::Storage::q5_k:   return weights::ExpertFormat::q5_k;
-        case weights::Storage::q6_k:   return weights::ExpertFormat::q6_k;
-        case weights::Storage::iq4_nl: return weights::ExpertFormat::iq4_nl;
-        case weights::Storage::iq4_xs: return weights::ExpertFormat::iq4_xs;
-        case weights::Storage::mxfp4:  return weights::ExpertFormat::mxfp4;
-        default:                       return std::nullopt;
-    }
-}
+constexpr double k_gib_bytes = 1073741824.0;
 
 bool is_float_storage(weights::Storage s) noexcept {
     return s == weights::Storage::bf16 || s == weights::Storage::f16 || s == weights::Storage::f32;
 }
 
-uint64_t fnv1a_bytes(uint64_t h, const void* data, std::size_t n) noexcept {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (std::size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+
 
 class Loader {
   public:
@@ -199,7 +161,7 @@ class Loader {
                          std::optional<weights::DenseFormat> force_fmt = std::nullopt) {
         const checkpoint::TensorInfo& t = bundle_.require(name);
         if (!is_float_storage(t.storage)) {
-            const auto fmt = storage_to_dense(t.storage);
+            const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported quantized dense format for " + std::string(name));
             if (*fmt == weights::DenseFormat::q8_0) {
@@ -342,7 +304,7 @@ class Loader {
         if (is_float_storage(t0.storage) || t0.storage != t1.storage || t0.storage != t2.storage) {
             return {};
         }
-        const auto fmt = storage_to_dense(t0.storage);
+        const auto fmt = model::storage_to_dense(t0.storage);
         if (!fmt.has_value()) return {};
         const int total_rows = r0 + r1 + r2;
         const std::size_t total_bytes = t0.bytes + t1.bytes + t2.bytes;
@@ -428,7 +390,7 @@ class Loader {
                 out_fmt = weights::ExpertFormat::bf16;
                 return;
             }
-            const auto fmt = storage_to_expert(t.storage);
+            const auto fmt = model::storage_to_expert(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported expert format for " + t.name);
             if (on_host) {
@@ -465,7 +427,7 @@ class Loader {
             const checkpoint::TensorInfo& wu = bundle_.require(pfx + "ffn_up_exps.weight");
             SEPPIA_CHECK(wg.storage == wu.storage && wg.bytes == wu.bytes,
                          "qwen4 load: mismatched separate gate/up expert tensors");
-            const auto fmt = storage_to_expert(wg.storage);
+            const auto fmt = model::storage_to_expert(wg.storage);
             SEPPIA_CHECK(fmt.has_value(), "qwen4 load: unsupported separate expert format");
             SEPPIA_CHECK((wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
                          "qwen4 load: expert byte alignment mismatch");
@@ -714,8 +676,8 @@ void build_caches(Weights& w, const moe_host::Plan& plan, int experts, Stream st
     std::fprintf(stderr,
                  "seppia[qwen4]: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), "
                  "%.2f GiB pinned host\n",
-                 slots, experts, cached, static_cast<double>(vram) / k_gib,
-                 static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib);
+                 slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
+                 static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
 }
 
 }  // namespace
@@ -773,7 +735,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     if (cfg.policy.is_embed_host) {
         const bool native_quant = !is_float_storage(embed_ti.storage);
         const std::optional<weights::DenseFormat> efmt_opt =
-            native_quant ? storage_to_dense(embed_ti.storage)
+            native_quant ? model::storage_to_dense(embed_ti.storage)
                          : std::optional<weights::DenseFormat>{weights::DenseFormat::bf16};
         SEPPIA_CHECK(efmt_opt.has_value(), "qwen4 load: unsupported quantized embed storage");
         const weights::DenseFormat efmt = *efmt_opt;
@@ -797,9 +759,15 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->embed_mapped = std::move(*mapped);
             w->embed_on_host = false;
         } else {
+            perf::state().note("embed_host_bf16",
+                               "qwen4 load: embedding table fell back from zero-copy to host BF16");
             const std::size_t bf_bytes =
                 static_cast<std::size_t>(vocab) * hidden * sizeof(uint16_t);
             auto pinned = cuda::try_pin(bf_bytes);
+            if (!pinned) {
+                perf::state().note("unpinned_host",
+                                   "qwen4 load: host embedding table fell back to pageable");
+            }
             w->embed_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(bf_bytes);
             if (embed_ti.storage == weights::Storage::bf16) {
                 uploader.read_host(w->embed_pinned.data(), embed_ti.mapped, embed_ti.file_offset,
@@ -1063,9 +1031,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     }
 
     uint64_t h = 14695981039346656037ULL;
-    h = fnv1a_bytes(h, &model, sizeof(model));
+    h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = cfg.model_path.string();
-    h = fnv1a_bytes(h, path_s.data(), path_s.size());
+    h = math::fnv1a64(path_s, h);
     w->hash = h;
 
     return w;
@@ -1176,10 +1144,10 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     ld.release_scratch();
 
     uint64_t h = 14695981039346656037ULL;
-    h = fnv1a_bytes(h, &model, sizeof(model));
+    h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = cfg.model_path.string();
-    h = fnv1a_bytes(h, path_s.data(), path_s.size());
-    h = fnv1a_bytes(h, &mtp_idx, sizeof(mtp_idx));
+    h = math::fnv1a64(path_s, h);
+    h = math::fnv1a64(&mtp_idx, sizeof(mtp_idx), h);
     w->hash = h;
 
     return w;

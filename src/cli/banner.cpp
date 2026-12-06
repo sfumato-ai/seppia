@@ -1,10 +1,11 @@
 #include "cli/banner.h"
 
+#include "core/host/check.h"
+#include "core/host/parse.h"
 #include "seppia/draft.h"
 #include "seppia/kv.h"
 
 #include <array>
-#include <cctype>
 #include <cstdio>
 #include <string>
 
@@ -40,14 +41,6 @@ std::string short_gpu_name(std::string_view name) {
     return name.empty() ? std::string("unknown GPU") : std::string(name);
 }
 
-std::string upper_ascii(std::string_view s) {
-    std::string out(s);
-    for (char& ch : out) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    return out;
-}
-
 std::string format_gb(std::size_t bytes) {
     char buf[32];
     const double gb = static_cast<double>(bytes) / 1e9;
@@ -65,7 +58,7 @@ std::string drafter_label(const LiveStats& stats) {
         case draft::Kind::hybrid: return "DSpark + Suffix drafter";
         case draft::Kind::none:   return "no drafter";
     }
-    return "no drafter";
+    SEPPIA_UNREACHABLE();
 }
 
 std::string parking_label(const tier::Stats& parking) {
@@ -90,7 +83,7 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
 
     const std::string dense_label = stats.dense_summary.empty()
                                         ? stats.precision_name
-                                        : upper_ascii(stats.dense_summary);
+                                        : parse::ascii_upper(stats.dense_summary);
     const std::string_view kv_label = kv::name_of(stats.kv_format);
 
     const std::array<std::string, 4> info = {

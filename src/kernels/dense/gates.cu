@@ -215,7 +215,7 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
         }
         nw = a.norm_w[static_cast<std::size_t>(g) * k_h + c];
     }
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    cp_async_wait_all();
 
     if constexpr (UseCluster) {
 #if __CUDA_ARCH__ >= 900

@@ -45,10 +45,6 @@ __device__ __forceinline__ int rp_window(int qmin, int kmax) {
     return min(max((qmin - kmax) & ~3, 0), k_rel_extent - k_rp_cols);
 }
 
-__device__ __forceinline__ uint32_t bf16x2_to_half2(uint32_t u) {
-    return pack_f16x2(bf16_lo_to_f32(u), bf16_hi_to_f32(u));
-}
-
 __device__ __forceinline__ void issue_kv_bf16(uint16_t* dst, const void* src_base, int kv_len,
                                               int g, int j0, int tid) {
     const auto* ptr = static_cast<const uint16_t*>(src_base);
@@ -73,8 +69,8 @@ __device__ __forceinline__ void convert_v_smem_f16(uint16_t* vs, int tid) {
         const int c = id & 15;
         auto* p = reinterpret_cast<uint4*>(vs + swizzle_chunk<k_dch>(row, c));
         const uint4 raw = *p;
-        *p = make_uint4(bf16x2_to_half2(raw.x), bf16x2_to_half2(raw.y),
-                        bf16x2_to_half2(raw.z), bf16x2_to_half2(raw.w));
+        *p = make_uint4(bf16x2_to_f16x2(raw.x), bf16x2_to_f16x2(raw.y),
+                        bf16x2_to_f16x2(raw.z), bf16x2_to_f16x2(raw.w));
     }
 }
 
@@ -537,11 +533,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
 
 template <bool Fp8, bool Explicit, bool FusedRel>
 void launch_prefill_std(const Prefill& p, cudaStream_t stream) {
-    static const bool attr_ok = [] {
-        configure_max_smem(prefill_attn_kernel<Fp8, Explicit, FusedRel>, sizeof(PrefillSmem));
-        return true;
-    }();
-    (void)attr_ok;
+    set_dynamic_smem_once<prefill_attn_kernel<Fp8, Explicit, FusedRel>>(sizeof(PrefillSmem), true);
     const dim3 grid(static_cast<unsigned>((k_gqa * p.tokens + k_pf_br - 1) / k_pf_br),
                     static_cast<unsigned>(k_hkv));
     prefill_attn_kernel<Fp8, Explicit, FusedRel><<<grid, k_pf_nt, sizeof(PrefillSmem), stream>>>(p);

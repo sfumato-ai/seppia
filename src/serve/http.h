@@ -23,7 +23,6 @@ class Server {
 
     const std::string& model_id() const noexcept;
     int max_model_len() const noexcept;
-    Scheduler& scheduler() noexcept;
 
   private:
     struct Impl;

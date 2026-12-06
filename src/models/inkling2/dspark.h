@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -126,7 +125,7 @@ class Dspark final : public DeviceDrafter {
     void fold_shortlist_rows(int dst_row, int count, Stream stream);
     void set_context_rows(int rows, Stream stream);
     void mark_global_written(int begin_pos, int end_pos) noexcept;
-    int bucket_for(int pos) const noexcept;
+    int bucket_index_for(int pos) const noexcept;
     std::size_t checkpoint_total_bytes() const noexcept;
     void transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream);
     Proposal make_proposal() const noexcept;
@@ -236,12 +235,16 @@ class Dspark final : public DeviceDrafter {
     float min_confidence_ = 0.8f;
     kernels::draft::RoundInputs round_{};
     bool round_bound_ = false;
-    std::map<int, cuda::Graph> draft_graphs_;
+    struct BucketGraphs {
+        int bucket = 0;
+        cuda::Graph draft;
+        cuda::Graph draft_tree;
+        cuda::Graph advance;
+    };
+    std::vector<BucketGraphs> bucket_graphs_;
     bool tree_opt_in_ = false;
     kernels::draft::TreeProposal* tree_prop_ = nullptr;
     void* tree_ws_ = nullptr;
-    std::map<int, cuda::Graph> draft_tree_graphs_;
-    std::map<int, cuda::Graph> advance_graphs_;
     cuda::Graph commit_graph_;
 };
 

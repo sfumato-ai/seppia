@@ -19,8 +19,6 @@ class Heap {
     void reserve(std::size_t bytes);
     void grow(std::size_t target_bytes);
     void trim();
-    void trim(std::size_t keep_bytes);
-    void reset();
     void release() noexcept;
 
     void* alloc(std::size_t bytes, std::size_t align_bytes = 256);

@@ -1,6 +1,7 @@
 #include "cli/history.h"
 
 #include "core/host/os.h"
+#include "core/host/parse.h"
 
 #include <nlohmann/json.hpp>
 
@@ -17,11 +18,11 @@ namespace seppia::cli::history {
 namespace {
 
 namespace fs = std::filesystem;
-using json = nlohmann::json;
+using Json = nlohmann::json;
 
 constexpr std::string_view k_redacted = "[REDACTED]";
 constexpr std::string_view k_blob = "[BLOB]";
-constexpr std::size_t k_blob_min = 128;
+constexpr std::size_t k_min_blob_bytes = 128;
 constexpr std::size_t k_max_line_bytes = std::size_t{8} << 20;
 constexpr int64_t k_ms_per_minute = 60'000;
 constexpr int64_t k_ms_per_day = 86'400'000;
@@ -35,7 +36,6 @@ bool is_upper_alnum(char c) { return is_digit(c) || (c >= 'A' && c <= 'Z'); }
 bool is_space(char c) { return c == ' ' || c == '\t'; }
 bool is_bearer(char c) { return is_b64(c) || c == '.' || c == '~'; }
 bool is_value(char c) { return is_bearer(c) || c == '!' || c == '@' || c == '%'; }
-char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
 
 std::size_t run(std::string_view s, std::size_t i, bool (*pred)(char)) {
     std::size_t n = 0;
@@ -43,15 +43,7 @@ std::size_t run(std::string_view s, std::size_t i, bool (*pred)(char)) {
     return n;
 }
 
-bool starts_nocase(std::string_view s, std::size_t i, std::string_view p) {
-    if (s.size() - i < p.size()) return false;
-    for (std::size_t k = 0; k < p.size(); ++k) {
-        if (lower(s[i + k]) != p[k]) return false;
-    }
-    return true;
-}
-
-bool mixed(std::string_view s) {
+bool is_mixed_alnum(std::string_view s) {
     return std::any_of(s.begin(), s.end(), is_digit) && std::any_of(s.begin(), s.end(), is_alpha);
 }
 
@@ -117,7 +109,7 @@ std::size_t match_pem(std::string_view s, std::size_t i) {
 }
 
 std::size_t match_data_url(std::string_view s, std::size_t i) {
-    if (!starts_nocase(s, i, "data:")) return 0;
+    if (!parse::starts_with_icase(s.substr(i), "data:")) return 0;
     const std::size_t limit = std::min(s.size(), i + 5 + 100);
     std::size_t j = i + 5;
     while (j < limit && !is_space(s[j]) && s[j] != ',' && s[j] != '\n') ++j;
@@ -127,7 +119,7 @@ std::size_t match_data_url(std::string_view s, std::size_t i) {
 }
 
 std::pair<std::size_t, std::size_t> match_bearer(std::string_view s, std::size_t i) {
-    if (!starts_nocase(s, i, "bearer")) return {0, 0};
+    if (!parse::starts_with_icase(s.substr(i), "bearer")) return {0, 0};
     const std::size_t gap = run(s, i + 6, is_space);
     if (gap == 0) return {0, 0};
     const std::size_t head = 6 + gap;
@@ -138,7 +130,7 @@ std::pair<std::size_t, std::size_t> match_bearer(std::string_view s, std::size_t
 
 std::pair<std::size_t, std::size_t> match_key(std::string_view s, std::size_t i) {
     for (std::string_view key : k_keys) {
-        if (!starts_nocase(s, i, key)) continue;
+        if (!parse::starts_with_icase(s.substr(i), key)) continue;
         std::size_t j = i + key.size();
         if (j < s.size() && is_word(s[j])) continue;
         if (j < s.size() && (s[j] == '"' || s[j] == '\'')) ++j;
@@ -160,7 +152,7 @@ std::pair<std::size_t, std::size_t> match_key(std::string_view s, std::size_t i)
             return {start - i, value.size()};
         }
         const std::size_t n = run(s, j, is_value);
-        if (n < 6 || !mixed(s.substr(j, n))) continue;
+        if (n < 6 || !is_mixed_alnum(s.substr(j, n))) continue;
         return {j - i, n};
     }
     return {0, 0};
@@ -203,23 +195,23 @@ int64_t scaled(int64_t n, int64_t unit, std::string_view text, const char* what)
     return n * unit;
 }
 
-std::string str(const json& j, const char* key) {
+std::string string_field(const Json& j, const char* key) {
     if (!j.is_object()) return {};
     const auto it = j.find(key);
     return it != j.end() && it->is_string() ? it->get<std::string>() : std::string{};
 }
 
-std::string compact(const json& j) {
-    return j.dump(-1, ' ', false, json::error_handler_t::replace);
+std::string compact_json(const Json& j) {
+    return j.dump(-1, ' ', false, Json::error_handler_t::replace);
 }
 
-json parse(std::string_view text) {
-    return json::parse(text.begin(), text.end(), nullptr, false);
+Json parse_json_object(std::string_view text) {
+    return Json::parse(text.begin(), text.end(), nullptr, false);
 }
 
-std::string tool_text(const std::string& name, const json* input) {
+std::string tool_text(const std::string& name, const Json* input) {
     if (!input || input->is_null()) return name;
-    return name + " " + compact(*input);
+    return name + " " + compact_json(*input);
 }
 
 void newest_first(std::vector<Snippet>& snippets) {
@@ -228,27 +220,27 @@ void newest_first(std::vector<Snippet>& snippets) {
 }
 
 struct Sqlite {
-    using open_fn = int (*)(const char*, void**, int, const char*);
-    using prepare_fn = int (*)(void*, const char*, int, void**, const char**);
-    using bind_fn = int (*)(void*, int, long long);
-    using step_fn = int (*)(void*);
-    using text_fn = const unsigned char* (*)(void*, int);
-    using bytes_fn = int (*)(void*, int);
-    using int64_fn = long long (*)(void*, int);
-    using finalize_fn = int (*)(void*);
-    using close_fn = int (*)(void*);
+    using OpenFn = int (*)(const char*, void**, int, const char*);
+    using PrepareFn = int (*)(void*, const char*, int, void**, const char**);
+    using BindFn = int (*)(void*, int, long long);
+    using StepFn = int (*)(void*);
+    using TextFn = const unsigned char* (*)(void*, int);
+    using BytesFn = int (*)(void*, int);
+    using Int64Fn = long long (*)(void*, int);
+    using FinalizeFn = int (*)(void*);
+    using CloseFn = int (*)(void*);
 
-    open_fn open = nullptr;
-    prepare_fn prepare = nullptr;
-    bind_fn bind = nullptr;
-    step_fn step = nullptr;
-    text_fn text = nullptr;
-    bytes_fn bytes = nullptr;
-    int64_fn int64 = nullptr;
-    finalize_fn finalize = nullptr;
-    close_fn close = nullptr;
+    OpenFn open = nullptr;
+    PrepareFn prepare = nullptr;
+    BindFn bind = nullptr;
+    StepFn step = nullptr;
+    TextFn text = nullptr;
+    BytesFn bytes = nullptr;
+    Int64Fn int64 = nullptr;
+    FinalizeFn finalize = nullptr;
+    CloseFn close = nullptr;
 
-    std::string column(void* stmt, int col) const {
+    std::string column_text(void* stmt, int col) const {
         const unsigned char* p = text(stmt, col);
         const int n = bytes(stmt, col);
         return p && n > 0 ? std::string(reinterpret_cast<const char*>(p), static_cast<std::size_t>(n))
@@ -316,7 +308,7 @@ std::vector<fs::path> children(const fs::path& dir, bool dirs) {
     return out;
 }
 
-bool stale(const fs::path& file, const Filter& filter) {
+bool is_stale(const fs::path& file, const Filter& filter) {
     std::error_code ec;
     const auto mtime = fs::last_write_time(file, ec);
     if (ec) return false;
@@ -445,7 +437,7 @@ std::string scrub(std::string_view s, std::size_t* redactions) {
         }
         if (i >= plain_until && is_b64(s[i]) && (i == 0 || !is_b64(s[i - 1]))) {
             n = run(s, i, is_b64);
-            if (n >= k_blob_min && mixed(s.substr(i, n))) {
+            if (n >= k_min_blob_bytes && is_mixed_alnum(s.substr(i, n))) {
                 out += k_blob;
                 ++hits;
                 i += n;
@@ -464,9 +456,9 @@ std::vector<Snippet> parse_claude_line(std::string_view line, const Filter& filt
     if (line.size() > k_max_line_bytes || line.find("\"assistant\"") == std::string_view::npos) {
         return out;
     }
-    const json j = parse(line);
-    if (!j.is_object() || str(j, "type") != "assistant") return out;
-    const std::optional<int64_t> ts = parse_iso8601_ms(str(j, "timestamp"));
+    const Json j = parse_json_object(line);
+    if (!j.is_object() || string_field(j, "type") != "assistant") return out;
+    const std::optional<int64_t> ts = parse_iso8601_ms(string_field(j, "timestamp"));
     if (!ts || *ts < filter.cutoff_ms) return out;
     const auto msg = j.find("message");
     if (msg == j.end() || !msg->is_object()) return out;
@@ -475,14 +467,14 @@ std::vector<Snippet> parse_claude_line(std::string_view line, const Filter& filt
     if (content->is_string()) {
         out.push_back({*ts, content->get<std::string>(), {}});
     } else if (content->is_array()) {
-        for (const json& block : *content) {
-            const std::string type = str(block, "type");
+        for (const Json& block : *content) {
+            const std::string type = string_field(block, "type");
             if (type == "text") {
-                out.push_back({*ts, str(block, "text"), {}});
+                out.push_back({*ts, string_field(block, "text"), {}});
             } else if (type == "thinking" && filter.thinking) {
-                out.push_back({*ts, str(block, "thinking"), {}});
+                out.push_back({*ts, string_field(block, "thinking"), {}});
             } else if (type == "tool_use" && filter.tools) {
-                const std::string name = str(block, "name");
+                const std::string name = string_field(block, "name");
                 const auto input = block.find("input");
                 out.push_back({*ts, tool_text(name, input != block.end() ? &*input : nullptr), name});
             }
@@ -493,18 +485,18 @@ std::vector<Snippet> parse_claude_line(std::string_view line, const Filter& filt
 }
 
 std::optional<Snippet> parse_opencode_part(std::string_view part_json, const Filter& filter) {
-    const json j = parse(part_json);
+    const Json j = parse_json_object(part_json);
     if (!j.is_object()) return std::nullopt;
-    const std::string type = str(j, "type");
+    const std::string type = string_field(j, "type");
     Snippet s;
     if (type == "text") {
         if (j.value("synthetic", false)) return std::nullopt;
-        s.text = str(j, "text");
+        s.text = string_field(j, "text");
     } else if (type == "reasoning" && filter.thinking) {
-        s.text = str(j, "text");
+        s.text = string_field(j, "text");
     } else if (type == "tool" && filter.tools) {
-        s.tool = str(j, "tool");
-        const json* input = nullptr;
+        s.tool = string_field(j, "tool");
+        const Json* input = nullptr;
         if (const auto state = j.find("state"); state != j.end() && state->is_object()) {
             if (const auto in = state->find("input"); in != state->end()) input = &*in;
         }
@@ -543,13 +535,13 @@ std::optional<std::vector<Snippet>> read_opencode_db(const fs::path& db, const F
     std::string last_msg;
     bool assistant = false;
     while (api->step(stmt.ptr) == k_sqlite_row) {
-        std::string msg = api->column(stmt.ptr, 0);
+        std::string msg = api->column_text(stmt.ptr, 0);
         if (msg != last_msg) {
-            assistant = str(parse(msg), "role") == "assistant";
+            assistant = string_field(parse_json_object(msg), "role") == "assistant";
             last_msg = std::move(msg);
         }
         if (!assistant) continue;
-        if (std::optional<Snippet> s = parse_opencode_part(api->column(stmt.ptr, 1), filter)) {
+        if (std::optional<Snippet> s = parse_opencode_part(api->column_text(stmt.ptr, 1), filter)) {
             s->time_ms = api->int64(stmt.ptr, 2);
             out.push_back(std::move(*s));
         }
@@ -563,19 +555,19 @@ std::vector<Snippet> read_opencode_storage(const fs::path& storage, const Filter
     for (const fs::path& session : children(storage / "message", true)) {
         for (const fs::path& file : children(session, false)) {
             if (file.extension() != ".json") continue;
-            json msg;
+            Json msg;
             try {
-                msg = parse(os::read_text(file));
+                msg = parse_json_object(os::read_text(file));
             } catch (const std::exception&) {
                 continue;
             }
-            if (str(msg, "role") != "assistant") continue;
+            if (string_field(msg, "role") != "assistant") continue;
             int64_t created = 0;
             if (const auto t = msg.find("time"); t != msg.end() && t->is_object()) {
                 created = t->value("created", int64_t{0});
             }
             if (created < filter.cutoff_ms) continue;
-            std::string id = str(msg, "id");
+            std::string id = string_field(msg, "id");
             if (id.empty()) id = file.stem().string();
             for (const fs::path& part : children(storage / "part" / id, false)) {
                 if (part.extension() != ".json") continue;
@@ -604,7 +596,7 @@ std::vector<Snippet> read_claude(const fs::path& projects, const Filter& filter)
     std::vector<Snippet> out;
     for (const fs::path& project : children(projects, true)) {
         for (const fs::path& file : children(project, false)) {
-            if (file.extension() != ".jsonl" || stale(file, filter)) continue;
+            if (file.extension() != ".jsonl" || is_stale(file, filter)) continue;
             std::ifstream in(file, std::ios::binary);
             std::string line;
             while (std::getline(in, line)) {

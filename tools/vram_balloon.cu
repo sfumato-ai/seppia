@@ -48,37 +48,37 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::size_t free_b = 0;
-    std::size_t total_b = 0;
-    err = cudaMemGetInfo(&free_b, &total_b);
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    err = cudaMemGetInfo(&free_bytes, &total_bytes);
     if (err != cudaSuccess) {
         std::fprintf(stderr, "vram_balloon: cudaMemGetInfo: %s\n", cudaGetErrorString(err));
         return 1;
     }
 
-    constexpr std::size_t k_mib = std::size_t{1} << 20;
-    const std::size_t leave_b = static_cast<std::size_t>(leave_mib) * k_mib;
+    constexpr std::size_t k_mib_bytes = std::size_t{1} << 20;
+    const std::size_t leave_bytes = static_cast<std::size_t>(leave_mib) * k_mib_bytes;
     void* ptr = nullptr;
-    std::size_t alloc_b = 0;
-    if (free_b > leave_b) {
-        alloc_b = ((free_b - leave_b) / k_mib) * k_mib;
-        for (int tries = 0; tries < 8 && alloc_b > 0; ++tries) {
-            err = cudaMalloc(&ptr, alloc_b);
+    std::size_t alloc_bytes = 0;
+    if (free_bytes > leave_bytes) {
+        alloc_bytes = ((free_bytes - leave_bytes) / k_mib_bytes) * k_mib_bytes;
+        for (int tries = 0; tries < 8 && alloc_bytes > 0; ++tries) {
+            err = cudaMalloc(&ptr, alloc_bytes);
             if (err == cudaSuccess) break;
             ptr = nullptr;
-            alloc_b = alloc_b > 16 * k_mib ? alloc_b - 16 * k_mib : 0;
+            alloc_bytes = alloc_bytes > 16 * k_mib_bytes ? alloc_bytes - 16 * k_mib_bytes : 0;
         }
-        if (alloc_b > 0 && ptr == nullptr) {
+        if (alloc_bytes > 0 && ptr == nullptr) {
             std::fprintf(stderr, "vram_balloon: cudaMalloc failed: %s\n", cudaGetErrorString(err));
             return 1;
         }
     }
 
-    std::size_t after_free = 0;
-    std::size_t after_total = 0;
-    (void)cudaMemGetInfo(&after_free, &after_total);
-    std::printf("READY free=%zu MiB allocated=%zu MiB total=%zu MiB\n", after_free / k_mib,
-                alloc_b / k_mib, after_total / k_mib);
+    std::size_t after_free_bytes = 0;
+    std::size_t after_total_bytes = 0;
+    (void)cudaMemGetInfo(&after_free_bytes, &after_total_bytes);
+    std::printf("READY free=%zu MiB allocated=%zu MiB total=%zu MiB\n", after_free_bytes / k_mib_bytes,
+                alloc_bytes / k_mib_bytes, after_total_bytes / k_mib_bytes);
     std::fflush(stdout);
 
     const struct timespec tick{0, 100L * 1000L * 1000L};

@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(k_nt, lb_min_blocks<M, Codec>()) lb_decode_ker
     pdl_wait_fenced(p.zero_opaque);
     stage_decode_inputs<M, true>(p, k_proj_cols_full, g, tid, owner, f32(L::k_q), f32(L::k_rel),
                                  f32(L::k_sink), f32(L::k_st), f32(L::k_x), f32(L::k_dyn));
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    cp_async_wait_all();
     __syncthreads();
 
     const int stride = active_cs * k_nw;

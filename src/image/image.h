@@ -15,31 +15,35 @@ inline constexpr int k_tile_px = 40;
 inline constexpr int k_max_tokens = 10609;
 
 struct Limits {
-  int max_tokens = 4096;
-  int max_side_px = 16384;
-  std::int64_t max_pixels = std::int64_t(1) << 26;
-  int tile_px = k_tile_px;
+    int max_tokens = 4096;
+    int max_side_px = 16384;
+    std::int64_t max_pixels = std::int64_t(1) << 26;
+    int tile_px = k_tile_px;
 };
 
 struct Error : std::runtime_error {
-  using std::runtime_error::runtime_error;
+    using std::runtime_error::runtime_error;
 };
 
 struct Image {
-  int width_px = 0;
-  int height_px = 0;
-  int source_width_px = 0;
-  int source_height_px = 0;
-  int tile_px = k_tile_px;
-  std::vector<std::uint8_t> rgb;
-  std::uint64_t hash = 0;
+    int width_px = 0;
+    int height_px = 0;
+    int source_width_px = 0;
+    int source_height_px = 0;
+    int tile_px = k_tile_px;
+    std::vector<std::uint8_t> rgb;
+    std::uint64_t hash = 0;
 
-  [[nodiscard]] int rows() const noexcept { return (height_px + tile_px - 1) / tile_px; }
-  [[nodiscard]] int cols() const noexcept { return (width_px + tile_px - 1) / tile_px; }
-  [[nodiscard]] int tokens() const noexcept { return rows() * cols(); }
+    [[nodiscard]] int rows() const noexcept { return (height_px + tile_px - 1) / tile_px; }
+    [[nodiscard]] int cols() const noexcept { return (width_px + tile_px - 1) / tile_px; }
+    [[nodiscard]] int tokens() const noexcept { return rows() * cols(); }
 };
 
-[[nodiscard]] int tokens(int height_px, int width_px, int tile_px = k_tile_px) noexcept;
+[[nodiscard]] inline int tokens(int height_px, int width_px, int tile_px = k_tile_px) noexcept {
+    if (height_px <= 0 || width_px <= 0) return 0;
+    const int step = tile_px > 0 ? tile_px : k_tile_px;
+    return ((height_px + step - 1) / step) * ((width_px + step - 1) / step);
+}
 
 [[nodiscard]] std::pair<int, int> fit(int height_px, int width_px, int max_tokens,
                                       int tile_px = k_tile_px);

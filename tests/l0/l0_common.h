@@ -8,6 +8,8 @@
 #include "seppia/gpu.h"
 #include "test_support.h"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -178,6 +180,85 @@ struct LockGen {
         return v;
     }
 };
+
+inline double sigmoid_f64(double x) noexcept { return 1.0 / (1.0 + std::exp(-x)); }
+inline double silu_f64(double x) noexcept { return x / (1.0 + std::exp(-x)); }
+
+template <class T>
+inline T softcap(T x, T c) noexcept {
+    return std::tanh(x / c) * c;
+}
+
+inline double to_f64(float v) noexcept { return static_cast<double>(v); }
+inline double to_f64(double v) noexcept { return v; }
+inline double to_f64(__nv_bfloat16 v) noexcept { return static_cast<double>(__bfloat162float(v)); }
+inline double to_f64(__half v) noexcept { return static_cast<double>(__half2float(v)); }
+
+inline std::vector<double> to_f64(std::span<const float> v) {
+    std::vector<double> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = static_cast<double>(v[i]);
+    return out;
+}
+
+template <class T>
+inline double max_abs(const std::vector<T>& got, const std::vector<double>& ref) {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
+    double worst = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        worst = std::max(worst, std::fabs(to_f64(got[i]) - ref[i]));
+    }
+    return worst;
+}
+
+template <class T>
+inline double rel_l2(const std::vector<T>& got, const std::vector<double>& ref) {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
+    double num = 0.0;
+    double den = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double d = to_f64(got[i]) - ref[i];
+        num += d * d;
+        den += ref[i] * ref[i];
+    }
+    return std::sqrt(num / std::max(den, 1e-30));
+}
+
+template <class T>
+inline double cosine(const std::vector<T>& got, const std::vector<double>& ref) {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
+    double dot = 0.0;
+    double ng = 0.0;
+    double nr = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double g = to_f64(got[i]);
+        const double r = ref[i];
+        dot += g * r;
+        ng += g * g;
+        nr += r * r;
+    }
+    return dot / std::sqrt(std::max(ng * nr, 1e-30));
+}
+
+inline double cosine_bf16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    SEPPIA_TEST_EQ(a.size(), b.size());
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double va = bf16_to_f32(a[i]);
+        const double vb = bf16_to_f32(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    return dot / std::sqrt(std::max(na * nb, 1e-30));
+}
+
+inline double rms(const std::vector<double>& v) noexcept {
+    double ss = 0.0;
+    for (double x : v) ss += x * x;
+    return std::sqrt(ss / static_cast<double>(std::max<std::size_t>(1, v.size())));
+}
 
 inline float round_bf16_f32(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
 inline double rbf(double x) noexcept { return static_cast<double>(round_bf16_f32(static_cast<float>(x))); }

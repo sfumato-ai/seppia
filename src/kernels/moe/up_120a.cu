@@ -44,30 +44,14 @@ void launch_up_120a(const uint16_t* x_bf16, int m, const int32_t* idx,
 void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
              uint16_t* out_bf16, dim3 grid, bool split, bool loop, bool evict_first,
              bool enable_pdl, const Shape& shape, Stream stream) {
-    switch (shape.tile_spec()) {
-        case TileSpec::h2304_i1152_e128:
-            if (shape.softcap_act) {
-                launch_up_120a<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, grid, split,
-                                                      loop, evict_first, enable_pdl, stream);
-            } else {
-                launch_up_120a<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, grid,
-                                                       split, loop, evict_first, enable_pdl,
-                                                       stream);
-            }
-            return;
-        case TileSpec::h2048_i512_e256:
-            if (shape.softcap_act) {
-                launch_up_120a<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, grid, split,
-                                                     loop, evict_first, enable_pdl, stream);
-            } else {
-                launch_up_120a<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, grid, split,
-                                                      loop, evict_first, enable_pdl, stream);
-            }
-            return;
-        case TileSpec::unsupported:
-            SEPPIA_CHECK(false, "moe::up_120a: unsupported MoE shape");
-            return;
-    }
+    dispatch_tile_spec(shape, "moe::up_120a: unsupported MoE shape", [&](auto dims) {
+        using D = decltype(dims);
+        dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+            launch_up_120a<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
+                x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first, enable_pdl,
+                stream);
+        });
+    });
 }
 
 }  // namespace seppia::kernels::moe::detail

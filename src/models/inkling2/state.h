@@ -169,7 +169,7 @@ struct State {
 };
 
 struct ScratchArena {
-    static constexpr std::size_t k_align = 256;
+    static constexpr std::size_t k_align_bytes = 256;
 
     cuda::Arena arena;
     cuda::PinnedHost token_stage_host;

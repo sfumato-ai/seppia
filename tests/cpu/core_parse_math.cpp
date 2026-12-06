@@ -4,7 +4,6 @@
 #include "core/host/math.h"
 #include "core/host/os.h"
 #include "core/host/parse.h"
-#include "core/host/tensor.h"
 #include "seppia/kv.h"
 #include "test_support.h"
 
@@ -144,26 +143,9 @@ void test_os_and_env() {
     mf.advise_dontneed();
 }
 
-void test_check_tensor_log() {
+void test_check_and_log() {
     SEPPIA_CHECK(1 + 1 == 2, "basic arithmetic");
     SEPPIA_TEST_THROWS(SEPPIA_CHECK(false, "expected failure"), std::runtime_error);
-
-    Tensor empty{};
-    SEPPIA_TEST_EQ(empty.numel(), std::size_t{0});
-    SEPPIA_TEST_EQ(empty.bytes(), std::size_t{0});
-
-    float buf[12]{};
-    Tensor t(buf, weights::Storage::f32, {4, 3});
-    SEPPIA_TEST_EQ(t.ndim, 2);
-    SEPPIA_TEST_EQ(t.numel(), std::size_t{12});
-    SEPPIA_TEST_EQ(t.bytes(), std::size_t{48});
-    SEPPIA_TEST_EQ(t.ptr<float>(), buf);
-
-    Tensor q(nullptr, weights::Storage::nvfp4_ggml, {64, 4});
-    SEPPIA_TEST_EQ(q.bytes(), std::size_t{4 * 36});
-
-    Tensor bad_q(nullptr, weights::Storage::q4_k, {128, 2});
-    SEPPIA_TEST_THROWS(bad_q.bytes(), std::runtime_error);
 
     log::init(log::Level::warn);
     log::emit("test", "suite=core_parse_math ok=1");
@@ -177,6 +159,6 @@ int main() {
         test_convert();
         test_parse();
         test_os_and_env();
-        test_check_tensor_log();
+        test_check_and_log();
     });
 }

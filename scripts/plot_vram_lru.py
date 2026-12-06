@@ -2,33 +2,26 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
-import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 
-C_LRU = "#1f77b4"
-C_PLAIN = "#5fa2ce"
-C_STATIC = "#8c8c8c"
-C_ACCENT = "#0b4f8a"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _plot_style import (
+    C_ACCENT,
+    C_GRAY as C_STATIC,
+    C_PRIMARY as C_LRU,
+    C_SECONDARY as C_PLAIN,
+    apply_paper_style,
+    save_figure,
+    style_axes,
+)
 
 
 def render_chart(out_path: Path, dpi: int) -> None:
-    mpl.rcParams.update(mpl.rcParamsDefault)
-    plt.rcParams.update({
-        "figure.facecolor": "#ffffff",
-        "axes.facecolor": "#ffffff",
-        "savefig.facecolor": "#ffffff",
-        "font.family": "sans-serif",
-        "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
-        "font.size": 9.5,
-        "axes.edgecolor": "#444444",
-        "axes.linewidth": 0.8,
-        "xtick.color": "#222222",
-        "ytick.color": "#222222",
-        "text.color": "#111111",
-    })
+    apply_paper_style()
 
     fig, (ax1, ax2) = plt.subplots(
         1, 2,
@@ -116,9 +109,7 @@ def render_chart(out_path: Path, dpi: int) -> None:
         "A. Decode Speed vs. GPU VRAM Budget (128K Context)",
         fontsize=10.8, fontweight="bold", pad=11, loc="left",
     )
-    ax1.grid(axis="y", color="#e5e5e5", linewidth=0.7, zorder=0)
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
+    style_axes(ax1)
     ax1.legend(loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#dddddd", fontsize=8.2)
 
     labels = [
@@ -171,9 +162,7 @@ def render_chart(out_path: Path, dpi: int) -> None:
         "B. Speedup Across Decode Modes & 32K Prompt Depth (128K Context)",
         fontsize=10.8, fontweight="bold", pad=11, loc="left",
     )
-    ax2.grid(axis="y", color="#e5e5e5", linewidth=0.7, zorder=0)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
+    style_axes(ax2)
     ax2.legend(loc="upper left", frameon=True, facecolor="#ffffff", edgecolor="#dddddd", fontsize=8.2)
 
     fig.suptitle(
@@ -188,9 +177,7 @@ def render_chart(out_path: Path, dpi: int) -> None:
     )
 
     fig.subplots_adjust(left=0.055, right=0.985, top=0.86, bottom=0.145)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=dpi)
-    plt.close(fig)
+    save_figure(fig, out_path, dpi)
 
 
 def main() -> None:

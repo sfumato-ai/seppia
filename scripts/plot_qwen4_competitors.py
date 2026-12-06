@@ -5,8 +5,13 @@ import argparse
 import json
 from pathlib import Path
 
+import sys
+
 import matplotlib.pyplot as plt
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _plot_style import annotate_bars, save_figure, style_axes
 
 
 def short_val(run: dict, key: str) -> float:
@@ -28,23 +33,6 @@ def short_val(run: dict, key: str) -> float:
 def prefill_val(run: dict, win: str) -> float:
     v = run.get("long", {}).get(win)
     return float(v.get("prefill_tok_s") or 0.0) if isinstance(v, dict) else 0.0
-
-
-def annotate_bars(ax, bars, fmt: str = "{:.0f}", fontsize: float = 7.5, y_pad: float = 0.012) -> None:
-    ymax = ax.get_ylim()[1]
-    for b in bars:
-        h = b.get_height()
-        if h <= 0:
-            continue
-        ax.text(
-            b.get_x() + b.get_width() * 0.5,
-            h + ymax * y_pad,
-            fmt.format(h),
-            ha="center",
-            va="bottom",
-            fontsize=fontsize,
-            rotation=90 if len(bars) >= 5 else 0,
-        )
 
 
 def plot_gpu_two_panel(
@@ -88,8 +76,7 @@ def plot_gpu_two_panel(
     ax1.set_xticklabels([lbl for _, lbl in dec_keys], fontsize=9)
     ax1.set_ylabel("Decode Throughput (tok/s, higher is better)", fontsize=10)
     ax1.set_title("A. Decode Speed Across Tasks & 224K Context Depth", fontsize=11, fontweight="bold")
-    ax1.grid(axis="y", alpha=0.35)
-    ax1.set_axisbelow(True)
+    style_axes(ax1, grid_color=None, grid_alpha=0.35, hide_top_right=False)
     ax1.legend(loc="upper left", fontsize=8.0, frameon=True)
 
     wins = ["4K", "8K", "16K", "32K", "224K"]
@@ -114,16 +101,13 @@ def plot_gpu_two_panel(
     ax2.set_xlabel("Cold Prompt Length (0% Prefix Cache Reuse)", fontsize=9.5)
     ax2.set_ylabel("Cold Prefill Throughput (tok/s, higher is better)", fontsize=10)
     ax2.set_title("B. Cold Prefill Speed vs. Context Length (8-bit KV Parity)", fontsize=11, fontweight="bold")
-    ax2.grid(axis="y", alpha=0.35)
-    ax2.set_axisbelow(True)
+    style_axes(ax2, grid_color=None, grid_alpha=0.35, hide_top_right=False)
     ax2.legend(loc="upper right", fontsize=8.0, frameon=True)
 
     fig.suptitle(gpu_title, fontsize=13, fontweight="bold", y=0.97)
     fig.text(0.5, 0.015, footer, ha="center", va="bottom", fontsize=8.3)
     fig.subplots_adjust(left=0.055, right=0.985, top=0.86, bottom=0.14)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=dpi)
-    plt.close(fig)
+    save_figure(fig, out_path, dpi)
 
 
 def plot_drafter_tiers_3090(runs3090: dict, out_path: Path, dpi: int) -> None:
@@ -176,8 +160,7 @@ def plot_drafter_tiers_3090(runs3090: dict, out_path: Path, dpi: int) -> None:
         ax.set_xticklabels(tiers, fontsize=9.5)
         ax.set_ylabel("Decode Throughput (tok/s, higher is better)", fontsize=10)
         ax.set_title(title, fontsize=11, fontweight="bold")
-        ax.grid(axis="y", alpha=0.35)
-        ax.set_axisbelow(True)
+        style_axes(ax, grid_color=None, grid_alpha=0.35, hide_top_right=False)
         ax.legend(loc="upper left", fontsize=8.2, frameon=True)
 
     fig.suptitle(
@@ -197,9 +180,7 @@ def plot_drafter_tiers_3090(runs3090: dict, out_path: Path, dpi: int) -> None:
         fontsize=8.2,
     )
     fig.subplots_adjust(left=0.06, right=0.985, top=0.86, bottom=0.165)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=dpi)
-    plt.close(fig)
+    save_figure(fig, out_path, dpi)
 
 
 def main() -> None:

@@ -199,7 +199,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const Stream s = stream_.get();
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
-    const head::SamplingParams sp = make_sampling_params(sampling);
+    const head::SamplingParams sp = to_sampling_params(sampling);
     head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
     auto next_draft_seed = [&]() noexcept {
         return math::splitmix64(rng.seed ^ math::splitmix64(rng.counter++));

@@ -29,37 +29,10 @@
 namespace seppia::bench {
 namespace {
 
-std::vector<std::string_view> split_csv(std::string_view sv) {
-    std::vector<std::string_view> out;
-    std::size_t pos = 0;
-    while (pos <= sv.size()) {
-        const std::size_t comma = sv.find(',', pos);
-        const std::string_view part =
-            parse::trim_ascii(comma == std::string_view::npos ? sv.substr(pos) : sv.substr(pos, comma - pos));
-        if (!part.empty()) out.push_back(part);
-        if (comma == std::string_view::npos) break;
-        pos = comma + 1;
-    }
-    return out;
-}
-
-std::string to_upper(std::string_view sv) {
-    std::string out(sv);
-    for (char& ch : out) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    return out;
-}
-
 int parse_positive_int(std::string_view sv, std::string_view ctx) {
     const int v = parse::number<int>(ctx, sv, sv);
     if (v <= 0) parse::fail(ctx, sv, "must be a positive integer");
     return v;
-}
-
-double median_of(std::vector<double> xs) {
-    if (xs.empty()) return 0.0;
-    std::sort(xs.begin(), xs.end());
-    const std::size_t n = xs.size();
-    return (n % 2 == 1) ? xs[n / 2] : 0.5 * (xs[n / 2 - 1] + xs[n / 2]);
 }
 
 double percentile_90(std::vector<double> xs) {
@@ -205,12 +178,9 @@ struct PromptRun {
     std::string text;
 };
 
-PromptRun run_messages(Engine& engine, const text::ChatFormat& fmt,
-                       const nlohmann::ordered_json& messages, int max_tokens,
+PromptRun run_rendered(Engine& engine, const text::ChatFormat& fmt,
+                       const text::RenderedPrompt& rendered, int max_tokens,
                        const RunConfig& cfg, uint64_t seed) {
-    text::ChatOptions chat_opts;
-    if (!cfg.effort.empty()) chat_opts.reasoning_effort = cfg.effort;
-    const text::RenderedPrompt rendered = fmt.render(messages, nlohmann::ordered_json(), chat_opts);
     const int cap = cfg.max_tokens_override > 0 ? cfg.max_tokens_override : max_tokens;
 
     Sampling sampling;
@@ -234,30 +204,41 @@ PromptRun run_messages(Engine& engine, const text::ChatFormat& fmt,
     return PromptRun{st, std::move(text)};
 }
 
-std::vector<ShortPrompt> read_short_file(const std::filesystem::path& path) {
+PromptRun run_messages(Engine& engine, const text::ChatFormat& fmt,
+                       const nlohmann::ordered_json& messages, int max_tokens,
+                       const RunConfig& cfg, uint64_t seed) {
+    text::ChatOptions chat_opts;
+    if (!cfg.effort.empty()) chat_opts.reasoning_effort = cfg.effort;
+    const text::RenderedPrompt rendered = fmt.render(messages, nlohmann::ordered_json(), chat_opts);
+    return run_rendered(engine, fmt, rendered, max_tokens, cfg, seed);
+}
+
+template <class JsonT = nlohmann::json, class Fn>
+void read_jsonl(const std::filesystem::path& path, Fn&& on_row) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open benchmark file: " + path.string());
-    std::vector<ShortPrompt> out;
     for (std::string line; std::getline(in, line);) {
         if (parse::trim_ascii(line).empty()) continue;
-        const auto j = nlohmann::json::parse(line);
+        on_row(JsonT::parse(line));
+    }
+}
+
+std::vector<ShortPrompt> read_short_file(const std::filesystem::path& path) {
+    std::vector<ShortPrompt> out;
+    read_jsonl(path, [&](const nlohmann::json& j) {
         ShortPrompt item;
         item.id = j.value("id", std::string{});
         item.category = j.at("category").get<std::string>();
         item.prompt = j.at("prompt").get<std::string>();
         item.max_tokens = j.value("max_tokens", 256);
         out.push_back(std::move(item));
-    }
+    });
     return out;
 }
 
 std::vector<AgentSession> read_agent_file(const std::filesystem::path& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open benchmark file: " + path.string());
     std::vector<AgentSession> out;
-    for (std::string line; std::getline(in, line);) {
-        if (parse::trim_ascii(line).empty()) continue;
-        const auto j = nlohmann::json::parse(line);
+    read_jsonl(path, [&](const nlohmann::json& j) {
         AgentSession sess;
         sess.id = j.value("id", std::string{});
         sess.max_tokens = j.value("max_tokens", 256);
@@ -268,17 +249,13 @@ std::vector<AgentSession> read_agent_file(const std::filesystem::path& path) {
             });
         }
         out.push_back(std::move(sess));
-    }
+    });
     return out;
 }
 
 std::vector<LongItem> read_long_file(const std::filesystem::path& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open benchmark file: " + path.string());
     std::vector<LongItem> out;
-    for (std::string line; std::getline(in, line);) {
-        if (parse::trim_ascii(line).empty()) continue;
-        const auto j = nlohmann::ordered_json::parse(line);
+    read_jsonl<nlohmann::ordered_json>(path, [&](const nlohmann::ordered_json& j) {
         LongItem item;
         item.id = j.value("id", std::string{});
         item.domain = j.value("domain", std::string{});
@@ -292,8 +269,15 @@ std::vector<LongItem> read_long_file(const std::filesystem::path& path) {
         std::sort(item.choices.begin(), item.choices.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         out.push_back(std::move(item));
-    }
+    });
     return out;
+}
+
+std::string format_tpv(long spec_rounds, double avg_tokens_per_verify) {
+    if (spec_rounds <= 0) return "-";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f", avg_tokens_per_verify);
+    return buf;
 }
 
 double calibrate_tok_per_char(const text::ChatFormat& fmt, const LongItem& item, std::string_view effort) {
@@ -378,7 +362,9 @@ SuiteMask parse_suite(std::string_view spec) {
         return SuiteMask{true, false, false, false, false};
     }
     SuiteMask mask{};
-    for (const std::string_view part : split_csv(lower)) {
+    for (const std::string_view raw_part : parse::split(lower, ',')) {
+        const std::string_view part = parse::trim_ascii(raw_part);
+        if (part.empty()) continue;
         if (part == "short") mask.run_short = true;
         else if (part == "code") mask.run_code = true;
         else if (part == "agent") mask.run_agent = true;
@@ -404,8 +390,10 @@ std::vector<WindowSpec> parse_lengths(std::string_view spec) {
         }
         return out;
     }
-    for (const std::string_view part : split_csv(spec)) {
-        const std::string up = to_upper(part);
+    for (const std::string_view raw_part : parse::split(spec, ',')) {
+        const std::string_view part = parse::trim_ascii(raw_part);
+        if (part.empty()) continue;
+        const std::string up = parse::ascii_upper(part);
         bool matched = false;
         for (const auto& [lbl, tok] : k_default_windows) {
             if (up == lbl) {
@@ -511,7 +499,7 @@ ShortResult run_short(Engine& engine, const text::ChatFormat& fmt,
         cs.prompt_count = static_cast<int>(items.size());
         cs.decode_tok_s = weighted_decode_tok_s(dec_tokens, dec_s);
         cs.avg_tokens_per_verify = avg_tpv(accepted, rounds);
-        cs.ttft_median_ms = median_of(ttfts_ms);
+        cs.ttft_median_ms = median(ttfts_ms);
         cs.ttft_p90_ms = percentile_90(ttfts_ms);
         cs.spec_rounds = rounds;
         cs.spec_accepted_tokens = accepted;
@@ -532,7 +520,7 @@ ShortResult run_short(Engine& engine, const text::ChatFormat& fmt,
 
     res.decode_tok_s = weighted_decode_tok_s(all_dec_tokens, all_dec_s);
     res.avg_tokens_per_verify = avg_tpv(res.spec_accepted_tokens, res.spec_rounds);
-    res.ttft_median_ms = median_of(all_ttfts_ms);
+    res.ttft_median_ms = median(all_ttfts_ms);
     res.ttft_p90_ms = percentile_90(all_ttfts_ms);
     return res;
 }
@@ -583,8 +571,8 @@ AgentResult run_agent(Engine& engine, const text::ChatFormat& fmt,
     res.followup_count = static_cast<int>(followup_ttfts_ms.size());
     res.decode_tok_s = weighted_decode_tok_s(dec_tokens, dec_s);
     res.avg_tokens_per_verify = avg_tpv(res.spec_accepted_tokens, res.spec_rounds);
-    res.first_ttft_median_ms = median_of(first_ttfts_ms);
-    res.followup_ttft_median_ms = median_of(followup_ttfts_ms);
+    res.first_ttft_median_ms = median(first_ttfts_ms);
+    res.followup_ttft_median_ms = median(followup_ttfts_ms);
     res.followup_reused_ratio = followup_prompt_tokens > 0
                                     ? static_cast<double>(followup_reused_tokens) / static_cast<double>(followup_prompt_tokens)
                                     : 0.0;
@@ -649,7 +637,7 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
 
                 text::ChatOptions chat_opts;
                 if (!cfg.effort.empty()) chat_opts.reasoning_effort = cfg.effort;
-                const auto rendered_a = fmt.render(msgs_a, nlohmann::ordered_json(), chat_opts);
+                text::RenderedPrompt rendered_a = fmt.render(msgs_a, nlohmann::ordered_json(), chat_opts);
                 if (max_ctx > 0 && static_cast<int>(rendered_a.ids.size()) + 2 > max_ctx) {
                     const int scaled = static_cast<int>(
                         static_cast<double>(budget_chars) * static_cast<double>(std::max(1, max_ctx - 512)) /
@@ -657,9 +645,10 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
                     budget_chars = std::max(1, scaled);
                     content = tag + long_prompt(item, budget_chars);
                     msgs_a = nlohmann::ordered_json::array({{{"role", "user"}, {"content", content}}});
+                    rendered_a = fmt.render(msgs_a, nlohmann::ordered_json(), chat_opts);
                 }
 
-                const PromptRun ra = run_messages(engine, fmt, msgs_a, item.max_tokens, cfg, static_cast<uint64_t>(r));
+                const PromptRun ra = run_rendered(engine, fmt, rendered_a, item.max_tokens, cfg, static_cast<uint64_t>(r));
                 if (r == 0) {
                     ws.prompt_tokens = ra.stats.prompt_tokens;
                     ws.answer = parse_answer(ra.text);
@@ -681,7 +670,7 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
                 const auto rendered_b = fmt.render(msgs_b, nlohmann::ordered_json(), chat_opts);
                 if (max_ctx <= 0 || static_cast<int>(rendered_b.ids.size()) + 2 <= max_ctx) {
                     const PromptRun rb =
-                        run_messages(engine, fmt, msgs_b, item.max_tokens, cfg, static_cast<uint64_t>(r + 100));
+                        run_rendered(engine, fmt, rendered_b, item.max_tokens, cfg, static_cast<uint64_t>(r + 100));
                     if (rb.stats.decode_s > 0.0 && rb.stats.generated_tokens > 1) {
                         decodes.push_back(static_cast<double>(rb.stats.generated_tokens - 1) / rb.stats.decode_s);
                     }
@@ -719,6 +708,20 @@ LongResult run_long(Engine& engine, const text::ChatFormat& fmt, const LongItem&
     return res;
 }
 
+double median(std::vector<double> values) {
+    if (values.empty()) return 0.0;
+    std::sort(values.begin(), values.end());
+    const std::size_t n = values.size();
+    return (n % 2 == 1) ? values[n / 2] : 0.5 * (values[n / 2 - 1] + values[n / 2]);
+}
+
+void write_json(const std::filesystem::path& path, const nlohmann::ordered_json& doc) {
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("cannot write " + path.string());
+    out << doc.dump(2) << "\n";
+}
+
 void print_report(const SuiteReport& report) {
     std::printf("\nllm-serving-bench %.*s  model=%s  gpu=%s  ctx=%d\n",
                 static_cast<int>(k_suite_version.size()), k_suite_version.data(),
@@ -729,22 +732,14 @@ void print_report(const SuiteReport& report) {
         std::printf("\n| set | prompts | decode tok/s | tok/verify | TTFT ms (med / p90) |\n"
                     "|---|---:|---:|---:|---:|\n");
         for (const ShortCategoryStats& c : sr.categories) {
-            if (c.spec_rounds > 0) {
-                std::printf("| %s | %d | %.1f | %.2f | %.1f / %.1f |\n", c.category.c_str(),
-                            c.prompt_count, c.decode_tok_s, c.avg_tokens_per_verify,
-                            c.ttft_median_ms, c.ttft_p90_ms);
-            } else {
-                std::printf("| %s | %d | %.1f | - | %.1f / %.1f |\n", c.category.c_str(),
-                            c.prompt_count, c.decode_tok_s, c.ttft_median_ms, c.ttft_p90_ms);
-            }
+            const std::string tpv = format_tpv(c.spec_rounds, c.avg_tokens_per_verify);
+            std::printf("| %s | %d | %.1f | %s | %.1f / %.1f |\n", c.category.c_str(),
+                        c.prompt_count, c.decode_tok_s, tpv.c_str(),
+                        c.ttft_median_ms, c.ttft_p90_ms);
         }
-        if (sr.spec_rounds > 0) {
-            std::printf("| all short+code | %d | %.1f | %.2f | %.1f / %.1f |\n", sr.total_prompts,
-                        sr.decode_tok_s, sr.avg_tokens_per_verify, sr.ttft_median_ms, sr.ttft_p90_ms);
-        } else {
-            std::printf("| all short+code | %d | %.1f | - | %.1f / %.1f |\n", sr.total_prompts,
-                        sr.decode_tok_s, sr.ttft_median_ms, sr.ttft_p90_ms);
-        }
+        const std::string sr_tpv = format_tpv(sr.spec_rounds, sr.avg_tokens_per_verify);
+        std::printf("| all short+code | %d | %.1f | %s | %.1f / %.1f |\n", sr.total_prompts,
+                    sr.decode_tok_s, sr_tpv.c_str(), sr.ttft_median_ms, sr.ttft_p90_ms);
     }
 
     if (report.agent_result) {
@@ -752,14 +747,10 @@ void print_report(const SuiteReport& report) {
         std::printf("\n| agent (%d sessions, %d turns) | decode tok/s | tok/verify | follow-up TTFT ms (med) | prefix reuse |\n"
                     "|---|---:|---:|---:|---:|\n",
                     ar.session_count, ar.turn_count);
-        if (ar.spec_rounds > 0) {
-            std::printf("| agent | %.1f | %.2f | %.1f | %.1f%% |\n", ar.decode_tok_s,
-                        ar.avg_tokens_per_verify, ar.followup_ttft_median_ms,
-                        ar.followup_reused_ratio * 100.0);
-        } else {
-            std::printf("| agent | %.1f | - | %.1f | %.1f%% |\n", ar.decode_tok_s,
-                        ar.followup_ttft_median_ms, ar.followup_reused_ratio * 100.0);
-        }
+        const std::string ar_tpv = format_tpv(ar.spec_rounds, ar.avg_tokens_per_verify);
+        std::printf("| agent | %.1f | %s | %.1f | %.1f%% |\n", ar.decode_tok_s,
+                    ar_tpv.c_str(), ar.followup_ttft_median_ms,
+                    ar.followup_reused_ratio * 100.0);
     }
 
     if (report.long_result) {

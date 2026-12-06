@@ -66,18 +66,6 @@ void recurrent_step(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
 
 void recurrent_step_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
                            const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
-                           const float* g, const float* beta, const float* state_in,
-                           float* state_out, float* out, int tokens, cudaStream_t stream,
-                           __half* state_snapshots, int commit_tokens = -1, int snap_tokens = -1);
-
-void recurrent_step_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
-                           const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
-                           const float* g, const float* beta, const float* state_in,
-                           float* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream,
-                           __half* state_snapshots, int commit_tokens = -1, int snap_tokens = -1);
-
-void recurrent_step_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
-                           const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                            const float* g, const float* beta, const __half* state_in,
                            __half* state_out, float* out, int tokens, cudaStream_t stream,
                            __half* state_snapshots, int commit_tokens = -1, int snap_tokens = -1);

@@ -22,14 +22,6 @@ constexpr int k_row_t = k_h / 4;
 constexpr int k_row_t8 = k_h / 8;
 constexpr int k_row_w8 = k_row_t8 / 32;
 
-__device__ __forceinline__ float dot4_r(float4 a, float4 b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-}
-
-__device__ __forceinline__ void store_bf16x4_u16(uint16_t* p, float a, float b, float c, float d) {
-    *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(a, b), pack_bf16x2(c, d));
-}
-
 __device__ __forceinline__ float4 ld_f4_stream_first(const void* ptr, uint64_t pol) {
     const uint4 u = l2::ld_stream<l2::Evict::first>(ptr, pol);
     return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z),
@@ -82,8 +74,6 @@ __global__ void __launch_bounds__(256) rms_norm_kernel(const float* __restrict__
     __shared__ float warp_ss[8];
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
     const float* xr = x + static_cast<std::size_t>(row) * cols;
 
     float ss = 0.0f;
@@ -91,16 +81,7 @@ __global__ void __launch_bounds__(256) rms_norm_kernel(const float* __restrict__
         const float v = xr[c];
         ss = fmaf(v, v, ss);
     }
-    ss = warp_reduce_sum(ss);
-    if (lane == 0) warp_ss[warp] = ss;
-    __syncthreads();
-    if (warp == 0) {
-        float tot = lane < 8 ? warp_ss[lane] : 0.0f;
-        tot = warp_reduce_sum(tot);
-        if (lane == 0) warp_ss[0] = rsqrtf(tot / static_cast<float>(cols) + k_eps);
-    }
-    __syncthreads();
-    const float rinv = warp_ss[0];
+    const float rinv = rsqrtf(block_reduce_sum_256(ss, warp_ss) / static_cast<float>(cols) + k_eps);
     uint16_t* ob = out_bf16 ? (out_bf16 + static_cast<std::size_t>(row) * cols) : nullptr;
     float* of = out_f32 ? (out_f32 + static_cast<std::size_t>(row) * cols) : nullptr;
     for (int c = tid; c < cols; c += 256) {
@@ -157,7 +138,7 @@ __device__ __forceinline__ uint4 norm_pack_row8(const float* row_ptr, int c4_0, 
     const auto* fp = reinterpret_cast<const float4*>(row_ptr);
     const float4 v0 = ld_f4_stream_first(fp + c4_0, pol);
     const float4 v1 = ld_f4_stream_first(fp + c4_1, pol);
-    const float s = warp_reduce_sum(dot4_r(v0, v0) + dot4_r(v1, v1));
+    const float s = warp_reduce_sum(dot4(v0, v0) + dot4(v1, v1));
     if (lane == 0) red[warp] = s;
     __syncthreads();
     float tot = 0.0f;
@@ -300,7 +281,7 @@ __global__ void __launch_bounds__(k_row_t) tap_kernel(const float* __restrict__ 
     const int t = static_cast<int>(blockIdx.x);
     const int c = static_cast<int>(threadIdx.x) * 4;
     const float4 v = *reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t) * k_h + c);
-    store_bf16x4_u16(out + static_cast<std::size_t>(t) * stride + c, v.x, v.y, v.z, v.w);
+    store_bf16x4(out + static_cast<std::size_t>(t) * stride + c, v.x, v.y, v.z, v.w);
 }
 
 template <weights::DenseFormat Fmt>
@@ -344,14 +325,6 @@ constexpr int k_wproj_k_col = 6552;
 constexpr int k_wproj_v_col = 7576;
 constexpr int k_wproj_k_dyn_col = 8600;
 constexpr int k_wproj_v_dyn_col = 8632;
-
-__device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, float d, float inv_s) {
-    auto cvt = [&](float v) -> uint32_t {
-        const int q = min(127, max(-127, __float2int_rn(v * inv_s)));
-        return static_cast<uint32_t>(q) & 0xFFu;
-    };
-    return cvt(a) | (cvt(b) << 8) | (cvt(c) << 16) | (cvt(d) << 24);
-}
 
 template <bool IsFp8>
 __device__ __forceinline__ uint4 pack_act_8bit_u4(const float (&f0)[8], const float (&f1)[8],

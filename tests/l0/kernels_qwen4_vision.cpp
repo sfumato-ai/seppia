@@ -26,23 +26,9 @@ void patch_position(int p, int cols, int& row, int& col) noexcept {
     col = (tile % cols) * 2 + in % 2;
 }
 
-double cosine_bf16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) noexcept {
-    double dot = 0.0;
-    double n1 = 0.0;
-    double n2 = 0.0;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        const double va = bf16_to_f32(a[i]);
-        const double vb = bf16_to_f32(b[i]);
-        dot += va * vb;
-        n1 += va * va;
-        n2 += vb * vb;
-    }
-    return dot / (std::sqrt(n1) * std::sqrt(n2));
-}
-
 bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
-    const int rows = (height + vk::k_tile - 1) / vk::k_tile;
-    const int cols = (width + vk::k_tile - 1) / vk::k_tile;
+    const int rows = (height + vk::k_tile_px - 1) / vk::k_tile_px;
+    const int cols = (width + vk::k_tile_px - 1) / vk::k_tile_px;
     const int patches = 4 * rows * cols;
     const int out_rows = ((patches + 63) / 64) * 64;
     std::vector<uint8_t> rgb(static_cast<std::size_t>(height) * width * 3);
@@ -55,8 +41,8 @@ bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
     ctx.sync();
 
     const auto got = d_out.download();
-    const int dst_h = rows * vk::k_tile;
-    const int dst_w = cols * vk::k_tile;
+    const int dst_h = rows * vk::k_tile_px;
+    const int dst_w = cols * vk::k_tile_px;
     double max_err = 0.0;
     std::size_t wrong_pad = 0;
     for (int p = 0; p < out_rows; ++p) {
@@ -73,8 +59,8 @@ bool test_patchify(const GpuContext& ctx, Rng& rng, int height, int width) {
             const int rem = e & 255;
             const int py = rem >> 4;
             const int px = rem & 15;
-            const int y = row * vk::k_patch + py;
-            const int x = col * vk::k_patch + px;
+            const int y = row * vk::k_patch_px + py;
+            const int x = col * vk::k_patch_px + px;
             double v = 0.0;
             if (height == dst_h && width == dst_w) {
                 v = static_cast<double>(rgb[(static_cast<std::size_t>(y) * width + x) * 3 + c]);
@@ -594,7 +580,7 @@ int main() {
                     rgb[off + 2] = static_cast<uint8_t>(((x ^ y) & 255));
                 }
             }
-            const int n_tiles = (h / vk::k_tile) * (w / vk::k_tile);
+            const int n_tiles = (h / vk::k_tile_px) * (w / vk::k_tile_px);
             const std::size_t elems = static_cast<std::size_t>(n_tiles) * vk::k_llm_hidden;
             gpu::Paths paths{};
             std::vector<uint16_t> ref_bf16(elems);

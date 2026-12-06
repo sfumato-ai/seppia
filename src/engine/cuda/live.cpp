@@ -6,6 +6,7 @@
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
 #include "engine/host/options.h"
+#include "image/image.h"
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -31,19 +32,12 @@ namespace seppia {
 namespace {
 
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
-constexpr int k_image_tile_px = 40;
 
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-int image_tile_tokens(const PromptImage& img, int tile_px) noexcept {
-    if (img.height_px <= 0 || img.width_px <= 0) return 0;
-    const int step = tile_px > 0 ? tile_px : k_image_tile_px;
-    const int rows = math::ceil_div(img.height_px, step);
-    const int cols = math::ceil_div(img.width_px, step);
-    return rows * cols;
-}
+
 
 void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) {
     if (!prompt.images.empty() && !has_vision) {
@@ -58,7 +52,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
                                    static_cast<std::size_t>(img.width_px) * 3) {
             throw std::invalid_argument("LiveEngine::generate: invalid prompt image dimensions");
         }
-        const int tokens = image_tile_tokens(img, tile_px);
+        const int tokens = image::tokens(img.height_px, img.width_px, tile_px);
         if (img.token_pos < end || static_cast<int64_t>(img.token_pos) + tokens > n) {
             throw std::invalid_argument("LiveEngine::generate: prompt images overlap or out of bounds");
         }
@@ -72,7 +66,7 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
     }
     bool covered = negative_count == total_img_tokens;
     for (const PromptImage& img : prompt.images) {
-        const int tokens = image_tile_tokens(img, tile_px);
+        const int tokens = image::tokens(img.height_px, img.width_px, tile_px);
         for (int k = 0; covered && k < tokens; ++k) {
             covered = prompt.ids[static_cast<std::size_t>(img.token_pos + k)] < 0;
         }

@@ -14,15 +14,7 @@ using namespace seppia::test::l1;
 
 namespace {
 
-std::filesystem::path find_fixtures_dir() {
-    const std::filesystem::path from_file =
-        std::filesystem::path(__FILE__).parent_path().parent_path() / "golden" / "vision" / "fixtures";
-    if (std::filesystem::exists(from_file)) return from_file;
-    const std::filesystem::path from_cwd =
-        std::filesystem::current_path() / "tests" / "golden" / "vision" / "fixtures";
-    if (std::filesystem::exists(from_cwd)) return from_cwd;
-    return std::filesystem::current_path().parent_path() / "tests" / "golden" / "vision" / "fixtures";
-}
+std::filesystem::path find_fixtures_dir() { return seppia::test::golden_path("vision/fixtures"); }
 
 image::Image load_fixture_image(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);

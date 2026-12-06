@@ -39,12 +39,6 @@ struct PfSealSmem {
     static_assert(k_bytes <= 49152);
 };
 
-__device__ __forceinline__ void mma_u4_seal(float (&c)[4], const uint4& a, uint32_t b0,
-                                            uint32_t b1) {
-    const uint32_t r[4] = {a.x, a.y, a.z, a.w};
-    mma_m16n8k16_f16(c, r, b0, b1);
-}
-
 template <int B_K, int B_V, bool FusedRel>
 __global__ void __launch_bounds__(256, 1) seal_prefill_kernel(const Prefill p) {
     using L = PfSealSmem<FusedRel>;
@@ -299,8 +293,8 @@ __global__ void __launch_bounds__(256, 1) seal_prefill_kernel(const Prefill p) {
 #pragma unroll
                 for (int ks_i = 0; ks_i < 8; ++ks_i) {
                     const uint4 a = src.k_frag[ks_i][lane];
-                    mma_u4_seal(s[0], a, qb[0][ks_i][0], qb[0][ks_i][1]);
-                    mma_u4_seal(s[1], a, qb[1][ks_i][0], qb[1][ks_i][1]);
+                    mma_u4_f16(s[0], a, qb[0][ks_i][0], qb[0][ks_i][1]);
+                    mma_u4_f16(s[1], a, qb[1][ks_i][0], qb[1][ks_i][1]);
                 }
 
                 const float ak0 = src.ak[gid];
@@ -336,7 +330,7 @@ __global__ void __launch_bounds__(256, 1) seal_prefill_kernel(const Prefill p) {
                     const float muv1 = src.muv[16 * dt + gid + 8];
 #pragma unroll
                     for (int nn = 0; nn < 2; ++nn) {
-                        mma_u4_seal(st.acc[dt][nn], a, pb[nn][0], pb[nn][1]);
+                        mma_u4_f16(st.acc[dt][nn], a, pb[nn][0], pb[nn][1]);
                         st.acc[dt][nn][0] = fmaf(pj[nn][0], muv0, st.acc[dt][nn][0]);
                         st.acc[dt][nn][1] = fmaf(pj[nn][1], muv0, st.acc[dt][nn][1]);
                         st.acc[dt][nn][2] = fmaf(pj[nn][0], muv1, st.acc[dt][nn][2]);
@@ -425,15 +419,6 @@ void launch_prefill_seal_impl(const Prefill& args, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int B_K, int B_V>
-void dispatch_prefill_seal_rel(const Prefill& args, cudaStream_t stream) {
-    if (args.rel_proj != nullptr) {
-        launch_prefill_seal_impl<B_K, B_V, true>(args, stream);
-    } else {
-        launch_prefill_seal_impl<B_K, B_V, false>(args, stream);
-    }
-}
-
 }  // namespace
 
 void prefill_seal(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths,
@@ -442,7 +427,10 @@ void prefill_seal(const Prefill& args, const gpu::Facts& facts, const gpu::Paths
     (void)paths;
     auto s = static_cast<cudaStream_t>(stream);
     dispatch_seal_format(args.format, [&](auto tag) {
-        dispatch_prefill_seal_rel<decltype(tag)::k_bk, decltype(tag)::k_bv>(args, s);
+        dispatch_bool(args.rel_proj != nullptr, [&](auto rel_c) {
+            launch_prefill_seal_impl<decltype(tag)::k_bk, decltype(tag)::k_bv,
+                                     decltype(rel_c)::value>(args, s);
+        });
     });
 }
 

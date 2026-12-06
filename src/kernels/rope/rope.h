@@ -9,28 +9,28 @@
 namespace seppia::kernels::rope {
 
 struct Params {
-  float theta = 10000.0f;
-  int head_dim = 0;
-  int rotary_dim = 0;
-  float scale = 1.0f;
-  float yarn_attn_scale = 1.0f;
-  float yarn_beta_fast = 32.0f;
-  float yarn_beta_slow = 1.0f;
-  int orig_max_pos = 0;
+    float theta = 10000.0f;
+    int head_dim = 0;
+    int rotary_dim = 0;
+    float scale = 1.0f;
+    float yarn_attn_scale = 1.0f;
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+    int orig_max_pos = 0;
 };
 
 struct Args {
-  __nv_bfloat16* q = nullptr;
-  __nv_bfloat16* k = nullptr;
-  int tokens = 0;
-  int q_heads = 0;
-  int kv_heads = 0;
-  int q_row_stride = 0;
-  int k_row_stride = 0;
-  std::int64_t pos_offset = 0;
-  const std::int64_t* positions = nullptr;
-  int pos_stride = 1;
-  Params params{};
+    __nv_bfloat16* q = nullptr;
+    __nv_bfloat16* k = nullptr;
+    int tokens = 0;
+    int q_heads = 0;
+    int kv_heads = 0;
+    int q_row_stride = 0;
+    int k_row_stride = 0;
+    std::int64_t pos_offset = 0;
+    const std::int64_t* positions = nullptr;
+    int pos_stride = 1;
+    Params params{};
 };
 
 static_assert(std::is_trivially_copyable_v<Params>);
