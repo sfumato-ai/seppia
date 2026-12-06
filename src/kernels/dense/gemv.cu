@@ -3730,8 +3730,7 @@ gemv_gated_mix_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
 template <int M, l2::Evict Evict>
 void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
                             const Q8ScratchDev& q8_out, const __nv_bfloat16* xn,
-                            uint16_t* out_bf16, const GatedMixSpec& spec, int /*sms*/,
-                            cudaStream_t stream) {
+                            uint16_t* out_bf16, const GatedMixSpec& spec, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(spec.group_dim >> 5), static_cast<unsigned>(spec.groups));
     const dim3 grid16(static_cast<unsigned>(spec.group_dim >> 4));
     const dim3 grid8(static_cast<unsigned>(spec.group_dim >> 3));
@@ -3802,9 +3801,9 @@ void launch_gated_mix_evict(const weights::Dense& w, const Q8ScratchDev& q8_in,
 template <int M>
 void launch_gated_mix(const weights::Dense& w, const Q8ScratchDev& q8_in,
                       const Q8ScratchDev& q8_out, const __nv_bfloat16* xn, uint16_t* out_bf16,
-                      const GatedMixSpec& spec, int sms, bool use_l2, cudaStream_t stream) {
+                      const GatedMixSpec& spec, bool use_l2, cudaStream_t stream) {
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
-        launch_gated_mix_evict<M, decltype(ev_c)::value>(w, q8_in, q8_out, xn, out_bf16, spec, sms,
+        launch_gated_mix_evict<M, decltype(ev_c)::value>(w, q8_in, q8_out, xn, out_bf16, spec,
                                                          stream);
     });
 }
@@ -3994,7 +3993,7 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
     dispatch_m(m, "dense::gemv_gated_mix: m must be in 1..8", [&](auto mc) {
         launch_gated_mix<std::decay_t<decltype(mc)>::value>(w, q8_in, q8_out, xn, out_u16, spec,
-                                                            facts.sms, use_l2, stream);
+                                                            use_l2, stream);
     });
 }
 

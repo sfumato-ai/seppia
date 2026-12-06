@@ -125,6 +125,15 @@ void launch_rms_norm_gated_sigmoid(const ActT* x, const __nv_bfloat16* z, const 
     }
 }
 
+inline bool is_strided_128_aligned(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                   int z_row_stride, const float* weight,
+                                   const __nv_bfloat16* out) noexcept {
+    return ((reinterpret_cast<std::uintptr_t>(x) & 7u) == 0u) &&
+           ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+           ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) && ((z_row_stride & 3) == 0) &&
+           ((reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u);
+}
+
 }  // namespace
 
 void rms_norm_gated_sigmoid(const float* x, const __nv_bfloat16* z, const float* weight, int rows,
@@ -179,12 +188,7 @@ void rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16*
     if (tokens == 0) return;
     SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid_strided: null pointer");
     const int rows = tokens * v_heads;
-    const bool aligned = ((reinterpret_cast<std::uintptr_t>(x) & 7u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
-                         ((z_row_stride & 3) == 0) &&
-                         ((reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u);
-    if (head_dim == 128 && aligned) {
+    if (head_dim == 128 && is_strided_128_aligned(x, z, z_row_stride, weight, out)) {
         launch_128<__nv_bfloat16, float, false, true>(x, z, z_row_stride, weight, rows, v_heads,
                                                       eps, out, nullptr, nullptr, stream);
     } else {
@@ -202,12 +206,8 @@ bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat
     if (tokens == 0) return false;
     SEPPIA_CHECK(x && z && weight && out, "gdn::rms_norm_gated_sigmoid_strided_q8: null pointer");
     const int rows = tokens * v_heads;
-    const bool aligned = ((reinterpret_cast<std::uintptr_t>(x) & 7u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
-                         ((z_row_stride & 3) == 0) &&
-                         ((reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u);
-    if (head_dim == 128 && aligned && q8_qs != nullptr && q8_ds != nullptr) {
+    if (head_dim == 128 && is_strided_128_aligned(x, z, z_row_stride, weight, out) &&
+        q8_qs != nullptr && q8_ds != nullptr) {
         launch_128<__nv_bfloat16, float, true, true>(x, z, z_row_stride, weight, rows, v_heads, eps,
                                                      out, q8_qs, reinterpret_cast<float2*>(q8_ds),
                                                      stream);

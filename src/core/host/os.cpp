@@ -631,6 +631,13 @@ struct AsyncPrefaulter::State {
     std::atomic<std::size_t> active_workers{0};
     std::atomic<std::size_t> prefaulted_bytes{0};
     std::vector<std::thread> workers;
+
+    ~State() noexcept {
+        stop.store(true, std::memory_order_release);
+        for (std::thread& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
 };
 
 AsyncPrefaulter::AsyncPrefaulter() noexcept = default;
@@ -645,14 +652,7 @@ AsyncPrefaulter& AsyncPrefaulter::operator=(AsyncPrefaulter&& other) noexcept {
     return *this;
 }
 
-void AsyncPrefaulter::stop() noexcept {
-    if (!state_) return;
-    state_->stop.store(true, std::memory_order_release);
-    for (std::thread& t : state_->workers) {
-        if (t.joinable()) t.join();
-    }
-    state_.reset();
-}
+void AsyncPrefaulter::stop() noexcept { state_.reset(); }
 
 bool AsyncPrefaulter::active() const noexcept {
     return state_ != nullptr && !state_->finished.load(std::memory_order_acquire) &&

@@ -1120,91 +1120,81 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int max_ctx = static_cast<int>(p0 + m);
     if constexpr (!Tag::k_is_seal) {
-    if (splits >= 4 * m && max_ctx <= k_direct_short_cutoff) {
-        const int mi = sp >> 2;
-        const int q_pair = sp & 3;
-        if (mi >= m) return;
-        const int ql0 = q_group * 8 + q_pair * 2;
-        const int ql1 = ql0 + 1;
-        const bool act0 = (ql0 < gqa);
-        const bool act1 = (ql1 < gqa);
-        if (!act0 && !act1) return;
-        const int hq0 = g * gqa + ql0;
-        const int hq1 = g * gqa + ql1;
-        float q00[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float q01[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float q10[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float q11[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (act0) {
-            const std::size_t q_off = (static_cast<std::size_t>(mi) * q_heads + hq0) * k_gqa_d;
-            load_bf16x4(q + q_off + 4 * lane, q00);
-            load_bf16x4(q + q_off + 128 + 4 * lane, q01);
-            if constexpr (Tag::k_is_seal) {
-                rotate_seal(q00, lane);
-                rotate_seal(q01, lane);
+        if (splits >= 4 * m && max_ctx <= k_direct_short_cutoff) {
+            const int mi = sp >> 2;
+            const int q_pair = sp & 3;
+            if (mi >= m) return;
+            const int ql0 = q_group * 8 + q_pair * 2;
+            const int ql1 = ql0 + 1;
+            const bool act0 = (ql0 < gqa);
+            const bool act1 = (ql1 < gqa);
+            if (!act0 && !act1) return;
+            const int hq0 = g * gqa + ql0;
+            const int hq1 = g * gqa + ql1;
+            float q00[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float q01[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float q10[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float q11[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (act0) {
+                const std::size_t q_off = (static_cast<std::size_t>(mi) * q_heads + hq0) * k_gqa_d;
+                load_bf16x4(q + q_off + 4 * lane, q00);
+                load_bf16x4(q + q_off + 128 + 4 * lane, q01);
             }
-        }
-        if (act1) {
-            const std::size_t q_off = (static_cast<std::size_t>(mi) * q_heads + hq1) * k_gqa_d;
-            load_bf16x4(q + q_off + 4 * lane, q10);
-            load_bf16x4(q + q_off + 128 + 4 * lane, q11);
-            if constexpr (Tag::k_is_seal) {
-                rotate_seal(q10, lane);
-                rotate_seal(q11, lane);
+            if (act1) {
+                const std::size_t q_off = (static_cast<std::size_t>(mi) * q_heads + hq1) * k_gqa_d;
+                load_bf16x4(q + q_off + 4 * lane, q10);
+                load_bf16x4(q + q_off + 128 + 4 * lane, q11);
             }
-        }
-        float a00[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float a01[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float a10[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float a11[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float mw0 = k_neg_init, lw0 = 0.0f;
-        float mw1 = k_neg_init, lw1 = 0.0f;
-        const int my_ctx = static_cast<int>(p0 + mi + 1);
-        for (int tok = warp; tok < my_ctx; tok += k_dm_nw) {
-            float k0[4], k1[4], v0[4], v1[4];
-            load_gqa_kv_reg_short<Tag>(k_cache, v_cache, k_sink, v_sink, k_win, v_win, kv_heads, g,
-                                       tok, lane, k0, k1, v0, v1);
-            if (act0) online_softmax_step(q00, q01, k0, k1, v0, v1, scale_log2e, mw0, lw0, a00, a01);
-            if (act1) online_softmax_step(q10, q11, k0, k1, v0, v1, scale_log2e, mw1, lw1, a10, a11);
-        }
-        auto* const s_o0 = reinterpret_cast<float*>(smc);
-        auto* const s_o1 = s_o0 + k_dm_nw * k_gqa_d;
-        auto* const s_m0 = s_o1 + k_dm_nw * k_gqa_d;
-        auto* const s_l0 = s_m0 + k_dm_nw;
-        auto* const s_m1 = s_l0 + k_dm_nw;
-        auto* const s_l1 = s_m1 + k_dm_nw;
-        if (act0) {
-            *reinterpret_cast<float4*>(s_o0 + warp * k_gqa_d + 4 * lane) =
-                make_float4(a00[0], a00[1], a00[2], a00[3]);
-            *reinterpret_cast<float4*>(s_o0 + warp * k_gqa_d + 128 + 4 * lane) =
-                make_float4(a01[0], a01[1], a01[2], a01[3]);
-            if (lane == 0) {
-                s_m0[warp] = mw0;
-                s_l0[warp] = lw0;
+            float a00[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float a01[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float a10[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float a11[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float mw0 = k_neg_init, lw0 = 0.0f;
+            float mw1 = k_neg_init, lw1 = 0.0f;
+            const int my_ctx = static_cast<int>(p0 + mi + 1);
+            for (int tok = warp; tok < my_ctx; tok += k_dm_nw) {
+                float k0[4], k1[4], v0[4], v1[4];
+                load_gqa_kv_reg_short<Tag>(k_cache, v_cache, k_sink, v_sink, k_win, v_win, kv_heads,
+                                           g, tok, lane, k0, k1, v0, v1);
+                if (act0) online_softmax_step(q00, q01, k0, k1, v0, v1, scale_log2e, mw0, lw0, a00, a01);
+                if (act1) online_softmax_step(q10, q11, k0, k1, v0, v1, scale_log2e, mw1, lw1, a10, a11);
             }
-        }
-        if (act1) {
-            *reinterpret_cast<float4*>(s_o1 + warp * k_gqa_d + 4 * lane) =
-                make_float4(a10[0], a10[1], a10[2], a10[3]);
-            *reinterpret_cast<float4*>(s_o1 + warp * k_gqa_d + 128 + 4 * lane) =
-                make_float4(a11[0], a11[1], a11[2], a11[3]);
-            if (lane == 0) {
-                s_m1[warp] = mw1;
-                s_l1[warp] = lw1;
+            auto* const s_o0 = reinterpret_cast<float*>(smc);
+            auto* const s_o1 = s_o0 + k_dm_nw * k_gqa_d;
+            auto* const s_m0 = s_o1 + k_dm_nw * k_gqa_d;
+            auto* const s_l0 = s_m0 + k_dm_nw;
+            auto* const s_m1 = s_l0 + k_dm_nw;
+            auto* const s_l1 = s_m1 + k_dm_nw;
+            if (act0) {
+                *reinterpret_cast<float4*>(s_o0 + warp * k_gqa_d + 4 * lane) =
+                    make_float4(a00[0], a00[1], a00[2], a00[3]);
+                *reinterpret_cast<float4*>(s_o0 + warp * k_gqa_d + 128 + 4 * lane) =
+                    make_float4(a01[0], a01[1], a01[2], a01[3]);
+                if (lane == 0) {
+                    s_m0[warp] = mw0;
+                    s_l0[warp] = lw0;
+                }
             }
+            if (act1) {
+                *reinterpret_cast<float4*>(s_o1 + warp * k_gqa_d + 4 * lane) =
+                    make_float4(a10[0], a10[1], a10[2], a10[3]);
+                *reinterpret_cast<float4*>(s_o1 + warp * k_gqa_d + 128 + 4 * lane) =
+                    make_float4(a11[0], a11[1], a11[2], a11[3]);
+                if (lane == 0) {
+                    s_m1[warp] = mw1;
+                    s_l1[warp] = lw1;
+                }
+            }
+            __syncthreads();
+            if (warp == 0 && act0) {
+                merge_warps_and_store<k_dm_nw, false>(s_o0, s_m0, s_l0, gate, gate_head_stride,
+                                                      gate_row_stride, mi, hq0, q_heads, out, lane);
+            } else if (warp == 1 && act1) {
+                merge_warps_and_store<k_dm_nw, false>(s_o1, s_m1, s_l1, gate, gate_head_stride,
+                                                      gate_row_stride, mi, hq1, q_heads, out, lane);
+            }
+            return;
         }
-        __syncthreads();
-        if (warp == 0 && act0) {
-            merge_warps_and_store<k_dm_nw, Tag::k_is_seal>(s_o0, s_m0, s_l0, gate, gate_head_stride,
-                                                           gate_row_stride, mi, hq0, q_heads, out,
-                                                           lane);
-        } else if (warp == 1 && act1) {
-            merge_warps_and_store<k_dm_nw, Tag::k_is_seal>(s_o1, s_m1, s_l1, gate, gate_head_stride,
-                                                           gate_row_stride, mi, hq1, q_heads, out,
-                                                           lane);
-        }
-        return;
-    }
     }
 
     const int boundary = Tag::k_is_seal ? seal_boundary_dev(max_ctx) : 0;

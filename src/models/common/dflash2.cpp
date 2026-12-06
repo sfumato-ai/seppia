@@ -578,16 +578,13 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
   public:
     HybridDFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                   const std::filesystem::path& model_path,
-                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream,
-                  draft::Kind kind = draft::Kind::hybrid)
+                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
         : SuffixHybridMixin("seppia.draft.hybrid_dflash2.v1", settings, max_ctx_tokens,
                             draft::k_suffix_placeholder_sentinel, settings, facts, use_cuda_graphs,
-                            model_path, shared_weights, max_ctx_tokens, stream),
-          kind_(kind) {
+                            model_path, shared_weights, max_ctx_tokens, stream) {
         placeholder_id_ = inner_.config().mask_token_id;
     }
 
-    draft::Kind kind() const noexcept override { return kind_; }
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
 
     void set_sampling(int32_t top_k, float top_p) noexcept override {
@@ -632,9 +629,6 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                               first_verified_pos, temperature, seed, stream);
     }
-
-  private:
-    draft::Kind kind_ = draft::Kind::hybrid;
 };
 
 }

@@ -377,7 +377,7 @@ recurrent_step_norm_gated_128_q8_kernel(
         }
     }
 
-    // One fence + arrival per head lets the last CTA normalize all tokens across all 4 warps.
+    // __threadfence flushes CTA out stores to L2 before last-CTA ld.global.cg norm reads them.
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();

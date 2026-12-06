@@ -550,9 +550,6 @@ bool test_imrope(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-}  // namespace
-
-
 bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_shared,
                           bool block_is_f32, bool with_norm, bool emit_q8) {
     constexpr int k_hidden = 2048;
@@ -665,6 +662,8 @@ bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_
     }
     return ok;
 }
+
+}  // namespace
 
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;

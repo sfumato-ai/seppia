@@ -513,6 +513,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             rwb.scratch_bytes > 0 ? model::bump_offset(b, rwb.scratch_bytes, k_align_bytes) : 0;
         const std::size_t o_rct =
             rwb.counter_bytes > 0 ? model::bump_offset(b, rwb.counter_bytes, k_align_bytes) : 0;
+        const int gdn_vh = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
+        const std::size_t gdn_ct_bytes =
+            state_->num_gdn > 0 ? static_cast<std::size_t>(gdn_vh) * sizeof(int32_t) : 0;
+        const std::size_t o_gct =
+            gdn_ct_bytes > 0 ? model::bump_offset(b, gdn_ct_bytes, k_align_bytes) : 0;
 
         const std::size_t pl = b.used_bytes(k_align_bytes);
         state_->fixed_io_arena.resize(pl);
@@ -551,6 +556,10 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             rwb.counter_bytes > 0 ? reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_rct))
                                   : nullptr;
         state_->router_counter_bytes = rwb.counter_bytes;
+        state_->gdn_norm_counters =
+            gdn_ct_bytes > 0 ? reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_gct))
+                             : nullptr;
+        state_->gdn_norm_counter_bytes = gdn_ct_bytes;
     }
 
     {
@@ -802,6 +811,10 @@ void Qwen4Runtime::reset_state() {
     }
     if (state_->router_counters && state_->router_counter_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(state_->router_counters, 0, state_->router_counter_bytes,
+                                   stream_.get()));
+    }
+    if (state_->gdn_norm_counters && state_->gdn_norm_counter_bytes > 0) {
+        CUDA_CHECK(cudaMemsetAsync(state_->gdn_norm_counters, 0, state_->gdn_norm_counter_bytes,
                                    stream_.get()));
     }
     state_->token_history.clear();

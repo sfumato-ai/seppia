@@ -45,7 +45,7 @@ __device__ __forceinline__ int key_head_of(int v_head, int k_heads, int v_per_k)
     }
 }
 
-// Streaming L1/L2 evict-first loads for single-use recurrent state_in.
+// ld.global.cs emits LDG.E.EF to avoid polluting L1/L2 with single-use state_in.
 __device__ __forceinline__ float4 load_f32x4_cs(const float* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     float4 v;
@@ -95,7 +95,7 @@ __device__ __forceinline__ uint32_t load_u32_cs(const void* p) {
 #endif
 }
 
-// Streaming L2 evict-first stores avoid dirty L2 pollution without STRONG.SYS stalls.
+// st.global.cs emits GPU-scope STG.E.EF without st.global.wt STRONG.SYS stalls.
 __device__ __forceinline__ void store_f32x4_cs(float* p, float4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
@@ -134,7 +134,7 @@ __device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
 #endif
 }
 
-// L1-bypass L2 load guarantees cross-CTA visibility after __threadfence.
+// ld.global.cg bypasses L1 for cross-CTA visibility after __threadfence.
 __device__ __forceinline__ float4 load_bf16x4_cg(const __nv_bfloat16* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint2 u;

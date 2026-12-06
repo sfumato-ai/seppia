@@ -33,6 +33,10 @@ constexpr float k_mtp_d1_t1_min_conf = 0.45f;
 constexpr std::size_t k_stage_conf_off = math::align_up(sizeof(MtpStepStage), std::size_t{64});
 constexpr std::size_t k_host_conf_off = 2048;
 
+bool is_strong_suffix(const draft::SuffixMatch& m, bool stochastic) noexcept {
+    return stochastic ? (m.count >= 2 && m.match_len >= k_mtp_suffix_t1_min_len) : m.is_strong();
+}
+
 int32_t* conf_ids_dev(MtpStepStage* stage) noexcept {
     return reinterpret_cast<int32_t*>(reinterpret_cast<std::byte*>(stage) + k_stage_conf_off);
 }
@@ -213,6 +217,14 @@ void MtpDrafter::allocate_fixed_buffers() {
     dev_step_stage_ = reinterpret_cast<MtpStepStage*>(fixed_arena_.at(o_stage));
 
     constexpr std::size_t k_io_bytes = 5120;
+    constexpr std::size_t k_sparse_ids_off = 2560;
+    constexpr std::size_t k_sparse_probs_off = 3584;
+    static_assert(k_sparse_ids_off + static_cast<std::size_t>(k_max_mtp_steps) * k_mtp_sparse_k *
+                                         sizeof(int32_t) <=
+                  k_sparse_probs_off);
+    static_assert(k_sparse_probs_off + static_cast<std::size_t>(k_max_mtp_steps) * k_mtp_sparse_k *
+                                           sizeof(float) <=
+                  k_io_bytes);
     auto pinned = cuda::try_pin(k_io_bytes);
     if (!pinned) {
         perf::state().note("unpinned_host", "qwen4::mtp: IO staging buffer fell back to pageable");
@@ -223,8 +235,8 @@ void MtpDrafter::allocate_fixed_buffers() {
     host_step_stage_ = reinterpret_cast<MtpStepStage*>(p + 1024);
     host_override_stage_ = reinterpret_cast<int32_t*>(p + 1536);
     host_step_tok_ = reinterpret_cast<int32_t*>(p + 1792);
-    host_sparse_ids_stage_ = reinterpret_cast<int32_t*>(p + 2560);
-    host_sparse_probs_stage_ = reinterpret_cast<float*>(p + 3584);
+    host_sparse_ids_stage_ = reinterpret_cast<int32_t*>(p + k_sparse_ids_off);
+    host_sparse_probs_stage_ = reinterpret_cast<float*>(p + k_sparse_probs_off);
 }
 
 void MtpDrafter::allocate_scratch() {
@@ -1298,7 +1310,6 @@ draft::Proposal MtpDrafter::append_suffix_slots(int existing_count,
     return make_proposal(start + add, stochastic, active_draft_vocab());
 }
 
-
 void MtpDrafter::set_sampling(int32_t top_k, float top_p) noexcept {
     sampling_top_k_ = top_k;
     sampling_top_p_ = top_p;
@@ -1372,9 +1383,7 @@ draft::Proposal HybridMtpDrafter::propose(int32_t anchor_token, int token_pos, f
     suffix_.append(token_pos, anchor_arr);
     const bool stochastic = temperature > 0.0f;
     const draft::SuffixMatch m = suffix_.lookup(draft::k_suffix_max_tokens);
-    const bool strong =
-        stochastic ? (m.count >= 2 && m.match_len >= k_mtp_suffix_t1_min_len) : m.is_strong();
-    if (strong) {
+    if (is_strong_suffix(m, stochastic)) {
         inner_.commit_pending_kv(anchor_token, token_pos - 1, stream);
         return inner_.override_proposal(
             std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
@@ -1408,9 +1417,7 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
     suffix_.append(first_verified_pos, verified_tokens);
     const bool stochastic = temperature > 0.0f;
     const draft::SuffixMatch m = suffix_.lookup(draft::k_suffix_max_tokens);
-    const bool strong =
-        stochastic ? (m.count >= 2 && m.match_len >= k_mtp_suffix_t1_min_len) : m.is_strong();
-    if (strong) {
+    if (is_strong_suffix(m, stochastic)) {
         inner_.commit_verified_kv(verified_tokens, verified_taps_bf16_dev, first_verified_pos - 1,
                                   stream);
         return inner_.override_proposal(

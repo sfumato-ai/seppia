@@ -185,7 +185,9 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
             }
             __syncthreads();
             if (warp == 0) {
-                int cnt = __popc(static_cast<uint32_t>(sh.warp_base[1 + lane]));
+                int cnt = (lane < k_max_experts / 32)
+                              ? __popc(static_cast<uint32_t>(sh.warp_base[1 + lane]))
+                              : 0;
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
                 if (lane == 0) {

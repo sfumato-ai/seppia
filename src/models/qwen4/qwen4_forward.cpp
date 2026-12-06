@@ -717,29 +717,37 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     const int snap_tok = record_snapshots ? std::max(0, tokens - 1) : 0;
 
     if (!c.is_measuring()) {
-        if (merged_qkvz && tokens > 1) {
-            kernels_q4::gdn_conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, conv_s,
-                                                qkv_conv.data, tokens, qkv_dim, shape.conv_k,
-                                                c.stream, conv_snap, -1, snap_tok);
-        } else {
-            kernels::gdn::conv1d_silu(qkv_in, lw.gdn.conv_w, conv_s, conv_s, qkv_conv.data, tokens,
-                                      qkv_dim, shape.conv_k, c.stream, conv_snap, -1);
-        }
+        kernels::gdn::conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, conv_s,
+                                          qkv_conv.data, tokens, qkv_dim, shape.conv_k, c.stream,
+                                          conv_snap, -1, snap_tok);
     }
 
     const __nv_bfloat16* const q_ptr = qkv_conv.data;
     const __nv_bfloat16* const k_ptr = qkv_conv.data ? (qkv_conv.data + key_dim) : nullptr;
     const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
 
+    bool out_q8 = false;
+    bool norm_done = false;
     if (!is_prefill) {
         if (!c.is_measuring()) {
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
             const int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
-            kernels::gdn::recurrent_step_fused_snap16(
-                shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr, lw.gdn.a_log,
-                lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data, tokens, c.stream,
-                rec_snap, -1, snap_tok, ba_stride);
+            if (kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens) &&
+                state_->gdn_norm_counters != nullptr) {
+                const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch();
+                out_q8 = kernels::gdn::recurrent_step_fused_norm_gated_q8(
+                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, z_in,
+                    z_stride, lw.gdn.norm_w, core_out.data, q8.qs, q8.ds,
+                    state_->gdn_norm_counters, tokens, c.stream, rec_snap, -1, snap_tok, ba_stride);
+                norm_done = true;
+            } else {
+                kernels::gdn::recurrent_step_fused_snap16(
+                    shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr,
+                    lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
+                    tokens, c.stream, rec_snap, -1, snap_tok, ba_stride);
+            }
         }
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
@@ -764,13 +772,12 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         }
     }
 
-    bool out_q8 = false;
-    if (!c.is_measuring()) {
+    if (!c.is_measuring() && !norm_done) {
         const bool use_strided_z = merged_qkvz && tokens > 1;
         if (!is_prefill && kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens)) {
             const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch();
             out_q8 = use_strided_z
-                         ? kernels_q4::gdn_rms_norm_gated_sigmoid_strided_q8(
+                         ? kernels::gdn::rms_norm_gated_sigmoid_strided_q8(
                                core_out.data, z_in, z_stride, lw.gdn.norm_w, tokens, shape.v_heads,
                                shape.head_dim, shape.rms_eps, core_out.data, q8.qs, q8.ds, c.stream)
                          : kernels::gdn::rms_norm_gated_sigmoid_q8(
@@ -778,7 +785,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                shape.head_dim, shape.rms_eps, core_out.data, q8.qs, q8.ds,
                                c.stream);
         } else if (use_strided_z) {
-            kernels_q4::gdn_rms_norm_gated_sigmoid_strided(
+            kernels::gdn::rms_norm_gated_sigmoid_strided(
                 core_out.data, z_in, z_stride, lw.gdn.norm_w, tokens, shape.v_heads, shape.head_dim,
                 shape.rms_eps, core_out.data, c.stream);
         } else {

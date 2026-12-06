@@ -241,6 +241,8 @@ struct State {
     std::size_t router_scratch_bytes = 0;
     uint32_t* router_counters = nullptr;
     std::size_t router_counter_bytes = 0;
+    int32_t* gdn_norm_counters = nullptr;
+    std::size_t gdn_norm_counter_bytes = 0;
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;

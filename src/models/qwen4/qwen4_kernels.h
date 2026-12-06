@@ -59,25 +59,9 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
                        cudaStream_t stream);
 
-void gdn_conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* weight,
-                             const float* state_in, float* state_out, __nv_bfloat16* out,
-                             int tokens, int channels, int conv_k, cudaStream_t stream,
-                             float* state_snapshots = nullptr, int commit_tokens = -1,
-                             int snap_tokens = -1);
-
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
                                const float* dt_bias, int tokens, int v_heads, float* g_out,
                                float* beta_out, cudaStream_t stream, bool a_is_neg_exp = false);
-
-void gdn_rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16* z,
-                                        int z_row_stride, const float* weight, int tokens,
-                                        int v_heads, int head_dim, float eps, __nv_bfloat16* out,
-                                        cudaStream_t stream);
-
-bool gdn_rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat16* z,
-                                           int z_row_stride, const float* weight, int tokens,
-                                           int v_heads, int head_dim, float eps, __nv_bfloat16* out,
-                                           int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
 
 void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
                       const float* row_scales, const float* col_scales, int rows, int cols,

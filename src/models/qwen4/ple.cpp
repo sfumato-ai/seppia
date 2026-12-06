@@ -320,8 +320,8 @@ void PleHostTable::start_prefault() {
 
 bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle) {
     prefaulter_.stop();
-    owned_files_.clear();
     shards_.clear();
+    owned_files_.clear();
     params_ = params;
     fp8_scale_ = 1.0f;
     total_rows_ = 0;

@@ -1796,6 +1796,20 @@ __device__ __forceinline__ float read_codebook(const void* data, const void* sca
     }
 }
 
+__device__ __forceinline__ void bellman_step(float step_prob, int slot, float step_cost_ratio,
+                                             float& cum_surv, float& exp_toks, float& best_rate,
+                                             int& best_k, int& sm_stop) {
+    cum_surv *= step_prob;
+    exp_toks += cum_surv;
+    const int k = slot + 1;
+    const float rate = exp_toks / (1.0f + static_cast<float>(k - 1) * step_cost_ratio);
+    if (rate > best_rate) {
+        best_rate = rate;
+        best_k = k;
+    }
+    if (cum_surv <= best_rate * step_cost_ratio) sm_stop = 1;
+}
+
 template <CodebookFmt Fmt>
 __global__ void __launch_bounds__(512, 1)
 selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
@@ -2051,16 +2065,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     draft_tokens_out[slot] = chosen;
                     sm_pred_tok = chosen;
                     if (adaptive) {
-                        cum_surv *= (0.90f * top_p0);
-                        exp_toks += cum_surv;
-                        const int k = slot + 1;
-                        const float rate =
-                            exp_toks / (1.0f + static_cast<float>(k - 1) * step_cost_ratio);
-                        if (rate > best_rate) {
-                            best_rate = rate;
-                            best_k = k;
-                        }
-                        if (cum_surv <= best_rate * step_cost_ratio) sm_stop = 1;
+                        bellman_step(0.90f * top_p0, slot, step_cost_ratio, cum_surv, exp_toks,
+                                     best_rate, best_k, sm_stop);
                     }
                 }
             } else {
@@ -2112,16 +2118,8 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     draft_tokens_out[slot] = chosen;
                     sm_pred_tok = chosen;
                     if (adaptive) {
-                        cum_surv *= max_prob;
-                        exp_toks += cum_surv;
-                        const int k = slot + 1;
-                        const float rate =
-                            exp_toks / (1.0f + static_cast<float>(k - 1) * step_cost_ratio);
-                        if (rate > best_rate) {
-                            best_rate = rate;
-                            best_k = k;
-                        }
-                        if (cum_surv <= best_rate * step_cost_ratio) sm_stop = 1;
+                        bellman_step(max_prob, slot, step_cost_ratio, cum_surv, exp_toks, best_rate,
+                                     best_k, sm_stop);
                     }
                 }
             }
