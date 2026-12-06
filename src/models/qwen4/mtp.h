@@ -122,12 +122,16 @@ class MtpDrafter final : public draft::Drafter {
     void commit_pending_kv(int32_t token, int cell, Stream stream);
     void commit_verified_kv(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                             int cell0, Stream stream);
-    int32_t propose_d1(int32_t anchor_token, int token_pos, Stream stream);
+    int32_t propose_d1(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+                       float* out_conf, Stream stream);
     int32_t advance_d1(std::span<const int32_t> verified_tokens,
                        const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
-                       Stream stream);
-    draft::Proposal continue_after_d1(int cell0, Stream stream);
+                       float temperature, uint64_t seed, float* out_conf, Stream stream);
+    draft::Proposal continue_after_d1(int cell0, bool stochastic, float initial_conf,
+                                      Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+    draft::Proposal append_suffix_slots(int existing_count, std::span<const int32_t> suffix_tokens,
+                                        bool stochastic, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
 
   private:
@@ -154,11 +158,12 @@ class MtpDrafter final : public draft::Drafter {
     void emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_dev,
                          const __nv_bfloat16* host_emb_dev, nn::Tensor<const __nv_bfloat16> hc_in,
                          const int64_t* pos_dev, int draft_vocab, bool stochastic) const;
-    int run_adaptive_tail(int steps, int draft_vocab, Stream stream);
+    int run_adaptive_tail(int steps, int draft_vocab, bool stochastic, float initial_conf,
+                          bool have_initial_conf, Stream stream);
     int32_t run_d1_step(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_cell0,
                         int chain_cell0, int steps, nn::Tensor<const __nv_bfloat16> first_hc_in,
                         const __nv_bfloat16* kv_hc_rows, MtpGraphMode mode, const void* taps_key,
-                        Stream stream);
+                        float temperature, uint64_t seed, float* out_conf, Stream stream);
     void emit_chain(nn::Ctx& c, int start_step, int end_step,
                     nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab,
                     bool stochastic) const;
@@ -212,6 +217,8 @@ class MtpDrafter final : public draft::Drafter {
     MtpStepStage* host_step_stage_ = nullptr;
     int32_t* host_override_stage_ = nullptr;
     int32_t* host_step_tok_ = nullptr;
+    int32_t* host_sparse_ids_stage_ = nullptr;
+    float* host_sparse_probs_stage_ = nullptr;
 
     model::GraphCache<MtpGraphKey, std::monostate, 32> draft_graphs_;
 

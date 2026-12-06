@@ -217,7 +217,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    float* draft_confidences_out, float conf_threshold, Stream stream,
                    const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
-                   float* sparse_probs_out = nullptr);
+                   float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
+                   float c0_ratio = 0.0f);
 
 }
 
@@ -301,6 +302,8 @@ class DFlash2 final : public draft::Drafter {
     bool use_cuda_graphs_ = true;
     weights::DenseFormat weight_format_ = weights::DenseFormat::bf16;
     float min_confidence_ = 0.0f;
+    float step_cost_ratio_ = 0.0f;
+    float c0_ratio_ = 0.0f;
     int ring_slots_ = 0;
     int max_tokens_ = 0;
     int valid_vocab_ = 0;

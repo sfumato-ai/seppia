@@ -586,6 +586,39 @@ void test_selector_walk(GpuContext& ctx) {
             SEPPIA_TEST_CHECK(std::fabs(freq - slot0_ref_p[c]) < 5.0 * sd);
         }
     }
+
+    std::vector<uint16_t> zero_h(static_cast<std::size_t>(slots) * rank, 0u);
+    DeviceArray<uint16_t> zero_h_dev(zero_h);
+    auto run_adaptive = [&](const std::vector<float>& u_logits, float step_cost, float c0,
+                            float temp) {
+        DeviceArray<float> u_dev(u_logits);
+        DeviceArray<float> t_dev(std::vector<float>{temp});
+        DeviceArray<int32_t> tk_dev(std::vector<int32_t>{top_k});
+        DeviceArray<float> tp_dev(std::vector<float>{0.95f});
+        DeviceArray<uint64_t> sd_dev(std::vector<uint64_t>{12345ULL});
+        dflash2::kernels::selector_walk(
+            cand_dev.get(), u_dev.get(), reinterpret_cast<const __nv_bfloat16*>(zero_h_dev.get()),
+            pred_bf16, succ_bf16, nullptr, anchor, t_dev.get(), temp, slots, top_k, rank, 0.0f,
+            out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get(),
+            tk_dev.get(), tp_dev.get(), sd_dev.get(), sparse_ids_dev.get(), sparse_probs_dev.get(),
+            step_cost, c0);
+        ctx.sync();
+        return out_cnt.download()[0];
+    };
+
+    std::vector<float> sharp_u(static_cast<std::size_t>(slots) * top_k, 0.0f);
+    for (int s = 0; s < slots; ++s) sharp_u[static_cast<std::size_t>(s) * top_k] = 12.0f;
+    SEPPIA_TEST_CHECK(run_adaptive(sharp_u, 0.095f, 0.80f, 0.0f) == slots);
+
+    std::vector<float> flat_u(static_cast<std::size_t>(slots) * top_k, 0.0f);
+    SEPPIA_TEST_CHECK(run_adaptive(flat_u, 0.095f, 0.80f, 0.0f) == 0);
+    SEPPIA_TEST_CHECK(run_adaptive(flat_u, 0.095f, 0.0f, 0.0f) == 1);
+
+    std::vector<float> decay_u(static_cast<std::size_t>(slots) * top_k, 0.0f);
+    decay_u[0] = 12.0f;
+    decay_u[top_k] = 12.0f;
+    SEPPIA_TEST_CHECK(run_adaptive(decay_u, 0.095f, 0.80f, 0.0f) == 2);
+    SEPPIA_TEST_CHECK(run_adaptive(decay_u, 0.095f, 0.80f, 0.8f) == 2);
 }
 
 void test_int4_quant_and_gemv(GpuContext& ctx) {

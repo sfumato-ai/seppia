@@ -221,7 +221,8 @@ sample_sparse_topk_kernel(const int32_t* __restrict__ cand_ids,
                           const uint64_t* __restrict__ seed_dev, int step_idx,
                           int32_t* __restrict__ out_token,
                           int32_t* __restrict__ sparse_ids_out,
-                          float* __restrict__ sparse_probs_out) {
+                          float* __restrict__ sparse_probs_out,
+                          float* __restrict__ top_prob_out) {
     const int lane = static_cast<int>(threadIdx.x);
     const float val = (lane < k_elems) ? cand_logits[lane] : -CUDART_INF_F;
     const int32_t cid = (lane < k_elems) ? cand_ids[lane] : INT_MAX;
@@ -233,10 +234,14 @@ sample_sparse_topk_kernel(const int32_t* __restrict__ cand_ids,
             (1.0f / 16777216.0f);
     }
     u = __shfl_sync(0xFFFFFFFFu, u, 0);
+    float top_p0 = 0.0f;
     const int32_t chosen = warp_sample_sparse_topk(
         val, cid, k_elems, *temp_dev, *top_k_dev, *top_p_dev, u, lane, sparse_ids_out,
-        sparse_probs_out);
-    if (lane == 0) *out_token = chosen;
+        sparse_probs_out, &top_p0);
+    if (lane == 0) {
+        *out_token = chosen;
+        if (top_prob_out != nullptr) *top_prob_out = top_p0;
+    }
 }
 
 __global__ void __launch_bounds__(k_res_threads)
@@ -491,7 +496,8 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
 void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_dev, int k_elems,
                         const float* temp_dev, const int32_t* top_k_dev, const float* top_p_dev,
                         const uint64_t* seed_dev, int step_idx, int32_t* out_token_dev,
-                        int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream) {
+                        int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream,
+                        float* top_prob_out_dev) {
     SEPPIA_CHECK(cand_ids_dev != nullptr && cand_logits_dev != nullptr && temp_dev != nullptr &&
                      top_k_dev != nullptr && top_p_dev != nullptr && seed_dev != nullptr &&
                      out_token_dev != nullptr && sparse_ids_out_dev != nullptr &&
@@ -501,7 +507,7 @@ void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_de
                  "head::sample_sparse_topk: k_elems must be in 1..32");
     sample_sparse_topk_kernel<<<1, 32, 0, stream>>>(
         cand_ids_dev, cand_logits_dev, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx,
-        out_token_dev, sparse_ids_out_dev, sparse_probs_out_dev);
+        out_token_dev, sparse_ids_out_dev, sparse_probs_out_dev, top_prob_out_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

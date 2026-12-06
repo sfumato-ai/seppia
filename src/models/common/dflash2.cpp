@@ -38,6 +38,10 @@ namespace {
 
 constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
 constexpr float k_draft_temp_scale = 0.80f;
+constexpr float k_default_step_cost_ratio = 0.095f;
+constexpr float k_default_c0_ratio = 0.80f;
+constexpr int k_min_selector_top_k = 24;
+constexpr int k_suffix_t1_min_len = 8;
 
 struct DraftView {
     const Config* cfg = nullptr;
@@ -46,6 +50,8 @@ struct DraftView {
     const int32_t* row_map_dev = nullptr;
     int max_tokens = 0;
     float min_confidence = 0.0f;
+    float step_cost_ratio = 0.0f;
+    float c0_ratio = 0.0f;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
     nn::RmsNorm<__nv_bfloat16> final_norm{};
@@ -391,7 +397,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                0.0f, num_pred, top_k, rank, post_cap, v.params->draft_tokens,
                                &v.params->draft_count, v.params->draft_confidences,
                                v.min_confidence, c.stream, &v.params->top_k, &v.params->top_p,
-                               &v.params->seed, v.params->sparse_ids, v.params->sparse_probs);
+                               &v.params->seed, v.params->sparse_ids, v.params->sparse_probs,
+                               v.step_cost_ratio, v.c0_ratio);
     }
 }
 
@@ -571,24 +578,35 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
   public:
     HybridDFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                   const std::filesystem::path& model_path,
-                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
+                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream,
+                  draft::Kind kind = draft::Kind::hybrid)
         : SuffixHybridMixin("seppia.draft.hybrid_dflash2.v1", settings, max_ctx_tokens,
                             draft::k_suffix_placeholder_sentinel, settings, facts, use_cuda_graphs,
-                            model_path, shared_weights, max_ctx_tokens, stream) {
+                            model_path, shared_weights, max_ctx_tokens, stream),
+          kind_(kind) {
         placeholder_id_ = inner_.config().mask_token_id;
     }
 
+    draft::Kind kind() const noexcept override { return kind_; }
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
 
     void set_sampling(int32_t top_k, float top_p) noexcept override {
         inner_.set_sampling(top_k, top_p);
     }
 
+    std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
+        if (temperature <= 0.0f) return strong_suffix_match(0.0f);
+        const draft::SuffixMatch m =
+            suffix_.lookup(std::min(inner_.max_tokens(), draft::k_suffix_max_tokens));
+        if (m.count >= 2 && m.match_len >= k_suffix_t1_min_len) return m;
+        return std::nullopt;
+    }
+
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
         suffix_.append(token_pos, anchor_arr);
-        if (auto match = strong_suffix_match(temperature)) {
+        if (auto match = lookup_override(temperature)) {
             return inner_.override_proposal(
                 std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
                 stream);
@@ -603,7 +621,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         SEPPIA_CHECK(!verified_tokens.empty(),
                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
         suffix_.append(first_verified_pos, verified_tokens);
-        if (auto match = strong_suffix_match(temperature)) {
+        if (auto match = lookup_override(temperature)) {
             const int commit_rows = static_cast<int>(verified_tokens.size());
             const int commit_start = first_verified_pos - 1;
             inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
@@ -614,6 +632,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                               first_verified_pos, temperature, seed, stream);
     }
+
+  private:
+    draft::Kind kind_ = draft::Kind::hybrid;
 };
 
 }
@@ -704,6 +725,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                        std::fabs(settings.min_confidence - 0.8f) > 1e-6f)
                           ? settings.min_confidence
                           : 0.0f),
+      step_cost_ratio_(k_default_step_cost_ratio),
+      c0_ratio_(k_default_c0_ratio),
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
@@ -727,6 +750,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     SEPPIA_CHECK(valid_vocab_ >= cfg_.selector_top_k,
                  "dflash2: valid_vocab_size smaller than selector_top_k");
+    cfg_.selector_top_k =
+        std::min(valid_vocab_, std::clamp(std::max(cfg_.selector_top_k, k_min_selector_top_k), 1,
+                                          k_max_top_k));
 
     shared_ = shared_weights;
 
@@ -1104,6 +1130,8 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.row_map_dev = st.row_map_dev;
     dv.max_tokens = max_tokens_;
     dv.min_confidence = min_confidence_;
+    dv.step_cost_ratio = step_cost_ratio_;
+    dv.c0_ratio = c0_ratio_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
     dv.lm_head = {shared_.unembed, &facts_, &paths_, k_blas_ws_bytes};
     dv.final_norm = final_norm_;
