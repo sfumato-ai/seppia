@@ -687,6 +687,11 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
             CUDA_CHECK(pdl_launch(moe_down_q4k_m1_direct_kernel<kH, kI, kE>, dim3(kH / 4),
                                   dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
                                   conv_state, out_f32, conv_hist_f32));
+        } else if constexpr (kF == weights::ExpertFormat::q5_k ||
+                             kF == weights::ExpertFormat::q6_k) {
+            CUDA_CHECK(pdl_launch(moe_down_kquant_m1_direct_kernel<kH, kI, kF, kE>, dim3(kH / 4),
+                                  dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+                                  conv_state, out_f32, conv_hist_f32));
         } else {
             CUDA_CHECK(pdl_launch(moe_down_q8_m1_fast_kernel<kH, kI, kF, kE>, dim3(kH / 8),
                                   dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
@@ -744,7 +749,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
         if (ws.scratch != nullptr && ws.scratch_bytes >= q8_bytes) {
             auto* q_act = static_cast<Q8Block*>(ws.scratch);
             CUDA_CHECK(pdl_launch(
-                quantize_q8_1_global_kernel<kI, kF == weights::ExpertFormat::q4_k>, dim3(nslots),
+                quantize_q8_1_global_kernel<kI, k_q8_needs_sum<kF>>, dim3(nslots),
                 dim3(64), 0, stream, enable_pdl, act_bf16, nslots, q_act));
             dispatch_bool(use_tree, [&](auto tree_c) {
                 CUDA_CHECK(pdl_launch(
@@ -795,7 +800,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     } else if (fmt == weights::ExpertFormat::mxfp8) {
         use_split = paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k;
     } else if (kH == 2048 && kI == 512 && kExperts == 256 &&
-               (fmt == weights::ExpertFormat::iq4_xs || fmt == weights::ExpertFormat::q4_k)) {
+               (fmt == weights::ExpertFormat::iq4_xs || fmt == weights::ExpertFormat::q4_k ||
+                fmt == weights::ExpertFormat::q5_k || fmt == weights::ExpertFormat::q6_k)) {
         use_split = false;
     } else {
         use_split = paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k && ws.scratch != nullptr &&
@@ -843,7 +849,11 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                              (std::decay_t<decltype(fmt_tag)>::value ==
                                   weights::ExpertFormat::iq4_xs ||
                               std::decay_t<decltype(fmt_tag)>::value ==
-                                  weights::ExpertFormat::q4_k)) {
+                                  weights::ExpertFormat::q4_k ||
+                              std::decay_t<decltype(fmt_tag)>::value ==
+                                  weights::ExpertFormat::q5_k ||
+                              std::decay_t<decltype(fmt_tag)>::value ==
+                                  weights::ExpertFormat::q6_k)) {
             dispatch_evict(evict_first, [&](auto evict_c) {
                 launch_down_q4_fast<kH, kI, kExperts, std::decay_t<decltype(fmt_tag)>::value,
                                     std::decay_t<decltype(evict_c)>::value>(

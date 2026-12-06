@@ -138,8 +138,11 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
         dec.w[5] = iq4nl_decode4_nibbles((q01.y >> 4) & 0x0F0F0F0Fu);
         dec.w[6] = iq4nl_decode4_nibbles((q23.x >> 4) & 0x0F0F0F0Fu);
         dec.w[7] = iq4nl_decode4_nibbles((q23.y >> 4) & 0x0F0F0F0Fu);
-    } else {
-        const uint32_t* blk = sw + sb * 36;
+    } else if constexpr (k_fmt == weights::ExpertFormat::q4_k ||
+                         k_fmt == weights::ExpertFormat::q5_k) {
+        constexpr int k_blk_words = (k_fmt == weights::ExpertFormat::q5_k) ? 44 : 36;
+        constexpr int k_qs_off = (k_fmt == weights::ExpertFormat::q5_k) ? 12 : 4;
+        const uint32_t* blk = sw + sb * k_blk_words;
         const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
         const int s = l8 >> 1;
@@ -157,17 +160,59 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
         }
         dec.d = dm.x * static_cast<float>(sc);
         dec.mn = dm.y * static_cast<float>(mn);
-        const uint4 qa = *reinterpret_cast<const uint4*>(blk + 4 + 8 * s);
-        const uint4 qb = *reinterpret_cast<const uint4*>(blk + 4 + 8 * s + 4);
+        const uint4 qa = *reinterpret_cast<const uint4*>(blk + k_qs_off + 8 * s);
+        const uint4 qb = *reinterpret_cast<const uint4*>(blk + k_qs_off + 8 * s + 4);
         const int shn = 4 * p;
-        dec.w[0] = static_cast<int32_t>((qa.x >> shn) & 0x0F0F0F0Fu);
-        dec.w[1] = static_cast<int32_t>((qa.y >> shn) & 0x0F0F0F0Fu);
-        dec.w[2] = static_cast<int32_t>((qa.z >> shn) & 0x0F0F0F0Fu);
-        dec.w[3] = static_cast<int32_t>((qa.w >> shn) & 0x0F0F0F0Fu);
-        dec.w[4] = static_cast<int32_t>((qb.x >> shn) & 0x0F0F0F0Fu);
-        dec.w[5] = static_cast<int32_t>((qb.y >> shn) & 0x0F0F0F0Fu);
-        dec.w[6] = static_cast<int32_t>((qb.z >> shn) & 0x0F0F0F0Fu);
-        dec.w[7] = static_cast<int32_t>((qb.w >> shn) & 0x0F0F0F0Fu);
+        uint32_t w0 = (qa.x >> shn) & 0x0F0F0F0Fu;
+        uint32_t w1 = (qa.y >> shn) & 0x0F0F0F0Fu;
+        uint32_t w2 = (qa.z >> shn) & 0x0F0F0F0Fu;
+        uint32_t w3 = (qa.w >> shn) & 0x0F0F0F0Fu;
+        uint32_t w4 = (qb.x >> shn) & 0x0F0F0F0Fu;
+        uint32_t w5 = (qb.y >> shn) & 0x0F0F0F0Fu;
+        uint32_t w6 = (qb.z >> shn) & 0x0F0F0F0Fu;
+        uint32_t w7 = (qb.w >> shn) & 0x0F0F0F0Fu;
+        if constexpr (k_fmt == weights::ExpertFormat::q5_k) {
+            const uint4 qh_a = *reinterpret_cast<const uint4*>(blk + 4);
+            const uint4 qh_b = *reinterpret_cast<const uint4*>(blk + 8);
+            w0 |= q5k_hi_bit(qh_a.x, l8);
+            w1 |= q5k_hi_bit(qh_a.y, l8);
+            w2 |= q5k_hi_bit(qh_a.z, l8);
+            w3 |= q5k_hi_bit(qh_a.w, l8);
+            w4 |= q5k_hi_bit(qh_b.x, l8);
+            w5 |= q5k_hi_bit(qh_b.y, l8);
+            w6 |= q5k_hi_bit(qh_b.z, l8);
+            w7 |= q5k_hi_bit(qh_b.w, l8);
+        }
+        dec.w[0] = static_cast<int32_t>(w0);
+        dec.w[1] = static_cast<int32_t>(w1);
+        dec.w[2] = static_cast<int32_t>(w2);
+        dec.w[3] = static_cast<int32_t>(w3);
+        dec.w[4] = static_cast<int32_t>(w4);
+        dec.w[5] = static_cast<int32_t>(w5);
+        dec.w[6] = static_cast<int32_t>(w6);
+        dec.w[7] = static_cast<int32_t>(w7);
+    } else {
+        const auto* blk_bytes = reinterpret_cast<const uint8_t*>(sw) + sb * sizeof(BlockQ6_K);
+        const bool odd = (sb & 1) != 0;
+        const auto* b32 = reinterpret_cast<const uint32_t*>(odd ? (blk_bytes - 2) : blk_bytes);
+        auto read_u32 = [&](int word_idx) -> uint32_t {
+            if (!odd) return b32[word_idx];
+            return prmt(b32[word_idx], b32[word_idx + 1], 0x5432u);
+        };
+        const int half = l8 >> 2;
+        const int q_idx = l8 & 3;
+        const int ql_base = half * 16 + ((q_idx & 1) ? 8 : 0);
+        const int qh_base = 32 + half * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t ql = read_u32(ql_base + j);
+            const uint32_t qh = read_u32(qh_base + j);
+            const uint32_t lo = (q_idx >= 2) ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
+            dec.w[j] = static_cast<int32_t>(q6_sub32_u32(lo | q6k_hi2_bits(qh, q_idx)));
+        }
+        const float d = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(blk_bytes + 208));
+        dec.d = d * static_cast<float>(static_cast<int8_t>(blk_bytes[192 + 2 * l8]));
+        dec.mn = d * static_cast<float>(static_cast<int8_t>(blk_bytes[192 + 2 * l8 + 1]));
     }
     return dec;
 }
@@ -175,34 +220,52 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
 template <weights::ExpertFormat k_fmt>
 __device__ __forceinline__ float dot_half_lane(const DecodedHalfRow<k_fmt>& dec, int4 xlo,
                                                int4 xhi, float xd, int16_t xsum) {
-    int dp = __dp4a(dec.w[0], xlo.x, 0);
-    dp = __dp4a(dec.w[1], xlo.y, dp);
-    dp = __dp4a(dec.w[2], xlo.z, dp);
-    dp = __dp4a(dec.w[3], xlo.w, dp);
-    dp = __dp4a(dec.w[4], xhi.x, dp);
-    dp = __dp4a(dec.w[5], xhi.y, dp);
-    dp = __dp4a(dec.w[6], xhi.z, dp);
-    dp = __dp4a(dec.w[7], xhi.w, dp);
-    if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
+    if constexpr (k_fmt == weights::ExpertFormat::q6_k) {
         (void)xsum;
-        return (dec.d * xd) * static_cast<float>(dp);
+        int dp0 = __dp4a(dec.w[0], xlo.x, 0);
+        dp0 = __dp4a(dec.w[1], xlo.y, dp0);
+        dp0 = __dp4a(dec.w[2], xlo.z, dp0);
+        dp0 = __dp4a(dec.w[3], xlo.w, dp0);
+        int dp1 = __dp4a(dec.w[4], xhi.x, 0);
+        dp1 = __dp4a(dec.w[5], xhi.y, dp1);
+        dp1 = __dp4a(dec.w[6], xhi.z, dp1);
+        dp1 = __dp4a(dec.w[7], xhi.w, dp1);
+        return xd * fmaf(dec.d, static_cast<float>(dp0), dec.mn * static_cast<float>(dp1));
     } else {
-        return xd * fmaf(dec.d, static_cast<float>(dp), -dec.mn * static_cast<float>(xsum));
+        int dp = __dp4a(dec.w[0], xlo.x, 0);
+        dp = __dp4a(dec.w[1], xlo.y, dp);
+        dp = __dp4a(dec.w[2], xlo.z, dp);
+        dp = __dp4a(dec.w[3], xlo.w, dp);
+        dp = __dp4a(dec.w[4], xhi.x, dp);
+        dp = __dp4a(dec.w[5], xhi.y, dp);
+        dp = __dp4a(dec.w[6], xhi.z, dp);
+        dp = __dp4a(dec.w[7], xhi.w, dp);
+        if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
+            (void)xsum;
+            return (dec.d * xd) * static_cast<float>(dp);
+        } else {
+            return xd * fmaf(dec.d, static_cast<float>(dp), -dec.mn * static_cast<float>(xsum));
+        }
     }
 }
 
+template <weights::ExpertFormat k_fmt>
+inline constexpr int k_up_cpasync_warps =
+    (k_fmt == weights::ExpertFormat::q5_k || k_fmt == weights::ExpertFormat::q6_k) ? 16 : 20;
+
 template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_split, bool k_softcap,
           l2::Evict E>
-__global__ void __launch_bounds__(640, 2)
+__global__ void __launch_bounds__(k_up_cpasync_warps<k_fmt> * 32, 2)
 moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                                const uint8_t* __restrict__ w, int m, uint16_t* __restrict__ out) {
     static_assert(kH == 2048);
-    constexpr int k_warps = 20;
+    constexpr int k_warps = k_up_cpasync_warps<k_fmt>;
     constexpr int k_blocks = kH / 32;
-    constexpr bool k_need_sum = (k_fmt == weights::ExpertFormat::q4_k);
+    constexpr bool k_need_sum = k_q8_needs_sum<k_fmt>;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kH);
-    constexpr int k_sw_words = (k_fmt == weights::ExpertFormat::iq4_xs) ? 272 : 288;
-    constexpr int k_tail = (k_fmt == weights::ExpertFormat::iq4_xs) ? 4 : 8;
+    constexpr int k_sw_words = static_cast<int>(k_rb / 4);
+    constexpr int k_full_passes = static_cast<int>(k_rb / 512);
+    constexpr int k_tail = static_cast<int>((k_rb % 512) / 16);
 
     __shared__ int4 q_qs[k_max_m][132];
     __shared__ float q_d[k_max_m][k_blocks];
@@ -248,10 +311,16 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
     auto cp_async_row = [&](std::size_t row_idx) {
         const uint8_t* src_ptr = w + row_idx * k_rb;
         uint8_t* dst_ptr = reinterpret_cast<uint8_t*>(s_w[warp]);
-        l2::cp_async16<E>(dst_ptr + lane * 16, src_ptr + lane * 16, pol);
-        l2::cp_async16<E>(dst_ptr + 512 + lane * 16, src_ptr + 512 + lane * 16, pol);
-        if (lane < k_tail) {
-            l2::cp_async16<E>(dst_ptr + 1024 + lane * 16, src_ptr + 1024 + lane * 16, pol);
+#pragma unroll
+        for (int pass = 0; pass < k_full_passes; ++pass) {
+            const int off = pass * 512 + lane * 16;
+            l2::cp_async16<E>(dst_ptr + off, src_ptr + off, pol);
+        }
+        if constexpr (k_tail > 0) {
+            if (lane < k_tail) {
+                const int off = k_full_passes * 512 + lane * 16;
+                l2::cp_async16<E>(dst_ptr + off, src_ptr + off, pol);
+            }
         }
         cp_async_commit();
     };
@@ -272,7 +341,7 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
         const int t = tid & 3;
         const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
         const int total = m * k_blocks;
-        for (int bi = grp; bi < total; bi += 160) {
+        for (int bi = grp; bi < total; bi += k_warps * 8) {
             const int mi = bi / k_blocks;
             const int b = bi - mi * k_blocks;
             const uint4 v = load_ro_u4(x + static_cast<std::size_t>(mi) * kH + b * 32 + t * 8);
@@ -386,11 +455,12 @@ void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, cons
     constexpr auto k_fn =
         moe_up_q8_multi_cpasync_kernel<kH, kI, kExperts, k_fmt, k_split, k_softcap, E>;
     set_smem_carveout_once<k_fn>(100);
+    constexpr int k_warps = k_up_cpasync_warps<k_fmt>;
     const int sms = facts.sms > 0 ? facts.sms : 128;
     const int max_tasks = m * k_topk * kI;
-    const int grid_x = std::min(sms * 2, (max_tasks + 19) / 20);
-    CUDA_CHECK(pdl_launch(k_fn, dim3(grid_x), dim3(640), 0, stream, enable_pdl, x_bf16, idx, w, m,
-                          out_bf16));
+    const int grid_x = std::min(sms * 2, (max_tasks + k_warps - 1) / k_warps);
+    CUDA_CHECK(pdl_launch(k_fn, dim3(grid_x), dim3(k_warps * 32), 0, stream, enable_pdl, x_bf16,
+                          idx, w, m, out_bf16));
 }
 
 template <int kH, int kI, int kExperts, bool k_softcap>
@@ -436,7 +506,11 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                              (std::decay_t<decltype(fmt_tag)>::value ==
                                   weights::ExpertFormat::iq4_xs ||
                               std::decay_t<decltype(fmt_tag)>::value ==
-                                  weights::ExpertFormat::q4_k)) {
+                                  weights::ExpertFormat::q4_k ||
+                              std::decay_t<decltype(fmt_tag)>::value ==
+                                  weights::ExpertFormat::q5_k ||
+                              std::decay_t<decltype(fmt_tag)>::value ==
+                                  weights::ExpertFormat::q6_k)) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_evict(evict_first, [&](auto evict_c) {

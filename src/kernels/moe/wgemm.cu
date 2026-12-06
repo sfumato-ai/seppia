@@ -920,13 +920,16 @@ struct WgemmQ8Args {
     int k = 0;
 };
 
-template <int k_tm>
+template <int k_tm, weights::ExpertFormat k_fmt>
 struct WgemmQ8Cfg {
     static constexpr int k_bk = 128;
     static constexpr int k_kch = k_bk / 16;
-    static constexpr int k_as = (k_tm == 128) ? 3 : 2;
-    static constexpr int k_ws = (k_tm == 128) ? 3 : 2;
-    static constexpr int k_wstride_bytes = 80;
+    static constexpr bool k_compact =
+        (k_fmt == weights::ExpertFormat::iq4_xs || k_fmt == weights::ExpertFormat::q4_k);
+    static constexpr int k_as = (k_compact && k_tm == 128) ? 3 : 2;
+    static constexpr int k_ws = (k_compact && k_tm == 128) ? 3 : 2;
+    static constexpr int k_wstride_bytes =
+        k_compact ? 80 : (k_fmt == weights::ExpertFormat::q5_k ? 112 : 120);
     static constexpr int k_a_bytes = k_tm * k_bk;
     static constexpr int k_ads_bytes = k_tm * 4 * static_cast<int>(sizeof(float2));
     static constexpr int k_w_bytes = k_tn * k_wstride_bytes;
@@ -934,8 +937,31 @@ struct WgemmQ8Cfg {
     static constexpr int k_off_w = k_off_ads + k_as * k_ads_bytes;
     static constexpr int k_smem_bytes = k_off_w + k_ws * k_w_bytes;
     static_assert(k_smem_bytes <= 101376);
-    static_assert(k_tm > 64 || k_smem_bytes <= 49152);
+    static_assert(k_tm > 64 || !k_compact || k_smem_bytes <= 49152);
+    static_assert(k_tm > 32 || k_smem_bytes <= 49152);
 };
+
+constexpr int wgemm_q8_smem_bytes(int tile_m, weights::ExpertFormat fmt) noexcept {
+    if (fmt == weights::ExpertFormat::q5_k) {
+        return tile_m == 32 ? WgemmQ8Cfg<32, weights::ExpertFormat::q5_k>::k_smem_bytes
+                            : (tile_m == 64 ? WgemmQ8Cfg<64, weights::ExpertFormat::q5_k>::k_smem_bytes
+                                            : WgemmQ8Cfg<128, weights::ExpertFormat::q5_k>::k_smem_bytes);
+    }
+    if (fmt == weights::ExpertFormat::q6_k) {
+        return tile_m == 32 ? WgemmQ8Cfg<32, weights::ExpertFormat::q6_k>::k_smem_bytes
+                            : (tile_m == 64 ? WgemmQ8Cfg<64, weights::ExpertFormat::q6_k>::k_smem_bytes
+                                            : WgemmQ8Cfg<128, weights::ExpertFormat::q6_k>::k_smem_bytes);
+    }
+    return tile_m == 32 ? WgemmQ8Cfg<32, weights::ExpertFormat::q4_k>::k_smem_bytes
+                        : (tile_m == 64 ? WgemmQ8Cfg<64, weights::ExpertFormat::q4_k>::k_smem_bytes
+                                        : WgemmQ8Cfg<128, weights::ExpertFormat::q4_k>::k_smem_bytes);
+}
+
+__device__ __forceinline__ uint32_t lds_u32_off2(const unsigned char* base, int byte_off, int odd) {
+    const auto* p = reinterpret_cast<const uint32_t*>(base + byte_off);
+    if (!odd) return p[0];
+    return prmt(p[0], p[1], 0x5432u);
+}
 
 // C = 0x4B400000 (1.5*2^23) lets __uint_as_float(d) - 12582912.0f convert |dot| < 2^22 in 1 FADD.
 __device__ __forceinline__ void mma_m16n8k32_s8_bias(int32_t (&d)[4], const uint32_t (&a)[4],
@@ -1006,7 +1032,7 @@ template <weights::ExpertFormat k_fmt>
 __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t slot, int tid,
                                                const uint8_t* wbase0, const uint8_t* wbase1,
                                                int row_bytes, int ks) {
-    constexpr int k_wstride = 80;
+    constexpr int k_wstride = WgemmQ8Cfg<32, k_fmt>::k_wstride_bytes;
     unsigned char* ws = w_smem + slot;
     const int sb = ks >> 1;
     const int half = ks & 1;
@@ -1026,7 +1052,7 @@ __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t s
         } else if (tid < 128) {
             cp_async8(ws + tid * k_wstride, wbase1 + (tid - 64) * row_bytes + sb_off);
         }
-    } else {
+    } else if constexpr (k_fmt == weights::ExpertFormat::q4_k) {
         const int sb_off = sb * 144;
         const int qs_off = sb_off + 16 + half * 64;
         const int r = tid >> 2;
@@ -1038,14 +1064,81 @@ __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t s
         } else if (tid < 128) {
             cp_async16(ws + tid * k_wstride, wbase1 + (tid - 64) * row_bytes + sb_off);
         }
+    } else if constexpr (k_fmt == weights::ExpertFormat::q5_k) {
+        const int sb_off = sb * 176;
+        const int qs_off = sb_off + 48 + half * 64;
+        const int r = tid >> 2;
+        const int c16 = (tid & 3) * 16;
+        cp_async16(ws + r * k_wstride + 48 + c16, wbase0 + r * row_bytes + qs_off + c16);
+        cp_async16(ws + (64 + r) * k_wstride + 48 + c16, wbase1 + r * row_bytes + qs_off + c16);
+        const int rh = tid >> 1;
+        const int h16 = (tid & 1) * 16;
+        const uint8_t* hsrc =
+            (rh < 64) ? (wbase0 + rh * row_bytes) : (wbase1 + (rh - 64) * row_bytes);
+        cp_async16(ws + rh * k_wstride + h16, hsrc + sb_off + h16);
+        if (tid < 128) {
+            const uint8_t* qhsrc =
+                (tid < 64) ? (wbase0 + tid * row_bytes) : (wbase1 + (tid - 64) * row_bytes);
+            cp_async16(ws + tid * k_wstride + 32, qhsrc + sb_off + 32);
+        }
+    } else {
+        const int odd = sb & 1;
+        const int shift = odd ? 2 : 0;
+        const int blk_off = sb * 210 - shift;
+        {
+            const int r0 = tid >> 4;
+            const int w4 = (tid & 15) * 4;
+            const int src_off = r0 * row_bytes + blk_off + half * 64 + w4;
+            int dst_off = r0 * k_wstride + w4;
+            int roff = 0;
+#pragma unroll 1
+            for (int j = 0; j < 4; ++j) {
+                cp_async4(ws + dst_off, wbase0 + src_off + roff);
+                cp_async4(ws + dst_off + 64 * k_wstride, wbase1 + src_off + roff);
+                dst_off += 16 * k_wstride;
+                roff += 16 * row_bytes;
+            }
+        }
+        {
+            const int r0 = tid >> 3;
+            const int w4 = (tid & 7) * 4;
+            const int src_off = r0 * row_bytes + blk_off + 128 + half * 32 + w4;
+            int dst_off = r0 * k_wstride + 68 + w4;
+            int roff = 0;
+#pragma unroll 1
+            for (int j = 0; j < 2; ++j) {
+                cp_async4(ws + dst_off, wbase0 + src_off + roff);
+                cp_async4(ws + dst_off + 64 * k_wstride, wbase1 + src_off + roff);
+                dst_off += 32 * k_wstride;
+                roff += 32 * row_bytes;
+            }
+        }
+        {
+            const int r = tid >> 1;
+            const int w4 = (tid & 1) * 4;
+            const uint8_t* sr =
+                (r < 64) ? (wbase0 + r * row_bytes) : (wbase1 + (r - 64) * row_bytes);
+            cp_async4(ws + r * k_wstride + 104 + w4, sr + blk_off + 192 + half * 8 + w4);
+        }
+        if (tid < 128) {
+            const uint8_t* sr =
+                (tid < 64) ? (wbase0 + tid * row_bytes) : (wbase1 + (tid - 64) * row_bytes);
+            unsigned char* dr = ws + tid * k_wstride;
+            cp_async4(dr + 116, sr + sb * 210 + (odd ? 206 : 208));
+            if (odd) {
+                cp_async4(dr + 64, sr + blk_off + half * 64 + 64);
+                cp_async4(dr + 100, sr + blk_off + 128 + half * 32 + 32);
+                cp_async4(dr + 112, sr + blk_off + 192 + half * 8 + 8);
+            }
+        }
     }
 }
 
-template <int k_tm>
+template <int k_tm, weights::ExpertFormat k_fmt>
 __device__ __forceinline__ void load_a_half_q8(uint32_t a_smem_addr, int slot, uint32_t adst0,
                                                int tid, const int8_t* (&asrc)[k_tm / 32],
                                                uint32_t asz_mask, const float2*& dssrc, int dssz) {
-    using C = WgemmQ8Cfg<k_tm>;
+    using C = WgemmQ8Cfg<k_tm, k_fmt>;
     const uint32_t a_base = a_smem_addr + static_cast<uint32_t>(slot * C::k_a_bytes);
 #pragma unroll
     for (int i = 0; i < k_tm / 32; ++i) {
@@ -1062,16 +1155,19 @@ __device__ __forceinline__ void load_a_half_q8(uint32_t a_smem_addr, int slot, u
 }
 
 template <weights::ExpertFormat k_fmt>
-__device__ __forceinline__ void decode_q8_scale(const unsigned char* row_blk, int ib,
+__device__ __forceinline__ void decode_q8_scale(const unsigned char* row_blk, int ib, int odd,
                                                 float& d_sub, float& m_sub) {
     if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
+        (void)odd;
         const uint2 hdr = *reinterpret_cast<const uint2*>(row_blk);
         const int ls = static_cast<int>(((hdr.y >> (4 * ib)) & 0x0Fu) |
                                         (((hdr.x >> (16 + 2 * ib)) & 3u) << 4));
         d_sub = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x))) *
                 static_cast<float>(ls - 32);
         m_sub = 0.0f;
-    } else {
+    } else if constexpr (k_fmt == weights::ExpertFormat::q4_k ||
+                         k_fmt == weights::ExpertFormat::q5_k) {
+        (void)odd;
         const uint4 hdr = *reinterpret_cast<const uint4*>(row_blk);
         const int kk = ib & 3;
         const uint32_t sc =
@@ -1084,19 +1180,30 @@ __device__ __forceinline__ void decode_q8_scale(const unsigned char* row_blk, in
                 static_cast<float>(sc);
         m_sub = __half2float(__ushort_as_half(static_cast<uint16_t>(hdr.x >> 16))) *
                 static_cast<float>(mv);
+    } else {
+        const int kk = ib & 3;
+        const uint32_t d_word = *reinterpret_cast<const uint32_t*>(row_blk + 116);
+        const uint16_t d_bits = static_cast<uint16_t>(odd ? (d_word >> 16) : (d_word & 0xFFFFu));
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const int sc_off = 104 + (odd ? 2 : 0) + 2 * kk;
+        d_sub = d * static_cast<float>(static_cast<int8_t>(row_blk[sc_off]));
+        m_sub = d * static_cast<float>(static_cast<int8_t>(row_blk[sc_off + 1]));
     }
 }
 
 template <weights::ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, int k_mt>
 __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a_stage,
                                              const float2* ads_stage, uint32_t a_off0, int warp,
-                                             int lane, int c, int half,
+                                             int lane, int c, int ks,
                                              float (&acc)[k_tm / 16][2][4]) {
-    using C = WgemmQ8Cfg<k_tm>;
+    using C = WgemmQ8Cfg<k_tm, k_fmt>;
     const int g = lane >> 2;
+    const int half = ks & 1;
+    const int odd = (ks >> 1) & 1;
 
 #pragma unroll 1
     for (int kk = 0; kk < 4; ++kk) {
+        const int ib = half * 4 + kk;
         uint32_t b0[2];
         uint32_t b1[2];
         float dw[2][2];
@@ -1110,7 +1217,7 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                 const uint32_t q32 = *reinterpret_cast<const uint32_t*>(rb + 16 + kk * 16 + c * 4);
                 b0[nt] = iq4_lo_to_s8x4(q32);
                 b1[nt] = iq4_hi_to_s8x4(q32);
-            } else {
+            } else if constexpr (k_fmt == weights::ExpertFormat::q4_k) {
                 const unsigned char* ql = rb + 16 + (kk >> 1) * 32;
                 const uint32_t u0 = *reinterpret_cast<const uint32_t*>(ql + c * 4);
                 const uint32_t u1 = *reinterpret_cast<const uint32_t*>(ql + 16 + c * 4);
@@ -1121,21 +1228,42 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                     b0[nt] = u0 & 0x0F0F0F0Fu;
                     b1[nt] = u1 & 0x0F0F0F0Fu;
                 }
+            } else if constexpr (k_fmt == weights::ExpertFormat::q5_k) {
+                const unsigned char* ql = rb + 48 + (kk >> 1) * 32;
+                const uint32_t u0 = *reinterpret_cast<const uint32_t*>(ql + c * 4);
+                const uint32_t u1 = *reinterpret_cast<const uint32_t*>(ql + 16 + c * 4);
+                const uint32_t h0 = *reinterpret_cast<const uint32_t*>(rb + 16 + c * 4);
+                const uint32_t h1 = *reinterpret_cast<const uint32_t*>(rb + 32 + c * 4);
+                const uint32_t lo0 = (kk & 1) ? ((u0 >> 4) & 0x0F0F0F0Fu) : (u0 & 0x0F0F0F0Fu);
+                const uint32_t lo1 = (kk & 1) ? ((u1 >> 4) & 0x0F0F0F0Fu) : (u1 & 0x0F0F0F0Fu);
+                b0[nt] = lo0 | q5k_hi_bit(h0, ib);
+                b1[nt] = lo1 | q5k_hi_bit(h1, ib);
+            } else {
+                const int ql_off = (kk & 1) ? 32 : 0;
+                const uint32_t ql0 = lds_u32_off2(rb, ql_off + c * 4, odd);
+                const uint32_t ql1 = lds_u32_off2(rb, ql_off + 16 + c * 4, odd);
+                const uint32_t qh0 = lds_u32_off2(rb, 68 + c * 4, odd);
+                const uint32_t qh1 = lds_u32_off2(rb, 68 + 16 + c * 4, odd);
+                const uint32_t lo0 = (kk >= 2) ? ((ql0 >> 4) & 0x0F0F0F0Fu) : (ql0 & 0x0F0F0F0Fu);
+                const uint32_t lo1 = (kk >= 2) ? ((ql1 >> 4) & 0x0F0F0F0Fu) : (ql1 & 0x0F0F0F0Fu);
+                b0[nt] = q6_sub32_u32(lo0 | q6k_hi2_bits(qh0, kk));
+                b1[nt] = q6_sub32_u32(lo1 | q6k_hi2_bits(qh1, kk));
             }
             const int col0 = base_n + c * 2;
-            const int ib = half * 4 + kk;
-            decode_q8_scale<k_fmt>(ws + col0 * C::k_wstride_bytes, ib, dw[nt][0], mw[nt][0]);
-            decode_q8_scale<k_fmt>(ws + (col0 + 1) * C::k_wstride_bytes, ib, dw[nt][1], mw[nt][1]);
+            decode_q8_scale<k_fmt>(ws + col0 * C::k_wstride_bytes, ib, odd, dw[nt][0], mw[nt][0]);
+            decode_q8_scale<k_fmt>(ws + (col0 + 1) * C::k_wstride_bytes, ib, odd, dw[nt][1],
+                                   mw[nt][1]);
         }
 
         const uint32_t a_kk = a_stage + (a_off0 ^ static_cast<uint32_t>(kk << 5));
+        constexpr bool k_single_a = (k_tm == 64 || k_fmt == weights::ExpertFormat::q6_k);
         uint32_t a0[4];
         uint32_t a1[4];
-        if constexpr (k_tm != 64) ldmatrix_x4(a0, a_kk);
+        if constexpr (!k_single_a) ldmatrix_x4(a0, a_kk);
 #pragma unroll
         for (int mt = 0; mt < k_mt; ++mt) {
-            uint32_t (&ac)[4] = (k_tm == 64) ? a0 : ((mt & 1) ? a1 : a0);
-            if constexpr (k_tm == 64) {
+            uint32_t (&ac)[4] = k_single_a ? a0 : ((mt & 1) ? a1 : a0);
+            if constexpr (k_single_a) {
                 ldmatrix_x4(ac, a_kk + static_cast<uint32_t>(mt * 16 * C::k_bk));
             } else {
                 uint32_t (&an)[4] = (mt & 1) ? a0 : a1;
@@ -1148,21 +1276,44 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 int32_t t[4];
-                mma_m16n8k32_s8_bias(t, ac, b0[nt], b1[nt]);
-                if constexpr (k_fmt == weights::ExpertFormat::q4_k) {
-                    acc[mt][nt][0] = fmaf(-ar0.y, mw[nt][0], acc[mt][nt][0]);
-                    acc[mt][nt][1] = fmaf(-ar0.y, mw[nt][1], acc[mt][nt][1]);
-                    acc[mt][nt][2] = fmaf(-ar8.y, mw[nt][0], acc[mt][nt][2]);
-                    acc[mt][nt][3] = fmaf(-ar8.y, mw[nt][1], acc[mt][nt][3]);
+                if constexpr (k_fmt == weights::ExpertFormat::q6_k) {
+                    // Q6_K splits each 32-elem subblock into two 16-elem scales (b0=k[0..15], b1=k[16..31]).
+                    mma_m16n8k32_s8_bias(t, ac, b0[nt], 0u);
+                    acc[mt][nt][0] = fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
+                                          dw[nt][0] * ar0.x, acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
+                                          dw[nt][1] * ar0.x, acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
+                                          dw[nt][0] * ar8.x, acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
+                                          dw[nt][1] * ar8.x, acc[mt][nt][3]);
+                    mma_m16n8k32_s8_bias(t, ac, 0u, b1[nt]);
+                    acc[mt][nt][0] = fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
+                                          mw[nt][0] * ar0.x, acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
+                                          mw[nt][1] * ar0.x, acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
+                                          mw[nt][0] * ar8.x, acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
+                                          mw[nt][1] * ar8.x, acc[mt][nt][3]);
+                } else {
+                    mma_m16n8k32_s8_bias(t, ac, b0[nt], b1[nt]);
+                    if constexpr (k_fmt == weights::ExpertFormat::q4_k ||
+                                  k_fmt == weights::ExpertFormat::q5_k) {
+                        acc[mt][nt][0] = fmaf(-ar0.y, mw[nt][0], acc[mt][nt][0]);
+                        acc[mt][nt][1] = fmaf(-ar0.y, mw[nt][1], acc[mt][nt][1]);
+                        acc[mt][nt][2] = fmaf(-ar8.y, mw[nt][0], acc[mt][nt][2]);
+                        acc[mt][nt][3] = fmaf(-ar8.y, mw[nt][1], acc[mt][nt][3]);
+                    }
+                    acc[mt][nt][0] = fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
+                                          dw[nt][0] * ar0.x, acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
+                                          dw[nt][1] * ar0.x, acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
+                                          dw[nt][0] * ar8.x, acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
+                                          dw[nt][1] * ar8.x, acc[mt][nt][3]);
                 }
-                acc[mt][nt][0] = fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
-                                      dw[nt][0] * ar0.x, acc[mt][nt][0]);
-                acc[mt][nt][1] = fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f,
-                                      dw[nt][1] * ar0.x, acc[mt][nt][1]);
-                acc[mt][nt][2] = fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f,
-                                      dw[nt][0] * ar8.x, acc[mt][nt][2]);
-                acc[mt][nt][3] = fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f,
-                                      dw[nt][1] * ar8.x, acc[mt][nt][3]);
             }
         }
     }
@@ -1176,7 +1327,7 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, uint32_t a_s
                                                const int8_t* (&asrc)[k_tm / 32], uint32_t asz_mask,
                                                const float2* dssrc, int dssz,
                                                float (&acc)[k_tm / 16][2][4]) {
-    using C = WgemmQ8Cfg<k_tm>;
+    using C = WgemmQ8Cfg<k_tm, k_fmt>;
     unsigned char* w_smem = smem + C::k_off_w;
     const auto* ads_smem = reinterpret_cast<const float2*>(smem + C::k_off_ads);
     if constexpr (C::k_ws == 3) {
@@ -1184,7 +1335,7 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, uint32_t a_s
         for (int p = 0; p < preload; ++p) {
             load_w_half_q8<k_fmt>(w_smem, static_cast<uint32_t>(p * C::k_w_bytes), tid, wbase0,
                                   wbase1, row_bytes, p);
-            load_a_half_q8<k_tm>(a_smem_addr, p, adst0, tid, asrc, asz_mask, dssrc, dssz);
+            load_a_half_q8<k_tm, k_fmt>(a_smem_addr, p, adst0, tid, asrc, asz_mask, dssrc, dssz);
             cp_async_commit();
         }
         int cur = 0;
@@ -1200,20 +1351,21 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, uint32_t a_s
             if (ks + 2 < n_ks) {
                 load_w_half_q8<k_fmt>(w_smem, static_cast<uint32_t>(wr * C::k_w_bytes), tid, wbase0,
                                       wbase1, row_bytes, ks + 2);
-                load_a_half_q8<k_tm>(a_smem_addr, wr, adst0, tid, asrc, asz_mask, dssrc, dssz);
+                load_a_half_q8<k_tm, k_fmt>(a_smem_addr, wr, adst0, tid, asrc, asz_mask, dssrc,
+                                            dssz);
                 cp_async_commit();
                 wr = (wr + 1 == 3) ? 0 : (wr + 1);
             }
             run_q8_stage<k_fmt, k_mode, k_split, k_tm, k_mt>(
                 w_smem + static_cast<uint32_t>(cur * C::k_w_bytes),
                 a_smem_addr + static_cast<uint32_t>(cur * C::k_a_bytes), ads_smem + cur * k_tm * 4,
-                a_off0, warp, lane, c, ks & 1, acc);
+                a_off0, warp, lane, c, ks, acc);
             cur = (cur + 1 == 3) ? 0 : (cur + 1);
         }
         cp_async_wait<0>();
     } else {
         load_w_half_q8<k_fmt>(w_smem, 0u, tid, wbase0, wbase1, row_bytes, 0);
-        load_a_half_q8<k_tm>(a_smem_addr, 0, adst0, tid, asrc, asz_mask, dssrc, dssz);
+        load_a_half_q8<k_tm, k_fmt>(a_smem_addr, 0, adst0, tid, asrc, asz_mask, dssrc, dssz);
         cp_async_commit();
 
         int cur = 0;
@@ -1225,13 +1377,14 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, uint32_t a_s
             if (ks + 1 < n_ks) {
                 load_w_half_q8<k_fmt>(w_smem, static_cast<uint32_t>(nxt * C::k_w_bytes), tid, wbase0,
                                       wbase1, row_bytes, ks + 1);
-                load_a_half_q8<k_tm>(a_smem_addr, nxt, adst0, tid, asrc, asz_mask, dssrc, dssz);
+                load_a_half_q8<k_tm, k_fmt>(a_smem_addr, nxt, adst0, tid, asrc, asz_mask, dssrc,
+                                            dssz);
                 cp_async_commit();
             }
             run_q8_stage<k_fmt, k_mode, k_split, k_tm, k_mt>(
                 w_smem + static_cast<uint32_t>(cur * C::k_w_bytes),
                 a_smem_addr + static_cast<uint32_t>(cur * C::k_a_bytes), ads_smem + cur * k_tm * 4,
-                a_off0, warp, lane, c, ks & 1, acc);
+                a_off0, warp, lane, c, ks, acc);
             cur = nxt;
         }
         cp_async_wait<0>();
@@ -1242,11 +1395,13 @@ template <weights::ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm,
 __global__ void __launch_bounds__(
     k_nt,
     (k_tm <= 32 ||
-     (k_tm == 64 && !(k_fmt == weights::ExpertFormat::q4_k && k_mode == WgemmMode::up && !k_split)))
+     (k_tm == 64 &&
+      !(k_fmt == weights::ExpertFormat::q4_k && k_mode == WgemmMode::up && !k_split) &&
+      k_fmt != weights::ExpertFormat::q6_k))
         ? 2
         : 1)
 wgemm_q8_kernel(const WgemmQ8Args g) {
-    using C = WgemmQ8Cfg<k_tm>;
+    using C = WgemmQ8Cfg<k_tm, k_fmt>;
 
     extern __shared__ __align__(128) unsigned char smem[];
 
@@ -1267,8 +1422,7 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
     const int n_ks = g.k / C::k_bk;
-    const int row_bytes =
-        (g.k / 256) * (k_fmt == weights::ExpertFormat::iq4_xs ? 136 : 144);
+    const int row_bytes = static_cast<int>(expert_row_bytes(k_fmt, g.k));
     const uint8_t* wbase0 = nullptr;
     const uint8_t* wbase1 = nullptr;
     if constexpr (k_mode == WgemmMode::up && k_split) {
@@ -1588,14 +1742,34 @@ void dispatch_wgemm_shape(const Shape& shape, const char* err_tag, Fn&& fn) {
 
 template <weights::ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap>
 void launch_wgemm_q8_tile(int tile_m, int grid, Stream stream, const WgemmQ8Args& g) {
-    auto go = [&](auto tm_c) {
-        constexpr int k_tm = decltype(tm_c)::value;
-        launch_dyn_smem<wgemm_q8_kernel<k_fmt, k_mode, k_split, k_tm, k_softcap>,
-                        WgemmQ8Cfg<k_tm>::k_smem_bytes>(grid, stream, g);
-    };
-    if (tile_m == 32) go(std::integral_constant<int, 32>{});
-    else if (tile_m == 64) go(std::integral_constant<int, 64>{});
-    else go(std::integral_constant<int, 128>{});
+    if (tile_m == 32) {
+        launch_dyn_smem<wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap>,
+                        WgemmQ8Cfg<32, k_fmt>::k_smem_bytes>(grid, stream, g);
+    } else if (tile_m == 64) {
+        launch_dyn_smem<wgemm_q8_kernel<k_fmt, k_mode, k_split, 64, k_softcap>,
+                        WgemmQ8Cfg<64, k_fmt>::k_smem_bytes>(grid, stream, g);
+    } else {
+        launch_dyn_smem<wgemm_q8_kernel<k_fmt, k_mode, k_split, 128, k_softcap>,
+                        WgemmQ8Cfg<128, k_fmt>::k_smem_bytes>(grid, stream, g);
+    }
+}
+
+template <weights::ExpertFormat k_fmt, WgemmMode k_mode>
+void launch_wgemm_q8_fmt(bool split, bool softcap, int tile_m, int grid, Stream stream,
+                         const WgemmQ8Args& g) {
+    if constexpr (k_mode == WgemmMode::up) {
+        dispatch_bool(split, [&](auto split_c) {
+            dispatch_bool(softcap, [&](auto soft_c) {
+                launch_wgemm_q8_tile<k_fmt, WgemmMode::up, std::decay_t<decltype(split_c)>::value,
+                                     std::decay_t<decltype(soft_c)>::value>(tile_m, grid, stream,
+                                                                            g);
+            });
+        });
+    } else {
+        (void)split;
+        (void)softcap;
+        launch_wgemm_q8_tile<k_fmt, WgemmMode::down, false, false>(tile_m, grid, stream, g);
+    }
 }
 
 template <WgemmMode k_mode>
@@ -1621,24 +1795,32 @@ void run_wgemm_q8(const void* codes, weights::ExpertFormat fmt, weights::GateUpL
     const bool softcap = k_is_up && s.softcap_act;
 
     const int avg_pairs = (tokens * s.top_k + s.experts - 1) / s.experts;
-    const int tile_m = (tr == 32) ? 32 : ((k_is_up && avg_pairs > 32 && fast_smem_fits(facts, WgemmQ8Cfg<128>::k_smem_bytes)) ? 128 : 64);
+    const int smem128 = wgemm_q8_smem_bytes(128, fmt);
+    const int tile_m =
+        (tr == 32) ? 32 : ((k_is_up && avg_pairs > 32 && fast_smem_fits(facts, smem128)) ? 128 : 64);
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
                         reinterpret_cast<const float2*>(a_ds), work, out_bf16, s.hidden, s.inter, k};
 
-    dispatch_bool(fmt == weights::ExpertFormat::iq4_xs, [&](auto iq4_c) {
-        constexpr weights::ExpertFormat k_fmt =
-            decltype(iq4_c)::value ? weights::ExpertFormat::iq4_xs : weights::ExpertFormat::q4_k;
-        if constexpr (k_mode == WgemmMode::up) {
-            dispatch_bool(split, [&](auto split_c) {
-                dispatch_bool(softcap, [&](auto soft_c) {
-                    launch_wgemm_q8_tile<k_fmt, WgemmMode::up, decltype(split_c)::value,
-                                         decltype(soft_c)::value>(tile_m, grid, stream, g);
-                });
-            });
-        } else {
-            launch_wgemm_q8_tile<k_fmt, WgemmMode::down, false, false>(tile_m, grid, stream, g);
-        }
-    });
+    switch (fmt) {
+        case weights::ExpertFormat::iq4_xs:
+            launch_wgemm_q8_fmt<weights::ExpertFormat::iq4_xs, k_mode>(split, softcap, tile_m, grid,
+                                                                       stream, g);
+            break;
+        case weights::ExpertFormat::q4_k:
+            launch_wgemm_q8_fmt<weights::ExpertFormat::q4_k, k_mode>(split, softcap, tile_m, grid,
+                                                                     stream, g);
+            break;
+        case weights::ExpertFormat::q5_k:
+            launch_wgemm_q8_fmt<weights::ExpertFormat::q5_k, k_mode>(split, softcap, tile_m, grid,
+                                                                     stream, g);
+            break;
+        case weights::ExpertFormat::q6_k:
+            launch_wgemm_q8_fmt<weights::ExpertFormat::q6_k, k_mode>(split, softcap, tile_m, grid,
+                                                                     stream, g);
+            break;
+        default:
+            SEPPIA_UNREACHABLE();
+    }
 }
 
 }  // namespace
@@ -1773,13 +1955,15 @@ void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const 
 bool wgemm_q8_supported(weights::ExpertFormat format, weights::GateUpLayout, bool is_up,
                         const gpu::Facts& facts, const Shape& shape) noexcept {
     if (facts.cc() < 80) return false;
-    if (format != weights::ExpertFormat::iq4_xs && format != weights::ExpertFormat::q4_k) {
+    if (format != weights::ExpertFormat::iq4_xs && format != weights::ExpertFormat::q4_k &&
+        format != weights::ExpertFormat::q5_k && format != weights::ExpertFormat::q6_k) {
         return false;
     }
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 256) != 0 || (n % k_tn) != 0) return false;
-    return fast_smem_fits(facts, WgemmQ8Cfg<128>::k_smem_bytes);
+    if (format == weights::ExpertFormat::q6_k && (k % 512) != 0) return false;
+    return fast_smem_fits(facts, wgemm_q8_smem_bytes(128, format));
 }
 
 void quantize_q8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, float* out_ds,
