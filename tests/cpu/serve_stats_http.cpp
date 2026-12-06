@@ -682,6 +682,100 @@ void test_inkling_tool_calls_http() {
     server.stop();
 }
 
+void test_response_format_parsing_and_toggle() {
+    const text::ChatFormat fmt = seppia::test::make_qwen_chat_format();
+    const Json base = {
+        {"model", "qwen4"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+    };
+
+    {
+        const serve::ChatRequest r = serve::parse_request(base, fmt, 4096);
+        SEPPIA_TEST_CHECK(!r.response_format.is_constrained());
+    }
+    {
+        Json b = base;
+        b["response_format"] = nullptr;
+        SEPPIA_TEST_CHECK(!serve::parse_request(b, fmt, 4096).response_format.is_constrained());
+    }
+    {
+        Json b = base;
+        b["response_format"] = Json{{"type", "text"}};
+        SEPPIA_TEST_CHECK(!serve::parse_request(b, fmt, 4096, {}, {}, false).response_format.is_constrained());
+    }
+    {
+        Json b = base;
+        b["response_format"] = Json{{"type", "json_object"}};
+        const serve::ChatRequest r = serve::parse_request(b, fmt, 4096);
+        SEPPIA_TEST_CHECK(r.response_format.kind == text::ResponseFormatKind::json_object);
+    }
+    {
+        Json b = base;
+        b["response_format"] = Json{
+            {"type", "json_schema"},
+            {"json_schema",
+             {{"name", "occ"},
+              {"schema", {{"type", "object"}, {"properties", {{"k", {{"type", "string"}}}}}}},
+              {"strict", true}}},
+        };
+        const serve::ChatRequest r = serve::parse_request(b, fmt, 4096);
+        SEPPIA_TEST_CHECK(r.response_format.kind == text::ResponseFormatKind::json_schema);
+        SEPPIA_TEST_CHECK(r.response_format.is_strict);
+        SEPPIA_TEST_CHECK(!r.response_format.schema_json.empty());
+    }
+    {
+        Json b = base;
+        b["response_format"] = Json{
+            {"type", "json_schema"},
+            {"json_schema", {{"name", "occ"}, {"schema", {{"type", "object"}}}}},
+        };
+        const serve::ChatRequest r = serve::parse_request(b, fmt, 4096);
+        SEPPIA_TEST_CHECK(!r.response_format.is_strict);
+    }
+
+    auto expect_400 = [&](const Json& rf_val, bool enabled, std::string_view substr = {}) {
+        Json b = base;
+        b["response_format"] = rf_val;
+        bool threw = false;
+        try {
+            (void)serve::parse_request(b, fmt, 4096, {}, {}, enabled);
+        } catch (const serve::BadRequest& e) {
+            const bool msg_ok = substr.empty() ||
+                                std::string_view(e.what()).find(substr) != std::string_view::npos;
+            threw = (e.status == 400 && e.param == "response_format" && msg_ok);
+        }
+        SEPPIA_TEST_CHECK(threw);
+    };
+
+    expect_400("json_object", true);
+    expect_400(Json{{"type", "xml"}}, true, "xml");
+    expect_400(Json{{"type", "json_schema"}}, true);
+    expect_400(Json{{"type", "json_schema"}, {"json_schema", {{"name", ""}, {"schema", Json::object()}}}}, true);
+    expect_400(Json{{"type", "json_schema"}, {"json_schema", {{"name", "x"}, {"schema", "not_obj"}}}}, true);
+    expect_400(Json{{"type", "json_schema"}, {"json_schema", {{"name", "x"}, {"schema", Json::object()}, {"strict", "yes"}}}}, true);
+    expect_400(Json{{"type", "json_object"}}, false);
+    expect_400(Json{{"type", "json_schema"}, {"json_schema", {{"name", "x"}, {"schema", Json::object()}}}}, false);
+
+    FakeConfig cfg;
+    cfg.model_id = "so-off";
+    cfg.responder = [&](const Prompt&) { return fmt.tokenizer().encode("ok<|im_end|>", true); };
+    FakeEngine engine(std::move(cfg));
+    serve::ServerOptions off_opts{};
+    off_opts.structured_outputs = false;
+    serve::Server server(engine, fmt, off_opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+    Json disabled_req = base;
+    disabled_req["response_format"] = Json{{"type", "json_object"}};
+    const auto res = cli.Post("/v1/chat/completions", disabled_req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+    const Json err = Json::parse(res->body);
+    SEPPIA_TEST_EQ(err["error"]["param"].get<std::string>(), "response_format");
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -692,5 +786,6 @@ int main() {
         test_adversarial_http_and_sse_boundaries();
         test_qwen_tool_calls_http();
         test_inkling_tool_calls_http();
+        test_response_format_parsing_and_toggle();
     });
 }

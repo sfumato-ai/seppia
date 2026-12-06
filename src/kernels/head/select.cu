@@ -102,6 +102,7 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
         float s = 0.0f;
         if constexpr (k_score == SelectScore::gumbel_logit) {
             const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+            if (z == -CUDART_INF_F) return;
             if (has_thr && float_order_key(z) < thr_r) return;
             s = __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
         } else {

@@ -379,6 +379,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                 ? model::bump_offset(b, kernels::head::verify_resid_bytes(model_.vocab_size), k_align_bytes)
                 : 0;
         const std::size_t o_ptok = model::bump_offset(b, k_max_decode_m * sizeof(int32_t), k_align_bytes);
+        const int bm_words = kernels::head::bitmask_words(model_.vocab_size);
+        const int bm_stride = kernels::head::bitmask_stride_words(model_.vocab_size);
+        const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
+                                     static_cast<std::size_t>(bm_stride) * sizeof(uint32_t);
+        const std::size_t o_bm = model::bump_offset(b, bm_bytes, k_align_bytes);
         const std::size_t taps_b =
             num_taps_ > 0
                 ? static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(num_taps_) *
@@ -414,6 +419,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->verify_resid =
             spec_enabled ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_vr)) : nullptr;
         state_->dev_prop_tokens = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_ptok));
+        state_->dev_bitmask = reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_bm));
+        state_->bitmask_words = bm_words;
+        state_->bitmask_stride_words = bm_stride;
         state_->dev_taps =
             taps_b > 0 ? reinterpret_cast<uint16_t*>(state_->fixed_io_arena.at(o_taps)) : nullptr;
         state_->moe_scratch = mwb.scratch_bytes > 0 ? state_->fixed_io_arena.at(o_mws) : nullptr;
@@ -431,11 +439,15 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     }
 
     {
-        auto pinned = cuda::try_pin(4096);
+        const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
+                                     static_cast<std::size_t>(state_->bitmask_stride_words) *
+                                     sizeof(uint32_t);
+        const std::size_t io_bytes = 4096 + bm_bytes;
+        auto pinned = cuda::try_pin(io_bytes);
         if (!pinned) {
             perf::state().note("unpinned_host", "qwen4: decode IO buffer fell back to pageable");
         }
-        state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(4096);
+        state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
         std::byte* p = state_->io_pinned.data();
         state_->host_tokens_pinned = reinterpret_cast<int32_t*>(p);
         state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
@@ -443,6 +455,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
+        state_->host_bitmask_pinned = reinterpret_cast<uint32_t*>(p + 4096);
     }
 
     if (state_->has_ple) {

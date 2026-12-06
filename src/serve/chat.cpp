@@ -178,7 +178,9 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
           img.enabled = img.enabled && engine.has_vision();
           return img;
       }()),
+      structured_outputs_(options.structured_outputs),
       created_(static_cast<int64_t>(std::time(nullptr))),
+      grammar_(fmt),
       scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
 
 ChatService::~ChatService() { close(); }
@@ -231,12 +233,20 @@ void ChatService::handle_completions(const httplib::Request& req, httplib::Respo
             return;
         }
         if (!body.is_object()) throw BadRequest("request body must be a JSON object");
-        parsed = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_);
+        parsed = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                               structured_outputs_);
+        if (parsed.response_format.is_constrained()) {
+            parsed.sampling.constraint =
+                grammar_.create_constraint(parsed.response_format, parsed.prefill_ids);
+        }
     } catch (const BadRequest& e) {
         send_error(res, e.status, e.what(), e.param);
         return;
     } catch (const text::ChatError& e) {
         send_error(res, 400, e.what(), e.param);
+        return;
+    } catch (const text::GrammarError& e) {
+        send_error(res, 400, e.what(), "response_format");
         return;
     } catch (const std::exception& e) {
         log::error(std::string("completions error: ") + e.what());

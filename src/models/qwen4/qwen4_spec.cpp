@@ -15,14 +15,20 @@
 namespace seppia::models::qwen4 {
 namespace {
 
+BitmaskBuf bitmask_buf(const State& st) noexcept {
+    return {st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words, st.bitmask_stride_words};
+}
+
 int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sampler& sampler,
                           kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
-                          const float* logits_dev) {
+                          const float* logits_dev, TokenConstraint* constraint) {
+    const float* masked = apply_single_bitmask(bitmask_buf(st), logits_dev, st.dev_logits,
+                                               vocab_size, vocab_size, constraint, stream);
     nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), stream);
     if (sampler.params.temperature <= 0.0f) {
-        sampler.argmax(c, {logits_dev, 1, vocab_size}, st.dev_argmax, vocab_size, hws);
+        sampler.argmax(c, {masked, 1, vocab_size}, st.dev_argmax, vocab_size, hws);
     } else {
-        sampler.sample(c, {logits_dev, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
+        sampler.sample(c, {masked, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
     }
     CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
                                cudaMemcpyDeviceToHost, stream));
@@ -103,12 +109,13 @@ SpecStats Qwen4Runtime::run_plain_decode(
     nn::Sampler sampler{to_sampling_params(sampling)};
     kernels::head::SamplerRng rng{sampling.seed.value_or(1337ULL), 0ULL};
 
+    TokenConstraint* constraint = sampling.constraint.get();
     auto select_token = [&](const float* logits_dev, int gen_idx) -> int32_t {
         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
             return sampling.forced[static_cast<std::size_t>(gen_idx)];
         }
         return sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
-                                 logits_dev);
+                                 logits_dev, constraint);
     };
 
     const float* logits = first_logits_dev;
@@ -121,6 +128,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
             break;
         }
         const int32_t tok = select_token(logits, step);
+        if (constraint != nullptr) constraint->accept(tok);
         ++stats.generated_tokens;
         ++stats.rounds;
 
@@ -172,9 +180,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const kernels::head::VerifyScratch vsc{state_->verify_probs, state_->verify_resid, nullptr,
                                            nullptr};
 
+    TokenConstraint* constraint = sampling.constraint.get();
     int32_t anchor =
         sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
-                          first_logits_dev);
+                          first_logits_dev, constraint);
+    if (constraint != nullptr) constraint->accept(anchor);
     ++stats.generated_tokens;
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
@@ -222,32 +232,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int rem_ctx = state_->max_ctx - pos;
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         const int max_k = std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
-        int k_draft = 0;
-        if (max_k > 0 && prop.tokens_dev != nullptr) {
-            if (prop.host_count >= 0) {
-                k_draft = std::min(prop.host_count, max_k);
-                if (k_draft > 0) {
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        state_->host_draft_tokens_pinned, prop.tokens_dev,
-                        static_cast<std::size_t>(k_draft) * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream_.get()));
-                    cuda::sync_download(stream_.get());
-                }
-            } else {
-                if (prop.count_dev != nullptr) {
-                    CUDA_CHECK(cudaMemcpyAsync(state_->host_draft_count_pinned, prop.count_dev,
-                                               sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                               stream_.get()));
-                }
-                CUDA_CHECK(cudaMemcpyAsync(
-                    state_->host_draft_tokens_pinned, prop.tokens_dev,
-                    static_cast<std::size_t>(max_k) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                    stream_.get()));
-                cuda::sync_download(stream_.get());
-                const int dev_k =
-                    prop.count_dev != nullptr ? *state_->host_draft_count_pinned : max_k;
-                k_draft = std::clamp(dev_k, 0, max_k);
-            }
+        int k_draft = download_draft_tokens(prop, max_k, state_->host_draft_count_pinned,
+                                            state_->host_draft_tokens_pinned, stream_.get());
+
+        if (constraint != nullptr && k_draft > 0) {
+            k_draft = clip_constrained_draft(
+                constraint, std::span<const int32_t>(state_->host_draft_tokens_pinned,
+                                                     static_cast<std::size_t>(k_draft)));
         }
 
         const int round_pos = pos;
@@ -255,7 +246,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (k_draft == 0) {
             const float* logits = decode_logits(anchor, round_pos);
             pos = round_pos + 1;
-            const int32_t next_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws, logits);
+            const int32_t next_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(),
+                                                       sampler, rng, hws, logits, constraint);
+            if (constraint != nullptr) constraint->accept(next_tok);
             ++stats.generated_tokens;
             ++stats.rounds;
             bool hit_cancel = false;
@@ -287,10 +280,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
         set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                    round_pos);
         const float* logits = run_decode_impl(m, true, true);
+        if (constraint != nullptr) {
+            apply_batch_bitmask(bitmask_buf(*state_), state_->dev_logits, model_.vocab_size,
+                                model_.vocab_size,
+                                std::span<const int32_t>(state_->host_draft_tokens_pinned,
+                                                         static_cast<std::size_t>(k_draft)),
+                                constraint, stream_.get());
+        }
 
         draft::Proposal clipped = prop;
         clipped.max_tokens = k_draft;
         clipped.host_count = k_draft;
+        clipped.count_dev = nullptr;
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream_.get());
         sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
@@ -350,6 +351,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
             break;
         }
 
+        if (constraint != nullptr) {
+            for (int i = 0; i < round_len; ++i) {
+                constraint->accept(committed[static_cast<std::size_t>(i)]);
+            }
+        }
         anchor = next_tok;
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),

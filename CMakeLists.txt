@@ -186,7 +186,7 @@ target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_models_common_host s
 
 seppia_library(seppia_text src/text)
 seppia_link(seppia_text PUBLIC seppia_core_host nlohmann_json::nlohmann_json)
-seppia_link(seppia_text PRIVATE seppia_utf8proc seppia_jinja)
+seppia_link(seppia_text PRIVATE seppia_utf8proc seppia_jinja seppia_xgrammar)
 
 seppia_library(seppia_image src/image)
 seppia_link(seppia_image PUBLIC seppia_core_host)
@@ -244,10 +244,18 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_kernels_blas src/kernels/blas)
   seppia_link(seppia_kernels_blas PUBLIC seppia_core_cuda CUDA::cublasLt)
 
-  foreach(_klib dense moe control head)
+  foreach(_klib dense moe control)
     seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
     seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common seppia_core_cuda)
   endforeach()
+
+  seppia_static_library(seppia_kernels_head
+    src/kernels/head/bitmask.cu
+    src/kernels/head/pruned_unembed.cu
+    src/kernels/head/radix.cu
+    src/kernels/head/select.cu
+  )
+  target_link_libraries(seppia_kernels_head PUBLIC seppia_kernels_common seppia_core_cuda)
 
   seppia_static_library(seppia_kernels_attn
     src/kernels/attn/decode_lb.cu
@@ -473,6 +481,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu text_pyjson tests/cpu/text_pyjson.cpp seppia_text)
   seppia_add_test(cpu text_tokenizer tests/cpu/text_tokenizer.cpp seppia_text)
   seppia_add_test(cpu text_stream tests/cpu/text_stream.cpp seppia_text)
+  seppia_add_test(cpu text_grammar tests/cpu/text_grammar.cpp seppia_text)
   seppia_add_test(cpu image_decode tests/cpu/image_decode.cpp seppia_image)
   seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_engine_options PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"

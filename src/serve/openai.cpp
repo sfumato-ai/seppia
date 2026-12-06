@@ -252,10 +252,64 @@ Json tier_usage_json(const std::optional<tier::Usage>& u) {
     };
 }
 
+text::ResponseFormat parse_response_format(const Json& body, bool structured_outputs) {
+    text::ResponseFormat out{};
+    const Json* rf = find_non_null(body, "response_format");
+    if (rf == nullptr) return out;
+    if (!rf->is_object()) {
+        throw BadRequest("response_format must be an object", "response_format");
+    }
+    const std::string* kind = string_at(*rf, "type");
+    if (kind == nullptr) {
+        throw BadRequest("response_format.type must be a string", "response_format");
+    }
+    if (*kind == "text") return out;
+
+    if (*kind != "json_object" && *kind != "json_schema") {
+        throw BadRequest("unsupported response_format.type: " + *kind, "response_format");
+    }
+    if (!structured_outputs) {
+        throw BadRequest("response_format structured outputs are disabled (--structured-outputs off)",
+                         "response_format");
+    }
+    if (*kind == "json_object") {
+        out.kind = text::ResponseFormatKind::json_object;
+        return out;
+    }
+
+    const auto js = rf->find("json_schema");
+    if (js == rf->end() || !js->is_object()) {
+        throw BadRequest("response_format.json_schema must be an object", "response_format");
+    }
+    if (const Json* name = find_non_null(*js, "name")) {
+        if (!name->is_string() || name->get_ref<const std::string&>().empty()) {
+            throw BadRequest("response_format.json_schema.name must be a non-empty string",
+                             "response_format");
+        }
+    }
+    const auto schema = js->find("schema");
+    if (schema == js->end() || !schema->is_object()) {
+        throw BadRequest("response_format.json_schema.schema must be an object", "response_format");
+    }
+    bool is_strict = false;
+    if (const Json* strict = find_non_null(*js, "strict")) {
+        if (!strict->is_boolean()) {
+            throw BadRequest("response_format.json_schema.strict must be a boolean",
+                             "response_format");
+        }
+        is_strict = strict->get<bool>();
+    }
+    out.kind = text::ResponseFormatKind::json_schema;
+    out.schema_json = schema->dump();
+    out.is_strict = is_strict;
+    return out;
+}
+
 }  // namespace
 
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const Sampling& defaults, const ImageOptions& image_options) {
+                          const Sampling& defaults, const ImageOptions& image_options,
+                          bool structured_outputs) {
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only n=1 is supported", "n");
     }
@@ -370,6 +424,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         if (const auto u = it->find("include_usage"); u != it->end()) req.include_usage = text::py::truthy(*u);
     }
 
+    req.response_format = parse_response_format(body, structured_outputs);
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
     if (tools_ref.is_array()) req.tools = tools_ref;
     req.prompt_ids = std::move(rendered.ids);

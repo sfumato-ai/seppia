@@ -210,13 +210,20 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const ctrl::Widths widths = pack_verify_widths(verify_widths_);
     const int max_verify_w = verify_widths_.back();
 
+    TokenConstraint* constraint = sampling.constraint.get();
     int32_t anchor = 0;
     if (forced) {
         chain_done_[0].record(s);
         chain_done_[0].sync();
         anchor = sampling.forced[0];
     } else {
-        anchor = sample_host_token(first_logits_dev, sp, rng, host_blk, dev_blk, chain_done_[0], s);
+        const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
+                            scratch_->bitmask_words, scratch_->bitmask_stride_words};
+        const float* masked_first = apply_single_bitmask(bm, first_logits_dev,
+                                                         scratch_->out(1).logits, k_vocab_unpadded,
+                                                         k_logits_stride, constraint, s);
+        anchor = sample_host_token(masked_first, sp, rng, host_blk, dev_blk, chain_done_[0], s);
+        if (constraint != nullptr) constraint->accept(anchor);
     }
 
     ++stats.generated_tokens;
@@ -276,25 +283,88 @@ SpecStats Inkling2Runtime::run_spec_decode(
             }
         }
 
-        const bool can_switch = has_verify_switch_ && (drafter_ == &drafter) &&
+        const bool constrain_round = (constraint != nullptr && constraint->is_active());
+        const bool can_switch = !constrain_round && has_verify_switch_ && (drafter_ == &drafter) &&
                                 (rem_ctx >= max_verify_w) && (prop.host_count < 0);
 
         int m = 1;
         int acc = 0;
-        int32_t bonus = 0;
         bool round_is_tree = false;
         std::array<uint8_t, 8> round_path{};
 
         const bool crossing_tree_edge =
             (dspark != nullptr) && !dspark->tree_enabled_at(pos) &&
             dspark->tree_enabled_at(pos + max_verify_w + draft::Dspark::k_block);
-        const bool overlap = can_switch && use_greedy_switch && (dspark != nullptr) &&
-                             !crossing_tree_edge &&
+        const bool overlap = (constraint == nullptr) && can_switch && use_greedy_switch &&
+                             (dspark != nullptr) && !crossing_tree_edge &&
                              (rem_ctx >= max_verify_w + draft::Dspark::k_block);
         const bool round_tree_active =
-            use_tree_spec && tree_spec_.accept_ready && dspark->tree_enabled_at(pos);
+            !constrain_round && use_tree_spec && tree_spec_.accept_ready &&
+            dspark->tree_enabled_at(pos);
 
-        if (can_switch && round_tree_active) {
+        if (constrain_round) {
+            const int max_d =
+                std::min({prop.max_tokens, ctrl::k_max_draft_tokens, std::max(0, rem_ctx - 1)});
+            const int k_draft = download_draft_tokens(
+                prop, max_d, scratch_->bitmask_draft_count_host,
+                scratch_->bitmask_draft_tokens_host, s);
+
+            int k_valid = clip_constrained_draft(
+                constraint, std::span<const int32_t>(scratch_->bitmask_draft_tokens_host,
+                                                     static_cast<std::size_t>(k_draft)));
+            m = k_valid > 0 ? pick_host_width(k_valid, rem_ctx, verify_widths_) : 1;
+            k_valid = std::min(k_valid, m - 1);
+
+            std::array<int32_t, ctrl::k_max_draft_tokens + 1> batch_tokens{};
+            batch_tokens[0] = anchor;
+            for (int i = 0; i < k_valid; ++i) {
+                batch_tokens[static_cast<std::size_t>(i + 1)] =
+                    scratch_->bitmask_draft_tokens_host[i];
+            }
+            ctrl::set_step_inputs(batch_tokens.data(), m, pos, scratch_->token_dev,
+                                  scratch_->pos_dev, s);
+            host_blk->selected_width = m;
+            if (m > 1) {
+                ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev, 0, m,
+                                  s);
+            }
+            (void)run_step(m);
+
+            const DecodeOut& out_m = scratch_->out(m);
+            const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
+                                scratch_->bitmask_words, scratch_->bitmask_stride_words};
+            apply_batch_bitmask(bm, out_m.logits, k_vocab_unpadded, k_logits_stride,
+                                std::span<const int32_t>(scratch_->bitmask_draft_tokens_host,
+                                                         static_cast<std::size_t>(k_valid)),
+                                constraint, s);
+
+            if (m == 1) {
+                round_tokens[0] = sample_host_token(out_m.logits, sp, rng, host_blk, dev_blk,
+                                                    chain_done_[0], s);
+                acc = 0;
+            } else {
+                draft::Proposal clipped = prop;
+                clipped.max_tokens = k_valid;
+                clipped.host_count = k_valid;
+                clipped.count_dev = nullptr;
+                verify_logits(out_m.logits, m, clipped, sp, rng, nullptr,
+                              scratch_->accept_result_dev, s);
+                const float* hist[4]{};
+                hist_ptrs_for(out_m, hist);
+                ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist,
+                                      scratch_->pos_dev, 0, &scratch_->accept_result_dev->accepted,
+                                      0, m, s);
+                ctrl::verify_publish(&dev_blk->selected_width,
+                                     &scratch_->accept_result_dev->accepted,
+                                     &scratch_->accept_result_dev->next, scratch_->token_dev,
+                                     &dev_blk->verify_record, s);
+                chain_done_[0].record(s);
+                chain_done_[0].sync();
+
+                const ctrl::VerifyRecord rec = unpack_verify_record(host_blk, round_tokens);
+                acc = std::clamp(rec.accepted, 0, k_valid);
+            }
+        } else if (can_switch && round_tree_active) {
             tree_spec_.verify_graph.launch(s);
             tree_spec_.accept_graph.launch(s);
             chain_done_[0].record(s);
@@ -305,7 +375,6 @@ SpecStats Inkling2Runtime::run_spec_decode(
             std::memcpy(&trec, tree_spec_.record_host_ptr(), sizeof(trec));
             m = trec.m;
             acc = trec.accepted;
-            bonus = trec.next;
             round_is_tree = (trec.is_tree != 0);
             for (int k = 0; k < trec.path_len; ++k) {
                 round_path[static_cast<std::size_t>(k)] = trec.path[k];
@@ -323,7 +392,6 @@ SpecStats Inkling2Runtime::run_spec_decode(
             const ctrl::VerifyRecord rec = unpack_verify_record(host_blk, round_tokens);
             m = rec.m;
             acc = rec.accepted;
-            bonus = rec.next;
         } else {
             bool used_pruned = false;
             if (can_switch) {
@@ -390,20 +458,20 @@ SpecStats Inkling2Runtime::run_spec_decode(
             if (m == 1) {
                 if (forced &&
                     static_cast<std::size_t>(stats.generated_tokens) < sampling.forced.size()) {
-                    bonus = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
+                    round_tokens[0] =
+                        sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
                 } else if (used_pruned) {
                     CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[0], scratch_->sampled_dev,
                                                sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
                     chain_done_[0].record(s);
                     chain_done_[0].sync();
-                    bonus = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+                    round_tokens[0] =
+                        static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
                 } else {
-                    bonus =
-                        sample_host_token(out_m.logits, sp, rng, host_blk, dev_blk, chain_done_[0],
-                                          s);
+                    round_tokens[0] = sample_host_token(out_m.logits, sp, rng, host_blk, dev_blk,
+                                                        chain_done_[0], s);
                 }
                 acc = 0;
-                round_tokens[0] = bonus;
             } else {
                 if (used_pruned) {
                     head::verify_accept_greedy(scratch_->sampled_dev, m, prop,
@@ -427,14 +495,25 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
                 const ctrl::VerifyRecord rec = unpack_verify_record(host_blk, round_tokens);
                 acc = rec.accepted;
-                bonus = rec.next;
             }
         }
 
-        ++stats.rounds;
-        stats.accepted_tokens += acc;
+        const int raw_round_len = acc + 1;
+        int round_len = raw_round_len;
+        if (constraint != nullptr && !constrain_round) {
+            for (int i = 0; i < raw_round_len; ++i) {
+                constraint->accept(round_tokens[static_cast<std::size_t>(i)]);
+                if (constraint->is_active() && i + 1 < raw_round_len) {
+                    round_len = i + 1;
+                    break;
+                }
+            }
+        }
 
-        const int round_len = acc + 1;
+        const int keep_round_acc = round_len - 1;
+        ++stats.rounds;
+        stats.accepted_tokens += keep_round_acc;
+
         int emit_n = 0;
         bool hit_stop = false;
         bool hit_len = false;
@@ -496,7 +575,19 @@ SpecStats Inkling2Runtime::run_spec_decode(
             break;
         }
 
-        if (round_is_tree) compact_tree_path(acc + 1);
+        if (constraint != nullptr && constrain_round) {
+            for (int i = 0; i < round_len; ++i) {
+                constraint->accept(round_tokens[static_cast<std::size_t>(i)]);
+            }
+        }
+        if (round_is_tree) {
+            compact_tree_path(round_len);
+        } else if (m > 1 && keep_round_acc < acc) {
+            const float* hist[4]{};
+            hist_ptrs_for(scratch_->out(m), hist);
+            ctrl::verify_rollback(state_->control_ptrs(), scratch_->backup, hist, nullptr, pos,
+                                  nullptr, keep_round_acc + 1, m, s);
+        }
 
         if (overlap) {
             dspark->finish_overlapped(
@@ -513,7 +604,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
         pos += round_len;
         state_->length = pos;
-        anchor = bonus;
+        anchor = round_tokens[static_cast<std::size_t>(round_len - 1)];
     }
 
     return stats;

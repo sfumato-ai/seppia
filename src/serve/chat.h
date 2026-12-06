@@ -4,6 +4,7 @@
 #include "seppia/engine.h"
 #include "serve/openai.h"
 #include "text/chat.h"
+#include "text/grammar.h"
 
 #include <cstdint>
 #include <string>
@@ -21,6 +22,7 @@ struct ServerOptions {
     std::string model_id;
     Sampling sampling{};
     ImageOptions images{};
+    bool structured_outputs = true;
 };
 
 class ChatService {
@@ -50,7 +52,9 @@ class ChatService {
     const int max_model_len_;
     const Sampling sampling_defaults_;
     const ImageOptions image_options_;
+    const bool structured_outputs_;
     const int64_t created_;
+    text::GrammarEngine grammar_;
     Scheduler scheduler_;
 };
 

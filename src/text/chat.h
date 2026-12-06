@@ -219,8 +219,15 @@ class ChatFormat {
                         std::function<std::string()> id_factory = {}) const;
     Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids = {},
                      std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {}) const;
+    struct GrammarSpec {
+        std::optional<int32_t> trigger_token;
+        std::optional<int32_t> soft_stop_token;
+        std::vector<int32_t> hard_stop_ids;
+    };
+
     std::vector<int32_t> stop_ids() const;
     std::vector<int32_t> no_thinking_prefill() const;
+    GrammarSpec grammar_spec() const;
     std::string decode(std::span<const int32_t> ids) const;
     const Tokenizer& tokenizer() const;
 

@@ -32,12 +32,25 @@ struct CancelToken {
     }
 };
 
+class TokenConstraint {
+  public:
+    virtual ~TokenConstraint() = default;
+
+    virtual bool is_active() const noexcept = 0;
+    virtual bool fill_bitmask(uint32_t* dst_words, int word_count) = 0;
+    virtual bool try_accept(int32_t token) = 0;
+    virtual void accept(int32_t token) = 0;
+    virtual int checkpoint() const = 0;
+    virtual void rollback_to(int mark) = 0;
+};
+
 struct Sampling {
     float temperature = 1.0f;
     float top_p = 1.0f;
     std::optional<int> top_k;
     std::optional<uint64_t> seed;
     std::span<const int32_t> forced;
+    std::shared_ptr<TokenConstraint> constraint;
 };
 
 struct PromptImage {

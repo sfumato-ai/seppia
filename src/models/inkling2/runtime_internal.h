@@ -234,6 +234,10 @@ class Inkling2Runtime final : public ModelRuntime {
                                       std::span<const int32_t> stop_ids,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
                                       CancelToken cancel);
+    SpecStats run_plain_decode_constrained(
+        const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
+        std::span<const int32_t> stop_ids,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel);
 
     void emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
                                    int32_t* argmax_dst, bool is_forced,

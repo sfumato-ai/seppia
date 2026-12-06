@@ -1,7 +1,11 @@
 #pragma once
 
+#include "core/cuda/check.h"
+#include "core/host/check.h"
 #include "core/host/math.h"
 #include "kernels/head/head.h"
+
+#include <cuda_runtime.h>
 #include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
@@ -9,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -38,6 +43,118 @@ constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len) noexce
            : stop ? FinishReason::stop
            : len  ? FinishReason::length
                   : FinishReason::ctx_limit;
+}
+
+inline int clip_constrained_draft(TokenConstraint* constraint,
+                                  std::span<const int32_t> draft_tokens) {
+    if (constraint == nullptr || draft_tokens.empty()) return static_cast<int>(draft_tokens.size());
+    const int mark = constraint->checkpoint();
+    int valid = 0;
+    for (int32_t tok : draft_tokens) {
+        if (!constraint->try_accept(tok)) break;
+        ++valid;
+    }
+    constraint->rollback_to(mark);
+    return valid;
+}
+
+struct BitmaskBuf {
+    uint32_t* host_words = nullptr;
+    uint32_t* dev_words = nullptr;
+    int words = 0;
+    int stride_words = 0;
+};
+
+inline bool fill_constrained_bitmasks(TokenConstraint* constraint,
+                                      std::span<const int32_t> draft_tokens, uint32_t* host_dst,
+                                      int words, int stride_words) {
+    if (constraint == nullptr) return false;
+    const int rows = static_cast<int>(draft_tokens.size()) + 1;
+    SEPPIA_CHECK(rows <= 32, "fill_constrained_bitmasks: rows exceed 32");
+    const int mark = constraint->checkpoint();
+    bool any_masked = false;
+    uint32_t unmasked_bits = 0u;
+    for (int r = 0; r < rows; ++r) {
+        uint32_t* row_dst = host_dst + static_cast<std::size_t>(r) * stride_words;
+        if (constraint->is_active() && constraint->fill_bitmask(row_dst, words)) {
+            any_masked = true;
+        } else {
+            unmasked_bits |= (uint32_t{1} << r);
+        }
+        if (r < static_cast<int>(draft_tokens.size())) {
+            constraint->accept(draft_tokens[static_cast<std::size_t>(r)]);
+        }
+    }
+    constraint->rollback_to(mark);
+    if (!any_masked) return false;
+    for (int r = 0; r < rows; ++r) {
+        if ((unmasked_bits & (uint32_t{1} << r)) != 0u) {
+            std::memset(host_dst + static_cast<std::size_t>(r) * stride_words, 0xFF,
+                        static_cast<std::size_t>(words) * sizeof(uint32_t));
+        }
+    }
+    return true;
+}
+
+inline const float* apply_single_bitmask(const BitmaskBuf& bm, const float* logits_dev,
+                                         float* dst_logits_dev, int vocab,
+                                         int64_t logits_stride_elems,
+                                         TokenConstraint* constraint, Stream stream) {
+    if (constraint == nullptr || !constraint->is_active()) return logits_dev;
+    if (!constraint->fill_bitmask(bm.host_words, bm.words)) return logits_dev;
+    if (logits_dev != dst_logits_dev) {
+        CUDA_CHECK(cudaMemcpyAsync(dst_logits_dev, logits_dev,
+                                   static_cast<std::size_t>(vocab) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words,
+                               static_cast<std::size_t>(bm.words) * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, stream));
+    kernels::head::apply_bitmask(dst_logits_dev, bm.dev_words, 1, vocab, logits_stride_elems,
+                                 bm.stride_words, stream);
+    return dst_logits_dev;
+}
+
+inline void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
+                                int64_t logits_stride_elems,
+                                std::span<const int32_t> draft_tokens,
+                                TokenConstraint* constraint, Stream stream) {
+    if (!fill_constrained_bitmasks(constraint, draft_tokens, bm.host_words, bm.words,
+                                   bm.stride_words)) {
+        return;
+    }
+    const int rows = static_cast<int>(draft_tokens.size()) + 1;
+    const std::size_t bytes = static_cast<std::size_t>(rows) *
+                              static_cast<std::size_t>(bm.stride_words) * sizeof(uint32_t);
+    CUDA_CHECK(cudaMemcpyAsync(bm.dev_words, bm.host_words, bytes, cudaMemcpyHostToDevice, stream));
+    kernels::head::apply_bitmask(logits_dev, bm.dev_words, rows, vocab, logits_stride_elems,
+                                 bm.stride_words, stream);
+}
+
+inline int download_draft_tokens(const draft::Proposal& prop, int max_tokens,
+                                 int32_t* host_count_pinned, int32_t* host_tokens_pinned,
+                                 Stream stream) {
+    if (max_tokens <= 0 || prop.tokens_dev == nullptr) return 0;
+    if (prop.host_count >= 0) {
+        const int k = std::min(prop.host_count, max_tokens);
+        if (k > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(host_tokens_pinned, prop.tokens_dev,
+                                       static_cast<std::size_t>(k) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream));
+            cuda::sync_download(stream);
+        }
+        return k;
+    }
+    if (prop.count_dev != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(host_count_pinned, prop.count_dev, sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(host_tokens_pinned, prop.tokens_dev,
+                               static_cast<std::size_t>(max_tokens) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);
+    const int dev_k = prop.count_dev != nullptr ? *host_count_pinned : max_tokens;
+    return std::clamp(dev_k, 0, max_tokens);
 }
 
 template <class Inner, class Base = draft::Drafter>

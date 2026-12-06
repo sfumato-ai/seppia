@@ -136,6 +136,21 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream);
 
+constexpr int bitmask_words(int vocab) noexcept {
+    return vocab > 0 ? math::ceil_div(vocab, 32) : 0;
+}
+
+constexpr int bitmask_stride_words(int vocab) noexcept {
+    if (vocab <= 0) return 0;
+    const std::size_t bytes =
+        math::align_up(static_cast<std::size_t>(bitmask_words(vocab)) * sizeof(uint32_t),
+                       k_workspace_align_bytes);
+    return static_cast<int>(bytes / sizeof(uint32_t));
+}
+
+void apply_bitmask(float* logits, const uint32_t* bitmask, int rows, int vocab,
+                   int64_t logits_stride_elems, int bitmask_stride_words, Stream stream);
+
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
 

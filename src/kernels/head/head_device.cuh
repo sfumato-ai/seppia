@@ -93,6 +93,7 @@ __device__ __forceinline__ float gumbel(unsigned long long seed, unsigned long l
 
 __device__ __forceinline__ float transform_logit(float x, float softcap, float inv_softcap,
                                                  float inv_t) {
+    if (x == -CUDART_INF_F) return -CUDART_INF_F;
     if (softcap > 0.0f) x = __fmul_rn(tanhf(__fmul_rn(x, inv_softcap)), softcap);
     return __fmul_rn(x, inv_t);
 }

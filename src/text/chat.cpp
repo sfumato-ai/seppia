@@ -596,6 +596,23 @@ std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
     return {data_->message_model, data_->content_text};
 }
 
+ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
+    GrammarSpec spec{};
+    if (data_->is_chatml) {
+        if (data_->think_end >= 0) spec.trigger_token = data_->think_end;
+        spec.hard_stop_ids = stop_ids();
+        return spec;
+    }
+    if (data_->content_text >= 0) spec.trigger_token = data_->content_text;
+    if (data_->end_message >= 0) spec.soft_stop_token = data_->end_message;
+    if (data_->end_sampling >= 0) spec.hard_stop_ids.push_back(data_->end_sampling);
+    if (data_->endoftext >= 0 && data_->endoftext != data_->end_sampling) {
+        spec.hard_stop_ids.push_back(data_->endoftext);
+    }
+    std::sort(spec.hard_stop_ids.begin(), spec.hard_stop_ids.end());
+    return spec;
+}
+
 std::string ChatFormat::decode(std::span<const int32_t> ids) const { return data_->tokenizer.decode_lossy(ids); }
 
 RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const ChatOptions& options) const {

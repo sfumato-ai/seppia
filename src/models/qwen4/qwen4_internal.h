@@ -206,6 +206,9 @@ struct State {
     float* verify_probs = nullptr;
     float* verify_resid = nullptr;
     int32_t* dev_prop_tokens = nullptr;
+    uint32_t* dev_bitmask = nullptr;
+    int bitmask_words = 0;
+    int bitmask_stride_words = 0;
     uint16_t* dev_taps = nullptr;
     void* moe_scratch = nullptr;
     std::size_t moe_scratch_bytes = 0;
@@ -266,6 +269,7 @@ struct State {
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
+    uint32_t* host_bitmask_pinned = nullptr;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;

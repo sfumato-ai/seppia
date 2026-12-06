@@ -198,6 +198,13 @@ struct ScratchArena {
     kernels::control::VerifyBackup backup{};
     float* checkpoint_logits_dev = nullptr;
     const float** block_ptr_pool_dev = nullptr;
+    uint32_t* bitmask_dev = nullptr;
+    cuda::PinnedHost bitmask_host;
+    int32_t* bitmask_draft_count_host = nullptr;
+    int32_t* bitmask_draft_tokens_host = nullptr;
+    uint32_t* bitmask_rows_host = nullptr;
+    int bitmask_words = 0;
+    int bitmask_stride_words = 0;
 
     std::array<DecodeOut, k_decode_widths.size()> decode_out{};
     std::array<BlockTables, k_decode_widths.size()> decode_tables{};

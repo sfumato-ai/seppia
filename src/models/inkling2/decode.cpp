@@ -120,6 +120,72 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
     return stats;
 }
 
+SpecStats Inkling2Runtime::run_plain_decode_constrained(
+    const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
+    std::span<const int32_t> stop_ids,
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    SpecStats stats{};
+    const Stream s = stream_.get();
+    auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
+    auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
+    const head::SamplingParams sp = to_sampling_params(sampling);
+    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    TokenConstraint* constraint = sampling.constraint.get();
+    const bool use_pruned_greedy = (sp.temperature <= 0.0f) && pruned_unembed_.ready;
+
+    const float* logits = first_logits_dev;
+    int pos = start_pos;
+    stats.finish = FinishReason::length;
+
+    for (int i = 0; i < max_new_tokens; ++i) {
+        if (cancel.is_requested()) {
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
+        int32_t tok = 0;
+        if (logits != nullptr) {
+            const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
+                                scratch_->bitmask_words, scratch_->bitmask_stride_words};
+            const float* masked = apply_single_bitmask(bm, logits, scratch_->out(1).logits,
+                                                       k_vocab_unpadded, k_logits_stride,
+                                                       constraint, s);
+            tok = sample_host_token(masked, sp, rng, host_blk, dev_blk, chain_done_[0], s);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[0], scratch_->sampled_dev,
+                                       sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+            chain_done_[0].record(s);
+            chain_done_[0].sync();
+            tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
+        }
+        constraint->accept(tok);
+        ++stats.generated_tokens;
+
+        const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
+        const bool hit_stop = is_stop_token(tok, stop_ids);
+        const bool hit_len = (stats.generated_tokens >= max_new_tokens);
+        const bool hit_cancel = !keep_going || cancel.is_requested();
+        const bool hit_ctx = (pos >= cfg_.max_ctx_tokens);
+        if (hit_cancel || hit_stop || hit_len || hit_ctx) {
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            state_->length = pos;
+            break;
+        }
+
+        const int32_t tok_in[1] = {tok};
+        ctrl::set_step_inputs(tok_in, 1, pos, scratch_->token_dev, scratch_->pos_dev, s);
+        if (!constraint->is_active() && use_pruned_greedy) {
+            run_greedy_step1();
+            logits = nullptr;
+        } else {
+            logits = run_step(1);
+        }
+        ++pos;
+        state_->length = pos;
+    }
+
+    return stats;
+}
+
 SpecStats Inkling2Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
@@ -140,6 +206,10 @@ SpecStats Inkling2Runtime::run_plain_decode(
     if (!sampling.forced.empty()) {
         return run_plain_decode_forced(first_logits_dev, start_pos, max_new_tokens, sampling,
                                        stop_ids, on_tokens, cancel);
+    }
+    if (sampling.constraint != nullptr) {
+        return run_plain_decode_constrained(first_logits_dev, start_pos, max_new_tokens, sampling,
+                                            stop_ids, on_tokens, cancel);
     }
 
     const Stream s = stream_.get();

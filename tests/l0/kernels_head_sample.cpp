@@ -337,6 +337,114 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_bitmask_and_softcap(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    constexpr int k_rows = 4;
+    constexpr int k_bm_vocab = 1003;
+    constexpr int k_stride = 1024;
+    const int words = head::bitmask_words(k_bm_vocab);
+    const int bm_stride = head::bitmask_stride_words(k_bm_vocab);
+
+    std::vector<float> h_logits(static_cast<std::size_t>(k_rows) * k_stride, 0.0f);
+    std::vector<uint32_t> h_mask(static_cast<std::size_t>(k_rows) * bm_stride, 0u);
+
+    for (int r = 0; r < k_rows; ++r) {
+        for (int v = 0; v < k_bm_vocab; ++v) {
+            h_logits[static_cast<std::size_t>(r) * k_stride + v] =
+                50.0f + static_cast<float>(rng.normal());
+        }
+        if (r == 0) {
+            for (int w = 0; w < words; ++w) {
+                h_mask[static_cast<std::size_t>(r) * bm_stride + w] = 0xFFFFFFFFu;
+            }
+        } else {
+            const int a0 = (r * 97) % k_bm_vocab;
+            const int a1 = (r * 313 + 17) % k_bm_vocab;
+            const int a2 = k_bm_vocab - 1;
+            for (int id : {a0, a1, a2}) {
+                h_mask[static_cast<std::size_t>(r) * bm_stride + (id >> 5)] |=
+                    (uint32_t{1} << (id & 31));
+                h_logits[static_cast<std::size_t>(r) * k_stride + id] = -5.0f;
+            }
+        }
+    }
+
+    DeviceArray<float> d_logits(h_logits.size());
+    DeviceArray<uint32_t> d_mask(h_mask.size());
+    d_logits.upload(h_logits);
+    d_mask.upload(h_mask);
+
+    head::apply_bitmask(d_logits.get(), d_mask.get(), k_rows, k_bm_vocab, k_stride, bm_stride,
+                        ctx.stream.get());
+    ctx.sync();
+
+    const std::vector<float> out_logits = d_logits.download();
+    bool mask_exact = true;
+    for (int r = 0; r < k_rows; ++r) {
+        for (int v = 0; v < k_bm_vocab; ++v) {
+            const uint32_t w = h_mask[static_cast<std::size_t>(r) * bm_stride + (v >> 5)];
+            const bool allow = ((w >> (v & 31)) & 1u) != 0u;
+            const float got = out_logits[static_cast<std::size_t>(r) * k_stride + v];
+            const float orig = h_logits[static_cast<std::size_t>(r) * k_stride + v];
+            if (allow) {
+                if (got != orig) mask_exact = false;
+            } else {
+                if (!(std::isinf(got) && got < 0.0f)) mask_exact = false;
+            }
+        }
+    }
+    std::printf("%s apply_bitmask exact values\n", mask_exact ? "PASS" : "FAIL");
+    ok &= mask_exact;
+
+    DeviceArray<uint8_t> d_ws;
+    DeviceArray<uint32_t> d_cnt;
+    const head::Workspace ws = alloc_ws(k_rows, d_ws, d_cnt);
+
+    DeviceArray<float> d_probs(static_cast<std::size_t>(k_rows) * k_bm_vocab);
+    const head::SamplingParams sp{0.8f, 32, 0.95f, 30.0f};
+    head::sampling_probs(d_logits.get(), k_rows, k_bm_vocab, k_stride, sp, d_probs.get(), ws,
+                         ctx.stream.get());
+    ctx.sync();
+    const std::vector<float> probs = d_probs.download();
+
+    bool probs_ok = true;
+    for (int r = 1; r < k_rows; ++r) {
+        double sum_allowed = 0.0;
+        for (int v = 0; v < k_bm_vocab; ++v) {
+            const uint32_t w = h_mask[static_cast<std::size_t>(r) * bm_stride + (v >> 5)];
+            const bool allow = ((w >> (v & 31)) & 1u) != 0u;
+            const float p = probs[static_cast<std::size_t>(r) * k_bm_vocab + v];
+            if (!allow && p != 0.0f) probs_ok = false;
+            if (allow) sum_allowed += p;
+        }
+        if (std::fabs(sum_allowed - 1.0) > 1e-4) probs_ok = false;
+    }
+    std::printf("%s apply_bitmask + softcap sampling_probs\n", probs_ok ? "PASS" : "FAIL");
+    ok &= probs_ok;
+
+    DeviceArray<int32_t> d_sampled(k_rows);
+    head::SamplerRng sr{4242, 0};
+    bool sample_ok = true;
+    for (int trial = 0; trial < 32; ++trial) {
+        head::sample(d_logits.get(), k_rows, k_bm_vocab, k_stride, sp, sr, d_sampled.get(), ws,
+                     ctx.stream.get());
+        ctx.sync();
+        const std::vector<int32_t> got = d_sampled.download();
+        for (int r = 1; r < k_rows; ++r) {
+            const int32_t id = got[static_cast<std::size_t>(r)];
+            if (id < 0 || id >= k_bm_vocab) {
+                sample_ok = false;
+                continue;
+            }
+            const uint32_t w = h_mask[static_cast<std::size_t>(r) * bm_stride + (id >> 5)];
+            if (((w >> (id & 31)) & 1u) == 0u) sample_ok = false;
+        }
+    }
+    std::printf("%s apply_bitmask + softcap sample (32 trials)\n", sample_ok ? "PASS" : "FAIL");
+    ok &= sample_ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -349,6 +457,7 @@ int main() {
         ok &= test_probs_and_softcap(ctx, rng);
         ok &= test_sample_seed_and_uniform(ctx, rng);
         ok &= test_verify_accept(ctx, rng);
+        ok &= test_bitmask_and_softcap(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

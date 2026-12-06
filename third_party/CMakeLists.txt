@@ -86,3 +86,58 @@ else()
   target_compile_options(seppia_webp PRIVATE -w)
 endif()
 set_target_properties(seppia_webp PROPERTIES C_VISIBILITY_PRESET hidden)
+
+# mlc-ai/xgrammar v0.2.9 (Apache-2.0): structured-output grammar engine (#include <xgrammar/xgrammar.h>)
+add_library(seppia_xgrammar STATIC
+  xgrammar/cpp/compiled_grammar.cc
+  xgrammar/cpp/config.cc
+  xgrammar/cpp/converter_ext/cohere.cc
+  xgrammar/cpp/converter_ext/deepseek.cc
+  xgrammar/cpp/converter_ext/gemma.cc
+  xgrammar/cpp/converter_ext/glm.cc
+  xgrammar/cpp/converter_ext/kimi_k3.cc
+  xgrammar/cpp/converter_ext/minimax.cc
+  xgrammar/cpp/converter_ext/minimax_m3.cc
+  xgrammar/cpp/converter_ext/qwen.cc
+  xgrammar/cpp/earley_parser.cc
+  xgrammar/cpp/fsm_builder.cc
+  xgrammar/cpp/fsm.cc
+  xgrammar/cpp/grammar_builder.cc
+  xgrammar/cpp/grammar.cc
+  xgrammar/cpp/grammar_compiler.cc
+  xgrammar/cpp/grammar_functor.cc
+  xgrammar/cpp/grammar_matcher.cc
+  xgrammar/cpp/grammar_parser.cc
+  xgrammar/cpp/grammar_printer.cc
+  xgrammar/cpp/json_schema_converter.cc
+  xgrammar/cpp/lark_converter.cc
+  xgrammar/cpp/regex_converter.cc
+  xgrammar/cpp/structural_tag.cc
+  xgrammar/cpp/suffix_automata.cc
+  xgrammar/cpp/support/logging.cc
+  xgrammar/cpp/support/recursion_guard.cc
+  xgrammar/cpp/testing.cc
+  xgrammar/cpp/tokenizer_info.cc
+)
+target_compile_definitions(seppia_xgrammar PRIVATE
+  XGRAMMAR_ENABLE_CPPTRACE=0
+  XGRAMMAR_ENABLE_INTERNAL_CHECK=0
+)
+target_include_directories(seppia_xgrammar SYSTEM PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/xgrammar/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/xgrammar/3rdparty/picojson
+  ${CMAKE_CURRENT_SOURCE_DIR}/xgrammar/3rdparty/dlpack/include
+)
+target_include_directories(seppia_xgrammar PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/xgrammar/cpp
+)
+target_link_libraries(seppia_xgrammar PUBLIC Threads::Threads)
+if(MSVC)
+  target_compile_options(seppia_xgrammar PRIVATE /w)
+else()
+  target_compile_options(seppia_xgrammar PRIVATE -w)
+endif()
+set_target_properties(seppia_xgrammar PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+)

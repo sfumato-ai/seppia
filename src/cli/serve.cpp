@@ -94,6 +94,7 @@ int serve(int argc, char** argv) {
     std::string host = "127.0.0.1";
     std::string model_id;
     std::string log_level = "INFO";
+    std::string structured_outputs_opt = "on";
     int port = 8003;
     int max_queue = 4;
     int max_model_len = 0;
@@ -118,6 +119,13 @@ int serve(int argc, char** argv) {
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
     ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &top_p);
     ap.option("--top-k", "N", "default top_k (0 = off)", &top_k);
+    ap.toggle("--structured-outputs", "on|off",
+              "enforce response_format JSON schemas via XGrammar (default: on)",
+              &structured_outputs_opt, "on", [](std::string_view v) {
+                  const std::string lo = parse::ascii_lower(v);
+                  return lo == "on" || lo == "off";
+              });
+    ap.alias("--no-structured-outputs", "--structured-outputs", "off");
     ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)", &image_max_tokens);
     ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)", &max_images);
     ap.advanced_option("--max-image-tokens", "N", "max total image tokens across all images in a request (default: 32768)", &max_image_tokens);
@@ -141,6 +149,11 @@ int serve(int argc, char** argv) {
     }
     if (max_queue < 0 || port < 0 || port > 65535) {
         std::cerr << "seppia serve: error: invalid --port or --max-queue\n";
+        return 2;
+    }
+    const std::string so_lower = parse::ascii_lower(parse::trim_ascii(structured_outputs_opt));
+    if (so_lower != "on" && so_lower != "off") {
+        std::cerr << "seppia serve: error: --structured-outputs must be on or off\n";
         return 2;
     }
 
@@ -168,6 +181,7 @@ int serve(int argc, char** argv) {
 
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = max_queue;
+        srv_opts.structured_outputs = (so_lower == "on");
         srv_opts.max_model_len = max_model_len;
         srv_opts.model_id = model_id;
         srv_opts.sampling = generation_defaults(options.model_path);
