@@ -571,6 +571,171 @@ bool test_rms_norm_gated_sigmoid(GpuContext& ctx, Rng& rng) {
 }
 
 
+bool test_strided_and_fused_norm_gated(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    gdn::Shape s{};
+    const int ch = s.qkv_dim();
+    const int val_dim = s.value_dim();
+    const int qkvz_stride = ch + val_dim;
+
+    {
+        constexpr int k_tok = 8;
+        const std::vector<float> x_strided = randn_bf16(rng, static_cast<std::size_t>(k_tok) * qkvz_stride, 0.7);
+        std::vector<float> x_contig(static_cast<std::size_t>(k_tok) * ch);
+        for (int t = 0; t < k_tok; ++t) {
+            std::copy_n(x_strided.data() + static_cast<std::size_t>(t) * qkvz_stride, ch,
+                        x_contig.data() + static_cast<std::size_t>(t) * ch);
+        }
+        const std::vector<float> w = randn(rng, static_cast<std::size_t>(ch) * s.conv_k, 0.4);
+        const std::vector<float> st = randn(rng, static_cast<std::size_t>(s.conv_k - 1) * ch, 0.5);
+
+        DeviceArray<uint16_t> d_xs(to_bf16(x_strided));
+        DeviceArray<uint16_t> d_xc(to_bf16(x_contig));
+        DeviceArray<float> d_w(w);
+        DeviceArray<float> d_st_a(st);
+        DeviceArray<float> d_st_b(st);
+        DeviceArray<uint16_t> d_out_a(static_cast<std::size_t>(k_tok) * ch);
+        DeviceArray<uint16_t> d_out_b(static_cast<std::size_t>(k_tok) * ch);
+        const std::size_t snap_elems = static_cast<std::size_t>(k_tok - 1) * (s.conv_k - 1) * ch;
+        DeviceArray<float> d_snap_a(snap_elems);
+        DeviceArray<float> d_snap_b(snap_elems);
+
+        gdn::conv1d_silu(reinterpret_cast<const __nv_bfloat16*>(d_xc.get()), d_w.get(), d_st_a.get(),
+                         d_st_a.get(), reinterpret_cast<__nv_bfloat16*>(d_out_a.get()), k_tok, ch,
+                         s.conv_k, ctx.stream.get(), d_snap_a.get(), -1, k_tok - 1);
+        gdn::conv1d_silu_strided(reinterpret_cast<const __nv_bfloat16*>(d_xs.get()), qkvz_stride,
+                                 d_w.get(), d_st_b.get(), d_st_b.get(),
+                                 reinterpret_cast<__nv_bfloat16*>(d_out_b.get()), k_tok, ch,
+                                 s.conv_k, ctx.stream.get(), d_snap_b.get(), -1, k_tok - 1);
+        ctx.sync();
+        const bool out_eq = (d_out_a.download() == d_out_b.download());
+        const bool st_eq = (d_st_a.download() == d_st_b.download());
+        const bool sn_eq = (d_snap_a.download() == d_snap_b.download());
+        std::printf("%s conv1d_silu_strided M=8 snap7 bit-exact: out=%d state=%d snap=%d\n",
+                    (out_eq && st_eq && sn_eq) ? "PASS" : "FAIL", out_eq, st_eq, sn_eq);
+        ok &= out_eq && st_eq && sn_eq;
+    }
+
+    for (int tok : {1, 8, 32}) {
+        const int rows = tok * s.v_heads;
+        const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(rows) * s.head_dim, 0.8);
+        const std::vector<float> z_full = randn_bf16(rng, static_cast<std::size_t>(tok) * qkvz_stride, 1.2);
+        std::vector<float> z_contig(static_cast<std::size_t>(rows) * s.head_dim);
+        for (int t = 0; t < tok; ++t) {
+            std::copy_n(z_full.data() + static_cast<std::size_t>(t) * qkvz_stride + ch, val_dim,
+                        z_contig.data() + static_cast<std::size_t>(t) * val_dim);
+        }
+        const std::vector<float> w = randn(rng, s.head_dim, 0.4, 1.0);
+
+        DeviceArray<uint16_t> d_x(to_bf16(x));
+        DeviceArray<uint16_t> d_zf(to_bf16(z_full));
+        DeviceArray<uint16_t> d_zc(to_bf16(z_contig));
+        DeviceArray<float> d_w(w);
+        DeviceArray<uint16_t> d_out_a(x.size());
+        DeviceArray<uint16_t> d_out_b(x.size());
+        const std::size_t q8_blks = static_cast<std::size_t>(rows) * 4;
+        DeviceArray<int32_t> d_qs_a(q8_blks * 8);
+        DeviceArray<float> d_ds_a(q8_blks * 2);
+        DeviceArray<int32_t> d_qs_b(q8_blks * 8);
+        DeviceArray<float> d_ds_b(q8_blks * 2);
+
+        const bool q_a = gdn::rms_norm_gated_sigmoid_q8(
+            reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_zc.get()), d_w.get(), rows, s.head_dim,
+            s.rms_eps, reinterpret_cast<__nv_bfloat16*>(d_out_a.get()), d_qs_a.get(), d_ds_a.get(),
+            ctx.stream.get());
+        const bool q_b = gdn::rms_norm_gated_sigmoid_strided_q8(
+            reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_zf.get()) + ch, qkvz_stride, d_w.get(), tok,
+            s.v_heads, s.head_dim, s.rms_eps, reinterpret_cast<__nv_bfloat16*>(d_out_b.get()),
+            d_qs_b.get(), d_ds_b.get(), ctx.stream.get());
+        ctx.sync();
+        const bool exact = q_a && q_b && (d_out_a.download() == d_out_b.download()) &&
+                           (d_qs_a.download() == d_qs_b.download()) &&
+                           (d_ds_a.download() == d_ds_b.download());
+        std::printf("%s rms_norm_gated_sigmoid_strided_q8 T=%d bit-exact=%d\n",
+                    exact ? "PASS" : "FAIL", tok, exact);
+        ok &= exact;
+    }
+
+    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+        s.head_map = hm;
+        for (int tok : {1, 8}) {
+            const std::vector<float> qkv = randn_bf16(rng, static_cast<std::size_t>(tok) * ch, 0.5);
+            const std::vector<float> ba = randn_bf16(rng, static_cast<std::size_t>(tok) * 2 * s.v_heads, 0.5);
+            const std::vector<float> a_log = randn(rng, s.v_heads, 0.3, -1.0);
+            const std::vector<float> dt = randn(rng, s.v_heads, 0.3, 0.0);
+            const std::vector<float> z_full = randn_bf16(rng, static_cast<std::size_t>(tok) * qkvz_stride, 1.0);
+            const std::vector<float> norm_w = randn(rng, s.head_dim, 0.4, 1.0);
+            const std::vector<float> state0 = randn(rng, s.recurrent_state_elems(), 0.2);
+
+            DeviceArray<uint16_t> d_qkv(to_bf16(qkv));
+            DeviceArray<uint16_t> d_ba(to_bf16(ba));
+            DeviceArray<float> d_a_log(a_log);
+            DeviceArray<float> d_dt(dt);
+            DeviceArray<uint16_t> d_zf(to_bf16(z_full));
+            DeviceArray<float> d_nw(norm_w);
+
+            DeviceArray<float> d_s_ref(state0);
+            DeviceArray<float> d_s_fus(state0);
+            const int snap_tok = tok > 1 ? tok - 1 : 0;
+            const std::size_t snap_elems = std::max<std::size_t>(1, snap_tok) * s.recurrent_state_elems();
+            DeviceArray<uint16_t> d_sn_ref(snap_elems);
+            DeviceArray<uint16_t> d_sn_fus(snap_elems);
+            DeviceArray<uint16_t> d_out_ref(static_cast<std::size_t>(tok) * val_dim);
+            DeviceArray<uint16_t> d_out_fus(static_cast<std::size_t>(tok) * val_dim);
+            const std::size_t q8_blks = static_cast<std::size_t>(tok) * s.v_heads * 4;
+            DeviceArray<int32_t> d_qs_ref(q8_blks * 8);
+            DeviceArray<float> d_ds_ref(q8_blks * 2);
+            DeviceArray<int32_t> d_qs_fus(q8_blks * 8);
+            DeviceArray<float> d_ds_fus(q8_blks * 2);
+            std::vector<int32_t> zeros(static_cast<std::size_t>(tok) * s.v_heads, 0);
+            DeviceArray<int32_t> d_cnt(zeros);
+
+            const auto* q_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv.get());
+            const auto* k_ptr = q_ptr + s.key_dim();
+            const auto* v_ptr = q_ptr + 2 * s.key_dim();
+            const auto* b_ptr = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+            const auto* a_ptr = b_ptr + s.v_heads;
+            const auto* z_ptr = reinterpret_cast<const __nv_bfloat16*>(d_zf.get()) + ch;
+            __half* sn_ref = snap_tok > 0 ? reinterpret_cast<__half*>(d_sn_ref.get()) : nullptr;
+            __half* sn_fus = snap_tok > 0 ? reinterpret_cast<__half*>(d_sn_fus.get()) : nullptr;
+
+            for (int iter = 0; iter < 2; ++iter) {
+                gdn::recurrent_step_fused_snap16(
+                    s, q_ptr, k_ptr, v_ptr, ch, ch, ch, a_ptr, b_ptr, d_a_log.get(), d_dt.get(),
+                    true, d_s_ref.get(), d_s_ref.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), tok, ctx.stream.get(),
+                    sn_ref, -1, snap_tok, 2 * s.v_heads);
+                gdn::rms_norm_gated_sigmoid_strided_q8(
+                    reinterpret_cast<const __nv_bfloat16*>(d_out_ref.get()), z_ptr, qkvz_stride,
+                    d_nw.get(), tok, s.v_heads, s.head_dim, s.rms_eps,
+                    reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), d_qs_ref.get(),
+                    d_ds_ref.get(), ctx.stream.get());
+
+                const bool fused_ok = gdn::recurrent_step_fused_norm_gated_q8(
+                    s, q_ptr, k_ptr, v_ptr, ch, ch, ch, a_ptr, b_ptr, d_a_log.get(), d_dt.get(),
+                    true, d_s_fus.get(), d_s_fus.get(), z_ptr, qkvz_stride, d_nw.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), d_qs_fus.get(),
+                    d_ds_fus.get(), d_cnt.get(), tok, ctx.stream.get(), sn_fus, -1, snap_tok,
+                    2 * s.v_heads);
+                ctx.sync();
+                const bool exact = fused_ok && (d_out_ref.download() == d_out_fus.download()) &&
+                                   (d_qs_ref.download() == d_qs_fus.download()) &&
+                                   (d_ds_ref.download() == d_ds_fus.download()) &&
+                                   (d_s_ref.download() == d_s_fus.download()) &&
+                                   (snap_tok == 0 || d_sn_ref.download() == d_sn_fus.download()) &&
+                                   (d_cnt.download() == zeros);
+                std::printf("%s recurrent_step_fused_norm_gated_q8 %s M=%d iter=%d bit-exact=%d\n",
+                            exact ? "PASS" : "FAIL",
+                            hm == gdn::HeadMap::tiled ? "tiled" : "grouped", tok, iter, exact);
+                ok &= exact;
+            }
+        }
+    }
+    return ok;
+}
+
 void run_bench(GpuContext& ctx) {
     gdn::Shape s{};
     constexpr int k_layers = 30;
@@ -656,6 +821,84 @@ void run_bench(GpuContext& ctx) {
                 "M=8+snap7 f32=%.3f ms f16=%.3f ms\n",
                 m1_f32, 125.829 / m1_f32, m1_f16, 62.915 / m1_f16, m8_f32, m8_f16);
 
+    DeviceArray<float> d_conv_w(std::size_t{k_layers} * s.qkv_dim() * s.conv_k);
+    DeviceArray<float> d_conv_s(std::size_t{k_layers} * s.conv_state_elems());
+    DeviceArray<uint16_t> d_qkv_out(std::size_t{8} * s.qkv_dim());
+    DeviceArray<uint16_t> d_z(std::size_t{8} * s.value_dim());
+    DeviceArray<float> d_nw(s.head_dim);
+    DeviceArray<int32_t> d_qs(std::size_t{8} * s.v_heads * 4 * 8);
+    DeviceArray<float> d_ds(std::size_t{8} * s.v_heads * 4 * 2);
+    DeviceArray<int32_t> d_cnt(std::vector<int32_t>(std::size_t{8} * s.v_heads, 0));
+    const auto* z_ptr = reinterpret_cast<const __nv_bfloat16*>(d_z.get());
+    auto* qkv_out_ptr = reinterpret_cast<__nv_bfloat16*>(d_qkv_out.get());
+
+    const double conv_m1 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            float* cs = d_conv_s.get() + static_cast<std::size_t>(l) * s.conv_state_elems();
+            const float* cw = d_conv_w.get() + static_cast<std::size_t>(l) * s.qkv_dim() * s.conv_k;
+            gdn::conv1d_silu(q_ptr, cw, cs, cs, qkv_out_ptr, 1, s.qkv_dim(), s.conv_k,
+                             ctx.stream.get());
+        }
+    });
+    const double norm_m1 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            gdn::rms_norm_gated_sigmoid_q8(out_ptr, z_ptr, d_nw.get(), s.v_heads, s.head_dim,
+                                           s.rms_eps, out_ptr, d_qs.get(), d_ds.get(),
+                                           ctx.stream.get());
+        }
+    });
+    const double sep_m1 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            float* sl = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+            gdn::recurrent_step_fused_snap16(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(),
+                                             s.qkv_dim(), ba_ptr + s.v_heads, ba_ptr, d_a_log.get(),
+                                             d_dt.get(), true, sl, sl, out_ptr, 1, ctx.stream.get(),
+                                             nullptr, -1, 0, 2 * s.v_heads);
+            gdn::rms_norm_gated_sigmoid_q8(out_ptr, z_ptr, d_nw.get(), s.v_heads, s.head_dim,
+                                           s.rms_eps, out_ptr, d_qs.get(), d_ds.get(),
+                                           ctx.stream.get());
+        }
+    });
+    const double fus_m1 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            float* sl = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+            gdn::recurrent_step_fused_norm_gated_q8(
+                s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), ba_ptr + s.v_heads,
+                ba_ptr, d_a_log.get(), d_dt.get(), true, sl, sl, z_ptr, s.value_dim(), d_nw.get(),
+                out_ptr, d_qs.get(), d_ds.get(), d_cnt.get(), 1, ctx.stream.get(), nullptr, -1, 0,
+                2 * s.v_heads);
+        }
+    });
+    const double sep_m8 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            float* sl = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+            __half* sn = snaps_ptr + static_cast<std::size_t>(l) * 7 * st_elems;
+            gdn::recurrent_step_fused_snap16(s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(),
+                                             s.qkv_dim(), ba_ptr + s.v_heads, ba_ptr, d_a_log.get(),
+                                             d_dt.get(), true, sl, sl, out_ptr, 8, ctx.stream.get(),
+                                             sn, -1, 7, 2 * s.v_heads);
+            gdn::rms_norm_gated_sigmoid_strided_q8(out_ptr, z_ptr, s.value_dim(), d_nw.get(), 8,
+                                                   s.v_heads, s.head_dim, s.rms_eps, out_ptr,
+                                                   d_qs.get(), d_ds.get(), ctx.stream.get());
+        }
+    });
+    const double fus_m8 = time_ms([&] {
+        for (int l = 0; l < k_layers; ++l) {
+            float* sl = d_s_f32.get() + static_cast<std::size_t>(l) * st_elems;
+            __half* sn = snaps_ptr + static_cast<std::size_t>(l) * 7 * st_elems;
+            gdn::recurrent_step_fused_norm_gated_q8(
+                s, q_ptr, k_ptr, v_ptr, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), ba_ptr + s.v_heads,
+                ba_ptr, d_a_log.get(), d_dt.get(), true, sl, sl, z_ptr, s.value_dim(), d_nw.get(),
+                out_ptr, d_qs.get(), d_ds.get(), d_cnt.get(), 8, ctx.stream.get(), sn, -1, 7,
+                2 * s.v_heads);
+        }
+    });
+    std::printf("BENCH gdn_aux 30L: conv1d_m1=%.1f us | norm_q8_m1=%.1f us | "
+                "rec+norm M=1 sep=%.1f us fus=%.1f us (%.1f us) | "
+                "M=8 sep=%.1f us fus=%.1f us (%.1f us)\n",
+                conv_m1 * 1e3, norm_m1 * 1e3, sep_m1 * 1e3, fus_m1 * 1e3, (fus_m1 - sep_m1) * 1e3,
+                sep_m8 * 1e3, fus_m8 * 1e3, (fus_m8 - sep_m8) * 1e3);
+
     const std::size_t max_ws = gdn::prefill_workspace_bytes(s, 2048);
     DeviceArray<uint8_t> d_ws(max_ws);
     for (int tok : {512, 1024, 2048}) {
@@ -701,6 +944,7 @@ int main(int argc, char** argv) {
             }
         }
         ok &= test_rms_norm_gated_sigmoid(ctx, rng);
+        ok &= test_strided_and_fused_norm_gated(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
         if (bench) run_bench(ctx);
     });

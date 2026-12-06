@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -360,6 +362,47 @@ void test_readonly_file_and_library() {
     SEPPIA_TEST_CHECK(os::library_symbol(nullptr, "sym") == nullptr);
 }
 
+void test_async_prefaulter_lifecycle() {
+    test::TempDir tmp("os_prefault");
+    const auto p = tmp.child("blob.bin");
+    constexpr std::size_t k_bytes = std::size_t{4} << 20;
+    {
+        std::vector<std::byte> buf(k_bytes, std::byte{0x5A});
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(k_bytes));
+    }
+
+    os::MappedFile mf(p);
+    mf.advise_dontneed();
+    mf.advise_random();
+    mf.advise_willneed(0, 65536);
+
+    os::AsyncPrefaulter pf;
+    SEPPIA_TEST_CHECK(!pf.active());
+    SEPPIA_TEST_CHECK(!pf.finished());
+    pf.start({os::PrefaultRange{mf.data(), mf.size()}});
+
+    os::AsyncPrefaulter moved(std::move(pf));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!moved.finished() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    SEPPIA_TEST_CHECK(moved.finished());
+    SEPPIA_TEST_EQ(moved.prefaulted_bytes(), k_bytes);
+#if defined(__linux__) || defined(__APPLE__)
+    SEPPIA_TEST_EQ(mf.resident_bytes(), k_bytes);
+#endif
+
+    os::AsyncPrefaulter target;
+    target.start({os::PrefaultRange{mf.data(), mf.size()}});
+    target = std::move(moved);
+    SEPPIA_TEST_CHECK(target.finished());
+    target.stop();
+    SEPPIA_TEST_CHECK(!target.active());
+    SEPPIA_TEST_CHECK(!target.finished());
+    SEPPIA_TEST_EQ(target.prefaulted_bytes(), std::size_t{0});
+}
+
 }  // namespace
 
 int main() {
@@ -373,5 +416,6 @@ int main() {
         test_mapped_file_direct_and_cached();
         test_atomic_replace();
         test_readonly_file_and_library();
+        test_async_prefaulter_lifecycle();
     });
 }

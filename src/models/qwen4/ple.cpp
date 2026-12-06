@@ -252,7 +252,74 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
     }
 }
 
+PleHostTable::~PleHostTable() noexcept { prefaulter_.stop(); }
+
+PleHostTable::PleHostTable(PleHostTable&& other) noexcept
+    : params_(other.params_),
+      storage_(other.storage_),
+      fp8_scale_(other.fp8_scale_),
+      row_bytes_(other.row_bytes_),
+      total_rows_(other.total_rows_),
+      owned_files_(std::move(other.owned_files_)),
+      shards_(std::move(other.shards_)),
+      prefaulter_(std::move(other.prefaulter_)) {
+    other.total_rows_ = 0;
+    other.row_bytes_ = 0;
+}
+
+PleHostTable& PleHostTable::operator=(PleHostTable&& other) noexcept {
+    if (this != &other) {
+        prefaulter_.stop();
+        shards_.clear();
+        owned_files_.clear();
+        params_ = other.params_;
+        storage_ = other.storage_;
+        fp8_scale_ = other.fp8_scale_;
+        row_bytes_ = other.row_bytes_;
+        total_rows_ = other.total_rows_;
+        owned_files_ = std::move(other.owned_files_);
+        shards_ = std::move(other.shards_);
+        prefaulter_ = std::move(other.prefaulter_);
+        other.total_rows_ = 0;
+        other.row_bytes_ = 0;
+    }
+    return *this;
+}
+
+void PleHostTable::start_prefault() {
+    if (shards_.empty() || row_bytes_ == 0 || total_rows_ == 0) return;
+    std::size_t total_bytes = 0;
+    std::vector<os::PrefaultRange> ranges;
+    ranges.reserve(shards_.size());
+    for (const Shard& sh : shards_) {
+        const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
+        ranges.push_back(os::PrefaultRange{sh.data, bytes});
+        total_bytes += bytes;
+    }
+    bool should_prefault = true;
+    const std::optional<bool> override_flag = env::flag("SEPPIA_PLE_PREFAULT");
+    if (override_flag.has_value()) {
+        should_prefault = *override_flag;
+    } else {
+        const os::HostMemInfo mem = os::host_mem_info();
+        if (mem.total_bytes > 0) {
+            const std::size_t headroom =
+                std::clamp(mem.total_bytes / 8, std::size_t{1} << 30, std::size_t{4} << 30);
+            should_prefault = os::has_ram_headroom(total_bytes, headroom);
+        }
+    }
+    if (!should_prefault) {
+        for (const Shard& sh : shards_) {
+            const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
+            owned_files_[sh.file_index].advise_random(sh.file_offset, bytes);
+        }
+        return;
+    }
+    prefaulter_.start(std::move(ranges));
+}
+
 bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle) {
+    prefaulter_.stop();
     owned_files_.clear();
     shards_.clear();
     params_ = params;
@@ -260,15 +327,15 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
     total_rows_ = 0;
 
     std::unordered_map<std::string, std::size_t> file_idx;
-    auto map_file = [&](const std::filesystem::path& path) -> const os::MappedFile& {
+    auto map_file = [&](const std::filesystem::path& path) -> std::size_t {
         const std::string key = path.string();
         if (auto it = file_idx.find(key); it != file_idx.end()) {
-            return owned_files_[it->second];
+            return it->second;
         }
         owned_files_.emplace_back(path);
         const std::size_t idx = owned_files_.size() - 1;
         file_idx.emplace(key, idx);
-        return owned_files_[idx];
+        return idx;
     };
 
     if (const checkpoint::TensorInfo* gg = bundle.find("per_layer_token_embd.weight");
@@ -278,13 +345,15 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         SEPPIA_CHECK(row_bytes_ > 0 && (gg->bytes % row_bytes_) == 0,
                      "ple: GGUF table byte size mismatch");
         total_rows_ = gg->bytes / row_bytes_;
-        const os::MappedFile& mf = map_file(gg->file_path);
+        const std::size_t fidx = map_file(gg->file_path);
+        const os::MappedFile& mf = owned_files_[fidx];
         SEPPIA_CHECK(gg->file_offset + gg->bytes <= mf.size(), "ple: GGUF table out of bounds");
-        shards_.push_back(Shard{mf.data() + gg->file_offset, 0, total_rows_});
+        shards_.push_back(Shard{mf.data() + gg->file_offset, 0, total_rows_, fidx, gg->file_offset});
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
             if (!sc.empty()) fp8_scale_ = sc[0];
         }
+        start_prefault();
         return true;
     }
 
@@ -300,10 +369,13 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             storage_ = single->storage;
             row_bytes_ = storage_row_bytes(storage_, params.head_dim);
             total_rows_ = single->bytes / row_bytes_;
-            const os::MappedFile& mf = map_file(single->file_path);
+            const std::size_t fidx = map_file(single->file_path);
+            const os::MappedFile& mf = owned_files_[fidx];
             SEPPIA_CHECK(single->file_offset + single->bytes <= mf.size(),
                          "ple: safetensors table out of bounds");
-            shards_.push_back(Shard{mf.data() + single->file_offset, 0, total_rows_});
+            shards_.push_back(
+                Shard{mf.data() + single->file_offset, 0, total_rows_, fidx, single->file_offset});
+            start_prefault();
             return true;
         }
         if (!bundle.contains(pfx + "shard_0.weight")) continue;
@@ -322,12 +394,15 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             SEPPIA_CHECK(row_bytes_ > 0 && (ti->bytes % row_bytes_) == 0,
                          "ple: shard byte size mismatch");
             const uint64_t rows = ti->bytes / row_bytes_;
-            const os::MappedFile& mf = map_file(ti->file_path);
+            const std::size_t fidx = map_file(ti->file_path);
+            const os::MappedFile& mf = owned_files_[fidx];
             SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
-            shards_.push_back(Shard{mf.data() + ti->file_offset, row_cursor, rows});
+            shards_.push_back(
+                Shard{mf.data() + ti->file_offset, row_cursor, rows, fidx, ti->file_offset});
             row_cursor += rows;
         }
         total_rows_ = row_cursor;
+        if (!shards_.empty()) start_prefault();
         return !shards_.empty();
     }
 

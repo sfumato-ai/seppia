@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 namespace seppia::kernels::gdn {
 
@@ -27,9 +26,8 @@ struct Shape {
     [[nodiscard]] constexpr int value_dim() const noexcept { return v_heads * head_dim; }
     [[nodiscard]] constexpr int qkv_dim() const noexcept { return 2 * key_dim() + value_dim(); }
     [[nodiscard]] constexpr int v_per_k() const noexcept { return v_heads / k_heads; }
-    [[nodiscard]] constexpr int conv_state_rows() const noexcept { return conv_k - 1; }
     [[nodiscard]] constexpr std::size_t conv_state_elems() const noexcept {
-        return static_cast<std::size_t>(conv_state_rows()) * static_cast<std::size_t>(qkv_dim());
+        return static_cast<std::size_t>(conv_k - 1) * static_cast<std::size_t>(qkv_dim());
     }
     [[nodiscard]] constexpr std::size_t recurrent_state_elems() const noexcept {
         return static_cast<std::size_t>(v_heads) * static_cast<std::size_t>(head_dim) *
@@ -37,16 +35,21 @@ struct Shape {
     }
 };
 
-static_assert(std::is_trivially_copyable_v<Shape>);
-static_assert(!std::is_polymorphic_v<Shape>);
-
 void conv1d_silu(const __nv_bfloat16* x, const float* weight, const float* state_in,
                  float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
-                 cudaStream_t stream, float* state_snapshots = nullptr, int commit_tokens = -1);
+                 cudaStream_t stream, float* state_snapshots = nullptr, int commit_tokens = -1,
+                 int snap_tokens = -1);
 
 void conv1d_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* state_in,
                  float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
-                 cudaStream_t stream, float* state_snapshots = nullptr, int commit_tokens = -1);
+                 cudaStream_t stream, float* state_snapshots = nullptr, int commit_tokens = -1,
+                 int snap_tokens = -1);
+
+void conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                         const float* state_in, float* state_out, __nv_bfloat16* out, int tokens,
+                         int channels, int conv_k, cudaStream_t stream,
+                         float* state_snapshots = nullptr, int commit_tokens = -1,
+                         int snap_tokens = -1);
 
 void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                    const float* dt_bias, int tokens, int v_heads, float* g_out, float* beta_out,
@@ -104,9 +107,9 @@ void recurrent_step_fused_snap16(const Shape& shape, const __nv_bfloat16* q, con
                                  const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                                  const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                                  const float* dt_bias, bool a_is_neg_exp, const float* state_in,
-                                 float* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream,
-                                 __half* state_snapshots, int commit_tokens = -1,
-                                 int snap_tokens = -1, int ba_stride = 0);
+                                 float* state_out, __nv_bfloat16* out, int tokens,
+                                 cudaStream_t stream, __half* state_snapshots,
+                                 int commit_tokens = -1, int snap_tokens = -1, int ba_stride = 0);
 
 void recurrent_step_fused_snap16(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
                                  const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
@@ -120,9 +123,18 @@ void recurrent_step_fused_snap16(const Shape& shape, const __nv_bfloat16* q, con
                                  const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                                  const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                                  const float* dt_bias, bool a_is_neg_exp, const __half* state_in,
-                                 __half* state_out, __nv_bfloat16* out, int tokens, cudaStream_t stream,
-                                 __half* state_snapshots, int commit_tokens = -1,
-                                 int snap_tokens = -1, int ba_stride = 0);
+                                 __half* state_out, __nv_bfloat16* out, int tokens,
+                                 cudaStream_t stream, __half* state_snapshots,
+                                 int commit_tokens = -1, int snap_tokens = -1, int ba_stride = 0);
+
+bool recurrent_step_fused_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, const float* state_in,
+    float* state_out, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
+    cudaStream_t stream, __half* state_snapshots = nullptr, int commit_tokens = -1,
+    int snap_tokens = -1, int ba_stride = 0);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 
@@ -166,5 +178,15 @@ void rms_norm_gated_sigmoid(const __nv_bfloat16* x, const __nv_bfloat16* z,
 bool rms_norm_gated_sigmoid_q8(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight,
                                int rows, int head_dim, float eps, __nv_bfloat16* out,
                                int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
+
+void rms_norm_gated_sigmoid_strided(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                    int z_row_stride, const float* weight, int tokens, int v_heads,
+                                    int head_dim, float eps, __nv_bfloat16* out,
+                                    cudaStream_t stream);
+
+bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                       int z_row_stride, const float* weight, int tokens,
+                                       int v_heads, int head_dim, float eps, __nv_bfloat16* out,
+                                       int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
 
 }  // namespace seppia::kernels::gdn

@@ -45,8 +45,11 @@ class MappedFile {
     const std::filesystem::path& path() const noexcept { return path_; }
 
     void advise_sequential() const noexcept;
+    void advise_random(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
+    void advise_willneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed_range(const std::byte* ptr, std::size_t bytes = 0) const noexcept;
+    std::size_t resident_bytes(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
 
     std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
     bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
@@ -65,6 +68,32 @@ class MappedFile {
     const std::byte* data_ = nullptr;
     std::size_t size_ = 0;
     std::unique_ptr<DirectState> direct_;
+};
+
+struct PrefaultRange {
+    const std::byte* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+class AsyncPrefaulter {
+  public:
+    AsyncPrefaulter() noexcept;
+    ~AsyncPrefaulter() noexcept;
+
+    AsyncPrefaulter(const AsyncPrefaulter&) = delete;
+    AsyncPrefaulter& operator=(const AsyncPrefaulter&) = delete;
+    AsyncPrefaulter(AsyncPrefaulter&& other) noexcept;
+    AsyncPrefaulter& operator=(AsyncPrefaulter&& other) noexcept;
+
+    void start(std::vector<PrefaultRange> ranges);
+    void stop() noexcept;
+    bool active() const noexcept;
+    bool finished() const noexcept;
+    std::size_t prefaulted_bytes() const noexcept;
+
+  private:
+    struct State;
+    std::unique_ptr<State> state_;
 };
 
 std::vector<std::byte> read_file(const std::filesystem::path& path);

@@ -8,6 +8,8 @@
 #include "test_support.h"
 
 #include <array>
+#include <chrono>
+#include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -266,6 +268,23 @@ void test_ple_host_table_gather_and_pretouch() {
             SEPPIA_TEST_EQ(gathered[i * k_cols + c], expect);
         }
     }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!table.prefault_done() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    SEPPIA_TEST_CHECK(table.prefault_done());
+    SEPPIA_TEST_EQ(table.prefaulted_bytes(), data_bytes);
+
+    q4::PleHostTable moved(std::move(table));
+    SEPPIA_TEST_CHECK(moved.loaded());
+    SEPPIA_TEST_CHECK(moved.prefault_done());
+
+    q4::PleHostTable reassigned;
+    SEPPIA_TEST_CHECK(reassigned.load_from_bundle(pp, bundle));
+    reassigned = std::move(moved);
+    SEPPIA_TEST_CHECK(reassigned.loaded());
+    reassigned.stop_prefault();
 }
 
 }  // namespace

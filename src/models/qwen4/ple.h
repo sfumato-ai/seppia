@@ -41,10 +41,11 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols);
 class PleHostTable {
   public:
     PleHostTable() noexcept = default;
+    ~PleHostTable() noexcept;
     PleHostTable(const PleHostTable&) = delete;
     PleHostTable& operator=(const PleHostTable&) = delete;
-    PleHostTable(PleHostTable&&) noexcept = default;
-    PleHostTable& operator=(PleHostTable&&) noexcept = default;
+    PleHostTable(PleHostTable&& other) noexcept;
+    PleHostTable& operator=(PleHostTable&& other) noexcept;
 
     bool load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle);
 
@@ -54,6 +55,9 @@ class PleHostTable {
     float fp8_scale() const noexcept { return fp8_scale_; }
     std::size_t row_bytes() const noexcept { return row_bytes_; }
     uint64_t total_rows() const noexcept { return total_rows_; }
+    bool prefault_done() const noexcept { return prefaulter_.finished(); }
+    std::size_t prefaulted_bytes() const noexcept { return prefaulter_.prefaulted_bytes(); }
+    void stop_prefault() noexcept { prefaulter_.stop(); }
 
     void gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const;
 
@@ -62,7 +66,11 @@ class PleHostTable {
         const std::byte* data = nullptr;
         uint64_t row_begin = 0;
         uint64_t row_count = 0;
+        std::size_t file_index = 0;
+        std::size_t file_offset = 0;
     };
+
+    void start_prefault();
 
     PleParams params_{};
     weights::Storage storage_ = weights::Storage::bf16;
@@ -71,6 +79,7 @@ class PleHostTable {
     uint64_t total_rows_ = 0;
     std::vector<os::MappedFile> owned_files_;
     std::vector<Shard> shards_;
+    os::AsyncPrefaulter prefaulter_;
 };
 
 }  // namespace seppia::models::qwen4

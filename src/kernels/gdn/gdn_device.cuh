@@ -23,6 +23,15 @@ __device__ __forceinline__ void store_out(OutT* dst, float v) {
     }
 }
 
+template <class OutT>
+__device__ __forceinline__ void store_out_pair(OutT* dst, float v0, float v1) {
+    if constexpr (std::is_same_v<OutT, float>) {
+        *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+    } else {
+        *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+    }
+}
+
 __device__ __forceinline__ float softplus_f32(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
@@ -33,6 +42,182 @@ __device__ __forceinline__ int key_head_of(int v_head, int k_heads, int v_per_k)
         return v_head % k_heads;
     } else {
         return v_head / v_per_k;
+    }
+}
+
+// Streaming L1/L2 evict-first loads for single-use recurrent state_in.
+__device__ __forceinline__ float4 load_f32x4_cs(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+
+__device__ __forceinline__ float2 load_f32x2_cs(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float2 v;
+    asm volatile("ld.global.cs.v2.f32 {%0, %1}, [%2];"
+                 : "=f"(v.x), "=f"(v.y)
+                 : "l"(p)
+                 : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const float2*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 load_u32x2_cs(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p)
+                 : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const uint2*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t load_u32_cs(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const uint32_t*>(p);
+#endif
+}
+
+// Streaming L2 evict-first stores avoid dirty L2 pollution without STRONG.SYS stalls.
+__device__ __forceinline__ void store_f32x4_cs(float* p, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+#else
+    *reinterpret_cast<float4*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void store_f32x2_cs(float* p, float2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};"
+                 :: "l"(p), "f"(v.x), "f"(v.y)
+                 : "memory");
+#else
+    *reinterpret_cast<float2*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void store_u32x2_cs(void* p, uint2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                 :: "l"(p), "r"(v.x), "r"(v.y)
+                 : "memory");
+#else
+    *reinterpret_cast<uint2*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(p) = v;
+#endif
+}
+
+// L1-bypass L2 load guarantees cross-CTA visibility after __threadfence.
+__device__ __forceinline__ float4 load_bf16x4_cg(const __nv_bfloat16* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 u;
+    asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(u.x), "=r"(u.y)
+                 : "l"(p)
+                 : "memory");
+    return make_float4(bf16_lo_to_f32(u.x), bf16_hi_to_f32(u.x), bf16_lo_to_f32(u.y),
+                       bf16_hi_to_f32(u.y));
+#else
+    return load_bf16x4(p);
+#endif
+}
+
+template <class T>
+__device__ __forceinline__ float4 load4_f32(const T* p) {
+    if constexpr (std::is_same_v<T, float>) {
+        return *reinterpret_cast<const float4*>(p);
+    } else {
+        return load_bf16x4(p);
+    }
+}
+
+template <class ActT, class WeightT, bool k_emit_q8, bool k_cg_x = false>
+__device__ __forceinline__ void rms_norm_gated_128_warp(
+    const ActT* __restrict__ x_row, const __nv_bfloat16* __restrict__ z_row,
+    const WeightT* __restrict__ weight, int row, float eps, __nv_bfloat16* __restrict__ out_row,
+    int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int lane) {
+    const std::size_t col = static_cast<std::size_t>(lane) * 4;
+    float4 xv;
+    if constexpr (k_cg_x && std::is_same_v<ActT, __nv_bfloat16>) {
+        xv = load_bf16x4_cg(x_row + col);
+    } else {
+        xv = load4_f32(x_row + col);
+    }
+    const float ss = warp_reduce_sum(dot4(xv, xv));
+    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    const float4 zv = load_bf16x4(z_row + col);
+    const float4 wv = load4_f32(weight + col);
+
+    const float4 yv = make_float4(xv.x * inv * wv.x * sigmoid_f32(zv.x),
+                                  xv.y * inv * wv.y * sigmoid_f32(zv.y),
+                                  xv.z * inv * wv.z * sigmoid_f32(zv.z),
+                                  xv.w * inv * wv.w * sigmoid_f32(zv.w));
+    if constexpr (!k_emit_q8) {
+        (void)row;
+        (void)q8_qs;
+        (void)q8_ds;
+        store_bf16x4(out_row + col, yv);
+    } else {
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(yv.x, yv.y);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(yv.z, yv.w);
+        const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&p0);
+        const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&p1);
+        *reinterpret_cast<uint2*>(out_row + col) = make_uint2(u0, u1);
+        const float f0 = __low2float(p0);
+        const float f1 = __high2float(p0);
+        const float f2 = __low2float(p1);
+        const float f3 = __high2float(p1);
+        float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int32_t q0 = max(-127, min(127, __float2int_rn(f0 * inv_d)));
+        const int32_t q1 = max(-127, min(127, __float2int_rn(f1 * inv_d)));
+        const int32_t q2 = max(-127, min(127, __float2int_rn(f2 * inv_d)));
+        const int32_t q3 = max(-127, min(127, __float2int_rn(f3 * inv_d)));
+        const int32_t packed = static_cast<int32_t>(
+            (static_cast<uint32_t>(q0) & 0xFFu) | ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+            ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+            ((static_cast<uint32_t>(q3) & 0xFFu) << 24));
+        const std::size_t blk =
+            static_cast<std::size_t>(row) * 4 + static_cast<std::size_t>(lane >> 3);
+        const int sub8 = lane & 7;
+        q8_qs[blk * 8 + sub8] = packed;
+        int32_t qsum = q0 + q1 + q2 + q3;
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 1);
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 2);
+        qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, 4);
+        if (sub8 == 0) q8_ds[blk] = make_float2(d, d * static_cast<float>(qsum));
     }
 }
 
