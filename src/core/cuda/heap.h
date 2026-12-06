@@ -17,7 +17,8 @@ class Heap {
     Heap& operator=(Heap&& other) noexcept;
 
     void reserve(std::size_t bytes);
-    void grow(std::size_t target_bytes);
+    void grow(std::size_t target_bytes, std::size_t chunk_bytes = 0);
+    void shrink(std::size_t target_bytes);
     void trim();
     void release() noexcept;
 
@@ -27,6 +28,7 @@ class Heap {
     void* base() const noexcept { return reinterpret_cast<void*>(base_); }
     std::size_t mapped_bytes() const noexcept { return mapped_bytes_; }
     std::size_t used_bytes() const noexcept { return used_bytes_; }
+    std::size_t granularity_bytes() const noexcept { return granularity_bytes_; }
 
   private:
     void ensure_reserved();

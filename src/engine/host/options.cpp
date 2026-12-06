@@ -228,6 +228,9 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_CUDA_GRAPHS").empty()) {
         base.use_cuda_graphs = parse_env_bool("SEPPIA_CUDA_GRAPHS");
     }
+    if (!env::str("SEPPIA_KV_GROW").empty()) {
+        base.kv_grow = parse_env_bool("SEPPIA_KV_GROW");
+    }
     if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
         base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
     }

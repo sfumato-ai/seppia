@@ -127,6 +127,7 @@ struct EngineFlags {
     std::string suffix_corpus;
     double min_confidence = 0.8;
     std::string embed_host;
+    std::string kv_grow;
     std::string vision;
     std::string ple_path;
     std::string layer_policy;

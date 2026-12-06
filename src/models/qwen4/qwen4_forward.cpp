@@ -1194,7 +1194,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const kernels::moe::cache::Table& cache = lw.moe.cache;
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
-        slot_idx = cache.active() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
+        slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
@@ -1281,14 +1281,15 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
             }
 
+            const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-            kernels::moe::up(x_u16, tokens, slot_idx.data, lw.moe.experts, act_u16, cfg_.facts,
+            kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, cfg_.facts,
                              cfg_.profile.precision.paths, c.stream, shape);
 
             kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                         state_->moe_counters, state_->moe_counter_bytes};
-            kernels::moe::down(act_u16, tokens, slot_idx.data, top_wts.data, lw.moe.experts, nullptr,
+            kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
                                cfg_.profile.precision.paths, c.stream, shape);
             if (fork_shared) state_->join_event.wait(main_stream);
@@ -1307,7 +1308,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
-    moe.prefill(c, x, nullptr, moe_bf16, {}, cache.active() ? &cache : nullptr, true);
+    moe.prefill(c, x, nullptr, moe_bf16, {}, cache.is_backed() ? &cache : nullptr, true);
 
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
@@ -1467,6 +1468,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
 
 const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
+    ensure_kv_capacity(state_->cur_pos + m);
 
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(),
                                             static_cast<std::size_t>(m));
@@ -1611,6 +1613,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         }
         const int n = std::min(chunk_cap, total - done);
         const int pos0 = req.start_pos + done;
+        ensure_kv_capacity(pos0 + n);
         const std::span<const int32_t> chunk_toks =
             req.tokens.subspan(static_cast<std::size_t>(done), static_cast<std::size_t>(n));
         const std::span<const int32_t> safe_toks =

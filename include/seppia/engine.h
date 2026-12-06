@@ -151,6 +151,7 @@ struct Options {
     int device_index = 0;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
+    bool kv_grow = true;
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> moe_host_bytes;
     gpu::Preset preset = gpu::Preset::auto_pick;

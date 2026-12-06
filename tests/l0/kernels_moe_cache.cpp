@@ -128,7 +128,8 @@ void test_active_set_pinning(Fixture& fx) {
     SEPPIA_TEST_EQ(es[3], -1);
 }
 
-void test_multipass_tiles(Fixture& fx) {
+void test_split_tiles_preserves_cache(Fixture& fx) {
+    const std::vector<int32_t> es_before = fx.expert_slot();
     const std::vector<int> experts{1, 8, 9, 10, 11, 12};
     std::vector<moe::TileDesc> tiles;
     for (std::size_t i = 0; i < experts.size(); ++i) {
@@ -139,35 +140,126 @@ void test_multipass_tiles(Fixture& fx) {
     const int n_tiles = static_cast<int>(tiles.size());
     DeviceArray<moe::TileDesc> d_tiles(tiles);
     DeviceArray<int32_t> d_n(std::vector<int32_t>{n_tiles});
-    DeviceArray<moe::TileDesc> d_out(tiles.size());
-    DeviceArray<int32_t> d_out_n(1);
+    DeviceArray<moe::TileDesc> d_hit(tiles.size());
+    DeviceArray<int32_t> d_hit_n(1);
+    DeviceArray<moe::TileDesc> d_miss(tiles.size());
+    DeviceArray<int32_t> d_miss_n(1);
     moe::RouteWork work{};
     work.tiles = d_tiles.get();
     work.tiles_n = d_n.get();
 
+    DeviceArray<int32_t> d_miss_exp(k_experts);
+    DeviceArray<int32_t> d_miss_exp_n(1);
     const cache::Stats before = fx.stats();
-    std::set<int32_t> seen;
-    const int passes = 2;
-    for (int pass = 0; pass < passes; ++pass) {
-        cache::admit(fx.t, work, pass, d_out.get(), d_out_n.get(), fx.ctx.stream.get());
-        cache::fill(fx.t, fx.ctx.facts.sms, fx.ctx.stream.get());
-        fx.ctx.sync();
-        const int got = d_out_n.download()[0];
-        SEPPIA_TEST_EQ(got, pass == 0 ? 2 * k_slots : n_tiles - 2 * k_slots);
-        const std::vector<moe::TileDesc> out = d_out.download();
-        for (int i = 0; i < got; i += 2) {
-            const int slot = out[static_cast<std::size_t>(i)].expert;
-            SEPPIA_TEST_EQ(out[static_cast<std::size_t>(i + 1)].expert, slot);
-            const int src = out[static_cast<std::size_t>(i)].pair_begin / 64;
-            const int e = experts[static_cast<std::size_t>(src)];
-            SEPPIA_TEST_CHECK(seen.insert(e).second);
-            fx.expect_slot_holds(slot, e);
-        }
+    cache::split_tiles(fx.t, work, d_hit.get(), d_hit_n.get(), d_miss.get(), d_miss_n.get(),
+                       d_miss_exp.get(), d_miss_exp_n.get(), fx.ctx.stream.get());
+    fx.ctx.sync();
+    SEPPIA_TEST_EQ(d_miss_exp_n.download()[0], 4);
+
+    const int got_hit = d_hit_n.download()[0];
+    const int got_miss = d_miss_n.download()[0];
+    SEPPIA_TEST_EQ(got_hit, 4);
+    SEPPIA_TEST_EQ(got_miss, 8);
+    SEPPIA_TEST_CHECK(fx.expert_slot() == es_before);
+
+    const std::vector<moe::TileDesc> hit_out = d_hit.download();
+    const std::vector<moe::TileDesc> miss_out = d_miss.download();
+    std::set<int32_t> hit_experts;
+    for (int i = 0; i < got_hit; i += 2) {
+        const int slot = hit_out[static_cast<std::size_t>(i)].expert;
+        SEPPIA_TEST_EQ(hit_out[static_cast<std::size_t>(i + 1)].expert, slot);
+        const int src = hit_out[static_cast<std::size_t>(i)].pair_begin / 64;
+        const int e = experts[static_cast<std::size_t>(src)];
+        SEPPIA_TEST_EQ(slot, es_before[static_cast<std::size_t>(e)]);
+        fx.expect_slot_holds(slot, e);
+        hit_experts.insert(e);
     }
-    SEPPIA_TEST_EQ(seen.size(), experts.size());
+    SEPPIA_TEST_CHECK(hit_experts == (std::set<int32_t>{1, 9}));
+
+    std::set<int32_t> miss_experts;
+    for (int i = 0; i < got_miss; i += 2) {
+        const int e = miss_out[static_cast<std::size_t>(i)].expert;
+        SEPPIA_TEST_EQ(miss_out[static_cast<std::size_t>(i + 1)].expert, e);
+        SEPPIA_TEST_EQ(es_before[static_cast<std::size_t>(e)], -1);
+        miss_experts.insert(e);
+    }
+    SEPPIA_TEST_CHECK(miss_experts == (std::set<int32_t>{8, 10, 11, 12}));
+
     const cache::Stats after = fx.stats();
     SEPPIA_TEST_EQ(after.hits - before.hits, 2ULL);
     SEPPIA_TEST_EQ(after.misses - before.misses, 4ULL);
+
+    constexpr int k_stage_cap = 2;
+    cuda::DeviceBuffer stage_w(k_stage_cap * k_stride);
+    cuda::DeviceBuffer stage_f(k_stage_cap * 16);
+    cache::StagePlanes sp{};
+    sp.planes[0] = cache::Plane{static_cast<const std::byte*>(fx.host_w.device_ptr()),
+                                static_cast<std::byte*>(stage_w.data()), k_stride};
+    sp.planes[1] = cache::Plane{static_cast<const std::byte*>(fx.host_f.device_ptr()),
+                                static_cast<std::byte*>(stage_f.data()), k_factor_stride};
+    sp.plane_count = 2;
+    DeviceArray<moe::TileDesc> d_batch(tiles.size());
+    DeviceArray<int32_t> d_batch_n(1);
+    DeviceArray<int32_t> d_batch_cnt(1);
+    std::set<int32_t> staged_seen;
+    for (int start = 0; start < 4; start += k_stage_cap) {
+        cache::stage_batch(k_experts, d_miss.get(), d_miss_n.get(), d_miss_exp.get(),
+                           d_miss_exp_n.get(), start, k_stage_cap, d_batch.get(), d_batch_n.get(),
+                           d_batch_cnt.get(), sp, fx.ctx.facts.sms, fx.ctx.stream.get());
+        fx.ctx.sync();
+        SEPPIA_TEST_EQ(d_batch_cnt.download()[0], 2);
+        const int bn = d_batch_n.download()[0];
+        SEPPIA_TEST_EQ(bn, 4);
+        const std::vector<moe::TileDesc> bout = d_batch.download();
+        for (int i = 0; i < bn; i += 2) {
+            const int s = bout[static_cast<std::size_t>(i)].expert;
+            SEPPIA_TEST_CHECK(s >= 0 && s < k_stage_cap);
+            SEPPIA_TEST_EQ(bout[static_cast<std::size_t>(i + 1)].expert, s);
+            const int src = bout[static_cast<std::size_t>(i)].pair_begin / 64;
+            const int e = experts[static_cast<std::size_t>(src)];
+            staged_seen.insert(e);
+            std::vector<uint8_t> w(k_stride);
+            CUDA_CHECK(cudaMemcpy(w.data(), static_cast<const uint8_t*>(stage_w.data()) + s * k_stride,
+                                  k_stride, cudaMemcpyDeviceToHost));
+            for (std::size_t b = 0; b < k_stride; ++b) SEPPIA_TEST_CHECK(w[b] == pattern(e, b));
+        }
+    }
+    SEPPIA_TEST_CHECK(staged_seen == miss_experts);
+    SEPPIA_TEST_CHECK(fx.expert_slot() == es_before);
+}
+
+void test_resize_shrink_and_regrow(Fixture& fx) {
+    cache::resize(fx.t, 2, fx.ctx.stream.get());
+    fx.ctx.sync();
+    SEPPIA_TEST_EQ(fx.t.live_slots, 2);
+
+    const std::vector<int32_t> es_shrunk = fx.expert_slot();
+    SEPPIA_TEST_EQ(es_shrunk[5], 0);
+    SEPPIA_TEST_EQ(es_shrunk[1], 1);
+    SEPPIA_TEST_EQ(es_shrunk[7], -1);
+    SEPPIA_TEST_EQ(es_shrunk[9], -1);
+
+    const std::vector<int32_t> out_small = fx.remap({13, 14});
+    SEPPIA_TEST_CHECK(out_small[0] >= 0 && out_small[0] < 2);
+    SEPPIA_TEST_CHECK(out_small[1] >= 0 && out_small[1] < 2);
+    SEPPIA_TEST_CHECK(out_small[0] != out_small[1]);
+    fx.expect_slot_holds(out_small[0], 13);
+    fx.expect_slot_holds(out_small[1], 14);
+
+    cache::resize(fx.t, k_slots, fx.ctx.stream.get());
+    fx.ctx.sync();
+    SEPPIA_TEST_EQ(fx.t.live_slots, k_slots);
+
+    const std::vector<int32_t> out_regrow = fx.remap({4, 6});
+    SEPPIA_TEST_EQ(out_regrow[0], 2);
+    SEPPIA_TEST_EQ(out_regrow[1], 3);
+    fx.expect_slot_holds(2, 4);
+    fx.expect_slot_holds(3, 6);
+    const std::vector<int32_t> es_regrow = fx.expert_slot();
+    SEPPIA_TEST_EQ(es_regrow[13], out_small[0]);
+    SEPPIA_TEST_EQ(es_regrow[14], out_small[1]);
+    SEPPIA_TEST_EQ(es_regrow[4], 2);
+    SEPPIA_TEST_EQ(es_regrow[6], 3);
 }
 
 }  // namespace
@@ -179,6 +271,7 @@ int main() {
         test_seed_and_hits(fx);
         test_lru_eviction(fx);
         test_active_set_pinning(fx);
-        test_multipass_tiles(fx);
+        test_split_tiles_preserves_cache(fx);
+        test_resize_shrink_and_regrow(fx);
     });
 }

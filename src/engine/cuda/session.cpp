@@ -45,6 +45,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
+    cfg.kv_grow = resolved.options.kv_grow;
     cfg.enable_spec = enable_spec;
     cfg.vram_budget_bytes = resolved.vram_budget_bytes;
     cfg.moe_host_bytes = resolved.options.moe_host_bytes;

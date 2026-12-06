@@ -44,6 +44,15 @@
 
 namespace seppia::models::qwen4 {
 
+inline constexpr int k_kv_grow_init_tokens = 16384;
+inline constexpr int k_kv_grow_step_tokens = 8192;
+
+struct MoeCachePlane {
+    cuda::Heap heap;
+    std::size_t stride_bytes = 0;
+    std::size_t chunk_bytes = 0;
+};
+
 struct HcWeights {
     const float* norm = nullptr;
     weights::Dense down{};
@@ -124,8 +133,15 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
+    std::vector<MoeCachePlane> moe_cache_planes;
+    int moe_cache_max_slots = 0;
+    int moe_cache_live_slots = 0;
+    int moe_cache_floor_slots = 0;
+    std::size_t moe_cache_slot_bytes = 0;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
+
+    bool set_moe_cache_slots(int target_slots, Stream stream);
     weights::Dense embed{};
     bool embed_on_host = false;
 
@@ -151,12 +167,18 @@ struct GraphKey {
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
+    int mapped_ctx = 0;
+    int init_mapped_ctx = 0;
     int max_qsa_blocks = 0;
     int num_full = 0;
     int num_gdn = 0;
     bool has_ple = false;
+    bool kv_grow_active = false;
 
-    cuda::Arena kv_arena;
+    cuda::Arena kv_fixed_arena;
+    std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
+    std::array<cuda::Heap, kv::k_max_full_visits> kv_v_heaps;
+    std::array<cuda::Heap, kv::k_max_full_visits> kv_aux_heaps;
     void* kv_k[kv::k_max_full_visits]{};
     void* kv_v[kv::k_max_full_visits]{};
     void* kv_aux[kv::k_max_full_visits]{};
@@ -165,7 +187,8 @@ struct State {
     void* kv_k_win[kv::k_max_full_visits]{};
     void* kv_v_win[kv::k_max_full_visits]{};
 
-    cuda::Arena qsa_arena;
+    cuda::Arena qsa_tail_arena;
+    std::array<cuda::Heap, kv::k_max_full_visits> qsa_pool_heaps;
     float* qsa_k_tail[kv::k_max_full_visits]{};
     uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
 
@@ -382,6 +405,8 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
+    void ensure_kv_capacity(int needed_tokens);
+    void set_kv_mapped_tokens(int target_tokens);
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);

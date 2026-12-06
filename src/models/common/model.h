@@ -66,6 +66,7 @@ struct RuntimeConfig {
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
+    bool kv_grow = true;
     bool enable_spec = false;
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> moe_host_bytes;

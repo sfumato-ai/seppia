@@ -24,6 +24,25 @@ namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr std::size_t k_max_ple_ring_bytes = std::size_t{24} << 20;
+constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
+constexpr double k_mib_bytes = 1048576.0;
+
+std::size_t heap_grow_delta(const cuda::Heap& heap, std::size_t target_bytes) noexcept {
+    if (target_bytes == 0) return 0;
+    const std::size_t gran = heap.granularity_bytes();
+    const std::size_t aligned = gran > 0 ? math::align_up(target_bytes, gran) : target_bytes;
+    return aligned > heap.mapped_bytes() ? aligned - heap.mapped_bytes() : 0;
+}
+
+void grow_and_zero(cuda::Heap& heap, void* base, std::size_t target_bytes, std::size_t chunk_bytes,
+                   Stream stream) {
+    const std::size_t prev = heap.mapped_bytes();
+    heap.grow(target_bytes, chunk_bytes);
+    if (heap.mapped_bytes() > prev) {
+        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
+                                   heap.mapped_bytes() - prev, stream));
+    }
+}
 
 std::unique_ptr<ModelRuntime> create_qwen4(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
@@ -33,7 +52,7 @@ void report_cache(const Weights& w) noexcept {
     kernels::moe::cache::Stats sum{};
     int layers = 0;
     for (const LayerWeights& lw : w.layers) {
-        if (!lw.moe.cache.active()) continue;
+        if (!lw.moe.cache.is_backed()) continue;
         kernels::moe::cache::Stats s{};
         if (cudaMemcpy(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return;
@@ -51,6 +70,55 @@ void report_cache(const Weights& w) noexcept {
 }
 
 }  // namespace
+
+bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
+    if (moe_cache_planes.empty() || moe_cache_max_slots <= 0) return false;
+    target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
+    if (target_slots == moe_cache_live_slots) return false;
+
+    auto any_active = [&]() noexcept {
+        for (const LayerWeights& lw : layers) {
+            if (lw.moe.cache.active()) return true;
+        }
+        return false;
+    };
+    const bool was_active = any_active();
+
+    if (target_slots < moe_cache_live_slots) {
+        for (LayerWeights& lw : layers) {
+            if (lw.moe.cache.is_backed()) {
+                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
+            }
+        }
+        cuda::sync_setup(stream);
+        for (MoeCachePlane& mp : moe_cache_planes) {
+            mp.heap.shrink(static_cast<std::size_t>(target_slots) * mp.stride_bytes);
+        }
+        moe_cache_live_slots = target_slots;
+    } else {
+        std::size_t grown = 0;
+        try {
+            for (; grown < moe_cache_planes.size(); ++grown) {
+                MoeCachePlane& mp = moe_cache_planes[grown];
+                mp.heap.grow(static_cast<std::size_t>(target_slots) * mp.stride_bytes,
+                             mp.chunk_bytes);
+            }
+        } catch (...) {
+            for (std::size_t i = 0; i < grown; ++i) {
+                MoeCachePlane& mp = moe_cache_planes[i];
+                mp.heap.shrink(static_cast<std::size_t>(moe_cache_live_slots) * mp.stride_bytes);
+            }
+            return false;
+        }
+        for (LayerWeights& lw : layers) {
+            if (lw.moe.cache.is_backed()) {
+                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
+            }
+        }
+        moe_cache_live_slots = target_slots;
+    }
+    return was_active != any_active();
+}
 
 void register_family() { register_factory(ArchFamily::qwen4, &create_qwen4); }
 
@@ -164,66 +232,100 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
     const kv::Format fmt = state_->kv_fmt;
     const bool sealed = kv::is_sealed(fmt);
-    const std::size_t kb = kv::k_bytes(fmt, ctx_tokens, model_);
-    const std::size_t vb = kv::v_bytes(fmt, ctx_tokens, model_);
-    const std::size_t ab = kv::aux_bytes(fmt, ctx_tokens, model_);
+    const std::size_t kb_max = kv::k_bytes(fmt, ctx_tokens, model_);
+    const std::size_t vb_max = kv::v_bytes(fmt, ctx_tokens, model_);
+    const std::size_t ab_max = kv::aux_bytes(fmt, ctx_tokens, model_);
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
     const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
+    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+    const std::size_t tail_b =
+        static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
+    const std::size_t pool_max =
+        static_cast<std::size_t>(state_->max_qsa_blocks) * static_cast<std::size_t>(idx_hd);
 
-    {
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        state_->kv_k_heaps[fi].release();
+        state_->kv_v_heaps[fi].release();
+        state_->kv_aux_heaps[fi].release();
+        state_->qsa_pool_heaps[fi].release();
+
+        state_->kv_k_heaps[fi].reserve(kb_max);
+        state_->kv_k[f] = state_->kv_k_heaps[fi].base();
+        state_->kv_v_heaps[fi].reserve(vb_max);
+        state_->kv_v[f] = state_->kv_v_heaps[fi].base();
+        if (ab_max > 0) {
+            state_->kv_aux_heaps[fi].reserve(ab_max);
+            state_->kv_aux[f] = state_->kv_aux_heaps[fi].base();
+        } else {
+            state_->kv_aux[f] = nullptr;
+        }
+        state_->qsa_pool_heaps[fi].reserve(pool_max);
+        state_->qsa_k_pool[f] = reinterpret_cast<uint8_t*>(state_->qsa_pool_heaps[fi].base());
+    }
+
+    if (sealed) {
         Bump b = Bump::measure();
-        std::vector<std::size_t> k_off(static_cast<std::size_t>(state_->num_full));
-        std::vector<std::size_t> v_off(static_cast<std::size_t>(state_->num_full));
-        std::vector<std::size_t> a_off(static_cast<std::size_t>(state_->num_full));
         std::vector<std::size_t> ks_off(static_cast<std::size_t>(state_->num_full));
         std::vector<std::size_t> vs_off(static_cast<std::size_t>(state_->num_full));
         std::vector<std::size_t> kw_off(static_cast<std::size_t>(state_->num_full));
         std::vector<std::size_t> vw_off(static_cast<std::size_t>(state_->num_full));
         for (int f = 0; f < state_->num_full; ++f) {
             const auto fi = static_cast<std::size_t>(f);
-            k_off[fi] = model::bump_offset(b, kb, k_align_bytes);
-            v_off[fi] = model::bump_offset(b, vb, k_align_bytes);
-            a_off[fi] = ab > 0 ? model::bump_offset(b, ab, k_align_bytes) : 0;
-            ks_off[fi] = sb > 0 ? model::bump_offset(b, sb, k_align_bytes) : 0;
-            vs_off[fi] = sb > 0 ? model::bump_offset(b, sb, k_align_bytes) : 0;
-            kw_off[fi] = wb > 0 ? model::bump_offset(b, wb, k_align_bytes) : 0;
-            vw_off[fi] = wb > 0 ? model::bump_offset(b, wb, k_align_bytes) : 0;
+            ks_off[fi] = model::bump_offset(b, sb, k_align_bytes);
+            vs_off[fi] = model::bump_offset(b, sb, k_align_bytes);
+            kw_off[fi] = model::bump_offset(b, wb, k_align_bytes);
+            vw_off[fi] = model::bump_offset(b, wb, k_align_bytes);
         }
-        const std::size_t pl = b.used_bytes(k_align_bytes);
-        state_->kv_arena.resize(pl);
+        state_->kv_fixed_arena.resize(b.used_bytes(k_align_bytes));
         for (int f = 0; f < state_->num_full; ++f) {
             const auto fi = static_cast<std::size_t>(f);
-            state_->kv_k[f] = state_->kv_arena.at(k_off[fi]);
-            state_->kv_v[f] = state_->kv_arena.at(v_off[fi]);
-            state_->kv_aux[f] = ab > 0 ? state_->kv_arena.at(a_off[fi]) : nullptr;
-            state_->kv_k_sink[f] = sb > 0 ? state_->kv_arena.at(ks_off[fi]) : nullptr;
-            state_->kv_v_sink[f] = sb > 0 ? state_->kv_arena.at(vs_off[fi]) : nullptr;
-            state_->kv_k_win[f] = wb > 0 ? state_->kv_arena.at(kw_off[fi]) : nullptr;
-            state_->kv_v_win[f] = wb > 0 ? state_->kv_arena.at(vw_off[fi]) : nullptr;
+            state_->kv_k_sink[f] = state_->kv_fixed_arena.at(ks_off[fi]);
+            state_->kv_v_sink[f] = state_->kv_fixed_arena.at(vs_off[fi]);
+            state_->kv_k_win[f] = state_->kv_fixed_arena.at(kw_off[fi]);
+            state_->kv_v_win[f] = state_->kv_fixed_arena.at(vw_off[fi]);
+        }
+    } else {
+        for (int f = 0; f < state_->num_full; ++f) {
+            state_->kv_k_sink[f] = nullptr;
+            state_->kv_v_sink[f] = nullptr;
+            state_->kv_k_win[f] = nullptr;
+            state_->kv_v_win[f] = nullptr;
         }
     }
 
     {
-        const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-        const std::size_t tail_b =
-            static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
-        const std::size_t pool_b =
-            static_cast<std::size_t>(state_->max_qsa_blocks) * static_cast<std::size_t>(idx_hd);
         Bump b = Bump::measure();
         std::vector<std::size_t> t_off(static_cast<std::size_t>(state_->num_full));
-        std::vector<std::size_t> p_off(static_cast<std::size_t>(state_->num_full));
         for (int f = 0; f < state_->num_full; ++f) {
             t_off[static_cast<std::size_t>(f)] = model::bump_offset(b, tail_b, k_align_bytes);
-            p_off[static_cast<std::size_t>(f)] = model::bump_offset(b, pool_b, k_align_bytes);
         }
-        const std::size_t pl = b.used_bytes(k_align_bytes);
-        state_->qsa_arena.resize(pl);
+        state_->qsa_tail_arena.resize(b.used_bytes(k_align_bytes));
         for (int f = 0; f < state_->num_full; ++f) {
-            state_->qsa_k_tail[f] =
-                reinterpret_cast<float*>(state_->qsa_arena.at(t_off[static_cast<std::size_t>(f)]));
-            state_->qsa_k_pool[f] =
-                reinterpret_cast<uint8_t*>(state_->qsa_arena.at(p_off[static_cast<std::size_t>(f)]));
+            state_->qsa_k_tail[f] = reinterpret_cast<float*>(
+                state_->qsa_tail_arena.at(t_off[static_cast<std::size_t>(f)]));
         }
+    }
+
+    state_->kv_grow_active = cfg_.kv_grow && ctx_tokens > k_kv_grow_init_tokens;
+    state_->init_mapped_ctx = state_->kv_grow_active ? k_kv_grow_init_tokens : ctx_tokens;
+    state_->mapped_ctx = 0;
+    set_kv_mapped_tokens(state_->init_mapped_ctx);
+    if (state_->kv_grow_active) {
+        std::size_t mapped_bytes = 0;
+        for (int f = 0; f < state_->num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            mapped_bytes += state_->kv_k_heaps[fi].mapped_bytes() +
+                            state_->kv_v_heaps[fi].mapped_bytes() +
+                            state_->kv_aux_heaps[fi].mapped_bytes() +
+                            state_->qsa_pool_heaps[fi].mapped_bytes();
+        }
+        const std::size_t full_bytes =
+            static_cast<std::size_t>(state_->num_full) * (kb_max + vb_max + ab_max + pool_max);
+        std::fprintf(stderr, "seppia[qwen4]: kv-grow VMM %d/%d tokens mapped (%.0f/%.0f MiB)\n",
+                     state_->mapped_ctx, state_->max_ctx,
+                     static_cast<double>(mapped_bytes) / k_mib_bytes,
+                     static_cast<double>(full_bytes) / k_mib_bytes);
     }
 
     {
@@ -529,6 +631,133 @@ void Qwen4Runtime::allocate_scratch() {
     state_->prefill_scratch.resize(std::max(mp.total_bytes(), std::size_t{4096}));
 }
 
+void Qwen4Runtime::ensure_kv_capacity(int needed_tokens) {
+    if (needed_tokens <= state_->mapped_ctx) return;
+    const int target =
+        std::min(state_->max_ctx, math::align_up(needed_tokens, k_kv_grow_step_tokens));
+    set_kv_mapped_tokens(target);
+}
+
+void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
+    if (state_->num_full <= 0) {
+        state_->mapped_ctx = std::clamp(target_tokens, 0, state_->max_ctx);
+        return;
+    }
+    const int clamped = std::clamp(target_tokens, state_->init_mapped_ctx, state_->max_ctx);
+    if (clamped == state_->mapped_ctx) return;
+
+    const kv::Format fmt = state_->kv_fmt;
+    const int ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+    const std::size_t kb = kv::k_bytes(fmt, clamped, model_);
+    const std::size_t vb = kv::v_bytes(fmt, clamped, model_);
+    const std::size_t ab = kv::aux_bytes(fmt, clamped, model_);
+    const std::size_t pb =
+        static_cast<std::size_t>(math::ceil_div(clamped, ratio)) * static_cast<std::size_t>(idx_hd);
+
+    if (clamped > state_->mapped_ctx) {
+        const bool is_initial = state_->mapped_ctx == 0;
+        const int prev_ctx = state_->mapped_ctx;
+        const int prev_slots = weights_->moe_cache_live_slots;
+        std::size_t need_bytes = 0;
+        for (int f = 0; f < state_->num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            need_bytes += heap_grow_delta(state_->kv_k_heaps[fi], kb);
+            need_bytes += heap_grow_delta(state_->kv_v_heaps[fi], vb);
+            if (ab > 0) need_bytes += heap_grow_delta(state_->kv_aux_heaps[fi], ab);
+            need_bytes += heap_grow_delta(state_->qsa_pool_heaps[fi], pb);
+        }
+        if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
+            weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            while (free_bytes < need_bytes + k_kv_grow_headroom_bytes &&
+                   weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
+                const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - free_bytes;
+                const int drop = std::max(
+                    1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
+                const int next_slots = std::max(weights_->moe_cache_floor_slots,
+                                                weights_->moe_cache_live_slots - drop);
+                if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
+                    graphs_.clear();
+                }
+                CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            }
+        }
+        const std::size_t k_step =
+            is_initial ? 0 : kv::k_bytes(fmt, k_kv_grow_step_tokens, model_);
+        const std::size_t v_step =
+            is_initial ? 0 : kv::v_bytes(fmt, k_kv_grow_step_tokens, model_);
+        const std::size_t a_step =
+            is_initial ? 0 : kv::aux_bytes(fmt, k_kv_grow_step_tokens, model_);
+        const std::size_t p_step =
+            is_initial ? 0
+                       : static_cast<std::size_t>(math::ceil_div(k_kv_grow_step_tokens, ratio)) *
+                             static_cast<std::size_t>(idx_hd);
+        for (int f = 0; f < state_->num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], kb, k_step, stream_.get());
+            grow_and_zero(state_->kv_v_heaps[fi], state_->kv_v[f], vb, v_step, stream_.get());
+            if (ab > 0) {
+                grow_and_zero(state_->kv_aux_heaps[fi], state_->kv_aux[f], ab, a_step,
+                              stream_.get());
+            }
+            grow_and_zero(state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], pb, p_step,
+                          stream_.get());
+        }
+        state_->mapped_ctx = clamped;
+        if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
+            std::fprintf(stderr,
+                         "seppia[qwen4]: kv-grow %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
+                         prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
+                         model_.experts);
+        }
+        return;
+    }
+
+    const int prev_ctx = state_->mapped_ctx;
+    cuda::sync_setup(stream_.get());
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        state_->kv_k_heaps[fi].shrink(kb);
+        state_->kv_v_heaps[fi].shrink(vb);
+        if (ab > 0) state_->kv_aux_heaps[fi].shrink(ab);
+        state_->qsa_pool_heaps[fi].shrink(pb);
+    }
+    state_->mapped_ctx = clamped;
+
+    if (weights_->moe_cache_slot_bytes > 0 &&
+        weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t avail =
+            free_bytes > k_kv_grow_headroom_bytes ? free_bytes - k_kv_grow_headroom_bytes : 0;
+        int next_slots = weights_->moe_cache_max_slots;
+        while (next_slots > weights_->moe_cache_live_slots) {
+            std::size_t regrow_bytes = 0;
+            for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
+                regrow_bytes += heap_grow_delta(
+                    mp.heap, static_cast<std::size_t>(next_slots) * mp.stride_bytes);
+            }
+            if (regrow_bytes <= avail) break;
+            --next_slots;
+        }
+        if (next_slots > weights_->moe_cache_live_slots) {
+            const int prev_slots = weights_->moe_cache_live_slots;
+            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
+                graphs_.clear();
+            }
+            std::fprintf(stderr,
+                         "seppia[qwen4]: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
+                         prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
+                         model_.experts);
+        }
+    }
+}
+
 void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     graphs_.clear();
     allocate_state(fitted_ctx_tokens);
@@ -550,9 +779,18 @@ void Qwen4Runtime::reset_state() {
         CUDA_CHECK(cudaMemsetAsync(state_->ple_state_arena.data(), 0,
                                    state_->ple_state_arena.capacity_bytes(), stream_.get()));
     }
-    if (state_->qsa_arena) {
-        CUDA_CHECK(cudaMemsetAsync(state_->qsa_arena.data(), 0,
-                                   state_->qsa_arena.capacity_bytes(), stream_.get()));
+    if (state_->qsa_tail_arena) {
+        CUDA_CHECK(cudaMemsetAsync(state_->qsa_tail_arena.data(), 0,
+                                   state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
+    }
+    if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
+        set_kv_mapped_tokens(state_->init_mapped_ctx);
+    }
+    for (int f = 0; f < state_->num_full; ++f) {
+        const std::size_t mapped_b = state_->qsa_pool_heaps[static_cast<std::size_t>(f)].mapped_bytes();
+        if (mapped_b > 0 && state_->qsa_k_pool[f] != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(state_->qsa_k_pool[f], 0, mapped_b, stream_.get()));
+        }
     }
     if (state_->head_counters && state_->head_counter_bytes > 0) {
         CUDA_CHECK(
@@ -672,6 +910,7 @@ std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
 }
 
 std::vector<DeviceSpan> Qwen4Runtime::park_write_spans(int tokens) {
+    ensure_kv_capacity(tokens);
     const auto rd = park_read_spans(tokens);
     std::vector<DeviceSpan> out;
     out.reserve(rd.size());

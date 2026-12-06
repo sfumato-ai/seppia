@@ -153,17 +153,38 @@ void Heap::ensure_reserved() {
     reserve(total_bytes + os::host_mem_info().total_bytes);
 }
 
-void Heap::grow(std::size_t target_bytes) {
+void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     if (target_bytes == 0) return;
     ensure_reserved();
     const std::size_t aligned_target = math::align_up(target_bytes, granularity_bytes_);
     if (aligned_target > reserved_bytes_) throw std::bad_alloc();
     if (aligned_target <= mapped_bytes_) return;
-    const std::size_t delta = aligned_target - mapped_bytes_;
-    const CUmemGenericAllocationHandle h = map_chunk(base_ + mapped_bytes_, delta, device_);
-    handles_.push_back(static_cast<unsigned long long>(h));
-    chunk_bytes_.push_back(delta);
-    mapped_bytes_ += delta;
+    const std::size_t step =
+        chunk_bytes > 0 ? math::align_up(chunk_bytes, granularity_bytes_) : (aligned_target - mapped_bytes_);
+    const std::size_t prev_chunks = handles_.size();
+    try {
+        while (mapped_bytes_ < aligned_target) {
+            const std::size_t delta = std::min(step, aligned_target - mapped_bytes_);
+            const CUmemGenericAllocationHandle h = map_chunk(base_ + mapped_bytes_, delta, device_);
+            handles_.push_back(static_cast<unsigned long long>(h));
+            chunk_bytes_.push_back(delta);
+            mapped_bytes_ += delta;
+        }
+    } catch (...) {
+        unmap_from(prev_chunks, true);
+        throw;
+    }
+}
+
+void Heap::shrink(std::size_t target_bytes) {
+    if (handles_.empty()) return;
+    const std::size_t keep_bytes = std::max(target_bytes, used_bytes_);
+    std::size_t keep_chunks = 0;
+    std::size_t covered = 0;
+    while (keep_chunks < chunk_bytes_.size() && covered < keep_bytes) {
+        covered += chunk_bytes_[keep_chunks++];
+    }
+    unmap_from(keep_chunks, false);
 }
 
 void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
@@ -185,15 +206,7 @@ void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
     mapped_bytes_ = offset;
 }
 
-void Heap::trim() {
-    if (handles_.empty()) return;
-    std::size_t keep_chunks = 0;
-    std::size_t covered = 0;
-    while (keep_chunks < chunk_bytes_.size() && covered < used_bytes_) {
-        covered += chunk_bytes_[keep_chunks++];
-    }
-    unmap_from(keep_chunks, false);
-}
+void Heap::trim() { shrink(used_bytes_); }
 
 void Heap::release() noexcept {
     if (base_ == 0) return;

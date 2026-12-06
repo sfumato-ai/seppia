@@ -455,6 +455,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.toggle("--embed-host", "auto|on|off", "BF16 embedding table in pinned host RAM (bare: on)",
               &f.embed_host, "on", [](std::string_view v) { return one_of(v, {"auto", "on", "off"}); });
     ap.alias("--no-embed-host", "--embed-host", "off");
+    ap.toggle("--kv-grow", "on|off", "grow KV cache on demand via CUDA VMM (default: on, bare: on)",
+              &f.kv_grow, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
+    ap.alias("--no-kv-grow", "--kv-grow", "off");
     ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
     ap.option("--vram-budget", "SIZE|auto",
               "VRAM cap, e.g. 8gb, 12gb, 16gb (auto: free VRAM); MoE experts spill to pinned host RAM",
@@ -546,6 +549,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
         else if (v == "off") opt.overrides.is_embed_host = false;
         else if (v == "auto") opt.overrides.is_embed_host.reset();
         else parse::fail("--embed-host", f.embed_host, "expected auto, on, or off");
+    }
+    if (ap.given("--kv-grow")) {
+        const std::string v = parse::ascii_lower(f.kv_grow);
+        if (v == "on") opt.kv_grow = true;
+        else if (v == "off") opt.kv_grow = false;
+        else parse::fail("--kv-grow", f.kv_grow, "expected on or off");
     }
     if (ap.given("--vision")) {
         const std::string v = parse::ascii_lower(f.vision);
