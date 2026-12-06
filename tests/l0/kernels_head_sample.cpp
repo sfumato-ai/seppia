@@ -334,6 +334,263 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         ok &= pass;
     }
 
+    {
+        constexpr int k_sv = 4096;
+        constexpr int k_sk = 16;
+        constexpr int k_stride = head::k_max_sparse_topk;
+        const int trials = 16000;
+        const head::SamplingParams sp{1.0f, 20, 0.95f, 0.0f};
+
+        std::vector<float> tgt(2 * k_sv, -20.0f);
+        std::vector<int32_t> hot_ids = {
+            5, 19, 102, 511, 1023, 1024, 1500, 2047, 2048, 2600,
+            3071, 3072, 3500, 3900, 4000, 4095, 17, 888, 2222, 3333, 77, 1777
+        };
+        for (std::size_t i = 0; i < hot_ids.size(); ++i) {
+            tgt[static_cast<std::size_t>(hot_ids[i])] = 3.5f - 0.14f * static_cast<float>(i);
+            tgt[k_sv + static_cast<std::size_t>(hot_ids[i])] =
+                2.5f - 0.10f * static_cast<float>((i + 5) % hot_ids.size());
+        }
+        const auto p0 = probs_oracle(std::vector<float>(tgt.begin(), tgt.begin() + k_sv), k_sv, sp);
+
+        std::vector<int32_t> s_ids(k_stride, -1);
+        std::vector<float> s_probs(k_stride, 0.0f);
+        std::vector<double> q_full(k_sv, 0.0);
+        double q_sum = 0.0;
+        for (int k = 0; k < k_sk; ++k) {
+            const int32_t id = (k < 12) ? hot_ids[static_cast<std::size_t>(k)]
+                                        : (100 + k * 250);
+            s_ids[static_cast<std::size_t>(k)] = id;
+            const double w = std::exp(2.2 - 0.18 * k);
+            q_full[static_cast<std::size_t>(id)] += w;
+            q_sum += w;
+        }
+        for (int k = 0; k < k_sk; ++k) {
+            const int32_t id = s_ids[static_cast<std::size_t>(k)];
+            const float pr = static_cast<float>(q_full[static_cast<std::size_t>(id)] / q_sum);
+            s_probs[static_cast<std::size_t>(k)] = pr;
+        }
+        double norm_fix = 0.0;
+        for (int k = 0; k < k_sk; ++k) norm_fix += s_probs[static_cast<std::size_t>(k)];
+        for (int k = 0; k < k_sk; ++k) {
+            s_probs[static_cast<std::size_t>(k)] =
+                static_cast<float>(s_probs[static_cast<std::size_t>(k)] / norm_fix);
+        }
+        std::fill(q_full.begin(), q_full.end(), 0.0);
+        for (int k = 0; k < k_sk; ++k) {
+            q_full[static_cast<std::size_t>(s_ids[static_cast<std::size_t>(k)])] +=
+                s_probs[static_cast<std::size_t>(k)];
+        }
+        double expect_acc = 0.0;
+        for (int i = 0; i < k_sv; ++i) expect_acc += std::min(p0[i], q_full[i]);
+
+        DeviceArray<float> s_probs_ws(head::verify_probs_bytes(8, k_sv) / sizeof(float));
+        DeviceArray<float> s_resid_ws(head::verify_resid_bytes(k_sv) / sizeof(float));
+        DeviceArray<float> dtgt(tgt);
+        DeviceArray<int32_t> ds_ids(s_ids);
+        DeviceArray<float> ds_probs(s_probs);
+        DeviceArray<int32_t> ddraft(1);
+        DeviceArray<head::AcceptResult> dout(1);
+
+        head::VerifyScratch vsc_sp{
+            s_probs_ws.get(),
+            s_resid_ws.get(),
+            nullptr,
+            nullptr,
+            head::SparseDraftDist{ds_ids.get(), ds_probs.get(), k_stride, k_sk},
+        };
+        draft::Proposal prop{};
+        prop.mode = draft::Mode::greedy_only;
+        prop.tokens_dev = ddraft.get();
+        prop.max_tokens = 1;
+
+        head::SamplerRng sr{9911, 0};
+        std::vector<long> counts(k_sv, 0);
+        int acc_cnt = 0;
+        for (int t = 0; t < trials; ++t) {
+            double u = rng.uniform();
+            int32_t tok = s_ids[0];
+            for (int k = 0; k < k_sk; ++k) {
+                const double pk = s_probs[static_cast<std::size_t>(k)];
+                if (u < pk) {
+                    tok = s_ids[static_cast<std::size_t>(k)];
+                    break;
+                }
+                u -= pk;
+            }
+            ddraft.upload(std::vector<int32_t>{tok});
+            head::verify_accept(dtgt.get(), 2, k_sv, k_sv, prop, sp, sr, vsc_sp, dout.get(), ws,
+                                ctx.stream.get());
+            ctx.sync();
+            const auto res = dout.download()[0];
+            if (res.accepted == 1) {
+                ++acc_cnt;
+                ++counts[static_cast<std::size_t>(tok)];
+            } else {
+                ++counts[static_cast<std::size_t>(res.next)];
+            }
+        }
+        const double acc_rate = static_cast<double>(acc_cnt) / trials;
+        const double acc_sd = std::sqrt(expect_acc * (1.0 - expect_acc) / trials + 1e-12);
+        double max_z = 0.0;
+        bool zero_leak = false;
+        for (int i = 0; i < k_sv; ++i) {
+            if (p0[i] == 0.0 && counts[i] > 0) zero_leak = true;
+            if (p0[i] > 0.0) {
+                const double freq = static_cast<double>(counts[i]) / trials;
+                const double sd = std::sqrt(p0[i] * (1.0 - p0[i]) / trials + 1e-12);
+                max_z = std::max(max_z, std::fabs(freq - p0[i]) / sd);
+            }
+        }
+        const bool pass = (!zero_leak && std::fabs(acc_rate - expect_acc) <= 5.0 * acc_sd + 1e-9 &&
+                           max_z < 5.0);
+        std::printf(
+            "%s verify_accept sparse_distribution T=1.0 top_k=20 top_p=0.95: acc=%.4f (want %.4f) max_z=%.2f leak=%d\n",
+            pass ? "PASS" : "FAIL", acc_rate, expect_acc, max_z, zero_leak ? 1 : 0);
+        ok &= pass;
+
+        std::vector<float> tgt4(4 * k_sv, -20.0f);
+        std::vector<int32_t> ids4(3 * k_stride, -1);
+        std::vector<float> probs4(3 * k_stride, 0.0f);
+        std::vector<int32_t> drafts4(3, 0);
+        for (int r = 0; r < 4; ++r) {
+            for (int k = 0; k < 8; ++k) {
+                const int32_t id = (r * 1024 + k * 71) % k_sv;
+                tgt4[static_cast<std::size_t>(r) * k_sv + id] = 4.0f - 0.3f * k;
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            const auto pr = probs_oracle(
+                std::vector<float>(tgt4.begin() + r * k_sv, tgt4.begin() + (r + 1) * k_sv), k_sv,
+                sp);
+            int slot = 0;
+            for (int i = 0; i < k_sv && slot < k_stride; ++i) {
+                if (pr[i] > 0.0) {
+                    ids4[static_cast<std::size_t>(r) * k_stride + slot] = i;
+                    probs4[static_cast<std::size_t>(r) * k_stride + slot] =
+                        static_cast<float>(pr[i]);
+                    ++slot;
+                }
+            }
+            drafts4[static_cast<std::size_t>(r)] = ids4[static_cast<std::size_t>(r) * k_stride];
+        }
+        DeviceArray<float> dtgt4(tgt4);
+        DeviceArray<int32_t> dids4(ids4), ddrafts4(drafts4);
+        DeviceArray<float> dprobs4(probs4);
+        head::VerifyScratch vsc4{
+            s_probs_ws.get(),
+            s_resid_ws.get(),
+            nullptr,
+            nullptr,
+            head::SparseDraftDist{dids4.get(), dprobs4.get(), k_stride, 8},
+        };
+        draft::Proposal prop4{};
+        prop4.mode = draft::Mode::greedy_only;
+        prop4.tokens_dev = ddrafts4.get();
+        prop4.max_tokens = 3;
+        head::verify_accept(dtgt4.get(), 4, k_sv, k_sv, prop4, sp, sr, vsc4, dout.get(), ws,
+                            ctx.stream.get());
+        ctx.sync();
+        const auto res4 = dout.download()[0];
+        const auto p3 = probs_oracle(
+            std::vector<float>(tgt4.begin() + 3 * k_sv, tgt4.begin() + 4 * k_sv), k_sv, sp);
+        const bool perfect_ok = (res4.accepted == 3 && res4.next >= 0 && res4.next < k_sv &&
+                                 p3[static_cast<std::size_t>(res4.next)] > 0.0);
+        std::printf("%s verify_accept sparse exact-match 3/3 accept: acc=%d next=%d\n",
+                    perfect_ok ? "PASS" : "FAIL", res4.accepted, res4.next);
+        ok &= perfect_ok;
+    }
+
+    {
+        constexpr int k_elems = 24;
+        constexpr int k_req = 12;
+        constexpr float k_top_p = 0.85f;
+        constexpr float k_temp = 0.9f;
+        std::vector<int32_t> ids(k_elems);
+        std::vector<float> logits(k_elems);
+        for (int i = 0; i < k_elems; ++i) {
+            ids[static_cast<std::size_t>(i)] = 100 + ((i * 7) % k_elems) * 13;
+            logits[static_cast<std::size_t>(i)] = static_cast<float>(rng.normal() * 1.4);
+        }
+
+        std::vector<int> order(k_elems);
+        for (int i = 0; i < k_elems; ++i) order[static_cast<std::size_t>(i)] = i;
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            if (logits[a] != logits[b]) return logits[a] > logits[b];
+            return ids[a] < ids[b];
+        });
+        const double max_v = logits[order[0]];
+        std::vector<double> ref_p(k_elems, 0.0);
+        double z = 0.0;
+        for (int r = 0; r < k_req; ++r) {
+            ref_p[r] = std::exp((logits[order[r]] - max_v) / k_temp);
+            z += ref_p[r];
+        }
+        for (int r = 0; r < k_req; ++r) ref_p[r] /= z;
+        double cdf = 0.0;
+        double z2 = 0.0;
+        for (int r = 0; r < k_req; ++r) {
+            const bool keep = (r == 0) || (cdf < k_top_p);
+            cdf += ref_p[r];
+            if (!keep) ref_p[r] = 0.0;
+            z2 += ref_p[r];
+        }
+        for (int r = 0; r < k_req; ++r) ref_p[r] /= z2;
+
+        DeviceArray<int32_t> dids(ids), dout_tok(1), dsparse_ids(k_elems);
+        DeviceArray<float> dlogits(logits), dsparse_probs(k_elems);
+        DeviceArray<float> dtemp(std::vector<float>{k_temp});
+        DeviceArray<int32_t> dtopk(std::vector<int32_t>{k_req});
+        DeviceArray<float> dtopp(std::vector<float>{k_top_p});
+        DeviceArray<uint64_t> dseed(1);
+
+        const int trials = 8000;
+        std::vector<long> counts(k_elems, 0);
+        bool prob_ok = true;
+        for (int t = 0; t < trials; ++t) {
+            dseed.upload(std::vector<uint64_t>{static_cast<uint64_t>(t + 1) * 1000003ULL});
+            head::sample_sparse_topk(dids.get(), dlogits.get(), k_elems, dtemp.get(), dtopk.get(),
+                                     dtopp.get(), dseed.get(), 0, dout_tok.get(),
+                                     dsparse_ids.get(), dsparse_probs.get(), ctx.stream.get());
+            ctx.sync();
+            if (t == 0) {
+                const auto g_ids = dsparse_ids.download();
+                const auto g_p = dsparse_probs.download();
+                for (int r = 0; r < k_elems; ++r) {
+                    const int32_t want_id = (ref_p[r] > 0.0) ? ids[order[r]] : -1;
+                    if (g_ids[r] != want_id || std::fabs(g_p[r] - ref_p[r]) > 1e-4) {
+                        prob_ok = false;
+                    }
+                }
+            }
+            const int32_t tok = dout_tok.download()[0];
+            int found = -1;
+            for (int r = 0; r < k_elems; ++r) {
+                if (ids[order[r]] == tok) {
+                    found = r;
+                    break;
+                }
+            }
+            if (found < 0 || ref_p[found] == 0.0) {
+                prob_ok = false;
+            } else {
+                ++counts[found];
+            }
+        }
+        double max_z = 0.0;
+        for (int r = 0; r < k_elems; ++r) {
+            if (ref_p[r] > 0.0) {
+                const double freq = static_cast<double>(counts[r]) / trials;
+                const double sd = std::sqrt(ref_p[r] * (1.0 - ref_p[r]) / trials + 1e-12);
+                max_z = std::max(max_z, std::fabs(freq - ref_p[r]) / sd);
+            }
+        }
+        const bool pass = prob_ok && max_z < 5.0;
+        std::printf("%s sample_sparse_topk T=0.9 top_k=12 top_p=0.85: prob_ok=%d max_z=%.2f\n",
+                    pass ? "PASS" : "FAIL", prob_ok ? 1 : 0, max_z);
+        ok &= pass;
+    }
+
     return ok;
 }
 

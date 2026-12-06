@@ -24,6 +24,8 @@ namespace seppia::models::qwen4 {
 inline constexpr int k_default_mtp_steps = 2;
 inline constexpr int k_max_mtp_steps = k_max_decode_m - 1;
 inline constexpr int k_mtp_kv_chunk = 128;
+inline constexpr int k_mtp_max_ctx_tokens = 32768;
+inline constexpr int k_mtp_sparse_k = kernels::head::k_max_sparse_topk;
 inline constexpr int k_default_mtp_vocab = 65536;
 inline constexpr int k_mtp_vocab_tier1 = 98304;
 inline constexpr int k_mtp_vocab_tier2 = 151648;
@@ -61,13 +63,17 @@ struct MtpGraphKey {
     int steps = 0;
     int draft_vocab = 0;
     const void* taps_ptr = nullptr;
+    bool stochastic = false;
     bool operator==(const MtpGraphKey&) const noexcept = default;
 };
 
 struct MtpStepStage {
     int32_t kv_toks[k_max_decode_m] = {};
     int32_t anchor_tok = 0;
-    int32_t pad0 = 0;
+    int32_t top_k = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    uint64_t seed = 0;
     int64_t kv_pos[2] = {};
     int64_t step_pos[k_max_mtp_steps * 2] = {};
 };
@@ -122,19 +128,21 @@ class MtpDrafter final : public draft::Drafter {
                        Stream stream);
     draft::Proposal continue_after_d1(int cell0, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+    void set_sampling(const kernels::head::SamplingParams& params) noexcept;
+    kernels::head::SparseDraftDist sparse_dist() const noexcept;
 
   private:
     int hc_dim() const noexcept;
     int32_t image_token_id() const noexcept;
     void ensure_allocated(int ctx_tokens);
-    void ensure_stochastic_logits();
     void allocate_fixed_buffers();
     void allocate_scratch();
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     int active_draft_vocab() const noexcept;
     void stage_single_host_embed(int32_t token, Stream stream);
     void stage_step_inputs(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_cell0,
-                           int chain_cell0, int steps, Stream stream);
+                           int chain_cell0, int steps, float temperature, uint64_t seed,
+                           Stream stream);
     void emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
                          std::span<const int32_t> host_tokens, const __nv_bfloat16* host_emb_dev,
                          nn::Tensor<const __nv_bfloat16> hc_in,
@@ -142,19 +150,19 @@ class MtpDrafter final : public draft::Drafter {
     void emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
                       std::span<const int32_t> host_tokens, nn::Tensor<const __nv_bfloat16> hc_in,
                       int pos0, int rope_pos0, const int64_t* pos_dev = nullptr) const;
-    void emit_greedy_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
-                          int draft_vocab) const;
+    void emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
+                   int draft_vocab, bool stochastic) const;
     void emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_dev,
                          const __nv_bfloat16* host_emb_dev, nn::Tensor<const __nv_bfloat16> hc_in,
-                         const int64_t* pos_dev, int draft_vocab, bool stochastic,
-                         float temperature, kernels::head::SamplerRng& rng) const;
+                         const int64_t* pos_dev, int draft_vocab, bool stochastic) const;
     int run_adaptive_tail(int steps, int draft_vocab, Stream stream);
     int32_t run_d1_step(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_cell0,
                         int chain_cell0, int steps, nn::Tensor<const __nv_bfloat16> first_hc_in,
                         const __nv_bfloat16* kv_hc_rows, MtpGraphMode mode, const void* taps_key,
                         Stream stream);
-    void emit_greedy_chain(nn::Ctx& c, int start_step, int end_step,
-                           nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab) const;
+    void emit_chain(nn::Ctx& c, int start_step, int end_step,
+                    nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab,
+                    bool stochastic) const;
     draft::Proposal run_chain(int32_t anchor_token, int cell0,
                               nn::Tensor<const __nv_bfloat16> first_hc_in, float temperature,
                               uint64_t seed, Stream stream);
@@ -190,10 +198,14 @@ class MtpDrafter final : public draft::Drafter {
     int32_t* dev_tok_in_ = nullptr;
     int32_t* dev_draft_tokens_ = nullptr;
     int32_t* dev_override_tokens_ = nullptr;
+    int32_t* dev_sparse_ids_ = nullptr;
+    float* dev_sparse_probs_ = nullptr;
     MtpStepStage* dev_step_stage_ = nullptr;
 
-    cuda::Arena logits_arena_;
-    float* dev_draft_logits_ = nullptr;
+    int32_t sampling_top_k_ = 0;
+    float sampling_top_p_ = 1.0f;
+    bool last_stochastic_ = false;
+    int last_sparse_k_ = 0;
 
     cuda::Arena scratch_arena_;
 
@@ -214,14 +226,16 @@ class MtpDrafter final : public draft::Drafter {
 
 class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
   public:
-    HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int max_ctx_tokens);
+    HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int max_ctx_tokens,
+                     draft::Kind kind = draft::Kind::hybrid);
     ~HybridMtpDrafter() noexcept override = default;
 
     HybridMtpDrafter(const HybridMtpDrafter&) = delete;
     HybridMtpDrafter& operator=(const HybridMtpDrafter&) = delete;
 
+    draft::Kind kind() const noexcept override { return kind_; }
     std::string_view display_name() const noexcept override {
-        return "Qwen4 MTP + Suffix drafter";
+        return kind_ == draft::Kind::mtp ? "Qwen4 MTP drafter" : "Qwen4 MTP + Suffix drafter";
     }
     int max_tokens() const noexcept override {
         return std::max(inner_.max_tokens(), draft::k_suffix_max_tokens);
@@ -235,8 +249,13 @@ class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
                             float temperature, uint64_t seed, Stream stream) override;
 
     void resize_ctx(int fitted_ctx_tokens) { inner_.resize_ctx(fitted_ctx_tokens); }
+    void set_sampling(const kernels::head::SamplingParams& params) noexcept {
+        inner_.set_sampling(params);
+    }
+    kernels::head::SparseDraftDist sparse_dist() const noexcept { return inner_.sparse_dist(); }
 
   private:
+    draft::Kind kind_ = draft::Kind::hybrid;
     bool stop_d1_enabled_ = true;
 };
 
@@ -245,5 +264,7 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind k
                                                  int max_ctx_tokens);
 
 void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens);
+void set_mtp_sampling(draft::Drafter* drafter, const kernels::head::SamplingParams& params) noexcept;
+kernels::head::SparseDraftDist mtp_sparse_dist(const draft::Drafter* drafter) noexcept;
 
 }  // namespace seppia::models::qwen4

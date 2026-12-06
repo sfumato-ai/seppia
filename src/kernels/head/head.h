@@ -14,6 +14,7 @@ inline constexpr int k_fast_parts = 256;
 inline constexpr int k_fast_max_rows = 8;
 inline constexpr int k_residual_span = 1024;
 inline constexpr int k_max_residual_blocks = 512;
+inline constexpr int k_max_sparse_topk = 32;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
 struct WorkspaceBytes {
@@ -45,11 +46,19 @@ struct AcceptResult {
     int32_t next = 0;
 };
 
+struct SparseDraftDist {
+    const int32_t* ids_dev = nullptr;
+    const float* probs_dev = nullptr;
+    int stride_elems = 0;
+    int k_elems = 0;
+};
+
 struct VerifyScratch {
     float* probs_f32 = nullptr;
     float* resid_f32 = nullptr;
     const float* draft_qstats_f32 = nullptr;
     const int32_t* forced_target_dev = nullptr;
+    SparseDraftDist sparse_draft{};
 };
 
 static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
@@ -57,6 +66,8 @@ static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<SamplerRng>);
 static_assert(std::is_trivially_copyable_v<SamplingParams>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
+static_assert(std::is_trivially_copyable_v<SparseDraftDist>);
+static_assert(!std::is_polymorphic_v<SparseDraftDist>);
 static_assert(std::is_trivially_copyable_v<VerifyScratch>);
 
 struct alignas(256) SelectPartials {
@@ -153,5 +164,10 @@ void apply_bitmask(float* logits, const uint32_t* bitmask, int rows, int vocab,
 
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
+
+void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_dev, int k_elems,
+                        const float* temp_dev, const int32_t* top_k_dev, const float* top_p_dev,
+                        const uint64_t* seed_dev, int step_idx, int32_t* out_token_dev,
+                        int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream);
 
 }  // namespace seppia::kernels::head

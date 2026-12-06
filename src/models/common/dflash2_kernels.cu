@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,34 @@ __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ void warp_sort_desc_32(float& val, int32_t& id, int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir = (lane & size) == 0;
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, stride);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, id, stride);
+            const bool upper = (lane & stride) != 0;
+            const bool o_better = (ov > val) || (ov == val && oid < id);
+            const bool want_other = (upper == dir) ? !o_better : o_better;
+            if (want_other && (ov != val || oid != id)) {
+                val = ov;
+                id = oid;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float warp_inclusive_sum(float v, int lane) {
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float other = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (lane >= off) v += other;
     }
     return v;
 }
@@ -74,7 +103,7 @@ __global__ void __launch_bounds__(32)
 set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
                   const int32_t* __restrict__ anchor_dev, int32_t mask_token_id, int block_size,
                   int64_t commit_start_pos, bool write_commit_pos, int64_t prefix_len,
-                  float temperature) {
+                  float temperature, int32_t top_k, float top_p, uint64_t seed) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
         const int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
@@ -84,6 +113,9 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
         if (write_commit_pos) params->commit_start_pos = commit_start_pos;
         params->prefix_len = prefix_len;
         params->temperature = temperature;
+        params->top_k = top_k;
+        params->top_p = top_p;
+        params->seed = seed;
         params->draft_count = block_size - 1;
     }
 }
@@ -1792,7 +1824,7 @@ __device__ __forceinline__ float read_codebook(const void* data, const void* sca
 }
 
 template <CodebookFmt Fmt>
-__global__ void __launch_bounds__(512)
+__global__ void __launch_bounds__(512, 1)
 selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
                      const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
                      const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
@@ -1800,7 +1832,11 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      int32_t anchor_scalar, const float* __restrict__ temp_dev, float temp_scalar,
                      int slots, int top_k, int rank, float post_softcap,
                      int32_t* __restrict__ draft_tokens_out, int32_t* __restrict__ draft_count_out,
-                     float* __restrict__ draft_confidences_out, float conf_threshold) {
+                     float* __restrict__ draft_confidences_out, float conf_threshold,
+                     const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
+                     const uint64_t* __restrict__ seed_dev,
+                     int32_t* __restrict__ sparse_ids_out,
+                     float* __restrict__ sparse_probs_out) {
     constexpr int k_warps = 16;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1814,7 +1850,6 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
     }
 
-    const float temperature = temp_dev != nullptr ? *temp_dev : temp_scalar;
     const bool vec8 = (rank & 7) == 0;
 
     for (int slot = 0; slot < slots; ++slot) {
@@ -1999,50 +2034,120 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         __syncthreads();
 
         if (warp == 0) {
-            const float val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
-            int best_idx = 0;
-            float best_val = -INFINITY;
-            if (__any_sync(0xFFFFFFFFu, (lane < top_k) && (val != val))) {
+            const float temperature = temp_dev != nullptr ? __ldg(temp_dev) : temp_scalar;
+            const bool stochastic =
+                (temperature > 0.0f) && (sparse_ids_out != nullptr) && (sparse_probs_out != nullptr);
+            if (stochastic) {
+                const int top_k_req = top_k_dev != nullptr ? __ldg(top_k_dev) : 0;
+                const float top_p = top_p_dev != nullptr ? __ldg(top_p_dev) : 1.0f;
+                const uint64_t seed = seed_dev != nullptr ? __ldg(seed_dev) : 0ULL;
+                float s_val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
+                int32_t s_cid =
+                    (lane < top_k) ? cand_ids[c_base + static_cast<std::size_t>(lane)] : INT_MAX;
+                if (!(s_val == s_val)) s_val = -INFINITY;
+                warp_sort_desc_32(s_val, s_cid, lane);
+
+                const int k_keep = (top_k_req > 0 && top_k_req < top_k) ? top_k_req : top_k;
+                const float max_val = __shfl_sync(0xFFFFFFFFu, s_val, 0);
+                const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+                const float w =
+                    (lane < k_keep && s_cid != INT_MAX && max_val > -INFINITY && s_val > -INFINITY)
+                        ? expf((s_val - max_val) * inv_t)
+                        : 0.0f;
+                const float z = warp_sum(w);
+                float p = (z > 0.0f && z == z) ? (w / z) : (lane == 0 ? 1.0f : 0.0f);
+
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    const float cdf = warp_inclusive_sum(p, lane);
+                    const float prev_cdf = cdf - p;
+                    const bool keep = (lane == 0) || (lane < k_keep && prev_cdf < top_p);
+                    if (!keep) p = 0.0f;
+                    const float z2 = warp_sum(p);
+                    p = (z2 > 0.0f && z2 == z2) ? (p / z2) : (lane == 0 ? 1.0f : 0.0f);
+                }
+
+                if (lane < top_k) {
+                    const std::size_t out_off =
+                        static_cast<std::size_t>(slot) * static_cast<std::size_t>(k_max_top_k) +
+                        static_cast<std::size_t>(lane);
+                    sparse_ids_out[out_off] = (p > 0.0f && s_cid != INT_MAX) ? s_cid : -1;
+                    sparse_probs_out[out_off] = (s_cid != INT_MAX) ? p : 0.0f;
+                }
+                if (draft_confidences_out != nullptr && lane == 0) {
+                    draft_confidences_out[slot] =
+                        (conf_threshold > 0.0f) ? ((p > conf_threshold) ? 1.0f : 0.0f) : p;
+                }
+
+                float u = 0.0f;
                 if (lane == 0) {
-                    for (int c = 0; c < top_k; ++c) {
-                        const float v = sm_scores[c];
-                        if (v != v) {
-                            best_idx = c;
-                            best_val = v;
-                            break;
+                    uint64_t x = seed ^ (static_cast<uint64_t>(slot) * 0xD1B54A32D192ED03ULL);
+                    x += 0x9E3779B97F4A7C15ULL;
+                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+                    x ^= (x >> 31);
+                    u = static_cast<float>(static_cast<uint32_t>(x >> 40)) * (1.0f / 16777216.0f);
+                }
+                u = __shfl_sync(0xFFFFFFFFu, u, 0);
+
+                const float scdf = warp_inclusive_sum(p, lane);
+                const uint32_t gt_mask =
+                    __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f) && (scdf > u));
+                const uint32_t nz_mask = __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f));
+                const int chosen_lane = (gt_mask != 0u)
+                                            ? (__ffs(gt_mask) - 1)
+                                            : ((nz_mask != 0u) ? (31 - __clz(nz_mask)) : 0);
+                const int32_t chosen = __shfl_sync(0xFFFFFFFFu, s_cid, chosen_lane);
+                if (lane == 0) {
+                    const int32_t safe_chosen = (chosen != INT_MAX) ? chosen : 0;
+                    draft_tokens_out[slot] = safe_chosen;
+                    sm_pred_tok = safe_chosen;
+                }
+            } else {
+                const float val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
+                int best_idx = 0;
+                float best_val = -INFINITY;
+                if (__any_sync(0xFFFFFFFFu, (lane < top_k) && (val != val))) {
+                    if (lane == 0) {
+                        for (int c = 0; c < top_k; ++c) {
+                            const float v = sm_scores[c];
+                            if (v != v) {
+                                best_idx = c;
+                                best_val = v;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    best_val = val;
+                    best_idx = lane;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_val, off);
+                        const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_idx, off);
+                        if (ov > best_val || (ov == best_val && oi < best_idx)) {
+                            best_val = ov;
+                            best_idx = oi;
                         }
                     }
                 }
-            } else {
-                best_val = val;
-                best_idx = lane;
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_val, off);
-                    const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_idx, off);
-                    if (ov > best_val || (ov == best_val && oi < best_idx)) {
-                        best_val = ov;
-                        best_idx = oi;
+                if (draft_confidences_out != nullptr) {
+                    const float inv_t =
+                        (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
+                    const float p = (lane < top_k) ? expf((val - best_val) * inv_t) : 0.0f;
+                    const float sum_p = warp_sum(p);
+                    if (lane == 0) {
+                        const float max_prob =
+                            (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
+                        draft_confidences_out[slot] =
+                            (conf_threshold > 0.0f) ? ((max_prob > conf_threshold) ? 1.0f : 0.0f)
+                                                    : max_prob;
                     }
                 }
-            }
-            if (draft_confidences_out != nullptr) {
-                const float inv_t =
-                    (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
-                const float p = (lane < top_k) ? expf((val - best_val) * inv_t) : 0.0f;
-                const float sum_p = warp_sum(p);
                 if (lane == 0) {
-                    const float max_prob =
-                        (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
-                    draft_confidences_out[slot] =
-                        (conf_threshold > 0.0f) ? ((max_prob > conf_threshold) ? 1.0f : 0.0f)
-                                                : max_prob;
+                    const int32_t chosen = cand_ids[c_base + static_cast<std::size_t>(best_idx)];
+                    draft_tokens_out[slot] = chosen;
+                    sm_pred_tok = chosen;
                 }
-            }
-            if (lane == 0) {
-                const int32_t chosen = cand_ids[c_base + static_cast<std::size_t>(best_idx)];
-                draft_tokens_out[slot] = chosen;
-                sm_pred_tok = chosen;
             }
         }
     }
@@ -2054,11 +2159,12 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                Stream stream) {
+                Stream stream, int32_t top_k, float top_p, uint64_t seed) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2::set_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
-                                            block_size, 0, false, prefix_len, temperature);
+                                            block_size, 0, false, prefix_len, temperature, top_k,
+                                            top_p, seed);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2072,13 +2178,13 @@ void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream s
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        Stream stream) {
+                        Stream stream, int32_t top_k, float top_p, uint64_t seed) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size &&
                      commit_start_pos >= 0,
                  "dflash2::set_advance_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, commit_start_pos, true, prefix_len,
-                                            temperature);
+                                            temperature, top_k, top_p, seed);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2426,7 +2532,9 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
                    float temperature, int slots, int top_k, int rank, float post_softcap,
                    int32_t* draft_tokens_out, int32_t* draft_count_out,
-                   float* draft_confidences_out, float conf_threshold, Stream stream) {
+                   float* draft_confidences_out, float conf_threshold, Stream stream,
+                   const int32_t* top_k_dev, const float* top_p_dev, const uint64_t* seed_dev,
+                   int32_t* sparse_ids_out, float* sparse_probs_out) {
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      draft_tokens_out != nullptr,
@@ -2443,7 +2551,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
         selector_walk_kernel<k_fmt><<<1, 512, 0, stream>>>(
             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
             anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank, post_softcap,
-            draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold);
+            draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold, top_k_dev,
+            top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out);
     };
     if (pred_codebook.format == weights::DenseFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&

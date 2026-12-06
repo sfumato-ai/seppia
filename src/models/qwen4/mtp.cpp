@@ -27,7 +27,7 @@ namespace {
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr int k_conf_top_k = 8;
 constexpr int k_adaptive_mtp_steps = 5;
-constexpr float k_default_mtp_tau = 0.95f;
+constexpr float k_default_mtp_tau = 0.0f;
 constexpr std::size_t k_stage_conf_off = math::align_up(sizeof(MtpStepStage), std::size_t{64});
 constexpr std::size_t k_host_conf_off = 2048;
 
@@ -192,6 +192,10 @@ void MtpDrafter::allocate_fixed_buffers() {
         model::bump_offset(b, static_cast<std::size_t>(k_max_mtp_steps) * sizeof(int32_t));
     const std::size_t o_override_tok =
         model::bump_offset(b, static_cast<std::size_t>(draft::k_suffix_max_tokens) * sizeof(int32_t));
+    const std::size_t sparse_elems =
+        static_cast<std::size_t>(k_max_mtp_steps) * static_cast<std::size_t>(k_mtp_sparse_k);
+    const std::size_t o_sparse_ids = model::bump_offset(b, sparse_elems * sizeof(int32_t));
+    const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
     const std::size_t o_stage = model::bump_offset(b, k_stage_conf_off + 128);
 
     fixed_arena_.resize(b.used_bytes(k_align_bytes));
@@ -202,6 +206,8 @@ void MtpDrafter::allocate_fixed_buffers() {
     dev_tok_in_ = reinterpret_cast<int32_t*>(fixed_arena_.at(o_tok));
     dev_draft_tokens_ = reinterpret_cast<int32_t*>(fixed_arena_.at(o_draft_tok));
     dev_override_tokens_ = reinterpret_cast<int32_t*>(fixed_arena_.at(o_override_tok));
+    dev_sparse_ids_ = reinterpret_cast<int32_t*>(fixed_arena_.at(o_sparse_ids));
+    dev_sparse_probs_ = reinterpret_cast<float*>(fixed_arena_.at(o_sparse_probs));
     dev_step_stage_ = reinterpret_cast<MtpStepStage*>(fixed_arena_.at(o_stage));
 
     constexpr std::size_t k_io_bytes = 4096;
@@ -217,29 +223,16 @@ void MtpDrafter::allocate_fixed_buffers() {
     host_step_tok_ = reinterpret_cast<int32_t*>(p + 1792);
 }
 
-void MtpDrafter::ensure_stochastic_logits() {
-    if (dev_draft_logits_ != nullptr) return;
-    const std::size_t bytes = math::align_up(static_cast<std::size_t>(max_steps_) *
-                                                 static_cast<std::size_t>(rt_.model_.vocab_size) *
-                                                 sizeof(float),
-                                             k_align_bytes);
-    logits_arena_.resize(bytes);
-    dev_draft_logits_ = reinterpret_cast<float*>(logits_arena_.data());
-}
-
 void MtpDrafter::allocate_scratch() {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const int vocab = rt_.model_.vocab_size;
 
-    kernels::head::SamplerRng dummy_rng{0ULL, 0ULL};
     nn::Ctx m_greedy = nn::Ctx::measure();
-    emit_draft_step(m_greedy, 0, nullptr, nullptr, {nullptr, 1, hc_dim}, nullptr, vocab, false,
-                    0.0f, dummy_rng);
+    emit_draft_step(m_greedy, 0, nullptr, nullptr, {nullptr, 1, hc_dim}, nullptr, vocab, false);
 
     nn::Ctx m_stoch = nn::Ctx::measure();
-    emit_draft_step(m_stoch, 0, nullptr, nullptr, {nullptr, 1, hc_dim}, nullptr, vocab, true, 1.0f,
-                    dummy_rng);
+    emit_draft_step(m_stoch, 0, nullptr, nullptr, {nullptr, 1, hc_dim}, nullptr, vocab, true);
 
     nn::Ctx m_kv = nn::Ctx::measure();
     emit_kv_only(m_kv, k_mtp_kv_chunk, nullptr, {}, {nullptr, k_mtp_kv_chunk, hc_dim}, 0, 0,
@@ -252,10 +245,11 @@ void MtpDrafter::allocate_scratch() {
 
 void MtpDrafter::ensure_allocated(int ctx_tokens) {
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4::MtpDrafter: ctx_tokens must be >= 16");
-    if (max_ctx_tokens_ == ctx_tokens && kv_k_ != nullptr && kv_v_ != nullptr) return;
+    const int capped_ctx = std::min(ctx_tokens, k_mtp_max_ctx_tokens);
+    if (max_ctx_tokens_ == capped_ctx && kv_k_ != nullptr && kv_v_ != nullptr) return;
 
     draft_graphs_.clear();
-    max_ctx_tokens_ = ctx_tokens;
+    max_ctx_tokens_ = capped_ctx;
     kv_k_bytes_ = kv::k_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
     kv_v_bytes_ = kv::v_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
 
@@ -276,14 +270,13 @@ void MtpDrafter::ensure_allocated(int ctx_tokens) {
 void MtpDrafter::resize_ctx(int fitted_ctx_tokens) { ensure_allocated(fitted_ctx_tokens); }
 
 draft::Proposal MtpDrafter::proposal_buffers() const noexcept {
-    draft::Proposal p = make_greedy_proposal(dev_draft_tokens_, max_steps_);
-    p.logits_dev = dev_draft_logits_;
-    p.logits_stride_elems = dev_draft_logits_ != nullptr ? rt_.model_.vocab_size : 0;
-    return p;
+    return make_greedy_proposal(dev_draft_tokens_, max_steps_);
 }
 
 void MtpDrafter::reset(Stream) {
     pending_hc_pos_ = -1;
+    last_stochastic_ = false;
+    last_sparse_k_ = 0;
     obs_total_ = 0;
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;
@@ -325,7 +318,8 @@ void MtpDrafter::stage_single_host_embed(int32_t token, Stream stream) {
 }
 
 void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t> kv_tokens,
-                                   int kv_cell0, int chain_cell0, int steps, Stream stream) {
+                                   int kv_cell0, int chain_cell0, int steps, float temperature,
+                                   uint64_t seed, Stream stream) {
     const int n_kv = static_cast<int>(kv_tokens.size());
     SEPPIA_CHECK(n_kv >= 0 && n_kv <= k_max_decode_m, "qwen4::mtp: kv_tokens exceeds staging cap");
     SEPPIA_CHECK(steps >= 0 && steps <= k_max_mtp_steps, "qwen4::mtp: steps exceeds staging cap");
@@ -335,6 +329,10 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
         host_step_stage_->kv_toks[i] = draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)], image_token_id());
     }
     host_step_stage_->anchor_tok = draft::sanitize_token_id(anchor_token, image_token_id());
+    host_step_stage_->top_k = sampling_top_k_;
+    host_step_stage_->temperature = temperature;
+    host_step_stage_->top_p = sampling_top_p_;
+    host_step_stage_->seed = seed;
     host_step_stage_->kv_pos[0] = static_cast<int64_t>(kv_cell0);
     host_step_stage_->kv_pos[1] = static_cast<int64_t>(kv_cell0) + rope_delta;
     for (int j = 0; j < steps; ++j) {
@@ -496,31 +494,45 @@ void MtpDrafter::emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
     }
 }
 
-void MtpDrafter::emit_greedy_head(nn::Ctx& c, int step_idx,
-                                  nn::Tensor<const __nv_bfloat16> final_h,
-                                  int draft_vocab) const {
+void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
+                           int draft_vocab, bool stochastic) const {
     const int hidden = rt_.model_.hidden;
     const int vocab = rt_.model_.vocab_size;
     const int valid_v = std::clamp(draft_vocab, 1, vocab);
     const weights::Dense& hw = rt_.weights_->lm_head;
     int32_t* const out_tok = dev_draft_tokens_ + step_idx;
-    const int top_k = (tau_ > 0.0f && max_steps_ > 1) ? k_conf_top_k : 1;
-    int32_t* const cand_ids = (top_k > 1) ? conf_ids_dev(dev_step_stage_) : out_tok;
-    float* const cand_vals = (top_k > 1) ? conf_vals_dev(dev_step_stage_) : nullptr;
+    const int top_k =
+        stochastic ? std::min(k_mtp_sparse_k, valid_v)
+                   : ((tau_ > 0.0f && max_steps_ > 1) ? std::min(k_conf_top_k, valid_v) : 1);
 
-    auto emit_commit_top1 = [&] {
-        if (top_k > 1 && !c.is_measuring()) {
+    auto hsc = c.scope();
+    auto stoch_ids = stochastic ? c.alloc<int32_t>(1, top_k) : nn::Tensor<int32_t>{};
+    auto stoch_vals = stochastic ? c.alloc<float>(1, top_k) : nn::Tensor<float>{};
+    int32_t* const cand_ids =
+        stochastic ? stoch_ids.data : ((top_k > 1) ? conf_ids_dev(dev_step_stage_) : out_tok);
+    float* const cand_vals =
+        stochastic ? stoch_vals.data : ((top_k > 1) ? conf_vals_dev(dev_step_stage_) : nullptr);
+
+    auto emit_commit = [&] {
+        if (c.is_measuring()) return;
+        if (stochastic) {
+            const std::size_t off =
+                static_cast<std::size_t>(step_idx) * static_cast<std::size_t>(k_mtp_sparse_k);
+            kernels::head::sample_sparse_topk(
+                cand_ids, cand_vals, top_k, &dev_step_stage_->temperature, &dev_step_stage_->top_k,
+                &dev_step_stage_->top_p, &dev_step_stage_->seed, step_idx, out_tok,
+                dev_sparse_ids_ + off, dev_sparse_probs_ + off, c.stream);
+        } else if (top_k > 1) {
             CUDA_CHECK(cudaMemcpyAsync(out_tok, cand_ids, sizeof(int32_t), cudaMemcpyDeviceToDevice,
                                        c.stream));
         }
     };
 
-    auto hsc = c.scope();
     if (kernels::dense::supports_gemv_topk(hw, 1, top_k)) {
         const int n_blocks = kernels::dense::gemv_topk_blocks(valid_v);
         auto stage_vals = c.alloc<float>(1, n_blocks * top_k);
         auto stage_ids = c.alloc<int32_t>(1, n_blocks * top_k);
-        auto out_val = (top_k == 1) ? c.alloc<float>(1, 1) : nn::Tensor<float>{};
+        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(1, 1) : nn::Tensor<float>{};
         if (!c.is_measuring()) {
             kernels::dense::gemv_topk(final_h.data, 1, hidden, hw, valid_v, top_k, stage_vals.data,
                                       stage_ids.data, rt_.cfg_.facts,
@@ -528,7 +540,7 @@ void MtpDrafter::emit_greedy_head(nn::Ctx& c, int step_idx,
             dflash2::kernels::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
                                          0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
                                          c.stream, hw.row_map);
-            emit_commit_top1();
+            emit_commit();
         }
         return;
     }
@@ -539,7 +551,7 @@ void MtpDrafter::emit_greedy_head(nn::Ctx& c, int step_idx,
         auto q8_d = c.alloc<float>(1, n_q8_blocks);
         auto stage_vals = c.alloc<float>(1, n_blocks * top_k);
         auto stage_ids = c.alloc<int32_t>(1, n_blocks * top_k);
-        auto out_val = (top_k == 1) ? c.alloc<float>(1, 1) : nn::Tensor<float>{};
+        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(1, 1) : nn::Tensor<float>{};
         if (!c.is_measuring()) {
             dflash2::kernels::q6k_lm_head_topk(final_h.data, 1, hidden, hw, valid_v, top_k,
                                                q8_qs.data, q8_d.data, stage_vals.data,
@@ -547,7 +559,7 @@ void MtpDrafter::emit_greedy_head(nn::Ctx& c, int step_idx,
             dflash2::kernels::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
                                          0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
                                          c.stream, hw.row_map);
-            emit_commit_top1();
+            emit_commit();
         }
         return;
     }
@@ -561,14 +573,14 @@ void MtpDrafter::emit_greedy_head(nn::Ctx& c, int step_idx,
     head.facts = &rt_.cfg_.facts;
     head.paths = &rt_.cfg_.profile.precision.paths;
     head.forward(c, final_h, {step_logits.data, 1, pruned_w.rows});
-    if (top_k > 1) {
+    if (stochastic || top_k > 1) {
         auto stage_vals = c.alloc<float>(1, dflash2::k_topk_chunks * top_k);
         auto stage_ids = c.alloc<int32_t>(1, dflash2::k_topk_chunks * top_k);
         if (!c.is_measuring()) {
             dflash2::kernels::topk_candidates(step_logits.data, 1, pruned_w.rows, stride, top_k,
                                               1.0f, 0.0f, stage_vals.data, stage_ids.data, cand_ids,
                                               cand_vals, c.stream, pruned_w.row_map);
-            emit_commit_top1();
+            emit_commit();
         }
         return;
     }
@@ -585,8 +597,7 @@ void MtpDrafter::emit_greedy_head(nn::Ctx& c, int step_idx,
 void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_dev,
                                  const __nv_bfloat16* host_emb_dev,
                                  nn::Tensor<const __nv_bfloat16> hc_in, const int64_t* pos_dev,
-                                 int draft_vocab, bool stochastic, float temperature,
-                                 kernels::head::SamplerRng& rng) const {
+                                 int draft_vocab, bool stochastic) const {
     const int hidden = rt_.model_.hidden;
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
@@ -594,7 +605,6 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
     const int kv_heads = rt_.model_.kv_heads;
     const int head_dim = rt_.model_.head_dim;
     const int rotary_dim = rt_.model_.effective_rotary_dim();
-    const int vocab = rt_.model_.vocab_size;
     const LayerWeights& lw = weights_->layer;
 
     const kernels::attn::GqaShape shape{
@@ -734,36 +744,14 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
     auto final_h = rt_.run_hc_mix(c, weights_->hc_head, hc_state, hc_norm, nullptr, next_hc_q8,
                                   false, nullptr, 0, -1, final_q8);
 
-    if (!stochastic) {
-        emit_greedy_head(c, step_idx, final_h, draft_vocab);
-        return;
-    }
-
-    float* const step_logits =
-        dev_draft_logits_ != nullptr
-            ? (dev_draft_logits_ +
-               static_cast<std::size_t>(step_idx) * static_cast<std::size_t>(vocab))
-            : nullptr;
-    rt_.make_lm_head().forward(c, final_h, {step_logits, 1, vocab});
-
-    if (!c.is_measuring()) {
-        const kernels::head::Workspace hws{rt_.state_->head_scratch,
-                                           rt_.state_->head_scratch_bytes,
-                                           rt_.state_->head_counters,
-                                           rt_.state_->head_counter_bytes};
-        kernels::head::SamplingParams sp{};
-        sp.temperature = temperature;
-        nn::Sampler sampler{sp};
-        sampler.sample(c, {step_logits, 1, vocab}, rng, dev_draft_tokens_ + step_idx, vocab, hws);
-    }
+    emit_head(c, step_idx, final_h, draft_vocab, stochastic);
 }
 
-void MtpDrafter::emit_greedy_chain(nn::Ctx& c, int start_step, int end_step,
-                                   nn::Tensor<const __nv_bfloat16> first_hc_in,
-                                   int draft_vocab) const {
+void MtpDrafter::emit_chain(nn::Ctx& c, int start_step, int end_step,
+                            nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab,
+                            bool stochastic) const {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
-    kernels::head::SamplerRng dummy_rng{0ULL, 0ULL};
     for (int j = start_step; j < end_step; ++j) {
         const int32_t* tok_ptr =
             (j == 0) ? &dev_step_stage_->anchor_tok : (dev_draft_tokens_ + (j - 1));
@@ -771,8 +759,7 @@ void MtpDrafter::emit_greedy_chain(nn::Ctx& c, int start_step, int end_step,
         const nn::Tensor<const __nv_bfloat16> hc_in =
             (j == start_step) ? first_hc_in
                               : nn::Tensor<const __nv_bfloat16>{dev_hc_cur_, 1, hc_dim};
-        emit_draft_step(c, j, tok_ptr, nullptr, hc_in, pos_ptr, draft_vocab, false, 0.0f,
-                        dummy_rng);
+        emit_draft_step(c, j, tok_ptr, nullptr, hc_in, pos_ptr, draft_vocab, stochastic);
     }
 }
 
@@ -822,13 +809,16 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
     auto s = static_cast<cudaStream_t>(stream);
 
-    if (start_token_pos > 0 && pending_hc_pos_ == start_token_pos - 1) {
+    if (start_token_pos > 0 && pending_hc_pos_ == start_token_pos - 1 &&
+        start_token_pos - 1 < max_ctx_tokens_) {
         const std::array<int32_t, 1> first_tok{tokens[0]};
         run_kv_pairs(first_tok, dev_pending_hc_, start_token_pos - 1, stream);
     }
 
-    if (n > 1) {
-        run_kv_pairs(tokens.subspan(1), hc_rows, start_token_pos, stream);
+    if (n > 1 && start_token_pos < max_ctx_tokens_) {
+        const int take = std::min(n - 1, max_ctx_tokens_ - start_token_pos);
+        run_kv_pairs(tokens.subspan(1, static_cast<std::size_t>(take)), hc_rows, start_token_pos,
+                     stream);
     }
 
     const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
@@ -842,27 +832,33 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
 draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
                                       nn::Tensor<const __nv_bfloat16> first_hc_in,
                                       float temperature, uint64_t seed, Stream stream) {
-    if (cell0 < 0 || cell0 >= max_ctx_tokens_) return make_greedy_proposal(dev_draft_tokens_, 0);
+    if (cell0 < 0 || cell0 >= max_ctx_tokens_) {
+        last_stochastic_ = false;
+        last_sparse_k_ = 0;
+        return make_greedy_proposal(dev_draft_tokens_, 0);
+    }
     const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
-    if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
+    if (steps <= 0) {
+        last_stochastic_ = false;
+        last_sparse_k_ = 0;
+        return make_greedy_proposal(dev_draft_tokens_, 0);
+    }
 
     auto s = static_cast<cudaStream_t>(stream);
     const bool stochastic = temperature > 0.0f;
-    if (stochastic) ensure_stochastic_logits();
     const int draft_vocab = active_draft_vocab();
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
 
-    stage_step_inputs(anchor_token, {}, 0, cell0, steps, stream);
+    stage_step_inputs(anchor_token, {}, 0, cell0, steps, temperature, seed, stream);
 
     const float tau = (!stochastic && max_steps_ > 1) ? tau_ : 0.0f;
     float* const h_conf = conf_vals_host(host_tok_stage_);
     const float* const d_conf = conf_vals_dev(dev_step_stage_);
-    int produced = steps;
+    int produced = 0;
+    float cum_prob = 1.0f;
 
-    kernels::head::SamplerRng rng{seed, 0ULL};
     if (!rt_.weights_->embed_on_host) {
-        produced = 0;
         for (int j = 0; j < steps; ++j) {
             const int32_t* tok_ptr =
                 (j == 0) ? &dev_step_stage_->anchor_tok : (dev_draft_tokens_ + (j - 1));
@@ -870,19 +866,18 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
             const nn::Tensor<const __nv_bfloat16> hc_in =
                 (j == 0) ? first_hc_in : nn::Tensor<const __nv_bfloat16>{dev_hc_cur_, 1, hc_dim};
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-            emit_draft_step(c, j, tok_ptr, nullptr, hc_in, pos_ptr, draft_vocab, stochastic,
-                            temperature, rng);
+            emit_draft_step(c, j, tok_ptr, nullptr, hc_in, pos_ptr, draft_vocab, stochastic);
             ++produced;
             if (tau > 0.0f && j + 1 < steps) {
                 CUDA_CHECK(cudaMemcpyAsync(h_conf, d_conf,
                                            static_cast<std::size_t>(k_conf_top_k) * sizeof(float),
                                            cudaMemcpyDeviceToHost, s));
                 cuda::sync_download(s);
-                if (topk_peak_prob(h_conf, k_conf_top_k) < tau) break;
+                cum_prob *= topk_peak_prob(h_conf, k_conf_top_k);
+                if (cum_prob < tau) break;
             }
         }
     } else {
-        produced = 0;
         int32_t cur_tok = draft::sanitize_token_id(anchor_token, image_token_id());
         for (int j = 0; j < steps; ++j) {
             stage_single_host_embed(cur_tok, stream);
@@ -891,7 +886,7 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
                 (j == 0) ? first_hc_in : nn::Tensor<const __nv_bfloat16>{dev_hc_cur_, 1, hc_dim};
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_draft_step(c, j, nullptr, dev_embed_stage_, hc_in, pos_ptr, draft_vocab,
-                            stochastic, temperature, rng);
+                            stochastic);
             ++produced;
             if (j + 1 < steps) {
                 CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, dev_draft_tokens_ + j, sizeof(int32_t),
@@ -902,19 +897,18 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
                         cudaMemcpyDeviceToHost, s));
                 }
                 cuda::sync_download(s);
-                if (tau > 0.0f && topk_peak_prob(h_conf, k_conf_top_k) < tau) break;
+                if (tau > 0.0f) {
+                    cum_prob *= topk_peak_prob(h_conf, k_conf_top_k);
+                    if (cum_prob < tau) break;
+                }
                 cur_tok = *host_step_tok_;
             }
         }
     }
 
-    draft::Proposal prop = make_greedy_proposal(dev_draft_tokens_, produced);
-    if (stochastic) {
-        prop.mode = draft::Mode::distribution;
-        prop.logits_dev = dev_draft_logits_;
-        prop.logits_stride_elems = rt_.model_.vocab_size;
-    }
-    return prop;
+    last_stochastic_ = stochastic && (produced > 0);
+    last_sparse_k_ = last_stochastic_ ? std::min(k_mtp_sparse_k, draft_vocab) : 0;
+    return make_greedy_proposal(dev_draft_tokens_, produced);
 }
 
 draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
@@ -923,29 +917,38 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     observe_tokens(anchor_arr);
     const int cell0 = token_pos - 1;
     if (cell0 < 0 || pending_hc_pos_ != cell0 || cell0 >= max_ctx_tokens_) {
+        last_stochastic_ = false;
+        last_sparse_k_ = 0;
         return make_greedy_proposal(dev_draft_tokens_, 0);
     }
 
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const nn::Tensor<const __nv_bfloat16> pending_hc{dev_pending_hc_, 1, hc_dim};
+    const bool stochastic = temperature > 0.0f;
 
-    if (temperature <= 0.0f && !rt_.weights_->embed_on_host && graphs_enabled_) {
+    if (!rt_.weights_->embed_on_host && graphs_enabled_) {
         const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
-        if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
+        if (steps <= 0) {
+            last_stochastic_ = false;
+            last_sparse_k_ = 0;
+            return make_greedy_proposal(dev_draft_tokens_, 0);
+        }
         const int draft_vocab = active_draft_vocab();
         auto s = static_cast<cudaStream_t>(stream);
-        stage_step_inputs(anchor_token, {}, 0, cell0, steps, stream);
-        const bool adaptive = (steps > 1 && tau_ > 0.0f);
+        stage_step_inputs(anchor_token, {}, 0, cell0, steps, temperature, seed, stream);
+        const bool adaptive = (!stochastic && steps > 1 && tau_ > 0.0f);
         const int init_steps = adaptive ? 1 : steps;
         const MtpGraphKey key{
             adaptive ? MtpGraphMode::propose_d1 : MtpGraphMode::propose_full, 0, init_steps,
-            draft_vocab, nullptr};
+            draft_vocab, nullptr, stochastic};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-            emit_greedy_chain(c, 0, init_steps, pending_hc, draft_vocab);
+            emit_chain(c, 0, init_steps, pending_hc, draft_vocab, stochastic);
         });
         const int produced = adaptive ? run_adaptive_tail(steps, draft_vocab, stream) : steps;
+        last_stochastic_ = stochastic && (produced > 0);
+        last_sparse_k_ = last_stochastic_ ? std::min(k_mtp_sparse_k, draft_vocab) : 0;
         return make_greedy_proposal(dev_draft_tokens_, produced);
     }
 
@@ -966,43 +969,48 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
     const nn::Tensor<const __nv_bfloat16> anchor_hc{
         hc_rows + static_cast<std::size_t>(accepted) * static_cast<std::size_t>(hc_dim), 1, hc_dim};
+    const bool stochastic = temperature > 0.0f;
 
-    if (temperature <= 0.0f && !rt_.weights_->embed_on_host && graphs_enabled_ &&
-        accepted <= k_max_decode_m) {
+    if (!rt_.weights_->embed_on_host && graphs_enabled_ && accepted <= k_max_decode_m) {
         const int steps = (chain_cell0 >= 0 && chain_cell0 < max_ctx_tokens_)
                               ? std::min(max_steps_, max_ctx_tokens_ - chain_cell0)
                               : 0;
         if (steps <= 0) {
-            if (accepted > 0) {
+            if (accepted > 0 && cell0 >= 0 && cell0 < max_ctx_tokens_) {
                 commit_verified_kv(verified_tokens.subspan(0, static_cast<std::size_t>(accepted)),
                                    verified_taps_bf16_dev, cell0, stream);
             }
+            last_stochastic_ = false;
+            last_sparse_k_ = 0;
             return make_greedy_proposal(dev_draft_tokens_, 0);
         }
         const int draft_vocab = active_draft_vocab();
         auto s = static_cast<cudaStream_t>(stream);
         stage_step_inputs(verified_tokens[static_cast<std::size_t>(accepted)],
                           verified_tokens.subspan(0, static_cast<std::size_t>(accepted)), cell0,
-                          chain_cell0, steps, stream);
-        const bool adaptive = (steps > 1 && tau_ > 0.0f);
+                          chain_cell0, steps, temperature, seed, stream);
+        const bool adaptive = (!stochastic && steps > 1 && tau_ > 0.0f);
         const int init_steps = adaptive ? 1 : steps;
         const MtpGraphKey key{
             adaptive ? MtpGraphMode::advance_d1 : MtpGraphMode::advance_full, accepted,
-            init_steps, draft_vocab, hc_rows};
+            init_steps, draft_vocab, hc_rows, stochastic};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             if (accepted > 0) {
                 emit_kv_only(c, accepted, dev_step_stage_->kv_toks, {},
                              {hc_rows, accepted, hc_dim}, 0, 0, dev_step_stage_->kv_pos);
             }
-            emit_greedy_chain(c, 0, init_steps, anchor_hc, draft_vocab);
+            emit_chain(c, 0, init_steps, anchor_hc, draft_vocab, stochastic);
         });
         const int produced = adaptive ? run_adaptive_tail(steps, draft_vocab, stream) : steps;
+        last_stochastic_ = stochastic && (produced > 0);
+        last_sparse_k_ = last_stochastic_ ? std::min(k_mtp_sparse_k, draft_vocab) : 0;
         return make_greedy_proposal(dev_draft_tokens_, produced);
     }
 
-    if (accepted > 0) {
-        run_kv_pairs(verified_tokens.subspan(0, static_cast<std::size_t>(accepted)), hc_rows, cell0,
+    if (accepted > 0 && cell0 >= 0 && cell0 < max_ctx_tokens_) {
+        const int take = std::min(accepted, max_ctx_tokens_ - cell0);
+        run_kv_pairs(verified_tokens.subspan(0, static_cast<std::size_t>(take)), hc_rows, cell0,
                      stream);
     }
     return run_chain(verified_tokens[static_cast<std::size_t>(accepted)], chain_cell0, anchor_hc,
@@ -1015,16 +1023,18 @@ int MtpDrafter::run_adaptive_tail(int steps, int draft_vocab, Stream stream) {
     const float* const d_conf = conf_vals_dev(dev_step_stage_);
     const nn::Tensor<const __nv_bfloat16> cur_hc{dev_hc_cur_, 1, hc_dim()};
     int produced = 1;
+    float cum_prob = 1.0f;
     for (int j = 1; j < steps; ++j) {
         CUDA_CHECK(cudaMemcpyAsync(h_conf, d_conf,
                                    static_cast<std::size_t>(k_conf_top_k) * sizeof(float),
                                    cudaMemcpyDeviceToHost, s));
         cuda::sync_download(s);
-        if (topk_peak_prob(h_conf, k_conf_top_k) < tau_) break;
-        const MtpGraphKey kj{MtpGraphMode::tail_after_d1, j, 1, draft_vocab, nullptr};
+        cum_prob *= topk_peak_prob(h_conf, k_conf_top_k);
+        if (cum_prob < tau_) break;
+        const MtpGraphKey kj{MtpGraphMode::tail_after_d1, j, 1, draft_vocab, nullptr, false};
         replay_or_emit(draft_graphs_, kj, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-            emit_greedy_chain(c, j, j + 1, cur_hc, draft_vocab);
+            emit_chain(c, j, j + 1, cur_hc, draft_vocab, false);
         });
         ++produced;
     }
@@ -1041,27 +1051,26 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
     const int hd = hc_dim();
     auto s = static_cast<cudaStream_t>(stream);
 
-    stage_step_inputs(anchor_token, kv_tokens, kv_cell0, chain_cell0, steps, stream);
+    stage_step_inputs(anchor_token, kv_tokens, kv_cell0, chain_cell0, steps, 0.0f, 0ULL, stream);
     auto emit_body = [&] {
         nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
         if (accepted > 0) {
             emit_kv_only(c, accepted, dev_step_stage_->kv_toks, {},
                          {kv_hc_rows, accepted, hd}, 0, 0, dev_step_stage_->kv_pos);
         }
-        emit_greedy_chain(c, 0, 1, first_hc_in, draft_vocab);
+        emit_chain(c, 0, 1, first_hc_in, draft_vocab, false);
     };
     if (!rt_.weights_->embed_on_host && graphs_enabled_ && accepted <= k_max_decode_m) {
-        const MtpGraphKey key{mode, accepted, 1, draft_vocab, taps_key};
+        const MtpGraphKey key{mode, accepted, 1, draft_vocab, taps_key, false};
         replay_or_emit(draft_graphs_, key, s, emit_body);
     } else if (!rt_.weights_->embed_on_host) {
         emit_body();
     } else {
         if (accepted > 0) run_kv_pairs(kv_tokens, kv_hc_rows, kv_cell0, stream);
         stage_single_host_embed(anchor_token, stream);
-        kernels::head::SamplerRng dummy_rng{0ULL, 0ULL};
         nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
         emit_draft_step(c, 0, nullptr, dev_embed_stage_, first_hc_in, dev_step_stage_->step_pos,
-                        draft_vocab, false, 0.0f, dummy_rng);
+                        draft_vocab, false);
     }
 
     CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, dev_draft_tokens_, sizeof(int32_t),
@@ -1118,15 +1127,15 @@ draft::Proposal MtpDrafter::continue_after_d1(int cell0, Stream stream) {
         auto s = static_cast<cudaStream_t>(stream);
         auto emit_body = [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-            emit_greedy_chain(c, 1, steps, cur_hc, draft_vocab);
+            emit_chain(c, 1, steps, cur_hc, draft_vocab, false);
         };
         if (!rt_.weights_->embed_on_host && graphs_enabled_) {
-            const MtpGraphKey key{MtpGraphMode::tail_after_d1, 0, steps, draft_vocab, nullptr};
+            const MtpGraphKey key{MtpGraphMode::tail_after_d1, 0, steps, draft_vocab, nullptr,
+                                  false};
             replay_or_emit(draft_graphs_, key, s, emit_body);
         } else if (!rt_.weights_->embed_on_host) {
             emit_body();
         } else {
-            kernels::head::SamplerRng dummy_rng{0ULL, 0ULL};
             int32_t cur_tok = last_d1_tok_;
             for (int j = 1; j < steps; ++j) {
                 stage_single_host_embed(cur_tok, stream);
@@ -1134,7 +1143,7 @@ draft::Proposal MtpDrafter::continue_after_d1(int cell0, Stream stream) {
                     dev_step_stage_->step_pos + static_cast<std::size_t>(j) * 2;
                 nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
                 emit_draft_step(c, j, nullptr, dev_embed_stage_, cur_hc, pos_ptr, draft_vocab,
-                                false, 0.0f, dummy_rng);
+                                false);
                 if (j + 1 < steps) {
                     CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, dev_draft_tokens_ + j,
                                                sizeof(int32_t), cudaMemcpyDeviceToHost, s));
@@ -1145,6 +1154,8 @@ draft::Proposal MtpDrafter::continue_after_d1(int cell0, Stream stream) {
         }
     }
 
+    last_stochastic_ = false;
+    last_sparse_k_ = 0;
     return make_greedy_proposal(dev_draft_tokens_, steps);
 }
 
@@ -1180,15 +1191,17 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens,
                                     const uint16_t* taps_bf16_dev, int cell0, Stream stream) {
     if (tokens.empty() || taps_bf16_dev == nullptr) return;
     observe_tokens(tokens);
-    const int n = static_cast<int>(tokens.size());
-    if (cell0 < 0 || cell0 + n > max_ctx_tokens_) return;
+    if (cell0 < 0 || cell0 >= max_ctx_tokens_) return;
+    const int n = std::min(static_cast<int>(tokens.size()), max_ctx_tokens_ - cell0);
+    if (n <= 0) return;
+    const std::span<const int32_t> clipped = tokens.subspan(0, static_cast<std::size_t>(n));
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
     if (!rt_.weights_->embed_on_host && graphs_enabled_ && n <= k_max_decode_m) {
         const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
         const int hc_dim = hc_count * rt_.model_.hidden;
         auto s = static_cast<cudaStream_t>(stream);
-        stage_step_inputs(0, tokens, cell0, 0, 0, stream);
-        const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, hc_rows};
+        stage_step_inputs(0, clipped, cell0, 0, 0, 0.0f, 0ULL, stream);
+        const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, hc_rows, false};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_kv_only(c, n, dev_step_stage_->kv_toks, {}, {hc_rows, n, hc_dim}, 0, 0,
@@ -1196,10 +1209,12 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens,
         });
         return;
     }
-    run_kv_pairs(tokens, hc_rows, cell0, stream);
+    run_kv_pairs(clipped, hc_rows, cell0, stream);
 }
 
 draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+    last_stochastic_ = false;
+    last_sparse_k_ = 0;
     const int n = std::min(static_cast<int>(tokens.size()), draft::k_suffix_max_tokens);
     if (n > 0) {
         std::memcpy(host_override_stage_, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
@@ -1208,6 +1223,20 @@ draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, S
                                    cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
     }
     return make_greedy_proposal(dev_override_tokens_, n);
+}
+
+void MtpDrafter::set_sampling(const kernels::head::SamplingParams& params) noexcept {
+    sampling_top_k_ = params.top_k;
+    sampling_top_p_ = params.top_p;
+}
+
+kernels::head::SparseDraftDist MtpDrafter::sparse_dist() const noexcept {
+    if (!last_stochastic_ || last_sparse_k_ <= 0 || dev_sparse_ids_ == nullptr ||
+        dev_sparse_probs_ == nullptr) {
+        return {};
+    }
+    return kernels::head::SparseDraftDist{dev_sparse_ids_, dev_sparse_probs_, k_mtp_sparse_k,
+                                          last_sparse_k_};
 }
 
 void MtpDrafter::save_checkpoint(Stream stream) {
@@ -1265,10 +1294,11 @@ void MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
 }
 
 HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings,
-                                   int max_ctx_tokens)
+                                   int max_ctx_tokens, draft::Kind kind)
     : SuffixHybridMixin("seppia.qwen4.hybrid_mtp.v1", settings, max_ctx_tokens,
                         rt.config().ple_image_token_id > 0 ? rt.config().ple_image_token_id : 248056,
                         rt, settings, max_ctx_tokens),
+      kind_(kind),
       stop_d1_enabled_(env::integer_or("SEPPIA_HYBRID_STOP_D1", 1) != 0) {}
 
 draft::Proposal HybridMtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
@@ -1333,8 +1363,9 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens) {
-    if (kind == draft::Kind::hybrid) {
-        return std::make_unique<HybridMtpDrafter>(rt, settings, max_ctx_tokens);
+    if (kind == draft::Kind::hybrid ||
+        (kind == draft::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0)) {
+        return std::make_unique<HybridMtpDrafter>(rt, settings, max_ctx_tokens, kind);
     }
     return std::make_unique<MtpDrafter>(rt, settings, max_ctx_tokens);
 }
@@ -1346,6 +1377,27 @@ void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens) {
     } else if (auto* hyb = dynamic_cast<HybridMtpDrafter*>(drafter)) {
         hyb->resize_ctx(fitted_ctx_tokens);
     }
+}
+
+void set_mtp_sampling(draft::Drafter* drafter,
+                      const kernels::head::SamplingParams& params) noexcept {
+    if (drafter == nullptr) return;
+    if (auto* mtp = dynamic_cast<MtpDrafter*>(drafter)) {
+        mtp->set_sampling(params);
+    } else if (auto* hyb = dynamic_cast<HybridMtpDrafter*>(drafter)) {
+        hyb->set_sampling(params);
+    }
+}
+
+kernels::head::SparseDraftDist mtp_sparse_dist(const draft::Drafter* drafter) noexcept {
+    if (drafter == nullptr) return {};
+    if (const auto* mtp = dynamic_cast<const MtpDrafter*>(drafter)) {
+        return mtp->sparse_dist();
+    }
+    if (const auto* hyb = dynamic_cast<const HybridMtpDrafter*>(drafter)) {
+        return hyb->sparse_dist();
+    }
+    return {};
 }
 
 }  // namespace seppia::models::qwen4

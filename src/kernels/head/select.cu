@@ -212,6 +212,174 @@ residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_log
     if (threadIdx.x == 0) ws_sum[blockIdx.x] = s;
 }
 
+__device__ __forceinline__ void warp_sort_desc_32(float& val, int32_t& id, int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir = (lane & size) == 0;
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, stride);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, id, stride);
+            const bool upper = (lane & stride) != 0;
+            const bool o_better = (ov > val) || (ov == val && oid < id);
+            const bool want_other = (upper == dir) ? !o_better : o_better;
+            if (want_other && (ov != val || oid != id)) {
+                val = ov;
+                id = oid;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ float warp_inclusive_sum(float v, int lane) {
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float other = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (lane >= off) v += other;
+    }
+    return v;
+}
+
+__global__ void __launch_bounds__(32)
+sample_sparse_topk_kernel(const int32_t* __restrict__ cand_ids,
+                          const float* __restrict__ cand_logits, int k_elems,
+                          const float* __restrict__ temp_dev,
+                          const int32_t* __restrict__ top_k_dev,
+                          const float* __restrict__ top_p_dev,
+                          const uint64_t* __restrict__ seed_dev, int step_idx,
+                          int32_t* __restrict__ out_token,
+                          int32_t* __restrict__ sparse_ids_out,
+                          float* __restrict__ sparse_probs_out) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const float temperature = *temp_dev;
+    const int top_k_req = *top_k_dev;
+    const float top_p = *top_p_dev;
+    const unsigned long long seed = static_cast<unsigned long long>(*seed_dev);
+
+    float val = (lane < k_elems) ? cand_logits[lane] : -CUDART_INF_F;
+    int32_t cid = (lane < k_elems) ? cand_ids[lane] : INT_MAX;
+    if (!(val == val)) val = -CUDART_INF_F;
+    warp_sort_desc_32(val, cid, lane);
+
+    const int k_keep = (top_k_req > 0 && top_k_req < k_elems) ? top_k_req : k_elems;
+    const float max_val = __shfl_sync(0xFFFFFFFFu, val, 0);
+    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+    float w = (lane < k_keep && cid != INT_MAX && max_val > -CUDART_INF_F && val > -CUDART_INF_F)
+                  ? expf(__fmul_rn(__fsub_rn(val, max_val), inv_t))
+                  : 0.0f;
+    const float z = warp_reduce_sum(w);
+    float p = (z > 0.0f && z == z) ? __fdiv_rn(w, z) : (lane == 0 ? 1.0f : 0.0f);
+
+    if (top_p > 0.0f && top_p < 1.0f) {
+        const float cdf = warp_inclusive_sum(p, lane);
+        const float prev_cdf = cdf - p;
+        const bool keep = (lane == 0) || (lane < k_keep && prev_cdf < top_p);
+        if (!keep) p = 0.0f;
+        const float z2 = warp_reduce_sum(p);
+        p = (z2 > 0.0f && z2 == z2) ? __fdiv_rn(p, z2) : (lane == 0 ? 1.0f : 0.0f);
+    }
+
+    if (lane < k_elems) {
+        sparse_ids_out[lane] = (p > 0.0f && cid != INT_MAX) ? cid : -1;
+        sparse_probs_out[lane] = (cid != INT_MAX) ? p : 0.0f;
+    }
+
+    float u = 0.0f;
+    if (lane == 0) {
+        u = static_cast<float>(
+                random_bits(seed, static_cast<unsigned long long>(step_idx), 0x53504152u, 0u)) *
+            (1.0f / 16777216.0f);
+    }
+    u = __shfl_sync(0xFFFFFFFFu, u, 0);
+
+    const float scdf = warp_inclusive_sum(p, lane);
+    const uint32_t gt_mask =
+        __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f) && (scdf > u));
+    const uint32_t nz_mask = __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f));
+    const int chosen_lane = (gt_mask != 0u) ? (__ffs(gt_mask) - 1)
+                                            : ((nz_mask != 0u) ? (31 - __clz(nz_mask)) : 0);
+    const int32_t chosen_tok = __shfl_sync(0xFFFFFFFFu, cid, chosen_lane);
+    if (lane == 0) *out_token = (chosen_tok != INT_MAX) ? chosen_tok : 0;
+}
+
+__global__ void __launch_bounds__(k_res_threads)
+residual_sparse_kernel(const float* __restrict__ p, int vocab,
+                       const int32_t* __restrict__ drafts, const int32_t* __restrict__ count_dev,
+                       int n_cap, const int32_t* __restrict__ sparse_ids,
+                       const float* __restrict__ sparse_probs, int sparse_stride, int sparse_k,
+                       const float* __restrict__ u, float* __restrict__ ws_sum,
+                       float* __restrict__ resid, AcceptResult* __restrict__ out) {
+    __shared__ int sh_acc;
+    __shared__ int sh_n;
+    __shared__ int sh_local_n;
+    __shared__ int32_t sh_local_id[k_max_sparse_topk];
+    __shared__ float sh_local_q[k_max_sparse_topk];
+    __shared__ float scratch[k_res_threads / 32];
+
+    if (threadIdx.x == 0) {
+        const int n = count_dev != nullptr ? min(max(*count_dev, 0), n_cap) : n_cap;
+        int acc = 0;
+        for (; acc < n; ++acc) {
+            const int32_t d = drafts[acc];
+            const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
+            const int32_t* s_ids = sparse_ids + static_cast<std::size_t>(acc) * sparse_stride;
+            const float* s_probs = sparse_probs + static_cast<std::size_t>(acc) * sparse_stride;
+            float qd = 0.0f;
+            for (int k = 0; k < sparse_k; ++k) {
+                if (s_ids[k] == d) qd += s_probs[k];
+            }
+            if (!(qd > 0.0f) || !(__fmul_rn(u[acc], qd) < pd)) break;
+        }
+        sh_acc = acc;
+        sh_n = n;
+        sh_local_n = 0;
+        if (blockIdx.x == 0) out->accepted = acc;
+    }
+    __syncthreads();
+
+    const int a = sh_acc;
+    const int x0 = blockIdx.x * k_res_span;
+    const int x1 = min(vocab, x0 + k_res_span);
+
+    if (a < sh_n && threadIdx.x < 32) {
+        const int lane = static_cast<int>(threadIdx.x);
+        const int32_t* s_ids = sparse_ids + static_cast<std::size_t>(a) * sparse_stride;
+        const float* s_probs = sparse_probs + static_cast<std::size_t>(a) * sparse_stride;
+        const int32_t id = (lane < sparse_k) ? s_ids[lane] : -1;
+        const float qp = (lane < sparse_k) ? s_probs[lane] : 0.0f;
+        const bool hit = (lane < sparse_k) && (id >= x0) && (id < x1) && (qp > 0.0f);
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (lane == 0) sh_local_n = __popc(mask);
+        if (hit) {
+            const int dst = __popc(mask & ((1u << lane) - 1u));
+            sh_local_id[dst] = id;
+            sh_local_q[dst] = qp;
+        }
+    }
+    __syncthreads();
+
+    const float* pa = p + static_cast<std::size_t>(a) * vocab;
+    const int local_n = sh_local_n;
+    float s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < k_res_per; ++j) {
+        const int x = x0 + j * k_res_threads + threadIdx.x;
+        if (x >= vocab) break;
+        float w = pa[x];
+        if (local_n > 0) {
+            float qx = 0.0f;
+            for (int i = 0; i < local_n; ++i) {
+                if (sh_local_id[i] == x) qx += sh_local_q[i];
+            }
+            if (qx > 0.0f) w = fmaxf(__fsub_rn(w, qx), 0.0f);
+        }
+        resid[x] = w;
+        s += w;
+    }
+    s = res_block_sum(s, scratch);
+    if (threadIdx.x == 0) ws_sum[blockIdx.x] = s;
+}
+
 __global__ void __launch_bounds__(k_res_threads)
 residual_fallback_kernel(const float* __restrict__ p, int vocab, const float* __restrict__ ws_sum,
                          float* __restrict__ resid, const AcceptResult* __restrict__ out) {
@@ -335,7 +503,19 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
     if (n_cap > 0) uniform(n_cap, rng, wv.verify->uniforms, stream);
 
     const unsigned blocks = static_cast<unsigned>(residual_blocks(vocab));
-    if (proposal.mode == draft::Mode::distribution) {
+    const bool use_sparse = (scratch.sparse_draft.ids_dev != nullptr &&
+                             scratch.sparse_draft.probs_dev != nullptr &&
+                             scratch.sparse_draft.k_elems > 0);
+    if (use_sparse) {
+        SEPPIA_CHECK(scratch.sparse_draft.k_elems <= k_max_sparse_topk &&
+                         scratch.sparse_draft.stride_elems >= scratch.sparse_draft.k_elems,
+                     "head::verify_accept: invalid sparse_draft dimensions");
+        residual_sparse_kernel<<<blocks, k_res_threads, 0, stream>>>(
+            scratch.probs_f32, vocab, proposal.tokens_dev, proposal.count_dev, n_cap,
+            scratch.sparse_draft.ids_dev, scratch.sparse_draft.probs_dev,
+            scratch.sparse_draft.stride_elems, scratch.sparse_draft.k_elems, wv.verify->uniforms,
+            wv.verify->residual_ws, scratch.resid_f32, out);
+    } else if (proposal.mode == draft::Mode::distribution) {
         if (n_cap > 0) {
             SEPPIA_CHECK(proposal.logits_dev != nullptr,
                          "head::verify_accept: distribution mode requires proposal.logits_dev");
@@ -368,6 +548,23 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
         <<<dim3(static_cast<unsigned>(k_fast_parts), 1u), k_fast, 0, stream>>>(
             scratch.resid_f32, vocab, vocab, k_fast_parts, 0.0f, 0.0f, 1.0f, rng.seed,
             rng.counter++, wv.select, wv.select_done, &out->next, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_dev, int k_elems,
+                        const float* temp_dev, const int32_t* top_k_dev, const float* top_p_dev,
+                        const uint64_t* seed_dev, int step_idx, int32_t* out_token_dev,
+                        int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream) {
+    SEPPIA_CHECK(cand_ids_dev != nullptr && cand_logits_dev != nullptr && temp_dev != nullptr &&
+                     top_k_dev != nullptr && top_p_dev != nullptr && seed_dev != nullptr &&
+                     out_token_dev != nullptr && sparse_ids_out_dev != nullptr &&
+                     sparse_probs_out_dev != nullptr,
+                 "head::sample_sparse_topk: null pointer");
+    SEPPIA_CHECK(k_elems >= 1 && k_elems <= k_max_sparse_topk,
+                 "head::sample_sparse_topk: k_elems must be in 1..32");
+    sample_sparse_topk_kernel<<<1, 32, 0, stream>>>(
+        cand_ids_dev, cand_logits_dev, k_elems, temp_dev, top_k_dev, top_p_dev, seed_dev, step_idx,
+        out_token_dev, sparse_ids_out_dev, sparse_probs_out_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

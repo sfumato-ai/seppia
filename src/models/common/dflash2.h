@@ -19,6 +19,7 @@
 #include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
+#include "kernels/head/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -123,8 +124,13 @@ struct DeviceParams {
     int64_t prefix_len;
     int64_t commit_start_pos;
     float temperature;
+    int32_t top_k;
+    float top_p;
+    uint64_t seed;
     int32_t draft_tokens[k_max_block_size];
     float draft_confidences[k_max_block_size];
+    int32_t sparse_ids[k_max_block_size * k_max_top_k];
+    float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t draft_count;
 };
 
@@ -135,14 +141,15 @@ namespace kernels {
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                Stream stream);
+                Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
 void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
-                        Stream stream);
+                        Stream stream, int32_t top_k = 0, float top_p = 1.0f,
+                        uint64_t seed = 0ULL);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -208,7 +215,10 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const int32_t* anchor_dev, int32_t anchor_token, const float* temperature_dev,
                    float temperature, int slots, int top_k, int rank, float post_softcap,
                    int32_t* draft_tokens_out, int32_t* draft_count_out,
-                   float* draft_confidences_out, float conf_threshold, Stream stream);
+                   float* draft_confidences_out, float conf_threshold, Stream stream,
+                   const int32_t* top_k_dev = nullptr, const float* top_p_dev = nullptr,
+                   const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
+                   float* sparse_probs_out = nullptr);
 
 }
 
@@ -265,6 +275,8 @@ class DFlash2 final : public draft::Drafter {
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+    void set_sampling(const seppia::kernels::head::SamplingParams& params) noexcept;
+    seppia::kernels::head::SparseDraftDist sparse_dist() const noexcept;
 
   private:
     struct ShortlistTier {
@@ -281,7 +293,7 @@ class DFlash2 final : public draft::Drafter {
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
-                      float temperature, Stream stream);
+                      float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
 
     Config cfg_{};
@@ -297,6 +309,9 @@ class DFlash2 final : public draft::Drafter {
     int length_ = 0;
     int checkpoint_length_ = 0;
     bool has_checkpoint_ = false;
+    int32_t sampling_top_k_ = 0;
+    float sampling_top_p_ = 1.0f;
+    bool last_stochastic_ = false;
     uint64_t fingerprint_hash_ = 0;
     Stream last_stream_ = nullptr;
 
@@ -349,6 +364,9 @@ std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& setti
                                                     const std::filesystem::path& model_path,
                                                     const draft::SharedWeights& shared_weights,
                                                     int max_ctx_tokens, Stream stream);
+
+void set_sampling(draft::Drafter* drafter, const seppia::kernels::head::SamplingParams& params) noexcept;
+seppia::kernels::head::SparseDraftDist sparse_dist(const draft::Drafter* drafter) noexcept;
 
 #endif
 

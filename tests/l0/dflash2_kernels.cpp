@@ -476,6 +476,116 @@ void test_selector_walk(GpuContext& ctx) {
     ctx.sync();
     SEPPIA_TEST_EQ(out_cnt.download()[0], slots);
     SEPPIA_TEST_CHECK(out_toks.download() == ref_greedy.tokens);
+
+    std::vector<int32_t> unique_cands(static_cast<std::size_t>(slots) * top_k);
+    for (int s = 0; s < slots; ++s) {
+        for (int c = 0; c < top_k; ++c) {
+            unique_cands[static_cast<std::size_t>(s) * top_k + c] =
+                ((s * 37 + c * 19 + 3) % vocab);
+        }
+    }
+    DeviceArray<int32_t> ucand_dev(unique_cands);
+    DeviceArray<float> temp_dev(std::vector<float>{1.0f});
+    DeviceArray<int32_t> topk_dev(std::vector<int32_t>{10});
+    DeviceArray<float> topp_dev(std::vector<float>{0.90f});
+    DeviceArray<uint64_t> seed_dev(1);
+    DeviceArray<int32_t> sparse_ids_dev(static_cast<std::size_t>(slots) * dflash2::k_max_top_k);
+    DeviceArray<float> sparse_probs_dev(static_cast<std::size_t>(slots) * dflash2::k_max_top_k);
+
+    const auto pred_d = to_f64(pred_f);
+    const auto succ_d = to_f64(succ_f);
+    const auto h_d = to_f64(h_f);
+    const auto unary_d = to_f64(unary_f);
+
+    std::vector<double> slot0_ref_p(top_k, 0.0);
+    std::vector<int32_t> slot0_ref_id(top_k, -1);
+    std::vector<long> slot0_counts(top_k, 0);
+    const int trials = 4000;
+    for (int t = 0; t < trials; ++t) {
+        seed_dev.upload(std::vector<uint64_t>{static_cast<uint64_t>(t + 1) * 0x9E3779B97F4A7C15ULL});
+        dflash2::kernels::selector_walk(
+            ucand_dev.get(), unary_dev.get(), reinterpret_cast<const __nv_bfloat16*>(h_dev.get()),
+            pred_bf16, succ_bf16, nullptr, anchor, temp_dev.get(), 0.0f, slots, top_k, rank, 30.0f,
+            out_toks.get(), out_cnt.get(), out_conf.get(), 0.0f, ctx.stream.get(), topk_dev.get(),
+            topp_dev.get(), seed_dev.get(), sparse_ids_dev.get(), sparse_probs_dev.get());
+        ctx.sync();
+        const auto toks = out_toks.download();
+        if (t == 0) {
+            const auto sp_ids = sparse_ids_dev.download();
+            const auto sp_p = sparse_probs_dev.download();
+            int32_t pred_tok = anchor;
+            for (int s = 0; s < slots; ++s) {
+                std::vector<std::pair<double, int32_t>> sc(top_k);
+                for (int c = 0; c < top_k; ++c) {
+                    const int32_t cid = unique_cands[static_cast<std::size_t>(s) * top_k + c];
+                    double dot = 0.0;
+                    for (int r = 0; r < rank; ++r) {
+                        dot += h_d[static_cast<std::size_t>(s) * rank + r] *
+                               pred_d[static_cast<std::size_t>(pred_tok) * rank + r] *
+                               succ_d[static_cast<std::size_t>(cid) * rank + r];
+                    }
+                    double v = unary_d[static_cast<std::size_t>(s) * top_k + c] + dot;
+                    v = 30.0 * std::tanh(v / 30.0);
+                    sc[c] = {v, cid};
+                }
+                std::sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                std::vector<double> rp(top_k, 0.0);
+                double z = 0.0;
+                for (int c = 0; c < 10; ++c) {
+                    rp[c] = std::exp(sc[c].first - sc[0].first);
+                    z += rp[c];
+                }
+                for (int c = 0; c < 10; ++c) rp[c] /= z;
+                double cdf = 0.0;
+                double z2 = 0.0;
+                for (int c = 0; c < 10; ++c) {
+                    const bool keep = (c == 0) || (cdf < 0.90);
+                    cdf += rp[c];
+                    if (!keep) rp[c] = 0.0;
+                    z2 += rp[c];
+                }
+                for (int c = 0; c < 10; ++c) rp[c] /= z2;
+
+                double sum_got = 0.0;
+                bool chosen_in_support = false;
+                for (int c = 0; c < top_k; ++c) {
+                    const std::size_t off =
+                        static_cast<std::size_t>(s) * dflash2::k_max_top_k + c;
+                    sum_got += sp_p[off];
+                    SEPPIA_TEST_NEAR(sp_p[off], rp[c], 1e-3);
+                    const int32_t want_id = (rp[c] > 0.0) ? sc[c].second : -1;
+                    SEPPIA_TEST_EQ(sp_ids[off], want_id);
+                    if (sp_ids[off] == toks[s] && sp_p[off] > 0.0f) chosen_in_support = true;
+                    if (s == 0) {
+                        slot0_ref_p[c] = rp[c];
+                        slot0_ref_id[c] = want_id;
+                    }
+                }
+                SEPPIA_TEST_NEAR(sum_got, 1.0, 1e-4);
+                SEPPIA_TEST_CHECK(chosen_in_support);
+                pred_tok = toks[s];
+            }
+        }
+        bool matched = false;
+        for (int c = 0; c < top_k; ++c) {
+            if (slot0_ref_id[c] == toks[0] && slot0_ref_p[c] > 0.0) {
+                ++slot0_counts[c];
+                matched = true;
+                break;
+            }
+        }
+        SEPPIA_TEST_CHECK(matched);
+    }
+    for (int c = 0; c < top_k; ++c) {
+        if (slot0_ref_p[c] > 0.0) {
+            const double freq = static_cast<double>(slot0_counts[c]) / trials;
+            const double sd = std::sqrt(slot0_ref_p[c] * (1.0 - slot0_ref_p[c]) / trials + 1e-12);
+            SEPPIA_TEST_CHECK(std::fabs(freq - slot0_ref_p[c]) < 5.0 * sd);
+        }
+    }
 }
 
 void test_int4_quant_and_gemv(GpuContext& ctx) {
