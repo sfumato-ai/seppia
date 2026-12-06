@@ -1129,9 +1129,10 @@ bool test_gemv_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int k) {
 
 bool test_gemv_gated_mix(const GpuContext& ctx, Rng& rng, int m, int groups, int group_dim,
                          int k, weights::DenseFormat fmt, bool with_tap, bool emit_q8,
-                         bool x_q8_ready) {
+                         bool x_q8_ready, bool split_q8 = false) {
     const int rows = groups * group_dim;
-    const DenseMat w = make_dense(rng, rows, k, fmt, 0.04);
+    const DenseMat w =
+        split_q8 ? make_q8_split_dense(rng, rows, k, 0.04) : make_dense(rng, rows, k, fmt, 0.04);
     const DenseMat w_next = make_dense(rng, 256, group_dim, weights::DenseFormat::q8_0, 0.04);
     const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k, 1.0);
     const std::vector<float> xn = randn_bf16(rng, static_cast<std::size_t>(m) * rows, 0.5);
@@ -1478,6 +1479,26 @@ void run_gemv_bench(const GpuContext& ctx) {
             report("gated_mix q6_k [8192,256]", m, db, us);
         }
         {
+            const int rows = 8192;
+            const int cols = 256;
+            const std::size_t db = static_cast<std::size_t>(rows) * cols;
+            const std::size_t sb = static_cast<std::size_t>(rows) * (cols / 32) * 2;
+            BenchPool pool(db, sb);
+            dense::GatedMixSpec spec{};
+            spec.groups = 4;
+            spec.group_dim = 2048;
+            spec.q8_in_slot = 1;
+            spec.q8_out_slot = 0;
+            spec.emit_q8 = true;
+            dense::prepare_q8_1(x.get(), m, cols, false, s, 1);
+            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                dense::gemv_gated_mix(x.get(), xn.get(), m, cols,
+                                      pool.desc(it, rows, cols, F::q8_0), spec, true, out.get(),
+                                      ctx.facts, ctx.paths, s);
+            });
+            report("gated_mix q8_0 [8192,256]", m, db + sb, us);
+        }
+        {
             const int rows = 512;
             const int cols = 2048;
             const std::size_t db = dense_bytes(F::q8_0, rows, cols);
@@ -1608,17 +1629,23 @@ int main() {
                                                  weights::DenseFormat::q8_0, true);
         }
 
-        for (int m : {1, 8}) {
+        for (int m : {1, 2, 3, 4, 8}) {
             ok &= test_gemv_silu_q8(ctx, rng, m, 256, 4, 8192, weights::DenseFormat::q8_0, true,
                                     true);
             ok &= test_gemv_silu_q8(ctx, rng, m, 256, 0, 8192, weights::DenseFormat::q8_0, true,
                                     false);
+            ok &= test_gemv_silu_q8(ctx, rng, m, 256, 20, 4096, weights::DenseFormat::q8_0, true,
+                                    true);
             ok &= test_gemv_silu_q8(ctx, rng, m, 256, 4, 256, weights::DenseFormat::q8_0, false,
                                     true);
             ok &= test_gemv_gated_mix(ctx, rng, m, 4, 2048, 256, weights::DenseFormat::q6_k, true,
                                       true, true);
+            ok &= test_gemv_gated_mix(ctx, rng, m, 4, 2048, 256, weights::DenseFormat::q8_0, true,
+                                      true, true, true);
             ok &= test_gemv_gated_mix(ctx, rng, m, 4, 2048, 256, weights::DenseFormat::q8_0, false,
-                                      false, false);
+                                      false, false, false);
+        }
+        for (int m : {1, 8}) {
             ok &= test_gemv_bf16_prepared(ctx, rng, m, 256);
             for (auto fmt : {weights::DenseFormat::int8, weights::DenseFormat::bf16}) {
                 const DenseMat w = make_dense(rng, 256, 10240, fmt, 0.02);

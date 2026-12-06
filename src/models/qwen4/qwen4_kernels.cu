@@ -375,6 +375,17 @@ hc_pre_mix_kernel(const __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __r
     }
 }
 
+__device__ __forceinline__ float block_reduce_sum_fast_256(float v, float* smem) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) smem[tid >> 5] = v;
+    __syncthreads();
+    return (smem[0] + smem[1]) + (smem[2] + smem[3]) + (smem[4] + smem[5]) + (smem[6] + smem[7]);
+}
+
 template <bool HasShared, bool BlockIsF32, bool WithNorm>
 __global__ void __launch_bounds__(k_threads)
 hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
@@ -393,10 +404,19 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
     const std::size_t hc_vec_off = static_cast<std::size_t>(tc) * n_vec + tid;
     const std::size_t blk_vec_off = static_cast<std::size_t>(t) * n_vec + tid;
 
-    const float inj = inject_w[tc];
+    const float inj = __ldg(inject_w + tc);
     float sh_g = 0.0f;
     if constexpr (HasShared) {
-        sh_g = sigmoid_f32(__bfloat162float(shared_gate_logit[t]));
+        sh_g = sigmoid_f32(__bfloat162float(__ldg(shared_gate_logit + t)));
+    }
+
+    float4 w0{}, w1{};
+    if constexpr (WithNorm) {
+        if (tid < n_vec) {
+            const std::size_t w4_off = (static_cast<std::size_t>(c) * n_vec + tid) * 2;
+            w0 = __ldg(next_norm_w + w4_off);
+            w1 = __ldg(next_norm_w + w4_off + 1);
+        }
     }
 
     Bf16x8 h_new{};
@@ -409,8 +429,8 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
         }
         if constexpr (BlockIsF32) {
             const std::size_t f4_off = blk_vec_off * 2;
-            const float4 b0 = block_f32[f4_off];
-            const float4 b1 = block_f32[f4_off + 1];
+            const float4 b0 = __ldg(block_f32 + f4_off);
+            const float4 b1 = __ldg(block_f32 + f4_off + 1);
             h_new.p0 = combine_pair<HasShared, WithNorm>(h_old.p0, b0.x, b0.y, s_val.p0, sh_g, inj,
                                                          ss);
             h_new.p1 = combine_pair<HasShared, WithNorm>(h_old.p1, b0.z, b0.w, s_val.p1, sh_g, inj,
@@ -440,11 +460,8 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
     if constexpr (WithNorm) {
         __shared__ float smem[k_threads >> 5];
         const float inv_rms =
-            rsqrtf(block_reduce_sum(ss, smem) / static_cast<float>(hidden) + eps);
+            rsqrtf(block_reduce_sum_fast_256(ss, smem) / static_cast<float>(hidden) + eps);
         if (tid < n_vec) {
-            const std::size_t w4_off = (static_cast<std::size_t>(c) * n_vec + tid) * 2;
-            const float4 w0 = next_norm_w[w4_off];
-            const float4 w1 = next_norm_w[w4_off + 1];
             Bf16x8 normed{};
             normed.p0 = __floats2bfloat162_rn(__low2float(h_new.p0) * inv_rms * w0.x,
                                               __high2float(h_new.p0) * inv_rms * w0.y);

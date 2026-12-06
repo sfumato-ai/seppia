@@ -552,6 +552,120 @@ bool test_imrope(const GpuContext& ctx, Rng& rng) {
 
 }  // namespace
 
+
+bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_shared,
+                          bool block_is_f32, bool with_norm, bool emit_q8) {
+    constexpr int k_hidden = 2048;
+    constexpr int k_hc = 4;
+    constexpr float k_eps = 1e-6f;
+    const std::size_t hc_elems = static_cast<std::size_t>(tokens) * k_hc * k_hidden;
+    const std::size_t blk_elems = static_cast<std::size_t>(tokens) * k_hidden;
+    const std::size_t nw_elems = static_cast<std::size_t>(k_hc) * k_hidden;
+    const std::vector<float> hc_in = randn_bf16(rng, hc_elems, 0.5);
+    auto randn_f32 = [&](std::size_t n, double mean, double sd) {
+        std::vector<float> v(n);
+        for (float& x : v) x = static_cast<float>(mean + sd * rng.normal());
+        return v;
+    };
+    const std::vector<float> blk_f32_h = randn_f32(blk_elems, 0.0, 0.5);
+    const std::vector<float> blk_bf16_h = randn_bf16(rng, blk_elems, 0.5);
+    const std::vector<float> sh_h = randn_bf16(rng, blk_elems, 0.5);
+    const std::vector<float> sh_gate_h = randn_bf16(rng, static_cast<std::size_t>(tokens), 1.0);
+    const std::vector<float> inj_h = randn_f32(static_cast<std::size_t>(tokens) * k_hc, 0.5, 0.25);
+    const std::vector<float> nw_h = randn_f32(nw_elems, 1.0, 0.2);
+
+    DeviceArray<uint16_t> d_hc(to_bf16(hc_in));
+    DeviceArray<float> d_blk_f32(blk_f32_h);
+    DeviceArray<uint16_t> d_blk_bf16(to_bf16(blk_bf16_h));
+    DeviceArray<uint16_t> d_sh(to_bf16(sh_h));
+    DeviceArray<uint16_t> d_sh_gate(to_bf16(sh_gate_h));
+    DeviceArray<float> d_inj(inj_h);
+    DeviceArray<float> d_nw(nw_h);
+    DeviceArray<uint16_t> d_norm_out(hc_elems);
+    const std::size_t nblocks = hc_elems / 32;
+    DeviceArray<int32_t> d_qs(nblocks * 8);
+    DeviceArray<float> d_ds(nblocks * 2);
+
+    const bool got_q8 = seppia::models::qwen4::kernels_q4::hc_post_combine(
+        reinterpret_cast<__nv_bfloat16*>(d_hc.get()), block_is_f32 ? d_blk_f32.get() : nullptr,
+        block_is_f32 ? nullptr : reinterpret_cast<const __nv_bfloat16*>(d_blk_bf16.get()),
+        has_shared ? reinterpret_cast<const __nv_bfloat16*>(d_sh.get()) : nullptr,
+        has_shared ? reinterpret_cast<const __nv_bfloat16*>(d_sh_gate.get()) : nullptr,
+        d_inj.get(), with_norm ? d_nw.get() : nullptr,
+        with_norm ? reinterpret_cast<__nv_bfloat16*>(d_norm_out.get()) : nullptr, tokens, k_hidden,
+        k_hc, k_eps, ctx.stream.get(), emit_q8 ? d_qs.get() : nullptr,
+        emit_q8 ? d_ds.get() : nullptr);
+    ctx.sync();
+    SEPPIA_TEST_CHECK(got_q8 == (with_norm && emit_q8));
+
+    const auto got_hc = bf16_download(d_hc);
+    std::vector<double> ref_hc(hc_elems);
+    std::vector<double> ref_norm(hc_elems);
+    for (int t = 0; t < tokens; ++t) {
+        const double sh_g = has_shared ? (1.0 / (1.0 + std::exp(-static_cast<double>(sh_gate_h[t])))) : 0.0;
+        for (int c = 0; c < k_hc; ++c) {
+            const int tc = t * k_hc + c;
+            const double inj = inj_h[tc];
+            double ss = 0.0;
+            for (int d = 0; d < k_hidden; ++d) {
+                const std::size_t bo = static_cast<std::size_t>(t) * k_hidden + d;
+                const std::size_t ho = static_cast<std::size_t>(tc) * k_hidden + d;
+                double blk = block_is_f32 ? static_cast<double>(blk_f32_h[bo])
+                                          : static_cast<double>(blk_bf16_h[bo]);
+                if (has_shared) {
+                    blk = rbf(sh_g * static_cast<double>(sh_h[bo]) + blk);
+                }
+                const double hn = rbf(inj * blk + static_cast<double>(hc_in[ho]));
+                ref_hc[ho] = hn;
+                ss += hn * hn;
+            }
+            if (with_norm) {
+                const double inv_rms = 1.0 / std::sqrt(ss / static_cast<double>(k_hidden) + k_eps);
+                for (int d = 0; d < k_hidden; ++d) {
+                    const std::size_t ho = static_cast<std::size_t>(tc) * k_hidden + d;
+                    const std::size_t wo = static_cast<std::size_t>(c) * k_hidden + d;
+                    ref_norm[ho] = rbf(ref_hc[ho] * inv_rms * static_cast<double>(nw_h[wo]));
+                }
+            }
+        }
+    }
+    bool ok = OracleCheck{"hc_post_combine state", 1.0 / 64.0, 1e-4, 0.01}(got_hc, ref_hc, &ref_hc);
+    if (with_norm) {
+        const auto got_norm = bf16_download(d_norm_out);
+        ok &= OracleCheck{"hc_post_combine norm", 1.0 / 32.0, 2e-4, 0.02}(got_norm, ref_norm,
+                                                                          &ref_norm);
+        if (emit_q8) {
+            const auto qs_h = d_qs.download();
+            const auto ds_h = d_ds.download();
+            std::vector<float> deq(hc_elems);
+            std::vector<double> ref_deq(hc_elems);
+            for (std::size_t b = 0; b < nblocks; ++b) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    amax = std::max(amax, std::fabs(got_norm[b * 32 + j]));
+                }
+                const float ref_d = amax * (1.0f / 127.0f);
+                const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                const float scale = ds_h[b * 2];
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t word = static_cast<uint32_t>(qs_h[b * 8 + w]);
+                    for (int k = 0; k < 4; ++k) {
+                        const int j = w * 4 + k;
+                        const int8_t q = static_cast<int8_t>((word >> (k * 8)) & 0xFFu);
+                        deq[b * 32 + j] = static_cast<float>(q) * scale;
+                        const int rq = std::max(
+                            -127, std::min(127, static_cast<int>(std::nearbyint(
+                                                    got_norm[b * 32 + j] * inv_d))));
+                        ref_deq[b * 32 + j] = static_cast<double>(rq) * static_cast<double>(ref_d);
+                    }
+                }
+            }
+            ok &= OracleCheck{"hc_post_combine q8", 1e-4, 1e-4, 0.0}(deq, ref_deq);
+        }
+    }
+    return ok;
+}
+
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_qwen4_vision", [] {
@@ -631,6 +745,12 @@ int main() {
                 std::printf("  [mmproj int4->bf16] warm=%.2f ms cos_vs_bf16=%.6f\n", ms,
                             cosine_bf16(ref_bf16, out));
             }
+        }
+        for (int m : {1, 8}) {
+            ok &= test_hc_post_combine(ctx, rng, m, false, false, true, true);
+            ok &= test_hc_post_combine(ctx, rng, m, false, false, false, false);
+            ok &= test_hc_post_combine(ctx, rng, m, true, true, true, true);
+            ok &= test_hc_post_combine(ctx, rng, m, true, false, true, false);
         }
         SEPPIA_TEST_CHECK(ok);
     });
