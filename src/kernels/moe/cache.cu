@@ -394,6 +394,7 @@ Table bind(void* base, int experts, int slots) {
     t.experts = experts;
     t.slots = slots;
     t.live_slots = slots;
+    t.min_occupied_slots = slots;
     t.has_remapped = slots < experts;
     return t;
 }
@@ -422,6 +423,7 @@ void resize(Table& t, int live_slots, Stream stream) {
     resize_kernel<<<1, block_threads(t.experts), 0, stream>>>(t, live_slots);
     CUDA_CHECK(cudaGetLastError());
     t.live_slots = live_slots;
+    t.min_occupied_slots = std::min(t.min_occupied_slots, live_slots);
     if (live_slots < t.experts) t.has_remapped = true;
 }
 

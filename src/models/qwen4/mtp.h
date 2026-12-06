@@ -128,8 +128,7 @@ class MtpDrafter final : public draft::Drafter {
                        Stream stream);
     draft::Proposal continue_after_d1(int cell0, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
-    void set_sampling(const kernels::head::SamplingParams& params) noexcept;
-    kernels::head::SparseDraftDist sparse_dist() const noexcept;
+    void set_sampling(int32_t top_k, float top_p) noexcept override;
 
   private:
     int hc_dim() const noexcept;
@@ -163,6 +162,7 @@ class MtpDrafter final : public draft::Drafter {
     void emit_chain(nn::Ctx& c, int start_step, int end_step,
                     nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab,
                     bool stochastic) const;
+    draft::Proposal make_proposal(int produced, bool stochastic, int draft_vocab) const noexcept;
     draft::Proposal run_chain(int32_t anchor_token, int cell0,
                               nn::Tensor<const __nv_bfloat16> first_hc_in, float temperature,
                               uint64_t seed, Stream stream);
@@ -204,8 +204,6 @@ class MtpDrafter final : public draft::Drafter {
 
     int32_t sampling_top_k_ = 0;
     float sampling_top_p_ = 1.0f;
-    bool last_stochastic_ = false;
-    int last_sparse_k_ = 0;
 
     cuda::Arena scratch_arena_;
 
@@ -249,10 +247,9 @@ class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
                             float temperature, uint64_t seed, Stream stream) override;
 
     void resize_ctx(int fitted_ctx_tokens) { inner_.resize_ctx(fitted_ctx_tokens); }
-    void set_sampling(const kernels::head::SamplingParams& params) noexcept {
-        inner_.set_sampling(params);
+    void set_sampling(int32_t top_k, float top_p) noexcept override {
+        inner_.set_sampling(top_k, top_p);
     }
-    kernels::head::SparseDraftDist sparse_dist() const noexcept { return inner_.sparse_dist(); }
 
   private:
     draft::Kind kind_ = draft::Kind::hybrid;
@@ -264,7 +261,5 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind k
                                                  int max_ctx_tokens);
 
 void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens);
-void set_mtp_sampling(draft::Drafter* drafter, const kernels::head::SamplingParams& params) noexcept;
-kernels::head::SparseDraftDist mtp_sparse_dist(const draft::Drafter* drafter) noexcept;
 
 }  // namespace seppia::models::qwen4

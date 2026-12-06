@@ -2,9 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
-#include "models/common/dflash2.h"
 #include "models/common/spec_helpers.h"
-#include "models/qwen4/mtp.h"
 #include "models/qwen4/qwen4_kernels.h"
 
 #include <cuda_runtime.h>
@@ -216,8 +214,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(state_->dev_hc_mid)
                       : (drafter.has_taps() ? state_->dev_taps : nullptr);
 
-    dflash2::set_sampling(&drafter, sampler.params);
-    set_mtp_sampling(&drafter, sampler.params);
+    drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
     std::array<int32_t, k_max_decode_m> batch_tokens{};
@@ -298,15 +295,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         clipped.count_dev = nullptr;
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream_.get());
-        kernels::head::VerifyScratch vsc_round = vsc;
-        if (sampler.params.temperature > 0.0f) {
-            vsc_round.sparse_draft = dflash2::sparse_dist(&drafter);
-            if (vsc_round.sparse_draft.k_elems == 0) {
-                vsc_round.sparse_draft = mtp_sparse_dist(&drafter);
-            }
-        }
         sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
-                       model_.vocab_size, vsc_round, hws);
+                       model_.vocab_size, vsc, hws);
         CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
                                    sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                    stream_.get()));

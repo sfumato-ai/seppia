@@ -269,14 +269,24 @@ void MtpDrafter::ensure_allocated(int ctx_tokens) {
 
 void MtpDrafter::resize_ctx(int fitted_ctx_tokens) { ensure_allocated(fitted_ctx_tokens); }
 
+draft::Proposal MtpDrafter::make_proposal(int produced, bool stochastic,
+                                          int draft_vocab) const noexcept {
+    draft::Proposal p = make_greedy_proposal(dev_draft_tokens_, produced);
+    if (stochastic && produced > 0 && dev_sparse_ids_ != nullptr && dev_sparse_probs_ != nullptr) {
+        p.sparse_ids_dev = dev_sparse_ids_;
+        p.sparse_probs_dev = dev_sparse_probs_;
+        p.sparse_stride_elems = k_mtp_sparse_k;
+        p.sparse_k_elems = std::min(k_mtp_sparse_k, draft_vocab);
+    }
+    return p;
+}
+
 draft::Proposal MtpDrafter::proposal_buffers() const noexcept {
     return make_greedy_proposal(dev_draft_tokens_, max_steps_);
 }
 
 void MtpDrafter::reset(Stream) {
     pending_hc_pos_ = -1;
-    last_stochastic_ = false;
-    last_sparse_k_ = 0;
     obs_total_ = 0;
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;
@@ -832,17 +842,9 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
 draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
                                       nn::Tensor<const __nv_bfloat16> first_hc_in,
                                       float temperature, uint64_t seed, Stream stream) {
-    if (cell0 < 0 || cell0 >= max_ctx_tokens_) {
-        last_stochastic_ = false;
-        last_sparse_k_ = 0;
-        return make_greedy_proposal(dev_draft_tokens_, 0);
-    }
+    if (cell0 < 0 || cell0 >= max_ctx_tokens_) return make_greedy_proposal(dev_draft_tokens_, 0);
     const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
-    if (steps <= 0) {
-        last_stochastic_ = false;
-        last_sparse_k_ = 0;
-        return make_greedy_proposal(dev_draft_tokens_, 0);
-    }
+    if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
 
     auto s = static_cast<cudaStream_t>(stream);
     const bool stochastic = temperature > 0.0f;
@@ -906,9 +908,7 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int cell0,
         }
     }
 
-    last_stochastic_ = stochastic && (produced > 0);
-    last_sparse_k_ = last_stochastic_ ? std::min(k_mtp_sparse_k, draft_vocab) : 0;
-    return make_greedy_proposal(dev_draft_tokens_, produced);
+    return make_proposal(produced, stochastic, draft_vocab);
 }
 
 draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
@@ -917,8 +917,6 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     observe_tokens(anchor_arr);
     const int cell0 = token_pos - 1;
     if (cell0 < 0 || pending_hc_pos_ != cell0 || cell0 >= max_ctx_tokens_) {
-        last_stochastic_ = false;
-        last_sparse_k_ = 0;
         return make_greedy_proposal(dev_draft_tokens_, 0);
     }
 
@@ -929,11 +927,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
 
     if (!rt_.weights_->embed_on_host && graphs_enabled_) {
         const int steps = std::min(max_steps_, max_ctx_tokens_ - cell0);
-        if (steps <= 0) {
-            last_stochastic_ = false;
-            last_sparse_k_ = 0;
-            return make_greedy_proposal(dev_draft_tokens_, 0);
-        }
+        if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
         const int draft_vocab = active_draft_vocab();
         auto s = static_cast<cudaStream_t>(stream);
         stage_step_inputs(anchor_token, {}, 0, cell0, steps, temperature, seed, stream);
@@ -947,9 +941,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
             emit_chain(c, 0, init_steps, pending_hc, draft_vocab, stochastic);
         });
         const int produced = adaptive ? run_adaptive_tail(steps, draft_vocab, stream) : steps;
-        last_stochastic_ = stochastic && (produced > 0);
-        last_sparse_k_ = last_stochastic_ ? std::min(k_mtp_sparse_k, draft_vocab) : 0;
-        return make_greedy_proposal(dev_draft_tokens_, produced);
+        return make_proposal(produced, stochastic, draft_vocab);
     }
 
     return run_chain(anchor_token, cell0, pending_hc, temperature, seed, stream);
@@ -980,8 +972,6 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                 commit_verified_kv(verified_tokens.subspan(0, static_cast<std::size_t>(accepted)),
                                    verified_taps_bf16_dev, cell0, stream);
             }
-            last_stochastic_ = false;
-            last_sparse_k_ = 0;
             return make_greedy_proposal(dev_draft_tokens_, 0);
         }
         const int draft_vocab = active_draft_vocab();
@@ -1003,9 +993,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
             emit_chain(c, 0, init_steps, anchor_hc, draft_vocab, stochastic);
         });
         const int produced = adaptive ? run_adaptive_tail(steps, draft_vocab, stream) : steps;
-        last_stochastic_ = stochastic && (produced > 0);
-        last_sparse_k_ = last_stochastic_ ? std::min(k_mtp_sparse_k, draft_vocab) : 0;
-        return make_greedy_proposal(dev_draft_tokens_, produced);
+        return make_proposal(produced, stochastic, draft_vocab);
     }
 
     if (accepted > 0 && cell0 >= 0 && cell0 < max_ctx_tokens_) {
@@ -1154,8 +1142,6 @@ draft::Proposal MtpDrafter::continue_after_d1(int cell0, Stream stream) {
         }
     }
 
-    last_stochastic_ = false;
-    last_sparse_k_ = 0;
     return make_greedy_proposal(dev_draft_tokens_, steps);
 }
 
@@ -1213,8 +1199,6 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens,
 }
 
 draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
-    last_stochastic_ = false;
-    last_sparse_k_ = 0;
     const int n = std::min(static_cast<int>(tokens.size()), draft::k_suffix_max_tokens);
     if (n > 0) {
         std::memcpy(host_override_stage_, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
@@ -1225,18 +1209,9 @@ draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, S
     return make_greedy_proposal(dev_override_tokens_, n);
 }
 
-void MtpDrafter::set_sampling(const kernels::head::SamplingParams& params) noexcept {
-    sampling_top_k_ = params.top_k;
-    sampling_top_p_ = params.top_p;
-}
-
-kernels::head::SparseDraftDist MtpDrafter::sparse_dist() const noexcept {
-    if (!last_stochastic_ || last_sparse_k_ <= 0 || dev_sparse_ids_ == nullptr ||
-        dev_sparse_probs_ == nullptr) {
-        return {};
-    }
-    return kernels::head::SparseDraftDist{dev_sparse_ids_, dev_sparse_probs_, k_mtp_sparse_k,
-                                          last_sparse_k_};
+void MtpDrafter::set_sampling(int32_t top_k, float top_p) noexcept {
+    sampling_top_k_ = top_k;
+    sampling_top_p_ = top_p;
 }
 
 void MtpDrafter::save_checkpoint(Stream stream) {
@@ -1377,27 +1352,6 @@ void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens) {
     } else if (auto* hyb = dynamic_cast<HybridMtpDrafter*>(drafter)) {
         hyb->resize_ctx(fitted_ctx_tokens);
     }
-}
-
-void set_mtp_sampling(draft::Drafter* drafter,
-                      const kernels::head::SamplingParams& params) noexcept {
-    if (drafter == nullptr) return;
-    if (auto* mtp = dynamic_cast<MtpDrafter*>(drafter)) {
-        mtp->set_sampling(params);
-    } else if (auto* hyb = dynamic_cast<HybridMtpDrafter*>(drafter)) {
-        hyb->set_sampling(params);
-    }
-}
-
-kernels::head::SparseDraftDist mtp_sparse_dist(const draft::Drafter* drafter) noexcept {
-    if (drafter == nullptr) return {};
-    if (const auto* mtp = dynamic_cast<const MtpDrafter*>(drafter)) {
-        return mtp->sparse_dist();
-    }
-    if (const auto* hyb = dynamic_cast<const HybridMtpDrafter*>(drafter)) {
-        return hyb->sparse_dist();
-    }
-    return {};
 }
 
 }  // namespace seppia::models::qwen4

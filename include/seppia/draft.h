@@ -58,6 +58,10 @@ struct Proposal {
     int logits_stride_elems = 0;
     int max_tokens = 0;
     int host_count = -1;
+    const int32_t* sparse_ids_dev = nullptr;
+    const float* sparse_probs_dev = nullptr;
+    int sparse_stride_elems = 0;
+    int sparse_k_elems = 0;
 };
 
 struct SharedWeights {
@@ -80,6 +84,7 @@ class Drafter {
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
 
+    virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
     virtual void reset(Stream stream) = 0;
 
     virtual void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,

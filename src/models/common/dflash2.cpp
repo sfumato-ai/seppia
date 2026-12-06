@@ -580,10 +580,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
 
-    void set_sampling(const seppia::kernels::head::SamplingParams& params) noexcept {
-        inner_.set_sampling(params);
+    void set_sampling(int32_t top_k, float top_p) noexcept override {
+        inner_.set_sampling(top_k, top_p);
     }
-    seppia::kernels::head::SparseDraftDist sparse_dist() const noexcept { return inner_.sparse_dist(); }
 
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
@@ -939,7 +938,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
 DFlash2::~DFlash2() noexcept { cuda::drain_teardown(last_stream_); }
 
-draft::Proposal DFlash2::proposal_buffers() const noexcept {
+draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     draft::Proposal p{};
     p.mode = draft::Mode::greedy_only;
     p.tokens_dev = params_dev_->draft_tokens;
@@ -947,8 +946,16 @@ draft::Proposal DFlash2::proposal_buffers() const noexcept {
     p.count_dev = &params_dev_->draft_count;
     p.max_tokens = max_tokens_;
     p.host_count = -1;
+    if (stochastic && params_dev_ != nullptr) {
+        p.sparse_ids_dev = params_dev_->sparse_ids;
+        p.sparse_probs_dev = params_dev_->sparse_probs;
+        p.sparse_stride_elems = k_max_top_k;
+        p.sparse_k_elems = cfg_.selector_top_k;
+    }
     return p;
 }
+
+draft::Proposal DFlash2::proposal_buffers() const noexcept { return make_proposal(false); }
 
 void DFlash2::init_shortlist(Stream stream) {
     const int env_vocab = env::integer_or("SEPPIA_DFLASH2_VOCAB", 0);
@@ -1196,7 +1203,6 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
                            float temperature, uint64_t seed, Stream stream) {
     last_stream_ = stream;
     const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
-    last_stochastic_ = (eff_temp > 0.0f);
     if (embed_on_host_) {
         SEPPIA_CHECK(anchor_dev == nullptr, "dflash2: host embedding requires host anchor token");
         const std::size_t row_bytes =
@@ -1220,7 +1226,6 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
 
 void DFlash2::reset(Stream stream) {
     last_stream_ = stream;
-    last_stochastic_ = false;
     length_ = 0;
     obs_count_ = 0;
     win_pos_ = 0;
@@ -1246,7 +1251,7 @@ draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temp
     const std::array<int32_t, 1> anchor_arr{safe_anchor};
     observe_tokens(anchor_arr);
     launch_draft(safe_anchor, nullptr, token_pos, temperature, seed, stream);
-    return proposal_buffers();
+    return make_proposal(temperature > 0.0f);
 }
 
 draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
@@ -1267,7 +1272,6 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     if (use_cuda_graphs_ && graph_ready_ && commit_rows <= cfg_.block_size &&
         commit_rows <= ring_slots_) {
         const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
-    last_stochastic_ = (eff_temp > 0.0f);
         const std::size_t tap_stride =
             static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size);
         CUDA_CHECK(cudaMemcpyAsync(commit_taps_stage_dev_, verified_taps_bf16_dev,
@@ -1301,7 +1305,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
         commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
         draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
         length_ = next_pos;
-        return proposal_buffers();
+        return make_proposal(eff_temp > 0.0f);
     }
 
     commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
@@ -1314,7 +1318,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                      "dflash2::advance: anchor out of range");
         launch_draft(safe_anchor, nullptr, next_pos, temperature, seed, stream);
     }
-    return proposal_buffers();
+    return make_proposal(temperature > 0.0f);
 }
 
 void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
@@ -1332,21 +1336,14 @@ void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
 
 draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stream stream) {
     last_stream_ = stream;
-    last_stochastic_ = false;
     const int count = std::min(static_cast<int>(tokens.size()), max_tokens_);
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
-    return proposal_buffers();
+    return make_proposal(false);
 }
 
-void DFlash2::set_sampling(const seppia::kernels::head::SamplingParams& params) noexcept {
-    sampling_top_k_ = params.top_k;
-    sampling_top_p_ = params.top_p;
-}
-
-seppia::kernels::head::SparseDraftDist DFlash2::sparse_dist() const noexcept {
-    if (!last_stochastic_ || params_dev_ == nullptr) return {};
-    return seppia::kernels::head::SparseDraftDist{params_dev_->sparse_ids, params_dev_->sparse_probs,
-                                          k_max_top_k, cfg_.selector_top_k};
+void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {
+    sampling_top_k_ = top_k;
+    sampling_top_p_ = top_p;
 }
 
 void DFlash2::save_checkpoint(Stream stream) {
@@ -1397,26 +1394,6 @@ std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& setti
                                                     int max_ctx_tokens, Stream stream) {
     return std::make_unique<HybridDFlash2>(settings, facts, use_cuda_graphs, model_path,
                                            shared_weights, max_ctx_tokens, stream);
-}
-
-void set_sampling(draft::Drafter* drafter, const seppia::kernels::head::SamplingParams& params) noexcept {
-    if (drafter == nullptr) return;
-    if (auto* df = dynamic_cast<DFlash2*>(drafter)) {
-        df->set_sampling(params);
-    } else if (auto* hyb = dynamic_cast<HybridDFlash2*>(drafter)) {
-        hyb->set_sampling(params);
-    }
-}
-
-seppia::kernels::head::SparseDraftDist sparse_dist(const draft::Drafter* drafter) noexcept {
-    if (drafter == nullptr) return {};
-    if (const auto* df = dynamic_cast<const DFlash2*>(drafter)) {
-        return df->sparse_dist();
-    }
-    if (const auto* hyb = dynamic_cast<const HybridDFlash2*>(drafter)) {
-        return hyb->sparse_dist();
-    }
-    return {};
 }
 
 }

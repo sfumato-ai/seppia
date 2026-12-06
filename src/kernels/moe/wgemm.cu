@@ -941,20 +941,17 @@ struct WgemmQ8Cfg {
     static_assert(k_tm > 32 || k_smem_bytes <= 49152);
 };
 
+template <weights::ExpertFormat k_fmt>
+constexpr int smem_for_tile(int tile_m) noexcept {
+    return tile_m == 32 ? WgemmQ8Cfg<32, k_fmt>::k_smem_bytes
+                        : (tile_m == 64 ? WgemmQ8Cfg<64, k_fmt>::k_smem_bytes
+                                        : WgemmQ8Cfg<128, k_fmt>::k_smem_bytes);
+}
+
 constexpr int wgemm_q8_smem_bytes(int tile_m, weights::ExpertFormat fmt) noexcept {
-    if (fmt == weights::ExpertFormat::q5_k) {
-        return tile_m == 32 ? WgemmQ8Cfg<32, weights::ExpertFormat::q5_k>::k_smem_bytes
-                            : (tile_m == 64 ? WgemmQ8Cfg<64, weights::ExpertFormat::q5_k>::k_smem_bytes
-                                            : WgemmQ8Cfg<128, weights::ExpertFormat::q5_k>::k_smem_bytes);
-    }
-    if (fmt == weights::ExpertFormat::q6_k) {
-        return tile_m == 32 ? WgemmQ8Cfg<32, weights::ExpertFormat::q6_k>::k_smem_bytes
-                            : (tile_m == 64 ? WgemmQ8Cfg<64, weights::ExpertFormat::q6_k>::k_smem_bytes
-                                            : WgemmQ8Cfg<128, weights::ExpertFormat::q6_k>::k_smem_bytes);
-    }
-    return tile_m == 32 ? WgemmQ8Cfg<32, weights::ExpertFormat::q4_k>::k_smem_bytes
-                        : (tile_m == 64 ? WgemmQ8Cfg<64, weights::ExpertFormat::q4_k>::k_smem_bytes
-                                        : WgemmQ8Cfg<128, weights::ExpertFormat::q4_k>::k_smem_bytes);
+    if (fmt == weights::ExpertFormat::q5_k) return smem_for_tile<weights::ExpertFormat::q5_k>(tile_m);
+    if (fmt == weights::ExpertFormat::q6_k) return smem_for_tile<weights::ExpertFormat::q6_k>(tile_m);
+    return smem_for_tile<weights::ExpertFormat::q4_k>(tile_m);
 }
 
 __device__ __forceinline__ uint32_t lds_u32_off2(const unsigned char* base, int byte_off, int odd) {
@@ -1955,10 +1952,7 @@ void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const 
 bool wgemm_q8_supported(weights::ExpertFormat format, weights::GateUpLayout, bool is_up,
                         const gpu::Facts& facts, const Shape& shape) noexcept {
     if (facts.cc() < 80) return false;
-    if (format != weights::ExpertFormat::iq4_xs && format != weights::ExpertFormat::q4_k &&
-        format != weights::ExpertFormat::q5_k && format != weights::ExpertFormat::q6_k) {
-        return false;
-    }
+    if (!is_kquant_fast_format(format)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 256) != 0 || (n % k_tn) != 0) return false;

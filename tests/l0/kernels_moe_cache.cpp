@@ -249,6 +249,7 @@ void test_resize_shrink_and_regrow(Fixture& fx) {
     cache::resize(fx.t, k_slots, fx.ctx.stream.get());
     fx.ctx.sync();
     SEPPIA_TEST_EQ(fx.t.live_slots, k_slots);
+    SEPPIA_TEST_EQ(fx.t.min_occupied_slots, 2);
 
     const std::vector<int32_t> out_regrow = fx.remap({4, 6});
     SEPPIA_TEST_EQ(out_regrow[0], 2);

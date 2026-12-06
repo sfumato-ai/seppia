@@ -40,6 +40,7 @@ struct Table {
     int experts = 0;
     int slots = 0;
     int live_slots = 0;
+    int min_occupied_slots = 0;
     bool has_remapped = false;
     Plane planes[k_max_planes]{};
     int plane_count = 0;

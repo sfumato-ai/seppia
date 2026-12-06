@@ -503,14 +503,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
             launch_up_compact<kH, kI, kExperts, 1, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, facts, split, evict_first, enable_pdl, stream);
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
-                             (std::decay_t<decltype(fmt_tag)>::value ==
-                                  weights::ExpertFormat::iq4_xs ||
-                              std::decay_t<decltype(fmt_tag)>::value ==
-                                  weights::ExpertFormat::q4_k ||
-                              std::decay_t<decltype(fmt_tag)>::value ==
-                                  weights::ExpertFormat::q5_k ||
-                              std::decay_t<decltype(fmt_tag)>::value ==
-                                  weights::ExpertFormat::q6_k)) {
+                             is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_evict(evict_first, [&](auto evict_c) {

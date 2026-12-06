@@ -602,14 +602,16 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
     }
 
     const kv::Format kv_fmt = resolve_kv_format(cfg.profile.precision.kv);
+    auto kv_est_bytes = [&](int ctx_tokens) noexcept {
+        return kv::total_bytes(kv_fmt, ctx_tokens, model) + kv::fixed_bytes(kv_fmt, model) +
+               qsa_index_bytes(ctx_tokens, model);
+    };
     const bool kv_grow_active = cfg.kv_grow && cfg.profile.ctx.tokens > k_kv_grow_init_tokens;
     const int ctx_est = (kv_grow_active || cfg.profile.ctx.mode != gpu::CtxMode::fixed)
                             ? std::min(cfg.profile.ctx.tokens, k_kv_grow_init_tokens)
                             : cfg.profile.ctx.tokens;
-    const std::size_t kv_est = kv::total_bytes(kv_fmt, ctx_est, model) +
-                               kv::fixed_bytes(kv_fmt, model) + qsa_index_bytes(ctx_est, model);
     const std::size_t resident_est =
-        moe_host::reserve_bytes(non_expert_bytes, kv_est, cfg.enable_spec);
+        moe_host::reserve_bytes(non_expert_bytes, kv_est_bytes(ctx_est), cfg.enable_spec);
 
     const int min_slots = std::min(experts, kernels::moe::k_max_decode_m * model.top_k);
     moe_host::Plan p = moe_host::plan(layer_expert_bytes, experts, min_slots, resident_est,
@@ -617,11 +619,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
     bool elastic_full = false;
     if (kv_grow_active && p.cache_layers == 0 && p.host_layers == 0 &&
         !cfg.moe_host_bytes.has_value()) {
-        const std::size_t full_kv_est =
-            kv::total_bytes(kv_fmt, cfg.profile.ctx.tokens, model) +
-            kv::fixed_bytes(kv_fmt, model) + qsa_index_bytes(cfg.profile.ctx.tokens, model);
-        const std::size_t full_resident_est =
-            moe_host::reserve_bytes(non_expert_bytes, full_kv_est, cfg.enable_spec);
+        const std::size_t full_resident_est = moe_host::reserve_bytes(
+            non_expert_bytes, kv_est_bytes(cfg.profile.ctx.tokens), cfg.enable_spec);
         const moe_host::Plan full_p =
             moe_host::plan(layer_expert_bytes, experts, min_slots, full_resident_est,
                            cfg.vram_budget_bytes, std::nullopt);
@@ -725,7 +724,7 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
             continue;
         }
         vram += b;
-        slots = layer_slots;
+        slots = (slots == 0) ? layer_slots : std::min(slots, layer_slots);
         ++cached;
     }
     cuda::sync_setup(stream);

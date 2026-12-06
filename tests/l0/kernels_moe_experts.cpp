@@ -878,6 +878,64 @@ bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     return ok;
 }
 
+std::vector<double> qwen4_up_ref(const std::vector<float>& x, const std::vector<int32_t>& idx,
+                                 const ExpertMatrix& w13, bool split, int m, const moe::Shape& sh,
+                                 bool round_act) {
+    std::vector<double> out(static_cast<std::size_t>(m) * sh.top_k * sh.inter);
+    for (int mi = 0; mi < m; ++mi) {
+        for (int k = 0; k < sh.top_k; ++k) {
+            const int e = idx[static_cast<std::size_t>(mi) * sh.top_k + k];
+            for (int i = 0; i < sh.inter; ++i) {
+                const int gr = split ? i : (2 * i);
+                const int ur = split ? (sh.inter + i) : (2 * i + 1);
+                const float* grow =
+                    &w13.decoded[(static_cast<std::size_t>(e) * 2 * sh.inter + gr) * sh.hidden];
+                const float* urow =
+                    &w13.decoded[(static_cast<std::size_t>(e) * 2 * sh.inter + ur) * sh.hidden];
+                double g = 0.0, u = 0.0;
+                for (int h = 0; h < sh.hidden; ++h) {
+                    const double xv = x[static_cast<std::size_t>(mi) * sh.hidden + h];
+                    g += static_cast<double>(grow[h]) * xv;
+                    u += static_cast<double>(urow[h]) * xv;
+                }
+                const double gr_bf = rbf(g);
+                const double ur_bf = rbf(u);
+                const double act = (gr_bf / (1.0 + std::exp(-gr_bf))) * ur_bf;
+                out[(static_cast<std::size_t>(mi) * sh.top_k + k) * sh.inter + i] =
+                    round_act ? rbf(act) : act;
+            }
+        }
+    }
+    return out;
+}
+
+template <typename ActT>
+std::vector<double> qwen4_down_ref(const std::vector<ActT>& act, const std::vector<int32_t>& idx,
+                                   const std::vector<float>& wts, const ExpertMatrix& w2, int m,
+                                   const moe::Shape& sh) {
+    std::vector<double> out(static_cast<std::size_t>(m) * sh.hidden);
+    for (int mi = 0; mi < m; ++mi) {
+        for (int c = 0; c < sh.hidden; ++c) {
+            double sum = 0.0;
+            for (int k = 0; k < sh.top_k; ++k) {
+                const int e = idx[static_cast<std::size_t>(mi) * sh.top_k + k];
+                const float* row =
+                    &w2.decoded[(static_cast<std::size_t>(e) * sh.hidden + c) * sh.inter];
+                double y = 0.0;
+                for (int i = 0; i < sh.inter; ++i) {
+                    y += static_cast<double>(row[i]) *
+                         static_cast<double>(
+                             act[(static_cast<std::size_t>(mi) * sh.top_k + k) * sh.inter + i]);
+                }
+                sum += static_cast<double>(wts[static_cast<std::size_t>(mi) * sh.top_k + k]) *
+                       rbf(y);
+            }
+            out[static_cast<std::size_t>(mi) * sh.hidden + c] = rbf(sum);
+        }
+    }
+    return out;
+}
+
 bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                                const ExpertMatrix& w2, weights::GateUpLayout layout, int m) {
     constexpr moe::Shape k_sh = moe::Shape::from(ModelConfig::qwen4_35b_a3b());
@@ -893,31 +951,7 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
 
     const bool split = (layout == weights::GateUpLayout::split);
     const auto got_act = bf16_download(dact);
-    std::vector<double> ref_act(got_act.size());
-    for (int mi = 0; mi < m; ++mi) {
-        for (int k = 0; k < k_sh.top_k; ++k) {
-            const int e = idx[static_cast<std::size_t>(mi) * k_sh.top_k + k];
-            for (int i = 0; i < k_sh.inter; ++i) {
-                const int gr = split ? i : (2 * i);
-                const int ur = split ? (k_sh.inter + i) : (2 * i + 1);
-                const float* grow =
-                    &w13.decoded[(static_cast<std::size_t>(e) * 2 * k_sh.inter + gr) * k_sh.hidden];
-                const float* urow =
-                    &w13.decoded[(static_cast<std::size_t>(e) * 2 * k_sh.inter + ur) * k_sh.hidden];
-                double g = 0.0, u = 0.0;
-                for (int h = 0; h < k_sh.hidden; ++h) {
-                    const double xv = x[static_cast<std::size_t>(mi) * k_sh.hidden + h];
-                    g += static_cast<double>(grow[h]) * xv;
-                    u += static_cast<double>(urow[h]) * xv;
-                }
-                const double gr_bf = rbf(g);
-                const double ur_bf = rbf(u);
-                const std::size_t o =
-                    (static_cast<std::size_t>(mi) * k_sh.top_k + k) * k_sh.inter + i;
-                ref_act[o] = (gr_bf / (1.0 + std::exp(-gr_bf))) * ur_bf;
-            }
-        }
-    }
+    const std::vector<double> ref_act = qwen4_up_ref(x, idx, w13, split, m, k_sh, false);
 
 
     const double l2_up = rel_l2(got_act, ref_act);
@@ -942,25 +976,7 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     ctx.sync();
 
     const auto got_out = dout.download();
-    std::vector<double> ref_out(got_out.size());
-    for (int mi = 0; mi < m; ++mi) {
-        for (int c = 0; c < k_sh.hidden; ++c) {
-            double sum = 0.0;
-            for (int k = 0; k < k_sh.top_k; ++k) {
-                const int e = idx[static_cast<std::size_t>(mi) * k_sh.top_k + k];
-                const float* row =
-                    &w2.decoded[(static_cast<std::size_t>(e) * k_sh.hidden + c) * k_sh.inter];
-                double y = 0.0;
-                for (int i = 0; i < k_sh.inter; ++i) {
-                    y += static_cast<double>(row[i]) *
-                         act2[(static_cast<std::size_t>(mi) * k_sh.top_k + k) * k_sh.inter + i];
-                }
-                sum += static_cast<double>(wts[static_cast<std::size_t>(mi) * k_sh.top_k + k]) *
-                       rbf(y);
-            }
-            ref_out[static_cast<std::size_t>(mi) * k_sh.hidden + c] = rbf(sum);
-        }
-    }
+    const std::vector<double> ref_out = qwen4_down_ref(act2, idx, wts, w2, m, k_sh);
 
     const double l2_dn = rel_l2(got_out, ref_out);
     bool ok_dn = std::isfinite(l2_dn) && l2_dn < 0.015;
@@ -1039,47 +1055,8 @@ bool test_qwen4_cached_kquant(const GpuContext& ctx, Rng& rng, const ExpertMatri
         ctx.sync();
 
         const auto got_out = dout.download();
-        std::vector<double> ref_out(got_out.size());
-        for (int mi = 0; mi < m; ++mi) {
-            std::vector<double> act_mi(static_cast<std::size_t>(k_sh.top_k) * k_sh.inter);
-            for (int k = 0; k < k_sh.top_k; ++k) {
-                const int e = idx[static_cast<std::size_t>(mi) * k_sh.top_k + k];
-                for (int i = 0; i < k_sh.inter; ++i) {
-                    const int gr = split ? i : (2 * i);
-                    const int ur = split ? (k_sh.inter + i) : (2 * i + 1);
-                    const float* grow =
-                        &w13.decoded[(static_cast<std::size_t>(e) * 2 * k_sh.inter + gr) * k_sh.hidden];
-                    const float* urow =
-                        &w13.decoded[(static_cast<std::size_t>(e) * 2 * k_sh.inter + ur) * k_sh.hidden];
-                    double g = 0.0, u = 0.0;
-                    for (int h = 0; h < k_sh.hidden; ++h) {
-                        const double xv = x[static_cast<std::size_t>(mi) * k_sh.hidden + h];
-                        g += static_cast<double>(grow[h]) * xv;
-                        u += static_cast<double>(urow[h]) * xv;
-                    }
-                    const double gr_bf = rbf(g);
-                    const double ur_bf = rbf(u);
-                    act_mi[static_cast<std::size_t>(k) * k_sh.inter + i] =
-                        rbf((gr_bf / (1.0 + std::exp(-gr_bf))) * ur_bf);
-                }
-            }
-            for (int c = 0; c < k_sh.hidden; ++c) {
-                double sum = 0.0;
-                for (int k = 0; k < k_sh.top_k; ++k) {
-                    const int e = idx[static_cast<std::size_t>(mi) * k_sh.top_k + k];
-                    const float* row =
-                        &w2.decoded[(static_cast<std::size_t>(e) * k_sh.hidden + c) * k_sh.inter];
-                    double y = 0.0;
-                    for (int i = 0; i < k_sh.inter; ++i) {
-                        y += static_cast<double>(row[i]) *
-                             act_mi[static_cast<std::size_t>(k) * k_sh.inter + i];
-                    }
-                    sum += static_cast<double>(wts[static_cast<std::size_t>(mi) * k_sh.top_k + k]) *
-                           rbf(y);
-                }
-                ref_out[static_cast<std::size_t>(mi) * k_sh.hidden + c] = rbf(sum);
-            }
-        }
+        const std::vector<double> ref_act = qwen4_up_ref(x, idx, w13, split, m, k_sh, true);
+        const std::vector<double> ref_out = qwen4_down_ref(ref_act, idx, wts, w2, m, k_sh);
         const double l2 = rel_l2(got_out, ref_out);
         const bool pass = std::isfinite(l2) && l2 < 0.02;
         std::printf("%s qwen4 cached %.*s/%.*s M=%d: rel_l2=%.5f (bar=0.02)\n",

@@ -19,7 +19,6 @@
 #include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
-#include "kernels/head/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -275,8 +274,7 @@ class DFlash2 final : public draft::Drafter {
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
-    void set_sampling(const seppia::kernels::head::SamplingParams& params) noexcept;
-    seppia::kernels::head::SparseDraftDist sparse_dist() const noexcept;
+    void set_sampling(int32_t top_k, float top_p) noexcept override;
 
   private:
     struct ShortlistTier {
@@ -292,6 +290,7 @@ class DFlash2 final : public draft::Drafter {
     void run_draft_pass(nn::Ctx& c, int tier_idx) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
+    draft::Proposal make_proposal(bool stochastic) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
@@ -311,7 +310,6 @@ class DFlash2 final : public draft::Drafter {
     bool has_checkpoint_ = false;
     int32_t sampling_top_k_ = 0;
     float sampling_top_p_ = 1.0f;
-    bool last_stochastic_ = false;
     uint64_t fingerprint_hash_ = 0;
     Stream last_stream_ = nullptr;
 
@@ -364,9 +362,6 @@ std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& setti
                                                     const std::filesystem::path& model_path,
                                                     const draft::SharedWeights& shared_weights,
                                                     int max_ctx_tokens, Stream stream);
-
-void set_sampling(draft::Drafter* drafter, const seppia::kernels::head::SamplingParams& params) noexcept;
-seppia::kernels::head::SparseDraftDist sparse_dist(const draft::Drafter* drafter) noexcept;
 
 #endif
 

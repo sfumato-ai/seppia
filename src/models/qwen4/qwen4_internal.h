@@ -407,6 +407,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void allocate_scratch();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
+    void grow_kv_mapped(int target_tokens);
+    void shrink_kv_mapped(int target_tokens);
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);

@@ -162,6 +162,9 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     const std::size_t step =
         chunk_bytes > 0 ? math::align_up(chunk_bytes, granularity_bytes_) : (aligned_target - mapped_bytes_);
     const std::size_t prev_chunks = handles_.size();
+    const std::size_t extra_chunks = math::ceil_div(aligned_target - mapped_bytes_, step);
+    handles_.reserve(prev_chunks + extra_chunks);
+    chunk_bytes_.reserve(prev_chunks + extra_chunks);
     try {
         while (mapped_bytes_ < aligned_target) {
             const std::size_t delta = std::min(step, aligned_target - mapped_bytes_);

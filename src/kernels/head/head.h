@@ -46,19 +46,11 @@ struct AcceptResult {
     int32_t next = 0;
 };
 
-struct SparseDraftDist {
-    const int32_t* ids_dev = nullptr;
-    const float* probs_dev = nullptr;
-    int stride_elems = 0;
-    int k_elems = 0;
-};
-
 struct VerifyScratch {
     float* probs_f32 = nullptr;
     float* resid_f32 = nullptr;
     const float* draft_qstats_f32 = nullptr;
     const int32_t* forced_target_dev = nullptr;
-    SparseDraftDist sparse_draft{};
 };
 
 static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
@@ -66,8 +58,6 @@ static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<SamplerRng>);
 static_assert(std::is_trivially_copyable_v<SamplingParams>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
-static_assert(std::is_trivially_copyable_v<SparseDraftDist>);
-static_assert(!std::is_polymorphic_v<SparseDraftDist>);
 static_assert(std::is_trivially_copyable_v<VerifyScratch>);
 
 struct alignas(256) SelectPartials {

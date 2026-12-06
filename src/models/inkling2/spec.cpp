@@ -258,6 +258,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                         dspark, dev_blk, s);
 
     int pos = start_pos;
+    drafter.set_sampling(sp.top_k, sp.top_p);
     draft::Proposal prop = drafter.propose(anchor, pos, sp.temperature, next_draft_seed(), s);
     std::array<int32_t, 8> round_tokens{};
 

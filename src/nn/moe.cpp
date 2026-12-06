@@ -259,7 +259,8 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
             miss_ctx.max_tiles = max_tiles;
             miss_ctx.active = use_cache;
             const int unique_max = std::min(shape.experts, tokens * shape.top_k);
-            miss_ctx.max_misses = std::min(unique_max, std::max(0, cache->experts - cache->live_slots));
+            miss_ctx.max_misses =
+                std::min(unique_max, std::max(0, cache->experts - cache->min_occupied_slots));
             if (!c.is_measuring() && use_cache) {
                 hit_work.tiles = static_cast<kernels::moe::TileDesc*>(hit_ws.data);
                 hit_work.tiles_n = reinterpret_cast<std::int32_t*>(hit_work.tiles + max_tiles);

@@ -392,17 +392,15 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         DeviceArray<int32_t> ddraft(1);
         DeviceArray<head::AcceptResult> dout(1);
 
-        head::VerifyScratch vsc_sp{
-            s_probs_ws.get(),
-            s_resid_ws.get(),
-            nullptr,
-            nullptr,
-            head::SparseDraftDist{ds_ids.get(), ds_probs.get(), k_stride, k_sk},
-        };
+        head::VerifyScratch vsc_sp{s_probs_ws.get(), s_resid_ws.get(), nullptr, nullptr};
         draft::Proposal prop{};
         prop.mode = draft::Mode::greedy_only;
         prop.tokens_dev = ddraft.get();
         prop.max_tokens = 1;
+        prop.sparse_ids_dev = ds_ids.get();
+        prop.sparse_probs_dev = ds_probs.get();
+        prop.sparse_stride_elems = k_stride;
+        prop.sparse_k_elems = k_sk;
 
         head::SamplerRng sr{9911, 0};
         std::vector<long> counts(k_sv, 0);
@@ -477,17 +475,15 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         DeviceArray<float> dtgt4(tgt4);
         DeviceArray<int32_t> dids4(ids4), ddrafts4(drafts4);
         DeviceArray<float> dprobs4(probs4);
-        head::VerifyScratch vsc4{
-            s_probs_ws.get(),
-            s_resid_ws.get(),
-            nullptr,
-            nullptr,
-            head::SparseDraftDist{dids4.get(), dprobs4.get(), k_stride, 8},
-        };
+        head::VerifyScratch vsc4{s_probs_ws.get(), s_resid_ws.get(), nullptr, nullptr};
         draft::Proposal prop4{};
         prop4.mode = draft::Mode::greedy_only;
         prop4.tokens_dev = ddrafts4.get();
         prop4.max_tokens = 3;
+        prop4.sparse_ids_dev = dids4.get();
+        prop4.sparse_probs_dev = dprobs4.get();
+        prop4.sparse_stride_elems = k_stride;
+        prop4.sparse_k_elems = 8;
         head::verify_accept(dtgt4.get(), 4, k_sv, k_sv, prop4, sp, sr, vsc4, dout.get(), ws,
                             ctx.stream.get());
         ctx.sync();

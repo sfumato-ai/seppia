@@ -27,6 +27,23 @@ constexpr std::size_t k_max_ple_ring_bytes = std::size_t{24} << 20;
 constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
 constexpr double k_mib_bytes = 1048576.0;
 
+struct KvLayoutBytes {
+    std::size_t k = 0;
+    std::size_t v = 0;
+    std::size_t aux = 0;
+    std::size_t pool = 0;
+};
+
+KvLayoutBytes kv_layout_bytes(kv::Format fmt, int tokens, const ModelConfig& model) noexcept {
+    const int ratio =
+        model.indexer_compress_ratio > 0 ? model.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
+    return {kv::k_bytes(fmt, tokens, model), kv::v_bytes(fmt, tokens, model),
+            kv::aux_bytes(fmt, tokens, model),
+            static_cast<std::size_t>(math::ceil_div(tokens, ratio)) *
+                static_cast<std::size_t>(idx_hd)};
+}
+
 std::size_t heap_grow_delta(const cuda::Heap& heap, std::size_t target_bytes) noexcept {
     if (target_bytes == 0) return 0;
     const std::size_t gran = heap.granularity_bytes();
@@ -232,16 +249,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
     const kv::Format fmt = state_->kv_fmt;
     const bool sealed = kv::is_sealed(fmt);
-    const std::size_t kb_max = kv::k_bytes(fmt, ctx_tokens, model_);
-    const std::size_t vb_max = kv::v_bytes(fmt, ctx_tokens, model_);
-    const std::size_t ab_max = kv::aux_bytes(fmt, ctx_tokens, model_);
+    const KvLayoutBytes max_b = kv_layout_bytes(fmt, ctx_tokens, model_);
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
     const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
     const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
     const std::size_t tail_b =
         static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
-    const std::size_t pool_max =
-        static_cast<std::size_t>(state_->max_qsa_blocks) * static_cast<std::size_t>(idx_hd);
 
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
@@ -250,17 +263,17 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->kv_aux_heaps[fi].release();
         state_->qsa_pool_heaps[fi].release();
 
-        state_->kv_k_heaps[fi].reserve(kb_max);
+        state_->kv_k_heaps[fi].reserve(max_b.k);
         state_->kv_k[f] = state_->kv_k_heaps[fi].base();
-        state_->kv_v_heaps[fi].reserve(vb_max);
+        state_->kv_v_heaps[fi].reserve(max_b.v);
         state_->kv_v[f] = state_->kv_v_heaps[fi].base();
-        if (ab_max > 0) {
-            state_->kv_aux_heaps[fi].reserve(ab_max);
+        if (max_b.aux > 0) {
+            state_->kv_aux_heaps[fi].reserve(max_b.aux);
             state_->kv_aux[f] = state_->kv_aux_heaps[fi].base();
         } else {
             state_->kv_aux[f] = nullptr;
         }
-        state_->qsa_pool_heaps[fi].reserve(pool_max);
+        state_->qsa_pool_heaps[fi].reserve(max_b.pool);
         state_->qsa_k_pool[f] = reinterpret_cast<uint8_t*>(state_->qsa_pool_heaps[fi].base());
     }
 
@@ -321,7 +334,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                             state_->qsa_pool_heaps[fi].mapped_bytes();
         }
         const std::size_t full_bytes =
-            static_cast<std::size_t>(state_->num_full) * (kb_max + vb_max + ab_max + pool_max);
+            static_cast<std::size_t>(state_->num_full) * (max_b.k + max_b.v + max_b.aux + max_b.pool);
         std::fprintf(stderr, "seppia[qwen4]: kv-grow VMM %d/%d tokens mapped (%.0f/%.0f MiB)\n",
                      state_->mapped_ctx, state_->max_ctx,
                      static_cast<double>(mapped_bytes) / k_mib_bytes,
@@ -645,116 +658,103 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
     }
     const int clamped = std::clamp(target_tokens, state_->init_mapped_ctx, state_->max_ctx);
     if (clamped == state_->mapped_ctx) return;
-
-    const kv::Format fmt = state_->kv_fmt;
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t kb = kv::k_bytes(fmt, clamped, model_);
-    const std::size_t vb = kv::v_bytes(fmt, clamped, model_);
-    const std::size_t ab = kv::aux_bytes(fmt, clamped, model_);
-    const std::size_t pb =
-        static_cast<std::size_t>(math::ceil_div(clamped, ratio)) * static_cast<std::size_t>(idx_hd);
-
     if (clamped > state_->mapped_ctx) {
-        const bool is_initial = state_->mapped_ctx == 0;
-        const int prev_ctx = state_->mapped_ctx;
-        const int prev_slots = weights_->moe_cache_live_slots;
-        std::size_t need_bytes = 0;
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            need_bytes += heap_grow_delta(state_->kv_k_heaps[fi], kb);
-            need_bytes += heap_grow_delta(state_->kv_v_heaps[fi], vb);
-            if (ab > 0) need_bytes += heap_grow_delta(state_->kv_aux_heaps[fi], ab);
-            need_bytes += heap_grow_delta(state_->qsa_pool_heaps[fi], pb);
-        }
-        if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
-            weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-            std::size_t free_bytes = 0;
-            std::size_t total_bytes = 0;
+        grow_kv_mapped(clamped);
+    } else {
+        shrink_kv_mapped(clamped);
+    }
+}
+
+void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
+    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_);
+    const bool is_initial = state_->mapped_ctx == 0;
+    const int prev_ctx = state_->mapped_ctx;
+    const int prev_slots = weights_->moe_cache_live_slots;
+    std::size_t need_bytes = 0;
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        need_bytes += heap_grow_delta(state_->kv_k_heaps[fi], b.k) +
+                      heap_grow_delta(state_->kv_v_heaps[fi], b.v) +
+                      heap_grow_delta(state_->qsa_pool_heaps[fi], b.pool);
+        if (b.aux > 0) need_bytes += heap_grow_delta(state_->kv_aux_heaps[fi], b.aux);
+    }
+    if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
+        weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        while (free_bytes < need_bytes + k_kv_grow_headroom_bytes &&
+               weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
+            const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - free_bytes;
+            const int drop = std::max(
+                1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
+            const int next_slots = std::max(weights_->moe_cache_floor_slots,
+                                            weights_->moe_cache_live_slots - drop);
+            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            while (free_bytes < need_bytes + k_kv_grow_headroom_bytes &&
-                   weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-                const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - free_bytes;
-                const int drop = std::max(
-                    1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
-                const int next_slots = std::max(weights_->moe_cache_floor_slots,
-                                                weights_->moe_cache_live_slots - drop);
-                if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
-                    graphs_.clear();
-                }
-                CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            }
         }
-        const std::size_t k_step =
-            is_initial ? 0 : kv::k_bytes(fmt, k_kv_grow_step_tokens, model_);
-        const std::size_t v_step =
-            is_initial ? 0 : kv::v_bytes(fmt, k_kv_grow_step_tokens, model_);
-        const std::size_t a_step =
-            is_initial ? 0 : kv::aux_bytes(fmt, k_kv_grow_step_tokens, model_);
-        const std::size_t p_step =
-            is_initial ? 0
-                       : static_cast<std::size_t>(math::ceil_div(k_kv_grow_step_tokens, ratio)) *
-                             static_cast<std::size_t>(idx_hd);
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], kb, k_step, stream_.get());
-            grow_and_zero(state_->kv_v_heaps[fi], state_->kv_v[f], vb, v_step, stream_.get());
-            if (ab > 0) {
-                grow_and_zero(state_->kv_aux_heaps[fi], state_->kv_aux[f], ab, a_step,
-                              stream_.get());
-            }
-            grow_and_zero(state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], pb, p_step,
+    }
+    const KvLayoutBytes step =
+        is_initial ? KvLayoutBytes{} : kv_layout_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_);
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], b.k, step.k, stream_.get());
+        grow_and_zero(state_->kv_v_heaps[fi], state_->kv_v[f], b.v, step.v, stream_.get());
+        if (b.aux > 0) {
+            grow_and_zero(state_->kv_aux_heaps[fi], state_->kv_aux[f], b.aux, step.aux,
                           stream_.get());
         }
-        state_->mapped_ctx = clamped;
-        if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
-            std::fprintf(stderr,
-                         "seppia[qwen4]: kv-grow %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
-                         prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
-                         model_.experts);
-        }
-        return;
+        grow_and_zero(state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], b.pool, step.pool,
+                      stream_.get());
     }
+    state_->mapped_ctx = target_tokens;
+    if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
+        std::fprintf(stderr,
+                     "seppia[qwen4]: kv-grow %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
+                     prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
+                     model_.experts);
+    }
+}
 
+void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
+    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_);
     const int prev_ctx = state_->mapped_ctx;
     cuda::sync_setup(stream_.get());
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        state_->kv_k_heaps[fi].shrink(kb);
-        state_->kv_v_heaps[fi].shrink(vb);
-        if (ab > 0) state_->kv_aux_heaps[fi].shrink(ab);
-        state_->qsa_pool_heaps[fi].shrink(pb);
+        state_->kv_k_heaps[fi].shrink(b.k);
+        state_->kv_v_heaps[fi].shrink(b.v);
+        if (b.aux > 0) state_->kv_aux_heaps[fi].shrink(b.aux);
+        state_->qsa_pool_heaps[fi].shrink(b.pool);
     }
-    state_->mapped_ctx = clamped;
+    state_->mapped_ctx = target_tokens;
 
-    if (weights_->moe_cache_slot_bytes > 0 &&
-        weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const std::size_t avail =
-            free_bytes > k_kv_grow_headroom_bytes ? free_bytes - k_kv_grow_headroom_bytes : 0;
-        int next_slots = weights_->moe_cache_max_slots;
-        while (next_slots > weights_->moe_cache_live_slots) {
-            std::size_t regrow_bytes = 0;
-            for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
-                regrow_bytes += heap_grow_delta(
-                    mp.heap, static_cast<std::size_t>(next_slots) * mp.stride_bytes);
-            }
-            if (regrow_bytes <= avail) break;
-            --next_slots;
+    if (weights_->moe_cache_slot_bytes == 0 ||
+        weights_->moe_cache_live_slots >= weights_->moe_cache_max_slots) {
+        return;
+    }
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const std::size_t avail =
+        free_bytes > k_kv_grow_headroom_bytes ? free_bytes - k_kv_grow_headroom_bytes : 0;
+    int next_slots = weights_->moe_cache_max_slots;
+    while (next_slots > weights_->moe_cache_live_slots) {
+        std::size_t regrow_bytes = 0;
+        for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
+            regrow_bytes +=
+                heap_grow_delta(mp.heap, static_cast<std::size_t>(next_slots) * mp.stride_bytes);
         }
-        if (next_slots > weights_->moe_cache_live_slots) {
-            const int prev_slots = weights_->moe_cache_live_slots;
-            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
-                graphs_.clear();
-            }
-            std::fprintf(stderr,
-                         "seppia[qwen4]: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
-                         prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
-                         model_.experts);
-        }
+        if (regrow_bytes <= avail) break;
+        --next_slots;
+    }
+    if (next_slots > weights_->moe_cache_live_slots) {
+        const int prev_slots = weights_->moe_cache_live_slots;
+        if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
+        std::fprintf(stderr,
+                     "seppia[qwen4]: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
+                     prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
+                     model_.experts);
     }
 }
 
@@ -883,19 +883,14 @@ std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
         out.push_back(ConstDeviceSpan{state_->checkpoint_arena.data(), state_->ckpt_bytes, 0, 1});
     }
     const kv::Format fmt = state_->kv_fmt;
-    const std::size_t kb = kv::k_bytes(fmt, tokens, model_);
-    const std::size_t vb = kv::v_bytes(fmt, tokens, model_);
-    const std::size_t ab = kv::aux_bytes(fmt, tokens, model_);
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t pb =
-        static_cast<std::size_t>(math::ceil_div(tokens, ratio)) * static_cast<std::size_t>(idx_hd);
+    const KvLayoutBytes b = kv_layout_bytes(fmt, tokens, model_);
 
     for (int f = 0; f < state_->num_full; ++f) {
-        out.push_back(ConstDeviceSpan{state_->kv_k[f], kb, 0, 1});
-        out.push_back(ConstDeviceSpan{state_->kv_v[f], vb, 0, 1});
-        if (ab > 0 && state_->kv_aux[f]) out.push_back(ConstDeviceSpan{state_->kv_aux[f], ab, 0, 1});
+        out.push_back(ConstDeviceSpan{state_->kv_k[f], b.k, 0, 1});
+        out.push_back(ConstDeviceSpan{state_->kv_v[f], b.v, 0, 1});
+        if (b.aux > 0 && state_->kv_aux[f]) {
+            out.push_back(ConstDeviceSpan{state_->kv_aux[f], b.aux, 0, 1});
+        }
         if (kv::is_sealed(fmt)) {
             const std::size_t sb = kv::seal_sink_visit_bytes(model_);
             const std::size_t wb = kv::seal_win_visit_bytes(model_);
@@ -904,7 +899,7 @@ std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
             out.push_back(ConstDeviceSpan{state_->kv_k_win[f], wb, 0, 1});
             out.push_back(ConstDeviceSpan{state_->kv_v_win[f], wb, 0, 1});
         }
-        out.push_back(ConstDeviceSpan{state_->qsa_k_pool[f], pb, 0, 1});
+        out.push_back(ConstDeviceSpan{state_->qsa_k_pool[f], b.pool, 0, 1});
     }
     return out;
 }

@@ -163,9 +163,37 @@ __device__ __forceinline__ uint32_t q6k_hi2_bits(uint32_t qh, int q_idx) {
     return ((q_idx <= 2) ? (qh << (4 - 2 * q_idx)) : (qh >> 2)) & 0x30303030u;
 }
 
+constexpr bool is_kquant_fast_format(weights::ExpertFormat fmt) noexcept {
+    return fmt == weights::ExpertFormat::iq4_xs || fmt == weights::ExpertFormat::q4_k ||
+           fmt == weights::ExpertFormat::q5_k || fmt == weights::ExpertFormat::q6_k;
+}
+
 template <weights::ExpertFormat k_fmt>
 inline constexpr bool k_q8_needs_sum =
     (k_fmt == weights::ExpertFormat::q4_k || k_fmt == weights::ExpertFormat::q5_k);
+
+__device__ __forceinline__ void decode_kquant_dm_scales(uint4 hdr, int g, float& d0, float& d1,
+                                                        float& mn0, float& mn1) {
+    const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
+    uint32_t sc0 = 0u, sc1 = 0u, m0 = 0u, m1 = 0u;
+    if (g < 2) {
+        const int sh = 16 * g;
+        sc0 = (hdr.y >> sh) & 63u;
+        sc1 = (hdr.y >> (sh + 8)) & 63u;
+        m0 = (hdr.z >> sh) & 63u;
+        m1 = (hdr.z >> (sh + 8)) & 63u;
+    } else {
+        const int sh = 16 * (g - 2);
+        sc0 = ((hdr.w >> sh) & 0x0Fu) | (((hdr.y >> (sh + 6)) & 3u) << 4);
+        sc1 = ((hdr.w >> (sh + 8)) & 0x0Fu) | (((hdr.y >> (sh + 14)) & 3u) << 4);
+        m0 = ((hdr.w >> (sh + 4)) & 0x0Fu) | (((hdr.z >> (sh + 6)) & 3u) << 4);
+        m1 = ((hdr.w >> (sh + 12)) & 0x0Fu) | (((hdr.z >> (sh + 14)) & 3u) << 4);
+    }
+    d0 = dm.x * static_cast<float>(sc0);
+    d1 = dm.x * static_cast<float>(sc1);
+    mn0 = dm.y * static_cast<float>(m0);
+    mn1 = dm.y * static_cast<float>(m1);
+}
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
     uint32_t r;
@@ -2403,25 +2431,7 @@ __device__ __forceinline__ Sb256Lane<k_fmt> load_sb256_lane(const uint8_t* row_p
         hdr.y = __shfl_sync(0xFFFFFFFFu, hdr.y, sb_base_lane);
         hdr.z = __shfl_sync(0xFFFFFFFFu, hdr.z, sb_base_lane);
         hdr.w = __shfl_sync(0xFFFFFFFFu, hdr.w, sb_base_lane);
-        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
-        uint32_t sc0 = 0u, sc1 = 0u, m0 = 0u, m1 = 0u;
-        if (g < 2) {
-            const int sh = 16 * g;
-            sc0 = (hdr.y >> sh) & 63u;
-            sc1 = (hdr.y >> (sh + 8)) & 63u;
-            m0 = (hdr.z >> sh) & 63u;
-            m1 = (hdr.z >> (sh + 8)) & 63u;
-        } else {
-            const int sh = 16 * (g - 2);
-            sc0 = ((hdr.w >> sh) & 0x0Fu) | (((hdr.y >> (sh + 6)) & 3u) << 4);
-            sc1 = ((hdr.w >> (sh + 8)) & 0x0Fu) | (((hdr.y >> (sh + 14)) & 3u) << 4);
-            m0 = ((hdr.w >> (sh + 4)) & 0x0Fu) | (((hdr.z >> (sh + 6)) & 3u) << 4);
-            m1 = ((hdr.w >> (sh + 12)) & 0x0Fu) | (((hdr.z >> (sh + 14)) & 3u) << 4);
-        }
-        out.d0 = dm.x * static_cast<float>(sc0);
-        out.d1 = dm.x * static_cast<float>(sc1);
-        out.mn0 = dm.y * static_cast<float>(m0);
-        out.mn1 = dm.y * static_cast<float>(m1);
+        decode_kquant_dm_scales(hdr, g, out.d0, out.d1, out.mn0, out.mn1);
         out.ql0 = l2::ld_stream_256b<E>(blk + 16 + 32 * g, pol);
         out.ql1 = l2::ld_stream_256b<E>(blk + 32 + 32 * g, pol);
     } else if constexpr (k_fmt == weights::ExpertFormat::q5_k) {
@@ -2440,25 +2450,7 @@ __device__ __forceinline__ Sb256Lane<k_fmt> load_sb256_lane(const uint8_t* row_p
                                      __shfl_sync(0xFFFFFFFFu, aux.y, sb_base_lane + 2),
                                      __shfl_sync(0xFFFFFFFFu, aux.z, sb_base_lane + 2),
                                      __shfl_sync(0xFFFFFFFFu, aux.w, sb_base_lane + 2));
-        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
-        uint32_t sc0 = 0u, sc1 = 0u, m0 = 0u, m1 = 0u;
-        if (g < 2) {
-            const int sh = 16 * g;
-            sc0 = (hdr.y >> sh) & 63u;
-            sc1 = (hdr.y >> (sh + 8)) & 63u;
-            m0 = (hdr.z >> sh) & 63u;
-            m1 = (hdr.z >> (sh + 8)) & 63u;
-        } else {
-            const int sh = 16 * (g - 2);
-            sc0 = ((hdr.w >> sh) & 0x0Fu) | (((hdr.y >> (sh + 6)) & 3u) << 4);
-            sc1 = ((hdr.w >> (sh + 8)) & 0x0Fu) | (((hdr.y >> (sh + 14)) & 3u) << 4);
-            m0 = ((hdr.w >> (sh + 4)) & 0x0Fu) | (((hdr.z >> (sh + 6)) & 3u) << 4);
-            m1 = ((hdr.w >> (sh + 12)) & 0x0Fu) | (((hdr.z >> (sh + 14)) & 3u) << 4);
-        }
-        out.d0 = dm.x * static_cast<float>(sc0);
-        out.d1 = dm.x * static_cast<float>(sc1);
-        out.mn0 = dm.y * static_cast<float>(m0);
-        out.mn1 = dm.y * static_cast<float>(m1);
+        decode_kquant_dm_scales(hdr, g, out.d0, out.d1, out.mn0, out.mn1);
         const uint4 ql0 = l2::ld_stream_256b<E>(blk + 48 + 32 * g, pol);
         const uint4 ql1 = l2::ld_stream_256b<E>(blk + 64 + 32 * g, pol);
         const uint32_t qv[8] = {ql0.x, ql0.y, ql0.z, ql0.w, ql1.x, ql1.y, ql1.z, ql1.w};
@@ -3173,26 +3165,8 @@ __device__ __forceinline__ Sb256Dec8L<k_fmt> decode_sb256_8l(const Sb256Raw8L<k_
                                      __shfl_sync(hmask, raw.hdr.w, ql_src));
         const bool from_tail = (sb == 1 && l8 >= 6);
         dec.ql = from_tail ? q_b : q_a;
-        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
         const int g = l8 >> 1;
-        uint32_t sc0 = 0u, sc1 = 0u, m0 = 0u, m1 = 0u;
-        if (g < 2) {
-            const int sh = 16 * g;
-            sc0 = (hdr.y >> sh) & 63u;
-            sc1 = (hdr.y >> (sh + 8)) & 63u;
-            m0 = (hdr.z >> sh) & 63u;
-            m1 = (hdr.z >> (sh + 8)) & 63u;
-        } else {
-            const int sh = 16 * (g - 2);
-            sc0 = ((hdr.w >> sh) & 0x0Fu) | (((hdr.y >> (sh + 6)) & 3u) << 4);
-            sc1 = ((hdr.w >> (sh + 8)) & 0x0Fu) | (((hdr.y >> (sh + 14)) & 3u) << 4);
-            m0 = ((hdr.w >> (sh + 4)) & 0x0Fu) | (((hdr.z >> (sh + 6)) & 3u) << 4);
-            m1 = ((hdr.w >> (sh + 12)) & 0x0Fu) | (((hdr.z >> (sh + 14)) & 3u) << 4);
-        }
-        dec.d0 = dm.x * static_cast<float>(sc0);
-        dec.d1 = dm.x * static_cast<float>(sc1);
-        dec.mn0 = dm.y * static_cast<float>(m0);
-        dec.mn1 = dm.y * static_cast<float>(m1);
+        decode_kquant_dm_scales(hdr, g, dec.d0, dec.d1, dec.mn0, dec.mn1);
     } else if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
         uint2 hdr = raw.hdr;
         hdr.x = __shfl_sync(hmask, hdr.x, sb_base);
@@ -3226,26 +3200,8 @@ __device__ __forceinline__ Sb256Dec8L<k_fmt> decode_sb256_8l(const Sb256Raw8L<k_
                                 __shfl_sync(hmask, raw.hdr_qh.z, qh_src),
                                 __shfl_sync(hmask, raw.hdr_qh.w, qh_src)};
         const uint32_t ql[4] = {raw.ql.x, raw.ql.y, raw.ql.z, raw.ql.w};
-        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
         const int g = l8 >> 1;
-        uint32_t sc0 = 0u, sc1 = 0u, m0 = 0u, m1 = 0u;
-        if (g < 2) {
-            const int sh = 16 * g;
-            sc0 = (hdr.y >> sh) & 63u;
-            sc1 = (hdr.y >> (sh + 8)) & 63u;
-            m0 = (hdr.z >> sh) & 63u;
-            m1 = (hdr.z >> (sh + 8)) & 63u;
-        } else {
-            const int sh = 16 * (g - 2);
-            sc0 = ((hdr.w >> sh) & 0x0Fu) | (((hdr.y >> (sh + 6)) & 3u) << 4);
-            sc1 = ((hdr.w >> (sh + 8)) & 0x0Fu) | (((hdr.y >> (sh + 14)) & 3u) << 4);
-            m0 = ((hdr.w >> (sh + 4)) & 0x0Fu) | (((hdr.z >> (sh + 6)) & 3u) << 4);
-            m1 = ((hdr.w >> (sh + 12)) & 0x0Fu) | (((hdr.z >> (sh + 14)) & 3u) << 4);
-        }
-        dec.d0 = dm.x * static_cast<float>(sc0);
-        dec.d1 = dm.x * static_cast<float>(sc1);
-        dec.mn0 = dm.y * static_cast<float>(m0);
-        dec.mn1 = dm.y * static_cast<float>(m1);
+        decode_kquant_dm_scales(hdr, g, dec.d0, dec.d1, dec.mn0, dec.mn1);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             dec.w0[j] = static_cast<int32_t>((ql[j] & 0x0F0F0F0Fu) | q5k_hi_bit(qh[j], 2 * g));

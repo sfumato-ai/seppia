@@ -8,6 +8,7 @@
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/weight_tile.cuh"
+#include "kernels/head/head_device.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -38,34 +39,6 @@ __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
-    }
-    return v;
-}
-
-__device__ __forceinline__ void warp_sort_desc_32(float& val, int32_t& id, int lane) {
-#pragma unroll
-    for (int size = 2; size <= 32; size <<= 1) {
-        const bool dir = (lane & size) == 0;
-#pragma unroll
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, stride);
-            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, id, stride);
-            const bool upper = (lane & stride) != 0;
-            const bool o_better = (ov > val) || (ov == val && oid < id);
-            const bool want_other = (upper == dir) ? !o_better : o_better;
-            if (want_other && (ov != val || oid != id)) {
-                val = ov;
-                id = oid;
-            }
-        }
-    }
-}
-
-__device__ __forceinline__ float warp_inclusive_sum(float v, int lane) {
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const float other = __shfl_up_sync(0xFFFFFFFFu, v, off);
-        if (lane >= off) v += other;
     }
     return v;
 }
@@ -2041,43 +2014,9 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                 const int top_k_req = top_k_dev != nullptr ? __ldg(top_k_dev) : 0;
                 const float top_p = top_p_dev != nullptr ? __ldg(top_p_dev) : 1.0f;
                 const uint64_t seed = seed_dev != nullptr ? __ldg(seed_dev) : 0ULL;
-                float s_val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
-                int32_t s_cid =
+                const float s_val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
+                const int32_t s_cid =
                     (lane < top_k) ? cand_ids[c_base + static_cast<std::size_t>(lane)] : INT_MAX;
-                if (!(s_val == s_val)) s_val = -INFINITY;
-                warp_sort_desc_32(s_val, s_cid, lane);
-
-                const int k_keep = (top_k_req > 0 && top_k_req < top_k) ? top_k_req : top_k;
-                const float max_val = __shfl_sync(0xFFFFFFFFu, s_val, 0);
-                const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
-                const float w =
-                    (lane < k_keep && s_cid != INT_MAX && max_val > -INFINITY && s_val > -INFINITY)
-                        ? expf((s_val - max_val) * inv_t)
-                        : 0.0f;
-                const float z = warp_sum(w);
-                float p = (z > 0.0f && z == z) ? (w / z) : (lane == 0 ? 1.0f : 0.0f);
-
-                if (top_p > 0.0f && top_p < 1.0f) {
-                    const float cdf = warp_inclusive_sum(p, lane);
-                    const float prev_cdf = cdf - p;
-                    const bool keep = (lane == 0) || (lane < k_keep && prev_cdf < top_p);
-                    if (!keep) p = 0.0f;
-                    const float z2 = warp_sum(p);
-                    p = (z2 > 0.0f && z2 == z2) ? (p / z2) : (lane == 0 ? 1.0f : 0.0f);
-                }
-
-                if (lane < top_k) {
-                    const std::size_t out_off =
-                        static_cast<std::size_t>(slot) * static_cast<std::size_t>(k_max_top_k) +
-                        static_cast<std::size_t>(lane);
-                    sparse_ids_out[out_off] = (p > 0.0f && s_cid != INT_MAX) ? s_cid : -1;
-                    sparse_probs_out[out_off] = (s_cid != INT_MAX) ? p : 0.0f;
-                }
-                if (draft_confidences_out != nullptr && lane == 0) {
-                    draft_confidences_out[slot] =
-                        (conf_threshold > 0.0f) ? ((p > conf_threshold) ? 1.0f : 0.0f) : p;
-                }
-
                 float u = 0.0f;
                 if (lane == 0) {
                     uint64_t x = seed ^ (static_cast<uint64_t>(slot) * 0xD1B54A32D192ED03ULL);
@@ -2089,18 +2028,20 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                 }
                 u = __shfl_sync(0xFFFFFFFFu, u, 0);
 
-                const float scdf = warp_inclusive_sum(p, lane);
-                const uint32_t gt_mask =
-                    __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f) && (scdf > u));
-                const uint32_t nz_mask = __ballot_sync(0xFFFFFFFFu, (lane < k_keep) && (p > 0.0f));
-                const int chosen_lane = (gt_mask != 0u)
-                                            ? (__ffs(gt_mask) - 1)
-                                            : ((nz_mask != 0u) ? (31 - __clz(nz_mask)) : 0);
-                const int32_t chosen = __shfl_sync(0xFFFFFFFFu, s_cid, chosen_lane);
+                const std::size_t slot_off =
+                    static_cast<std::size_t>(slot) * static_cast<std::size_t>(k_max_top_k);
+                float top_p0 = 0.0f;
+                const int32_t chosen = seppia::kernels::head::detail::warp_sample_sparse_topk(
+                    s_val, s_cid, top_k, temperature, top_k_req, top_p, u, lane,
+                    sparse_ids_out + slot_off, sparse_probs_out + slot_off, &top_p0);
                 if (lane == 0) {
-                    const int32_t safe_chosen = (chosen != INT_MAX) ? chosen : 0;
-                    draft_tokens_out[slot] = safe_chosen;
-                    sm_pred_tok = safe_chosen;
+                    if (draft_confidences_out != nullptr) {
+                        draft_confidences_out[slot] =
+                            (conf_threshold > 0.0f) ? ((top_p0 > conf_threshold) ? 1.0f : 0.0f)
+                                                    : top_p0;
+                    }
+                    draft_tokens_out[slot] = chosen;
+                    sm_pred_tok = chosen;
                 }
             } else {
                 const float val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
