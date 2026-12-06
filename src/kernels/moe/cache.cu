@@ -14,7 +14,7 @@ namespace {
 constexpr int k_fill_threads = 256;
 constexpr int k_fill_unroll = 4;
 constexpr std::size_t k_chunk_vec = static_cast<std::size_t>(k_fill_threads) * k_fill_unroll;
-constexpr int k_fill_blocks_per_sm = 4;
+constexpr int k_fill_max_blocks = 16;
 constexpr int k_ctl_words = 4;
 constexpr std::size_t k_align_bytes = 256;
 constexpr uint64_t k_pinned_key = ~uint64_t{0};
@@ -145,6 +145,59 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
     const uint32_t clock = t.ctl[0] + 1u;
+
+    static_assert(1 + k_max_experts / 32 <= 33);
+    if (n <= 64 && n <= stride) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        if (tid == 0) sh.warp_base[0] = 0;
+        if (n > 32 && tid < k_max_experts / 32) sh.warp_base[1 + tid] = 0;
+        __syncthreads();
+        const bool in = tid < n;
+        const int e = in ? idx[tid] : 0;
+        const int slot = in ? t.expert_slot[e] : 0;
+        if (warp < 2) {
+            const bool wmiss = __any_sync(0xffffffffu, in && slot < 0);
+            if (lane == 0 && wmiss) sh.warp_base[0] = 1;
+        }
+        __syncthreads();
+        if (sh.warp_base[0] == 0) {
+            if (n <= 32) {
+                if (in) {
+                    out_idx[tid] = slot;
+                    t.slot_stamp[slot] = clock;
+                    const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
+                    const unsigned peers = __match_any_sync(active, e);
+                    const bool first = (peers & ((1u << tid) - 1u)) == 0u;
+                    const int unique_hits = __popc(__ballot_sync(active, first));
+                    if (tid == 0) {
+                        t.ctl[0] = clock;
+                        t.ctl[2] = 0u;
+                        t.stats->hits += static_cast<unsigned long long>(unique_hits);
+                    }
+                }
+                return;
+            }
+            if (in) {
+                out_idx[tid] = slot;
+                t.slot_stamp[slot] = clock;
+                atomicOr(reinterpret_cast<uint32_t*>(&sh.warp_base[1 + (e >> 5)]), 1u << (e & 31));
+            }
+            __syncthreads();
+            if (warp == 0) {
+                int cnt = __popc(static_cast<uint32_t>(sh.warp_base[1 + lane]));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+                if (lane == 0) {
+                    t.ctl[0] = clock;
+                    t.ctl[2] = 0u;
+                    t.stats->hits += static_cast<unsigned long long>(cnt);
+                }
+            }
+            return;
+        }
+    }
+
     const int live = static_cast<int>(t.ctl[3]);
     if (tid < t.experts) sh.state[tid] = 0;
     if (tid < live) {
@@ -462,13 +515,14 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
         experts, miss_tiles, miss_n, miss_experts, miss_exp_n, start, cap, out_tiles, out_n,
         batch_count);
     CUDA_CHECK(cudaGetLastError());
-    const unsigned grid = static_cast<unsigned>((sms > 0 ? sms : 1) * k_fill_blocks_per_sm);
+    const unsigned grid = static_cast<unsigned>((sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
     stage_fill_kernel<<<grid, k_fill_threads, 0, stream>>>(stage, miss_experts, start, batch_count);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void fill(const Table& t, int sms, Stream stream) {
-    const unsigned grid = static_cast<unsigned>((sms > 0 ? sms : 1) * k_fill_blocks_per_sm);
+    const unsigned grid = static_cast<unsigned>(
+        (sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
     fill_kernel<<<grid, k_fill_threads, 0, stream>>>(t);
     CUDA_CHECK(cudaGetLastError());
 }

@@ -837,8 +837,11 @@ void test_gqa_short_ctx_decode(const GpuContext& gpu, kv::Format fmt, int total_
     attn::gqa_decode(dec, gpu.stream.get());
     gpu.sync();
 
+    auto k_ref = k_all;
+    auto v_ref = v_all;
+    quantize_fp8_ref(fmt, k_ref, v_ref);
     const auto ref =
-        cpu_gqa_ref(q_dec, k_all, v_all, nullptr, k_d, k_hq * k_d, m_decode, dec_pos0, k_hq, k_hkv,
+        cpu_gqa_ref(q_dec, k_ref, v_ref, nullptr, k_d, k_hq * k_d, m_decode, dec_pos0, k_hq, k_hkv,
                     k_d, nullptr);
     const auto got = bf16_download(d_out);
     const double rel = rel_l2(got, ref);
@@ -1399,6 +1402,12 @@ int main(int argc, char** argv) {
         {kv::Format::bf16, 128, 8, true, 406},
         {kv::Format::bf16, 16, 1, false, 407},
         {kv::Format::bf16, 17, 2, true, 408},
+        {kv::Format::fp8, 46, 1, true, 409},
+        {kv::Format::fp8, 256, 1, true, 410},
+        {kv::Format::fp8, 257, 1, true, 411},
+        {kv::Format::fp8, 46, 8, true, 412},
+        {kv::Format::fp8, 256, 8, true, 413},
+        {kv::Format::fp8, 257, 8, true, 414},
     };
     for (const auto& c : k_short_cases) {
         test_gqa_short_ctx_decode(gpu, c.fmt, c.ctx, c.m, c.pos_dev, c.seed);

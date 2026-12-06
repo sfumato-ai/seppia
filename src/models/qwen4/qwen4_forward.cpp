@@ -1000,7 +1000,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         pk.k_win = state_->kv_k_win[full_idx];
         pk.v_win = state_->kv_v_win[full_idx];
         pk.shape = shape;
-        kernels::attn::gqa_pack_kv(pk, c.stream);
 
         kernels::attn::QsaIndexAppend app{};
         app.k_raw = k_idx.data;
@@ -1015,7 +1014,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         app.pos_dev = pos_dev;
         app.k_raw_tail = state_->qsa_k_tail[full_idx];
         app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
-        kernels::attn::qsa_index_append(app, c.stream);
+        kernels::attn::gqa_pack_and_index_append(pk, app, c.stream);
     }
 
     auto attn_out = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
@@ -1199,14 +1198,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         moe_acc = c.alloc<float>(tokens, hidden);
     }
-    const cudaStream_t main_stream = c.stream;
-    const bool fork_shared = !is_prefill && !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
-    if (fork_shared) {
-        state_->fork_event.record(main_stream);
-        state_->fork_event.wait(state_->aux_stream.get());
-        c.stream = state_->aux_stream.get();
-    }
-    {
+    auto run_shared = [&]() {
         auto sh_sc = c.scope();
         const bool q8_x =
             x_q8_ready ||
@@ -1249,13 +1241,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         run_linear_bf16_prepared(c, lw.moe.shared_down, gate_buf, shared_out, gate_q8_ready, nullptr,
                                  gate_q8_slot);
-    }
-    if (fork_shared) {
-        state_->join_event.record(state_->aux_stream.get());
-        c.stream = main_stream;
-    }
+    };
 
     if (!is_prefill) {
+        const cudaStream_t main_stream = c.stream;
+        const bool fork_shared = !c.is_measuring() && state_->aux_stream && cfg_.facts.sms >= 100;
         if (!c.is_measuring()) {
             kernels::dense::Router rcall{};
             rcall.x_bf16 = x.data;
@@ -1274,6 +1264,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
             }
+            if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
             if (cache.active()) {
                 kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
@@ -1292,7 +1283,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
                                cfg_.profile.precision.paths, c.stream, shape);
-            if (fork_shared) state_->join_event.wait(main_stream);
+        }
+        if (fork_shared) {
+            state_->fork_event.wait(state_->aux_stream.get());
+            c.stream = state_->aux_stream.get();
+        }
+        run_shared();
+        if (fork_shared) {
+            state_->join_event.record(state_->aux_stream.get());
+            c.stream = main_stream;
+            state_->join_event.wait(main_stream);
+        }
+        if (!c.is_measuring()) {
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
@@ -1304,6 +1306,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         return;
     }
+
+    run_shared();
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
