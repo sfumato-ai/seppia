@@ -246,7 +246,42 @@ Apples-to-apples on RTX 4090 (`ctx=16,384`, `kv=int8`, `--embed-host`, `bench-v3
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_XL*" --local-dir ./Qwen4-35B-A3B/UD-Q4_K_XL
 
 # Serve 262K context + DFlash2 + Vision on one 24 GiB GPU (235/256 cached slots/layer, 14 s ready)
-./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2   --vision ./Qwen4-35B-A3B/mmproj-BF16.gguf   --quant kv=seal2,vision=int8 --embed-host --ctx 262144 --port 8003
+./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-Q4_K_XL/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
+  --vision ./Qwen4-35B-A3B/mmproj-BF16.gguf \
+  --quant kv=seal2,vision=int8 --embed-host --ctx 262144 --port 8003
+```
+
+#### Structured Outputs (`response_format`: `json_object` & `json_schema`)
+
+`seppia serve` enforces OpenAI `response_format` (`json_object` and `json_schema`, including `enum`, `minItems`, `maxItems`, `additionalProperties`, `$ref`, `anyOf`, and `pattern`) **by default** via vendored [XGrammar](https://github.com/mlc-ai/xgrammar) and a zero-spill GPU logit bitmask kernel. Reasoning inside `<think>...</think>` stays unconstrained, grammar enforcement activates right after `</think>` (or immediately when thinking is disabled), and `DFlash2` / `Hybrid DSpark` speculative verification stays active (`553.9 tok/s` constrained vs `565.5 tok/s` unconstrained on RTX 4090). Pass `--structured-outputs off` (or `--no-structured-outputs`) to disable enforcement and fail loudly with HTTP `400`.
+
+```bash
+curl -s http://127.0.0.1:8003/v1/chat/completions   -H "Content-Type: application/json"   -d '{
+    "model": "qwen4-35b-a3b",
+    "temperature": 0.7,
+    "messages": [{"role": "user", "content": "Classify this scene: astronaut on the moon."}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "facets",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["occasion"],
+          "properties": {
+            "occasion": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "items": {"type": "string", "enum": ["party", "festival", "wedding", "birthday"]}
+            }
+          }
+        }
+      }
+    }
+  }'
 ```
 
 #### Agent CLI: `warmup`, `suffix-build`, and `doctor`
@@ -365,6 +400,6 @@ Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [Seal
 | HumanEval | [arXiv:2107.03374](https://arxiv.org/abs/2107.03374) | Code generation prompts in the `code` suite |
 | MATH & MATH-500 | [arXiv:2103.03874](https://arxiv.org/abs/2103.03874) · [HuggingFaceH4/MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) | Math reasoning benchmark suite |
 | MT-Bench | [arXiv:2306.05685](https://arxiv.org/abs/2306.05685) | Multi-turn chat prompts in the `mt_bench` suite |
-| Vendored C/C++ | [stb_image](https://github.com/nothings/stb) · [cpp-httplib](https://github.com/yhirose/cpp-httplib) · [nlohmann/json](https://github.com/nlohmann/json) · [spdlog](https://github.com/gabime/spdlog) · [utf8proc](https://github.com/JuliaStrings/utf8proc) · [libwebp](https://github.com/webmproject/libwebp) | Zero-external-dependency HTTP, JSON, logging, UTF-8, and image decoding |
+| Vendored C/C++ | [stb_image](https://github.com/nothings/stb) · [cpp-httplib](https://github.com/yhirose/cpp-httplib) · [nlohmann/json](https://github.com/nlohmann/json) · [spdlog](https://github.com/gabime/spdlog) · [utf8proc](https://github.com/JuliaStrings/utf8proc) · [libwebp](https://github.com/webmproject/libwebp) · [XGrammar](https://github.com/mlc-ai/xgrammar) | Zero-external-dependency HTTP, JSON, logging, UTF-8, image decoding, and structured outputs |
 
 Built by Sfumato AI at [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia).

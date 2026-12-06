@@ -116,7 +116,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `moe/{moe.h,cache.h,moe_device.cuh,up.cu,down.cu,route.cu,wgemm.cu,cache.cu}` (+ optional `{up,down}_120a.cu`) | `seppia_kernels_moe` | `seppia::kernels::moe` | Seam 5: decode `up`/`down`, prefill `route`, grouped `wgemm` (NVFP4/MXFP8/K-quants/IQ4_XS), and on-device GPU per-expert LRU slot cache (`cache.cu`) |
 | `gdn/{gdn.h,gdn_device.cuh,conv1d.cu,norm_gated.cu,prefill.cu,recurrent.cu}` | `seppia_kernels_gdn` | `seppia::kernels::gdn` | Gated DeltaNet recurrent/prefill, causal conv1d, and sigmoid-gated RMSNorm for Qwen4 |
 | `control/{control.h,ops.cu}` | `seppia_kernels_control` | `seppia::kernels::control` | Pipelined width-1 chain advance/undo, verify rollback, CUDA conditional switch ops |
-| `head/{head.h,pruned_unembed.h,select.cu,radix.cu,pruned_unembed.cu}` | `seppia_kernels_head` | `seppia::kernels::head` | Vectorized `argmax`, exact Tensor Core pruned unembed, top-k/top-p radix sampling, Gumbel-max |
+| `head/{head.h,pruned_unembed.h,select.cu,radix.cu,bitmask.cu,pruned_unembed.cu}` | `seppia_kernels_head` | `seppia::kernels::head` | Vectorized `argmax`, exact Tensor Core pruned unembed, GPU grammar bitmask, top-k/top-p radix sampling, Gumbel-max |
 | `norm/{norm.h,norm.cu}` | `seppia_kernels_norm` | `seppia::kernels::norm` | RMSNorm, LayerNorm, GELU, SiLU, SwiGLU, residual/bias ops |
 | `rope/{rope.h,rope.cu}` | `seppia_kernels_rope` | `seppia::kernels::rope` | Zero-spill NeoX + YaRN rotary embeddings with Cody-Waite `2*pi` reduction |
 
@@ -135,7 +135,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `src/image/{image.h,image.cpp,resize.cpp,stb_image_impl.cpp}` | `seppia_image` [CPU] | `seppia::image` | PNG/JPEG/GIF/BMP/WebP decode (ARM64-safe `libwebp` config), fast RGB `memcpy`, alpha checkerboard, flat box-filter resize, content-hash token IDs |
 | `src/engine/host/{options,scheduler,fake}.{h,cpp}` | `seppia_engine_host` [CPU] | `seppia` | Single `Options` parser (only non-CLI `getenv` site), FIFO `Scheduler` (`CancelToken` cancellation), `FakeEngine` |
 | `src/engine/cuda/{session.h,session.cpp,live.cpp,validate.h,validate.cpp}` | `seppia_engine_cuda` [CUDA `.cpp`] | `seppia` | 4-tier prefix reuse + `tier::Store` parking, `[seppia:perf]` emit, `open_engine()`, and `validate` logits driver |
-| `src/serve/{http,openai,chat,telemetry}.{h,cpp}`, `web/index.html` → `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions` (zero-copy `prompt_ids` move), `/health`, `/v1/models`, `GET /v1/stats`, `GET /v1/logs`, `GET /` seppia chat UI (generated via `${CMAKE_COMMAND} -P` and listed in `seppia_serve` `SOURCES` for Ninja safety) |
+| `src/serve/{http,openai,chat,telemetry}.{h,cpp}`, `web/index.html` → `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` | `seppia_serve` [CPU] | `seppia::serve` | OpenAI `/v1/chat/completions` (zero-copy `prompt_ids` move, `response_format` structured outputs), `/health`, `/v1/models`, `GET /v1/stats`, `GET /v1/logs`, `GET /` seppia chat UI (generated via `${CMAKE_COMMAND} -P` and listed in `seppia_serve` `SOURCES` for Ninja safety) |
 | `src/cli/{args,banner,bench_suite,history,opencode,warm}.{h,cpp}`, `commands.h`, `{main,serve,bench,validate,doctor,warmup,suffix_build}.cpp` | `seppia` [CLI bin] | `seppia::cli`, `seppia::bench` | Unified `seppia` binary (`serve | bench | validate | doctor | warmup | suffix-build`), `llm-serving-bench v3.3` runner, `std::variant` `ArgParser`, ochre TTY banner |
 
 ---
@@ -143,8 +143,8 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 ## 4. Test Layout (`tests/<tier>/<target>_<name>.cpp`, Target-Scoped Linking)
 
 Tiny helper-only library `seppia_test_support` (assertion macros + timing, no `main()` — every test TU defines `int main()`) links per test. All GPU tests (`l0` & `l1`) set `RESOURCE_LOCK gpu` and `SKIP_RETURN_CODE 77` (skip cleanly on GPU-less hosts or when `SEPPIA_MODEL_PATH` is unset); `-fno-fast-math -ffp-contract=off` is scoped strictly to L0 oracle TUs.
-- **`tests/cpu/`** (`ctest -L cpu`, 28 CPU-only + 2 CUDA-host tests):
-  `design_headers`, `core_parse_math`, `core_os_memory`, `core_safetensors`, `core_gguf`, `core_layout_pack`, `weights_policy`, `gpu_profile`, `kv_math`, `kv_sealkv`, `tier_host`, `disk_tier`, `draft_suffix`, `edit_parser`, `model_name_map`, `model_nvfp4_reorder`, `qcache`, `models_registry`, `models_qwen4`, `models_dflash2`, `text_pyjson`, `text_tokenizer`, `text_stream`, `image_decode`, `engine_options`, `engine_scheduler`, `serve_stats_http`, `bench_suite` (plus CUDA-enabled `core_cuda_memory`, `nn_ctx`).
+- **`tests/cpu/`** (`ctest -L cpu`, 29 CPU-only + 2 CUDA-host tests):
+  `design_headers`, `core_parse_math`, `core_os_memory`, `core_safetensors`, `core_gguf`, `core_layout_pack`, `weights_policy`, `gpu_profile`, `kv_math`, `kv_sealkv`, `tier_host`, `disk_tier`, `draft_suffix`, `edit_parser`, `model_name_map`, `model_nvfp4_reorder`, `qcache`, `models_registry`, `models_qwen4`, `models_dflash2`, `text_pyjson`, `text_tokenizer`, `text_stream`, `text_grammar`, `image_decode`, `engine_options`, `engine_scheduler`, `serve_stats_http`, `bench_suite` (plus CUDA-enabled `core_cuda_memory`, `nn_ctx`).
 - **`tests/l0/`** (`ctest -L l0`, 17 tests, GPU synthetic + FP64 oracles + bit-lock hashes):
   `nn_primitives`, `kernels_dense_gemv`, `kernels_moe_experts`, `kernels_moe_cache`, `kernels_attn_decode`, `kernels_attn_lb`, `kernels_attn_seal`, `kernels_attn_prefill`, `kernels_gqa_qsa`, `kernels_gdn`, `kernels_head_sample`, `kernels_pruned_unembed`, `dflash2_kernels`, `kernels_draft_block`, `kernels_vision_vit`, `kernels_qwen4_vision`, `kernels_bitlock`.
 - **`tests/l1/`** (GPU + model weights):
@@ -173,3 +173,4 @@ seppia serve /path/to/Inkling-2-Mini \
 | `--kv-host-budget SIZE\|auto\|off` | All commands | Pinned host-RAM KV prefix parking budget (`auto` sizes safely from available RAM). |
 | `--kv-disk-dir DIR` / `--kv-disk-budget SIZE` | All commands | Optional NVMe disk spill tier behind host-RAM KV parking. |
 | `--min-park-tokens N` | All commands | Minimum prompt length eligible for KV parking (default: `256`). |
+| `--structured-outputs on\|off` / `--no-structured-outputs` | `serve` | Enforce OpenAI `response_format` (`json_object` / `json_schema`) via vendored XGrammar (default: `on`; `off` returns HTTP `400`). |
