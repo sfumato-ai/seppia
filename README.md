@@ -159,14 +159,15 @@ Warm boot takes `4.8 s` on RTX 3090 with median HumanEval TTFT at `42.7 ms`. At 
 
 #### Cold Prefill Across KV Cache Modes (`0%` prefix cache, LongBench-v2)
 
-Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8` deliver peak short-window prefill, while `seal2` extends the same 24 GiB GPU to 512K–1M tokens with Tensor-Core sparse attention and 128-SM parallel QSA top-K selection.
+Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8` deliver peak short-window prefill, while `seal2` extends the same 24 GiB GPU to 512K–1M tokens with Tensor-Core sparse attention and fused 2-kernel QSA top-K selection.
 
 | GPU | KV Cache | 4K (`2,043 tok`) | 8K (`6,155 tok`) | 16K (`13,507 tok`) | 224K (`242,510 tok`) | 512K (`516K–521K tok`) |
 |---|---|---:|---:|---:|---:|---:|
-| RTX 4090 | `fp8` (8-bit) | **18,891 tok/s** | 17,342 tok/s | 17,379 tok/s | — | — |
+| RTX 4090 | `fp8` (8-bit) | **18,891 tok/s** | 17,342 tok/s | 17,379 tok/s | **16,090 tok/s** (`549.7` dec, `202.8` plain) | — |
 | RTX 4090 | `bf16` (16-bit lossless) | 18,642 tok/s | **17,417 tok/s** | **17,448 tok/s** | — | — |
-| RTX 4090 | `seal2` (2-bit, `ctx=512K`) | 15,881 tok/s | 14,625 tok/s | 14,616 tok/s | **14,380 tok/s** (`349.4` dec) | **12,733 tok/s** (`394.6–476.7` dec, `21.7 GiB`, `B ok`) |
+| RTX 4090 | `seal2` (2-bit, `ctx=512K`) | 15,881 tok/s | 14,625 tok/s | 14,616 tok/s | **14,505 tok/s** (`359.2` dec) | **12,733 tok/s** (`394.6–476.7` dec, `21.7 GiB`, `B ok`) |
 | RTX 3090 | `bf16` (16-bit lossless) | **8,845 tok/s** | **7,667 tok/s** | **7,557 tok/s** | — | — |
+| RTX 3090 | `fp8` (8-bit, `ctx=256K`) | — | 7,440 tok/s | — | **6,546 tok/s** (`300.2` dec, `137.9` plain, `B ok`) | — |
 | RTX 3090 | `seal2` (2-bit, `ctx=512K`) | 6,748 tok/s | 6,219 tok/s | 6,188 tok/s | **5,954 tok/s** (`253.7` dec, `B ok`) | **5,304 tok/s** (`270.7–326.2` dec, `21.6 GiB`, `B ok`) |
 
 #### Single-GPU Engine Comparison (`Qwen4-35B-A3B UD-IQ4_XS`, Same `benchmark/bench.py`, `vision=off`)
