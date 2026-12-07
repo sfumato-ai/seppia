@@ -441,13 +441,13 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        throw std::runtime_error(path.string() + ": cannot open: " + std::system_category().message(errno));
+        throw std::runtime_error(path.string() + ": cannot open: " + std::generic_category().message(errno));
     }
     struct stat st {};
     if (::fstat(fd, &st) != 0) {
         const int err = errno;
         ::close(fd);
-        throw std::runtime_error(path.string() + ": cannot stat: " + std::system_category().message(err));
+        throw std::runtime_error(path.string() + ": cannot stat: " + std::generic_category().message(err));
     }
     if (!S_ISREG(st.st_mode)) {
         ::close(fd);
@@ -463,7 +463,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     ::close(fd);
     if (view == MAP_FAILED) {
         size_ = 0;
-        throw std::runtime_error(path.string() + ": mmap failed: " + std::system_category().message(err));
+        throw std::runtime_error(path.string() + ": mmap failed: " + std::generic_category().message(err));
     }
     data_ = static_cast<const std::byte*>(view);
 #endif
@@ -930,7 +930,7 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
             return;
         }
         throw std::runtime_error(path_.string() + ": pread O_DIRECT failed: " +
-                                 std::system_category().message(errno));
+                                 std::generic_category().message(errno));
     }
 #endif
 }
@@ -1004,7 +1004,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
                 if (got < 0) {
                     if (errno == EINTR) continue;
                     throw std::runtime_error(path_.string() + ": pread cached failed: " +
-                                             std::system_category().message(errno));
+                                             std::generic_category().message(errno));
                 }
                 if (got == 0) {
                     throw std::runtime_error(path_.string() + ": unexpected EOF in read_cached");
@@ -1054,7 +1054,7 @@ FileHandle open_readonly(const fs::path& path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         throw std::runtime_error("os::open_readonly: cannot open " + path.string() + ": " +
-                                 std::system_category().message(errno));
+                                 std::generic_category().message(errno));
     }
     return static_cast<FileHandle>(fd);
 #endif
@@ -1088,7 +1088,7 @@ void pread_all(FileHandle handle, uint64_t offset_bytes, std::size_t size_bytes,
         if (got < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error(std::string("os::pread_all: pread failed: ") +
-                                     std::system_category().message(errno));
+                                     std::generic_category().message(errno));
         }
         if (got == 0) throw std::runtime_error("os::pread_all: unexpected EOF");
         dst += got;

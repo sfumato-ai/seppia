@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <mutex>
 
 namespace seppia::kernels {
@@ -21,16 +20,15 @@ namespace detail {
 inline constexpr std::size_t k_attr_cache_slots = 1024;
 inline constexpr int k_carveout_default = -1;
 inline constexpr int k_carveout_unset = k_carveout_default - 1;
-inline constexpr uint32_t k_cluster_bit = uint32_t{1} << 30;
+inline constexpr uint32_t k_cluster_bit = uint32_t{1} << 31;
 inline constexpr uint32_t k_carveout_mask = k_cluster_bit - 1u;
 
 static_assert(std::atomic<const void*>::is_always_lock_free);
-static_assert(std::atomic<int>::is_always_lock_free);
 static_assert(std::atomic<uint32_t>::is_always_lock_free);
 
 struct KernelAttrSlot {
     std::atomic<const void*> fn{nullptr};
-    std::atomic<int> smem{0};
+    std::atomic<uint32_t> smem{0};
     std::atomic<uint32_t> state{0};
 };
 
@@ -50,21 +48,23 @@ class KernelAttrCache {
     void configure(int dev, const void* kernel, int smem_bytes, int carveout,
                    bool non_portable_cluster, SetAttrFn&& set_attr) {
         if (kernel == nullptr) return;
-        const int want_smem =
-            (smem_bytes >= 0 && smem_bytes < std::numeric_limits<int>::max()) ? smem_bytes + 1 : 0;
+        const uint32_t want_smem =
+            smem_bytes >= 0 ? static_cast<uint32_t>(smem_bytes) + 1u : 0u;
+        const bool set_carveout = (carveout != k_carveout_unset);
         const uint32_t want_carveout =
-            (carveout >= k_carveout_default &&
+            (set_carveout && carveout >= k_carveout_default &&
              static_cast<uint64_t>(static_cast<int64_t>(carveout) + 2) <= k_carveout_mask)
                 ? static_cast<uint32_t>(carveout + 2)
                 : 0u;
-        if (want_smem == 0 && want_carveout == 0u && !non_portable_cluster) return;
+        if (want_smem == 0u && !set_carveout && !non_portable_cluster) return;
 
         if (KernelAttrSlot* slot = find_slot(dev, kernel, false); slot != nullptr) {
             const bool smem_ok =
-                want_smem == 0 || slot->smem.load(std::memory_order_acquire) >= want_smem;
+                want_smem == 0u || slot->smem.load(std::memory_order_acquire) >= want_smem;
             const uint32_t cur_state = slot->state.load(std::memory_order_acquire);
             const bool carveout_ok =
-                want_carveout == 0u || (cur_state & k_carveout_mask) == want_carveout;
+                !set_carveout ||
+                (want_carveout != 0u && (cur_state & k_carveout_mask) == want_carveout);
             const bool cluster_ok = !non_portable_cluster || (cur_state & k_cluster_bit) != 0u;
             if (smem_ok && carveout_ok && cluster_ok) return;
         }
@@ -72,12 +72,13 @@ class KernelAttrCache {
         std::lock_guard<std::mutex> lock(mu_);
         KernelAttrSlot* slot = find_slot(dev, kernel, true);
         const bool need_smem =
-            want_smem != 0 &&
+            want_smem != 0u &&
             (slot == nullptr || slot->smem.load(std::memory_order_relaxed) < want_smem);
         uint32_t cur_state = slot != nullptr ? slot->state.load(std::memory_order_relaxed) : 0u;
         const bool need_carveout =
-            want_carveout != 0u &&
-            (slot == nullptr || (cur_state & k_carveout_mask) != want_carveout);
+            set_carveout &&
+            (want_carveout == 0u || slot == nullptr ||
+             (cur_state & k_carveout_mask) != want_carveout);
         const bool need_cluster =
             non_portable_cluster && (slot == nullptr || (cur_state & k_cluster_bit) == 0u);
 
@@ -87,13 +88,17 @@ class KernelAttrCache {
         }
         if (need_carveout) {
             set_attr(dev, kernel, KernelAttrKind::preferred_carveout, carveout);
-            cur_state = (cur_state & ~k_carveout_mask) | want_carveout;
-            if (slot != nullptr) slot->state.store(cur_state, std::memory_order_release);
+            if (slot != nullptr && want_carveout != 0u) {
+                cur_state = (cur_state & ~k_carveout_mask) | want_carveout;
+                slot->state.store(cur_state, std::memory_order_release);
+            }
         }
         if (need_cluster) {
             set_attr(dev, kernel, KernelAttrKind::non_portable_cluster, 1);
-            cur_state |= k_cluster_bit;
-            if (slot != nullptr) slot->state.store(cur_state, std::memory_order_release);
+            if (slot != nullptr) {
+                cur_state |= k_cluster_bit;
+                slot->state.store(cur_state, std::memory_order_release);
+            }
         }
     }
 

@@ -52,8 +52,8 @@ void warm_ctype_cache() {
     std::call_once(once, [] {
         const auto warm = [](const std::locale& loc) {
             const auto& ct = std::use_facet<std::ctype<char>>(loc);
-            for (int c = 1; c < 256; ++c) {
-                (void)ct.narrow(static_cast<char>(c), 0);
+            for (int c = 0; c < 256; ++c) {
+                (void)ct.narrow(static_cast<char>(c), '\0');
                 (void)ct.widen(static_cast<char>(c));
             }
         };

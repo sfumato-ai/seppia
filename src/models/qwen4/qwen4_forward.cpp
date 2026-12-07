@@ -374,14 +374,10 @@ bool Qwen4Runtime::next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fus
 
 void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const int32_t> ids) {
     if (tbl == nullptr || ids.empty()) return;
-    std::exception_ptr pending_err;
     {
         std::lock_guard<std::mutex> lock(mu);
-        if (err) pending_err = std::exchange(err, nullptr);
-        if (pending_err || stop) {
-            if (pending_err) std::rethrow_exception(pending_err);
-            return;
-        }
+        if (err) std::rethrow_exception(std::exchange(err, nullptr));
+        if (stop) return;
         if (!thread.joinable()) {
             thread = std::thread([this] {
                 std::vector<int32_t> local_rows;

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -67,6 +68,8 @@ inline void dispatch_m(int m, const char* msg, Fn&& fn) {
 
 inline void set_dynamic_smem_once(const void* kernel, std::size_t smem_bytes,
                                   bool max_carveout = false) {
+    SEPPIA_CHECK(smem_bytes <= static_cast<std::size_t>((std::numeric_limits<int>::max)()),
+                 "set_dynamic_smem_once: smem_bytes exceeds int range");
     detail::configure_kernel_attrs(
         kernel, static_cast<int>(smem_bytes),
         max_carveout ? static_cast<int>(cudaSharedmemCarveoutMaxShared) : detail::k_carveout_unset);
