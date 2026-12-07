@@ -12,7 +12,8 @@ Additional Use Grant:
          purposes;
      (b) an accredited academic or non-profit research institution using the
          Licensed Work strictly for non-commercial research or education; or
-     (c) a legal entity whose Total Finances are strictly less than
+     (c) an individual (acting as a sole proprietor or commercial operator)
+         or a legal entity whose Total Finances are strictly less than
          USD $1,000,000 (or equivalent in another currency).
 
      "Total Finances" means the highest of: (i) trailing twelve-month (TTM)
@@ -23,17 +24,17 @@ Additional Use Grant:
      controlling, controlled by, or under common control with You, where
      control means more than 50% ownership or voting power).
 
-  2. No Bypass / No Competing Hosted Inference Service:
-     (a) You may not use the Licensed Work in production on behalf of, or to
-         provide white-label or managed hosting for, any third-party entity
-         whose Total Finances equal or exceed USD $1,000,000 unless that
-         entity holds a valid Commercial License from Licensor.
-     (b) You may not offer the Licensed Work primarily as a standalone,
-         general-purpose hosted model inference API or managed compute
-         service to third parties in direct competition with Licensor's
-         hosted services. Embedding the Licensed Work as an internal
-         component of Your own end-user application or product is permitted
-         under Section 1(c).
+  2. Exclusions from Production Grant: The production use grant in Section 1
+     does not include:
+     (a) using the Licensed Work in production on behalf of, or to provide
+         white-label or managed hosting for, any third-party entity whose
+         Total Finances equal or exceed USD $1,000,000 unless that entity
+         holds a valid Commercial License from Licensor; or
+     (b) offering the Licensed Work primarily as a standalone, general-purpose
+         hosted model inference API or managed compute service to third
+         parties in direct competition with Licensor's hosted services
+         (embedding the Licensed Work as an internal component of Your own
+         end-user application or product is permitted under Section 1(c)).
 
   3. Growth Grace Period: If Your Total Finances reach or exceed
      USD $1,000,000 during authorized production use under Section 1(c), You
