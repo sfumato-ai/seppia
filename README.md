@@ -174,7 +174,7 @@ Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8
 
 All engines below were measured locally with [`benchmark/bench.py`](benchmark/bench.py) (`Francesco/llm-serving-bench` `v3.3`, `temperature=0.0`, identical untimed warmup, `0%` prefix-cache reuse on cold prefill, **vision tower OFF** on every engine) on the exact same `UD-IQ4_XS` GGUF shards. Full raw numbers, hardware logs, and exact versions live in [`benchmark/metrics.json`](benchmark/metrics.json); regenerate all figures with `python3 scripts/plot_qwen4_competitors.py`.
 
-- **Exact versions tested:** `seppia v0.5.0`, [Strata](https://github.com/Niko1221/Strata) `0.2.27` (`build 0.1.74.4`), [llama.cpp](https://github.com/ggml-org/llama.cpp) `1.1.1-dev` (`build 12977`, `commit 1579b0254`, `server-cuda`), [vLLM](https://github.com/vllm-project/vllm) `0.34.0`, and [SGLang](https://github.com/sgl-project/sglang) `1.0.0`.
+- **Exact versions tested:** `seppia` (`main`), [Strata](https://github.com/Niko1221/Strata) `0.2.27` (RTX 3090) / `0.1.75.1` (RTX 4090), [llama.cpp](https://github.com/ggml-org/llama.cpp) `1.1.1-dev` (`build 12977`, `commit 1579b0254`, `server-cuda`), [vLLM](https://github.com/vllm-project/vllm) `0.34.0`, and [SGLang](https://github.com/sgl-project/sglang) `1.0.0`.
 - **KV cache parity:** `llama.cpp` (`q8_0`, `-fit on`), `Strata` (`int8`), and `seppia` (`kv=int8`) are matched at **8-bit KV, `262K` context**; `seppia` is also shown with `kv=seal2` (`512K`, scaling to `1,048,576` tokens on 24 GiB).
 - **`vLLM 0.34.0` & `SGLang 1.0.0` on 24 GiB `Qwen4-35B-A3B`:** `N/A` — `vLLM` rejects the 2-shard Qwen4 GGUF (`ValueError`) and both require ≥32 GB VRAM for Safetensors (no 0-GiB host-RAM PLE n-gram offload).
 
@@ -189,11 +189,11 @@ All engines below were measured locally with [`benchmark/bench.py`](benchmark/be
 | Engine (RTX 3090 24 GiB, `vision=off`) | Mode | KV / Max Ctx | All Short+Code | `code` (HE) | `math` | `4K` Prefill | `224K` Prefill / Dec |
 |---|---|---|---:|---:|---:|---:|---:|
 | **`llama.cpp`** | Plain (`-fit on`) | `q8_0` / `262K` | 101.8 | 88.2 | 114.7 | 2,525 | 2,716 / 36.4 |
-| **`seppia`** | Plain | `int8` / `262K` | **154.8** | **154.3** | **154.3** | **7,844** | **6,507 / 134.3** |
-| **`seppia`** | Native MTP | `int8` / `262K` | 210.2 | 248.1 | 237.2 | 7,135 | 6,417 / 165.9 |
+| **`seppia`** | Plain | `int8` / `262K` | **158.2** | **157.9** | **157.6** | **7,996** | **6,389 / 139.9** |
+| **`seppia`** | Native MTP | `int8` / `262K` | 240.3 | **395.3** | 243.8 | 7,716 | 5,977 / 146.5 |
 | **`Strata`** | Native MTP | `int8` / `262K` | 251.5 | 333.8 | 259.4 | 2,846 | 3,540 / 193.7 |
-| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **336.0** | **575.3** | **533.1** | **7,755** | **6,448 / 262.6** |
-| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **345.5** | **584.7** | **536.3** | 7,262 | 5,886 / **271.1** |
+| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **357.7** | **587.9** | **536.4** | 7,152 | 5,750 / 255.6 |
+| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **362.3** | **577.4** | **553.3** | **7,706** | **6,040 / 317.8** |
 | **`vLLM` / `SGLang`** | — | OOM on 24 GiB | N/A | N/A | N/A | N/A | N/A |
 
 *`Strata --mtp off` retained suffix/n-gram speculation (`199.0` all / `268.4` code, above RTX 3090's ~160 tok/s single-token HBM floor), so true no-drafter Plain is marked `N/A` for Strata.*

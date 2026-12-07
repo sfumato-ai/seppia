@@ -117,11 +117,11 @@ def plot_drafter_tiers_3090(runs3090: dict, out_path: Path, dpi: int) -> None:
     tiers = ["No Drafter\n(Plain)", "Native MTP\n(Built-in)", "DFlash2\n(External Drafter)"]
     engines = [
         (
-            "seppia v0.5.0 (kv=int8, 262K)",
+            "seppia (kv=int8, 262K)",
             ["seppia-int8-plain-3090", "seppia-int8-mtp-3090", "seppia-int8-dflash2-3090"],
         ),
         (
-            "seppia v0.5.0 (kv=seal2, 512K)",
+            "seppia (kv=seal2, 512K)",
             ["seppia-plain-3090", "seppia-mtp-3090", "seppia-dflash2-3090"],
         ),
         (
@@ -195,16 +195,16 @@ def main() -> None:
     r4090 = data["runs"]["rtx_4090"]
 
     dec_3090 = [
-        ("seppia-int8-dflash2-3090", "seppia v0.5.0 DFlash2 (kv=int8, 262K)"),
-        ("seppia-dflash2-3090", "seppia v0.5.0 DFlash2 (kv=seal2, 512K)"),
+        ("seppia-int8-dflash2-3090", "seppia DFlash2 (kv=int8, 262K)"),
+        ("seppia-dflash2-3090", "seppia DFlash2 (kv=seal2, 512K)"),
         ("strata-3090", "Strata 0.2.27 MTP (int8, 262K)"),
-        ("seppia-int8-mtp-3090", "seppia v0.5.0 MTP (kv=int8, 262K)"),
-        ("seppia-int8-plain-3090", "seppia v0.5.0 Plain (kv=int8, 262K)"),
+        ("seppia-int8-mtp-3090", "seppia MTP (kv=int8, 262K)"),
+        ("seppia-int8-plain-3090", "seppia Plain (kv=int8, 262K)"),
         ("llamacpp-3090", "llama.cpp b12977 Plain (q8_0, 262K)"),
     ]
     pre_3090 = [
-        ("seppia-int8-plain-3090", "seppia v0.5.0 (kv=int8, 262K)"),
-        ("seppia-dflash2-3090", "seppia v0.5.0 (kv=seal2, 512K)"),
+        ("seppia-int8-plain-3090", "seppia (kv=int8, 262K)"),
+        ("seppia-dflash2-3090", "seppia (kv=seal2, 512K)"),
         ("strata-3090", "Strata 0.2.27 (int8, 262K)"),
         ("llamacpp-3090", "llama.cpp b12977 (q8_0, 262K)"),
     ]
@@ -214,7 +214,7 @@ def main() -> None:
         [(k, l) for k, l in dec_3090 if k in r3090],
         [(k, l) for k, l in pre_3090 if k in r3090],
         "Harness: benchmark/bench.py (llm-serving-bench v3.3) · vision=off · temp=0.0 · identical warmup · "
-        "seppia v0.5.0 max ctx=1M (seal2), Strata 0.2.27 & llama.cpp b12977=262K (8-bit KV) · vLLM 0.34.0 & SGLang 1.0.0: N/A (OOM on 24 GiB)",
+        "seppia max ctx=1M (seal2), Strata 0.2.27 & llama.cpp b12977=262K (8-bit KV) · vLLM 0.34.0 & SGLang 1.0.0: N/A (OOM on 24 GiB)",
         args.out_dir / "fig_qwen4_3090_competitors.png",
         args.dpi,
     )
