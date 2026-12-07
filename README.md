@@ -36,11 +36,11 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 Native Linux and Windows builds target RTX 3090 `sm_86`, RTX 4090 `sm_89`, and Blackwell `sm_120a`. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
 <p align="center">
-  <img alt="seppia streaming Qwen4-35B-A3B with 1M context, DFlash2, and live telemetry HUD in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-470tps.gif" width="100%">
+  <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS with 1M context, DFlash2, and live telemetry HUD in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-591tps.gif" width="100%">
 </p>
 
 <p align="center">
-  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B + DFlash2 + 1M native context + CUDA W4A8 Vision all loaded in 23.0 GiB VRAM (1,596 tokens in 3.47 s, 470.0 tok/s live interactive chat; up to 854.3 tok/s HumanEval on RTX 4090, 598.3 tok/s on RTX 3090, and 476.7 tok/s at 512K depth). <a href="docs/assets/seppia-demo-qwen4-1m-470tps.mp4">Full 60 FPS MP4</a>.</sub>
+  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + 1M native context (`--kv-grow`) + CUDA W4A8 Vision loaded in 19.8 GiB VRAM (3,401 tokens in 6.05 s, 591.1 tok/s live interactive chat; up to 906.6 tok/s HumanEval on RTX 4090, 598.3 tok/s on RTX 3090, and 476.7 tok/s at 512K depth). <a href="docs/assets/seppia-demo-qwen4-1m-591tps.mp4">Full 60 FPS MP4</a>.</sub>
 </p>
 
 ---
@@ -199,10 +199,18 @@ All engines below were measured locally with [`benchmark/bench.py`](benchmark/be
 *`Strata --mtp off` retained suffix/n-gram speculation (`199.0` all / `268.4` code, above RTX 3090's ~160 tok/s single-token HBM floor), so true no-drafter Plain is marked `N/A` for Strata.*
 
 <p align="center">
-  <img src="docs/assets/fig_qwen4_4090_competitors.png" alt="Qwen4-35B-A3B RTX 4090 decode and cold prefill benchmark via benchmark/bench.py" width="100%">
+  <img src="docs/assets/fig_qwen4_4090_competitors.png" alt="Qwen4-35B-A3B RTX 4090 apples-to-apples decode and cold prefill comparison across seppia and Strata 0.1.75.1 via benchmark/bench.py" width="100%">
 </p>
 
-*On RTX 4090 over HTTP (`vision=off`, `benchmark/bench.py`), `seppia` reaches **884.8 tok/s** `code` (`seal2`), **504.4 tok/s** all short+code (`int8`), **461.3 tok/s** decode at 224K depth, and **17,564 → 15,870 tok/s** cold prefill (`4K → 224K`).*
+| Engine (RTX 4090 24 GiB, `UD-IQ4_XS`, `vision=off`) | Mode | KV / Max Ctx | All Short+Code | `code` (HE) | `math` | `4K` Prefill | `224K` Prefill / Dec |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`seppia`** | Plain | `int8` / `262K` | **244.7** | **245.0** | **244.7** | **18,351** | **16,616 / 213.9** |
+| **`Strata 0.1.75.1`** | Native MTP (`--spec 3`) | `int8` / `262K` | 317.1 | 423.2 | 335.3 | 4,573 | 8,324 / 256.1 |
+| **`seppia`** | Native MTP | `int8` / `262K` | **412.8** | **650.9** | **420.2** | **17,775** | **16,565 / 229.4** |
+| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **547.9** | **883.0** | **819.2** | 16,891 | 14,697 / 385.6 |
+| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **548.5** | **903.4** | **789.9** | **18,137** | **16,451 / 408.0** |
+
+*At `T=1.0, p=0.95, k=20` on RTX 4090 `UD-IQ4_XS` (`262K int8`), `seppia` reaches **510.5 tok/s** (`906.6 tok/s` code, `785.4 tok/s` math) with `DFlash2` and **373.9 tok/s** (`591.3 tok/s` code) with Native MTP vs **296.0 tok/s** for `Strata 0.1.75.1`. On `224K` follow-up turns, `seppia` hits `0.024 s` median TTFT vs `1.791 s` for Strata (`74.6×` faster).*
 
 #### 12 GiB & 16 GiB Low-VRAM Support (`--vram-budget`)
 
@@ -236,15 +244,15 @@ Apples-to-apples on RTX 4090 (`ctx=262,144`, lossless `kv=bf16`, `--embed-host`,
 
 | Engine / Mode (`UD-Q4_K_XL`, `256K bf16`) | Sampling | VRAM Experts / Layer | All (21 prompts) | `mt_bench` | `code` | `math` | `4K` Prefill / Dec |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=1.0`, `p=0.95`, `k=20` | ~230 / 256 (95.7% hit) | 272.3 | 246.4 | 336.3 | 294.4 | — |
-| **`seppia`** Native MTP (`--drafter mtp`) | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.8% hit) | **282.2** | **266.2** | **350.6** | **343.3** | — |
-| **`seppia`** **`DFlash2`** | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.8% hit) | **358.9** | **303.6** | **575.1** | **602.7** | — |
-| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=0.0` (greedy) | ~230 / 256 | 282.3 | 266.4 | 335.4 | 304.2 | 2,395 / 259.4 |
-| **`seppia`** Plain (`--drafter none`) | `T=0.0` (greedy) | 248 / 256 (99.9% hit) | **197.8** | 195.8 | 200.7 | 199.7 | — |
-| **`seppia`** Native MTP (`--drafter mtp`) | `T=0.0` (greedy) | 241 / 256 (99.8% hit) | **338.4** | **313.8** | **506.4** | **395.3** | — |
-| **`seppia`** **`DFlash2`** | `T=0.0` (greedy) | 241 / 256 (99.8% hit) | **362.2** | **294.0** | **637.2** | **635.2** | **13,882 / 301.5** |
+| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=1.0`, `p=0.95`, `k=20` | ~230 / 256 (95.7% hit) | 272.3 | 246.0 | 336.0 | 294.3 | — |
+| **`seppia`** Native MTP (`--drafter mtp`) | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.8% hit) | **325.9** | **289.9** | **495.2** | **337.9** | — |
+| **`seppia`** **`DFlash2`** | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.7% hit) | **453.3** | **406.5** | **715.2** | **644.4** | — |
+| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=0.0` (greedy) | ~230 / 256 | 282.3 | 266.4 | 334.6 | 304.3 | 2,395 / 259.4 |
+| **`seppia`** Plain (`--drafter none`) | `T=0.0` (greedy) | 248 / 256 (99.9% hit) | **216.3** | 215.2 | 215.4 | 217.5 | — |
+| **`seppia`** Native MTP (`--drafter mtp`) | `T=0.0` (greedy) | 241 / 256 (99.8% hit) | **348.3** | **311.9** | **511.1** | **340.4** | — |
+| **`seppia`** **`DFlash2`** | `T=0.0` (greedy) | 241 / 256 (99.7% hit) | **462.4** | **393.5** | **727.4** | **757.7** | **14,127 / 382.4** |
 
-*`T=1.0` uses exact lossless sparse Leviathan/Chen rejection sampling inside `DFlash2` CUDA graphs (`462.8 tok/s` all and `878.2 tok/s` code on `UD-IQ4_XS`). Pass `--no-kv-grow` to preallocate the full KV window upfront.*
+*`T=1.0` uses exact lossless sparse Leviathan/Chen rejection sampling inside `DFlash2` CUDA graphs (`510.5 tok/s` all and `906.6 tok/s` code on `UD-IQ4_XS`). Background `MADV_WILLNEED` / `PrefetchVirtualMemory` PLE prefaulting keeps cold first-pass throughput at `449.2 tok/s` (`97.1%` of warm). Pass `--no-kv-grow` to preallocate the full KV window upfront.*
 
 ```bash
 # Download UD-Q4_K_XL (34 GiB, 2 shards)

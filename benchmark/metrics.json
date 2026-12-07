@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_at": "2026-12-05",
+  "generated_at": "2026-12-07",
   "model": "Qwen4-35B-A3B",
   "quant": "unsloth/Qwen4-35B-A3B-GGUF (UD-IQ4_XS, 2-shard GGUF with PLE)",
   "harness": {
@@ -15,7 +15,7 @@
   },
   "engines": {
     "seppia": {
-      "version": "v0.5.0",
+      "version": "main (post-R2)",
       "kv_caches_tested": [
         "int8 (262,144 ctx, apples-to-apples 8-bit KV)",
         "seal2 (524,288 ctx, up to 1,048,576 ctx on 24 GiB)"
@@ -28,7 +28,7 @@
       "max_context_24gb": 1048576
     },
     "strata": {
-      "version": "0.2.27 (build 0.1.74.4)",
+      "version": "0.2.27 (RTX 3090) / 0.1.75.1 (RTX 4090)",
       "kv_caches_tested": [
         "int8 (262,144 ctx)"
       ],
@@ -38,7 +38,7 @@
         "dflash2: N/A"
       ],
       "max_context_24gb": 262144,
-      "rtx4090_status": "blocked by pending host reboot (NVML 595.112 vs NVRM 595.99.02 mismatch); measured on RTX 3090"
+      "rtx4090_status": "measured on RTX 4090 (Strata 0.1.75.1, int8 KV, 262K, --spec 3, vision=off)"
     },
     "llama.cpp": {
       "version": "1.1.1-dev (build 12977, commit 1579b0254, ghcr.io/ggml-org/llama.cpp:server-cuda)",
@@ -7078,15 +7078,15 @@
       "seppia-dflash2-4090": {
         "bench": "llm-serving-bench v3.3",
         "dataset": "Francesco/llm-serving-bench@v3.3",
-        "label": "seppia v0.5.0, Qwen4-35B-A3B UD-IQ4_XS, dflash2, kv=seal2, ctx=524288",
-        "url": "http://127.0.0.1:8081/v1",
+        "label": "seppia R2 (395eded), Qwen4-35B-A3B UD-IQ4_XS, dflash2, kv=seal2, ctx=524288",
+        "url": "http://127.0.0.1:8091/v1",
         "server": {
           "object": "list",
           "data": [
             {
               "id": "qwen4-35b-a3b",
               "object": "model",
-              "created": 1796442742,
+              "created": 1796606888,
               "owned_by": "seppia",
               "max_model_len": 524288,
               "input_modalities": [
@@ -7095,211 +7095,211 @@
             }
           ]
         },
-        "date": "2026-12-05 04:52",
+        "date": "2026-12-07 02:28",
         "short": {
           "mt_bench": {
-            "decode_tok_s": 374.8,
+            "decode_tok_s": 427.9,
             "ttft_median_s": 0.024,
             "ttft_p90_s": 0.029,
             "rows": [
               {
                 "prompt": 44,
                 "out": 256,
-                "ttft": 0.025,
-                "decode": 408.5
+                "ttft": 0.026,
+                "decode": 418.9
               },
               {
                 "prompt": 68,
                 "out": 256,
                 "ttft": 0.026,
-                "decode": 449.9
+                "decode": 481.1
               },
               {
                 "prompt": 79,
                 "out": 256,
                 "ttft": 0.027,
-                "decode": 372.4
+                "decode": 480.1
               },
               {
                 "prompt": 61,
                 "out": 256,
                 "ttft": 0.023,
-                "decode": 381.5
+                "decode": 386.7
               },
               {
                 "prompt": 44,
                 "out": 256,
-                "ttft": 0.022,
-                "decode": 282.8
+                "ttft": 0.021,
+                "decode": 341.1
               },
               {
                 "prompt": 52,
                 "out": 256,
                 "ttft": 0.022,
-                "decode": 334.4
+                "decode": 376.3
               },
               {
                 "prompt": 54,
                 "out": 256,
                 "ttft": 0.023,
-                "decode": 332.1
+                "decode": 414.2
               },
               {
                 "prompt": 52,
                 "out": 256,
                 "ttft": 0.022,
-                "decode": 335.8
+                "decode": 416.7
               },
               {
                 "prompt": 63,
                 "out": 256,
                 "ttft": 0.024,
-                "decode": 342.8
+                "decode": 396.8
               },
               {
                 "prompt": 118,
                 "out": 256,
                 "ttft": 0.029,
-                "decode": 786.5
+                "decode": 762.3
               }
             ]
           },
           "translation": {
-            "decode_tok_s": 557.8,
-            "ttft_median_s": 0.023,
-            "ttft_p90_s": 0.028,
+            "decode_tok_s": 600.0,
+            "ttft_median_s": 0.024,
+            "ttft_p90_s": 0.029,
             "rows": [
               {
                 "prompt": 47,
-                "out": 154,
+                "out": 158,
                 "ttft": 0.023,
-                "decode": 546.9
+                "decode": 585.5
               },
               {
                 "prompt": 66,
-                "out": 140,
+                "out": 143,
                 "ttft": 0.026,
-                "decode": 497.4
+                "decode": 532.3
               },
               {
                 "prompt": 68,
                 "out": 103,
                 "ttft": 0.027,
-                "decode": 626.6
+                "decode": 739.4
               },
               {
                 "prompt": 37,
-                "out": 97,
-                "ttft": 0.021,
-                "decode": 606.3
+                "out": 94,
+                "ttft": 0.029,
+                "decode": 653.7
               },
               {
                 "prompt": 40,
                 "out": 117,
                 "ttft": 0.022,
-                "decode": 773.3
+                "decode": 780.6
               },
               {
                 "prompt": 78,
-                "out": 163,
-                "ttft": 0.028,
-                "decode": 561.1
+                "out": 175,
+                "ttft": 0.027,
+                "decode": 570.4
               },
               {
                 "prompt": 55,
                 "out": 161,
                 "ttft": 0.024,
-                "decode": 476.7
+                "decode": 518.0
               },
               {
                 "prompt": 51,
-                "out": 125,
+                "out": 128,
                 "ttft": 0.023,
-                "decode": 730.9
+                "decode": 645.1
               },
               {
                 "prompt": 53,
                 "out": 154,
                 "ttft": 0.023,
-                "decode": 575.3
+                "decode": 613.6
               },
               {
                 "prompt": 46,
-                "out": 256,
+                "out": 166,
                 "ttft": 0.022,
-                "decode": 483.9
+                "decode": 566.7
               }
             ]
           },
           "summarization": {
-            "decode_tok_s": 438.6,
-            "ttft_median_s": 0.054,
-            "ttft_p90_s": 0.073,
+            "decode_tok_s": 498.4,
+            "ttft_median_s": 0.057,
+            "ttft_p90_s": 0.072,
             "rows": [
               {
                 "prompt": 699,
                 "out": 256,
-                "ttft": 0.053,
-                "decode": 388.4
+                "ttft": 0.061,
+                "decode": 457.1
               },
               {
                 "prompt": 654,
-                "out": 198,
-                "ttft": 0.056,
-                "decode": 373.2
+                "out": 256,
+                "ttft": 0.06,
+                "decode": 457.0
               },
               {
                 "prompt": 605,
                 "out": 256,
                 "ttft": 0.053,
-                "decode": 547.5
+                "decode": 656.8
               },
               {
                 "prompt": 882,
                 "out": 256,
-                "ttft": 0.065,
-                "decode": 426.1
+                "ttft": 0.069,
+                "decode": 448.0
               },
               {
                 "prompt": 413,
-                "out": 198,
+                "out": 206,
                 "ttft": 0.046,
-                "decode": 437.7
+                "decode": 471.6
               },
               {
                 "prompt": 755,
                 "out": 256,
-                "ttft": 0.059,
-                "decode": 417.7
+                "ttft": 0.058,
+                "decode": 492.3
               },
               {
                 "prompt": 698,
                 "out": 256,
                 "ttft": 0.056,
-                "decode": 471.9
+                "decode": 553.2
               },
               {
                 "prompt": 1143,
                 "out": 256,
-                "ttft": 0.073,
-                "decode": 450.0
+                "ttft": 0.072,
+                "decode": 522.7
               },
               {
                 "prompt": 624,
                 "out": 256,
                 "ttft": 0.053,
-                "decode": 414.4
+                "decode": 473.6
               },
               {
                 "prompt": 449,
                 "out": 256,
-                "ttft": 0.047,
-                "decode": 492.6
+                "ttft": 0.052,
+                "decode": 506.6
               }
             ]
           },
           "qa": {
-            "decode_tok_s": 360.2,
+            "decode_tok_s": 403.5,
             "ttft_median_s": 0.021,
             "ttft_p90_s": 0.023,
             "rows": [
@@ -7307,322 +7307,322 @@
                 "prompt": 32,
                 "out": 256,
                 "ttft": 0.023,
-                "decode": 332.6
+                "decode": 370.0
               },
               {
                 "prompt": 36,
                 "out": 256,
-                "ttft": 0.021,
-                "decode": 386.4
-              },
-              {
-                "prompt": 33,
-                "out": 256,
                 "ttft": 0.02,
-                "decode": 367.7
-              },
-              {
-                "prompt": 32,
-                "out": 256,
-                "ttft": 0.02,
-                "decode": 338.1
-              },
-              {
-                "prompt": 32,
-                "out": 256,
-                "ttft": 0.02,
-                "decode": 391.6
+                "decode": 496.6
               },
               {
                 "prompt": 33,
                 "out": 256,
                 "ttft": 0.021,
-                "decode": 371.8
+                "decode": 388.8
+              },
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 406.9
+              },
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 454.2
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 446.0
               },
               {
                 "prompt": 34,
                 "out": 256,
                 "ttft": 0.021,
-                "decode": 477.3
+                "decode": 517.7
               },
               {
                 "prompt": 33,
                 "out": 256,
                 "ttft": 0.021,
-                "decode": 346.8
+                "decode": 306.1
               },
               {
                 "prompt": 31,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 403.3
+                "decode": 435.1
               },
               {
                 "prompt": 33,
                 "out": 256,
                 "ttft": 0.021,
-                "decode": 263.9
+                "decode": 322.9
               }
             ]
           },
           "math_reasoning": {
-            "decode_tok_s": 808.6,
+            "decode_tok_s": 819.2,
             "ttft_median_s": 0.027,
             "ttft_p90_s": 0.031,
             "rows": [
               {
                 "prompt": 77,
-                "out": 221,
+                "out": 224,
                 "ttft": 0.027,
-                "decode": 685.5
+                "decode": 752.8
               },
               {
                 "prompt": 73,
-                "out": 186,
+                "out": 185,
                 "ttft": 0.027,
-                "decode": 832.7
+                "decode": 857.8
               },
               {
                 "prompt": 63,
-                "out": 139,
+                "out": 137,
                 "ttft": 0.024,
-                "decode": 992.6
+                "decode": 1014.5
               },
               {
                 "prompt": 119,
                 "out": 256,
                 "ttft": 0.029,
-                "decode": 872.5
+                "decode": 796.2
               },
               {
                 "prompt": 129,
                 "out": 256,
                 "ttft": 0.031,
-                "decode": 890.9
+                "decode": 832.2
               },
               {
                 "prompt": 63,
-                "out": 252,
+                "out": 241,
                 "ttft": 0.024,
-                "decode": 620.5
+                "decode": 721.5
               },
               {
                 "prompt": 63,
-                "out": 193,
-                "ttft": 0.025,
-                "decode": 933.7
+                "out": 169,
+                "ttft": 0.024,
+                "decode": 852.6
               },
               {
                 "prompt": 67,
-                "out": 199,
+                "out": 147,
                 "ttft": 0.026,
-                "decode": 963.8
+                "decode": 893.5
               },
               {
                 "prompt": 90,
-                "out": 197,
+                "out": 213,
                 "ttft": 0.028,
-                "decode": 796.0
+                "decode": 826.3
               },
               {
                 "prompt": 87,
-                "out": 170,
+                "out": 224,
                 "ttft": 0.028,
-                "decode": 755.0
+                "decode": 821.2
               }
             ]
           },
           "rag": {
-            "decode_tok_s": 445.4,
+            "decode_tok_s": 504.6,
             "ttft_median_s": 0.057,
-            "ttft_p90_s": 0.061,
+            "ttft_p90_s": 0.065,
             "rows": [
               {
                 "prompt": 665,
                 "out": 256,
                 "ttft": 0.053,
-                "decode": 356.4
+                "decode": 428.8
               },
               {
                 "prompt": 736,
                 "out": 256,
                 "ttft": 0.057,
-                "decode": 531.5
+                "decode": 661.0
               },
               {
                 "prompt": 799,
                 "out": 256,
                 "ttft": 0.061,
-                "decode": 433.2
+                "decode": 475.0
               },
               {
                 "prompt": 675,
                 "out": 256,
                 "ttft": 0.056,
-                "decode": 441.0
+                "decode": 423.1
               },
               {
                 "prompt": 718,
                 "out": 256,
                 "ttft": 0.057,
-                "decode": 401.3
+                "decode": 426.1
               },
               {
                 "prompt": 772,
                 "out": 256,
-                "ttft": 0.06,
-                "decode": 414.2
+                "ttft": 0.065,
+                "decode": 468.9
               },
               {
                 "prompt": 715,
                 "out": 256,
                 "ttft": 0.057,
-                "decode": 475.0
+                "decode": 591.3
               },
               {
                 "prompt": 705,
                 "out": 256,
                 "ttft": 0.057,
-                "decode": 454.5
+                "decode": 505.4
               },
               {
                 "prompt": 758,
                 "out": 256,
-                "ttft": 0.059,
-                "decode": 663.2
+                "ttft": 0.058,
+                "decode": 679.3
               },
               {
                 "prompt": 803,
                 "out": 256,
-                "ttft": 0.061,
-                "decode": 405.4
+                "ttft": 0.06,
+                "decode": 531.2
               }
             ]
           },
           "code (HumanEval)": {
-            "decode_tok_s": 884.8,
+            "decode_tok_s": 883.0,
             "ttft_median_s": 0.032,
-            "ttft_p90_s": 0.036,
+            "ttft_p90_s": 0.035,
             "rows": [
               {
                 "prompt": 160,
-                "out": 187,
+                "out": 212,
                 "ttft": 0.037,
-                "decode": 829.5
+                "decode": 823.4
               },
               {
                 "prompt": 152,
-                "out": 233,
+                "out": 245,
                 "ttft": 0.033,
-                "decode": 913.3
+                "decode": 827.0
               },
               {
                 "prompt": 121,
                 "out": 102,
                 "ttft": 0.031,
-                "decode": 826.2
+                "decode": 795.2
               },
               {
                 "prompt": 155,
                 "out": 161,
                 "ttft": 0.034,
-                "decode": 919.1
+                "decode": 943.9
               },
               {
                 "prompt": 154,
-                "out": 236,
+                "out": 248,
                 "ttft": 0.034,
-                "decode": 845.2
+                "decode": 876.7
               },
               {
                 "prompt": 130,
-                "out": 168,
+                "out": 146,
                 "ttft": 0.032,
-                "decode": 899.3
+                "decode": 947.5
               },
               {
                 "prompt": 150,
-                "out": 238,
+                "out": 211,
                 "ttft": 0.033,
-                "decode": 996.7
+                "decode": 998.9
               },
               {
                 "prompt": 130,
                 "out": 116,
                 "ttft": 0.032,
-                "decode": 955.1
+                "decode": 974.9
               },
               {
                 "prompt": 152,
                 "out": 165,
                 "ttft": 0.033,
-                "decode": 991.3
+                "decode": 1008.0
               },
               {
                 "prompt": 136,
                 "out": 162,
                 "ttft": 0.032,
-                "decode": 988.8
+                "decode": 967.4
               },
               {
                 "prompt": 186,
-                "out": 326,
+                "out": 384,
                 "ttft": 0.034,
-                "decode": 796.6
+                "decode": 803.1
               },
               {
                 "prompt": 119,
-                "out": 130,
+                "out": 128,
                 "ttft": 0.031,
-                "decode": 746.4
+                "decode": 827.9
               },
               {
                 "prompt": 141,
                 "out": 163,
                 "ttft": 0.032,
-                "decode": 940.4
+                "decode": 922.2
               },
               {
                 "prompt": 107,
-                "out": 113,
-                "ttft": 0.031,
-                "decode": 1066.5
+                "out": 122,
+                "ttft": 0.03,
+                "decode": 874.4
               },
               {
                 "prompt": 94,
-                "out": 117,
+                "out": 88,
                 "ttft": 0.029,
-                "decode": 775.2
+                "decode": 920.9
               },
               {
                 "prompt": 106,
                 "out": 96,
                 "ttft": 0.03,
-                "decode": 977.6
+                "decode": 994.8
               },
               {
                 "prompt": 105,
                 "out": 85,
                 "ttft": 0.03,
-                "decode": 920.6
+                "decode": 947.4
               },
               {
                 "prompt": 210,
                 "out": 228,
-                "ttft": 0.036,
-                "decode": 933.9
+                "ttft": 0.035,
+                "decode": 902.3
               },
               {
                 "prompt": 125,
-                "out": 183,
+                "out": 186,
                 "ttft": 0.031,
-                "decode": 876.1
+                "decode": 918.7
               },
               {
                 "prompt": 142,
-                "out": 208,
+                "out": 196,
                 "ttft": 0.032,
-                "decode": 774.1
+                "decode": 744.6
               }
             ]
           }
@@ -7630,12 +7630,12 @@
         "long": {
           "4K": {
             "prompt_tokens": 2055,
-            "runs": 1,
-            "prefill_tok_s": 16572.6,
-            "prefill_std": 0.0,
-            "ttft_s": 0.124,
-            "decode_at_depth_tok_s": 374.0,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 16891.4,
+            "prefill_std": 159.4,
+            "ttft_s": 0.122,
+            "decode_at_depth_tok_s": 406.6,
+            "decode_std": 11.3,
             "followup_ttft_s": 0.02,
             "answer": "no answer within 256 tokens",
             "correct": null,
@@ -7643,12 +7643,12 @@
           },
           "8K": {
             "prompt_tokens": 6168,
-            "runs": 1,
-            "prefill_tok_s": 16020.8,
-            "prefill_std": 0.0,
-            "ttft_s": 0.385,
-            "decode_at_depth_tok_s": 350.8,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 16375.2,
+            "prefill_std": 25.1,
+            "ttft_s": 0.377,
+            "decode_at_depth_tok_s": 369.9,
+            "decode_std": 6.7,
             "followup_ttft_s": 0.02,
             "answer": "no answer within 256 tokens",
             "correct": null,
@@ -7656,26 +7656,26 @@
           },
           "16K": {
             "prompt_tokens": 13520,
-            "runs": 1,
-            "prefill_tok_s": 16269.6,
-            "prefill_std": 0.0,
-            "ttft_s": 0.831,
-            "decode_at_depth_tok_s": 326.7,
-            "decode_std": 0.0,
-            "followup_ttft_s": 0.021,
+            "runs": 3,
+            "prefill_tok_s": 16602.5,
+            "prefill_std": 11.8,
+            "ttft_s": 0.814,
+            "decode_at_depth_tok_s": 388.5,
+            "decode_std": 11.5,
+            "followup_ttft_s": 0.02,
             "answer": "no answer within 256 tokens",
             "correct": null,
             "answer_text": ""
           },
           "32K": {
             "prompt_tokens": 29380,
-            "runs": 1,
-            "prefill_tok_s": 15719.6,
-            "prefill_std": 0.0,
-            "ttft_s": 1.869,
-            "decode_at_depth_tok_s": 294.8,
-            "decode_std": 0.0,
-            "followup_ttft_s": 0.022,
+            "runs": 3,
+            "prefill_tok_s": 16078.1,
+            "prefill_std": 10.2,
+            "ttft_s": 1.827,
+            "decode_at_depth_tok_s": 378.0,
+            "decode_std": 26.0,
+            "followup_ttft_s": 0.021,
             "answer": "no answer within 256 tokens",
             "correct": null,
             "answer_text": ""
@@ -7683,187 +7683,186 @@
           "224K": {
             "prompt_tokens": 242523,
             "runs": 1,
-            "prefill_tok_s": 14231.7,
+            "prefill_tok_s": 14696.6,
             "prefill_std": 0.0,
-            "ttft_s": 17.041,
-            "decode_at_depth_tok_s": 325.3,
+            "ttft_s": 16.502,
+            "decode_at_depth_tok_s": 385.6,
             "decode_std": 0.0,
             "followup_ttft_s": 0.026,
             "answer": "no answer within 256 tokens",
             "correct": null,
             "answer_text": ""
-          },
-          "512K (512,000)": "does not fit (400)"
+          }
         },
-        "short_all_decode_tok_s": 497.7,
+        "short_all_decode_tok_s": 547.9,
         "agent": [
           [
             {
               "prompt": 2339,
-              "out": 36,
-              "ttft": 0.154,
-              "decode": 334.0
+              "out": 59,
+              "ttft": 0.151,
+              "decode": 443.8
             },
             {
               "prompt": 2733,
-              "out": 106,
+              "out": 209,
               "ttft": 0.049,
-              "decode": 398.8
+              "decode": 424.6
             },
             {
               "prompt": 2873,
-              "out": 48,
-              "ttft": 0.043,
-              "decode": 508.2
+              "out": 38,
+              "ttft": 0.042,
+              "decode": 500.6
             },
             {
               "prompt": 3041,
-              "out": 47,
-              "ttft": 0.046,
-              "decode": 547.9
+              "out": 53,
+              "ttft": 0.044,
+              "decode": 565.2
             },
             {
               "prompt": 3162,
-              "out": 56,
-              "ttft": 0.042,
-              "decode": 495.1
+              "out": 23,
+              "ttft": 0.033,
+              "decode": 483.2
             },
             {
               "prompt": 3317,
-              "out": 67,
-              "ttft": 0.046,
-              "decode": 488.4
+              "out": 39,
+              "ttft": 0.045,
+              "decode": 409.8
             },
             {
               "prompt": 4663,
-              "out": 154,
-              "ttft": 0.095,
-              "decode": 398.8
+              "out": 114,
+              "ttft": 0.093,
+              "decode": 368.1
             },
             {
               "prompt": 6068,
-              "out": 138,
-              "ttft": 0.106,
-              "decode": 484.5
+              "out": 256,
+              "ttft": 0.095,
+              "decode": 421.7
             }
           ],
           [
             {
               "prompt": 2339,
-              "out": 36,
-              "ttft": 0.157,
-              "decode": 347.9
+              "out": 59,
+              "ttft": 0.154,
+              "decode": 484.2
             },
             {
               "prompt": 2734,
-              "out": 256,
-              "ttft": 0.05,
-              "decode": 381.0
+              "out": 143,
+              "ttft": 0.049,
+              "decode": 423.7
             },
             {
               "prompt": 4163,
-              "out": 122,
-              "ttft": 0.106,
-              "decode": 699.2
+              "out": 47,
+              "ttft": 0.096,
+              "decode": 412.0
             },
             {
               "prompt": 5045,
-              "out": 61,
-              "ttft": 0.081,
-              "decode": 393.6
+              "out": 204,
+              "ttft": 0.072,
+              "decode": 410.1
             },
             {
               "prompt": 5785,
-              "out": 152,
-              "ttft": 0.067,
-              "decode": 371.1
+              "out": 147,
+              "ttft": 0.066,
+              "decode": 390.5
             },
             {
               "prompt": 6400,
-              "out": 177,
+              "out": 150,
               "ttft": 0.061,
-              "decode": 319.6
+              "decode": 399.3
             },
             {
               "prompt": 7053,
-              "out": 149,
-              "ttft": 0.064,
-              "decode": 342.5
+              "out": 97,
+              "ttft": 0.07,
+              "decode": 661.8
             },
             {
               "prompt": 7721,
-              "out": 98,
-              "ttft": 0.073,
-              "decode": 518.0
+              "out": 127,
+              "ttft": 0.071,
+              "decode": 803.2
             }
           ],
           [
             {
               "prompt": 2339,
-              "out": 36,
-              "ttft": 0.157,
-              "decode": 348.9
+              "out": 59,
+              "ttft": 0.155,
+              "decode": 485.0
             },
             {
               "prompt": 2734,
-              "out": 80,
-              "ttft": 0.058,
-              "decode": 360.7
+              "out": 136,
+              "ttft": 0.049,
+              "decode": 397.0
             },
             {
               "prompt": 4128,
-              "out": 74,
-              "ttft": 0.105,
-              "decode": 387.6
+              "out": 50,
+              "ttft": 0.094,
+              "decode": 500.3
             },
             {
               "prompt": 5578,
-              "out": 216,
-              "ttft": 0.099,
-              "decode": 342.0
+              "out": 173,
+              "ttft": 0.097,
+              "decode": 550.3
             },
             {
               "prompt": 7011,
               "out": 256,
-              "ttft": 0.107,
-              "decode": 549.5
+              "ttft": 0.096,
+              "decode": 373.7
             },
             {
               "prompt": 8741,
               "out": 256,
-              "ttft": 0.117,
-              "decode": 357.6
+              "ttft": 0.115,
+              "decode": 449.2
             },
             {
               "prompt": 9085,
               "out": 256,
               "ttft": 0.049,
-              "decode": 374.2
+              "decode": 425.7
             },
             {
               "prompt": 10585,
-              "out": 256,
-              "ttft": 0.102,
-              "decode": 352.7
+              "out": 177,
+              "ttft": 0.107,
+              "decode": 398.4
             }
           ]
         ],
-        "agent_decode_tok_s": 396.2,
-        "agent_followup_ttft_median_s": 0.067,
-        "gpu_end": "Failed to initialize NVML: Driver/library version mismatch\nNVML library version: 595.112"
+        "agent_decode_tok_s": 436.7,
+        "agent_followup_ttft_median_s": 0.07,
+        "gpu_end": "NVIDIA GeForce RTX 4090, 2805 MHz, 400.00 W, 61"
       },
       "seppia-int8-dflash2-4090": {
         "bench": "llm-serving-bench v3.3",
         "dataset": "Francesco/llm-serving-bench@v3.3",
-        "label": "seppia v0.5.0, Qwen4-35B-A3B UD-IQ4_XS, dflash2, kv=int8, ctx=262144",
-        "url": "http://127.0.0.1:8081/v1",
+        "label": "seppia R2 (395eded), Qwen4-35B-A3B UD-IQ4_XS, dflash2, kv=int8, ctx=262144",
+        "url": "http://127.0.0.1:8091/v1",
         "server": {
           "object": "list",
           "data": [
             {
               "id": "qwen4-35b-a3b",
               "object": "model",
-              "created": 1796444477,
+              "created": 1796606713,
               "owned_by": "seppia",
               "max_model_len": 262144,
               "input_modalities": [
@@ -7872,144 +7871,144 @@
             }
           ]
         },
-        "date": "2026-12-05 05:21",
+        "date": "2026-12-07 02:25",
         "short": {
           "mt_bench": {
-            "decode_tok_s": 395.3,
+            "decode_tok_s": 424.8,
             "ttft_median_s": 0.024,
-            "ttft_p90_s": 0.028,
+            "ttft_p90_s": 0.029,
             "rows": [
               {
                 "prompt": 44,
                 "out": 256,
-                "ttft": 0.026,
-                "decode": 425.0
+                "ttft": 0.025,
+                "decode": 411.9
               },
               {
                 "prompt": 68,
                 "out": 256,
                 "ttft": 0.026,
-                "decode": 508.5
+                "decode": 501.2
               },
               {
                 "prompt": 79,
                 "out": 256,
                 "ttft": 0.027,
-                "decode": 423.9
+                "decode": 484.0
               },
               {
                 "prompt": 61,
                 "out": 256,
                 "ttft": 0.023,
-                "decode": 378.3
+                "decode": 384.8
               },
               {
                 "prompt": 44,
                 "out": 256,
                 "ttft": 0.021,
-                "decode": 313.9
+                "decode": 351.4
               },
               {
                 "prompt": 52,
                 "out": 256,
                 "ttft": 0.022,
-                "decode": 338.2
+                "decode": 367.4
               },
               {
                 "prompt": 54,
                 "out": 256,
-                "ttft": 0.023,
-                "decode": 333.7
+                "ttft": 0.022,
+                "decode": 395.0
               },
               {
                 "prompt": 52,
                 "out": 256,
                 "ttft": 0.022,
-                "decode": 355.0
+                "decode": 388.4
               },
               {
                 "prompt": 63,
                 "out": 256,
                 "ttft": 0.024,
-                "decode": 362.2
+                "decode": 410.9
               },
               {
                 "prompt": 118,
                 "out": 256,
-                "ttft": 0.028,
-                "decode": 794.1
+                "ttft": 0.029,
+                "decode": 743.8
               }
             ]
           },
           "translation": {
-            "decode_tok_s": 577.2,
+            "decode_tok_s": 562.8,
             "ttft_median_s": 0.023,
             "ttft_p90_s": 0.027,
             "rows": [
               {
                 "prompt": 47,
-                "out": 154,
+                "out": 153,
                 "ttft": 0.023,
-                "decode": 564.6
+                "decode": 593.2
               },
               {
                 "prompt": 66,
-                "out": 129,
+                "out": 140,
                 "ttft": 0.026,
-                "decode": 565.0
+                "decode": 546.2
               },
               {
                 "prompt": 68,
-                "out": 105,
-                "ttft": 0.027,
-                "decode": 643.3
+                "out": 144,
+                "ttft": 0.026,
+                "decode": 574.2
               },
               {
                 "prompt": 37,
-                "out": 82,
+                "out": 98,
                 "ttft": 0.021,
-                "decode": 676.6
+                "decode": 617.3
               },
               {
                 "prompt": 40,
-                "out": 113,
-                "ttft": 0.022,
-                "decode": 686.9
+                "out": 147,
+                "ttft": 0.021,
+                "decode": 566.1
               },
               {
                 "prompt": 78,
                 "out": 163,
                 "ttft": 0.027,
-                "decode": 594.8
+                "decode": 608.7
               },
               {
                 "prompt": 55,
                 "out": 161,
                 "ttft": 0.023,
-                "decode": 490.1
+                "decode": 521.6
               },
               {
                 "prompt": 51,
-                "out": 170,
+                "out": 136,
                 "ttft": 0.023,
-                "decode": 586.9
+                "decode": 725.3
               },
               {
                 "prompt": 53,
-                "out": 127,
+                "out": 157,
                 "ttft": 0.023,
-                "decode": 653.9
+                "decode": 604.2
               },
               {
                 "prompt": 46,
-                "out": 190,
+                "out": 256,
                 "ttft": 0.022,
-                "decode": 502.3
+                "decode": 461.1
               }
             ]
           },
           "summarization": {
-            "decode_tok_s": 454.6,
+            "decode_tok_s": 505.5,
             "ttft_median_s": 0.052,
             "ttft_p90_s": 0.068,
             "rows": [
@@ -8017,66 +8016,66 @@
                 "prompt": 699,
                 "out": 256,
                 "ttft": 0.051,
-                "decode": 428.2
+                "decode": 435.1
               },
               {
                 "prompt": 654,
                 "out": 256,
                 "ttft": 0.053,
-                "decode": 408.3
+                "decode": 472.5
               },
               {
                 "prompt": 605,
                 "out": 256,
                 "ttft": 0.051,
-                "decode": 588.7
+                "decode": 569.1
               },
               {
                 "prompt": 882,
                 "out": 256,
                 "ttft": 0.06,
-                "decode": 412.2
+                "decode": 489.4
               },
               {
                 "prompt": 413,
-                "out": 199,
+                "out": 253,
                 "ttft": 0.044,
-                "decode": 458.0
+                "decode": 532.3
               },
               {
                 "prompt": 755,
                 "out": 256,
                 "ttft": 0.056,
-                "decode": 439.1
+                "decode": 495.8
               },
               {
                 "prompt": 698,
                 "out": 256,
                 "ttft": 0.054,
-                "decode": 499.0
+                "decode": 537.3
               },
               {
                 "prompt": 1143,
                 "out": 256,
                 "ttft": 0.068,
-                "decode": 453.8
+                "decode": 520.5
               },
               {
                 "prompt": 624,
                 "out": 256,
                 "ttft": 0.051,
-                "decode": 442.8
+                "decode": 494.1
               },
               {
                 "prompt": 449,
-                "out": 247,
+                "out": 246,
                 "ttft": 0.045,
-                "decode": 463.8
+                "decode": 538.0
               }
             ]
           },
           "qa": {
-            "decode_tok_s": 352.8,
+            "decode_tok_s": 419.6,
             "ttft_median_s": 0.02,
             "ttft_p90_s": 0.023,
             "rows": [
@@ -8084,133 +8083,133 @@
                 "prompt": 32,
                 "out": 256,
                 "ttft": 0.023,
-                "decode": 327.8
+                "decode": 388.2
               },
               {
                 "prompt": 36,
-                "out": 256,
+                "out": 232,
                 "ttft": 0.02,
-                "decode": 385.5
+                "decode": 479.1
               },
               {
                 "prompt": 33,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 358.5
+                "decode": 437.8
               },
               {
                 "prompt": 32,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 298.1
+                "decode": 357.9
               },
               {
                 "prompt": 32,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 433.0
+                "decode": 530.3
               },
               {
                 "prompt": 33,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 359.3
+                "decode": 396.8
               },
               {
                 "prompt": 34,
                 "out": 256,
                 "ttft": 0.021,
-                "decode": 408.9
+                "decode": 549.7
               },
               {
                 "prompt": 33,
                 "out": 256,
-                "ttft": 0.021,
-                "decode": 353.4
+                "ttft": 0.02,
+                "decode": 368.1
               },
               {
                 "prompt": 31,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 368.9
+                "decode": 452.9
               },
               {
                 "prompt": 33,
                 "out": 256,
-                "ttft": 0.021,
-                "decode": 287.8
+                "ttft": 0.02,
+                "decode": 343.2
               }
             ]
           },
           "math_reasoning": {
-            "decode_tok_s": 754.9,
+            "decode_tok_s": 789.9,
             "ttft_median_s": 0.027,
             "ttft_p90_s": 0.031,
             "rows": [
               {
                 "prompt": 77,
-                "out": 224,
+                "out": 256,
                 "ttft": 0.027,
-                "decode": 751.8
+                "decode": 664.8
               },
               {
                 "prompt": 73,
                 "out": 97,
                 "ttft": 0.027,
-                "decode": 764.1
+                "decode": 830.6
               },
               {
                 "prompt": 63,
                 "out": 139,
                 "ttft": 0.024,
-                "decode": 948.1
+                "decode": 982.2
               },
               {
                 "prompt": 119,
-                "out": 256,
+                "out": 254,
                 "ttft": 0.029,
-                "decode": 585.2
+                "decode": 711.5
               },
               {
                 "prompt": 129,
                 "out": 256,
                 "ttft": 0.031,
-                "decode": 878.5
+                "decode": 912.4
               },
               {
                 "prompt": 63,
-                "out": 243,
-                "ttft": 0.024,
-                "decode": 635.7
+                "out": 229,
+                "ttft": 0.023,
+                "decode": 767.7
               },
               {
                 "prompt": 63,
-                "out": 179,
+                "out": 200,
                 "ttft": 0.024,
-                "decode": 868.8
+                "decode": 933.5
               },
               {
                 "prompt": 67,
                 "out": 147,
                 "ttft": 0.026,
-                "decode": 910.3
+                "decode": 861.4
               },
               {
                 "prompt": 90,
-                "out": 197,
+                "out": 194,
                 "ttft": 0.028,
-                "decode": 852.3
+                "decode": 835.0
               },
               {
                 "prompt": 87,
-                "out": 233,
+                "out": 256,
                 "ttft": 0.028,
-                "decode": 707.2
+                "decode": 690.8
               }
             ]
           },
           "rag": {
-            "decode_tok_s": 476.7,
+            "decode_tok_s": 489.6,
             "ttft_median_s": 0.055,
             "ttft_p90_s": 0.059,
             "rows": [
@@ -8218,188 +8217,188 @@
                 "prompt": 665,
                 "out": 256,
                 "ttft": 0.051,
-                "decode": 423.3
+                "decode": 437.2
               },
               {
                 "prompt": 736,
                 "out": 256,
                 "ttft": 0.054,
-                "decode": 603.8
+                "decode": 607.4
               },
               {
                 "prompt": 799,
                 "out": 256,
                 "ttft": 0.059,
-                "decode": 436.7
+                "decode": 500.8
               },
               {
                 "prompt": 675,
                 "out": 256,
                 "ttft": 0.053,
-                "decode": 426.5
+                "decode": 464.0
               },
               {
                 "prompt": 718,
                 "out": 256,
-                "ttft": 0.055,
-                "decode": 447.2
+                "ttft": 0.054,
+                "decode": 457.8
               },
               {
                 "prompt": 772,
                 "out": 256,
                 "ttft": 0.058,
-                "decode": 423.3
+                "decode": 426.9
               },
               {
                 "prompt": 715,
                 "out": 256,
                 "ttft": 0.055,
-                "decode": 549.5
+                "decode": 549.6
               },
               {
                 "prompt": 705,
                 "out": 256,
                 "ttft": 0.055,
-                "decode": 436.8
+                "decode": 405.3
               },
               {
                 "prompt": 758,
                 "out": 256,
                 "ttft": 0.056,
-                "decode": 635.6
+                "decode": 634.4
               },
               {
                 "prompt": 803,
                 "out": 256,
                 "ttft": 0.058,
-                "decode": 489.4
+                "decode": 512.8
               }
             ]
           },
           "code (HumanEval)": {
-            "decode_tok_s": 839.0,
+            "decode_tok_s": 903.4,
             "ttft_median_s": 0.032,
-            "ttft_p90_s": 0.035,
+            "ttft_p90_s": 0.036,
             "rows": [
               {
                 "prompt": 160,
-                "out": 212,
+                "out": 265,
                 "ttft": 0.036,
-                "decode": 834.2
+                "decode": 923.0
               },
               {
                 "prompt": 152,
-                "out": 233,
+                "out": 245,
                 "ttft": 0.033,
-                "decode": 927.4
+                "decode": 814.2
               },
               {
                 "prompt": 121,
                 "out": 113,
                 "ttft": 0.031,
-                "decode": 816.0
+                "decode": 795.1
               },
               {
                 "prompt": 155,
-                "out": 160,
+                "out": 161,
                 "ttft": 0.034,
-                "decode": 961.1
+                "decode": 939.2
               },
               {
                 "prompt": 154,
-                "out": 247,
+                "out": 242,
                 "ttft": 0.034,
-                "decode": 851.5
+                "decode": 888.1
               },
               {
                 "prompt": 130,
-                "out": 168,
+                "out": 146,
                 "ttft": 0.032,
-                "decode": 872.2
+                "decode": 954.9
               },
               {
                 "prompt": 150,
-                "out": 238,
+                "out": 216,
                 "ttft": 0.033,
-                "decode": 974.8
+                "decode": 994.7
               },
               {
                 "prompt": 130,
                 "out": 116,
                 "ttft": 0.032,
-                "decode": 959.4
+                "decode": 979.0
               },
               {
                 "prompt": 152,
                 "out": 165,
                 "ttft": 0.033,
-                "decode": 994.2
+                "decode": 1011.7
               },
               {
                 "prompt": 136,
                 "out": 162,
                 "ttft": 0.032,
-                "decode": 992.5
+                "decode": 969.6
               },
               {
                 "prompt": 186,
-                "out": 384,
+                "out": 334,
                 "ttft": 0.034,
-                "decode": 560.6
+                "decode": 857.4
               },
               {
                 "prompt": 119,
-                "out": 130,
+                "out": 128,
                 "ttft": 0.031,
-                "decode": 788.4
+                "decode": 819.6
               },
               {
                 "prompt": 141,
                 "out": 163,
-                "ttft": 0.032,
-                "decode": 944.0
+                "ttft": 0.033,
+                "decode": 964.3
               },
               {
                 "prompt": 107,
-                "out": 111,
-                "ttft": 0.03,
-                "decode": 982.2
+                "out": 113,
+                "ttft": 0.031,
+                "decode": 1090.0
               },
               {
                 "prompt": 94,
-                "out": 114,
+                "out": 88,
                 "ttft": 0.029,
-                "decode": 795.3
+                "decode": 918.3
               },
               {
                 "prompt": 106,
                 "out": 96,
                 "ttft": 0.03,
-                "decode": 979.3
+                "decode": 999.2
               },
               {
                 "prompt": 105,
                 "out": 85,
-                "ttft": 0.03,
-                "decode": 934.8
+                "ttft": 0.031,
+                "decode": 954.2
               },
               {
                 "prompt": 210,
-                "out": 223,
-                "ttft": 0.035,
-                "decode": 956.9
+                "out": 230,
+                "ttft": 0.036,
+                "decode": 926.8
               },
               {
                 "prompt": 125,
-                "out": 203,
+                "out": 273,
                 "ttft": 0.031,
-                "decode": 826.7
+                "decode": 813.7
               },
               {
                 "prompt": 142,
-                "out": 196,
+                "out": 205,
                 "ttft": 0.032,
-                "decode": 754.9
+                "decode": 822.6
               }
             ]
           }
@@ -8407,12 +8406,12 @@
         "long": {
           "4K": {
             "prompt_tokens": 2055,
-            "runs": 1,
-            "prefill_tok_s": 17564.1,
-            "prefill_std": 0.0,
-            "ttft_s": 0.117,
-            "decode_at_depth_tok_s": 398.9,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 18137.3,
+            "prefill_std": 365.3,
+            "ttft_s": 0.113,
+            "decode_at_depth_tok_s": 485.9,
+            "decode_std": 52.7,
             "followup_ttft_s": 0.019,
             "answer": "no answer within 256 tokens",
             "correct": null,
@@ -8420,12 +8419,12 @@
           },
           "8K": {
             "prompt_tokens": 6168,
-            "runs": 1,
-            "prefill_tok_s": 17085.9,
-            "prefill_std": 0.0,
-            "ttft_s": 0.361,
-            "decode_at_depth_tok_s": 452.2,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 17424.0,
+            "prefill_std": 85.5,
+            "ttft_s": 0.354,
+            "decode_at_depth_tok_s": 520.1,
+            "decode_std": 68.4,
             "followup_ttft_s": 0.019,
             "answer": "no answer within 256 tokens",
             "correct": null,
@@ -8433,12 +8432,12 @@
           },
           "16K": {
             "prompt_tokens": 13520,
-            "runs": 1,
-            "prefill_tok_s": 17266.9,
-            "prefill_std": 0.0,
-            "ttft_s": 0.783,
-            "decode_at_depth_tok_s": 433.7,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 17665.6,
+            "prefill_std": 48.1,
+            "ttft_s": 0.765,
+            "decode_at_depth_tok_s": 523.8,
+            "decode_std": 59.5,
             "followup_ttft_s": 0.02,
             "answer": "no answer within 256 tokens",
             "correct": null,
@@ -8446,200 +8445,200 @@
           },
           "32K": {
             "prompt_tokens": 29380,
-            "runs": 1,
-            "prefill_tok_s": 16885.1,
-            "prefill_std": 0.0,
-            "ttft_s": 1.74,
-            "decode_at_depth_tok_s": 482.5,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 17296.1,
+            "prefill_std": 58.9,
+            "ttft_s": 1.699,
+            "decode_at_depth_tok_s": 508.4,
+            "decode_std": 33.7,
             "followup_ttft_s": 0.02,
-            "answer": "no answer within 256 tokens",
-            "correct": null,
-            "answer_text": ""
+            "answer": "B",
+            "correct": true,
+            "answer_text": "The correct answer is (B)."
           },
           "224K": {
             "prompt_tokens": 242523,
             "runs": 1,
-            "prefill_tok_s": 15869.8,
+            "prefill_tok_s": 16451.2,
             "prefill_std": 0.0,
-            "ttft_s": 15.282,
-            "decode_at_depth_tok_s": 461.3,
+            "ttft_s": 14.742,
+            "decode_at_depth_tok_s": 408.0,
             "decode_std": 0.0,
-            "followup_ttft_s": 0.025,
+            "followup_ttft_s": 0.024,
             "answer": "no answer within 256 tokens",
             "correct": null,
             "answer_text": ""
           }
         },
-        "short_all_decode_tok_s": 504.4,
+        "short_all_decode_tok_s": 548.5,
         "agent": [
           [
             {
               "prompt": 2339,
               "out": 28,
-              "ttft": 0.155,
-              "decode": 383.6
+              "ttft": 0.151,
+              "decode": 348.0
             },
             {
               "prompt": 2733,
-              "out": 125,
+              "out": 86,
               "ttft": 0.048,
-              "decode": 489.4
+              "decode": 414.7
             },
             {
               "prompt": 2873,
-              "out": 38,
-              "ttft": 0.041,
-              "decode": 592.5
+              "out": 37,
+              "ttft": 0.04,
+              "decode": 481.7
             },
             {
               "prompt": 3041,
-              "out": 54,
-              "ttft": 0.036,
-              "decode": 511.0
+              "out": 56,
+              "ttft": 0.043,
+              "decode": 589.2
             },
             {
               "prompt": 3162,
-              "out": 49,
-              "ttft": 0.039,
-              "decode": 742.2
+              "out": 52,
+              "ttft": 0.038,
+              "decode": 544.9
             },
             {
               "prompt": 3317,
-              "out": 47,
-              "ttft": 0.036,
-              "decode": 325.9
+              "out": 56,
+              "ttft": 0.042,
+              "decode": 445.0
             },
             {
               "prompt": 4663,
-              "out": 122,
-              "ttft": 0.089,
-              "decode": 379.9
+              "out": 132,
+              "ttft": 0.088,
+              "decode": 420.2
             },
             {
               "prompt": 6068,
-              "out": 208,
-              "ttft": 0.091,
-              "decode": 418.1
+              "out": 256,
+              "ttft": 0.09,
+              "decode": 361.3
             }
           ],
           [
             {
               "prompt": 2339,
               "out": 28,
-              "ttft": 0.157,
-              "decode": 383.3
+              "ttft": 0.153,
+              "decode": 390.4
             },
             {
               "prompt": 2734,
-              "out": 86,
+              "out": 93,
               "ttft": 0.048,
-              "decode": 383.3
+              "decode": 390.3
             },
             {
               "prompt": 4163,
-              "out": 78,
-              "ttft": 0.092,
-              "decode": 461.1
+              "out": 122,
+              "ttft": 0.096,
+              "decode": 848.5
             },
             {
               "prompt": 5045,
-              "out": 227,
-              "ttft": 0.069,
-              "decode": 388.0
+              "out": 160,
+              "ttft": 0.068,
+              "decode": 432.0
             },
             {
               "prompt": 5785,
-              "out": 195,
+              "out": 108,
               "ttft": 0.063,
-              "decode": 337.9
+              "decode": 460.0
             },
             {
               "prompt": 6400,
-              "out": 123,
-              "ttft": 0.058,
-              "decode": 337.6
+              "out": 184,
+              "ttft": 0.057,
+              "decode": 396.3
             },
             {
               "prompt": 7053,
-              "out": 168,
-              "ttft": 0.061,
-              "decode": 353.9
+              "out": 164,
+              "ttft": 0.06,
+              "decode": 370.6
             },
             {
               "prompt": 7721,
-              "out": 177,
-              "ttft": 0.061,
-              "decode": 400.9
+              "out": 187,
+              "ttft": 0.06,
+              "decode": 403.5
             }
           ],
           [
             {
               "prompt": 2339,
               "out": 28,
-              "ttft": 0.157,
-              "decode": 383.2
+              "ttft": 0.152,
+              "decode": 389.2
             },
             {
               "prompt": 2734,
-              "out": 113,
+              "out": 121,
               "ttft": 0.048,
-              "decode": 380.0
+              "decode": 424.3
             },
             {
               "prompt": 4128,
-              "out": 115,
-              "ttft": 0.091,
-              "decode": 376.6
+              "out": 80,
+              "ttft": 0.09,
+              "decode": 378.2
             },
             {
               "prompt": 5578,
-              "out": 133,
-              "ttft": 0.093,
-              "decode": 318.4
+              "out": 208,
+              "ttft": 0.091,
+              "decode": 408.2
             },
             {
               "prompt": 7011,
-              "out": 221,
-              "ttft": 0.093,
-              "decode": 341.0
+              "out": 145,
+              "ttft": 0.091,
+              "decode": 413.4
             },
             {
               "prompt": 8741,
-              "out": 147,
-              "ttft": 0.11,
-              "decode": 407.9
+              "out": 256,
+              "ttft": 0.108,
+              "decode": 414.6
             },
             {
               "prompt": 9085,
               "out": 256,
               "ttft": 0.047,
-              "decode": 387.0
+              "decode": 444.6
             },
             {
               "prompt": 10585,
-              "out": 256,
-              "ttft": 0.096,
-              "decode": 324.9
+              "out": 226,
+              "ttft": 0.093,
+              "decode": 355.6
             }
           ]
         ],
-        "agent_decode_tok_s": 378.2,
-        "agent_followup_ttft_median_s": 0.061,
-        "gpu_end": "Failed to initialize NVML: Driver/library version mismatch\nNVML library version: 595.112"
+        "agent_decode_tok_s": 415.2,
+        "agent_followup_ttft_median_s": 0.06,
+        "gpu_end": "NVIDIA GeForce RTX 4090, 2790 MHz, 400.00 W, 58"
       },
       "seppia-int8-mtp-4090": {
         "bench": "llm-serving-bench v3.3",
         "dataset": "Francesco/llm-serving-bench@v3.3",
-        "label": "seppia v0.5.0, Qwen4-35B-A3B UD-IQ4_XS, mtp, kv=int8, ctx=262144",
-        "url": "http://127.0.0.1:8081/v1",
+        "label": "seppia R2 (395eded), Qwen4-35B-A3B UD-IQ4_XS, mtp, kv=int8, ctx=262144",
+        "url": "http://127.0.0.1:8091/v1",
         "server": {
           "object": "list",
           "data": [
             {
               "id": "qwen4-35b-a3b",
               "object": "model",
-              "created": 1796444366,
+              "created": 1796607005,
               "owned_by": "seppia",
               "max_model_len": 262144,
               "input_modalities": [
@@ -8648,534 +8647,534 @@
             }
           ]
         },
-        "date": "2026-12-05 05:19",
+        "date": "2026-12-07 02:30",
         "short": {
           "mt_bench": {
-            "decode_tok_s": 334.3,
+            "decode_tok_s": 353.4,
             "ttft_median_s": 0.024,
-            "ttft_p90_s": 0.035,
+            "ttft_p90_s": 0.029,
             "rows": [
               {
                 "prompt": 44,
                 "out": 256,
-                "ttft": 0.035,
-                "decode": 344.7
+                "ttft": 0.026,
+                "decode": 368.7
               },
               {
                 "prompt": 68,
                 "out": 256,
-                "ttft": 0.035,
-                "decode": 365.6
+                "ttft": 0.026,
+                "decode": 384.6
               },
               {
                 "prompt": 79,
                 "out": 256,
                 "ttft": 0.027,
-                "decode": 349.3
+                "decode": 365.8
               },
               {
                 "prompt": 61,
                 "out": 256,
                 "ttft": 0.023,
-                "decode": 318.1
+                "decode": 339.8
               },
               {
                 "prompt": 44,
                 "out": 256,
                 "ttft": 0.021,
-                "decode": 305.0
+                "decode": 298.4
               },
               {
                 "prompt": 52,
                 "out": 256,
                 "ttft": 0.022,
-                "decode": 319.9
+                "decode": 313.6
               },
               {
                 "prompt": 54,
                 "out": 256,
                 "ttft": 0.023,
-                "decode": 332.4
+                "decode": 315.9
               },
               {
                 "prompt": 52,
                 "out": 256,
                 "ttft": 0.022,
-                "decode": 308.7
+                "decode": 357.5
               },
               {
                 "prompt": 63,
                 "out": 256,
                 "ttft": 0.024,
-                "decode": 322.2
+                "decode": 342.2
               },
               {
                 "prompt": 118,
                 "out": 256,
-                "ttft": 0.028,
-                "decode": 397.7
+                "ttft": 0.029,
+                "decode": 531.5
               }
             ]
           },
           "translation": {
-            "decode_tok_s": 354.1,
+            "decode_tok_s": 419.0,
             "ttft_median_s": 0.023,
             "ttft_p90_s": 0.027,
             "rows": [
               {
                 "prompt": 47,
-                "out": 154,
+                "out": 232,
                 "ttft": 0.023,
-                "decode": 355.7
+                "decode": 382.7
               },
               {
                 "prompt": 66,
-                "out": 185,
+                "out": 143,
                 "ttft": 0.026,
-                "decode": 341.4
+                "decode": 472.3
               },
               {
                 "prompt": 68,
-                "out": 103,
+                "out": 142,
                 "ttft": 0.027,
-                "decode": 359.2
+                "decode": 494.6
               },
               {
                 "prompt": 37,
-                "out": 82,
+                "out": 97,
                 "ttft": 0.021,
-                "decode": 360.2
+                "decode": 372.7
               },
               {
                 "prompt": 40,
-                "out": 154,
-                "ttft": 0.022,
-                "decode": 344.1
+                "out": 158,
+                "ttft": 0.021,
+                "decode": 404.4
               },
               {
                 "prompt": 78,
                 "out": 145,
                 "ttft": 0.027,
-                "decode": 334.7
+                "decode": 450.9
               },
               {
                 "prompt": 55,
-                "out": 155,
+                "out": 161,
                 "ttft": 0.023,
-                "decode": 359.6
+                "decode": 436.4
               },
               {
                 "prompt": 51,
-                "out": 109,
-                "ttft": 0.023,
-                "decode": 371.5
+                "out": 107,
+                "ttft": 0.022,
+                "decode": 430.9
               },
               {
                 "prompt": 53,
-                "out": 152,
+                "out": 127,
                 "ttft": 0.023,
-                "decode": 364.7
+                "decode": 437.6
               },
               {
                 "prompt": 46,
-                "out": 252,
+                "out": 256,
                 "ttft": 0.022,
-                "decode": 360.6
+                "decode": 384.4
               }
             ]
           },
           "summarization": {
-            "decode_tok_s": 348.3,
-            "ttft_median_s": 0.062,
-            "ttft_p90_s": 0.079,
+            "decode_tok_s": 384.5,
+            "ttft_median_s": 0.053,
+            "ttft_p90_s": 0.07,
             "rows": [
               {
                 "prompt": 699,
-                "out": 256,
-                "ttft": 0.052,
-                "decode": 332.8
+                "out": 247,
+                "ttft": 0.051,
+                "decode": 366.5
               },
               {
                 "prompt": 654,
-                "out": 256,
-                "ttft": 0.063,
-                "decode": 332.4
+                "out": 248,
+                "ttft": 0.055,
+                "decode": 365.3
               },
               {
                 "prompt": 605,
                 "out": 256,
-                "ttft": 0.061,
-                "decode": 372.3
+                "ttft": 0.052,
+                "decode": 419.9
               },
               {
                 "prompt": 882,
                 "out": 256,
-                "ttft": 0.07,
-                "decode": 347.9
+                "ttft": 0.062,
+                "decode": 346.6
               },
               {
                 "prompt": 413,
-                "out": 213,
-                "ttft": 0.054,
-                "decode": 369.3
+                "out": 241,
+                "ttft": 0.045,
+                "decode": 373.6
               },
               {
                 "prompt": 755,
                 "out": 256,
-                "ttft": 0.066,
-                "decode": 347.8
+                "ttft": 0.057,
+                "decode": 395.5
               },
               {
                 "prompt": 698,
                 "out": 256,
-                "ttft": 0.064,
-                "decode": 361.9
+                "ttft": 0.055,
+                "decode": 402.4
               },
               {
                 "prompt": 1143,
                 "out": 256,
-                "ttft": 0.079,
-                "decode": 357.9
+                "ttft": 0.07,
+                "decode": 377.4
               },
               {
                 "prompt": 624,
                 "out": 256,
-                "ttft": 0.061,
-                "decode": 337.4
+                "ttft": 0.052,
+                "decode": 397.4
               },
               {
                 "prompt": 449,
-                "out": 243,
-                "ttft": 0.055,
-                "decode": 331.9
+                "out": 256,
+                "ttft": 0.046,
+                "decode": 411.3
               }
             ]
           },
           "qa": {
-            "decode_tok_s": 332.5,
+            "decode_tok_s": 342.6,
             "ttft_median_s": 0.02,
-            "ttft_p90_s": 0.033,
+            "ttft_p90_s": 0.024,
             "rows": [
               {
                 "prompt": 32,
                 "out": 256,
-                "ttft": 0.033,
-                "decode": 326.2
+                "ttft": 0.024,
+                "decode": 309.9
               },
               {
                 "prompt": 36,
                 "out": 256,
-                "ttft": 0.02,
-                "decode": 350.3
+                "ttft": 0.021,
+                "decode": 373.8
               },
               {
                 "prompt": 33,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 319.8
+                "decode": 311.6
               },
               {
                 "prompt": 32,
-                "out": 256,
-                "ttft": 0.02,
-                "decode": 331.9
-              },
-              {
-                "prompt": 32,
-                "out": 256,
-                "ttft": 0.02,
-                "decode": 336.1
-              },
-              {
-                "prompt": 33,
                 "out": 256,
                 "ttft": 0.02,
                 "decode": 355.8
               },
               {
-                "prompt": 34,
+                "prompt": 32,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 357.4
+                "decode": 350.2
               },
               {
                 "prompt": 33,
                 "out": 256,
-                "ttft": 0.021,
-                "decode": 315.6
+                "ttft": 0.02,
+                "decode": 356.8
+              },
+              {
+                "prompt": 34,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 385.0
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 336.9
               },
               {
                 "prompt": 31,
                 "out": 256,
                 "ttft": 0.02,
-                "decode": 343.3
+                "decode": 366.1
               },
               {
                 "prompt": 33,
                 "out": 256,
-                "ttft": 0.02,
-                "decode": 298.6
+                "ttft": 0.021,
+                "decode": 301.7
               }
             ]
           },
           "math_reasoning": {
-            "decode_tok_s": 393.0,
+            "decode_tok_s": 420.2,
             "ttft_median_s": 0.027,
             "ttft_p90_s": 0.031,
             "rows": [
               {
                 "prompt": 77,
-                "out": 224,
+                "out": 248,
                 "ttft": 0.027,
-                "decode": 376.3
+                "decode": 436.3
               },
               {
                 "prompt": 73,
-                "out": 116,
+                "out": 97,
                 "ttft": 0.027,
-                "decode": 382.2
+                "decode": 422.2
               },
               {
                 "prompt": 63,
                 "out": 139,
                 "ttft": 0.024,
-                "decode": 379.9
+                "decode": 406.2
               },
               {
                 "prompt": 119,
-                "out": 256,
+                "out": 247,
                 "ttft": 0.029,
-                "decode": 388.4
+                "decode": 406.6
               },
               {
                 "prompt": 129,
                 "out": 256,
                 "ttft": 0.031,
-                "decode": 396.2
+                "decode": 423.5
               },
               {
                 "prompt": 63,
-                "out": 246,
+                "out": 218,
                 "ttft": 0.024,
-                "decode": 378.3
+                "decode": 400.3
               },
               {
                 "prompt": 63,
-                "out": 200,
+                "out": 193,
                 "ttft": 0.024,
-                "decode": 418.8
+                "decode": 426.8
               },
               {
                 "prompt": 67,
                 "out": 147,
                 "ttft": 0.026,
-                "decode": 406.9
+                "decode": 426.4
               },
               {
                 "prompt": 90,
                 "out": 194,
                 "ttft": 0.028,
-                "decode": 422.7
+                "decode": 427.8
               },
               {
                 "prompt": 87,
-                "out": 230,
+                "out": 256,
                 "ttft": 0.028,
-                "decode": 389.1
+                "decode": 426.4
               }
             ]
           },
           "rag": {
-            "decode_tok_s": 351.5,
-            "ttft_median_s": 0.065,
-            "ttft_p90_s": 0.069,
+            "decode_tok_s": 382.4,
+            "ttft_median_s": 0.056,
+            "ttft_p90_s": 0.06,
             "rows": [
               {
                 "prompt": 665,
                 "out": 256,
                 "ttft": 0.051,
-                "decode": 343.1
+                "decode": 373.8
               },
               {
                 "prompt": 736,
                 "out": 256,
-                "ttft": 0.065,
-                "decode": 375.6
+                "ttft": 0.056,
+                "decode": 404.1
               },
               {
                 "prompt": 799,
                 "out": 256,
-                "ttft": 0.069,
-                "decode": 356.0
+                "ttft": 0.06,
+                "decode": 351.3
               },
               {
                 "prompt": 675,
                 "out": 256,
-                "ttft": 0.064,
-                "decode": 334.1
+                "ttft": 0.055,
+                "decode": 387.3
               },
               {
                 "prompt": 718,
                 "out": 256,
-                "ttft": 0.065,
-                "decode": 322.3
+                "ttft": 0.056,
+                "decode": 369.0
               },
               {
                 "prompt": 772,
                 "out": 256,
-                "ttft": 0.068,
-                "decode": 343.3
+                "ttft": 0.059,
+                "decode": 353.7
               },
               {
                 "prompt": 715,
                 "out": 256,
-                "ttft": 0.065,
-                "decode": 361.5
+                "ttft": 0.056,
+                "decode": 393.3
               },
               {
                 "prompt": 705,
                 "out": 256,
-                "ttft": 0.065,
-                "decode": 359.5
+                "ttft": 0.056,
+                "decode": 362.8
               },
               {
                 "prompt": 758,
                 "out": 256,
-                "ttft": 0.066,
-                "decode": 376.1
+                "ttft": 0.057,
+                "decode": 458.4
               },
               {
                 "prompt": 803,
                 "out": 256,
-                "ttft": 0.068,
-                "decode": 350.8
+                "ttft": 0.06,
+                "decode": 391.6
               }
             ]
           },
           "code (HumanEval)": {
-            "decode_tok_s": 406.6,
+            "decode_tok_s": 650.9,
             "ttft_median_s": 0.032,
             "ttft_p90_s": 0.036,
             "rows": [
               {
                 "prompt": 160,
-                "out": 259,
-                "ttft": 0.046,
-                "decode": 399.1
+                "out": 265,
+                "ttft": 0.037,
+                "decode": 629.9
               },
               {
                 "prompt": 152,
                 "out": 233,
                 "ttft": 0.033,
-                "decode": 415.5
+                "decode": 617.8
               },
               {
                 "prompt": 121,
-                "out": 113,
+                "out": 102,
                 "ttft": 0.031,
-                "decode": 416.6
+                "decode": 805.2
               },
               {
                 "prompt": 155,
-                "out": 160,
+                "out": 161,
                 "ttft": 0.034,
-                "decode": 404.3
+                "decode": 793.3
               },
               {
                 "prompt": 154,
-                "out": 247,
+                "out": 243,
                 "ttft": 0.034,
-                "decode": 406.3
+                "decode": 591.8
               },
               {
                 "prompt": 130,
-                "out": 146,
+                "out": 168,
                 "ttft": 0.032,
-                "decode": 421.3
+                "decode": 646.5
               },
               {
                 "prompt": 150,
-                "out": 211,
+                "out": 238,
                 "ttft": 0.033,
-                "decode": 422.7
+                "decode": 612.0
               },
               {
                 "prompt": 130,
                 "out": 116,
                 "ttft": 0.032,
-                "decode": 425.8
+                "decode": 833.8
               },
               {
                 "prompt": 152,
                 "out": 165,
                 "ttft": 0.033,
-                "decode": 435.3
+                "decode": 750.0
               },
               {
                 "prompt": 136,
                 "out": 162,
                 "ttft": 0.032,
-                "decode": 426.5
+                "decode": 671.9
               },
               {
                 "prompt": 186,
-                "out": 384,
+                "out": 380,
                 "ttft": 0.034,
-                "decode": 376.9
+                "decode": 553.4
               },
               {
                 "prompt": 119,
-                "out": 130,
+                "out": 128,
                 "ttft": 0.031,
-                "decode": 375.3
+                "decode": 605.5
               },
               {
                 "prompt": 141,
-                "out": 160,
+                "out": 163,
                 "ttft": 0.032,
-                "decode": 413.2
+                "decode": 686.3
               },
               {
                 "prompt": 107,
                 "out": 111,
                 "ttft": 0.03,
-                "decode": 452.7
+                "decode": 663.2
               },
               {
                 "prompt": 94,
-                "out": 99,
+                "out": 88,
                 "ttft": 0.029,
-                "decode": 411.1
+                "decode": 683.3
               },
               {
                 "prompt": 106,
                 "out": 96,
                 "ttft": 0.03,
-                "decode": 417.7
+                "decode": 706.2
               },
               {
                 "prompt": 105,
                 "out": 85,
-                "ttft": 0.031,
-                "decode": 384.8
+                "ttft": 0.03,
+                "decode": 680.2
               },
               {
                 "prompt": 210,
-                "out": 223,
+                "out": 230,
                 "ttft": 0.036,
-                "decode": 388.4
+                "decode": 788.7
               },
               {
                 "prompt": 125,
-                "out": 194,
+                "out": 186,
                 "ttft": 0.031,
-                "decode": 407.1
+                "decode": 582.6
               },
               {
                 "prompt": 142,
-                "out": 193,
+                "out": 208,
                 "ttft": 0.032,
-                "decode": 407.7
+                "decode": 632.2
               }
             ]
           }
@@ -9183,12 +9182,12 @@
         "long": {
           "4K": {
             "prompt_tokens": 2055,
-            "runs": 1,
-            "prefill_tok_s": 15930.2,
-            "prefill_std": 0.0,
-            "ttft_s": 0.129,
-            "decode_at_depth_tok_s": 309.7,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 17774.8,
+            "prefill_std": 465.8,
+            "ttft_s": 0.116,
+            "decode_at_depth_tok_s": 376.9,
+            "decode_std": 4.4,
             "followup_ttft_s": 0.019,
             "answer": "no answer within 256 tokens",
             "correct": null,
@@ -9196,12 +9195,12 @@
           },
           "8K": {
             "prompt_tokens": 6168,
-            "runs": 1,
-            "prefill_tok_s": 16448.0,
-            "prefill_std": 0.0,
-            "ttft_s": 0.375,
-            "decode_at_depth_tok_s": 325.7,
-            "decode_std": 0.0,
+            "runs": 3,
+            "prefill_tok_s": 17133.4,
+            "prefill_std": 47.6,
+            "ttft_s": 0.36,
+            "decode_at_depth_tok_s": 366.9,
+            "decode_std": 21.8,
             "followup_ttft_s": 0.019,
             "answer": "no answer within 256 tokens",
             "correct": null,
@@ -9209,26 +9208,26 @@
           },
           "16K": {
             "prompt_tokens": 13520,
-            "runs": 1,
-            "prefill_tok_s": 16857.9,
-            "prefill_std": 0.0,
-            "ttft_s": 0.802,
-            "decode_at_depth_tok_s": 325.9,
-            "decode_std": 0.0,
-            "followup_ttft_s": 0.019,
+            "runs": 3,
+            "prefill_tok_s": 17355.6,
+            "prefill_std": 38.6,
+            "ttft_s": 0.779,
+            "decode_at_depth_tok_s": 366.6,
+            "decode_std": 15.0,
+            "followup_ttft_s": 0.02,
             "answer": "no answer within 256 tokens",
             "correct": null,
             "answer_text": ""
           },
           "32K": {
             "prompt_tokens": 29380,
-            "runs": 1,
-            "prefill_tok_s": 16608.3,
-            "prefill_std": 0.0,
-            "ttft_s": 1.769,
-            "decode_at_depth_tok_s": 321.9,
-            "decode_std": 0.0,
-            "followup_ttft_s": 0.02,
+            "runs": 3,
+            "prefill_tok_s": 17068.3,
+            "prefill_std": 46.9,
+            "ttft_s": 1.721,
+            "decode_at_depth_tok_s": 394.3,
+            "decode_std": 47.0,
+            "followup_ttft_s": 0.019,
             "answer": "no answer within 256 tokens",
             "correct": null,
             "answer_text": ""
@@ -9236,173 +9235,173 @@
           "224K": {
             "prompt_tokens": 242523,
             "runs": 1,
-            "prefill_tok_s": 15699.3,
+            "prefill_tok_s": 16564.6,
             "prefill_std": 0.0,
-            "ttft_s": 15.448,
-            "decode_at_depth_tok_s": 263.1,
+            "ttft_s": 14.641,
+            "decode_at_depth_tok_s": 229.4,
             "decode_std": 0.0,
-            "followup_ttft_s": 0.024,
+            "followup_ttft_s": 0.025,
             "answer": "no answer within 256 tokens",
             "correct": null,
             "answer_text": ""
           }
         },
-        "short_all_decode_tok_s": 359.8,
+        "short_all_decode_tok_s": 412.8,
         "agent": [
           [
             {
               "prompt": 2339,
               "out": 28,
-              "ttft": 0.151,
-              "decode": 362.4
+              "ttft": 0.15,
+              "decode": 401.0
             },
             {
               "prompt": 2733,
-              "out": 126,
+              "out": 86,
               "ttft": 0.048,
-              "decode": 337.2
+              "decode": 364.0
             },
             {
               "prompt": 2873,
-              "out": 30,
-              "ttft": 0.039,
-              "decode": 343.8
+              "out": 35,
+              "ttft": 0.04,
+              "decode": 466.5
             },
             {
               "prompt": 3041,
-              "out": 54,
-              "ttft": 0.036,
-              "decode": 360.5
+              "out": 56,
+              "ttft": 0.043,
+              "decode": 351.7
             },
             {
               "prompt": 3162,
-              "out": 49,
+              "out": 58,
               "ttft": 0.038,
-              "decode": 326.1
+              "decode": 387.4
             },
             {
               "prompt": 3317,
-              "out": 47,
-              "ttft": 0.036,
-              "decode": 331.9
+              "out": 51,
+              "ttft": 0.043,
+              "decode": 384.6
             },
             {
               "prompt": 4663,
-              "out": 132,
-              "ttft": 0.09,
-              "decode": 314.3
+              "out": 115,
+              "ttft": 0.089,
+              "decode": 367.1
             },
             {
               "prompt": 6068,
-              "out": 217,
-              "ttft": 0.093,
-              "decode": 322.6
+              "out": 149,
+              "ttft": 0.092,
+              "decode": 388.7
             }
           ],
           [
             {
               "prompt": 2339,
               "out": 28,
-              "ttft": 0.166,
-              "decode": 383.2
+              "ttft": 0.156,
+              "decode": 417.9
             },
             {
               "prompt": 2734,
-              "out": 142,
+              "out": 86,
               "ttft": 0.048,
-              "decode": 331.3
+              "decode": 385.3
             },
             {
               "prompt": 4163,
-              "out": 74,
-              "ttft": 0.093,
-              "decode": 344.9
+              "out": 122,
+              "ttft": 0.099,
+              "decode": 1181.7
             },
             {
               "prompt": 5045,
-              "out": 234,
+              "out": 137,
               "ttft": 0.069,
-              "decode": 328.2
+              "decode": 376.4
             },
             {
               "prompt": 5785,
-              "out": 241,
-              "ttft": 0.064,
-              "decode": 334.7
+              "out": 142,
+              "ttft": 0.063,
+              "decode": 352.4
             },
             {
               "prompt": 6400,
-              "out": 163,
+              "out": 182,
               "ttft": 0.058,
-              "decode": 338.8
+              "decode": 381.4
             },
             {
               "prompt": 7053,
-              "out": 179,
+              "out": 196,
               "ttft": 0.061,
-              "decode": 328.3
+              "decode": 378.9
             },
             {
               "prompt": 7721,
-              "out": 174,
-              "ttft": 0.062,
-              "decode": 329.9
+              "out": 172,
+              "ttft": 0.061,
+              "decode": 374.3
             }
           ],
           [
             {
               "prompt": 2339,
               "out": 28,
-              "ttft": 0.167,
-              "decode": 383.4
+              "ttft": 0.157,
+              "decode": 420.8
             },
             {
               "prompt": 2734,
-              "out": 113,
+              "out": 116,
               "ttft": 0.048,
-              "decode": 336.3
+              "decode": 347.8
             },
             {
               "prompt": 4128,
-              "out": 128,
-              "ttft": 0.093,
-              "decode": 314.9
+              "out": 164,
+              "ttft": 0.098,
+              "decode": 354.6
             },
             {
               "prompt": 5578,
-              "out": 186,
-              "ttft": 0.094,
-              "decode": 332.9
+              "out": 241,
+              "ttft": 0.093,
+              "decode": 346.9
             },
             {
               "prompt": 7011,
-              "out": 220,
-              "ttft": 0.094,
-              "decode": 319.4
+              "out": 196,
+              "ttft": 0.092,
+              "decode": 354.8
             },
             {
               "prompt": 8741,
               "out": 256,
-              "ttft": 0.112,
-              "decode": 322.8
+              "ttft": 0.109,
+              "decode": 335.2
             },
             {
               "prompt": 9085,
               "out": 256,
               "ttft": 0.047,
-              "decode": 316.7
+              "decode": 389.7
             },
             {
               "prompt": 10585,
               "out": 256,
-              "ttft": 0.097,
-              "decode": 306.5
+              "ttft": 0.095,
+              "decode": 369.8
             }
           ]
         ],
-        "agent_decode_tok_s": 327.0,
-        "agent_followup_ttft_median_s": 0.062,
-        "gpu_end": "Failed to initialize NVML: Driver/library version mismatch\nNVML library version: 595.112"
+        "agent_decode_tok_s": 377.6,
+        "agent_followup_ttft_median_s": 0.061,
+        "gpu_end": "NVIDIA GeForce RTX 4090, 2805 MHz, 400.00 W, 57"
       },
       "seppia-mtp-4090": {
         "bench": "llm-serving-bench v3.3",
@@ -10957,6 +10956,1578 @@
         "agent_decode_tok_s": 195.3,
         "agent_followup_ttft_median_s": 0.066,
         "gpu_end": "Failed to initialize NVML: Driver/library version mismatch\nNVML library version: 595.112"
+      },
+      "seppia-int8-plain-4090": {
+        "bench": "llm-serving-bench v3.3",
+        "dataset": "Francesco/llm-serving-bench@v3.3",
+        "label": "seppia R2 (395eded), Qwen4-35B-A3B UD-IQ4_XS, none, kv=int8, ctx=262144",
+        "url": "http://127.0.0.1:8091/v1",
+        "server": {
+          "object": "list",
+          "data": [
+            {
+              "id": "qwen4-35b-a3b",
+              "object": "model",
+              "created": 1796607143,
+              "owned_by": "seppia",
+              "max_model_len": 262144,
+              "input_modalities": [
+                "text"
+              ]
+            }
+          ]
+        },
+        "date": "2026-12-07 02:32",
+        "short": {
+          "mt_bench": {
+            "decode_tok_s": 244.9,
+            "ttft_median_s": 0.024,
+            "ttft_p90_s": 0.028,
+            "rows": [
+              {
+                "prompt": 44,
+                "out": 256,
+                "ttft": 0.025,
+                "decode": 245.0
+              },
+              {
+                "prompt": 68,
+                "out": 256,
+                "ttft": 0.026,
+                "decode": 244.8
+              },
+              {
+                "prompt": 79,
+                "out": 256,
+                "ttft": 0.027,
+                "decode": 244.7
+              },
+              {
+                "prompt": 61,
+                "out": 256,
+                "ttft": 0.023,
+                "decode": 244.8
+              },
+              {
+                "prompt": 44,
+                "out": 256,
+                "ttft": 0.021,
+                "decode": 245.0
+              },
+              {
+                "prompt": 52,
+                "out": 256,
+                "ttft": 0.022,
+                "decode": 244.8
+              },
+              {
+                "prompt": 54,
+                "out": 256,
+                "ttft": 0.022,
+                "decode": 244.7
+              },
+              {
+                "prompt": 52,
+                "out": 256,
+                "ttft": 0.022,
+                "decode": 245.8
+              },
+              {
+                "prompt": 63,
+                "out": 256,
+                "ttft": 0.024,
+                "decode": 244.7
+              },
+              {
+                "prompt": 118,
+                "out": 256,
+                "ttft": 0.028,
+                "decode": 244.4
+              }
+            ]
+          },
+          "translation": {
+            "decode_tok_s": 246.5,
+            "ttft_median_s": 0.022,
+            "ttft_p90_s": 0.027,
+            "rows": [
+              {
+                "prompt": 47,
+                "out": 220,
+                "ttft": 0.022,
+                "decode": 245.7
+              },
+              {
+                "prompt": 66,
+                "out": 159,
+                "ttft": 0.026,
+                "decode": 246.3
+              },
+              {
+                "prompt": 68,
+                "out": 142,
+                "ttft": 0.026,
+                "decode": 246.7
+              },
+              {
+                "prompt": 37,
+                "out": 97,
+                "ttft": 0.021,
+                "decode": 249.4
+              },
+              {
+                "prompt": 40,
+                "out": 155,
+                "ttft": 0.021,
+                "decode": 247.3
+              },
+              {
+                "prompt": 78,
+                "out": 176,
+                "ttft": 0.027,
+                "decode": 245.4
+              },
+              {
+                "prompt": 55,
+                "out": 161,
+                "ttft": 0.023,
+                "decode": 246.6
+              },
+              {
+                "prompt": 51,
+                "out": 129,
+                "ttft": 0.022,
+                "decode": 247.7
+              },
+              {
+                "prompt": 53,
+                "out": 151,
+                "ttft": 0.023,
+                "decode": 246.9
+              },
+              {
+                "prompt": 46,
+                "out": 245,
+                "ttft": 0.022,
+                "decode": 245.6
+              }
+            ]
+          },
+          "summarization": {
+            "decode_tok_s": 244.3,
+            "ttft_median_s": 0.051,
+            "ttft_p90_s": 0.067,
+            "rows": [
+              {
+                "prompt": 699,
+                "out": 256,
+                "ttft": 0.051,
+                "decode": 243.6
+              },
+              {
+                "prompt": 654,
+                "out": 256,
+                "ttft": 0.052,
+                "decode": 244.2
+              },
+              {
+                "prompt": 605,
+                "out": 256,
+                "ttft": 0.05,
+                "decode": 244.3
+              },
+              {
+                "prompt": 882,
+                "out": 256,
+                "ttft": 0.06,
+                "decode": 243.4
+              },
+              {
+                "prompt": 413,
+                "out": 238,
+                "ttft": 0.043,
+                "decode": 246.1
+              },
+              {
+                "prompt": 755,
+                "out": 256,
+                "ttft": 0.055,
+                "decode": 243.8
+              },
+              {
+                "prompt": 698,
+                "out": 256,
+                "ttft": 0.053,
+                "decode": 244.2
+              },
+              {
+                "prompt": 1143,
+                "out": 256,
+                "ttft": 0.067,
+                "decode": 243.2
+              },
+              {
+                "prompt": 624,
+                "out": 256,
+                "ttft": 0.05,
+                "decode": 244.7
+              },
+              {
+                "prompt": 449,
+                "out": 241,
+                "ttft": 0.044,
+                "decode": 245.5
+              }
+            ]
+          },
+          "qa": {
+            "decode_tok_s": 244.4,
+            "ttft_median_s": 0.02,
+            "ttft_p90_s": 0.022,
+            "rows": [
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.022,
+                "decode": 244.5
+              },
+              {
+                "prompt": 36,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.3
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.3
+              },
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.4
+              },
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.3
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.3
+              },
+              {
+                "prompt": 34,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 245.3
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.4
+              },
+              {
+                "prompt": 31,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.3
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.02,
+                "decode": 244.3
+              }
+            ]
+          },
+          "math_reasoning": {
+            "decode_tok_s": 244.7,
+            "ttft_median_s": 0.026,
+            "ttft_p90_s": 0.031,
+            "rows": [
+              {
+                "prompt": 77,
+                "out": 246,
+                "ttft": 0.027,
+                "decode": 244.8
+              },
+              {
+                "prompt": 73,
+                "out": 97,
+                "ttft": 0.026,
+                "decode": 247.5
+              },
+              {
+                "prompt": 63,
+                "out": 139,
+                "ttft": 0.024,
+                "decode": 246.3
+              },
+              {
+                "prompt": 119,
+                "out": 256,
+                "ttft": 0.029,
+                "decode": 243.4
+              },
+              {
+                "prompt": 129,
+                "out": 256,
+                "ttft": 0.031,
+                "decode": 243.4
+              },
+              {
+                "prompt": 63,
+                "out": 231,
+                "ttft": 0.023,
+                "decode": 244.7
+              },
+              {
+                "prompt": 63,
+                "out": 180,
+                "ttft": 0.024,
+                "decode": 245.1
+              },
+              {
+                "prompt": 67,
+                "out": 147,
+                "ttft": 0.026,
+                "decode": 245.8
+              },
+              {
+                "prompt": 90,
+                "out": 223,
+                "ttft": 0.027,
+                "decode": 244.4
+              },
+              {
+                "prompt": 87,
+                "out": 252,
+                "ttft": 0.028,
+                "decode": 244.5
+              }
+            ]
+          },
+          "rag": {
+            "decode_tok_s": 243.7,
+            "ttft_median_s": 0.054,
+            "ttft_p90_s": 0.057,
+            "rows": [
+              {
+                "prompt": 665,
+                "out": 256,
+                "ttft": 0.05,
+                "decode": 243.4
+              },
+              {
+                "prompt": 736,
+                "out": 256,
+                "ttft": 0.054,
+                "decode": 243.6
+              },
+              {
+                "prompt": 799,
+                "out": 256,
+                "ttft": 0.057,
+                "decode": 243.4
+              },
+              {
+                "prompt": 675,
+                "out": 256,
+                "ttft": 0.052,
+                "decode": 243.9
+              },
+              {
+                "prompt": 718,
+                "out": 256,
+                "ttft": 0.054,
+                "decode": 243.7
+              },
+              {
+                "prompt": 772,
+                "out": 256,
+                "ttft": 0.057,
+                "decode": 243.5
+              },
+              {
+                "prompt": 715,
+                "out": 256,
+                "ttft": 0.054,
+                "decode": 243.9
+              },
+              {
+                "prompt": 705,
+                "out": 256,
+                "ttft": 0.054,
+                "decode": 244.0
+              },
+              {
+                "prompt": 758,
+                "out": 256,
+                "ttft": 0.055,
+                "decode": 243.5
+              },
+              {
+                "prompt": 803,
+                "out": 256,
+                "ttft": 0.057,
+                "decode": 243.7
+              }
+            ]
+          },
+          "code (HumanEval)": {
+            "decode_tok_s": 245.0,
+            "ttft_median_s": 0.032,
+            "ttft_p90_s": 0.035,
+            "rows": [
+              {
+                "prompt": 160,
+                "out": 265,
+                "ttft": 0.036,
+                "decode": 245.1
+              },
+              {
+                "prompt": 152,
+                "out": 232,
+                "ttft": 0.033,
+                "decode": 245.1
+              },
+              {
+                "prompt": 121,
+                "out": 113,
+                "ttft": 0.031,
+                "decode": 245.6
+              },
+              {
+                "prompt": 155,
+                "out": 161,
+                "ttft": 0.034,
+                "decode": 245.0
+              },
+              {
+                "prompt": 154,
+                "out": 236,
+                "ttft": 0.034,
+                "decode": 245.0
+              },
+              {
+                "prompt": 130,
+                "out": 146,
+                "ttft": 0.032,
+                "decode": 244.8
+              },
+              {
+                "prompt": 150,
+                "out": 238,
+                "ttft": 0.033,
+                "decode": 245.0
+              },
+              {
+                "prompt": 130,
+                "out": 116,
+                "ttft": 0.032,
+                "decode": 245.1
+              },
+              {
+                "prompt": 152,
+                "out": 165,
+                "ttft": 0.033,
+                "decode": 244.8
+              },
+              {
+                "prompt": 136,
+                "out": 162,
+                "ttft": 0.032,
+                "decode": 244.8
+              },
+              {
+                "prompt": 186,
+                "out": 378,
+                "ttft": 0.034,
+                "decode": 244.9
+              },
+              {
+                "prompt": 119,
+                "out": 128,
+                "ttft": 0.031,
+                "decode": 244.9
+              },
+              {
+                "prompt": 141,
+                "out": 163,
+                "ttft": 0.032,
+                "decode": 244.7
+              },
+              {
+                "prompt": 107,
+                "out": 113,
+                "ttft": 0.03,
+                "decode": 245.6
+              },
+              {
+                "prompt": 94,
+                "out": 88,
+                "ttft": 0.029,
+                "decode": 247.1
+              },
+              {
+                "prompt": 106,
+                "out": 96,
+                "ttft": 0.03,
+                "decode": 246.3
+              },
+              {
+                "prompt": 105,
+                "out": 85,
+                "ttft": 0.03,
+                "decode": 246.9
+              },
+              {
+                "prompt": 210,
+                "out": 230,
+                "ttft": 0.035,
+                "decode": 244.8
+              },
+              {
+                "prompt": 125,
+                "out": 265,
+                "ttft": 0.031,
+                "decode": 244.4
+              },
+              {
+                "prompt": 142,
+                "out": 193,
+                "ttft": 0.032,
+                "decode": 244.3
+              }
+            ]
+          }
+        },
+        "long": {
+          "4K": {
+            "prompt_tokens": 2055,
+            "runs": 3,
+            "prefill_tok_s": 18351.1,
+            "prefill_std": 281.3,
+            "ttft_s": 0.112,
+            "decode_at_depth_tok_s": 231.0,
+            "decode_std": 0.1,
+            "followup_ttft_s": 0.019,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "8K": {
+            "prompt_tokens": 6168,
+            "runs": 3,
+            "prefill_tok_s": 17556.1,
+            "prefill_std": 57.8,
+            "ttft_s": 0.351,
+            "decode_at_depth_tok_s": 230.0,
+            "decode_std": 0.4,
+            "followup_ttft_s": 0.019,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "16K": {
+            "prompt_tokens": 13520,
+            "runs": 3,
+            "prefill_tok_s": 17844.3,
+            "prefill_std": 36.0,
+            "ttft_s": 0.758,
+            "decode_at_depth_tok_s": 228.8,
+            "decode_std": 0.4,
+            "followup_ttft_s": 0.019,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "32K": {
+            "prompt_tokens": 29380,
+            "runs": 3,
+            "prefill_tok_s": 17443.2,
+            "prefill_std": 57.1,
+            "ttft_s": 1.684,
+            "decode_at_depth_tok_s": 226.8,
+            "decode_std": 0.1,
+            "followup_ttft_s": 0.02,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "224K": {
+            "prompt_tokens": 242523,
+            "runs": 1,
+            "prefill_tok_s": 16615.7,
+            "prefill_std": 0.0,
+            "ttft_s": 14.596,
+            "decode_at_depth_tok_s": 213.9,
+            "decode_std": 0.0,
+            "followup_ttft_s": 0.028,
+            "answer": "B",
+            "correct": true,
+            "answer_text": "The correct answer is (B)."
+          }
+        },
+        "short_all_decode_tok_s": 244.7,
+        "agent": [
+          [
+            {
+              "prompt": 2339,
+              "out": 28,
+              "ttft": 0.147,
+              "decode": 247.6
+            },
+            {
+              "prompt": 2733,
+              "out": 86,
+              "ttft": 0.048,
+              "decode": 232.4
+            },
+            {
+              "prompt": 2873,
+              "out": 37,
+              "ttft": 0.038,
+              "decode": 244.2
+            },
+            {
+              "prompt": 3041,
+              "out": 56,
+              "ttft": 0.04,
+              "decode": 239.2
+            },
+            {
+              "prompt": 3162,
+              "out": 44,
+              "ttft": 0.036,
+              "decode": 241.8
+            },
+            {
+              "prompt": 3317,
+              "out": 52,
+              "ttft": 0.041,
+              "decode": 239.8
+            },
+            {
+              "prompt": 4663,
+              "out": 120,
+              "ttft": 0.087,
+              "decode": 230.7
+            },
+            {
+              "prompt": 6068,
+              "out": 149,
+              "ttft": 0.09,
+              "decode": 231.1
+            }
+          ],
+          [
+            {
+              "prompt": 2339,
+              "out": 28,
+              "ttft": 0.148,
+              "decode": 249.0
+            },
+            {
+              "prompt": 2734,
+              "out": 90,
+              "ttft": 0.048,
+              "decode": 233.1
+            },
+            {
+              "prompt": 4163,
+              "out": 122,
+              "ttft": 0.094,
+              "decode": 233.5
+            },
+            {
+              "prompt": 5045,
+              "out": 204,
+              "ttft": 0.068,
+              "decode": 231.0
+            },
+            {
+              "prompt": 5785,
+              "out": 148,
+              "ttft": 0.063,
+              "decode": 230.9
+            },
+            {
+              "prompt": 6400,
+              "out": 136,
+              "ttft": 0.058,
+              "decode": 231.7
+            },
+            {
+              "prompt": 7053,
+              "out": 152,
+              "ttft": 0.061,
+              "decode": 231.5
+            },
+            {
+              "prompt": 7721,
+              "out": 187,
+              "ttft": 0.061,
+              "decode": 231.3
+            }
+          ],
+          [
+            {
+              "prompt": 2339,
+              "out": 28,
+              "ttft": 0.149,
+              "decode": 248.6
+            },
+            {
+              "prompt": 2734,
+              "out": 147,
+              "ttft": 0.048,
+              "decode": 231.1
+            },
+            {
+              "prompt": 4128,
+              "out": 154,
+              "ttft": 0.089,
+              "decode": 231.5
+            },
+            {
+              "prompt": 5578,
+              "out": 150,
+              "ttft": 0.091,
+              "decode": 230.4
+            },
+            {
+              "prompt": 7011,
+              "out": 256,
+              "ttft": 0.09,
+              "decode": 229.8
+            },
+            {
+              "prompt": 8741,
+              "out": 256,
+              "ttft": 0.107,
+              "decode": 229.4
+            },
+            {
+              "prompt": 9085,
+              "out": 256,
+              "ttft": 0.047,
+              "decode": 229.3
+            },
+            {
+              "prompt": 10585,
+              "out": 253,
+              "ttft": 0.094,
+              "decode": 230.0
+            }
+          ]
+        ],
+        "agent_decode_tok_s": 231.8,
+        "agent_followup_ttft_median_s": 0.061,
+        "gpu_end": "NVIDIA GeForce RTX 4090, 2790 MHz, 400.00 W, 58"
+      },
+      "strata-4090": {
+        "bench": "llm-serving-bench v3.3",
+        "dataset": "Francesco/llm-serving-bench@v3.3",
+        "label": "strata 0.1.75.1, Qwen4-35B-A3B UD-IQ4_XS, mtp, kv=int8, ctx=262144",
+        "url": "http://127.0.0.1:8086/v1",
+        "server": {
+          "object": "list",
+          "data": [
+            {
+              "id": "qwen4-35b-a3b-ud-iq4_xs",
+              "object": "model",
+              "created": 1796607835,
+              "owned_by": "strata",
+              "status": {
+                "value": "loaded"
+              },
+              "max_model_len": 262144,
+              "context_length": 262144,
+              "max_context_length": 262144,
+              "limit": {
+                "context": 262144,
+                "output": 262136
+              },
+              "meta": {
+                "n_ctx": 262144,
+                "llamaswap": {
+                  "max_output_tokens": 262136
+                }
+              },
+              "architecture": {
+                "input_modalities": [
+                  "text"
+                ],
+                "output_modalities": [
+                  "text"
+                ]
+              }
+            }
+          ]
+        },
+        "date": "2026-12-07 02:43",
+        "short": {
+          "mt_bench": {
+            "decode_tok_s": 277.2,
+            "ttft_median_s": 0.155,
+            "ttft_p90_s": 0.28,
+            "rows": [
+              {
+                "prompt": 44,
+                "out": 256,
+                "ttft": 0.126,
+                "decode": 280.8
+              },
+              {
+                "prompt": 68,
+                "out": 254,
+                "ttft": 0.165,
+                "decode": 319.7
+              },
+              {
+                "prompt": 79,
+                "out": 256,
+                "ttft": 0.229,
+                "decode": 282.0
+              },
+              {
+                "prompt": 61,
+                "out": 256,
+                "ttft": 0.179,
+                "decode": 255.1
+              },
+              {
+                "prompt": 44,
+                "out": 256,
+                "ttft": 0.151,
+                "decode": 250.7
+              },
+              {
+                "prompt": 52,
+                "out": 256,
+                "ttft": 0.15,
+                "decode": 258.5
+              },
+              {
+                "prompt": 54,
+                "out": 256,
+                "ttft": 0.143,
+                "decode": 264.8
+              },
+              {
+                "prompt": 52,
+                "out": 256,
+                "ttft": 0.134,
+                "decode": 256.1
+              },
+              {
+                "prompt": 63,
+                "out": 256,
+                "ttft": 0.16,
+                "decode": 262.8
+              },
+              {
+                "prompt": 118,
+                "out": 256,
+                "ttft": 0.28,
+                "decode": 387.9
+              }
+            ]
+          },
+          "translation": {
+            "decode_tok_s": 327.9,
+            "ttft_median_s": 0.145,
+            "ttft_p90_s": 0.229,
+            "rows": [
+              {
+                "prompt": 47,
+                "out": 158,
+                "ttft": 0.134,
+                "decode": 325.9
+              },
+              {
+                "prompt": 66,
+                "out": 133,
+                "ttft": 0.164,
+                "decode": 361.2
+              },
+              {
+                "prompt": 68,
+                "out": 103,
+                "ttft": 0.166,
+                "decode": 353.4
+              },
+              {
+                "prompt": 37,
+                "out": 93,
+                "ttft": 0.111,
+                "decode": 307.2
+              },
+              {
+                "prompt": 40,
+                "out": 116,
+                "ttft": 0.117,
+                "decode": 321.2
+              },
+              {
+                "prompt": 78,
+                "out": 163,
+                "ttft": 0.229,
+                "decode": 338.8
+              },
+              {
+                "prompt": 55,
+                "out": 196,
+                "ttft": 0.153,
+                "decode": 332.7
+              },
+              {
+                "prompt": 51,
+                "out": 134,
+                "ttft": 0.152,
+                "decode": 347.1
+              },
+              {
+                "prompt": 53,
+                "out": 127,
+                "ttft": 0.132,
+                "decode": 358.4
+              },
+              {
+                "prompt": 46,
+                "out": 256,
+                "ttft": 0.138,
+                "decode": 287.4
+              }
+            ]
+          },
+          "summarization": {
+            "decode_tok_s": 300.9,
+            "ttft_median_s": 1.18,
+            "ttft_p90_s": 1.629,
+            "rows": [
+              {
+                "prompt": 699,
+                "out": 256,
+                "ttft": 1.327,
+                "decode": 293.9
+              },
+              {
+                "prompt": 654,
+                "out": 250,
+                "ttft": 1.08,
+                "decode": 280.2
+              },
+              {
+                "prompt": 605,
+                "out": 256,
+                "ttft": 0.941,
+                "decode": 318.7
+              },
+              {
+                "prompt": 882,
+                "out": 256,
+                "ttft": 1.416,
+                "decode": 303.9
+              },
+              {
+                "prompt": 413,
+                "out": 216,
+                "ttft": 0.687,
+                "decode": 303.4
+              },
+              {
+                "prompt": 755,
+                "out": 256,
+                "ttft": 1.336,
+                "decode": 304.7
+              },
+              {
+                "prompt": 698,
+                "out": 256,
+                "ttft": 1.271,
+                "decode": 304.9
+              },
+              {
+                "prompt": 1143,
+                "out": 256,
+                "ttft": 1.629,
+                "decode": 305.9
+              },
+              {
+                "prompt": 624,
+                "out": 256,
+                "ttft": 1.09,
+                "decode": 286.1
+              },
+              {
+                "prompt": 449,
+                "out": 252,
+                "ttft": 0.773,
+                "decode": 311.2
+              }
+            ]
+          },
+          "qa": {
+            "decode_tok_s": 273.7,
+            "ttft_median_s": 0.122,
+            "ttft_p90_s": 0.135,
+            "rows": [
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.13,
+                "decode": 260.3
+              },
+              {
+                "prompt": 36,
+                "out": 256,
+                "ttft": 0.135,
+                "decode": 284.2
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.128,
+                "decode": 258.6
+              },
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.116,
+                "decode": 279.2
+              },
+              {
+                "prompt": 32,
+                "out": 256,
+                "ttft": 0.12,
+                "decode": 305.3
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.119,
+                "decode": 281.9
+              },
+              {
+                "prompt": 34,
+                "out": 256,
+                "ttft": 0.125,
+                "decode": 271.9
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.117,
+                "decode": 269.6
+              },
+              {
+                "prompt": 31,
+                "out": 256,
+                "ttft": 0.12,
+                "decode": 280.5
+              },
+              {
+                "prompt": 33,
+                "out": 256,
+                "ttft": 0.131,
+                "decode": 252.6
+              }
+            ]
+          },
+          "math_reasoning": {
+            "decode_tok_s": 335.3,
+            "ttft_median_s": 0.221,
+            "ttft_p90_s": 0.284,
+            "rows": [
+              {
+                "prompt": 77,
+                "out": 234,
+                "ttft": 0.219,
+                "decode": 326.7
+              },
+              {
+                "prompt": 73,
+                "out": 117,
+                "ttft": 0.223,
+                "decode": 328.3
+              },
+              {
+                "prompt": 63,
+                "out": 175,
+                "ttft": 0.175,
+                "decode": 333.8
+              },
+              {
+                "prompt": 119,
+                "out": 256,
+                "ttft": 0.254,
+                "decode": 324.6
+              },
+              {
+                "prompt": 129,
+                "out": 256,
+                "ttft": 0.284,
+                "decode": 343.7
+              },
+              {
+                "prompt": 63,
+                "out": 251,
+                "ttft": 0.18,
+                "decode": 320.0
+              },
+              {
+                "prompt": 63,
+                "out": 179,
+                "ttft": 0.162,
+                "decode": 352.4
+              },
+              {
+                "prompt": 67,
+                "out": 147,
+                "ttft": 0.173,
+                "decode": 363.3
+              },
+              {
+                "prompt": 90,
+                "out": 208,
+                "ttft": 0.238,
+                "decode": 349.3
+              },
+              {
+                "prompt": 87,
+                "out": 178,
+                "ttft": 0.235,
+                "decode": 326.7
+              }
+            ]
+          },
+          "rag": {
+            "decode_tok_s": 303.1,
+            "ttft_median_s": 0.661,
+            "ttft_p90_s": 0.917,
+            "rows": [
+              {
+                "prompt": 665,
+                "out": 256,
+                "ttft": 0.917,
+                "decode": 305.5
+              },
+              {
+                "prompt": 736,
+                "out": 256,
+                "ttft": 0.8,
+                "decode": 342.2
+              },
+              {
+                "prompt": 799,
+                "out": 256,
+                "ttft": 0.796,
+                "decode": 301.8
+              },
+              {
+                "prompt": 675,
+                "out": 256,
+                "ttft": 0.728,
+                "decode": 280.8
+              },
+              {
+                "prompt": 718,
+                "out": 256,
+                "ttft": 0.662,
+                "decode": 303.3
+              },
+              {
+                "prompt": 772,
+                "out": 256,
+                "ttft": 0.661,
+                "decode": 296.7
+              },
+              {
+                "prompt": 715,
+                "out": 256,
+                "ttft": 0.602,
+                "decode": 292.6
+              },
+              {
+                "prompt": 705,
+                "out": 256,
+                "ttft": 0.542,
+                "decode": 287.7
+              },
+              {
+                "prompt": 758,
+                "out": 256,
+                "ttft": 0.505,
+                "decode": 341.5
+              },
+              {
+                "prompt": 803,
+                "out": 256,
+                "ttft": 0.537,
+                "decode": 291.0
+              }
+            ]
+          },
+          "code (HumanEval)": {
+            "decode_tok_s": 423.2,
+            "ttft_median_s": 0.172,
+            "ttft_p90_s": 0.214,
+            "rows": [
+              {
+                "prompt": 160,
+                "out": 199,
+                "ttft": 0.214,
+                "decode": 413.0
+              },
+              {
+                "prompt": 152,
+                "out": 237,
+                "ttft": 0.228,
+                "decode": 405.5
+              },
+              {
+                "prompt": 121,
+                "out": 102,
+                "ttft": 0.188,
+                "decode": 478.5
+              },
+              {
+                "prompt": 155,
+                "out": 161,
+                "ttft": 0.204,
+                "decode": 472.8
+              },
+              {
+                "prompt": 154,
+                "out": 247,
+                "ttft": 0.214,
+                "decode": 396.4
+              },
+              {
+                "prompt": 130,
+                "out": 146,
+                "ttft": 0.16,
+                "decode": 468.9
+              },
+              {
+                "prompt": 150,
+                "out": 233,
+                "ttft": 0.195,
+                "decode": 430.8
+              },
+              {
+                "prompt": 130,
+                "out": 116,
+                "ttft": 0.162,
+                "decode": 476.8
+              },
+              {
+                "prompt": 152,
+                "out": 165,
+                "ttft": 0.168,
+                "decode": 450.1
+              },
+              {
+                "prompt": 136,
+                "out": 162,
+                "ttft": 0.165,
+                "decode": 410.8
+              },
+              {
+                "prompt": 186,
+                "out": 384,
+                "ttft": 0.197,
+                "decode": 384.3
+              },
+              {
+                "prompt": 119,
+                "out": 117,
+                "ttft": 0.172,
+                "decode": 442.3
+              },
+              {
+                "prompt": 141,
+                "out": 163,
+                "ttft": 0.182,
+                "decode": 433.4
+              },
+              {
+                "prompt": 107,
+                "out": 113,
+                "ttft": 0.14,
+                "decode": 423.8
+              },
+              {
+                "prompt": 94,
+                "out": 135,
+                "ttft": 0.156,
+                "decode": 386.5
+              },
+              {
+                "prompt": 106,
+                "out": 96,
+                "ttft": 0.173,
+                "decode": 443.4
+              },
+              {
+                "prompt": 105,
+                "out": 85,
+                "ttft": 0.164,
+                "decode": 408.1
+              },
+              {
+                "prompt": 210,
+                "out": 225,
+                "ttft": 0.177,
+                "decode": 474.2
+              },
+              {
+                "prompt": 125,
+                "out": 186,
+                "ttft": 0.155,
+                "decode": 401.8
+              },
+              {
+                "prompt": 142,
+                "out": 202,
+                "ttft": 0.165,
+                "decode": 411.5
+              }
+            ]
+          }
+        },
+        "long": {
+          "4K": {
+            "prompt_tokens": 2055,
+            "runs": 3,
+            "prefill_tok_s": 4572.9,
+            "prefill_std": 1523.2,
+            "ttft_s": 0.494,
+            "decode_at_depth_tok_s": 276.4,
+            "decode_std": 3.1,
+            "followup_ttft_s": 0.08,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "8K": {
+            "prompt_tokens": 6168,
+            "runs": 3,
+            "prefill_tok_s": 6826.7,
+            "prefill_std": 1555.2,
+            "ttft_s": 0.941,
+            "decode_at_depth_tok_s": 295.1,
+            "decode_std": 12.1,
+            "followup_ttft_s": 0.096,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "16K": {
+            "prompt_tokens": 13520,
+            "runs": 3,
+            "prefill_tok_s": 8273.1,
+            "prefill_std": 1320.4,
+            "ttft_s": 1.665,
+            "decode_at_depth_tok_s": 287.1,
+            "decode_std": 1.7,
+            "followup_ttft_s": 0.098,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "32K": {
+            "prompt_tokens": 29380,
+            "runs": 3,
+            "prefill_tok_s": 9202.8,
+            "prefill_std": 679.4,
+            "ttft_s": 3.205,
+            "decode_at_depth_tok_s": 269.7,
+            "decode_std": 14.8,
+            "followup_ttft_s": 0.149,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          },
+          "224K": {
+            "prompt_tokens": 242523,
+            "runs": 1,
+            "prefill_tok_s": 8324.4,
+            "prefill_std": 0.0,
+            "ttft_s": 29.134,
+            "decode_at_depth_tok_s": 256.1,
+            "decode_std": 0.0,
+            "followup_ttft_s": 1.791,
+            "answer": "no answer within 256 tokens",
+            "correct": null,
+            "answer_text": ""
+          }
+        },
+        "short_all_decode_tok_s": 317.1,
+        "agent": [
+          [
+            {
+              "prompt": 2339,
+              "out": 28,
+              "ttft": 1.025,
+              "decode": 384.3
+            },
+            {
+              "prompt": 2733,
+              "out": 96,
+              "ttft": 0.226,
+              "decode": 288.1
+            },
+            {
+              "prompt": 2873,
+              "out": 48,
+              "ttft": 0.147,
+              "decode": 306.1
+            },
+            {
+              "prompt": 3041,
+              "out": 56,
+              "ttft": 0.153,
+              "decode": 333.7
+            },
+            {
+              "prompt": 3162,
+              "out": 45,
+              "ttft": 0.123,
+              "decode": 317.7
+            },
+            {
+              "prompt": 3317,
+              "out": 46,
+              "ttft": 0.131,
+              "decode": 368.9
+            },
+            {
+              "prompt": 4663,
+              "out": 185,
+              "ttft": 0.476,
+              "decode": 297.4
+            },
+            {
+              "prompt": 6068,
+              "out": 200,
+              "ttft": 0.297,
+              "decode": 305.4
+            }
+          ],
+          [
+            {
+              "prompt": 2339,
+              "out": 28,
+              "ttft": 0.139,
+              "decode": 360.0
+            },
+            {
+              "prompt": 2734,
+              "out": 121,
+              "ttft": 0.128,
+              "decode": 288.5
+            },
+            {
+              "prompt": 4163,
+              "out": 122,
+              "ttft": 0.337,
+              "decode": 574.6
+            },
+            {
+              "prompt": 5045,
+              "out": 132,
+              "ttft": 0.256,
+              "decode": 282.5
+            },
+            {
+              "prompt": 5785,
+              "out": 119,
+              "ttft": 0.164,
+              "decode": 283.0
+            },
+            {
+              "prompt": 6400,
+              "out": 81,
+              "ttft": 0.177,
+              "decode": 390.7
+            },
+            {
+              "prompt": 7053,
+              "out": 113,
+              "ttft": 0.169,
+              "decode": 467.4
+            },
+            {
+              "prompt": 7721,
+              "out": 231,
+              "ttft": 0.158,
+              "decode": 278.3
+            }
+          ],
+          [
+            {
+              "prompt": 2339,
+              "out": 28,
+              "ttft": 0.117,
+              "decode": 360.4
+            },
+            {
+              "prompt": 2734,
+              "out": 66,
+              "ttft": 0.136,
+              "decode": 291.8
+            },
+            {
+              "prompt": 4128,
+              "out": 135,
+              "ttft": 0.286,
+              "decode": 324.7
+            },
+            {
+              "prompt": 5578,
+              "out": 197,
+              "ttft": 0.292,
+              "decode": 306.4
+            },
+            {
+              "prompt": 7011,
+              "out": 256,
+              "ttft": 0.292,
+              "decode": 332.5
+            },
+            {
+              "prompt": 8741,
+              "out": 75,
+              "ttft": 0.318,
+              "decode": 362.0
+            },
+            {
+              "prompt": 9085,
+              "out": 256,
+              "ttft": 0.141,
+              "decode": 302.0
+            },
+            {
+              "prompt": 10585,
+              "out": 256,
+              "ttft": 0.288,
+              "decode": 298.8
+            }
+          ]
+        ],
+        "agent_decode_tok_s": 317.5,
+        "agent_followup_ttft_median_s": 0.177,
+        "gpu_end": "NVIDIA GeForce RTX 4090, 2805 MHz, 400.00 W, 57"
       }
     }
   }

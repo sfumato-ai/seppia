@@ -222,24 +222,23 @@ def main() -> None:
     plot_drafter_tiers_3090(r3090, args.out_dir / "fig_qwen4_3090_drafters.png", args.dpi)
 
     dec_4090 = [
-        ("seppia-int8-dflash2-4090", "seppia v0.5.0 DFlash2 (kv=int8, 262K)"),
-        ("seppia-dflash2-4090", "seppia v0.5.0 DFlash2 (kv=seal2, 512K)"),
-        ("strata-4090", "Strata 0.2.27 MTP (int8, 262K)"),
-        ("seppia-int8-mtp-4090", "seppia v0.5.0 MTP (kv=int8, 262K)"),
-        ("seppia-plain-4090", "seppia v0.5.0 Plain (kv=seal2, 512K)"),
+        ("seppia-int8-dflash2-4090", "seppia DFlash2 (kv=int8, 262K)"),
+        ("seppia-dflash2-4090", "seppia DFlash2 (kv=seal2, 512K)"),
+        ("seppia-int8-mtp-4090", "seppia MTP (kv=int8, 262K)"),
+        ("strata-4090", "Strata 0.1.75.1 MTP (int8, 262K)"),
+        ("seppia-int8-plain-4090", "seppia Plain (kv=int8, 262K)"),
         ("llamacpp-4090", "llama.cpp b12977 Plain (q8_0, 262K)"),
     ]
     pre_4090 = [
-        ("seppia-int8-dflash2-4090", "seppia v0.5.0 (kv=int8, 262K)"),
-        ("seppia-dflash2-4090", "seppia v0.5.0 (kv=seal2, 512K)"),
-        ("strata-4090", "Strata 0.2.27 (int8, 262K)"),
+        ("seppia-int8-dflash2-4090", "seppia (kv=int8, 262K)"),
+        ("seppia-dflash2-4090", "seppia (kv=seal2, 512K)"),
+        ("strata-4090", "Strata 0.1.75.1 (int8, 262K)"),
         ("llamacpp-4090", "llama.cpp b12977 (q8_0, 262K)"),
     ]
     has_comp_4090 = "strata-4090" in r4090 or "llamacpp-4090" in r4090
     footer_4090 = (
         "Harness: benchmark/bench.py (llm-serving-bench v3.3) · vision=off · temp=0.0 · identical warmup · "
-        "seppia v0.5.0 max ctx=1M (seal2) · vLLM 0.34.0 & SGLang 1.0.0: N/A (OOM on 24 GiB)"
-        + ("" if has_comp_4090 else " · Strata 0.2.27 & llama.cpp b12977 on 4090 pending host NVML reboot")
+        "seppia max ctx=1M (seal2) · Strata 0.1.75.1 & seppia matched at 262K int8 KV · vLLM 0.34.0 & SGLang 1.0.0: N/A (OOM on 24 GiB)"
     )
     plot_gpu_two_panel(
         "Qwen4-35B-A3B (UD-IQ4_XS) — RTX 4090 (24 GiB) Decode & Cold Prefill Benchmark",
