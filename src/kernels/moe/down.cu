@@ -770,12 +770,12 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
     }
 }
 
-template <int kH, int kI, int kExperts>
-void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-               const Expert& expert, const float* conv_w, float* conv_state,
-               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream) {
+void validate_down_args(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+                        const Expert& expert, const float* conv_w, const float* conv_state,
+                        const float* out_f32, const float* conv_hist_f32, const Shape& shape) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::down: m must be in 1..8");
+    SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
+                 "moe::down: invalid MoE shape");
     SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr &&
                      expert.w2 != nullptr && out_f32 != nullptr,
                  "moe::down: null argument");
@@ -785,14 +785,23 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                  "moe::down: conv_hist_f32 requires conv_w");
 
     const ExpertFormat fmt = expert.w2_format;
+    SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::down: exl3 requires exl3_up_down_slots");
     if (fmt == ExpertFormat::nvfp4) {
         SEPPIA_CHECK(expert.w2_scale != nullptr && expert.w2_factor != nullptr,
                      "moe::down: nvfp4 requires w2_scale and w2_factor");
     } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8 requires w2_scale");
     }
-    SEPPIA_CHECK(kI % expert_block_qk(fmt) == 0,
-                 "moe::down: inter dim is not divisible by expert w2 block size");
+    SEPPIA_CHECK((shape.inter % 32) == 0 && (shape.inter % expert_block_qk(fmt)) == 0,
+                 "moe::down: inter dim must be divisible by 32 and expert w2 block size");
+}
+
+template <int kH, int kI, int kExperts>
+void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+               const Expert& expert, const float* conv_w, float* conv_state,
+               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               const LaunchPolicy& policy, cudaStream_t stream) {
+    const ExpertFormat fmt = expert.w2_format;
 
     bool use_split = false;
     if (fmt == ExpertFormat::nvfp4) {
@@ -862,7 +871,6 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     });
 }
 
-
 template <ExpertFormat k_fmt, bool Tree>
 __global__ void __launch_bounds__(256, 1)
 moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
@@ -914,28 +922,7 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                   float* conv_hist_f32, const uint8_t* tree_mask, const LaunchPolicy& policy,
                   const Shape& shape, cudaStream_t stream) {
-    SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::down: m must be in 1..8");
-    SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
-                 "moe::down: invalid MoE shape");
-    SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr &&
-                     expert.w2 != nullptr && out_f32 != nullptr,
-                 "moe::down: null argument");
-    SEPPIA_CHECK((conv_w == nullptr) == (conv_state == nullptr),
-                 "moe::down: conv_w and conv_state must both be null or both non-null");
-    SEPPIA_CHECK(conv_w != nullptr || conv_hist_f32 == nullptr,
-                 "moe::down: conv_hist_f32 requires conv_w");
-
     const ExpertFormat fmt = expert.w2_format;
-    SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::down: exl3 requires exl3_up_down_slots");
-    if (fmt == ExpertFormat::nvfp4) {
-        SEPPIA_CHECK(expert.w2_scale != nullptr && expert.w2_factor != nullptr,
-                     "moe::down: nvfp4 requires w2_scale and w2_factor");
-    } else if (fmt == ExpertFormat::mxfp8) {
-        SEPPIA_CHECK(expert.w2_scale != nullptr, "moe::down: mxfp8 requires w2_scale");
-    }
-    SEPPIA_CHECK((shape.inter % 32) == 0 && (shape.inter % expert_block_qk(fmt)) == 0,
-                 "moe::down: inter dim must be divisible by 32 and expert w2 block size");
-
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const bool use_tree = tree_mask != nullptr && m > 1;
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
@@ -952,31 +939,15 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
     });
 }
 
-}  // namespace
-
-void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-          const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-          float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
-          cudaStream_t stream, const Shape& shape) {
+void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
+                   float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+                   const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
+                   const char* err) {
+    validate_down_args(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
+                       shape);
     if (shape.has_fast_tile()) {
-        dispatch_tile_spec(shape, "moe::down: unsupported MoE shape", [&](auto dims) {
-            using D = decltype(dims);
-            down_impl<D::k_h, D::k_i, D::k_experts>(act_bf16, m, idx, wts, expert, conv_w,
-                                                    conv_state, out_f32, conv_hist_f32, nullptr, ws,
-                                                    policy, stream);
-        });
-        return;
-    }
-    down_runtime(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32, nullptr,
-                 policy, shape, stream);
-}
-
-void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-               const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
-    if (shape.has_fast_tile()) {
-        dispatch_tile_spec(shape, "moe::down_tree: unsupported MoE shape", [&](auto dims) {
+        dispatch_tile_spec(shape, err, [&](auto dims) {
             using D = decltype(dims);
             down_impl<D::k_h, D::k_i, D::k_experts>(act_bf16, m, idx, wts, expert, conv_w,
                                                     conv_state, out_f32, conv_hist_f32, tree_mask,
@@ -986,6 +957,24 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     }
     down_runtime(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                  tree_mask, policy, shape, stream);
+}
+
+}  // namespace
+
+void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+          const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
+          float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
+          cudaStream_t stream, const Shape& shape) {
+    down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
+                  nullptr, ws, policy, stream, shape, "moe::down: unsupported MoE shape");
+}
+
+void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+               const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
+               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+    down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
+                  tree_mask, ws, policy, stream, shape, "moe::down_tree: unsupported MoE shape");
 }
 
 }  // namespace seppia::kernels::moe

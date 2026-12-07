@@ -1618,7 +1618,9 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
 }
 
 bool fast_smem_fits(const LaunchPolicy& policy, int smem_bytes) noexcept {
-    return policy.smem_block_optin_bytes == 0 || policy.smem_block_optin_bytes >= smem_bytes;
+    const int limit_bytes =
+        policy.smem_block_optin_bytes > 0 ? policy.smem_block_optin_bytes : 101376;
+    return smem_bytes <= limit_bytes;
 }
 
 template <WgemmMode k_mode, bool k_allow_n_tail = false>
@@ -1819,29 +1821,23 @@ void launch_quantize_8bit(const uint16_t* x_bf16, int rows, int cols, uint8_t* o
 }
 
 template <WgemmMode k_mode, class Fn>
-void dispatch_wgemm_shape(const Shape& shape, const char*, Fn&& fn) {
-    auto invoke = [&](auto h_c, auto i_c, auto down_soft_c) {
+void dispatch_wgemm_shape(const Shape& shape, Fn&& fn) {
+    auto invoke = [&](auto h_c, auto i_c) {
         if constexpr (k_mode == WgemmMode::up) {
-            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
-                fn(std::integral_constant<int, std::decay_t<decltype(h_c)>::value>{},
-                   std::integral_constant<int, std::decay_t<decltype(i_c)>::value>{}, soft_c);
-            });
+            dispatch_bool(shape.softcap_act, [&](auto soft_c) { fn(h_c, i_c, soft_c); });
         } else {
-            fn(h_c, i_c, down_soft_c);
+            fn(h_c, i_c, std::false_type{});
         }
     };
     switch (shape.tile_spec()) {
         case TileSpec::h2304_i1152_e128:
-            invoke(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{},
-                   std::true_type{});
+            invoke(std::integral_constant<int, 2304>{}, std::integral_constant<int, 1152>{});
             return;
         case TileSpec::h2048_i512_e256:
-            invoke(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{},
-                   std::false_type{});
+            invoke(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{});
             return;
         case TileSpec::generic:
-            invoke(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{},
-                   std::false_type{});
+            invoke(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
             return;
     }
 }
@@ -1933,8 +1929,7 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
                    const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&, cudaStream_t stream) {
-    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up: invalid args",
-                                        [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
@@ -1944,8 +1939,7 @@ void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
 
 void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
                 const RouteWork& work, uint16_t* down_bf16, const LaunchPolicy&, cudaStream_t stream) {
-    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down: invalid args",
-                                          [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
@@ -1976,8 +1970,7 @@ void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8,
 void wgemm_gate_up_fp8(const Expert& expert, const uint8_t* x_fp8, const float* x_scales,
                        int tokens, const RouteWork& work, uint16_t* act_bf16,
                        const LaunchPolicy& policy, cudaStream_t stream) {
-    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up_fp8: invalid arguments",
-                                        [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_fp8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                       WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
@@ -1989,8 +1982,7 @@ void wgemm_gate_up_fp8(const Expert& expert, const uint8_t* x_fp8, const float* 
 void wgemm_down_fp8(const Expert& expert, const uint8_t* act_fp8, const float* act_scales,
                     int tokens, const RouteWork& work, uint16_t* down_bf16,
                     const LaunchPolicy& policy, cudaStream_t stream) {
-    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down_fp8: invalid arguments",
-                                          [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_fp8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                       WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
@@ -2020,8 +2012,7 @@ void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
 void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x_scales,
                         int tokens, const RouteWork& work, uint16_t* act_bf16,
                         const LaunchPolicy& policy, cudaStream_t stream) {
-    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up_int8: invalid arguments",
-                                        [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
@@ -2033,8 +2024,7 @@ void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x
 void wgemm_down_int8(const Expert& expert, const int8_t* act_i8, const float* act_scales,
                      int tokens, const RouteWork& work, uint16_t* down_bf16,
                      const LaunchPolicy& policy, cudaStream_t stream) {
-    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down_int8: invalid arguments",
-                                          [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,

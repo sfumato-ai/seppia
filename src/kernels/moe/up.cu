@@ -463,21 +463,31 @@ void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, cons
                           idx, w, m, out_bf16));
 }
 
-template <int kH, int kI, int kExperts, bool k_softcap>
-void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-             uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream) {
-    using D = MoeDims<kH, kI, kExperts>;
+void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+                      const uint16_t* out_bf16, const Shape& shape) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
-    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
+    SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
+                 "moe::up: invalid MoE shape");
+    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
+                     out_bf16 != nullptr,
                  "moe::up: null argument");
     const ExpertFormat fmt = expert.w13_format;
+    SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::up: exl3 requires exl3_up_down_slots");
     if (fmt == ExpertFormat::nvfp4) {
         SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
                      "moe::up: nvfp4 requires w13_scale and w13_factor");
     } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
     }
-    SEPPIA_CHECK(kH % expert_block_qk(fmt) == 0, "moe::up: hidden dim not divisible by block size");
+    SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.hidden % expert_block_qk(fmt)) == 0,
+                 "moe::up: hidden dim must be divisible by 32 and expert block size");
+}
+
+template <int kH, int kI, int kExperts, bool k_softcap>
+void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+             uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream) {
+    using D = MoeDims<kH, kI, kExperts>;
+    const ExpertFormat fmt = expert.w13_format;
 
     const bool split = expert.gate_up == GateUpLayout::split;
     const bool enable_pdl = policy.pdl;
@@ -626,7 +636,6 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
     }
 }
 
-
 template <ExpertFormat k_fmt, bool k_split, bool k_softcap>
 __global__ void __launch_bounds__(256, 1)
 moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
@@ -674,23 +683,7 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
 void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                 uint16_t* out_bf16, const LaunchPolicy& policy, const Shape& shape,
                 cudaStream_t stream) {
-    SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
-    SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
-                 "moe::up: invalid MoE shape");
-    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
-                     out_bf16 != nullptr,
-                 "moe::up: null argument");
     const ExpertFormat fmt = expert.w13_format;
-    SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::up: exl3 requires exl3_up_down_slots");
-    if (fmt == ExpertFormat::nvfp4) {
-        SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
-                     "moe::up: nvfp4 requires w13_scale and w13_factor");
-    } else if (fmt == ExpertFormat::mxfp8) {
-        SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
-    }
-    SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.hidden % expert_block_qk(fmt)) == 0,
-                 "moe::up: hidden dim must be divisible by 32 and expert block size");
-
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const bool split = expert.gate_up == GateUpLayout::split;
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, 8)),
@@ -714,6 +707,7 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
         const Shape& shape) {
+    validate_up_args(x_bf16, m, idx, expert, out_bf16, shape);
     if (shape.has_fast_tile()) {
         dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
             using D = decltype(dims);
