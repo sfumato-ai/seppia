@@ -983,7 +983,8 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
         hc_rows + static_cast<std::size_t>(accepted) * static_cast<std::size_t>(hc_dim), 1, hc_dim};
     const bool stochastic = temperature > 0.0f;
 
-    if (!rt_.weights_->embed_on_host && graphs_enabled_ && accepted <= k_max_decode_m) {
+    if (!rt_.weights_->embed_on_host && graphs_enabled_ && accepted <= k_max_decode_m &&
+        hc_rows == rt_.state_->dev_hc_mid) {
         const int steps = (chain_cell0 >= 0 && chain_cell0 < max_ctx_tokens_)
                               ? std::min(max_steps_, max_ctx_tokens_ - chain_cell0)
                               : 0;
@@ -1068,23 +1069,29 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
     const bool stochastic = temperature > 0.0f;
     auto s = static_cast<cudaStream_t>(stream);
 
-    stage_step_inputs(anchor_token, kv_tokens, kv_cell0, chain_cell0, steps, temperature, seed,
+    const bool split_kv = accepted > k_max_decode_m || rt_.weights_->embed_on_host;
+    if (split_kv && accepted > 0) {
+        run_kv_pairs(kv_tokens, kv_hc_rows, kv_cell0, stream);
+    }
+    const std::span<const int32_t> staged_kv = split_kv ? std::span<const int32_t>{} : kv_tokens;
+    const int staged_acc = static_cast<int>(staged_kv.size());
+    stage_step_inputs(anchor_token, staged_kv, kv_cell0, chain_cell0, steps, temperature, seed,
                       stream);
     auto emit_body = [&] {
         nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-        if (accepted > 0) {
-            emit_kv_only(c, accepted, dev_step_stage_->kv_toks, {},
-                         {kv_hc_rows, accepted, hd}, 0, 0, dev_step_stage_->kv_pos);
+        if (staged_acc > 0) {
+            emit_kv_only(c, staged_acc, dev_step_stage_->kv_toks, {},
+                         {kv_hc_rows, staged_acc, hd}, 0, 0, dev_step_stage_->kv_pos);
         }
         emit_chain(c, 0, 1, first_hc_in, draft_vocab, stochastic);
     };
-    if (!rt_.weights_->embed_on_host && graphs_enabled_ && accepted <= k_max_decode_m) {
-        const MtpGraphKey key{mode, accepted, 1, draft_vocab, taps_key, stochastic};
+    const bool stable_taps = (taps_key == nullptr || taps_key == rt_.state_->dev_hc_mid);
+    if (!rt_.weights_->embed_on_host && graphs_enabled_ && !split_kv && stable_taps) {
+        const MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, stochastic};
         replay_or_emit(draft_graphs_, key, s, emit_body);
     } else if (!rt_.weights_->embed_on_host) {
         emit_body();
     } else {
-        if (accepted > 0) run_kv_pairs(kv_tokens, kv_hc_rows, kv_cell0, stream);
         stage_single_host_embed(anchor_token, stream);
         nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
         emit_draft_step(c, 0, nullptr, dev_embed_stage_, first_hc_in, dev_step_stage_->step_pos,
@@ -1251,7 +1258,8 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens,
     if (n <= 0) return;
     const std::span<const int32_t> clipped = tokens.subspan(0, static_cast<std::size_t>(n));
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
-    if (!rt_.weights_->embed_on_host && graphs_enabled_ && n <= k_max_decode_m) {
+    if (!rt_.weights_->embed_on_host && graphs_enabled_ && n <= k_max_decode_m &&
+        (hc_rows == rt_.state_->dev_hc_mid || hc_rows == dev_pending_hc_)) {
         const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
         const int hc_dim = hc_count * rt_.model_.hidden;
         auto s = static_cast<cudaStream_t>(stream);

@@ -2,16 +2,21 @@
 
 #include "core/host/os.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace seppia::draft {
 
 inline constexpr int k_suffix_max_tokens = 7;
+inline constexpr int k_suffix_wide_max_tokens = 127;
+inline constexpr int k_suffix_aimd_min_tokens = 8;
+inline constexpr int k_suffix_aimd_init_tokens = 16;
 inline constexpr int k_suffix_max_match = 64;
 inline constexpr int k_suffix_buckets = 65536;
 inline constexpr int k_suffix_max_probe = 64;
@@ -39,6 +44,42 @@ struct SuffixMatch {
         return total_ties <= 1 || support * 2 >= total_ties;
     }
 };
+
+struct SuffixWideMatch {
+    int count = 0;
+    int match_len = 0;
+    bool from_corpus = false;
+    int support = 0;
+    int total_ties = 0;
+
+    constexpr bool is_strong() const noexcept {
+        return count > 0 && (from_corpus ? (match_len >= 8) : (match_len >= 7));
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<SuffixWideMatch>);
+static_assert(!std::is_polymorphic_v<SuffixWideMatch>);
+
+class SuffixAimd {
+  public:
+    constexpr void reset() noexcept { window_tokens_ = k_suffix_aimd_init_tokens; }
+    constexpr int window_tokens() const noexcept { return window_tokens_; }
+
+    constexpr void on_round(int proposed_tokens, int accepted_tokens) noexcept {
+        if (proposed_tokens < k_suffix_aimd_min_tokens) return;
+        if (accepted_tokens * 4 >= proposed_tokens * 3) {
+            window_tokens_ = std::min(k_suffix_wide_max_tokens, window_tokens_ * 2);
+        } else if (accepted_tokens * 2 < proposed_tokens) {
+            window_tokens_ = std::max(k_suffix_aimd_min_tokens, window_tokens_ / 2);
+        }
+    }
+
+  private:
+    int window_tokens_ = k_suffix_aimd_init_tokens;
+};
+
+static_assert(std::is_trivially_copyable_v<SuffixAimd>);
+static_assert(!std::is_polymorphic_v<SuffixAimd>);
 
 struct SuffixCorpusHeader {
     char magic[8] = {'S', 'E', 'P', 'S', 'U', 'F', '0', '1'};
@@ -75,6 +116,9 @@ class SuffixIndex {
     SuffixMatch lookup(int max_tokens = k_suffix_max_tokens) const noexcept;
     SuffixMatch lookup(std::span<const int32_t> context,
                        int max_tokens = k_suffix_max_tokens) const noexcept;
+    SuffixWideMatch lookup_wide(std::span<int32_t> out_tokens) const noexcept;
+    SuffixWideMatch lookup_wide(std::span<const int32_t> context,
+                                std::span<int32_t> out_tokens) const noexcept;
 
     static void build_corpus_file(const std::filesystem::path& out_path,
                                   std::span<const int32_t> tokens);
@@ -83,8 +127,10 @@ class SuffixIndex {
     void bump_gen() noexcept;
     void index_pos(int idx) noexcept;
     void rebuild_index() noexcept;
-    SuffixMatch lookup_tier1(std::span<const int32_t> ctx, int max_tokens) const noexcept;
-    SuffixMatch lookup_tier2(std::span<const int32_t> ctx, int max_tokens) const noexcept;
+    SuffixWideMatch lookup_tier1(std::span<const int32_t> ctx,
+                                 std::span<int32_t> out_tokens) const noexcept;
+    SuffixWideMatch lookup_tier2(std::span<const int32_t> ctx,
+                                 std::span<int32_t> out_tokens) const noexcept;
 
     int cap_tokens_ = k_suffix_hist_cap;
     int32_t placeholder_id_ = k_suffix_placeholder_sentinel;

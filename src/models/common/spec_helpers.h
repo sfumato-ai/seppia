@@ -359,6 +359,17 @@ inline int download_draft_tokens(const draft::Proposal& prop, int max_tokens,
     return std::clamp(dev_k, 0, max_tokens);
 }
 
+inline int lookup_wide_suffix(const draft::SuffixIndex& suffix, const draft::SuffixAimd& aimd,
+                              std::span<int32_t> out_tokens, float temperature) noexcept {
+    if (temperature > 0.0f) return 0;
+    const int cap = std::min(static_cast<int>(out_tokens.size()), aimd.window_tokens());
+    if (cap < draft::k_suffix_aimd_min_tokens) return 0;
+    const draft::SuffixWideMatch m =
+        suffix.lookup_wide(out_tokens.first(static_cast<std::size_t>(cap)));
+    if (!m.is_strong() || m.count < draft::k_suffix_aimd_min_tokens) return 0;
+    return m.count;
+}
+
 template <class Inner, class Base = draft::Drafter>
 class SuffixHybridMixin : public Base {
   public:
@@ -371,9 +382,20 @@ class SuffixHybridMixin : public Base {
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override { return inner_.proposal_buffers(); }
 
+    int wide_draft_tokens(std::span<int32_t> out_tokens,
+                          float temperature) const noexcept override {
+        if (!wide_enabled_) return 0;
+        return lookup_wide_suffix(suffix_, aimd_, out_tokens, temperature);
+    }
+
+    void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
+        aimd_.on_round(proposed_tokens, accepted_tokens);
+    }
+
     void reset(Stream stream) override {
         inner_.reset(stream);
         suffix_.reset();
+        aimd_.reset();
     }
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -398,6 +420,7 @@ class SuffixHybridMixin : public Base {
     void restore_checkpoint(Stream stream) override {
         inner_.restore_checkpoint(stream);
         suffix_.restore_checkpoint();
+        aimd_.reset();
     }
 
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override {
@@ -420,6 +443,7 @@ class SuffixHybridMixin : public Base {
         if (!inner_.adopt_checkpoint(ctx_tokens, stream)) return false;
         suffix_.reset();
         suffix_.save_checkpoint();
+        aimd_.reset();
         return true;
     }
 
@@ -429,7 +453,9 @@ class SuffixHybridMixin : public Base {
                       int32_t placeholder_id, Args&&... inner_args)
         : inner_(std::forward<Args>(inner_args)...),
           suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id),
-          placeholder_id_(placeholder_id) {
+          placeholder_id_(placeholder_id),
+          wide_enabled_(!settings.max_tokens_explicit ||
+                        settings.max_tokens >= draft::k_suffix_aimd_min_tokens) {
         if (settings.suffix_corpus_path.has_value()) {
             suffix_.load_corpus(*settings.suffix_corpus_path);
         }
@@ -449,7 +475,9 @@ class SuffixHybridMixin : public Base {
 
     Inner inner_;
     draft::SuffixIndex suffix_;
+    draft::SuffixAimd aimd_{};
     int32_t placeholder_id_ = 0;
+    bool wide_enabled_ = true;
     uint64_t fingerprint_hash_ = 0;
 };
 

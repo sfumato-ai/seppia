@@ -433,6 +433,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         }
         state_->dev_rollback_regions =
             reinterpret_cast<kernels_q4::RollbackRegion*>(state_->snap_arena.at(rb_off));
+        state_->snap_scratch_bytes = rb_off;
         state_->rollback_regions_count = static_cast<int>(regions.size());
         state_->rollback_total_ctas = static_cast<int>(cta_cursor);
         if (!regions.empty()) {
@@ -611,7 +612,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
+        constexpr std::size_t k_wide_slot_bytes =
+            static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t);
+        static_assert(512 + 2 * k_wide_slot_bytes <= 4096);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
+        state_->host_wide_tokens_pinned[0] = reinterpret_cast<int32_t*>(p + 512);
+        state_->host_wide_tokens_pinned[1] = reinterpret_cast<int32_t*>(p + 512 + k_wide_slot_bytes);
         state_->host_bitmask_pinned = reinterpret_cast<uint32_t*>(p + 4096);
         bind_penalty_host(p + pen_host_off, state_->penalty_buf);
     }
@@ -678,7 +684,7 @@ void Qwen4Runtime::allocate_scratch() {
                       next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr,
                       true, false, false, nullptr);
         }
-        if (tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)] >= 0) {
+        {
             bool dummy_q8 = false;
             (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0,
                              -1, dummy_q8);

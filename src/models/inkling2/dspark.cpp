@@ -1264,6 +1264,8 @@ class SuffixDrafter final : public Drafter {
   public:
     SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream)
         : max_tokens_(std::clamp(settings.max_tokens, 1, kd::k_gamma)),
+          wide_enabled_(!settings.max_tokens_explicit ||
+                        settings.max_tokens >= k_suffix_aimd_min_tokens),
           suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap), models::inkling2::k_image_placeholder_token_id),
           buf_dev_(static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t)),
           upload_done_(cuda::Event::create(cudaEventDisableTiming)),
@@ -1298,9 +1300,20 @@ class SuffixDrafter final : public Drafter {
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     Proposal proposal_buffers() const noexcept override { return make_proposal(-1); }
 
+    int wide_draft_tokens(std::span<int32_t> out_tokens,
+                          float temperature) const noexcept override {
+        if (!wide_enabled_) return 0;
+        return models::lookup_wide_suffix(suffix_, aimd_, out_tokens, temperature);
+    }
+
+    void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
+        aimd_.on_round(proposed_tokens, accepted_tokens);
+    }
+
     void reset(Stream stream) override {
         last_stream_ = stream;
         suffix_.reset();
+        aimd_.reset();
     }
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -1350,6 +1363,7 @@ class SuffixDrafter final : public Drafter {
     void restore_checkpoint(Stream stream) override {
         last_stream_ = stream;
         suffix_.restore_checkpoint();
+        aimd_.reset();
     }
 
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
@@ -1361,6 +1375,7 @@ class SuffixDrafter final : public Drafter {
         last_stream_ = stream;
         suffix_.reset();
         suffix_.save_checkpoint();
+        aimd_.reset();
         return true;
     }
 
@@ -1411,8 +1426,10 @@ class SuffixDrafter final : public Drafter {
     }
 
     int max_tokens_ = kd::k_gamma;
+    bool wide_enabled_ = true;
     uint64_t fingerprint_hash_ = 0;
     SuffixIndex suffix_;
+    SuffixAimd aimd_{};
     cuda::DeviceBuffer buf_dev_;
     std::optional<cuda::PinnedHost> stage_pinned_;
     std::vector<int32_t> stage_fallback_;

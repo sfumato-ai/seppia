@@ -4,6 +4,7 @@
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -565,12 +566,120 @@ void test_history_opencode_db() {
     fs::remove_all(root);
 }
 
+void test_wide_lookup_tier1_and_tier2() {
+    namespace fs = std::filesystem;
+    draft::SuffixIndex idx;
+
+    std::vector<int32_t> stream;
+    for (int i = 0; i < 8; ++i) stream.push_back(100 + i);
+    for (int i = 0; i < 140; ++i) stream.push_back(1000 + i);
+    stream.push_back(9999);
+    for (int i = 0; i < 8; ++i) stream.push_back(100 + i);
+    idx.append(0, stream);
+
+    for (const int req_len : {16, 64, 127}) {
+        std::vector<int32_t> out(static_cast<std::size_t>(req_len), -1);
+        const draft::SuffixWideMatch m = idx.lookup_wide(out);
+        SEPPIA_TEST_CHECK(m.is_strong());
+        SEPPIA_TEST_CHECK(!m.from_corpus);
+        SEPPIA_TEST_EQ(m.match_len, 8);
+        SEPPIA_TEST_EQ(m.count, req_len);
+        for (int i = 0; i < req_len; ++i) {
+            SEPPIA_TEST_EQ(out[static_cast<std::size_t>(i)], 1000 + i);
+        }
+    }
+
+    std::vector<int32_t> oversized(200, -1);
+    const draft::SuffixWideMatch clamped = idx.lookup_wide(oversized);
+    SEPPIA_TEST_EQ(clamped.count, draft::k_suffix_wide_max_tokens);
+    SEPPIA_TEST_EQ(oversized[126], 1126);
+    SEPPIA_TEST_EQ(oversized[127], -1);
+
+    const fs::path corpus_path = fs::temp_directory_path() /
+                                 ("seppia_wide_corpus_" +
+                                  seppia::os::hex_u64(seppia::os::process_id()) + ".bin");
+    std::vector<int32_t> corpus;
+    for (int i = 0; i < 12; ++i) corpus.push_back(200 + i);
+    for (int i = 0; i < 140; ++i) corpus.push_back(5000 + i);
+    draft::SuffixIndex::build_corpus_file(corpus_path, corpus);
+
+    draft::SuffixIndex with_corpus;
+    with_corpus.load_corpus(corpus_path);
+    std::vector<int32_t> t1;
+    for (int i = 4; i < 12; ++i) t1.push_back(200 + i);
+    for (int i = 0; i < 80; ++i) t1.push_back(7000 + i);
+    with_corpus.append(0, t1);
+
+    std::vector<int32_t> q_t2;
+    for (int i = 0; i < 12; ++i) q_t2.push_back(200 + i);
+    std::array<int32_t, draft::k_suffix_wide_max_tokens> out_t2{};
+    const draft::SuffixWideMatch m2 = with_corpus.lookup_wide(q_t2, out_t2);
+    SEPPIA_TEST_CHECK(m2.is_strong());
+    SEPPIA_TEST_CHECK(m2.from_corpus);
+    SEPPIA_TEST_EQ(m2.match_len, 12);
+    SEPPIA_TEST_EQ(m2.count, draft::k_suffix_wide_max_tokens);
+    for (int i = 0; i < draft::k_suffix_wide_max_tokens; ++i) {
+        SEPPIA_TEST_EQ(out_t2[static_cast<std::size_t>(i)], 5000 + i);
+    }
+
+    std::vector<int32_t> q_t1;
+    q_t1.push_back(8888);
+    for (int i = 4; i < 12; ++i) q_t1.push_back(200 + i);
+    std::array<int32_t, 64> out_t1{};
+    const draft::SuffixWideMatch m1 = with_corpus.lookup_wide(q_t1, out_t1);
+    SEPPIA_TEST_CHECK(m1.is_strong());
+    SEPPIA_TEST_CHECK(!m1.from_corpus);
+    SEPPIA_TEST_EQ(m1.match_len, 8);
+    SEPPIA_TEST_EQ(m1.count, 64);
+    for (int i = 0; i < 64; ++i) {
+        SEPPIA_TEST_EQ(out_t1[static_cast<std::size_t>(i)], 7000 + i);
+    }
+
+    fs::remove(corpus_path);
+}
+
+void test_suffix_aimd() {
+    draft::SuffixAimd aimd;
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
+
+    aimd.on_round(7, 7);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
+
+    aimd.on_round(16, 12);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 32);
+    aimd.on_round(32, 32);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 64);
+    aimd.on_round(64, 50);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 127);
+    aimd.on_round(127, 127);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 127);
+
+    aimd.on_round(100, 60);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 127);
+
+    aimd.on_round(127, 40);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 63);
+    aimd.on_round(63, 10);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 31);
+    aimd.on_round(31, 0);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 15);
+    aimd.on_round(15, 0);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 8);
+    aimd.on_round(8, 0);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 8);
+
+    aimd.reset();
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("draft_suffix", [] {
         test_tier1_longest_and_freq();
         test_tier2_mmap_and_validation();
+        test_wide_lookup_tier1_and_tier2();
+        test_suffix_aimd();
         test_tree_graft_topology();
         test_lookup_latency_budget();
         test_history_scrub();

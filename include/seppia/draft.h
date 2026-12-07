@@ -105,6 +105,18 @@ class Drafter {
                               const uint16_t* verified_taps_bf16_dev,
                               int first_accepted_pos, Stream stream) = 0;
 
+    virtual int wide_draft_tokens(std::span<int32_t> out_tokens,
+                                  float temperature) const noexcept {
+        (void)out_tokens;
+        (void)temperature;
+        return 0;
+    }
+
+    virtual void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept {
+        (void)proposed_tokens;
+        (void)accepted_tokens;
+    }
+
     virtual void save_checkpoint(Stream stream) = 0;
     virtual void restore_checkpoint(Stream stream) = 0;
     virtual std::vector<ConstDeviceSpan> checkpoint_read_spans() const = 0;
