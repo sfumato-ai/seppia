@@ -66,8 +66,19 @@ std::vector<double> probs_oracle(const std::vector<float>& logits, int n,
             cum += pr[i];
             last = z[i];
         }
-        double kept = 0.0;
-        for (double v : pr) kept += v;
+    }
+    if (p.min_p > 0.0f) {
+        const float min_z =
+            p.min_p >= 1.0f ? static_cast<float>(mx)
+                            : std::min(static_cast<float>(mx) + std::log(p.min_p),
+                                       static_cast<float>(mx));
+        for (int i = 0; i < n; ++i) {
+            if (z[i] < min_z) pr[i] = 0.0;
+        }
+    }
+    double kept = 0.0;
+    for (double v : pr) kept += v;
+    if (kept > 0.0) {
         for (double& v : pr) v /= kept;
     }
     return pr;
@@ -811,6 +822,224 @@ bool test_bitmask_and_softcap(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    constexpr int k_rows = 4;
+    constexpr int k_v = 2048;
+    constexpr int k_stride = 2304;
+
+    std::vector<float> h_orig(static_cast<std::size_t>(k_rows) * k_stride, 0.0f);
+    for (int r = 0; r < k_rows; ++r) {
+        for (int v = 0; v < k_v; ++v) {
+            h_orig[static_cast<std::size_t>(r) * k_stride + v] =
+                static_cast<float>(rng.normal()) * 4.0f;
+        }
+    }
+    std::vector<uint32_t> h_counts(k_v, 0u);
+    h_counts[7] = 1u;
+    h_counts[42] = 3u;
+    h_counts[1025] = 2u;
+    std::vector<int32_t> h_draft = {42, 99, 42};
+
+    DeviceArray<uint32_t> d_counts(k_v);
+    d_counts.zero();
+    std::vector<int32_t> inc_toks = {7, 42, 42, 42, 1025, 1025, 500};
+    std::vector<int32_t> dec_toks = {500, 500, 500};
+    DeviceArray<int32_t> d_inc(inc_toks.size());
+    DeviceArray<int32_t> d_dec(dec_toks.size());
+    d_inc.upload(inc_toks);
+    d_dec.upload(dec_toks);
+    head::update_token_counts(d_counts.get(), d_inc.get(), static_cast<int>(inc_toks.size()), 1,
+                              k_v, ctx.stream.get());
+    head::update_token_counts(d_counts.get(), d_dec.get(), static_cast<int>(dec_toks.size()), -1,
+                              k_v, ctx.stream.get());
+    ctx.sync();
+    const std::vector<uint32_t> got_counts = d_counts.download();
+    const bool counts_ok = (got_counts == h_counts);
+    std::printf("%s update_token_counts inc/dec/clamp\n", counts_ok ? "PASS" : "FAIL");
+    ok &= counts_ok;
+
+    DeviceArray<float> d_logits(h_orig.size());
+    DeviceArray<int32_t> d_draft(h_draft.size());
+    d_logits.upload(h_orig);
+    d_draft.upload(h_draft);
+
+    const head::PenaltyParams pp{0.8f, 0.4f, 1.25f};
+    head::apply_penalties(d_logits.get(), d_counts.get(), d_draft.get(), k_rows, k_v, k_stride, pp,
+                          ctx.stream.get());
+
+    const std::vector<int32_t> bias_ids = {0, 42, 777};
+    const std::vector<float> bias_vals = {-100.0f, 3.5f, 100.0f};
+    DeviceArray<int32_t> d_bids(bias_ids.size());
+    DeviceArray<float> d_bvals(bias_vals.size());
+    d_bids.upload(bias_ids);
+    d_bvals.upload(bias_vals);
+    head::apply_logit_bias(d_logits.get(), d_bids.get(), d_bvals.get(),
+                           static_cast<int>(bias_ids.size()), k_rows, k_v, k_stride,
+                           ctx.stream.get());
+    ctx.sync();
+
+    const std::vector<float> got_logits = d_logits.download();
+    bool math_ok = true;
+    for (int r = 0; r < k_rows; ++r) {
+        for (int v = 0; v < k_v; ++v) {
+            float ref = h_orig[static_cast<std::size_t>(r) * k_stride + v];
+            int c = static_cast<int>(h_counts[static_cast<std::size_t>(v)]);
+            for (int j = 0; j < r; ++j) {
+                if (h_draft[static_cast<std::size_t>(j)] == v) ++c;
+            }
+            if (c > 0) {
+                ref = ref > 0.0f ? (ref / pp.repeat) : (ref * pp.repeat);
+                ref -= pp.frequency * static_cast<float>(c);
+                ref -= pp.presence;
+            }
+            for (std::size_t bi = 0; bi < bias_ids.size(); ++bi) {
+                if (bias_ids[bi] == v) ref += bias_vals[bi];
+            }
+            const float got = got_logits[static_cast<std::size_t>(r) * k_stride + v];
+            if (std::fabs(got - ref) > 1e-5f) math_ok = false;
+        }
+    }
+    std::printf("%s apply_penalties + apply_logit_bias exact oracle\n", math_ok ? "PASS" : "FAIL");
+    ok &= math_ok;
+
+    DeviceArray<uint8_t> d_ws;
+    DeviceArray<uint32_t> d_cnt;
+    const head::Workspace ws = alloc_ws(k_rows, d_ws, d_cnt);
+    DeviceArray<float> d_spec_logits(h_orig.size());
+    d_spec_logits.upload(h_orig);
+    head::apply_penalties(d_spec_logits.get(), d_counts.get(), d_draft.get(), k_rows, k_v, k_stride,
+                          pp, ctx.stream.get());
+    DeviceArray<float> d_spec_probs(static_cast<std::size_t>(k_rows) * k_v);
+    const head::SamplingParams sp{0.9f, 0, 1.0f, 0.0f, 0.05f};
+    head::sampling_probs(d_spec_logits.get(), k_rows, k_v, k_stride, sp, d_spec_probs.get(), ws,
+                         ctx.stream.get());
+    ctx.sync();
+    const std::vector<float> spec_probs = d_spec_probs.download();
+
+    DeviceArray<uint32_t> d_seq_counts(k_v);
+    d_seq_counts.upload(h_counts);
+    DeviceArray<float> d_row(k_v);
+    DeviceArray<float> d_row_probs(k_v);
+    DeviceArray<int32_t> d_one_tok(1);
+    std::vector<int32_t> seq_argmax(k_rows, -1);
+    DeviceArray<int32_t> d_one_arg(1);
+    bool equiv_ok = true;
+    for (int r = 0; r < k_rows; ++r) {
+        std::vector<float> row(h_orig.begin() + static_cast<std::ptrdiff_t>(r) * k_stride,
+                               h_orig.begin() + static_cast<std::ptrdiff_t>(r) * k_stride + k_v);
+        d_row.upload(row);
+        head::apply_penalties(d_row.get(), d_seq_counts.get(), nullptr, 1, k_v, k_v, pp,
+                              ctx.stream.get());
+        head::sampling_probs(d_row.get(), 1, k_v, k_v, sp, d_row_probs.get(), ws, ctx.stream.get());
+        head::argmax(d_row.get(), 1, k_v, k_v, d_one_arg.get(), ws, ctx.stream.get());
+        ctx.sync();
+        seq_argmax[static_cast<std::size_t>(r)] = d_one_arg.download()[0];
+        const std::vector<float> seq_p = d_row_probs.download();
+        for (int v = 0; v < k_v; ++v) {
+            const float diff = std::fabs(spec_probs[static_cast<std::size_t>(r) * k_v + v] -
+                                         seq_p[static_cast<std::size_t>(v)]);
+            if (diff > 1e-5f) equiv_ok = false;
+        }
+        if (r < k_rows - 1) {
+            const std::vector<int32_t> one = {h_draft[static_cast<std::size_t>(r)]};
+            d_one_tok.upload(one);
+            head::update_token_counts(d_seq_counts.get(), d_one_tok.get(), 1, 1, k_v,
+                                      ctx.stream.get());
+        }
+    }
+
+    draft::Proposal greedy_prop{};
+    greedy_prop.mode = draft::Mode::greedy_only;
+    greedy_prop.tokens_dev = d_draft.get();
+    greedy_prop.max_tokens = k_rows - 1;
+    greedy_prop.host_count = k_rows - 1;
+    DeviceArray<head::AcceptResult> d_acc(1);
+    head::SamplerRng vrng{1234ULL, 0ULL};
+    const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f, 0.0f};
+    const head::VerifyScratch vsc{};
+    head::verify_accept(d_spec_logits.get(), k_rows, k_v, k_stride, greedy_prop, greedy_sp, vrng,
+                        vsc, d_acc.get(), ws, ctx.stream.get());
+    ctx.sync();
+    const head::AcceptResult got_acc = d_acc.download()[0];
+    int ref_acc = 0;
+    while (ref_acc < k_rows - 1 &&
+           seq_argmax[static_cast<std::size_t>(ref_acc)] == h_draft[static_cast<std::size_t>(ref_acc)]) {
+        ++ref_acc;
+    }
+    const int32_t ref_next = seq_argmax[static_cast<std::size_t>(ref_acc)];
+    if (got_acc.accepted != ref_acc || got_acc.next != ref_next) equiv_ok = false;
+
+    std::printf("%s spec m=4 vs sequential m=1 penalties+min_p+verify_accept equivalence\n",
+                equiv_ok ? "PASS" : "FAIL");
+    ok &= equiv_ok;
+    return ok;
+}
+
+bool test_min_p_sampling(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    for (int rows : {2, 10}) {
+        constexpr int k_v = 4096;
+        std::vector<float> h_logits(static_cast<std::size_t>(rows) * k_v);
+        for (float& x : h_logits) x = static_cast<float>(rng.normal()) * 3.0f;
+
+        DeviceArray<float> d_logits(h_logits.size());
+        d_logits.upload(h_logits);
+        DeviceArray<uint8_t> d_ws;
+        DeviceArray<uint32_t> d_cnt;
+        const head::Workspace ws = alloc_ws(rows, d_ws, d_cnt);
+        DeviceArray<float> d_probs(h_logits.size());
+        DeviceArray<int32_t> d_out(rows);
+
+        for (const head::SamplingParams sp :
+             {head::SamplingParams{0.8f, 0, 1.0f, 0.0f, 0.1f},
+              head::SamplingParams{0.9f, 64, 0.95f, 0.0f, 0.05f},
+              head::SamplingParams{1.0f, 0, 1.0f, 0.0f, 1.0f}}) {
+            head::sampling_probs(d_logits.get(), rows, k_v, k_v, sp, d_probs.get(), ws,
+                                 ctx.stream.get());
+            ctx.sync();
+            const std::vector<float> got_p = d_probs.download();
+
+            double max_err = 0.0;
+            for (int r = 0; r < rows; ++r) {
+                std::vector<float> row(h_logits.begin() + static_cast<std::ptrdiff_t>(r) * k_v,
+                                       h_logits.begin() + static_cast<std::ptrdiff_t>(r + 1) * k_v);
+                const std::vector<double> ref = probs_oracle(row, k_v, sp);
+                for (int v = 0; v < k_v; ++v) {
+                    max_err = std::max(
+                        max_err,
+                        std::fabs(static_cast<double>(got_p[static_cast<std::size_t>(r) * k_v + v]) -
+                                  ref[static_cast<std::size_t>(v)]));
+                }
+            }
+            const bool p_ok = max_err < 1e-4;
+            std::printf("%s min_p=%.2f top_k=%d top_p=%.2f rows=%d probs max_err=%.2e\n",
+                        p_ok ? "PASS" : "FAIL", sp.min_p, sp.top_k, sp.top_p, rows, max_err);
+            ok &= p_ok;
+
+            head::SamplerRng sr{777, 0};
+            bool s_ok = true;
+            for (int trial = 0; trial < 16; ++trial) {
+                head::sample(d_logits.get(), rows, k_v, k_v, sp, sr, d_out.get(), ws,
+                             ctx.stream.get());
+                ctx.sync();
+                const std::vector<int32_t> toks = d_out.download();
+                for (int r = 0; r < rows; ++r) {
+                    const int32_t id = toks[static_cast<std::size_t>(r)];
+                    if (id < 0 || id >= k_v ||
+                        got_p[static_cast<std::size_t>(r) * k_v + id] <= 0.0f) {
+                        s_ok = false;
+                    }
+                }
+            }
+            std::printf("%s min_p=%.2f rows=%d sample support check\n", s_ok ? "PASS" : "FAIL",
+                        sp.min_p, rows);
+            ok &= s_ok;
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -824,6 +1053,8 @@ int main() {
         ok &= test_sample_seed_and_uniform(ctx, rng);
         ok &= test_verify_accept(ctx, rng);
         ok &= test_bitmask_and_softcap(ctx, rng);
+        ok &= test_penalties_bias_and_counts(ctx, rng);
+        ok &= test_min_p_sampling(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

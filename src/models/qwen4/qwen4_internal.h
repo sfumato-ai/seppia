@@ -12,6 +12,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
 #include "models/common/model.h"
+#include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/qwen4_kernels.h"
@@ -237,6 +238,7 @@ struct State {
     uint32_t* dev_bitmask = nullptr;
     int bitmask_words = 0;
     int bitmask_stride_words = 0;
+    PenaltyBuf penalty_buf{};
     uint16_t* dev_taps = nullptr;
     void* moe_scratch = nullptr;
     std::size_t moe_scratch_bytes = 0;
@@ -356,12 +358,14 @@ class Qwen4Runtime final : public ModelRuntime {
     SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                const Sampling& sampling, std::span<const int32_t> stop_ids,
                                const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                               CancelToken cancel) override;
+                               CancelToken cancel,
+                               std::span<const int32_t> prompt_ids = {}) override;
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel) override;
+                              CancelToken cancel,
+                              std::span<const int32_t> prompt_ids = {}) override;
 
     std::size_t checkpoint_bytes() const noexcept override { return state_->ckpt_bytes; }
     std::size_t full_rows_bytes(int tokens) const noexcept override;

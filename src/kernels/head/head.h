@@ -39,6 +39,13 @@ struct SamplingParams {
     int top_k = 0;
     float top_p = 1.0f;
     float softcap = 0.0f;
+    float min_p = 0.0f;
+};
+
+struct PenaltyParams {
+    float presence = 0.0f;
+    float frequency = 0.0f;
+    float repeat = 1.0f;
 };
 
 struct AcceptResult {
@@ -57,6 +64,7 @@ static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
 static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<SamplerRng>);
 static_assert(std::is_trivially_copyable_v<SamplingParams>);
+static_assert(std::is_trivially_copyable_v<PenaltyParams>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
 static_assert(std::is_trivially_copyable_v<VerifyScratch>);
 
@@ -79,6 +87,7 @@ struct alignas(256) TruncState {
     int32_t remaining[k_fast_max_rows];
     unsigned long long above[k_fast_max_rows];
     uint32_t kth[k_fast_max_rows];
+    uint32_t min_thr[k_fast_max_rows];
     uint32_t thr[k_fast_max_rows];
     int32_t nocut[k_fast_max_rows];
     float zmax[k_fast_max_rows];
@@ -151,6 +160,17 @@ constexpr int bitmask_stride_words(int vocab) noexcept {
 
 void apply_bitmask(float* logits, const uint32_t* bitmask, int rows, int vocab,
                    int64_t logits_stride_elems, int bitmask_stride_words, Stream stream);
+
+void apply_penalties(float* logits, const uint32_t* counts, const int32_t* draft_tokens, int rows,
+                     int vocab, int64_t logits_stride_elems, const PenaltyParams& params,
+                     Stream stream);
+
+void apply_logit_bias(float* logits, const int32_t* bias_ids, const float* bias_vals,
+                      int num_biases, int rows, int vocab, int64_t logits_stride_elems,
+                      Stream stream);
+
+void update_token_counts(uint32_t* counts, const int32_t* tokens, int count_tokens, int delta,
+                         int vocab, Stream stream);
 
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);

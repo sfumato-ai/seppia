@@ -177,13 +177,14 @@ void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_
 SpecStats Inkling2Runtime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
 
     if (!cfg_.enable_spec || verify_widths_.empty()) {
         return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
-                                on_tokens, cancel);
+                                on_tokens, cancel, prompt_ids);
     }
 
     SpecStats stats{};
@@ -200,7 +201,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = to_sampling_params(sampling);
-    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    head::SamplerRng rng{resolve_seed(sampling.seed), 0};
+    LogitModifier modifier;
+    modifier.begin(scratch_->penalty_buf, sampling, prompt_ids, s);
+    const bool has_modifiers = modifier.is_active();
     auto next_draft_seed = [&]() noexcept {
         return math::splitmix64(rng.seed ^ math::splitmix64(rng.counter++));
     };
@@ -217,14 +221,17 @@ SpecStats Inkling2Runtime::run_spec_decode(
         chain_done_[0].sync();
         anchor = sampling.forced[0];
     } else {
+        const float* modified_first = modifier.apply(first_logits_dev, scratch_->out(1).logits,
+                                                     nullptr, 1, k_logits_stride, s);
         const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
                             scratch_->bitmask_words, scratch_->bitmask_stride_words};
-        const float* masked_first = apply_single_bitmask(bm, first_logits_dev,
+        const float* masked_first = apply_single_bitmask(bm, modified_first,
                                                          scratch_->out(1).logits, k_vocab_unpadded,
                                                          k_logits_stride, constraint, s);
         anchor = sample_host_token(masked_first, sp, rng, host_blk, dev_blk, chain_done_[0], s);
         if (constraint != nullptr) constraint->accept(anchor);
     }
+    modifier.commit(std::span<const int32_t>(&anchor, 1), s);
 
     ++stats.generated_tokens;
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
@@ -246,8 +253,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
     }
 
     const draft::Proposal fixed_prop = drafter.proposal_buffers();
-    const bool use_greedy_switch = has_verify_switch_ && greedy && (drafter_ == &drafter) &&
-                                   (fixed_prop.tokens_dev != nullptr);
+    const bool use_greedy_switch = has_verify_switch_ && greedy && !has_modifiers &&
+                                   (drafter_ == &drafter) && (fixed_prop.tokens_dev != nullptr);
     draft::DeviceDrafter* dspark =
         (use_greedy_switch && !forced) ? dynamic_cast<draft::DeviceDrafter*>(&drafter) : nullptr;
     const bool use_tree_spec = (dspark != nullptr) && tree_spec_.verify_ready &&
@@ -332,6 +339,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
             (void)run_step(m);
 
             const DecodeOut& out_m = scratch_->out(m);
+            (void)modifier.apply(out_m.logits, out_m.logits, m > 1 ? prop.tokens_dev : nullptr, m,
+                                 k_logits_stride, s);
             const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
                                 scratch_->bitmask_words, scratch_->bitmask_stride_words};
             apply_batch_bitmask(bm, out_m.logits, k_vocab_unpadded, k_logits_stride,
@@ -436,7 +445,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev,
                                       0, m, s);
                 }
-                if (greedy && !forced && pruned_unembed_.ready && !cfg_.use_cuda_graphs) {
+                if (greedy && !forced && !has_modifiers && pruned_unembed_.ready &&
+                    !cfg_.use_cuda_graphs) {
                     const int slot = width_slot(m);
                     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
                     const DecodeOut& out_m = scratch_->out(m);
@@ -447,7 +457,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                          pruned_unembed_.index, scratch_->sampled_dev,
                                          pruned_unembed_.ws, s);
                     used_pruned = true;
-                } else if (greedy && !forced && pruned_unembed_.ready && m == 1) {
+                } else if (greedy && !forced && !has_modifiers && pruned_unembed_.ready && m == 1) {
                     run_greedy_step1();
                     used_pruned = true;
                 } else {
@@ -456,6 +466,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
             }
 
             const DecodeOut& out_m = scratch_->out(m);
+            if (!used_pruned) {
+                (void)modifier.apply(out_m.logits, out_m.logits, m > 1 ? prop.tokens_dev : nullptr,
+                                     m, k_logits_stride, s);
+            }
             if (m == 1) {
                 if (forced &&
                     static_cast<std::size_t>(stats.generated_tokens) < sampling.forced.size()) {
@@ -581,6 +595,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 constraint->accept(round_tokens[static_cast<std::size_t>(i)]);
             }
         }
+        modifier.commit(
+            std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)), s);
         if (round_is_tree) {
             compact_tree_path(round_len);
         } else if (m > 1 && keep_round_acc < acc) {

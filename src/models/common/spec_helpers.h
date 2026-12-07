@@ -6,11 +6,13 @@
 #include "kernels/head/head.h"
 
 #include <cuda_runtime.h>
+#include "models/common/model.h"
 #include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -35,8 +37,201 @@ inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexc
     p.top_k = s.top_k.value_or(0);
     p.top_p = s.top_p;
     p.softcap = 0.0f;
+    p.min_p = s.min_p;
     return p;
 }
+
+inline constexpr int k_penalty_chunk_tokens = 1024;
+inline constexpr int k_max_logit_bias = 1024;
+inline constexpr std::size_t k_penalty_align_bytes = 256;
+
+struct PenaltyBuf {
+    uint32_t* counts_dev = nullptr;
+    int32_t* tokens_dev = nullptr;
+    int32_t* bias_ids_dev = nullptr;
+    float* bias_vals_dev = nullptr;
+    int32_t* tokens_host = nullptr;
+    int32_t* bias_ids_host = nullptr;
+    float* bias_vals_host = nullptr;
+    int vocab = 0;
+};
+
+constexpr std::size_t penalty_dev_bytes(int vocab) noexcept {
+    if (vocab <= 0) return 0;
+    return math::align_up(static_cast<std::size_t>(vocab) * sizeof(uint32_t), k_penalty_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
+                          k_penalty_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
+                          k_penalty_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
+                          k_penalty_align_bytes);
+}
+
+constexpr std::size_t penalty_host_bytes() noexcept {
+    return math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
+                          k_penalty_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
+                          k_penalty_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
+                          k_penalty_align_bytes);
+}
+
+inline void bind_penalty_dev(void* base, int vocab, PenaltyBuf& out) noexcept {
+    auto* p = static_cast<std::byte*>(base);
+    out.vocab = vocab;
+    out.counts_dev = reinterpret_cast<uint32_t*>(p);
+    p += math::align_up(static_cast<std::size_t>(vocab) * sizeof(uint32_t), k_penalty_align_bytes);
+    out.tokens_dev = reinterpret_cast<int32_t*>(p);
+    p += math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
+                        k_penalty_align_bytes);
+    out.bias_ids_dev = reinterpret_cast<int32_t*>(p);
+    p += math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
+                        k_penalty_align_bytes);
+    out.bias_vals_dev = reinterpret_cast<float*>(p);
+}
+
+inline void bind_penalty_host(void* base, PenaltyBuf& out) noexcept {
+    auto* p = static_cast<std::byte*>(base);
+    out.tokens_host = reinterpret_cast<int32_t*>(p);
+    p += math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
+                        k_penalty_align_bytes);
+    out.bias_ids_host = reinterpret_cast<int32_t*>(p);
+    p += math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
+                        k_penalty_align_bytes);
+    out.bias_vals_host = reinterpret_cast<float*>(p);
+}
+
+class LogitModifier {
+  public:
+    void begin(const PenaltyBuf& buf, const Sampling& sampling,
+               std::span<const int32_t> prompt_ids, Stream stream) {
+        buf_ = buf;
+        params_ = kernels::head::PenaltyParams{sampling.presence_penalty,
+                                               sampling.frequency_penalty,
+                                               sampling.repeat_penalty};
+        has_penalties_ = sampling.has_penalties();
+        repeat_last_n_ = sampling.repeat_last_n;
+        ring_.clear();
+        ring_head_ = 0;
+        num_biases_ = 0;
+
+        if (!sampling.logit_bias.empty()) {
+            SEPPIA_CHECK(buf_.bias_ids_host != nullptr && buf_.bias_ids_dev != nullptr &&
+                             buf_.bias_vals_host != nullptr && buf_.bias_vals_dev != nullptr,
+                         "LogitModifier::begin: penalty bias buffers not bound");
+            for (const auto& [id, bias] : sampling.logit_bias) {
+                if (num_biases_ >= k_max_logit_bias) break;
+                if (id < 0 || id >= buf_.vocab || bias == 0.0f || !std::isfinite(bias)) continue;
+                buf_.bias_ids_host[num_biases_] = id;
+                buf_.bias_vals_host[num_biases_] = bias;
+                ++num_biases_;
+            }
+            if (num_biases_ > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(buf_.bias_ids_dev, buf_.bias_ids_host,
+                                           static_cast<std::size_t>(num_biases_) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(buf_.bias_vals_dev, buf_.bias_vals_host,
+                                           static_cast<std::size_t>(num_biases_) * sizeof(float),
+                                           cudaMemcpyHostToDevice, stream));
+            }
+        }
+
+        if (!has_penalties_) return;
+        SEPPIA_CHECK(buf_.counts_dev != nullptr && buf_.tokens_dev != nullptr &&
+                         buf_.tokens_host != nullptr && buf_.vocab > 0,
+                     "LogitModifier::begin: penalty count buffers not bound");
+        CUDA_CHECK(cudaMemsetAsync(buf_.counts_dev, 0,
+                                   static_cast<std::size_t>(buf_.vocab) * sizeof(uint32_t),
+                                   stream));
+        if (repeat_last_n_ > 0) {
+            ring_.reserve(static_cast<std::size_t>(repeat_last_n_));
+        }
+        if (repeat_last_n_ == -1 && !prompt_ids.empty()) {
+            std::size_t off = 0;
+            while (off < prompt_ids.size()) {
+                const std::size_t chunk =
+                    std::min<std::size_t>(prompt_ids.size() - off,
+                                          static_cast<std::size_t>(k_penalty_chunk_tokens));
+                std::memcpy(buf_.tokens_host, prompt_ids.data() + off, chunk * sizeof(int32_t));
+                CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, buf_.tokens_host,
+                                           chunk * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                           stream));
+                kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev,
+                                                   static_cast<int>(chunk), 1, buf_.vocab, stream);
+                off += chunk;
+                if (off < prompt_ids.size()) cuda::sync_download(stream);
+            }
+        }
+    }
+
+    bool is_active() const noexcept { return has_penalties_ || num_biases_ > 0; }
+    bool has_penalties() const noexcept { return has_penalties_; }
+
+    const float* apply(const float* logits_dev, float* dst_logits_dev,
+                       const int32_t* draft_tokens_dev, int rows, int64_t logits_stride_elems,
+                       Stream stream) const {
+        if (!is_active() || rows <= 0) return logits_dev;
+        if (logits_dev != dst_logits_dev) {
+            const std::size_t copy_elems =
+                rows == 1 ? static_cast<std::size_t>(buf_.vocab)
+                          : static_cast<std::size_t>(rows - 1) *
+                                    static_cast<std::size_t>(logits_stride_elems) +
+                                static_cast<std::size_t>(buf_.vocab);
+            CUDA_CHECK(cudaMemcpyAsync(dst_logits_dev, logits_dev, copy_elems * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        if (has_penalties_) {
+            kernels::head::apply_penalties(dst_logits_dev, buf_.counts_dev, draft_tokens_dev, rows,
+                                           buf_.vocab, logits_stride_elems, params_, stream);
+        }
+        if (num_biases_ > 0) {
+            kernels::head::apply_logit_bias(dst_logits_dev, buf_.bias_ids_dev, buf_.bias_vals_dev,
+                                            num_biases_, rows, buf_.vocab, logits_stride_elems,
+                                            stream);
+        }
+        return dst_logits_dev;
+    }
+
+    void commit(std::span<const int32_t> tokens, Stream stream) {
+        if (!has_penalties_ || tokens.empty()) return;
+        const int n = static_cast<int>(tokens.size());
+        SEPPIA_CHECK(n * 2 <= k_penalty_chunk_tokens, "LogitModifier::commit: batch too large");
+        std::memcpy(buf_.tokens_host, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
+        int evicted = 0;
+        if (repeat_last_n_ > 0) {
+            const auto cap = static_cast<std::size_t>(repeat_last_n_);
+            for (const int32_t tok : tokens) {
+                if (ring_.size() < cap) {
+                    ring_.push_back(tok);
+                } else {
+                    buf_.tokens_host[n + evicted] = ring_[ring_head_];
+                    ++evicted;
+                    ring_[ring_head_] = tok;
+                    ring_head_ = (ring_head_ + 1) % cap;
+                }
+            }
+        }
+        const int total = n + evicted;
+        CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, buf_.tokens_host,
+                                   static_cast<std::size_t>(total) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev, n, 1, buf_.vocab,
+                                           stream);
+        if (evicted > 0) {
+            kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev + n, evicted, -1,
+                                               buf_.vocab, stream);
+        }
+    }
+
+  private:
+    PenaltyBuf buf_{};
+    kernels::head::PenaltyParams params_{};
+    bool has_penalties_ = false;
+    int repeat_last_n_ = 0;
+    int num_biases_ = 0;
+    std::vector<int32_t> ring_;
+    std::size_t ring_head_ = 0;
+};
 
 constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len) noexcept {
     return cancel ? FinishReason::cancelled

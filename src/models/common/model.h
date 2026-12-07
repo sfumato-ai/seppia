@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -136,12 +137,14 @@ class ModelRuntime {
                                        int max_new_tokens, const Sampling& sampling,
                                        std::span<const int32_t> stop_ids,
                                        const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                       CancelToken cancel) = 0;
+                                       CancelToken cancel,
+                                       std::span<const int32_t> prompt_ids = {}) = 0;
     virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
                                       int max_new_tokens, const Sampling& sampling,
                                       std::span<const int32_t> stop_ids, draft::Drafter& drafter,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel) = 0;
+                                      CancelToken cancel,
+                                      std::span<const int32_t> prompt_ids = {}) = 0;
 
     virtual std::size_t checkpoint_bytes() const noexcept = 0;
     virtual std::size_t full_rows_bytes(int tokens) const noexcept = 0;
@@ -166,5 +169,15 @@ class ModelRuntime {
 
     virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
 };
+
+inline uint64_t resolve_seed(std::optional<uint64_t> seed) {
+    if (seed.has_value()) return *seed;
+    thread_local std::mt19937_64 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(), rd(), rd()};
+        return std::mt19937_64(seq);
+    }());
+    return rng();
+}
 
 }

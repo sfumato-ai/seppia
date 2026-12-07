@@ -153,13 +153,15 @@ class Inkling2Runtime final : public ModelRuntime {
     SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                const Sampling& sampling, std::span<const int32_t> stop_ids,
                                const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                               CancelToken cancel) override;
+                               CancelToken cancel,
+                               std::span<const int32_t> prompt_ids = {}) override;
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel) override;
+                              CancelToken cancel,
+                              std::span<const int32_t> prompt_ids = {}) override;
 
     std::size_t checkpoint_bytes() const noexcept override;
     std::size_t full_rows_bytes(int tokens) const noexcept override;
@@ -233,11 +235,13 @@ class Inkling2Runtime final : public ModelRuntime {
                                       int max_new_tokens, const Sampling& sampling,
                                       std::span<const int32_t> stop_ids,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel);
+                                      CancelToken cancel,
+                                      std::span<const int32_t> prompt_ids);
     SpecStats run_plain_decode_constrained(
         const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel);
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+        std::span<const int32_t> prompt_ids);
 
     void emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
                                    int32_t* argmax_dst, bool is_forced,

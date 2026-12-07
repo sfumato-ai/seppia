@@ -528,6 +528,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(bm_stride) * sizeof(uint32_t);
         const std::size_t o_bm = model::bump_offset(b, bm_bytes, k_align_bytes);
+        const std::size_t o_pen =
+            model::bump_offset(b, penalty_dev_bytes(model_.vocab_size), k_align_bytes);
         const std::size_t taps_b =
             num_taps_ > 0
                 ? static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(num_taps_) *
@@ -571,6 +573,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->dev_bitmask = reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_bm));
         state_->bitmask_words = bm_words;
         state_->bitmask_stride_words = bm_stride;
+        bind_penalty_dev(state_->fixed_io_arena.at(o_pen), model_.vocab_size, state_->penalty_buf);
         state_->dev_taps =
             taps_b > 0 ? reinterpret_cast<uint16_t*>(state_->fixed_io_arena.at(o_taps)) : nullptr;
         state_->moe_scratch = mwb.scratch_bytes > 0 ? state_->fixed_io_arena.at(o_mws) : nullptr;
@@ -595,7 +598,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(state_->bitmask_stride_words) *
                                      sizeof(uint32_t);
-        const std::size_t io_bytes = 4096 + bm_bytes;
+        const std::size_t pen_host_off = math::align_up(4096 + bm_bytes, k_align_bytes);
+        const std::size_t io_bytes = pen_host_off + penalty_host_bytes();
         auto pinned = cuda::try_pin(io_bytes);
         if (!pinned) {
             perf::state().note("unpinned_host", "qwen4: decode IO buffer fell back to pageable");
@@ -609,6 +613,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
         state_->host_bitmask_pinned = reinterpret_cast<uint32_t*>(p + 4096);
+        bind_penalty_host(p + pen_host_off, state_->penalty_buf);
     }
 
     if (state_->has_ple) {

@@ -3,6 +3,8 @@
 #include "seppia/engine.h"
 #include "text/chat.h"
 
+#include <nlohmann/json.hpp>
+
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -25,6 +27,22 @@ struct ResponseFormat {
     bool is_constrained() const noexcept { return kind != ResponseFormatKind::text; }
 };
 
+enum class ToolChoiceKind : uint8_t {
+    auto_mode,
+    none,
+    required,
+    named,
+};
+
+struct ToolChoice {
+    ToolChoiceKind kind = ToolChoiceKind::auto_mode;
+    std::string function_name;
+
+    bool is_constrained() const noexcept {
+        return kind == ToolChoiceKind::required || kind == ToolChoiceKind::named;
+    }
+};
+
 struct GrammarError : std::runtime_error {
     explicit GrammarError(const std::string& message) : std::runtime_error(message) {}
 };
@@ -39,6 +57,16 @@ class GrammarEngine {
 
     std::shared_ptr<TokenConstraint> create_constraint(const ResponseFormat& format,
                                                        std::span<const int32_t> prefill_ids);
+
+    std::shared_ptr<TokenConstraint> create_tool_constraint(const ToolChoice& choice,
+                                                            const nlohmann::ordered_json& tools,
+                                                            bool parallel_tool_calls,
+                                                            bool enable_thinking,
+                                                            std::span<const int32_t> prefill_ids);
+
+    std::shared_ptr<TokenConstraint> wrap_thinking_budget(int budget_tokens,
+                                                          std::span<const int32_t> prefill_ids,
+                                                          std::shared_ptr<TokenConstraint> inner);
 
   private:
     struct Impl;

@@ -25,6 +25,7 @@ struct ServerOptions {
     ImageOptions images{};
     bool structured_outputs = true;
     std::string api_key;
+    std::string cors_origin = "*";
 };
 
 class ChatService {

@@ -21,8 +21,11 @@ BitmaskBuf bitmask_buf(const State& st) noexcept {
 
 int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sampler& sampler,
                           kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
-                          const float* logits_dev, TokenConstraint* constraint) {
-    const float* masked = apply_single_bitmask(bitmask_buf(st), logits_dev, st.dev_logits,
+                          const float* logits_dev, const LogitModifier& modifier,
+                          TokenConstraint* constraint) {
+    const float* modified =
+        modifier.apply(logits_dev, st.dev_logits, nullptr, 1, vocab_size, stream);
+    const float* masked = apply_single_bitmask(bitmask_buf(st), modified, st.dev_logits,
                                                vocab_size, vocab_size, constraint, stream);
     nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), stream);
     if (sampler.params.temperature <= 0.0f) {
@@ -97,7 +100,8 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
 SpecStats Qwen4Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
@@ -107,7 +111,9 @@ SpecStats Qwen4Runtime::run_plain_decode(
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
     nn::Sampler sampler{to_sampling_params(sampling)};
-    kernels::head::SamplerRng rng{sampling.seed.value_or(1337ULL), 0ULL};
+    kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
+    LogitModifier modifier;
+    modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
 
     TokenConstraint* constraint = sampling.constraint.get();
     auto select_token = [&](const float* logits_dev, int gen_idx) -> int32_t {
@@ -115,7 +121,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
             return sampling.forced[static_cast<std::size_t>(gen_idx)];
         }
         return sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
-                                 logits_dev, constraint);
+                                 logits_dev, modifier, constraint);
     };
 
     const float* logits = first_logits_dev;
@@ -129,6 +135,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
         }
         const int32_t tok = select_token(logits, step);
         if (constraint != nullptr) constraint->accept(tok);
+        modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
         ++stats.generated_tokens;
         ++stats.rounds;
 
@@ -161,10 +168,11 @@ SpecStats Qwen4Runtime::run_plain_decode(
 SpecStats Qwen4Runtime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     if (!sampling.forced.empty() || state_->gdn_conv_snap.empty()) {
         return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
-                                on_tokens, cancel);
+                                on_tokens, cancel, prompt_ids);
     }
 
     SpecStats stats{};
@@ -176,15 +184,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
     nn::Sampler sampler{to_sampling_params(sampling)};
-    kernels::head::SamplerRng rng{sampling.seed.value_or(1337ULL), 0ULL};
+    kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
+    LogitModifier modifier;
+    modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
     const kernels::head::VerifyScratch vsc{state_->verify_probs, state_->verify_resid, nullptr,
                                            nullptr};
 
     TokenConstraint* constraint = sampling.constraint.get();
     int32_t anchor =
         sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
-                          first_logits_dev, constraint);
+                          first_logits_dev, modifier, constraint);
     if (constraint != nullptr) constraint->accept(anchor);
+    modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
@@ -247,9 +258,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (k_draft == 0) {
             const float* logits = decode_logits(anchor, round_pos);
             pos = round_pos + 1;
-            const int32_t next_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(),
-                                                       sampler, rng, hws, logits, constraint);
+            const int32_t next_tok =
+                sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
+                                  logits, modifier, constraint);
             if (constraint != nullptr) constraint->accept(next_tok);
+            modifier.commit(std::span<const int32_t>(&next_tok, 1), stream_.get());
             ++stats.generated_tokens;
             ++stats.rounds;
             bool hit_cancel = false;
@@ -281,6 +294,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                    round_pos);
         const float* logits = run_decode_impl(m, true, true);
+        logits = modifier.apply(logits, state_->dev_logits, state_->dev_tokens + 1, m,
+                                model_.vocab_size, stream_.get());
         if (constraint != nullptr) {
             apply_batch_bitmask(bitmask_buf(*state_), state_->dev_logits, model_.vocab_size,
                                 model_.vocab_size,
@@ -357,6 +372,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 constraint->accept(committed[static_cast<std::size_t>(i)]);
             }
         }
+        modifier.commit(
+            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
+            stream_.get());
         anchor = next_tok;
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),

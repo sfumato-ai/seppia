@@ -84,6 +84,7 @@ struct ChatOptions {
     nlohmann::ordered_json reasoning_effort;
     nlohmann::ordered_json enable_thinking = true;
     nlohmann::ordered_json template_kwargs = nlohmann::ordered_json::object();
+    bool force_tool_call = false;
 };
 
 struct StreamOptions {
@@ -91,6 +92,7 @@ struct StreamOptions {
     std::function<std::string()> id_factory;
     bool accumulate = true;
     bool parse_think_tags = false;
+    bool parallel_tool_calls = true;
     nlohmann::ordered_json tools;
 };
 
@@ -128,6 +130,7 @@ struct Completion {
     std::vector<ToolCall> tool_calls;
     std::optional<std::string> finish_reason;
     std::optional<std::string> stop_sequence;
+    int reasoning_tokens = 0;
 };
 
 std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas);
@@ -144,9 +147,13 @@ class StreamParser {
     void finish(std::vector<Delta>& out);
     std::vector<Delta> finish();
 
-    bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
+    bool finished() const noexcept {
+        return saw_stop_token_ || stopped_by_string_ || stopped_by_tool_limit_ ||
+               finish_reason_.has_value();
+    }
     Completion result() const;
     int num_tokens() const noexcept { return num_tokens_; }
+    int reasoning_tokens() const noexcept { return reasoning_tokens_; }
     const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
     const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_; }
     std::size_t pending_utf8_bytes() const noexcept { return pending_utf8_.size(); }
@@ -221,6 +228,7 @@ class StreamParser {
     nlohmann::ordered_json tools_;
     bool accumulate_ = true;
     bool parse_think_tags_ = false;
+    bool parallel_tool_calls_ = true;
     bool in_think_tag_ = false;
     State state_ = State::outside;
     std::vector<int32_t> header_ids_;
@@ -239,8 +247,10 @@ class StreamParser {
     std::vector<ToolCall> tool_calls_;
     int tool_call_count_ = 0;
     int num_tokens_ = 0;
+    int reasoning_tokens_ = 0;
     bool saw_stop_token_ = false;
     bool stopped_by_string_ = false;
+    bool stopped_by_tool_limit_ = false;
     std::optional<std::string> finish_reason_;
     std::optional<std::string> matched_stop_;
 };
@@ -270,6 +280,13 @@ class ChatFormat {
         std::optional<int32_t> trigger_token;
         std::optional<int32_t> soft_stop_token;
         std::vector<int32_t> hard_stop_ids;
+        std::optional<int32_t> think_open_token;
+        std::optional<int32_t> think_close_token;
+        std::optional<int32_t> tool_open_token;
+        std::optional<int32_t> tool_close_token;
+        std::optional<int32_t> turn_open_token;
+        std::optional<int32_t> tool_json_channel_token;
+        bool is_inline_tags = false;
     };
 
     std::vector<int32_t> stop_ids() const;

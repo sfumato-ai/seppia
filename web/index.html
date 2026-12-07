@@ -406,6 +406,12 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
             <div><label for="param-max" class="mono muted" style="display:block;font-size:11.5px">max tokens</label><input id="param-max" type="number" min="1" max="1048576" placeholder="context" class="mono-num field"></div>
             <div><label for="param-top-p" class="mono muted" style="display:block;font-size:11.5px">top_p</label><input id="param-top-p" type="number" min="0.05" max="1" step="0.05" placeholder="default" class="mono-num field"></div>
+            <div><label for="param-top-k" class="mono muted" style="display:block;font-size:11.5px">top_k</label><input id="param-top-k" type="number" min="0" step="1" placeholder="default" class="mono-num field"></div>
+            <div><label for="param-min-p" class="mono muted" style="display:block;font-size:11.5px">min_p</label><input id="param-min-p" type="number" min="0" max="1" step="0.01" placeholder="0" class="mono-num field"></div>
+            <div><label for="param-pres-pen" class="mono muted" style="display:block;font-size:11.5px">presence_penalty</label><input id="param-pres-pen" type="number" min="-2" max="2" step="0.1" placeholder="0" class="mono-num field"></div>
+            <div><label for="param-freq-pen" class="mono muted" style="display:block;font-size:11.5px">frequency_penalty</label><input id="param-freq-pen" type="number" min="-2" max="2" step="0.1" placeholder="0" class="mono-num field"></div>
+            <div><label for="param-rep-pen" class="mono muted" style="display:block;font-size:11.5px">repeat_penalty</label><input id="param-rep-pen" type="number" min="0.1" max="5" step="0.05" placeholder="1" class="mono-num field"></div>
+            <div><label for="param-seed" class="mono muted" style="display:block;font-size:11.5px">seed</label><input id="param-seed" type="number" step="1" placeholder="random" class="mono-num field"></div>
           </div>
           <div><label for="param-system" class="mono muted" style="display:block;font-size:11.5px">system prompt</label><textarea id="param-system" rows="3" placeholder="Optional system instructions..." class="field"></textarea></div>
           <div id="api-key-row" class="hidden">
@@ -575,7 +581,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   const emptyEl = $('empty-state'), emptyMetaEl = $('empty-meta');
   let sessions = [], activeId = null, pendingImages = [], controller = null;
   let model = 'seppia', hasVision = false, lastStats = null, connTab = 'pi', hudLive = false, hudHistory = [], hudLastTurn = null;
-  const cfg = { enableThinking: true, effort: '', temperature: null, topP: null, maxTokens: null, systemPrompt: '' };
+  const cfg = { enableThinking: true, effort: '', temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' };
 
   const uid = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -725,8 +731,14 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('param-temp-clear').classList.toggle('hidden', !hasTemp);
     $('param-max').value = cfg.maxTokens ?? '';
     $('param-top-p').value = cfg.topP ?? '';
+    $('param-top-k').value = cfg.topK ?? '';
+    $('param-min-p').value = cfg.minP ?? '';
+    $('param-pres-pen').value = cfg.presencePenalty ?? '';
+    $('param-freq-pen').value = cfg.frequencyPenalty ?? '';
+    $('param-rep-pen').value = cfg.repeatPenalty ?? '';
+    $('param-seed').value = cfg.seed ?? '';
     $('param-system').value = cfg.systemPrompt || '';
-    $('params-dot').classList.toggle('hidden', !(hasTemp || cfg.topP != null || cfg.maxTokens != null || cfg.systemPrompt?.trim()));
+    $('params-dot').classList.toggle('hidden', !(hasTemp || cfg.topP != null || cfg.topK != null || cfg.minP != null || cfg.presencePenalty != null || cfg.frequencyPenalty != null || cfg.repeatPenalty != null || cfg.seed != null || cfg.maxTokens != null || cfg.systemPrompt?.trim()));
   }
 
   const setSidebar = (open) => { $('sidebar').classList.toggle('open', open); $('backdrop').classList.toggle('hidden', !open); };
@@ -962,6 +974,12 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       ...(cfg.effort && { reasoning_effort: cfg.effort }),
       ...(cfg.temperature != null && { temperature: Number(cfg.temperature) }),
       ...(cfg.topP != null && { top_p: Number(cfg.topP) }),
+      ...(cfg.topK != null && { top_k: Number(cfg.topK) }),
+      ...(cfg.minP != null && { min_p: Number(cfg.minP) }),
+      ...(cfg.presencePenalty != null && { presence_penalty: Number(cfg.presencePenalty) }),
+      ...(cfg.frequencyPenalty != null && { frequency_penalty: Number(cfg.frequencyPenalty) }),
+      ...(cfg.repeatPenalty != null && { repeat_penalty: Number(cfg.repeatPenalty) }),
+      ...(cfg.seed != null && { seed: Number(cfg.seed) }),
       ...(cfg.maxTokens > 0 && { max_completion_tokens: Number(cfg.maxTokens) }),
     };
 
@@ -1245,7 +1263,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   const clicks = {
     'sb-open': () => setSidebar(true), 'sb-close': () => setSidebar(false), backdrop: () => setSidebar(false),
     'new-chat': newChat, 'theme-btn': toggleTheme, 'connect-btn': () => setConnect(true), 'connect-close': () => setConnect(false),
-    'params-reset': () => { Object.assign(cfg, { temperature: null, topP: null, maxTokens: null, systemPrompt: '' }); saveCfg(); },
+    'params-reset': () => { Object.assign(cfg, { temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' }); saveCfg(); },
     'param-temp-clear': () => { cfg.temperature = null; saveCfg(); },
     'think-btn': () => { cfg.enableThinking = !cfg.enableThinking; saveCfg(); },
     'attach-btn': () => $('image-input').click(), 'send-btn': send, 'stop-btn': () => controller?.abort(),
@@ -1262,6 +1280,12 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   on('param-temp', 'input', () => { cfg.temperature = Number($('param-temp').value); saveCfg(); });
   on('param-max', 'input', () => { const v = parseInt($('param-max').value, 10); cfg.maxTokens = v > 0 ? v : null; saveCfg(); });
   on('param-top-p', 'input', () => { const v = parseFloat($('param-top-p').value); cfg.topP = v > 0 && v <= 1 ? v : null; saveCfg(); });
+  on('param-top-k', 'input', () => { const raw = $('param-top-k').value.trim(); const v = parseInt(raw, 10); cfg.topK = raw !== '' && v >= 0 ? v : null; saveCfg(); });
+  on('param-min-p', 'input', () => { const raw = $('param-min-p').value.trim(); const v = parseFloat(raw); cfg.minP = raw !== '' && v >= 0 && v <= 1 ? v : null; saveCfg(); });
+  on('param-pres-pen', 'input', () => { const raw = $('param-pres-pen').value.trim(); const v = parseFloat(raw); cfg.presencePenalty = raw !== '' && v >= -2 && v <= 2 ? v : null; saveCfg(); });
+  on('param-freq-pen', 'input', () => { const raw = $('param-freq-pen').value.trim(); const v = parseFloat(raw); cfg.frequencyPenalty = raw !== '' && v >= -2 && v <= 2 ? v : null; saveCfg(); });
+  on('param-rep-pen', 'input', () => { const raw = $('param-rep-pen').value.trim(); const v = parseFloat(raw); cfg.repeatPenalty = raw !== '' && v > 0 ? v : null; saveCfg(); });
+  on('param-seed', 'input', () => { const raw = $('param-seed').value.trim(); const v = parseInt(raw, 10); cfg.seed = raw !== '' && Number.isInteger(v) ? v : null; saveCfg(); });
   on('param-system', 'input', () => { cfg.systemPrompt = $('param-system').value; saveCfg(); });
   on('effort-select', 'change', () => { cfg.effort = $('effort-select').value; saveCfg(); });
   on('image-input', 'change', () => { addImages($('image-input').files); $('image-input').value = ''; });

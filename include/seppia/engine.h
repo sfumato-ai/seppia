@@ -48,9 +48,23 @@ struct Sampling {
     float temperature = 1.0f;
     float top_p = 1.0f;
     std::optional<int> top_k;
+    float min_p = 0.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    float repeat_penalty = 1.0f;
+    int repeat_last_n = 0;
+    std::vector<std::pair<int32_t, float>> logit_bias;
     std::optional<uint64_t> seed;
     std::span<const int32_t> forced;
     std::shared_ptr<TokenConstraint> constraint;
+
+    bool has_penalties() const noexcept {
+        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repeat_penalty != 1.0f;
+    }
+
+    bool has_logit_modifiers() const noexcept {
+        return has_penalties() || !logit_bias.empty();
+    }
 };
 
 struct PromptImage {

@@ -28,7 +28,7 @@ class SseWriter {
     virtual void write_delta(const text::Delta& delta, int output_tokens) = 0;
     virtual void finish(const std::optional<std::string>& finish_reason,
                         const std::optional<std::string>& stop_sequence, int output_tokens,
-                        int cached_tokens = 0) = 0;
+                        int cached_tokens = 0, int reasoning_tokens = 0) = 0;
     virtual void fail(std::string_view message, int output_tokens) = 0;
 };
 
@@ -48,12 +48,13 @@ std::string anthropic_stop_reason(const std::optional<std::string>& finish_reaso
                                   bool has_stop_sequence = false);
 Json anthropic_message_json(std::string_view id, std::string_view model_id,
                             const text::Completion& result, int input_tokens,
-                            int output_tokens);
+                            int output_tokens, int cached_tokens = 0);
 Json anthropic_error_body(int status, std::string_view message);
 
 Json responses_object_json(std::string_view id, int64_t created, std::string_view model_id,
                            const text::Completion& result, int input_tokens,
-                           int output_tokens, std::string_view status = "completed");
+                           int output_tokens, std::string_view status = "completed",
+                           int cached_tokens = 0);
 
 Json protocol_error_body(ApiProtocol protocol, int status, std::string_view message,
                          const std::optional<std::string>& param = std::nullopt);

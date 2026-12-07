@@ -84,6 +84,26 @@ Sampling generation_defaults(const std::filesystem::path& model_path) {
             const int k = it->get<int>();
             if (k > 0) s.top_k = k;
         }
+        if (const auto it = cfg.find("min_p"); it != cfg.end() && it->is_number()) {
+            const float v = it->get<float>();
+            if (v >= 0.0f && v <= 1.0f) s.min_p = v;
+        }
+        if (const auto it = cfg.find("presence_penalty"); it != cfg.end() && it->is_number()) {
+            const float v = it->get<float>();
+            if (v >= -2.0f && v <= 2.0f) s.presence_penalty = v;
+        }
+        if (const auto it = cfg.find("frequency_penalty"); it != cfg.end() && it->is_number()) {
+            const float v = it->get<float>();
+            if (v >= -2.0f && v <= 2.0f) s.frequency_penalty = v;
+        }
+        if (const auto it = cfg.find("repetition_penalty"); it != cfg.end() && it->is_number()) {
+            const float v = it->get<float>();
+            if (v > 0.0f) s.repeat_penalty = v;
+        }
+        if (const auto it = cfg.find("repeat_penalty"); it != cfg.end() && it->is_number()) {
+            const float v = it->get<float>();
+            if (v > 0.0f) s.repeat_penalty = v;
+        }
     } catch (const nlohmann::json::exception&) {
     }
     return s;
@@ -108,6 +128,7 @@ int serve(int argc, char** argv) {
     std::string structured_outputs_opt = "on";
     std::string api_key;
     std::string api_key_file;
+    std::string cors_origin = "*";
     int port = 8003;
     int max_queue = 4;
     int max_model_len = 0;
@@ -117,6 +138,11 @@ int serve(int argc, char** argv) {
     double temperature = -1.0;
     double top_p = -1.0;
     int top_k = -1;
+    double min_p = 0.0;
+    double presence_penalty = 0.0;
+    double frequency_penalty = 0.0;
+    double repeat_penalty = 1.0;
+    int repeat_last_n = 0;
     bool no_banner = false;
 
     ArgParser ap("seppia serve", "OpenAI-compatible HTTP/SSE server and offline seppia chat UI.");
@@ -132,9 +158,17 @@ int serve(int argc, char** argv) {
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
     ap.advanced_flag("--no-banner", "suppress startup banner", &no_banner);
+    ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
+              &cors_origin);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
     ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &top_p);
     ap.option("--top-k", "N", "default top_k (0 = off)", &top_k);
+    ap.option("--min-p", "F", "default min_p [0, 1] (0 = off)", &min_p);
+    ap.option("--presence-penalty", "F", "default presence_penalty [-2, 2]", &presence_penalty);
+    ap.option("--frequency-penalty", "F", "default frequency_penalty [-2, 2]", &frequency_penalty);
+    ap.option("--repeat-penalty", "F", "default repeat_penalty (> 0, 1 = off)", &repeat_penalty);
+    ap.option("--repeat-last-n", "N", "default repeat_last_n (-1 = prompt+gen, 0 = all gen, >0 = window)",
+              &repeat_last_n);
     ap.toggle("--structured-outputs", "on|off",
               "enforce response_format JSON schemas via XGrammar (default: on)",
               &structured_outputs_opt, "on", [](std::string_view v) {
@@ -161,6 +195,26 @@ int serve(int argc, char** argv) {
     }
     if (ap.given("--top-k") && top_k < 0) {
         std::cerr << "seppia serve: error: --top-k must be >= 0 (0 = off)\n";
+        return 2;
+    }
+    if (ap.given("--min-p") && (min_p < 0.0 || min_p > 1.0)) {
+        std::cerr << "seppia serve: error: --min-p must be in [0, 1]\n";
+        return 2;
+    }
+    if (ap.given("--presence-penalty") && (presence_penalty < -2.0 || presence_penalty > 2.0)) {
+        std::cerr << "seppia serve: error: --presence-penalty must be in [-2, 2]\n";
+        return 2;
+    }
+    if (ap.given("--frequency-penalty") && (frequency_penalty < -2.0 || frequency_penalty > 2.0)) {
+        std::cerr << "seppia serve: error: --frequency-penalty must be in [-2, 2]\n";
+        return 2;
+    }
+    if (ap.given("--repeat-penalty") && repeat_penalty <= 0.0) {
+        std::cerr << "seppia serve: error: --repeat-penalty must be > 0\n";
+        return 2;
+    }
+    if (ap.given("--repeat-last-n") && repeat_last_n < -1) {
+        std::cerr << "seppia serve: error: --repeat-last-n must be >= -1\n";
         return 2;
     }
     if (max_queue < 0 || port < 0 || port > 65535) {
@@ -224,6 +278,9 @@ int serve(int argc, char** argv) {
         srv_opts.max_queue = max_queue;
         srv_opts.structured_outputs = (so_lower == "on");
         srv_opts.api_key = api_key;
+        const std::string cors_trimmed(parse::trim_ascii(cors_origin));
+        srv_opts.cors_origin =
+            parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
         srv_opts.max_model_len = max_model_len;
         srv_opts.model_id = model_id;
         srv_opts.sampling = generation_defaults(options.model_path);
@@ -232,6 +289,17 @@ int serve(int argc, char** argv) {
         if (ap.given("--top-k")) {
             srv_opts.sampling.top_k = top_k > 0 ? std::optional<int>(top_k) : std::nullopt;
         }
+        if (ap.given("--min-p")) srv_opts.sampling.min_p = static_cast<float>(min_p);
+        if (ap.given("--presence-penalty")) {
+            srv_opts.sampling.presence_penalty = static_cast<float>(presence_penalty);
+        }
+        if (ap.given("--frequency-penalty")) {
+            srv_opts.sampling.frequency_penalty = static_cast<float>(frequency_penalty);
+        }
+        if (ap.given("--repeat-penalty")) {
+            srv_opts.sampling.repeat_penalty = static_cast<float>(repeat_penalty);
+        }
+        if (ap.given("--repeat-last-n")) srv_opts.sampling.repeat_last_n = repeat_last_n;
         srv_opts.images.enabled = engine->has_vision();
         srv_opts.images.limits.max_tokens = image_max_tokens;
         srv_opts.images.limits.tile_px = engine->vision_tile_px();

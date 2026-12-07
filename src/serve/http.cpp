@@ -55,11 +55,13 @@ std::string route_path(const httplib::Request& req) {
 
 struct Server::Impl {
     Impl(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
-        : api_key(std::move(options.api_key)), chat(engine, fmt, std::move(options)) {
+        : api_key(std::move(options.api_key)),
+          cors_origin(std::move(options.cors_origin)),
+          chat(engine, fmt, std::move(options)) {
         http.new_task_queue = [] { return new httplib::ThreadPool(8, 1024); };
         http.set_socket_options(configure_socket);
-        http.set_exception_handler([](const httplib::Request&, httplib::Response& res,
-                                      std::exception_ptr ep) {
+        http.set_exception_handler([this](const httplib::Request&, httplib::Response& res,
+                                          std::exception_ptr ep) {
             std::string msg = "internal server error";
             try {
                 if (ep) std::rethrow_exception(ep);
@@ -68,6 +70,7 @@ struct Server::Impl {
             } catch (...) {
             }
             log::error(msg);
+            apply_cors(res);
             send_json(res, 500, error_body(500, msg));
         });
         register_routes();
@@ -75,9 +78,37 @@ struct Server::Impl {
 
     ~Impl() { stop(); }
 
+    void apply_cors(httplib::Response& res) const {
+        if (!cors_origin.empty()) {
+            res.set_header("Access-Control-Allow-Origin", cors_origin);
+        }
+    }
+
+    void handle_options(const httplib::Request&, httplib::Response& res) const {
+        if (cors_origin.empty()) {
+            res.status = 405;
+            return;
+        }
+        res.status = 204;
+        res.set_header("Access-Control-Allow-Origin", cors_origin);
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers",
+                       "Authorization, Content-Type, X-API-Key, anthropic-version");
+        res.set_header("Access-Control-Max-Age", "86400");
+    }
+
     void register_routes() {
-        http.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_get(req, res); });
-        http.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_post(req, res); });
+        http.Options(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
+            handle_options(req, res);
+        });
+        http.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
+            apply_cors(res);
+            handle_get(req, res);
+        });
+        http.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
+            apply_cors(res);
+            handle_post(req, res);
+        });
     }
 
     bool authorize(const httplib::Request& req, httplib::Response& res,
@@ -149,6 +180,7 @@ struct Server::Impl {
     }
 
     const std::string api_key;
+    const std::string cors_origin;
     ChatService chat;
     httplib::Server http;
     int port = 0;

@@ -24,6 +24,12 @@ __device__ __forceinline__ uint32_t pass_mask(int shift) {
     return shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
 }
 
+__device__ __forceinline__ uint32_t min_p_order_key(float zmax, float min_p) {
+    if (min_p <= 0.0f) return 0u;
+    const float min_z = min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax);
+    return float_order_key(min_z);
+}
+
 __device__ __forceinline__ void online_merge(float z, float& m, float& s) {
     if (z > m) {
         s = (m > -CUDART_INF_F ? s * expf(m - z) : 0.0f) + 1.0f;
@@ -171,7 +177,7 @@ __device__ uint32_t top_p_key_single(const float* row, int vocab, float softcap,
 template <int k_mode>
 __global__ void __launch_bounds__(k_block)
 dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stride, float softcap,
-                       float inv_softcap, float inv_t, int top_k, float top_p,
+                       float inv_softcap, float inv_t, int top_k, float top_p, float min_p,
                        unsigned long long seed, unsigned long long counter,
                        int32_t* __restrict__ out, float* __restrict__ probs) {
     __shared__ Reduce red;
@@ -187,6 +193,7 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
         mx = fmaxf(mx, transform_logit(row[v], softcap, inv_softcap, inv_t));
     }
     const float zmax = block_max(mx, red);
+    const uint32_t min_thr = min_p_order_key(zmax, min_p);
 
     float s = 0.0f;
     for (int v = threadIdx.x; v < vocab; v += k_block) {
@@ -196,13 +203,13 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
     const float sum = block_sum(s, red);
     const float inv_sum = 1.0f / sum;
 
-    uint32_t thr = kth;
-    bool cut = false;
+    uint32_t thr = max(kth, min_thr);
     if (top_p < 1.0f) {
         const unsigned long long limit =
             static_cast<unsigned long long>(static_cast<double>(top_p) * k_mass_one);
-        thr = top_p_key_single(row, vocab, softcap, inv_softcap, inv_t, kth, zmax, inv_sum, limit, sel);
-        cut = sel.nocut == 0;
+        const uint32_t p_thr =
+            top_p_key_single(row, vocab, softcap, inv_softcap, inv_t, kth, zmax, inv_sum, limit, sel);
+        if (sel.nocut == 0) thr = max(p_thr, min_thr);
     }
 
     if constexpr (k_mode == 0) {
@@ -220,19 +227,18 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
         if (threadIdx.x == 0) out[r] = best == INT_MAX ? 0 : best;
     } else {
         float* pr = probs + static_cast<int64_t>(r) * vocab;
-        const uint32_t eff_thr = cut ? thr : kth;
         float kept = 1.0f;
-        if (cut) {
+        if (thr > kth) {
             float k = 0.0f;
             for (int v = threadIdx.x; v < vocab; v += k_block) {
                 const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-                if (float_order_key(z) >= eff_thr) k += expf(z - zmax) / sum;
+                if (float_order_key(z) >= thr) k += expf(z - zmax) / sum;
             }
             kept = block_sum(k, red);
         }
         for (int v = threadIdx.x; v < vocab; v += k_block) {
             const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-            pr[v] = float_order_key(z) >= eff_thr ? (expf(z - zmax) / sum) / kept : 0.0f;
+            pr[v] = float_order_key(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
         }
     }
 }
@@ -321,6 +327,7 @@ trunc_init_kernel(int top_k, TruncState* __restrict__ st) {
         st->remaining[r] = top_k;
         st->above[r] = 0ULL;
         st->kth[r] = 0u;
+        st->min_thr[r] = 0u;
         st->thr[r] = 0u;
         st->nocut[r] = 0;
         st->kept[r] = 1.0f;
@@ -376,8 +383,8 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
 
 __global__ void __launch_bounds__(k_fast)
 trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int parts,
-                   float softcap, float inv_softcap, float inv_t, TruncState* __restrict__ st,
-                   uint32_t* __restrict__ done) {
+                   float softcap, float inv_softcap, float inv_t, float min_p,
+                   TruncState* __restrict__ st, uint32_t* __restrict__ done) {
     __shared__ FastReduce red;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
@@ -402,8 +409,11 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
         return;
     }
     if (threadIdx.x == 0) {
+        const uint32_t min_key = min_p_order_key(zmax, min_p);
         st->zmax[r] = zmax;
         st->sum[r] = sum;
+        st->min_thr[r] = min_key;
+        st->thr[r] = max(st->kth[r], min_key);
         st->prefix[r] = 0u;
         done[r] = 0u;
     }
@@ -457,13 +467,14 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
             above += h[d];
         }
         st->above[r] = above;
+        const uint32_t min_key = st->min_thr[r];
         if (!hit) {
             st->nocut[r] = 1;
-            st->thr[r] = kth;
+            st->thr[r] = max(kth, min_key);
         } else {
             const uint32_t p = prefix | (static_cast<uint32_t>(d) << shift);
             st->prefix[r] = p;
-            if (shift == 0) st->thr[r] = p;
+            if (shift == 0) st->thr[r] = max(p, min_key);
         }
         done[r] = 0u;
     }
@@ -476,9 +487,9 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int p
     __shared__ FastReduce red;
     const int r = blockIdx.y;
     const int b = blockIdx.x;
-    if (st->nocut[r] != 0) return;
-    const float* row = in + static_cast<int64_t>(r) * stride;
     const uint32_t thr = st->thr[r];
+    if (thr <= st->kth[r]) return;
+    const float* row = in + static_cast<int64_t>(r) * stride;
     const float zmax = st->zmax[r];
     const float sum = st->sum[r];
     float k = 0.0f;
@@ -525,8 +536,12 @@ bool top_k_active(const SamplingParams& p, int vocab) noexcept {
     return p.top_k > 0 && p.top_k < vocab;
 }
 
+bool min_p_active(const SamplingParams& p) noexcept {
+    return p.min_p > 0.0f;
+}
+
 bool plain_sampling(const SamplingParams& p, int vocab) noexcept {
-    return !top_k_active(p, vocab) && p.top_p >= 1.0f;
+    return !top_k_active(p, vocab) && p.top_p >= 1.0f && !min_p_active(p);
 }
 
 void launch_truncation(const float* in, int rows, int vocab, int64_t stride, float softcap,
@@ -546,9 +561,9 @@ void launch_truncation(const float* in, int rows, int vocab, int64_t stride, flo
             CUDA_CHECK(cudaGetLastError());
         }
     }
-    if (need_stats || p.top_p < 1.0f) {
+    if (need_stats || p.top_p < 1.0f || min_p_active(p)) {
         trunc_stats_kernel<<<grid, k_fast, 0, stream>>>(in, vocab, stride, parts, softcap,
-                                                        inv_softcap, inv_t, wv.trunc,
+                                                        inv_softcap, inv_t, p.min_p, wv.trunc,
                                                         wv.trunc_done);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -608,7 +623,7 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
         } else {
             launch_truncation(logits, rows, vocab, logits_stride_elems, softcap, inv_t, params, true,
                               wv, stream);
-            if (params.top_p < 1.0f) {
+            if (params.top_p < 1.0f || min_p_active(params)) {
                 trunc_kept_kernel<<<grid, k_fast, 0, stream>>>(
                     logits, vocab, logits_stride_elems, parts, softcap, inv_softcap, inv_t,
                     wv.trunc, wv.trunc_done);
@@ -623,7 +638,7 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
     }
     dist_single_cta_kernel<1><<<static_cast<unsigned>(rows), k_block, 0, stream>>>(
         logits, vocab, logits_stride_elems, softcap, inv_softcap, inv_t, params.top_k, params.top_p,
-        0ULL, 0ULL, nullptr, probs);
+        params.min_p, 0ULL, 0ULL, nullptr, probs);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -657,7 +672,7 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
     }
     dist_single_cta_kernel<0><<<static_cast<unsigned>(rows), k_block, 0, stream>>>(
         logits, vocab, logits_stride_elems, softcap, inv_softcap, inv_t, params.top_k, params.top_p,
-        rng.seed, rng.counter++, out, nullptr);
+        params.min_p, rng.seed, rng.counter++, out, nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

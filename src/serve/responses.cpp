@@ -1,5 +1,6 @@
 #include "serve/protocol.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -151,7 +152,8 @@ class ResponsesSseWriter final : public SseWriter {
     }
 
     void finish(const std::optional<std::string>& finish_reason,
-                const std::optional<std::string>&, int output_tokens, int) override {
+                const std::optional<std::string>&, int output_tokens, int cached_tokens,
+                int reasoning_tokens) override {
         const bool is_incomplete = finish_reason.has_value() && *finish_reason == "length";
         if (item_ == Item::none && completed_output_.empty()) {
             ++output_index_;
@@ -187,7 +189,12 @@ class ResponsesSseWriter final : public SseWriter {
                       {"output", completed_output_},
                       {"usage",
                        {{"input_tokens", input_tokens_},
+                        {"input_tokens_details",
+                         {{"cached_tokens", std::clamp(cached_tokens, 0, std::max(0, input_tokens_))}}},
                         {"output_tokens", output_tokens},
+                        {"output_tokens_details",
+                         {{"reasoning_tokens",
+                           std::clamp(reasoning_tokens, 0, std::max(0, output_tokens))}}},
                         {"total_tokens", input_tokens_ + output_tokens}}}};
         if (is_incomplete) {
             terminal["incomplete_details"] = Json{{"reason", "max_output_tokens"}};
@@ -457,8 +464,14 @@ Json responses_to_chat_body(const Json& body) {
             if (type && *type == "function") {
                 if (const std::string* name = str_at(*tc, "name")) {
                     out["tool_choice"] = make_named_tool_choice(*name);
+                } else {
+                    out["tool_choice"] = *tc;
                 }
+            } else {
+                out["tool_choice"] = *tc;
             }
+        } else {
+            out["tool_choice"] = *tc;
         }
     }
 
@@ -493,7 +506,10 @@ Json responses_to_chat_body(const Json& body) {
         max_out != body.end() && !max_out->is_null()) {
         out["max_tokens"] = *max_out;
     }
-    for (const char* k : {"temperature", "top_p", "stream"}) {
+    for (const char* k :
+         {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
+          "repeat_penalty", "repetition_penalty", "repeat_last_n", "seed", "stop",
+          "parallel_tool_calls", "stream", "store"}) {
         if (const auto it = body.find(k); it != body.end() && !it->is_null()) out[k] = *it;
     }
     return out;
@@ -501,7 +517,7 @@ Json responses_to_chat_body(const Json& body) {
 
 Json responses_object_json(std::string_view id, int64_t created, std::string_view model_id,
                            const text::Completion& result, int input_tokens,
-                           int output_tokens, std::string_view status) {
+                           int output_tokens, std::string_view status, int cached_tokens) {
     const std::string resolved_status =
         (status == "completed" && result.finish_reason.has_value() &&
          *result.finish_reason == "length")
@@ -551,8 +567,13 @@ Json responses_object_json(std::string_view id, int64_t created, std::string_vie
         resp["incomplete_details"] = Json{{"reason", "max_output_tokens"}};
     }
     if (resolved_status == "completed" || resolved_status == "incomplete") {
+        const int clamped_cached = std::clamp(cached_tokens, 0, std::max(0, input_tokens));
+        const int clamped_reasoning =
+            std::clamp(result.reasoning_tokens, 0, std::max(0, output_tokens));
         resp["usage"] = Json{{"input_tokens", input_tokens},
+                             {"input_tokens_details", {{"cached_tokens", clamped_cached}}},
                              {"output_tokens", output_tokens},
+                             {"output_tokens_details", {{"reasoning_tokens", clamped_reasoning}}},
                              {"total_tokens", input_tokens + output_tokens}};
     }
     return resp;

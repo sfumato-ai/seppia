@@ -70,13 +70,16 @@ const float* Inkling2Runtime::decode_logits(int32_t token, int position) {
 SpecStats Inkling2Runtime::run_plain_decode_forced(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SpecStats stats{};
     const Stream s = stream_.get();
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = to_sampling_params(sampling);
-    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    head::SamplerRng rng{resolve_seed(sampling.seed), 0};
+    LogitModifier modifier;
+    modifier.begin(scratch_->penalty_buf, sampling, prompt_ids, s);
 
     int pos = start_pos;
     const float* cur_logits = first_logits_dev;
@@ -93,8 +96,11 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
             }
             tok = sampling.forced[static_cast<std::size_t>(i)];
         } else {
-            tok = sample_host_token(cur_logits, sp, rng, host_blk, dev_blk, chain_done_[0], s);
+            const float* modified = modifier.apply(cur_logits, scratch_->out(1).logits, nullptr, 1,
+                                                   k_logits_stride, s);
+            tok = sample_host_token(modified, sp, rng, host_blk, dev_blk, chain_done_[0], s);
         }
+        modifier.commit(std::span<const int32_t>(&tok, 1), s);
         ++stats.generated_tokens;
         const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
         if (!keep_going) {
@@ -123,15 +129,19 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
 SpecStats Inkling2Runtime::run_plain_decode_constrained(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SpecStats stats{};
     const Stream s = stream_.get();
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = to_sampling_params(sampling);
-    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    head::SamplerRng rng{resolve_seed(sampling.seed), 0};
+    LogitModifier modifier;
+    modifier.begin(scratch_->penalty_buf, sampling, prompt_ids, s);
     TokenConstraint* constraint = sampling.constraint.get();
-    const bool use_pruned_greedy = (sp.temperature <= 0.0f) && pruned_unembed_.ready;
+    const bool use_pruned_greedy =
+        (sp.temperature <= 0.0f) && !modifier.is_active() && pruned_unembed_.ready;
 
     const float* logits = first_logits_dev;
     int pos = start_pos;
@@ -144,9 +154,11 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
         }
         int32_t tok = 0;
         if (logits != nullptr) {
+            const float* modified = modifier.apply(logits, scratch_->out(1).logits, nullptr, 1,
+                                                   k_logits_stride, s);
             const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
                                 scratch_->bitmask_words, scratch_->bitmask_stride_words};
-            const float* masked = apply_single_bitmask(bm, logits, scratch_->out(1).logits,
+            const float* masked = apply_single_bitmask(bm, modified, scratch_->out(1).logits,
                                                        k_vocab_unpadded, k_logits_stride,
                                                        constraint, s);
             tok = sample_host_token(masked, sp, rng, host_blk, dev_blk, chain_done_[0], s);
@@ -157,7 +169,8 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
             chain_done_[0].sync();
             tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
         }
-        constraint->accept(tok);
+        if (constraint != nullptr) constraint->accept(tok);
+        modifier.commit(std::span<const int32_t>(&tok, 1), s);
         ++stats.generated_tokens;
 
         const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
@@ -173,7 +186,8 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
 
         const int32_t tok_in[1] = {tok};
         ctrl::set_step_inputs(tok_in, 1, pos, scratch_->token_dev, scratch_->pos_dev, s);
-        if (!constraint->is_active() && use_pruned_greedy) {
+        const bool constraint_active = constraint != nullptr && constraint->is_active();
+        if (!constraint_active && use_pruned_greedy) {
             run_greedy_step1();
             logits = nullptr;
         } else {
@@ -189,7 +203,8 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
 SpecStats Inkling2Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_plain_decode: null logits");
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
 
@@ -205,18 +220,18 @@ SpecStats Inkling2Runtime::run_plain_decode(
 
     if (!sampling.forced.empty()) {
         return run_plain_decode_forced(first_logits_dev, start_pos, max_new_tokens, sampling,
-                                       stop_ids, on_tokens, cancel);
+                                       stop_ids, on_tokens, cancel, prompt_ids);
     }
-    if (sampling.constraint != nullptr) {
+    if (sampling.constraint != nullptr || sampling.has_logit_modifiers()) {
         return run_plain_decode_constrained(first_logits_dev, start_pos, max_new_tokens, sampling,
-                                            stop_ids, on_tokens, cancel);
+                                            stop_ids, on_tokens, cancel, prompt_ids);
     }
 
     const Stream s = stream_.get();
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = to_sampling_params(sampling);
-    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    head::SamplerRng rng{resolve_seed(sampling.seed), 0};
 
     sample_one_row(first_logits_dev, sp, rng, scratch_->sampled_dev, s);
 

@@ -8,6 +8,7 @@
 #include "core/host/check.h"
 #include "kernels/control/control.h"
 #include "kernels/head/head.h"
+#include "models/common/spec_helpers.h"
 #include "models/inkling2/arch.h"
 #include "nn/ctx.h"
 #include "seppia/gpu.h"
@@ -205,6 +206,7 @@ struct ScratchArena {
     uint32_t* bitmask_rows_host = nullptr;
     int bitmask_words = 0;
     int bitmask_stride_words = 0;
+    PenaltyBuf penalty_buf{};
 
     std::array<DecodeOut, k_decode_widths.size()> decode_out{};
     std::array<BlockTables, k_decode_widths.size()> decode_tables{};

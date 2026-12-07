@@ -8,6 +8,7 @@
 #include "text/pyjson.h"
 
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -233,13 +234,16 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     ids = std::move(expanded);
 }
 
-Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens) {
+Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens,
+                int reasoning_tokens) {
     const int clamped_cached = std::clamp(cached_tokens, 0, std::max(0, prompt_tokens));
+    const int clamped_reasoning = std::clamp(reasoning_tokens, 0, std::max(0, completion_tokens));
     return Json{
         {"prompt_tokens", prompt_tokens},
         {"completion_tokens", completion_tokens},
         {"total_tokens", prompt_tokens + completion_tokens},
         {"prompt_tokens_details", Json{{"cached_tokens", clamped_cached}}},
+        {"completion_tokens_details", Json{{"reasoning_tokens", clamped_reasoning}}},
     };
 }
 
@@ -305,11 +309,162 @@ text::ResponseFormat parse_response_format(const Json& body, bool structured_out
     return out;
 }
 
+constexpr std::size_t k_max_logit_bias_entries = 1024;
+
+void reject_unsupported_fields(const Json& body) {
+    if (const Json* m = find_non_null(body, "model")) {
+        if (!m->is_string()) throw BadRequest("'model' must be a string", "model");
+    }
+    if (const Json* lp = find_non_null(body, "logprobs")) {
+        if (!lp->is_boolean()) throw BadRequest("'logprobs' must be a boolean", "logprobs");
+        if (lp->get<bool>()) throw BadRequest("'logprobs' is not supported", "logprobs");
+    }
+    if (find_non_null(body, "top_logprobs") != nullptr) {
+        throw BadRequest("'top_logprobs' is not supported", "top_logprobs");
+    }
+    if (find_non_null(body, "audio") != nullptr) {
+        throw BadRequest("'audio' output is not supported", "audio");
+    }
+    if (const Json* mod = find_non_null(body, "modalities")) {
+        if (!mod->is_array()) throw BadRequest("'modalities' must be an array", "modalities");
+        for (const Json& entry : *mod) {
+            if (!entry.is_string() || entry.get_ref<const std::string&>() != "text") {
+                throw BadRequest("only 'text' output modality is supported", "modalities");
+            }
+        }
+    }
+    if (find_non_null(body, "prediction") != nullptr) {
+        throw BadRequest("'prediction' is not supported", "prediction");
+    }
+    if (find_non_null(body, "web_search_options") != nullptr) {
+        throw BadRequest("'web_search_options' is not supported", "web_search_options");
+    }
+    if (find_non_null(body, "functions") != nullptr) {
+        throw BadRequest("deprecated 'functions' is not supported; use 'tools' and 'tool_choice'",
+                         "functions");
+    }
+    if (find_non_null(body, "function_call") != nullptr) {
+        throw BadRequest("deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'",
+                         "function_call");
+    }
+    if (const Json* store = find_non_null(body, "store")) {
+        if (!store->is_boolean()) throw BadRequest("'store' must be a boolean", "store");
+        if (store->get<bool>()) {
+            throw BadRequest("'store=true' is not supported on this stateless server", "store");
+        }
+    }
+}
+
+text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
+                                   bool structured_outputs) {
+    text::ToolChoice choice{};
+    const Json* tc = find_non_null(body, "tool_choice");
+    if (tc == nullptr) return choice;
+
+    if (tc->is_string()) {
+        const std::string& s = tc->get_ref<const std::string&>();
+        if (s == "auto") {
+            choice.kind = text::ToolChoiceKind::auto_mode;
+        } else if (s == "none") {
+            choice.kind = text::ToolChoiceKind::none;
+        } else if (s == "required") {
+            choice.kind = text::ToolChoiceKind::required;
+        } else {
+            throw BadRequest("unsupported 'tool_choice': " + s, "tool_choice");
+        }
+    } else if (tc->is_object()) {
+        const std::string* type = string_at(*tc, "type");
+        const auto fn = tc->find("function");
+        const std::string* name =
+            (fn != tc->end() && fn->is_object()) ? string_at(*fn, "name") : nullptr;
+        if (type == nullptr || *type != "function" || name == nullptr || name->empty()) {
+            throw BadRequest(
+                R"('tool_choice' object must be {"type": "function", "function": {"name": "..."}})",
+                "tool_choice");
+        }
+        choice.kind = text::ToolChoiceKind::named;
+        choice.function_name = *name;
+    } else {
+        throw BadRequest("'tool_choice' must be a string or an object", "tool_choice");
+    }
+
+    if (!choice.is_constrained()) return choice;
+
+    if (tools_ptr == nullptr || !tools_ptr->is_array() || tools_ptr->empty()) {
+        throw BadRequest("'tool_choice' requires a non-empty 'tools' list", "tool_choice");
+    }
+    bool found_any = false;
+    bool found_named = false;
+    for (const Json& t : *tools_ptr) {
+        if (!t.is_object()) continue;
+        const auto fn = t.find("function");
+        const Json* obj = (fn != t.end() && fn->is_object()) ? &*fn : &t;
+        const std::string* name = string_at(*obj, "name");
+        if (name == nullptr || name->empty()) continue;
+        found_any = true;
+        if (choice.kind == text::ToolChoiceKind::named && *name == choice.function_name) {
+            found_named = true;
+        }
+    }
+    if (!found_any) {
+        throw BadRequest("'tool_choice' requires at least one valid function in 'tools'",
+                         "tool_choice");
+    }
+    if (choice.kind == text::ToolChoiceKind::named && !found_named) {
+        throw BadRequest("tool_choice function '" + choice.function_name + "' is not in 'tools'",
+                         "tool_choice");
+    }
+    if (!structured_outputs) {
+        throw BadRequest("constrained 'tool_choice' requires structured outputs (--structured-outputs on)",
+                         "tool_choice");
+    }
+    return choice;
+}
+
+std::vector<std::pair<int32_t, float>> parse_logit_bias(const Json& body, int vocab_size) {
+    std::vector<std::pair<int32_t, float>> out;
+    const Json* lb = find_non_null(body, "logit_bias");
+    if (lb == nullptr) return out;
+    if (!lb->is_object()) {
+        throw BadRequest("'logit_bias' must be an object mapping token IDs to biases", "logit_bias");
+    }
+    if (lb->size() > k_max_logit_bias_entries) {
+        throw BadRequest("'logit_bias' exceeds maximum of " +
+                             std::to_string(k_max_logit_bias_entries) + " entries",
+                         "logit_bias");
+    }
+    out.reserve(lb->size());
+    for (const auto& [key, val] : lb->items()) {
+        if (key.empty() || key[0] < '0' || key[0] > '9') {
+            throw BadRequest("invalid token id '" + key + "' in 'logit_bias'", "logit_bias");
+        }
+        int64_t token_id = -1;
+        const char* first = key.data();
+        const char* last = key.data() + key.size();
+        const auto [ptr, ec] = std::from_chars(first, last, token_id, 10);
+        if (ec != std::errc{} || ptr != last || token_id < 0 || token_id >= vocab_size) {
+            throw BadRequest("token id '" + key + "' in 'logit_bias' is out of range [0, " +
+                                 std::to_string(vocab_size) + ")",
+                             "logit_bias");
+        }
+        if (val.is_boolean() || !val.is_number()) {
+            throw BadRequest("bias value for token '" + key + "' must be a number", "logit_bias");
+        }
+        const double bias = val.get<double>();
+        if (!std::isfinite(bias) || bias < -100.0 || bias > 100.0) {
+            throw BadRequest("'logit_bias' values must be in [-100.0, 100.0]", "logit_bias");
+        }
+        out.emplace_back(static_cast<int32_t>(token_id), static_cast<float>(bias));
+    }
+    return out;
+}
+
 }  // namespace
 
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults, const ImageOptions& image_options,
                           ParseOptions options) {
+    reject_unsupported_fields(body);
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only n=1 is supported", "n");
     }
@@ -337,18 +492,30 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     }
     kwargs.erase("enable_thinking");
 
+    const auto messages = body.find("messages");
+    const Json* tools_ptr = find_non_null(body, "tools");
+    if (tools_ptr != nullptr && !tools_ptr->is_array()) {
+        throw BadRequest("'tools' must be a list", "tools");
+    }
+    const text::ToolChoice tool_choice =
+        parse_tool_choice(body, tools_ptr, options.structured_outputs);
+    const text::ResponseFormat response_format =
+        parse_response_format(body, options.structured_outputs);
+    if (tool_choice.is_constrained() && response_format.is_constrained()) {
+        throw BadRequest("'tool_choice' cannot be combined with constrained 'response_format'",
+                         "tool_choice");
+    }
+
     text::ChatOptions chat_opts;
     chat_opts.reasoning_effort = std::move(effort);
     chat_opts.enable_thinking = enable_thinking;
     chat_opts.template_kwargs = std::move(kwargs);
+    chat_opts.force_tool_call = tool_choice.is_constrained();
 
-    const auto messages = body.find("messages");
-    const auto tools = body.find("tools");
     static const Json k_absent;
-    const Json* tool_choice = find_non_null(body, "tool_choice");
-    const bool tools_none = tool_choice != nullptr && tool_choice->is_string() && *tool_choice == "none";
+    const bool tools_none = tool_choice.kind == text::ToolChoiceKind::none;
     const Json& msg_ref = messages == body.end() ? k_absent : *messages;
-    const Json& tools_ref = (tools == body.end() || tools_none) ? k_absent : *tools;
+    const Json& tools_ref = (tools_ptr == nullptr || tools_none) ? k_absent : *tools_ptr;
 
     std::vector<ImagePart> image_parts = collect_images(msg_ref);
     if (!image_parts.empty() && !image_options.enabled) {
@@ -398,8 +565,54 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     } else {
         req.sampling.top_k = defaults.top_k;
     }
+    req.sampling.min_p = static_cast<float>(
+        parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
+            .value_or(defaults.min_p));
+    req.sampling.presence_penalty = static_cast<float>(
+        parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
+            .value_or(defaults.presence_penalty));
+    req.sampling.frequency_penalty = static_cast<float>(
+        parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
+            .value_or(defaults.frequency_penalty));
+
+    const std::optional<double> rp =
+        parse_float_field(body, "repeat_penalty", Bound{0.0, "0.0"}, std::nullopt);
+    const std::optional<double> rep_p =
+        parse_float_field(body, "repetition_penalty", Bound{0.0, "0.0"}, std::nullopt);
+    if (rp.has_value() && *rp <= 0.0) {
+        throw BadRequest("'repeat_penalty' must be > 0", "repeat_penalty");
+    }
+    if (rep_p.has_value() && *rep_p <= 0.0) {
+        throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
+    }
+    if (rp.has_value() && rep_p.has_value() && std::fabs(*rp - *rep_p) > 1e-6) {
+        throw BadRequest("'repeat_penalty' and 'repetition_penalty' must match when both are set",
+                         "repeat_penalty");
+    }
+    req.sampling.repeat_penalty = static_cast<float>(
+        rp.has_value() ? *rp : (rep_p.has_value() ? *rep_p : defaults.repeat_penalty));
+
+    if (const auto rln = parse_int_field(body, "repeat_last_n", Bound{-1, "-1"})) {
+        req.sampling.repeat_last_n = clamp_int(*rln);
+    } else {
+        req.sampling.repeat_last_n = defaults.repeat_last_n;
+    }
+
+    req.sampling.logit_bias =
+        parse_logit_bias(body, static_cast<int>(fmt.tokenizer().vocab_size()));
+
     if (const auto seed = parse_int_field(body, "seed")) {
         req.sampling.seed = static_cast<uint64_t>(*seed);
+    }
+
+    if (const Json* ptc = find_non_null(body, "parallel_tool_calls")) {
+        if (!ptc->is_boolean()) {
+            throw BadRequest("'parallel_tool_calls' must be a boolean", "parallel_tool_calls");
+        }
+        req.parallel_tool_calls = ptc->get<bool>();
+    }
+    if (const auto tbt = parse_int_field(body, "thinking_budget_tokens", Bound{1, "1"})) {
+        req.thinking_budget_tokens = clamp_int(*tbt);
     }
 
     if (const Json* stop = find_non_null(body, "stop")) {
@@ -417,12 +630,24 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         if (!st->is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");
         req.stream = st->get<bool>();
     }
-    if (const auto it = body.find("stream_options"); it != body.end() && text::py::truthy(*it)) {
-        if (!it->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");
-        if (const auto u = it->find("include_usage"); u != it->end()) req.include_usage = text::py::truthy(*u);
+    if (const Json* so = find_non_null(body, "stream_options")) {
+        if (!so->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");
+        if (!req.stream) {
+            throw BadRequest("'stream_options' may only be set when 'stream' is true",
+                             "stream_options");
+        }
+        if (const Json* u = find_non_null(*so, "include_usage")) {
+            if (!u->is_boolean()) {
+                throw BadRequest("'stream_options.include_usage' must be a boolean",
+                                 "stream_options");
+            }
+            req.include_usage = u->get<bool>();
+        }
     }
 
-    req.response_format = parse_response_format(body, options.structured_outputs);
+    req.tool_choice = tool_choice;
+    req.enable_thinking = enable_thinking;
+    req.response_format = response_format;
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
     if (tools_ref.is_array()) req.tools = tools_ref;
     req.prompt_ids = std::move(rendered.ids);
@@ -482,14 +707,16 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
 }
 
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
-                      int prompt_tokens, int completion_tokens, int cached_tokens) {
+                      int prompt_tokens, int completion_tokens, int cached_tokens,
+                      int reasoning_tokens) {
     return Json{{"id", id},
                 {"object", "chat.completion.chunk"},
                 {"created", created},
                 {"model", model_id},
                 {"system_fingerprint", nullptr},
                 {"choices", Json::array()},
-                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens)}};
+                {"usage",
+                 usage_json(prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens)}};
 }
 
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
@@ -519,7 +746,7 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
                                    {"logprobs", nullptr},
                                    {"finish_reason",
                                     result.finish_reason.has_value() ? Json(*result.finish_reason) : Json()}}})},
-                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens)}};
+                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, result.reasoning_tokens)}};
 }
 
 template <class T>

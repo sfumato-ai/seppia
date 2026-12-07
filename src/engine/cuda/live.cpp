@@ -347,9 +347,9 @@ class LiveEngine final : public Engine {
             const models::SpecStats dec =
                 use_spec
                     ? runtime_->run_spec_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
-                                                stop_ids, *drafter_, emit_cb, cancel)
+                                                stop_ids, *drafter_, emit_cb, cancel, prompt.ids)
                     : runtime_->run_plain_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
-                                                 stop_ids, emit_cb, cancel);
+                                                 stop_ids, emit_cb, cancel, prompt.ids);
             cuda::sync_download(runtime_->stream());
 
             if (saw_first) {
