@@ -1,5 +1,7 @@
-#if defined(__CUDA_ARCH__) && !defined(__CUDA_ARCH_FEAT_SM120_ALL)
-#error "down_120a.cu must be compiled with sm_120a"
+#include "kernels/common/arch.cuh"
+
+#if defined(__CUDA_ARCH__) && !SEPPIA_HAS_SM120_FAMILY
+#error "down_120a.cu requires sm_120a, sm_121a, or sm_120f"
 #endif
 
 #include "core/cuda/check.h"

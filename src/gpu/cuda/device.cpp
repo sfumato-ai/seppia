@@ -93,8 +93,17 @@ Facts read(int device_index) {
     f.has_graph_conditionals = false;
 #endif
 
-#ifdef SEPPIA_HAS_SM120A
-    f.has_block_scaled_mma = (cc == 120);
+#if defined(SEPPIA_HAS_SM120F)
+    f.has_block_scaled_mma = (cc >= 120 && cc < 130);
+#elif defined(SEPPIA_HAS_SM120A)
+    f.has_block_scaled_mma =
+#if defined(SEPPIA_HAS_SM120A_ARCH)
+        (cc == 120) ||
+#endif
+#if defined(SEPPIA_HAS_SM121A_ARCH)
+        (cc == 121) ||
+#endif
+        false;
 #else
     f.has_block_scaled_mma = false;
 #endif

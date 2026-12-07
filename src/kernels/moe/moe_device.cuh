@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/arch.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/fp8x.cuh"
@@ -279,7 +280,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8_z(int32_t (&d)[4], const uint32_
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(z));
 }
 
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if SEPPIA_HAS_BLACKWELL_CVT
 __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) {
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -378,7 +379,7 @@ __device__ __forceinline__ __nv_bfloat162 mxfp8_scale_bf16x2(uint8_t s) {
 
 __device__ __forceinline__ void decode_fast_chunk(const FastChunk<0>& ch, float factor,
                                                   uint32_t (&o)[16]) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if SEPPIA_HAS_BLACKWELL_CVT
     const uint32_t s2 = fp8x::e4m3x2_to_f16x2(ch.s);
     const __half2 sc = *reinterpret_cast<const __half2*>(&s2);
     const __half2 slo = __low2half2(sc);
@@ -481,7 +482,7 @@ __device__ __forceinline__ void mma_fast_chunks(const FastChunk<k_fmt>& r0,
                                                 const FastChunk<k_fmt>& r1, float factor,
                                                 const uint32_t (&x)[16], float (&d)[4]) {
     if constexpr (k_fmt == 0) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if SEPPIA_HAS_BLACKWELL_CVT
         uint32_t a[16];
         uint32_t b[16];
         decode_fast_chunk(r0, factor, a);
@@ -1639,7 +1640,8 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
     const uint64_t wpol = l2::policy<E>();
     const uint32_t hmask = (static_cast<int>(threadIdx.x) & 16) ? 0xFFFF0000u : 0x0000FFFFu;
 
-    const int e = load_ro_i32(idx + exp_slot);
+    pdl_wait();
+    const int e = pdl_load_dep_i32(idx + exp_slot);
     const float factor = load_ro_f32(wfactor + e);
     const std::size_t row_base = static_cast<std::size_t>(e) * (2 * kI) + 2 * col0;
     const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[exp_slot]);
@@ -1660,7 +1662,6 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
             for (int b = 0; b < 3; ++b) {
                 qv[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (base + b) + hl), wpol);
             }
-            if (p == 0 && base == 0) pdl_wait();
 #pragma unroll
             for (int b = 0; b < 3; ++b) {
                 const int s = base + b;
@@ -2791,7 +2792,8 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     const uint64_t pol = l2::policy<E>();
 
     const int slot = static_cast<int>(blockIdx.y);
-    const int e = load_ro_i32(idx + slot);
+    pdl_wait();
+    const int e = pdl_load_dep_i32(idx + slot);
     const std::size_t ebase = static_cast<std::size_t>(e) * (2 * kI);
     const int col0 = static_cast<int>(blockIdx.x) * (k_warps * k_pairs_per_warp) +
                      warp * k_pairs_per_warp;
@@ -2802,7 +2804,6 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
 
     const Sb256Raw4L<k_fmt> r0 = load_sb256_raw_4l<k_fmt, E>(w + gr0 * k_rb, sb, g, pol);
 
-    pdl_wait();
     quantize_q8_1_coop<256, 1, kH, k_need_sum>(x, 1, q_qs, q_d, q_sum);
     __syncthreads();
 
