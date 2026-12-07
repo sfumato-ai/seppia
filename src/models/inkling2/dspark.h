@@ -75,7 +75,9 @@ class Dspark final : public DeviceDrafter {
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept override { return tree_prop_; }
-    bool tree_enabled_at(int pos) const noexcept override { return tree_opt_in_ || pos >= k_tree_min_pos; }
+    bool tree_enabled_at(int pos) const noexcept override {
+        return max_tokens_ >= k_gamma && (tree_opt_in_ || pos >= k_tree_min_pos);
+    }
     bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept override;
     void bind_round(const kernels::draft::RoundInputs& in, Stream stream) override;
     Proposal advance_device(int round_start_pos, Stream stream) override;
@@ -147,6 +149,7 @@ class Dspark final : public DeviceDrafter {
     uint64_t fingerprint_hash_ = 0;
     uint64_t active_seed_ = 0;
     bool has_seed_ = false;
+    bool min_confidence_explicit_ = false;
 
     SharedWeights shared_{};
     cuda::Heap heap_;

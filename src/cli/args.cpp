@@ -478,8 +478,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--moe-host-mb", "MiB|SIZE|auto|off",
                        "MoE expert bytes kept in pinned host RAM (auto: fit --vram-budget)",
                        &f.moe_host_mb);
-    ap.advanced_option("--min-confidence", "F", "minimum draft token probability threshold [0, 1]",
+    ap.advanced_option("--min-confidence", "F",
+                       "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
+    ap.advanced_option("--draft-tokens", "N",
+                       "maximum speculative draft tokens per round [1, 16]",
+                       &f.draft_tokens);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
@@ -549,6 +553,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--min-confidence")) {
         opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
         opt.drafter.min_confidence_explicit = true;
+    }
+    if (ap.given("--draft-tokens")) {
+        opt.drafter.max_tokens = f.draft_tokens;
+        opt.drafter.max_tokens_explicit = true;
     }
     if (ap.given("--embed-host")) {
         const std::string v = parse::ascii_lower(f.embed_host);

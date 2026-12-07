@@ -26,8 +26,8 @@ namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr int k_conf_top_k = 8;
-constexpr int k_adaptive_mtp_steps = 5;
-constexpr float k_default_mtp_tau = 0.0f;
+constexpr int k_adaptive_mtp_steps = 6;
+constexpr float k_default_mtp_tau = 0.65f;
 constexpr int k_mtp_suffix_t1_min_len = 8;
 constexpr float k_mtp_d1_t1_min_conf = 0.45f;
 constexpr std::size_t k_stage_conf_off = math::align_up(sizeof(MtpStepStage), std::size_t{64});
@@ -49,8 +49,11 @@ float* conf_vals_host(int32_t* host_tok_stage) noexcept {
     return reinterpret_cast<float*>(reinterpret_cast<std::byte*>(host_tok_stage) + k_host_conf_off);
 }
 
-float resolve_mtp_tau() {
-    const float tau = env::floating_or("SEPPIA_MTP_TAU", k_default_mtp_tau);
+float resolve_mtp_tau(const draft::Settings& settings) {
+    const bool use_setting =
+        settings.min_confidence_explicit || std::fabs(settings.min_confidence - 0.8f) > 1e-6f;
+    const float tau =
+        use_setting ? settings.min_confidence : env::floating_or("SEPPIA_MTP_TAU", k_default_mtp_tau);
     return std::clamp(tau, 0.0f, 1.0f);
 }
 
@@ -63,15 +66,13 @@ float topk_peak_prob(const float* vals, int k) noexcept {
     return 1.0f / sum;
 }
 
-
-
 int resolve_mtp_steps(const draft::Settings& settings, float tau) {
     const int def = (tau > 0.0f) ? k_adaptive_mtp_steps : k_default_mtp_steps;
-    const int base = (settings.max_tokens > 0 && settings.max_tokens < k_max_mtp_steps)
-                         ? settings.max_tokens
-                         : def;
-    const int env_steps = env::integer_or("SEPPIA_MTP_STEPS", base);
-    return std::clamp(env_steps, 1, k_max_mtp_steps);
+    const bool use_setting =
+        settings.max_tokens_explicit || (settings.max_tokens > 0 && settings.max_tokens < k_max_mtp_steps);
+    const int base = use_setting ? settings.max_tokens : def;
+    const int steps = settings.max_tokens_explicit ? base : env::integer_or("SEPPIA_MTP_STEPS", base);
+    return std::clamp(steps, 1, k_max_mtp_steps);
 }
 
 int resolve_mtp_vocab_override(int vocab) {
@@ -156,7 +157,7 @@ void replay_or_emit(Cache& cache, const Key& key, cudaStream_t s, Fn&& emit_body
 MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int max_ctx_tokens)
     : rt_(rt),
       kv_fmt_(rt.cfg_.facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
-      tau_(resolve_mtp_tau()),
+      tau_(resolve_mtp_tau(settings)),
       max_steps_(resolve_mtp_steps(settings, tau_)),
       vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_) {
@@ -1375,6 +1376,9 @@ HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& sett
                         rt.config().ple_image_token_id > 0 ? rt.config().ple_image_token_id : 248056,
                         rt, settings, max_ctx_tokens),
       kind_(kind),
+      suffix_max_tokens_(settings.max_tokens_explicit
+                             ? std::min(inner_.max_tokens(), draft::k_suffix_max_tokens)
+                             : draft::k_suffix_max_tokens),
       stop_d1_enabled_(env::integer_or("SEPPIA_HYBRID_STOP_D1", 1) != 0) {}
 
 draft::Proposal HybridMtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
@@ -1382,7 +1386,7 @@ draft::Proposal HybridMtpDrafter::propose(int32_t anchor_token, int token_pos, f
     const std::array<int32_t, 1> anchor_arr{draft::sanitize_token_id(anchor_token, placeholder_id_)};
     suffix_.append(token_pos, anchor_arr);
     const bool stochastic = temperature > 0.0f;
-    const draft::SuffixMatch m = suffix_.lookup(draft::k_suffix_max_tokens);
+    const draft::SuffixMatch m = suffix_.lookup(suffix_max_tokens_);
     if (is_strong_suffix(m, stochastic)) {
         inner_.commit_pending_kv(anchor_token, token_pos - 1, stream);
         return inner_.override_proposal(
@@ -1416,7 +1420,7 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
     SEPPIA_CHECK(!verified_tokens.empty(), "qwen4::hybrid_mtp::advance: verified_tokens is empty");
     suffix_.append(first_verified_pos, verified_tokens);
     const bool stochastic = temperature > 0.0f;
-    const draft::SuffixMatch m = suffix_.lookup(draft::k_suffix_max_tokens);
+    const draft::SuffixMatch m = suffix_.lookup(suffix_max_tokens_);
     if (is_strong_suffix(m, stochastic)) {
         inner_.commit_verified_kv(verified_tokens, verified_taps_bf16_dev, first_verified_pos - 1,
                                   stream);

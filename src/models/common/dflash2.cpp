@@ -792,13 +792,17 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                        std::fabs(settings.min_confidence - 0.8f) > 1e-6f)
                           ? settings.min_confidence
                           : 0.0f),
-      step_cost_ratio_(k_default_step_cost_ratio),
+      step_cost_ratio_((settings.min_confidence_explicit && settings.min_confidence <= 0.0f)
+                           ? 0.0f
+                           : k_default_step_cost_ratio),
       c0_ratio_(k_default_c0_ratio),
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
-    max_tokens_ = std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens());
+    max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
+                      ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
+                      : cfg_.num_draft_tokens();
 
     SEPPIA_CHECK(shared_weights.embed.data != nullptr && shared_weights.unembed.data != nullptr,
                  "dflash2: missing shared target weights");

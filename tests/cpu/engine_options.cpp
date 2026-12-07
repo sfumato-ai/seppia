@@ -275,12 +275,23 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_CHECK(opt_df.overrides.drafter == draft::Kind::dflash2);
         SEPPIA_TEST_CHECK(opt_df.drafter.weights_path == std::filesystem::path("/tmp/dflash2"));
         SEPPIA_TEST_CHECK(!opt_df.drafter.min_confidence_explicit);
-        const Options opt_d4 = parse_args(
-            {"seppia", "model", "--quant", "draft=int4", "--min-confidence", "0.35"});
+        SEPPIA_TEST_CHECK(!opt_df.drafter.max_tokens_explicit);
+        SEPPIA_TEST_CHECK(opt_df.drafter.max_tokens == 7);
+        const Options opt_d4 = parse_args({"seppia", "model", "--quant", "draft=int4",
+                                           "--min-confidence", "0.35", "--draft-tokens", "4"});
         SEPPIA_TEST_CHECK(opt_d4.overrides.draft == weights::DenseFormat::int4);
         SEPPIA_TEST_CHECK(opt_d4.drafter.min_confidence_explicit);
         SEPPIA_TEST_NEAR(opt_d4.drafter.min_confidence, 0.35f, 1e-6);
+        SEPPIA_TEST_CHECK(opt_d4.drafter.max_tokens_explicit);
+        SEPPIA_TEST_CHECK(opt_d4.drafter.max_tokens == 4);
         validate_options(opt_d4);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--draft-tokens", "0"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--draft-tokens", "17"}),
+                           std::invalid_argument);
+        const Options opt_mc0 = parse_args({"seppia", "model", "--min-confidence", "0"});
+        SEPPIA_TEST_CHECK(opt_mc0.drafter.min_confidence_explicit);
+        SEPPIA_TEST_NEAR(opt_mc0.drafter.min_confidence, 0.0f, 1e-6);
         SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--quant", "draft=fp8"}),
                            std::invalid_argument);
 
@@ -344,7 +355,8 @@ void test_arg_parser() {
         SEPPIA_TEST_CHECK(common.find("--help-all") != std::string::npos);
         SEPPIA_TEST_CHECK(common.find("advanced options hidden") != std::string::npos);
         SEPPIA_TEST_CHECK(common.find("--mmproj") == std::string::npos);
-        for (const char* name : {"--profile", "--prefill-chunk", "--min-confidence", "--draft-shortlist",
+        for (const char* name : {"--profile", "--prefill-chunk", "--min-confidence", "--draft-tokens",
+                                 "--draft-shortlist",
                                  "--ple-path", "--layer-policy", "--quant-override-dir", "--ablate",
                                  "--steer", "--steer-scale", "--min-park-tokens", "--qcache-dir",
                                  "--no-qcache", "--no-cuda-graphs"}) {

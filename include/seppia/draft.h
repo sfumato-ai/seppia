@@ -46,6 +46,7 @@ struct Settings {
     std::optional<std::filesystem::path> shortlist_path;
     std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
+    bool max_tokens_explicit = false;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
 };
 
