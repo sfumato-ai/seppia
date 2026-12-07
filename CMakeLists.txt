@@ -423,6 +423,8 @@ if(SEPPIA_ENABLE_CUDA)
   endif()
 endif()
 
+install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION .)
+
 if(SEPPIA_BUILD_TESTS)
   enable_testing()
 

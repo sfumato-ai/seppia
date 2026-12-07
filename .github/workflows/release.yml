@@ -124,8 +124,10 @@ jobs:
             echo "ERROR: seppia binary leaks newer GLIBCXX symbols" >&2
             exit 1
           fi
+          test -f ./stage/LICENSE
+          test -f ./stage/THIRD_PARTY_NOTICES.txt
           mkdir -p dist
-          tar -czf dist/seppia-linux-x86_64.tar.gz -C stage bin lib
+          tar -czf dist/seppia-linux-x86_64.tar.gz -C stage bin lib LICENSE THIRD_PARTY_NOTICES.txt
 
       - name: Install and verify portable Windows artifacts
         if: runner.os == 'Windows'
@@ -139,8 +141,11 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
             throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
           }
+          if (-not (Test-Path "stage\LICENSE") -or -not (Test-Path "stage\THIRD_PARTY_NOTICES.txt")) {
+            throw "Missing LICENSE or THIRD_PARTY_NOTICES.txt in stage/"
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path stage\bin -DestinationPath dist\seppia-windows-x86_64.zip -Force
+          Compress-Archive -Path stage\bin, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt -DestinationPath dist\seppia-windows-x86_64.zip -Force
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
