@@ -36,11 +36,11 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 Native Linux and Windows builds target RTX 3090 `sm_86`, RTX 4090 `sm_89`, and Blackwell `sm_120a`. Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
 <p align="center">
-  <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS with 1M context, DFlash2, and live telemetry HUD in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-591tps.gif" width="100%">
+  <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS with 1M context, DFlash2, and live telemetry HUD at 717.9 tok/s in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-718tps.gif" width="100%">
 </p>
 
 <p align="center">
-  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + 1M native context (`--kv-grow`) + CUDA W4A8 Vision loaded in 19.8 GiB VRAM (3,401 tokens in 6.05 s, 591.1 tok/s live interactive chat; up to 906.6 tok/s HumanEval on RTX 4090, 598.3 tok/s on RTX 3090, and 476.7 tok/s at 512K depth). <a href="docs/assets/seppia-demo-qwen4-1m-591tps.mp4">Full 60 FPS MP4</a>.</sub>
+  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + 1M native context (`--kv-grow`) + CUDA W4A8 Vision loaded in 19.8 GiB VRAM (7,618 tokens in 10.70 s, 717.9 tok/s live interactive chat, TTFT 91 ms; up to 906.6 tok/s HumanEval and 786.8 tok/s Native MTP on RTX 4090, 606.4 tok/s HumanEval and 506.6 tok/s Native MTP on RTX 3090, and 476.7 tok/s at 512K depth). <a href="docs/assets/seppia-demo-qwen4-1m-718tps.mp4">Full MP4</a>.</sub>
 </p>
 
 ---
