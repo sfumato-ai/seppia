@@ -1641,11 +1641,15 @@ int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag)
     }
 }
 
-template <auto k_kernel, class Args>
-void launch_dyn_smem(int grid, int smem_bytes, cudaStream_t stream, const Args& g) {
-    set_dynamic_smem_once<k_kernel>(static_cast<std::size_t>(smem_bytes));
-    k_kernel<<<static_cast<unsigned>(grid), k_nt, smem_bytes, stream>>>(g);
-    CUDA_CHECK(cudaGetLastError());
+template <class Kernel, class Args>
+void launch_dyn_smem(Kernel* kernel, int grid, int smem_bytes, cudaStream_t stream, const Args& g) {
+    set_dynamic_smem_once(kernel, static_cast<std::size_t>(smem_bytes));
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(static_cast<unsigned>(grid));
+    cfg.blockDim = dim3(k_nt);
+    cfg.dynamicSmemBytes = static_cast<std::size_t>(smem_bytes);
+    cfg.stream = stream;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, g));
 }
 
 template <int kH, int kI, WgemmMode k_mode, bool k_softcap>
@@ -1751,8 +1755,8 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
             const int smem =
                 k_k > 0 ? WgemmFp8Cfg<k_f, k_k, k_tm>::k_smem_bytes : wgemm_fp8_smem_bytes(k_f, k_val, k_tm);
-            launch_dyn_smem<wgemm_fp8_kernel<kH, kI, k_f, k_mode, k_k, k_tm, k_softcap>>(
-                grid, smem, stream, g);
+            launch_dyn_smem(wgemm_fp8_kernel<kH, kI, k_f, k_mode, k_k, k_tm, k_softcap>,
+                            grid, smem, stream, g);
         });
     });
 }
@@ -1784,8 +1788,8 @@ void run_wgemm_int8(const void* codes, const void* scales, const float* factors,
                                   k_val};
     dispatch_bool(tr == 32, [&](auto tr32_c) {
         constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-        launch_dyn_smem<wgemm_int8_nvfp4_kernel<kH, kI, k_mode, k_k, k_tm, k_softcap>>(
-            grid, WgemmInt8Cfg<k_k, k_tm>::k_smem_bytes, stream, g);
+        launch_dyn_smem(wgemm_int8_nvfp4_kernel<kH, kI, k_mode, k_k, k_tm, k_softcap>,
+                        grid, WgemmInt8Cfg<k_k, k_tm>::k_smem_bytes, stream, g);
     });
 }
 
@@ -1845,14 +1849,14 @@ void dispatch_wgemm_shape(const Shape& shape, Fn&& fn) {
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap>
 void launch_wgemm_q8_tile(int tile_m, int grid, cudaStream_t stream, const WgemmQ8Args& g) {
     if (tile_m == 32) {
-        launch_dyn_smem<wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap>>(
-            grid, WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
+        launch_dyn_smem(wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap>,
+                        grid, WgemmQ8Cfg<32, k_fmt>::k_smem_bytes, stream, g);
     } else if (tile_m == 64) {
-        launch_dyn_smem<wgemm_q8_kernel<k_fmt, k_mode, k_split, 64, k_softcap>>(
-            grid, WgemmQ8Cfg<64, k_fmt>::k_smem_bytes, stream, g);
+        launch_dyn_smem(wgemm_q8_kernel<k_fmt, k_mode, k_split, 64, k_softcap>,
+                        grid, WgemmQ8Cfg<64, k_fmt>::k_smem_bytes, stream, g);
     } else {
-        launch_dyn_smem<wgemm_q8_kernel<k_fmt, k_mode, k_split, 128, k_softcap>>(
-            grid, WgemmQ8Cfg<128, k_fmt>::k_smem_bytes, stream, g);
+        launch_dyn_smem(wgemm_q8_kernel<k_fmt, k_mode, k_split, 128, k_softcap>,
+                        grid, WgemmQ8Cfg<128, k_fmt>::k_smem_bytes, stream, g);
     }
 }
 

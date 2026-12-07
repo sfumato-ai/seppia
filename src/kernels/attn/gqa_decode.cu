@@ -1612,7 +1612,7 @@ void launch_pack_gqa_seal_blocks(const uint16_t* k_src, const uint16_t* k_win,
     constexpr std::size_t k_smem =
         (B == 2) ? static_cast<std::size_t>(k_pack_nw * seal_viterbi_b2_smem_bytes<80>())
                  : static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
-    set_dynamic_smem_once<pack_gqa_seal_blocks_kernel<B>>(k_smem, true);
+    set_dynamic_smem_once(pack_gqa_seal_blocks_kernel<B>, k_smem, true);
     pack_gqa_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(
         k_src, k_win, v_src, v_win, kv_heads, pos0, b_start, n_blocks, kv_base, k_cache, v_cache,
         aux_cache);
@@ -1669,7 +1669,7 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
 template <int B>
 void launch_gqa_seal_step(const GqaSealStepParams& p, int kv_count, cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
-    set_dynamic_smem_once<gqa_seal_step_kernel<B>>(k_smem, true);
+    set_dynamic_smem_once(gqa_seal_step_kernel<B>, k_smem, true);
     const int total_warps = p.m * p.count * p.kv_heads * k_gqa_halves;
     const dim3 grid(static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw),
                     static_cast<unsigned>(kv_count));
@@ -1755,7 +1755,7 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
     } else {
         constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSmem<Tag::k_is_seal>::k_bytes);
         if constexpr (Tag::k_is_seal) {
-            set_dynamic_smem_once<gqa_decode_kernel<Tag>>(k_smem, true);
+            set_dynamic_smem_once(gqa_decode_kernel<Tag>, k_smem, true);
         }
         const int scalar_q_groups = (gqa + k_gqa_nw - 1) / k_gqa_nw;
         const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),

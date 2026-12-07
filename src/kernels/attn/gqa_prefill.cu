@@ -855,7 +855,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaDenseSmem<Tag::k_is_seal>::k_bytes);
         if constexpr (k_smem > 49152) {
-            set_dynamic_smem_once<gqa_prefill_dense_tc_kernel<Tag, RotateQOut>>(k_smem, true);
+            set_dynamic_smem_once(gqa_prefill_dense_tc_kernel<Tag, RotateQOut>, k_smem, true);
         }
         const int rows = dense_tokens * gqa;
         const dim3 grid(static_cast<unsigned>((rows + k_pf_br - 1) / k_pf_br),
@@ -871,7 +871,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     if (sparse_tokens > 0) {
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaSparseSmem<Tag::k_is_seal>::k_bytes);
-        set_dynamic_smem_once<gqa_prefill_sparse_tc_kernel<Tag, RotateQOut>>(k_smem, true);
+        set_dynamic_smem_once(gqa_prefill_sparse_tc_kernel<Tag, RotateQOut>, k_smem, true);
         const int q_groups = (gqa + 7) / 8;
         const dim3 grid(static_cast<unsigned>(sparse_tokens),
                         static_cast<unsigned>(args.shape.kv_heads),
@@ -1182,7 +1182,7 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
     auto* const d_v_bf16 = d_k_bf16 + half_elems;
 
     constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSparseSmem<true>::k_bytes);
-    set_dynamic_smem_once<gqa_prefill_sparse_tc_kernel<Tag, true>>(k_smem, true);
+    set_dynamic_smem_once(gqa_prefill_sparse_tc_kernel<Tag, true>, k_smem, true);
 
     const int boundary = kv::seal_boundary(kv_len);
     const int gqa = args.shape.gqa();

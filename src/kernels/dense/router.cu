@@ -567,8 +567,8 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             auto* xp = static_cast<const __nv_bfloat16*>(args.x_bf16);
             auto* wp = static_cast<const __nv_bfloat16*>(args.w_bf16);
             dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
-                constexpr int k_m = std::decay_t<decltype(mc)>::value;
                 l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                    constexpr int k_m = std::decay_t<decltype(mc)>::value;
                     router_generic_logits_vec_kernel<k_m, decltype(ev_c)::value>
                         <<<grid, 128, 0, stream>>>(xp, wp, hidden_u4, args.experts, ws_logits);
                 });

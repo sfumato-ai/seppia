@@ -715,7 +715,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                     constexpr auto k_fn =
                         moe_down_q4k_s8_sb_db_kernel<kH, kI, kExperts,
                                                      std::decay_t<decltype(tree_c)>::value, kE>;
-                    set_smem_carveout_once<k_fn>(100);
+                    set_smem_carveout_once(k_fn, 100);
                     CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(128), 0, stream, enable_pdl,
                                           q8_qs, q8_ds, idx, wts, w, m, conv_w, conv_state, out_f32,
                                           conv_hist_f32, active_tree_mask));
@@ -726,7 +726,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                 constexpr auto k_fn =
                     moe_down_q4k_bf16_mma_kernel<kH, kI, kExperts,
                                                  std::decay_t<decltype(tree_c)>::value, kE>;
-                set_smem_carveout_once<k_fn>(100);
+                set_smem_carveout_once(k_fn, 100);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(256), 0, stream, enable_pdl,
                                       act_bf16, idx, wts, w, m, conv_w, conv_state, out_f32,
                                       conv_hist_f32, active_tree_mask));

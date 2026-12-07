@@ -1482,12 +1482,12 @@ void dispatch_fast_m(int m, Fn&& fn) {
     }
 }
 
-template <auto Kernel>
+template <int Ns, int Q, int M>
 int max_active_l2_blocks() {
     static const int n = [] {
         int active = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, Kernel, k_l2_nt, 0) !=
-            cudaSuccess) {
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &active, mix_pair_gates_kernel<Ns, Q, 32, M>, k_l2_nt, 0) != cudaSuccess) {
             (void)cudaGetLastError();
             return 1;
         }
@@ -1502,8 +1502,8 @@ void launch_mix_router_m(int ns, const MixKernelArgs& ma, const RouterL2Args& rt
     constexpr int k_cl = 32;
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
     dispatch_bool(has_copies, [&](auto hc_c) {
-        constexpr bool k_hc = decltype(hc_c)::value;
         dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
+            constexpr bool k_hc = decltype(hc_c)::value;
             constexpr int k_ns = decltype(ns_c)::value;
             if constexpr (M <= 2 && !k_hc) {
                 launch_dense(mix_router_local_kernel<k_ns, k_cl, M>, dim3(k_cl), k_l2_nt, 0, 1,
@@ -1528,7 +1528,7 @@ void launch_mix_pair_gates_m(int ns, int q, int sms, const MixKernelArgs& ma,
             const int need32 = 2 * M + 3 * 32;
             const bool fit32 =
                 sms >= need32 ||
-                (sms * max_active_l2_blocks<mix_pair_gates_kernel<k_ns, k_q, 32, M>>() >= need32);
+                (sms * max_active_l2_blocks<k_ns, k_q, M>() >= need32);
             if (fit32) {
                 launch_dense(mix_pair_gates_kernel<k_ns, k_q, 32, M>,
                              dim3(static_cast<unsigned>(need32)), k_l2_nt, 0, 1, false, use_pdl,

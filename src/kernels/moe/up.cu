@@ -454,7 +454,7 @@ void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, cons
                                 cudaStream_t stream) {
     constexpr auto k_fn =
         moe_up_q8_multi_cpasync_kernel<kH, kI, kExperts, k_fmt, k_split, k_softcap, E>;
-    set_smem_carveout_once<k_fn>(100);
+    set_smem_carveout_once(k_fn, 100);
     constexpr int k_warps = k_up_cpasync_warps<k_fmt>;
     const int sms = policy.sms > 0 ? policy.sms : 128;
     const int max_tasks = m * k_topk * kI;
