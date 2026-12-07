@@ -38,4 +38,4 @@ You agree to notify Sfumato AI of any facts or circumstances of which You become
 
 ---
 
-For Corporate CLAs or licensing inquiries, contact **francesco@sfumato.ai**.
+For Corporate CLAs or licensing inquiries, contact **enterprise@scrapegraphai.com**.
