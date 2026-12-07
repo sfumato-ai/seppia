@@ -2285,12 +2285,12 @@ void launch_wo_mma(int rows, bool use_pdl, Stream stream, const uint8_t* wp, con
                  1, false, use_pdl, stream, wp, sc, 0u, epi);
 }
 
-template <weights::DenseFormat k_f, int K, int k_m, int k_b, class E, bool Gather,
+template <weights::DenseFormat k_f, int K, int k_m, int k_t, int k_b, class E, bool Gather,
           l2::Evict k_evict>
-void launch_vec_q(int rows, bool use_pdl, Stream stream, const uint8_t* wp, const float* sc, E epi,
-                  const int32_t* rm) {
-    const dim3 grid(static_cast<unsigned>((rows * 16 + k_b - 1) / k_b));
-    launch_dense(gemv_vec_kernel<k_f, K, k_m, 16, k_b, E, Gather, k_evict>, grid, k_b, 0, 1, false,
+void launch_vec(int rows, bool use_pdl, Stream stream, const uint8_t* wp, const float* sc, E epi,
+                const int32_t* rm) {
+    const dim3 grid(static_cast<unsigned>((rows * k_t + k_b - 1) / k_b));
+    launch_dense(gemv_vec_kernel<k_f, K, k_m, k_t, k_b, E, Gather, k_evict>, grid, k_b, 0, 1, false,
                  use_pdl, stream, wp, sc, rows, 0u, epi, rm);
 }
 
@@ -2341,11 +2341,11 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
                                   (rows >= facts.sms * 16) && (!compact_l2 || k_m <= 3);
         if (!prefer_int8_m1_tc(facts, paths, AllowInt8TcHint) && (k_m == 2 || large_single)) {
             if (E::k_inputs > 1 && facts.cc() < 89) {
-                launch_vec_q<k_f, K, k_m, 128, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
-                                                                   epi, rm);
+                launch_vec<k_f, K, k_m, 16, 128, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
+                                                                     epi, rm);
             } else {
-                launch_vec_q<k_f, K, k_m, 256, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
-                                                                   epi, rm);
+                launch_vec<k_f, K, k_m, 16, 256, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
+                                                                     epi, rm);
             }
             return;
         }
@@ -2382,37 +2382,18 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
             run_mma();
             return;
         }
-        constexpr int k_block = Block > 0 ? Block : 32;
         constexpr int k_t = (k_f == weights::DenseFormat::bf16) ? 32 : 16;
         if constexpr (k_f != weights::DenseFormat::bf16 && Block == 256 && E::k_inputs > 1) {
             if (facts.cc() < 89) {
-                launch_dense(gemv_vec_kernel<k_f, K, k_m, k_t, 128, E, Gather, k_evict>,
-                             dim3(static_cast<unsigned>((rows * k_t + 127) / 128)), 128, 0, 1,
-                             false, use_pdl, stream, wp, sc, rows, 0u, epi, rm);
+                launch_vec<k_f, K, k_m, k_t, 128, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
+                                                                      epi, rm);
                 return;
             }
         }
-        launch_dense(gemv_vec_kernel<k_f, K, k_m, k_t, k_block, E, Gather, k_evict>,
-                     dim3(static_cast<unsigned>((rows * k_t + k_block - 1) / k_block)), k_block, 0,
-                     1, false, use_pdl, stream, wp, sc, rows, 0u, epi, rm);
+        launch_vec<k_f, K, k_m, k_t, Block, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc, epi,
+                                                                rm);
     } else {
         run_mma();
-    }
-}
-
-template <int K, int Block, int SplitK, int Uq, class E, bool Gather, bool AllowInt8TcHint,
-          int k_m, l2::Evict k_evict>
-void dispatch_gemv_me(const weights::Dense& w, const gpu::Facts& facts, const gpu::Paths& paths,
-                      Stream stream, E epi) {
-    if (w.format == weights::DenseFormat::fp8) {
-        launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
-                           weights::DenseFormat::fp8>(w, facts, paths, stream, epi);
-    } else if (w.format == weights::DenseFormat::int8) {
-        launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
-                           weights::DenseFormat::int8>(w, facts, paths, stream, epi);
-    } else {
-        launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
-                           weights::DenseFormat::bf16>(w, facts, paths, stream, epi);
     }
 }
 
@@ -2428,8 +2409,17 @@ void dispatch_gemv_m(const weights::Dense& w, const gpu::Facts& facts, const gpu
         return;
     }
     l2::dispatch_evict(use_l2, [&](auto evict_tag) {
-        dispatch_gemv_me<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m,
-                         decltype(evict_tag)::value>(w, facts, paths, stream, epi);
+        constexpr l2::Evict k_evict = decltype(evict_tag)::value;
+        if (w.format == weights::DenseFormat::fp8) {
+            launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
+                               weights::DenseFormat::fp8>(w, facts, paths, stream, epi);
+        } else if (w.format == weights::DenseFormat::int8) {
+            launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
+                               weights::DenseFormat::int8>(w, facts, paths, stream, epi);
+        } else {
+            launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
+                               weights::DenseFormat::bf16>(w, facts, paths, stream, epi);
+        }
     });
 }
 

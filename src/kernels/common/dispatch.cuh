@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 
@@ -17,9 +18,14 @@ inline constexpr int k_max_cuda_devices = 64;
 
 namespace detail {
 
-inline constexpr std::size_t k_attr_cache_slots = 256;
+inline constexpr std::size_t k_attr_cache_slots = 1024;
 inline constexpr std::size_t k_attr_cache_mask = k_attr_cache_slots - 1;
-inline constexpr std::size_t k_attr_cache_probes = 32;
+inline constexpr int k_carveout_default = static_cast<int>(cudaSharedmemCarveoutDefault);
+inline constexpr int k_carveout_unset = k_carveout_default - 1;
+
+static_assert((k_attr_cache_slots & k_attr_cache_mask) == 0);
+static_assert(std::atomic<const void*>::is_always_lock_free);
+static_assert(std::atomic<int>::is_always_lock_free);
 
 struct KernelAttrSlot {
     std::atomic<const void*> fn{nullptr};
@@ -27,27 +33,59 @@ struct KernelAttrSlot {
     std::atomic<int> carveout{0};
 };
 
-inline KernelAttrSlot* kernel_attr_slot(int dev, const void* kernel, bool allocate) noexcept {
+inline KernelAttrSlot* find_attr_slot(int dev, const void* kernel, bool insert) noexcept {
     static KernelAttrSlot table[k_max_cuda_devices][k_attr_cache_slots];
     if (dev < 0 || dev >= k_max_cuda_devices || kernel == nullptr) return nullptr;
     const auto addr = reinterpret_cast<std::uintptr_t>(kernel);
     const std::size_t base =
         static_cast<std::size_t>((addr >> 4) ^ (addr >> 13) ^ (addr >> 22)) & k_attr_cache_mask;
     KernelAttrSlot* row = table[dev];
-    for (std::size_t i = 0; i < k_attr_cache_probes; ++i) {
+    for (std::size_t i = 0; i < k_attr_cache_slots; ++i) {
         KernelAttrSlot& slot = row[(base + i) & k_attr_cache_mask];
         const void* cur = slot.fn.load(std::memory_order_acquire);
         if (cur == kernel) return &slot;
         if (cur == nullptr) {
-            if (!allocate) return nullptr;
-            if (slot.fn.compare_exchange_strong(cur, kernel, std::memory_order_acq_rel,
-                                                std::memory_order_acquire) ||
-                cur == kernel) {
-                return &slot;
-            }
+            if (!insert) return nullptr;
+            slot.fn.store(kernel, std::memory_order_release);
+            return &slot;
         }
     }
     return nullptr;
+}
+
+inline void configure_kernel_attrs(const void* kernel, int smem_bytes, int carveout) {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const int want_smem = smem_bytes >= 0 ? smem_bytes + 1 : 0;
+    const int want_carveout = carveout >= k_carveout_default ? carveout + 2 : 0;
+
+    if (KernelAttrSlot* slot = find_attr_slot(dev, kernel, false); slot != nullptr) {
+        const bool smem_ok =
+            want_smem == 0 || slot->smem.load(std::memory_order_acquire) >= want_smem;
+        const bool carveout_ok =
+            want_carveout == 0 || slot->carveout.load(std::memory_order_acquire) == want_carveout;
+        if (smem_ok && carveout_ok) return;
+    }
+
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
+    KernelAttrSlot* slot = find_attr_slot(dev, kernel, true);
+    const bool need_smem =
+        want_smem != 0 &&
+        (slot == nullptr || slot->smem.load(std::memory_order_relaxed) < want_smem);
+    const bool need_carveout =
+        want_carveout != 0 &&
+        (slot == nullptr || slot->carveout.load(std::memory_order_relaxed) != want_carveout);
+    if (need_smem) {
+        CUDA_CHECK(
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+        if (slot != nullptr) slot->smem.store(want_smem, std::memory_order_release);
+    }
+    if (need_carveout) {
+        CUDA_CHECK(
+            cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
+        if (slot != nullptr) slot->carveout.store(want_carveout, std::memory_order_release);
+    }
 }
 
 template <int k_cur, int k_max, class Fn>
@@ -76,43 +114,9 @@ inline void dispatch_m(int m, const char* msg, Fn&& fn) {
 
 inline void set_dynamic_smem_once(const void* kernel, std::size_t smem_bytes,
                                   bool max_carveout = false) {
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    const int need = static_cast<int>(smem_bytes);
-    const int want_smem = need + 1;
-    const int want_carveout = cudaSharedmemCarveoutMaxShared + 2;
-
-    detail::KernelAttrSlot* slot = detail::kernel_attr_slot(dev, kernel, false);
-    bool need_smem = true;
-    bool need_carveout = max_carveout;
-    if (slot != nullptr) {
-        need_smem = slot->smem.load(std::memory_order_acquire) < want_smem;
-        if (max_carveout) {
-            need_carveout = slot->carveout.load(std::memory_order_acquire) != want_carveout;
-        }
-        if (!need_smem && !need_carveout) return;
-    }
-
-    if (need_smem) {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, need));
-    }
-    if (need_carveout) {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                        cudaSharedmemCarveoutMaxShared));
-    }
-
-    if (slot == nullptr) slot = detail::kernel_attr_slot(dev, kernel, true);
-    if (slot != nullptr) {
-        if (need_smem) {
-            int prev = slot->smem.load(std::memory_order_relaxed);
-            while (prev < want_smem && !slot->smem.compare_exchange_weak(
-                                           prev, want_smem, std::memory_order_release,
-                                           std::memory_order_relaxed)) {}
-        }
-        if (need_carveout) {
-            slot->carveout.store(want_carveout, std::memory_order_release);
-        }
-    }
+    detail::configure_kernel_attrs(
+        kernel, static_cast<int>(smem_bytes),
+        max_carveout ? static_cast<int>(cudaSharedmemCarveoutMaxShared) : detail::k_carveout_unset);
 }
 
 template <class Kernel>
@@ -123,18 +127,7 @@ inline void set_dynamic_smem_once(Kernel* kernel, std::size_t smem_bytes,
 
 inline void set_smem_carveout_once(const void* kernel,
                                    int carveout = cudaSharedmemCarveoutMaxShared) {
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    const int want = carveout + 2;
-
-    detail::KernelAttrSlot* slot = detail::kernel_attr_slot(dev, kernel, false);
-    if (slot != nullptr && slot->carveout.load(std::memory_order_acquire) == want) return;
-
-    CUDA_CHECK(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
-
-    if (slot == nullptr) slot = detail::kernel_attr_slot(dev, kernel, true);
-    if (slot != nullptr) slot->carveout.store(want, std::memory_order_release);
+    detail::configure_kernel_attrs(kernel, -1, carveout);
 }
 
 template <class Kernel>
