@@ -165,7 +165,7 @@ void test_topk_candidates(GpuContext& ctx) {
     }
 
     DeviceArray<float> logits_dev(logits);
-    for (int top_k : {16, 24}) {
+    for (int top_k : {1, 16, 24, 32}) {
         DeviceArray<float> stage_vals(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
         DeviceArray<int32_t> stage_ids(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
         DeviceArray<int32_t> cand_ids(static_cast<std::size_t>(rows) * top_k);

@@ -40,7 +40,7 @@ constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
 constexpr float k_draft_temp_scale = 0.80f;
 constexpr float k_default_step_cost_ratio = 0.095f;
 constexpr float k_default_c0_ratio = 0.80f;
-constexpr int k_min_selector_top_k = 24;
+constexpr int k_min_selector_top_k = 16;
 constexpr int k_suffix_t1_min_len = 8;
 
 struct DraftView {
