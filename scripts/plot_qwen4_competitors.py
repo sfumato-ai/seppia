@@ -125,7 +125,7 @@ def plot_drafter_tiers_3090(runs3090: dict, out_path: Path, dpi: int) -> None:
             ["seppia-plain-3090", "seppia-mtp-3090", "seppia-dflash2-3090"],
         ),
         (
-            "Strata 0.2.27 (int8, 262K)",
+            "Strata 0.1.76 (int8, 262K)",
             [None, "strata-3090", None],
         ),
         (
@@ -197,7 +197,7 @@ def main() -> None:
     dec_3090 = [
         ("seppia-int8-dflash2-3090", "seppia DFlash2 (kv=int8, 262K)"),
         ("seppia-dflash2-3090", "seppia DFlash2 (kv=seal2, 512K)"),
-        ("strata-3090", "Strata 0.2.27 MTP (int8, 262K)"),
+        ("strata-3090", "Strata 0.1.76 MTP (int8, 262K)"),
         ("seppia-int8-mtp-3090", "seppia MTP (kv=int8, 262K)"),
         ("seppia-int8-plain-3090", "seppia Plain (kv=int8, 262K)"),
         ("llamacpp-3090", "llama.cpp b12977 Plain (q8_0, 262K)"),
@@ -205,7 +205,7 @@ def main() -> None:
     pre_3090 = [
         ("seppia-int8-plain-3090", "seppia (kv=int8, 262K)"),
         ("seppia-dflash2-3090", "seppia (kv=seal2, 512K)"),
-        ("strata-3090", "Strata 0.2.27 (int8, 262K)"),
+        ("strata-3090", "Strata 0.1.76 (int8, 262K)"),
         ("llamacpp-3090", "llama.cpp b12977 (q8_0, 262K)"),
     ]
     plot_gpu_two_panel(
@@ -214,7 +214,7 @@ def main() -> None:
         [(k, l) for k, l in dec_3090 if k in r3090],
         [(k, l) for k, l in pre_3090 if k in r3090],
         "Harness: benchmark/bench.py (llm-serving-bench v3.3) · vision=off · temp=0.0 · identical warmup · "
-        "seppia max ctx=1M (seal2), Strata 0.2.27 & llama.cpp b12977=262K (8-bit KV) · vLLM 0.34.0 & SGLang 1.0.0: N/A (OOM on 24 GiB)",
+        "seppia max ctx=1M (seal2), Strata 0.1.76 & llama.cpp b12977=262K (8-bit KV) · vLLM 0.34.0 & SGLang 1.0.0: N/A (OOM on 24 GiB)",
         args.out_dir / "fig_qwen4_3090_competitors.png",
         args.dpi,
     )

@@ -174,7 +174,7 @@ Every run starts from an empty KV cache (`reuse=none`). Lossless `bf16` and `fp8
 
 All engines below were measured locally with [`benchmark/bench.py`](benchmark/bench.py) (`Francesco/llm-serving-bench` `v3.3`, `temperature=0.0`, identical untimed warmup, `0%` prefix-cache reuse on cold prefill, **vision tower OFF** on every engine) on the exact same `UD-IQ4_XS` GGUF shards. Full raw numbers, hardware logs, and exact versions live in [`benchmark/metrics.json`](benchmark/metrics.json); regenerate all figures with `python3 scripts/plot_qwen4_competitors.py`.
 
-- **Exact versions tested:** `seppia` (`main`), [Strata](https://github.com/Niko1221/Strata) `0.2.27` (RTX 3090) / `0.1.75.1` (RTX 4090), [llama.cpp](https://github.com/ggml-org/llama.cpp) `1.1.1-dev` (`build 12977`, `commit 1579b0254`, `server-cuda`), [vLLM](https://github.com/vllm-project/vllm) `0.34.0`, and [SGLang](https://github.com/sgl-project/sglang) `1.0.0`.
+- **Exact versions tested:** `seppia` (`main@5ff8570`, reading Qwen4's official `1207` MTP directly from the GGUF), [Strata](https://github.com/Niko1221/Strata) `0.1.76` (RTX 3090) / `0.1.75.1` (RTX 4090; both re-run on the same `UD-IQ4_XS` folder — Strata downloads its own pre-`1207` `mtp-rt`), [llama.cpp](https://github.com/ggml-org/llama.cpp) `1.1.1-dev` (`build 12977`, `commit 1579b0254`, `server-cuda`), [vLLM](https://github.com/vllm-project/vllm) `0.34.0`, and [SGLang](https://github.com/sgl-project/sglang) `1.0.0`.
 - **KV cache parity:** `llama.cpp` (`q8_0`, `-fit on`), `Strata` (`int8`), and `seppia` (`kv=int8`) are matched at **8-bit KV, `262K` context**; `seppia` is also shown with `kv=seal2` (`512K`, scaling to `1,048,576` tokens on 24 GiB).
 - **`vLLM 0.34.0` & `SGLang 1.0.0` on 24 GiB `Qwen4-35B-A3B`:** `N/A` — `vLLM` rejects the 2-shard Qwen4 GGUF (`ValueError`) and both require ≥32 GB VRAM for Safetensors (no 0-GiB host-RAM PLE n-gram offload).
 
@@ -189,11 +189,11 @@ All engines below were measured locally with [`benchmark/bench.py`](benchmark/be
 | Engine (RTX 3090 24 GiB, `vision=off`) | Mode | KV / Max Ctx | All Short+Code | `code` (HE) | `math` | `4K` Prefill | `224K` Prefill / Dec |
 |---|---|---|---:|---:|---:|---:|---:|
 | **`llama.cpp`** | Plain (`-fit on`) | `q8_0` / `262K` | 101.8 | 88.2 | 114.7 | 2,525 | 2,716 / 36.4 |
-| **`seppia`** | Plain | `int8` / `262K` | **158.2** | **157.9** | **157.6** | **7,996** | **6,389 / 139.9** |
-| **`seppia`** | Native MTP | `int8` / `262K` | 240.3 | **395.3** | 243.8 | 7,716 | 5,977 / 146.5 |
-| **`Strata`** | Native MTP | `int8` / `262K` | 251.5 | 333.8 | 259.4 | 2,846 | 3,540 / 193.7 |
-| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **357.7** | **587.9** | **536.4** | 7,152 | 5,750 / 255.6 |
-| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **362.3** | **577.4** | **553.3** | **7,706** | **6,040 / 317.8** |
+| **`seppia`** | Plain | `int8` / `262K` | **156.8** | **156.6** | **156.4** | **7,976** | **6,660 / 141.7** |
+| **`Strata 0.1.76`** | Native MTP | `int8` / `262K` | 231.0 | 302.8 | 239.4 | 3,370 | 4,274 / 182.3 |
+| **`seppia`** | Native MTP | `int8` / `262K` | **301.6** | **506.6** | **366.4** | **7,735** | **6,684 / 149.8** |
+| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **362.0** | **606.4** | **541.7** | 7,583 | 6,097 / **332.9** |
+| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **359.2** | **571.1** | **529.7** | **7,834** | **6,602 / 287.1** |
 | **`vLLM` / `SGLang`** | — | OOM on 24 GiB | N/A | N/A | N/A | N/A | N/A |
 
 *`Strata --mtp off` retained suffix/n-gram speculation (`199.0` all / `268.4` code, above RTX 3090's ~160 tok/s single-token HBM floor), so true no-drafter Plain is marked `N/A` for Strata.*
@@ -204,11 +204,11 @@ All engines below were measured locally with [`benchmark/bench.py`](benchmark/be
 
 | Engine (RTX 4090 24 GiB, `UD-IQ4_XS`, `vision=off`) | Mode | KV / Max Ctx | All Short+Code | `code` (HE) | `math` | `4K` Prefill | `224K` Prefill / Dec |
 |---|---|---|---:|---:|---:|---:|---:|
-| **`seppia`** | Plain | `int8` / `262K` | **244.7** | **245.0** | **244.7** | **18,351** | **16,616 / 213.9** |
-| **`Strata 0.1.75.1`** | Native MTP (`--spec 3`) | `int8` / `262K` | 317.1 | 423.2 | 335.3 | 4,573 | 8,324 / 256.1 |
-| **`seppia`** | Native MTP | `int8` / `262K` | **412.8** | **650.9** | **420.2** | **17,775** | **16,565 / 229.4** |
-| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **547.9** | **883.0** | **819.2** | 16,891 | 14,697 / 385.6 |
-| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **548.5** | **903.4** | **789.9** | **18,137** | **16,451 / 408.0** |
+| **`seppia`** | Plain | `int8` / `262K` | **244.4** | **245.1** | **244.3** | **18,463** | **16,587 / 214.0** |
+| **`Strata 0.1.75.1`** | Native MTP (`--spec 3`) | `int8` / `262K` | 313.6 | 429.1 | 331.0 | 4,858 | 8,448 / 233.4 |
+| **`seppia`** | Native MTP | `int8` / `262K` | **474.1** | **786.8** | **533.2** | **17,925** | **16,573 / 229.6** |
+| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **545.3** | **878.9** | **823.3** | 17,716 | 15,118 / 414.1 |
+| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **542.0** | **894.6** | **783.6** | **18,080** | **16,423 / 436.7** |
 
 *At `T=1.0, p=0.95, k=20` on RTX 4090 `UD-IQ4_XS` (`262K int8`), `seppia` reaches **510.5 tok/s** (`906.6 tok/s` code, `785.4 tok/s` math) with `DFlash2` and **373.9 tok/s** (`591.3 tok/s` code) with Native MTP vs **296.0 tok/s** for `Strata 0.1.75.1`. On `224K` follow-up turns, `seppia` hits `0.024 s` median TTFT vs `1.791 s` for Strata (`74.6×` faster).*
 

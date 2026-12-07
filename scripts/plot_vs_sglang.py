@@ -55,10 +55,10 @@ DEFAULT_DATA = {
         "rtx4090_label": "seppia — 1× RTX 4090 (24 GiB)",
         "rtx3090_label": "seppia — 1× RTX 3090 (24 GiB, 300 W)",
         "categories": [
-            {"label": "Plain\nCode", "rtx4090": 245.0, "rtx3090": 157.9},
-            {"label": "Native MTP\nCode", "rtx4090": 650.9, "rtx3090": 395.3},
-            {"label": "DFlash2\nAll Tasks", "rtx4090": 548.5, "rtx3090": 362.3},
-            {"label": "DFlash2\nCode", "rtx4090": 903.4, "rtx3090": 587.9},
+            {"label": "Plain\nCode", "rtx4090": 245.1, "rtx3090": 156.6},
+            {"label": "Native MTP\nCode", "rtx4090": 786.8, "rtx3090": 506.6},
+            {"label": "DFlash2\nAll Tasks", "rtx4090": 545.3, "rtx3090": 362.0},
+            {"label": "DFlash2\nCode", "rtx4090": 894.6, "rtx3090": 606.4},
             {"label": "512K Ctx\nDecode", "rtx4090": 476.7, "rtx3090": 326.2},
         ],
         "sglang_note": (
