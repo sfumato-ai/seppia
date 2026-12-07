@@ -1,8 +1,8 @@
-# Sfumato AI Contributor License Agreement (CLA)
+# Sfumato AI (ScrapeGraphAI Inc.) Contributor License Agreement (CLA)
 
-Thank you for your interest in contributing to software projects maintained by **Sfumato AI** (including repositories under the `sfumato-ai` GitHub organization, such as `seppia` and `tela`).
+Thank you for your interest in contributing to software projects maintained by **ScrapeGraphAI Inc., doing business as Sfumato AI** (including repositories under the `sfumato-ai` GitHub organization, such as `seppia` and `tela`).
 
-This Contributor License Agreement ("Agreement") documents the rights granted by contributors to **Sfumato AI** ("Sfumato AI", "we", or "us"). By signing this Agreement (including by commenting the confirmation phrase on a GitHub pull request), You accept and agree to the following terms for Your present and future Contributions submitted to any Sfumato AI repository.
+This Contributor License Agreement ("Agreement") documents the rights granted by contributors to **ScrapeGraphAI Inc.** ("Sfumato AI", "we", or "us"). By signing this Agreement (including by commenting the confirmation phrase on a GitHub pull request), You accept and agree to the following terms for Your present and future Contributions submitted to any Sfumato AI / ScrapeGraphAI Inc. repository.
 
 ## 1. Definitions
 
