@@ -98,6 +98,7 @@ class Scheduler {
     const std::vector<int32_t> stop_list_;
     const std::unordered_set<int32_t> stop_set_;
     const int max_queue_;
+    std::mutex close_mu_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> waiting_;

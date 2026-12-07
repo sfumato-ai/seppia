@@ -13,6 +13,8 @@
 #endif
 
 #include <exception>
+#include <locale>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -45,6 +47,21 @@ void configure_socket(socket_t sock) noexcept {
 #endif
 }
 
+void warm_ctype_cache() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const auto warm = [](const std::locale& loc) {
+            const auto& ct = std::use_facet<std::ctype<char>>(loc);
+            for (int c = 1; c < 256; ++c) {
+                (void)ct.narrow(static_cast<char>(c), 0);
+                (void)ct.widen(static_cast<char>(c));
+            }
+        };
+        warm(std::locale::classic());
+        warm(std::locale());
+    });
+}
+
 std::string route_path(const httplib::Request& req) {
     std::string path = req.target.substr(0, req.target.find('?'));
     while (path.size() > 1 && path.back() == '/') path.pop_back();
@@ -58,6 +75,7 @@ struct Server::Impl {
         : api_key(std::move(options.api_key)),
           cors_origin(std::move(options.cors_origin)),
           chat(engine, fmt, std::move(options)) {
+        warm_ctype_cache();
         http.new_task_queue = [] { return new httplib::ThreadPool(8, 1024); };
         http.set_socket_options(configure_socket);
         http.set_exception_handler([this](const httplib::Request&, httplib::Response& res,
@@ -174,6 +192,7 @@ struct Server::Impl {
     }
 
     void stop() {
+        std::lock_guard lock(stop_mu);
         chat.close();
         http.stop();
         if (thread.joinable()) thread.join();
@@ -184,6 +203,7 @@ struct Server::Impl {
     ChatService chat;
     httplib::Server http;
     int port = 0;
+    std::mutex stop_mu;
     std::thread thread;
 };
 

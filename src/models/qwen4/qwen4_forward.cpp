@@ -378,7 +378,10 @@ void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const i
     {
         std::lock_guard<std::mutex> lock(mu);
         if (err) pending_err = std::exchange(err, nullptr);
-        if (stop) return;
+        if (pending_err || stop) {
+            if (pending_err) std::rethrow_exception(pending_err);
+            return;
+        }
         if (!thread.joinable()) {
             thread = std::thread([this] {
                 std::vector<int32_t> local_rows;
@@ -413,7 +416,6 @@ void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const i
         rows.assign(ids.begin(), ids.end());
         ++pending_seq;
     }
-    if (pending_err) std::rethrow_exception(pending_err);
     cv.notify_one();
 }
 

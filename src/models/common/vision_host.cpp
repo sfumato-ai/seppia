@@ -346,24 +346,32 @@ void run_parallel_load(int num_layers, const std::function<void(int)>& load_laye
     std::exception_ptr err_ptr;
     std::vector<std::thread> workers;
     workers.reserve(n_threads);
-    for (unsigned t = 0; t < n_threads; ++t) {
-        workers.emplace_back([&]() {
-            try {
-                for (;;) {
-                    const int job = next_job.fetch_add(1, std::memory_order_relaxed);
-                    if (job < num_layers) {
-                        load_layer(job);
-                    } else if (job == num_layers) {
-                        load_epilogue();
-                    } else {
-                        break;
+    try {
+        for (unsigned t = 0; t < n_threads; ++t) {
+            workers.emplace_back([&]() {
+                try {
+                    for (;;) {
+                        const int job = next_job.fetch_add(1, std::memory_order_relaxed);
+                        if (job < num_layers) {
+                            load_layer(job);
+                        } else if (job == num_layers) {
+                            load_epilogue();
+                        } else {
+                            break;
+                        }
                     }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err_ptr) err_ptr = std::current_exception();
                 }
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                if (!err_ptr) err_ptr = std::current_exception();
-            }
-        });
+            });
+        }
+    } catch (...) {
+        next_job.store(num_layers + 1, std::memory_order_relaxed);
+        for (auto& th : workers) {
+            if (th.joinable()) th.join();
+        }
+        throw;
     }
     for (auto& th : workers) th.join();
     if (err_ptr) std::rethrow_exception(err_ptr);

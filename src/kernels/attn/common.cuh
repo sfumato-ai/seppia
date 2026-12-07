@@ -49,8 +49,7 @@ inline constexpr float k_inv_3 = 1.0f / 3.0f;
 
 template <class Kernel>
 inline int cached_occupancy_blocks(Kernel fn, std::size_t smem_bytes, int threads) {
-    CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(smem_bytes)));
+    set_dynamic_smem_once(fn, smem_bytes);
     int per_sm = 1;
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, threads, smem_bytes));
     return per_sm > 1 ? per_sm : 1;

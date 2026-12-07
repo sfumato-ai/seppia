@@ -1,0 +1,940 @@
+#include "core/host/log.h"
+#include "engine/host/fake.h"
+#include "engine/host/scheduler.h"
+#include "inkling2_chat_fixture.h"
+#include "kernels/common/attr_cache.h"
+#include "models/common/model.h"
+#include "qwen4_chat_fixture.h"
+#include "serve/http.h"
+#include "serve/telemetry.h"
+#include "test_support.h"
+#include "text/grammar.h"
+#include "tier/host/disk.h"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using Json = nlohmann::json;
+
+class StartGate {
+  public:
+    explicit StartGate(int target_count) : target_(target_count) {}
+
+    void arrive_and_wait() {
+        std::unique_lock lock(mu_);
+        if (++arrived_ >= target_) {
+            cv_.notify_all();
+            return;
+        }
+        cv_.wait(lock, [&] { return arrived_ >= target_; });
+    }
+
+  private:
+    const int target_;
+    int arrived_ = 0;
+    std::mutex mu_;
+    std::condition_variable cv_;
+};
+
+text::ChatFormat make_inkling2_test_format() {
+    constexpr std::string_view k_tmpl =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'user' -%}"
+        "<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
+        "{%- elif m.role == 'assistant' -%}"
+        "<|message_model|><|content_text|>{{ m.content }}<|end_message|>"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "{%- if not enable_thinking -%}<|message_model|><|content_text|>{%- endif -%}"
+        "{%- endif -%}";
+    return test::make_inkling2_chat_format(k_tmpl);
+}
+
+void test_kernel_attr_cache_stress() {
+    using kernels::KernelAttrKind;
+    using kernels::detail::KernelAttrCache;
+    using kernels::detail::k_carveout_default;
+    using kernels::detail::k_carveout_unset;
+
+    constexpr int k_threads = 16;
+    constexpr std::array<int, 4> k_smem_sizes = {32768, 65536, 98304, 131072};
+    constexpr std::array<int, 4> k_carveouts = {k_carveout_default, 0, 50, 100};
+
+    std::array<int, 8> dummy_kernels{};
+
+    {
+        KernelAttrCache<64, 4> cache;
+        std::mutex rec_mu;
+        std::map<std::pair<int, const void*>, std::vector<int>> smem_history;
+        std::map<std::pair<int, const void*>, int> last_carveout;
+        std::map<std::pair<int, const void*>, int> cluster_calls;
+        std::atomic<int> total_calls{0};
+
+        auto recorder = [&](int dev, const void* fn, KernelAttrKind kind, int value) {
+            total_calls.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard lock(rec_mu);
+            const auto key = std::make_pair(dev, fn);
+            if (kind == KernelAttrKind::max_dynamic_smem) {
+                auto& hist = smem_history[key];
+                if (!hist.empty()) {
+                    SEPPIA_TEST_CHECK(value > hist.back());
+                }
+                hist.push_back(value);
+            } else if (kind == KernelAttrKind::preferred_carveout) {
+                last_carveout[key] = value;
+            } else {
+                SEPPIA_TEST_EQ(value, 1);
+                ++cluster_calls[key];
+            }
+        };
+
+        StartGate gate(k_threads);
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                gate.arrive_and_wait();
+                for (int iter = 0; iter < 256; ++iter) {
+                    const int dev = (iter / 16) & 3;
+                    const void* fn = &dummy_kernels[static_cast<std::size_t>((iter / 4) & 3)];
+                    const int smem =
+                        k_smem_sizes[static_cast<std::size_t>((t + iter) % k_smem_sizes.size())];
+                    const int carve =
+                        k_carveouts[static_cast<std::size_t>((t * 3 + iter) % k_carveouts.size())];
+                    const bool cluster = ((t + iter) & 1) == 0;
+                    cache.configure(dev, fn, smem, carve, cluster, recorder);
+                }
+            });
+        }
+        for (std::thread& w : workers) w.join();
+
+        for (int dev = 0; dev < 4; ++dev) {
+            for (std::size_t k = 0; k < 4; ++k) {
+                const auto key = std::make_pair(dev, static_cast<const void*>(&dummy_kernels[k]));
+                const auto hist_it = smem_history.find(key);
+                SEPPIA_TEST_CHECK(hist_it != smem_history.end());
+                SEPPIA_TEST_CHECK(!hist_it->second.empty());
+                SEPPIA_TEST_EQ(hist_it->second.back(), 131072);
+                SEPPIA_TEST_EQ(cluster_calls[key], 1);
+            }
+        }
+
+        const int calls_before_probe = total_calls.load(std::memory_order_acquire);
+        for (int dev = 0; dev < 4; ++dev) {
+            for (std::size_t k = 0; k < 4; ++k) {
+                const void* fn = &dummy_kernels[k];
+                const auto key = std::make_pair(dev, fn);
+                for (const int smem : k_smem_sizes) {
+                    cache.configure(dev, fn, smem, last_carveout.at(key), true, recorder);
+                }
+            }
+        }
+        SEPPIA_TEST_EQ(total_calls.load(std::memory_order_acquire), calls_before_probe);
+    }
+
+    {
+        KernelAttrCache<16, 4> small_cache;
+        std::array<int, 32> overflow_kernels{};
+        std::mutex rec_mu;
+        std::unordered_set<const void*> seen;
+        std::atomic<int> calls{0};
+
+        auto recorder = [&](int dev, const void* fn, KernelAttrKind kind, int value) {
+            SEPPIA_TEST_EQ(dev, 0);
+            SEPPIA_TEST_CHECK(kind == KernelAttrKind::max_dynamic_smem);
+            SEPPIA_TEST_EQ(value, 65536);
+            calls.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard lock(rec_mu);
+            seen.insert(fn);
+        };
+
+        StartGate gate(k_threads);
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                gate.arrive_and_wait();
+                for (int pass = 0; pass < 4; ++pass) {
+                    for (std::size_t i = 0; i < overflow_kernels.size(); ++i) {
+                        const std::size_t idx = (i + static_cast<std::size_t>(t)) % overflow_kernels.size();
+                        small_cache.configure(0, &overflow_kernels[idx], 65536, k_carveout_unset,
+                                              false, recorder);
+                    }
+                }
+            });
+        }
+        for (std::thread& w : workers) w.join();
+
+        SEPPIA_TEST_EQ(seen.size(), overflow_kernels.size());
+        SEPPIA_TEST_CHECK(calls.load(std::memory_order_acquire) >=
+                          static_cast<int>(overflow_kernels.size()));
+    }
+
+    {
+        KernelAttrCache<16, 4> edge_cache;
+        int edge_calls = 0;
+        auto recorder = [&](int, const void*, KernelAttrKind, int) { ++edge_calls; };
+
+        edge_cache.configure(0, nullptr, 65536, 100, true, recorder);
+        SEPPIA_TEST_EQ(edge_calls, 0);
+
+        edge_cache.configure(-1, &dummy_kernels[0], 65536, k_carveout_unset, false, recorder);
+        edge_cache.configure(4, &dummy_kernels[0], 65536, k_carveout_unset, false, recorder);
+        edge_cache.configure(kernels::k_max_cuda_devices, &dummy_kernels[0], 65536,
+                             k_carveout_unset, false, recorder);
+        SEPPIA_TEST_EQ(edge_calls, 3);
+
+        edge_cache.configure(0, &dummy_kernels[1], 65536, k_carveout_unset, false, recorder);
+        edge_cache.configure(1, &dummy_kernels[1], 65536, k_carveout_unset, false, recorder);
+        SEPPIA_TEST_EQ(edge_calls, 5);
+        edge_cache.configure(0, &dummy_kernels[1], 65536, k_carveout_unset, false, recorder);
+        edge_cache.configure(1, &dummy_kernels[1], 65536, k_carveout_unset, false, recorder);
+        SEPPIA_TEST_EQ(edge_calls, 5);
+
+        bool should_throw = true;
+        bool threw = false;
+        try {
+            edge_cache.configure(2, &dummy_kernels[2], 65536, k_carveout_unset, false,
+                                 [&](int, const void*, KernelAttrKind, int) {
+                                     if (should_throw) throw std::runtime_error("injected failure");
+                                     ++edge_calls;
+                                 });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+        should_throw = false;
+        edge_cache.configure(2, &dummy_kernels[2], 65536, k_carveout_unset, false, recorder);
+        SEPPIA_TEST_EQ(edge_calls, 6);
+        edge_cache.configure(2, &dummy_kernels[2], 65536, k_carveout_unset, false, recorder);
+        SEPPIA_TEST_EQ(edge_calls, 6);
+    }
+}
+
+void run_grammar_stress_for_format(const text::ChatFormat& fmt, bool is_qwen) {
+    text::GrammarEngine engine(fmt);
+    const std::vector<int32_t> prefill = fmt.no_thinking_prefill();
+    const int vocab_size = static_cast<int>(fmt.tokenizer().vocab_size());
+    const int bitmask_words = (vocab_size + 31) / 32;
+
+    const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"([
+        {"type":"function","function":{"name":"get_weather","parameters":{
+            "type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        {"type":"function","function":{"name":"calc","parameters":{
+            "type":"object","properties":{"expr":{"type":"string"}},"required":["expr"]}}}
+    ])");
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            std::vector<uint32_t> mask(static_cast<std::size_t>(bitmask_words), 0u);
+            gate.arrive_and_wait();
+            try {
+                for (int iter = 0; iter < 4; ++iter) {
+                    const int mode = (t + iter) % 4;
+                    std::shared_ptr<TokenConstraint> c;
+                    if (mode == 0) {
+                        text::ResponseFormat rf{};
+                        rf.kind = text::ResponseFormatKind::json_object;
+                        c = engine.create_constraint(rf, prefill);
+                    } else if (mode == 1) {
+                        text::ResponseFormat rf{};
+                        rf.kind = text::ResponseFormatKind::json_schema;
+                        rf.is_strict = true;
+                        rf.schema_json =
+                            R"({"type":"object","properties":{"k)" + std::to_string(t) +
+                            R"(":{"type":"integer"}},"required":["k)" + std::to_string(t) +
+                            R"("],"additionalProperties":false})";
+                        c = engine.create_constraint(rf, prefill);
+                    } else if (mode == 2) {
+                        text::ToolChoice tc{};
+                        tc.kind = (t & 1) ? text::ToolChoiceKind::required
+                                          : text::ToolChoiceKind::named;
+                        tc.function_name = "get_weather";
+                        c = engine.create_tool_constraint(tc, tools, (iter & 1) == 0, is_qwen,
+                                                          prefill);
+                    } else {
+                        text::ResponseFormat rf{};
+                        rf.kind = text::ResponseFormatKind::json_object;
+                        auto inner = engine.create_constraint(rf, {});
+                        c = engine.wrap_thinking_budget(4 + (t % 3), {}, std::move(inner));
+                    }
+
+                    if (!c) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    const int mark = c->checkpoint();
+                    (void)c->fill_bitmask(mask.data(), bitmask_words);
+                    const int32_t lbrace = fmt.tokenizer().encode("{", false)[0];
+                    (void)c->try_accept(lbrace);
+                    c->rollback_to(mark);
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
+void test_grammar_engine_concurrent_stress() {
+    run_grammar_stress_for_format(test::make_qwen4_chat_format(), true);
+    run_grammar_stress_for_format(make_inkling2_test_format(), false);
+}
+
+std::string collect_sse_text(const std::string& body) {
+    std::string out;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t nl = body.find('\n', pos);
+        const std::string line =
+            body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = nl == std::string::npos ? body.size() : nl + 1;
+        if (!line.starts_with("data: ")) continue;
+        const std::string payload = line.substr(6);
+        if (payload == "[DONE]") continue;
+        const Json ev = Json::parse(payload);
+        if (ev.contains("choices") && !ev["choices"].empty()) {
+            const Json& delta = ev["choices"][0].at("delta");
+            if (delta.contains("content") && delta["content"].is_string()) {
+                out += delta["content"].get<std::string>();
+            }
+        } else if (ev.contains("delta") && ev["delta"].is_object() &&
+                   ev["delta"].contains("text") && ev["delta"]["text"].is_string()) {
+            out += ev["delta"]["text"].get<std::string>();
+        } else if (ev.contains("type") && ev["type"] == "response.output_text.delta" &&
+                   ev.contains("delta") && ev["delta"].is_string()) {
+            out += ev["delta"].get<std::string>();
+        }
+    }
+    return out;
+}
+
+void test_serve_http_sse_concurrent_stress() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-concurrency";
+    cfg.max_ctx_tokens = 65536;
+    cfg.token_delay_s = 0.001;
+    cfg.chunk_tokens = 2;
+    cfg.responder = [&](const Prompt& p) {
+        const std::string rendered = fmt.tokenizer().decode(p.ids);
+        if (rendered.find("TOOL_REQ") != std::string::npos) {
+            return fmt.tokenizer().encode(
+                "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+                "Rome\n</parameter>\n</function>\n</tool_call><|im_end|>",
+                true);
+        }
+        if (rendered.find("JSON_REQ") != std::string::npos) {
+            return fmt.tokenizer().encode("</think>\n\n{\"ok\":true}<|im_end|>", true);
+        }
+        const std::size_t tag_pos = rendered.find("TAG_");
+        std::string tag = "NONE";
+        if (tag_pos != std::string::npos) {
+            std::size_t end_pos = tag_pos;
+            while (end_pos < rendered.size() &&
+                   (std::isalnum(static_cast<unsigned char>(rendered[end_pos])) ||
+                    rendered[end_pos] == '_')) {
+                ++end_pos;
+            }
+            tag = rendered.substr(tag_pos, end_pos - tag_pos);
+        }
+        return fmt.tokenizer().encode("thought</think>\n\nreply:" + tag + "<|im_end|>", true);
+    };
+
+    FakeEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.max_queue = 32;
+    opts.model_id = "qwen4-concurrency";
+    serve::Server server(engine, fmt, std::move(opts));
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    const int port = server.port();
+
+    const Json tools = Json::parse(R"([
+        {"type":"function","function":{"name":"get_weather","parameters":{
+            "type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}
+    ])");
+
+    constexpr int k_clients = 10;
+    StartGate gate(k_clients);
+    std::atomic<int> failures{0};
+    std::mutex ids_mu;
+    std::vector<std::string> completion_ids;
+
+    std::vector<std::thread> clients;
+    clients.reserve(k_clients);
+    for (int t = 0; t < k_clients; ++t) {
+        clients.emplace_back([&, t] {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(10, 0);
+            gate.arrive_and_wait();
+
+            auto fail = [&] { failures.fetch_add(1, std::memory_order_relaxed); };
+
+            if (t >= 8) {
+                for (int i = 0; i < 12; ++i) {
+                    const auto r_stats = cli.Get("/v1/stats");
+                    if (!r_stats || r_stats->status != 200) { fail(); return; }
+                    const Json s = Json::parse(r_stats->body);
+                    if (!s.contains("model") || !s.contains("queue")) { fail(); return; }
+
+                    const auto r_logs = cli.Get("/v1/logs");
+                    if (!r_logs || r_logs->status != 200) { fail(); return; }
+
+                    const auto r_health = cli.Get("/health");
+                    if (!r_health || r_health->status != 200) { fail(); return; }
+
+                    const auto r_models = cli.Get("/v1/models");
+                    if (!r_models || r_models->status != 200) { fail(); return; }
+
+                    const auto r_opt = cli.Options("/v1/chat/completions");
+                    if (!r_opt || r_opt->status != 204) { fail(); return; }
+                }
+                return;
+            }
+
+            for (int iter = 0; iter < 3; ++iter) {
+                const std::string tag = "TAG_" + std::to_string(t) + "_" + std::to_string(iter);
+                const int kind = (t + iter) % 6;
+                if (kind == 0) {
+                    const Json body = {
+                        {"model", "qwen4-concurrency"},
+                        {"stream", false},
+                        {"presence_penalty", 0.5},
+                        {"frequency_penalty", 0.25},
+                        {"repetition_penalty", 1.05},
+                        {"logit_bias", {{"0", -10.0}, {"1", 1.5}}},
+                        {"messages", Json::array({{{"role", "user"}, {"content", tag}}})},
+                    };
+                    const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+                    if (!res || res->status != 200) { fail(); return; }
+                    const Json j = Json::parse(res->body);
+                    const std::string content =
+                        j.at("choices").at(0).at("message").at("content").get<std::string>();
+                    if (content.find("reply:" + tag) == std::string::npos) { fail(); return; }
+                    std::lock_guard lock(ids_mu);
+                    completion_ids.push_back(j.at("id").get<std::string>());
+                } else if (kind == 1) {
+                    const Json body = {
+                        {"model", "qwen4-concurrency"},
+                        {"stream", true},
+                        {"stream_options", {{"include_usage", true}}},
+                        {"messages", Json::array({{{"role", "user"}, {"content", tag}}})},
+                    };
+                    const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+                    if (!res || res->status != 200) { fail(); return; }
+                    if (res->body.find("data: [DONE]") == std::string::npos ||
+                        collect_sse_text(res->body).find("reply:" + tag) == std::string::npos) {
+                        fail();
+                        return;
+                    }
+                } else if (kind == 2) {
+                    const Json body = {
+                        {"model", "qwen4-concurrency"},
+                        {"stream", false},
+                        {"response_format",
+                         {{"type", "json_schema"},
+                          {"json_schema",
+                           {{"name", "status"},
+                            {"strict", true},
+                            {"schema",
+                             {{"type", "object"},
+                              {"properties", {{"ok", {{"type", "boolean"}}}}},
+                              {"required", Json::array({"ok"})},
+                              {"additionalProperties", false}}}}}}},
+                        {"messages", Json::array({{{"role", "user"}, {"content", "JSON_REQ"}}})},
+                    };
+                    const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+                    if (!res || res->status != 200) { fail(); return; }
+                    const Json j = Json::parse(res->body);
+                    const std::string content =
+                        j.at("choices").at(0).at("message").at("content").get<std::string>();
+                    if (content.find("\"ok\"") == std::string::npos) { fail(); return; }
+                } else if (kind == 3) {
+                    const Json body = {
+                        {"model", "qwen4-concurrency"},
+                        {"stream", false},
+                        {"tools", tools},
+                        {"tool_choice", "required"},
+                        {"parallel_tool_calls", false},
+                        {"messages", Json::array({{{"role", "user"}, {"content", "TOOL_REQ"}}})},
+                    };
+                    const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+                    if (!res || res->status != 200) { fail(); return; }
+                    const Json j = Json::parse(res->body);
+                    const Json& msg = j.at("choices").at(0).at("message");
+                    if (!msg.contains("tool_calls") || msg.at("tool_calls").empty()) {
+                        fail();
+                        return;
+                    }
+                } else if (kind == 4) {
+                    const Json body = {
+                        {"model", "qwen4-concurrency"},
+                        {"stream", (iter & 1) != 0},
+                        {"max_tokens", 32},
+                        {"thinking", {{"type", "enabled"}, {"budget_tokens", 8}}},
+                        {"messages", Json::array({{{"role", "user"}, {"content", tag}}})},
+                    };
+                    const bool is_stream = (iter & 1) != 0;
+                    const auto res = cli.Post("/v1/messages", body.dump(), "application/json");
+                    if (!res || res->status != 200) { fail(); return; }
+                    const std::string text = is_stream ? collect_sse_text(res->body) : res->body;
+                    if (text.find("reply:" + tag) == std::string::npos) { fail(); return; }
+
+                    const Json count_body = {
+                        {"model", "qwen4-concurrency"},
+                        {"messages", Json::array({{{"role", "user"}, {"content", tag}}})},
+                    };
+                    const auto cres =
+                        cli.Post("/v1/messages/count_tokens", count_body.dump(), "application/json");
+                    if (!cres || cres->status != 200) { fail(); return; }
+                } else {
+                    const Json body = {
+                        {"model", "qwen4-concurrency"},
+                        {"stream", (iter & 1) == 0},
+                        {"input", tag},
+                    };
+                    const bool is_stream = (iter & 1) == 0;
+                    const auto res = cli.Post("/v1/responses", body.dump(), "application/json");
+                    if (!res || res->status != 200) { fail(); return; }
+                    const std::string text = is_stream ? collect_sse_text(res->body) : res->body;
+                    if (text.find("reply:" + tag) == std::string::npos) { fail(); return; }
+                }
+            }
+        });
+    }
+    for (std::thread& c : clients) c.join();
+    server.stop();
+
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    std::unordered_set<std::string> unique_ids(completion_ids.begin(), completion_ids.end());
+    SEPPIA_TEST_EQ(unique_ids.size(), completion_ids.size());
+    SEPPIA_TEST_CHECK(!completion_ids.empty());
+
+    const auto calls = engine.calls();
+    SEPPIA_TEST_EQ(calls.size(), std::size_t{24});
+    int with_bias = 0;
+    int without_bias = 0;
+    for (const auto& c : calls) {
+        if (!c.sampling.logit_bias.empty()) {
+            SEPPIA_TEST_EQ(c.sampling.logit_bias.size(), std::size_t{2});
+            ++with_bias;
+        } else {
+            ++without_bias;
+        }
+    }
+    SEPPIA_TEST_CHECK(with_bias > 0 && without_bias > 0);
+}
+
+void test_serve_backpressure_and_shutdown() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+
+    {
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool started_first = false;
+        bool release_first = false;
+
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-queue";
+        cfg.token_delay_s = 0.005;
+        cfg.responder = [&](const Prompt&) {
+            std::unique_lock lock(gate_mu);
+            if (!started_first) {
+                started_first = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lock, [&] { return release_first; });
+            }
+            return fmt.tokenizer().encode("</think>\n\nok<|im_end|>", true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.max_queue = 2;
+        opts.model_id = "qwen4-queue";
+        serve::Server server(engine, fmt, std::move(opts));
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        const int port = server.port();
+
+        constexpr int k_clients = 8;
+        std::atomic<int> ok_count{0};
+        std::atomic<int> busy_count{0};
+        std::atomic<int> bad_count{0};
+
+        const Json req_body = {
+            {"model", "qwen4-queue"},
+            {"stream", false},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        };
+
+        std::thread first_client([&] {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_read_timeout(10, 0);
+            const auto res = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            if (res && res->status == 200) ok_count.fetch_add(1, std::memory_order_relaxed);
+            else bad_count.fetch_add(1, std::memory_order_relaxed);
+        });
+
+        {
+            std::unique_lock lock(gate_mu);
+            gate_cv.wait(lock, [&] { return started_first; });
+        }
+
+        StartGate gate(k_clients - 1);
+        std::vector<std::thread> rest;
+        rest.reserve(k_clients - 1);
+        for (int i = 1; i < k_clients; ++i) {
+            rest.emplace_back([&] {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_read_timeout(10, 0);
+                gate.arrive_and_wait();
+                const auto res =
+                    cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+                if (!res) {
+                    bad_count.fetch_add(1, std::memory_order_relaxed);
+                } else if (res->status == 200) {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                } else if (res->status == 503) {
+                    busy_count.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    bad_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        while (busy_count.load(std::memory_order_acquire) == 0) {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard lock(gate_mu);
+            release_first = true;
+        }
+        gate_cv.notify_all();
+
+        first_client.join();
+        for (std::thread& t : rest) t.join();
+        server.stop();
+
+        SEPPIA_TEST_EQ(bad_count.load(std::memory_order_acquire), 0);
+        SEPPIA_TEST_CHECK(busy_count.load(std::memory_order_acquire) >= 1);
+        SEPPIA_TEST_CHECK(ok_count.load(std::memory_order_acquire) >= 1);
+        SEPPIA_TEST_EQ(ok_count.load(std::memory_order_acquire) +
+                           busy_count.load(std::memory_order_acquire),
+                       k_clients);
+    }
+
+    {
+        std::mutex start_mu;
+        std::condition_variable start_cv;
+        int started_jobs = 0;
+
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-stop";
+        cfg.token_delay_s = 0.01;
+        cfg.chunk_tokens = 1;
+        cfg.on_start = [&] {
+            std::lock_guard lock(start_mu);
+            ++started_jobs;
+            start_cv.notify_all();
+        };
+        cfg.responder = [&](const Prompt&) {
+            std::string long_text = "</think>\n\n";
+            for (int i = 0; i < 60; ++i) long_text += "word ";
+            long_text += "<|im_end|>";
+            return fmt.tokenizer().encode(long_text, true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.max_queue = 8;
+        opts.model_id = "qwen4-stop";
+        serve::Server server(engine, fmt, std::move(opts));
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        const int port = server.port();
+
+        const Json stream_req = {
+            {"model", "qwen4-stop"},
+            {"stream", true},
+            {"messages", Json::array({{{"role", "user"}, {"content", "stream"}}})},
+        };
+
+        std::atomic<bool> saw_disconnect_chunk{false};
+        std::thread disconnect_client([&] {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_read_timeout(5, 0);
+            int chunks = 0;
+            (void)cli.Post(
+                "/v1/chat/completions", httplib::Headers{}, stream_req.dump(), "application/json",
+                [&](const char*, std::size_t) -> bool {
+                    if (++chunks >= 2) {
+                        saw_disconnect_chunk.store(true, std::memory_order_release);
+                        return false;
+                    }
+                    return true;
+                });
+        });
+
+        {
+            std::unique_lock lock(start_mu);
+            start_cv.wait(lock, [&] { return started_jobs >= 1; });
+        }
+        disconnect_client.join();
+        SEPPIA_TEST_CHECK(saw_disconnect_chunk.load(std::memory_order_acquire));
+
+        std::vector<std::thread> active_clients;
+        active_clients.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            active_clients.emplace_back([&, i] {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_read_timeout(5, 0);
+                Json body = stream_req;
+                body["stream"] = (i % 2) == 0;
+                (void)cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            });
+        }
+
+        {
+            std::unique_lock lock(start_mu);
+            start_cv.wait(lock, [&] { return started_jobs >= 2; });
+        }
+
+        StartGate stop_gate(2);
+        std::thread stop_a([&] {
+            stop_gate.arrive_and_wait();
+            server.stop();
+        });
+        std::thread stop_b([&] {
+            stop_gate.arrive_and_wait();
+            server.stop();
+        });
+        stop_a.join();
+        stop_b.join();
+        for (std::thread& c : active_clients) c.join();
+    }
+
+    {
+        FakeConfig cfg;
+        cfg.token_delay_s = 0.002;
+        cfg.default_tokens.assign(20, 77);
+        FakeEngine engine(std::move(cfg));
+        Scheduler sched(engine, {}, 8);
+
+        constexpr int k_threads = 8;
+        StartGate gate(k_threads);
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 8; ++i) {
+                    auto job = std::make_shared<Job>(std::vector<int32_t>{t + 1, i + 1}, 16,
+                                                     Sampling{});
+                    if (sched.submit(job)) {
+                        if ((t + i) % 3 == 0) {
+                            sched.withdraw(job);
+                        }
+                        for (;;) {
+                            JobBatch b = job->take(std::chrono::milliseconds(50));
+                            if (b.end) break;
+                        }
+                    }
+                    (void)sched.stats();
+                }
+            });
+        }
+        for (std::thread& w : workers) w.join();
+
+        StartGate close_gate(2);
+        std::thread c1([&] {
+            close_gate.arrive_and_wait();
+            sched.close();
+        });
+        std::thread c2([&] {
+            close_gate.arrive_and_wait();
+            sched.close();
+        });
+        c1.join();
+        c2.join();
+    }
+}
+
+void test_log_and_telemetry_stress() {
+    log::init(log::Level::off);
+    log::clear_recent();
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            for (int i = 0; i < 40; ++i) {
+                const int op = (t + i) % 5;
+                if (op == 0) {
+                    log::info("concurrency info " + std::to_string(t));
+                } else if (op == 1) {
+                    log::warn("concurrency warn " + std::to_string(t));
+                } else if (op == 2) {
+                    log::set_level((i & 1) ? log::Level::off : log::Level::error);
+                    if (i % 10 == 0) log::emit("conc", "t=" + std::to_string(t));
+                } else if (op == 3) {
+                    const std::vector<log::Entry> snap = log::recent(64);
+                    for (std::size_t k = 1; k < snap.size(); ++k) {
+                        if (snap[k].seq <= snap[k - 1].seq) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                } else {
+                    const serve::telemetry::Snapshot s = serve::telemetry::sample();
+                    if (s.system.ram_total_bytes == 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+
+    log::set_level(log::Level::info);
+    log::clear_recent();
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
+void test_resolve_seed_stress() {
+    SEPPIA_TEST_EQ(models::resolve_seed(uint64_t{42}), uint64_t{42});
+    SEPPIA_TEST_EQ(models::resolve_seed(uint64_t{0}), uint64_t{0});
+
+    constexpr int k_threads = 8;
+    constexpr int k_draws = 1000;
+    std::array<std::vector<uint64_t>, k_threads> per_thread;
+
+    StartGate gate(k_threads);
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            auto& out = per_thread[static_cast<std::size_t>(t)];
+            out.reserve(k_draws);
+            gate.arrive_and_wait();
+            for (int i = 0; i < k_draws; ++i) {
+                out.push_back(models::resolve_seed(std::nullopt));
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+
+    std::unordered_set<uint64_t> all;
+    all.reserve(k_threads * k_draws);
+    for (const auto& vec : per_thread) {
+        for (const uint64_t s : vec) all.insert(s);
+    }
+    SEPPIA_TEST_EQ(all.size(), static_cast<std::size_t>(k_threads * k_draws));
+}
+
+void test_disk_tier_concurrent_stress() {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("seppia_conc_disk_" + std::to_string(models::resolve_seed(std::nullopt)));
+    struct DirCleanup {
+        std::filesystem::path path;
+        ~DirCleanup() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{dir};
+
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x123456789ABCDEF0ULL;
+    fp.kv_format = kv::Format::int8;
+    auto store = tier::disk::open(dir, 16384, fp);
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            std::vector<std::byte> payload(1024, static_cast<std::byte>(t + 1));
+            std::vector<std::byte> out(1024);
+            for (int i = 0; i < 12; ++i) {
+                tier::Entry entry{};
+                entry.tokens = {100 + t, 200 + i, 300 + t * 16 + i};
+                const auto id = store->park_bytes(entry, payload);
+                if (id.has_value()) {
+                    if (store->restore_bytes(*id, out)) {
+                        for (std::byte b : out) {
+                            if (b != static_cast<std::byte>(t + 1)) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    if ((i & 3) == 0) store->remove(*id);
+                }
+                const std::array<int32_t, 3> query = {100 + t, 200 + i, 300 + t * 16 + i};
+                (void)store->find_prefix(query, 2);
+                const tier::Stats st = store->stats();
+                if (!st.disk.has_value() || st.disk->used_bytes > st.disk->budget_bytes) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("concurrency", [] {
+        test_kernel_attr_cache_stress();
+        test_grammar_engine_concurrent_stress();
+        test_serve_http_sse_concurrent_stress();
+        test_serve_backpressure_and_shutdown();
+        test_log_and_telemetry_stress();
+        test_resolve_seed_stress();
+        test_disk_tier_concurrent_stress();
+    });
+}

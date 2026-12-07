@@ -323,6 +323,13 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
 
 void ChatService::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
                            ApiProtocol protocol) {
+    text::StreamOptions stream_opts;
+    stream_opts.stop = std::move(request.stop);
+    stream_opts.accumulate = !request.stream;
+    stream_opts.parallel_tool_calls = request.parallel_tool_calls;
+    stream_opts.tools = std::move(request.tools);
+    text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
+
     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
                                      request.sampling, std::move(request.images));
     if (!scheduler_.submit(job)) {
@@ -330,13 +337,6 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
         send_protocol_error(res, protocol, 503, "server busy: request queue is full");
         return;
     }
-
-    text::StreamOptions stream_opts;
-    stream_opts.stop = std::move(request.stop);
-    stream_opts.accumulate = !request.stream;
-    stream_opts.parallel_tool_calls = request.parallel_tool_calls;
-    stream_opts.tools = std::move(request.tools);
-    text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream,
                                         request.include_usage, protocol);
 

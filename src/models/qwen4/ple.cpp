@@ -481,27 +481,29 @@ void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* 
     std::exception_ptr err_ptr;
     std::vector<std::thread> workers;
     workers.reserve(threads - 1);
-    for (std::size_t t = 1; t < threads; ++t) {
-        const std::size_t b = t * chunk;
-        const std::size_t e = std::min(n, b + chunk);
-        if (b < e) {
-            workers.emplace_back([&, b, e] {
-                try {
-                    gather_range(b, e);
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!err_ptr) err_ptr = std::current_exception();
-                }
-            });
-        }
-    }
     try {
+        for (std::size_t t = 1; t < threads; ++t) {
+            const std::size_t b = t * chunk;
+            const std::size_t e = std::min(n, b + chunk);
+            if (b < e) {
+                workers.emplace_back([&, b, e] {
+                    try {
+                        gather_range(b, e);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!err_ptr) err_ptr = std::current_exception();
+                    }
+                });
+            }
+        }
         gather_range(0, std::min(n, chunk));
     } catch (...) {
         std::lock_guard<std::mutex> lk(err_mu);
         if (!err_ptr) err_ptr = std::current_exception();
     }
-    for (auto& w : workers) w.join();
+    for (auto& w : workers) {
+        if (w.joinable()) w.join();
+    }
     if (err_ptr) std::rethrow_exception(err_ptr);
 }
 
