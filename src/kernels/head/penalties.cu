@@ -104,7 +104,7 @@ update_token_counts_kernel(uint32_t* __restrict__ counts, const int32_t* __restr
     }
 }
 
-}  // namespace
+}
 
 void apply_penalties(float* logits, const uint32_t* counts, const int32_t* draft_tokens, int rows,
                      int vocab, int64_t logits_stride_elems, const PenaltyParams& params,
@@ -151,4 +151,4 @@ void update_token_counts(uint32_t* counts, const int32_t* tokens, int count_toke
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace seppia::kernels::head
+}

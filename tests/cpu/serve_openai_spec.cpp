@@ -86,8 +86,30 @@ std::vector<NamedSseEvent> parse_named_sse(const std::string& body) {
 }
 
 bool bitmask_allows(const std::vector<uint32_t>& words, int32_t token_id) {
-    return token_id >= 0 && ((words[static_cast<std::size_t>(token_id >> 5)] >> (token_id & 31)) & 1u) != 0u;
+    if (token_id < 0) return false;
+    const std::size_t word_idx = static_cast<std::size_t>(token_id >> 5);
+    return word_idx < words.size() && ((words[word_idx] >> (token_id & 31)) & 1u) != 0u;
 }
+
+struct TestServer {
+    FakeEngine engine;
+    serve::Server server;
+    httplib::Client cli;
+
+    TestServer(FakeConfig cfg, const text::ChatFormat& fmt, serve::ServerOptions opts = {})
+        : engine(std::move(cfg)), server(engine, fmt, std::move(opts)), cli("127.0.0.1", bind_port()) {
+        server.start();
+        cli.set_read_timeout(5, 0);
+    }
+
+    ~TestServer() { server.stop(); }
+
+  private:
+    int bind_port() {
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        return server.port();
+    }
+};
 
 void test_resolve_seed() {
     SEPPIA_TEST_EQ(models::resolve_seed(42ULL), uint64_t{42});
@@ -109,12 +131,9 @@ void test_sampling_params_and_validation() {
     cfg.responder = [&](const Prompt&) {
         return fmt.tokenizer().encode("thought here</think>hello world<|im_end|>", true);
     };
-    FakeEngine engine(std::move(cfg));
-    serve::Server server(engine, fmt, serve::ServerOptions{});
-    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-    server.start();
-    httplib::Client cli("127.0.0.1", server.port());
-    cli.set_read_timeout(5, 0);
+    TestServer ts(std::move(cfg), fmt);
+    auto& engine = ts.engine;
+    auto& cli = ts.cli;
 
     const Json req = {
         {"model", "qwen4-spec"},
@@ -234,8 +253,14 @@ void test_sampling_params_and_validation() {
     expect_400({{"repeat_penalty", 1.1}, {"repetition_penalty", 1.2}}, "repeat_penalty");
     expect_400({{"repeat_last_n", -2}}, "repeat_last_n");
     expect_400({{"logit_bias", Json::array()}}, "logit_bias");
+    expect_400({{"logit_bias", {{"", 1.0}}}}, "logit_bias");
     expect_400({{"logit_bias", {{"abc", 1.0}}}}, "logit_bias");
     expect_400({{"logit_bias", {{"-1", 1.0}}}}, "logit_bias");
+    expect_400({{"logit_bias", {{"07", 1.0}}}}, "logit_bias");
+    expect_400({{"logit_bias", {{" 5", 1.0}}}}, "logit_bias");
+    expect_400({{"logit_bias", {{"5 ", 1.0}}}}, "logit_bias");
+    expect_400({{"logit_bias", {{"5x", 1.0}}}}, "logit_bias");
+    expect_400({{"logit_bias", {{"99999999999999999999999999999", 1.0}}}}, "logit_bias");
     expect_400({{"logit_bias", {{std::to_string(vocab), 1.0}}}}, "logit_bias");
     expect_400({{"logit_bias", {{"0", true}}}}, "logit_bias");
     expect_400({{"logit_bias", {{"0", 101.0}}}}, "logit_bias");
@@ -251,8 +276,38 @@ void test_sampling_params_and_validation() {
     expect_400({{"store", true}}, "store");
     expect_400({{"stream", false}, {"stream_options", {{"include_usage", true}}}}, "stream_options");
     expect_400({{"parallel_tool_calls", "no"}}, "parallel_tool_calls");
+    expect_400({{"seed", 1.5}}, "seed");
+    expect_400({{"seed", true}}, "seed");
+    expect_400({{"seed", "42"}}, "seed");
+    expect_400({{"max_tokens", 0}}, "max_tokens");
+    expect_400({{"max_tokens", -1}}, "max_tokens");
+    expect_400({{"max_tokens", 1.5}}, "max_tokens");
+    expect_400({{"max_tokens", true}}, "max_tokens");
+    expect_400({{"max_completion_tokens", 0}}, "max_completion_tokens");
+    expect_400({{"max_completion_tokens", -1}}, "max_completion_tokens");
+    expect_400({{"max_completion_tokens", 1.5}}, "max_completion_tokens");
+    expect_400({{"max_completion_tokens", true}}, "max_completion_tokens");
+    expect_400({{"stop", 123}}, "stop");
+    expect_400({{"stop", Json::array({123})}}, "stop");
 
-    server.stop();
+    {
+        Json r = {{"model", "qwen4-spec"},
+                  {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                  {"enable_thinking", false},
+                  {"thinking_budget_tokens", 4}};
+        const auto res2 = cli.Post("/v1/chat/completions", r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res2 != nullptr && res2->status == 200);
+        SEPPIA_TEST_CHECK(engine.calls().back().sampling.constraint == nullptr);
+    }
+    {
+        Json r = {{"model", "qwen4-spec"},
+                  {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                  {"max_completion_tokens", 8},
+                  {"thinking_budget_tokens", 8}};
+        const auto res2 = cli.Post("/v1/chat/completions", r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res2 != nullptr && res2->status == 200);
+        SEPPIA_TEST_CHECK(engine.calls().back().sampling.constraint == nullptr);
+    }
 }
 
 void test_tool_choice_and_parallel_tool_calls() {
@@ -271,12 +326,9 @@ void test_tool_choice_and_parallel_tool_calls() {
             "<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>",
             true);
     };
-    FakeEngine qengine(std::move(qcfg));
-    serve::Server qserver(qengine, qfmt, serve::ServerOptions{});
-    SEPPIA_TEST_CHECK(qserver.bind("127.0.0.1", 0));
-    qserver.start();
-    httplib::Client cli("127.0.0.1", qserver.port());
-    cli.set_read_timeout(5, 0);
+    TestServer qts(std::move(qcfg), qfmt);
+    auto& qengine = qts.engine;
+    auto& cli = qts.cli;
 
     const Json base = {
         {"model", "qwen4-tc"},
@@ -351,9 +403,48 @@ void test_tool_choice_and_parallel_tool_calls() {
         SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
         const Json body = Json::parse(res->body);
         SEPPIA_TEST_EQ(body.at("choices")[0].at("finish_reason").get<std::string>(), "tool_calls");
+        SEPPIA_TEST_CHECK(body.at("choices")[0].at("message").at("content").is_null());
         SEPPIA_TEST_EQ(body.at("choices")[0].at("message").at("tool_calls").size(), std::size_t{1});
         SEPPIA_TEST_EQ(body.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("name").get<std::string>(),
                        "read");
+
+        r["stream"] = true;
+        const auto sres = cli.Post("/v1/chat/completions", r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(sres != nullptr && sres->status == 200);
+        bool saw_done = false;
+        const auto chunks = parse_openai_sse_chunks(sres->body, saw_done);
+        SEPPIA_TEST_CHECK(saw_done && !chunks.empty());
+        SEPPIA_TEST_EQ(chunks.back().at("choices")[0].at("finish_reason").get<std::string>(), "tool_calls");
+        int max_tool_idx = -1;
+        for (const Json& ch : chunks) {
+            const Json& delta = ch.at("choices")[0].at("delta");
+            if (delta.contains("tool_calls")) {
+                for (const Json& tc : delta.at("tool_calls")) {
+                    max_tool_idx = std::max(max_tool_idx, tc.at("index").get<int>());
+                }
+            }
+        }
+        SEPPIA_TEST_EQ(max_tool_idx, 0);
+    }
+    {
+        Json bad = base;
+        bad["tool_choice"] = "required";
+        bad["response_format"] = {{"type", "json_object"}};
+        const auto res = cli.Post("/v1/chat/completions", bad.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+    }
+    {
+        Json r_none = base;
+        r_none["tool_choice"] = "none";
+        const auto res_none = cli.Post("/v1/chat/completions", r_none.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res_none != nullptr && res_none->status == 200);
+        const auto call_none = qengine.calls().back();
+        SEPPIA_TEST_CHECK(call_none.sampling.constraint == nullptr);
+
+        Json r_no_tools = {{"model", "qwen4-tc"}, {"messages", base.at("messages")}};
+        const auto res_plain = cli.Post("/v1/chat/completions", r_no_tools.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res_plain != nullptr && res_plain->status == 200);
+        SEPPIA_TEST_CHECK(call_none.prompt_ids == qengine.calls().back().prompt_ids);
     }
 
     {
@@ -375,23 +466,16 @@ void test_tool_choice_and_parallel_tool_calls() {
         const auto res = cli.Post("/v1/chat/completions", bad.dump(), "application/json");
         SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
     }
-    qserver.stop();
-
     {
         FakeConfig off_cfg;
         off_cfg.model_id = "qwen4-off";
-        FakeEngine off_engine(std::move(off_cfg));
         serve::ServerOptions opts;
         opts.structured_outputs = false;
-        serve::Server off_server(off_engine, qfmt, opts);
-        SEPPIA_TEST_CHECK(off_server.bind("127.0.0.1", 0));
-        off_server.start();
-        httplib::Client ocli("127.0.0.1", off_server.port());
+        TestServer ots(std::move(off_cfg), qfmt, opts);
         Json r = base;
         r["tool_choice"] = "required";
-        const auto res = ocli.Post("/v1/chat/completions", r.dump(), "application/json");
+        const auto res = ots.cli.Post("/v1/chat/completions", r.dump(), "application/json");
         SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
-        off_server.stop();
     }
 
     {
@@ -411,11 +495,9 @@ void test_tool_choice_and_parallel_tool_calls() {
                 .append(models::inkling2::k_end_sampling);
             return ifmt.tokenizer().encode(s, true);
         };
-        FakeEngine iengine(std::move(icfg));
-        serve::Server iserver(iengine, ifmt, serve::ServerOptions{});
-        SEPPIA_TEST_CHECK(iserver.bind("127.0.0.1", 0));
-        iserver.start();
-        httplib::Client icli("127.0.0.1", iserver.port());
+        TestServer its(std::move(icfg), ifmt);
+        auto& iengine = its.engine;
+        auto& icli = its.cli;
         Json r = base;
         r["model"] = "inkling-tc";
         r["enable_thinking"] = false;
@@ -436,7 +518,6 @@ void test_tool_choice_and_parallel_tool_calls() {
                 std::string(models::inkling2::k_end_sampling),
             true);
         for (int32_t id : seq) SEPPIA_TEST_CHECK(c->try_accept(id));
-        iserver.stop();
     }
 }
 
@@ -448,12 +529,9 @@ void test_responses_and_anthropic_extensions() {
     cfg.responder = [&](const Prompt&) {
         return fmt.tokenizer().encode("think tokens here</think>{\"ok\":true}<|im_end|>", true);
     };
-    FakeEngine engine(std::move(cfg));
-    serve::Server server(engine, fmt, serve::ServerOptions{});
-    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-    server.start();
-    httplib::Client cli("127.0.0.1", server.port());
-    cli.set_read_timeout(5, 0);
+    TestServer ts(std::move(cfg), fmt);
+    auto& engine = ts.engine;
+    auto& cli = ts.cli;
 
     {
         const Json req = {
@@ -557,10 +635,16 @@ void test_responses_and_anthropic_extensions() {
         }
         SEPPIA_TEST_CHECK(saw_cache);
 
-        Json bad_bt = req;
-        bad_bt["thinking"] = {{"type", "enabled"}, {"budget_tokens", 0}};
-        const auto bres = cli.Post("/v1/messages", bad_bt.dump(), "application/json");
-        SEPPIA_TEST_CHECK(bres != nullptr && bres->status == 400);
+        for (const Json& bad_val : {Json(0), Json(-5), Json(1.5), Json("10")}) {
+            Json bad_bt = req;
+            bad_bt["thinking"] = {{"type", "enabled"}, {"budget_tokens", bad_val}};
+            const auto bres = cli.Post("/v1/messages", bad_bt.dump(), "application/json");
+            SEPPIA_TEST_CHECK(bres != nullptr && bres->status == 400);
+        }
+        Json huge_bt = req;
+        huge_bt["thinking"] = {{"type", "enabled"}, {"budget_tokens", 1e30}};
+        const auto hres = cli.Post("/v1/messages", huge_bt.dump(), "application/json");
+        SEPPIA_TEST_CHECK(hres != nullptr && hres->status == 200);
     }
 
     {
@@ -572,11 +656,8 @@ void test_responses_and_anthropic_extensions() {
                 "<tool_call>\n<function=f2>\n</function>\n</tool_call><|im_end|>",
                 true);
         };
-        FakeEngine tengine(std::move(tcfg));
-        serve::Server tserver(tengine, fmt, serve::ServerOptions{});
-        SEPPIA_TEST_CHECK(tserver.bind("127.0.0.1", 0));
-        tserver.start();
-        httplib::Client tcli("127.0.0.1", tserver.port());
+        TestServer tts(std::move(tcfg), fmt);
+        auto& tcli = tts.cli;
         const Json req = {
             {"model", "qwen4-anth-tc"},
             {"max_tokens", 64},
@@ -594,53 +675,251 @@ void test_responses_and_anthropic_extensions() {
         }
         SEPPIA_TEST_EQ(tool_use_count, 1);
         SEPPIA_TEST_EQ(body.at("stop_reason").get<std::string>(), "tool_use");
-        tserver.stop();
     }
 
-    server.stop();
 }
 
 void test_cors_preflight_with_api_key() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    FakeConfig cfg;
-    cfg.model_id = "cors-test";
-    FakeEngine engine(std::move(cfg));
-    serve::ServerOptions opts;
-    opts.api_key = "secret-key";
-    opts.cors_origin = "*";
-    serve::Server server(engine, fmt, opts);
-    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
-    server.start();
+    {
+        FakeConfig cfg;
+        cfg.model_id = "cors-test";
+        serve::ServerOptions opts;
+        opts.api_key = "secret-key";
+        opts.cors_origin = "*";
+        TestServer ts(std::move(cfg), fmt, opts);
 
-    httplib::Client cli("127.0.0.1", server.port());
-    cli.set_read_timeout(5, 0);
+        const auto pre = ts.cli.Options("/v1/chat/completions");
+        SEPPIA_TEST_CHECK(pre != nullptr);
+        SEPPIA_TEST_EQ(pre->status, 204);
+        SEPPIA_TEST_EQ(pre->get_header_value("Access-Control-Allow-Origin"), std::string("*"));
+        SEPPIA_TEST_CHECK(pre->get_header_value("Access-Control-Allow-Methods").find("OPTIONS") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(pre->get_header_value("Access-Control-Allow-Headers").find("Authorization") !=
+                          std::string::npos);
 
-    const auto pre = cli.Options("/v1/chat/completions");
-    SEPPIA_TEST_CHECK(pre != nullptr);
-    SEPPIA_TEST_EQ(pre->status, 204);
-    SEPPIA_TEST_EQ(pre->get_header_value("Access-Control-Allow-Origin"), std::string("*"));
-    SEPPIA_TEST_CHECK(pre->get_header_value("Access-Control-Allow-Methods").find("OPTIONS") !=
-                      std::string::npos);
-    SEPPIA_TEST_CHECK(pre->get_header_value("Access-Control-Allow-Headers").find("Authorization") !=
-                      std::string::npos);
-
-    const auto get = cli.Get("/v1/models", httplib::Headers{{"Authorization", "Bearer secret-key"}});
-    SEPPIA_TEST_CHECK(get != nullptr && get->status == 200);
-    SEPPIA_TEST_EQ(get->get_header_value("Access-Control-Allow-Origin"), std::string("*"));
-    server.stop();
-
-    serve::ServerOptions off_opts;
-    off_opts.cors_origin = "";
-    serve::Server off_server(engine, fmt, off_opts);
-    SEPPIA_TEST_CHECK(off_server.bind("127.0.0.1", 0));
-    off_server.start();
-    httplib::Client ocli("127.0.0.1", off_server.port());
-    const auto off_pre = ocli.Options("/v1/chat/completions");
-    SEPPIA_TEST_CHECK(off_pre != nullptr && off_pre->status == 405);
-    off_server.stop();
+        const auto get =
+            ts.cli.Get("/v1/models", httplib::Headers{{"Authorization", "Bearer secret-key"}});
+        SEPPIA_TEST_CHECK(get != nullptr && get->status == 200);
+        SEPPIA_TEST_EQ(get->get_header_value("Access-Control-Allow-Origin"), std::string("*"));
+    }
+    {
+        FakeConfig cfg;
+        cfg.model_id = "cors-off";
+        serve::ServerOptions off_opts;
+        off_opts.cors_origin = "";
+        TestServer ots(std::move(cfg), fmt, off_opts);
+        const auto off_pre = ots.cli.Options("/v1/chat/completions");
+        SEPPIA_TEST_CHECK(off_pre != nullptr && off_pre->status == 405);
+    }
 }
 
-}  // namespace
+
+void check_openai_error_envelope(const Json& err, std::string_view expected_type, int expected_code) {
+    SEPPIA_TEST_CHECK(err.contains("error") && err.at("error").is_object());
+    const Json& e = err.at("error");
+    SEPPIA_TEST_CHECK(e.contains("message") && e.at("message").is_string() && !e.at("message").get_ref<const std::string&>().empty());
+    SEPPIA_TEST_EQ(e.at("type").get<std::string>(), std::string(expected_type));
+    SEPPIA_TEST_CHECK(e.contains("param"));
+    SEPPIA_TEST_EQ(e.at("code").get<int>(), expected_code);
+}
+
+void test_stop_length_errors_and_response_format() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-contract";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("</think>alpha beta END gamma delta epsilon<|im_end|>", true);
+    };
+    serve::ServerOptions opts;
+    opts.api_key = "k-secret";
+    TestServer ts(std::move(cfg), fmt, opts);
+    const httplib::Headers auth{{"Authorization", "Bearer k-secret"}};
+
+    for (const Json& stop_val : {Json("END"), Json::array({"ZZZ", "END"})}) {
+        const Json req = {
+            {"model", "qwen4-contract"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "go"}}})},
+            {"stop", stop_val},
+        };
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        const Json body = Json::parse(res->body);
+        SEPPIA_TEST_EQ(body.at("choices")[0].at("finish_reason").get<std::string>(), "stop");
+        SEPPIA_TEST_EQ(body.at("choices")[0].at("message").at("content").get<std::string>(), "alpha beta");
+
+        Json sreq = req;
+        sreq["stream"] = true;
+        const auto sres = ts.cli.Post("/v1/chat/completions", auth, sreq.dump(), "application/json");
+        SEPPIA_TEST_CHECK(sres != nullptr && sres->status == 200);
+        bool saw_done = false;
+        const auto chunks = parse_openai_sse_chunks(sres->body, saw_done);
+        SEPPIA_TEST_CHECK(saw_done && !chunks.empty());
+        std::string streamed;
+        for (const Json& ch : chunks) {
+            const Json& delta = ch.at("choices")[0].at("delta");
+            if (delta.contains("content") && delta.at("content").is_string()) {
+                streamed += delta.at("content").get<std::string>();
+            }
+        }
+        SEPPIA_TEST_EQ(streamed, "alpha beta");
+        SEPPIA_TEST_EQ(chunks.back().at("choices")[0].at("finish_reason").get<std::string>(), "stop");
+    }
+
+    for (const char* cap_key : {"max_completion_tokens", "max_tokens"}) {
+        const Json req = {
+            {"model", "qwen4-contract"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "go"}}})},
+            {cap_key, 2},
+        };
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        SEPPIA_TEST_EQ(Json::parse(res->body).at("choices")[0].at("finish_reason").get<std::string>(),
+                       "length");
+
+        Json sreq = req;
+        sreq["stream"] = true;
+        const auto sres = ts.cli.Post("/v1/chat/completions", auth, sreq.dump(), "application/json");
+        SEPPIA_TEST_CHECK(sres != nullptr && sres->status == 200);
+        bool saw_done = false;
+        const auto chunks = parse_openai_sse_chunks(sres->body, saw_done);
+        SEPPIA_TEST_CHECK(saw_done && !chunks.empty());
+        SEPPIA_TEST_EQ(chunks.back().at("choices")[0].at("finish_reason").get<std::string>(), "length");
+    }
+
+    for (const Json& bad : {
+             Json{{"model", "qwen4-contract"}, {"messages", Json::array()}},
+             Json{{"model", "qwen4-contract"}},
+             Json{{"model", "qwen4-contract"}, {"messages", "not-an-array"}},
+         }) {
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, bad.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+        check_openai_error_envelope(Json::parse(res->body), "invalid_request_error", 400);
+    }
+    {
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, "{not json", "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+        check_openai_error_envelope(Json::parse(res->body), "invalid_request_error", 400);
+    }
+    {
+        const auto g404 = ts.cli.Get("/v1/does-not-exist", auth);
+        SEPPIA_TEST_CHECK(g404 != nullptr && g404->status == 404);
+        check_openai_error_envelope(Json::parse(g404->body), "not_found_error", 404);
+
+        const auto p404 = ts.cli.Post("/v1/does-not-exist", auth, "{}", "application/json");
+        SEPPIA_TEST_CHECK(p404 != nullptr && p404->status == 404);
+        check_openai_error_envelope(Json::parse(p404->body), "not_found_error", 404);
+    }
+    {
+        const auto g401 = ts.cli.Get("/v1/models");
+        SEPPIA_TEST_CHECK(g401 != nullptr && g401->status == 401);
+        check_openai_error_envelope(Json::parse(g401->body), "authentication_error", 401);
+
+        const auto p401 = ts.cli.Post("/v1/chat/completions",
+                                      httplib::Headers{{"Authorization", "Bearer wrong"}},
+                                      "{}", "application/json");
+        SEPPIA_TEST_CHECK(p401 != nullptr && p401->status == 401);
+        check_openai_error_envelope(Json::parse(p401->body), "authentication_error", 401);
+    }
+
+    const Json base_rf = {
+        {"model", "qwen4-contract"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "json"}}})},
+    };
+    {
+        Json r = base_rf;
+        r["response_format"] = {{"type", "text"}};
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+    }
+    {
+        Json r = base_rf;
+        r["response_format"] = {{"type", "json_object"}};
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        const auto c = ts.engine.calls().back().sampling.constraint;
+        SEPPIA_TEST_CHECK(c != nullptr);
+        const int32_t think_close = *fmt.tokenizer().token_id("</think>");
+        SEPPIA_TEST_CHECK(c->try_accept(think_close));
+        const int mark = c->checkpoint();
+        for (int32_t id : fmt.tokenizer().encode(R"({"k":1}<|im_end|>)", true)) {
+            SEPPIA_TEST_CHECK(c->try_accept(id));
+        }
+        c->rollback_to(mark);
+        const auto bad_toks = fmt.tokenizer().encode("plain text", false);
+        SEPPIA_TEST_CHECK(!bad_toks.empty() && !c->try_accept(bad_toks[0]));
+    }
+    {
+        Json r = base_rf;
+        r["response_format"] = {
+            {"type", "json_schema"},
+            {"json_schema",
+             {{"name", "ans"},
+              {"strict", true},
+              {"schema",
+               {{"type", "object"},
+                {"properties", {{"ok", {{"type", "boolean"}}}}},
+                {"required", Json::array({"ok"})},
+                {"additionalProperties", false}}}}},
+        };
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        const auto c = ts.engine.calls().back().sampling.constraint;
+        SEPPIA_TEST_CHECK(c != nullptr);
+        const int32_t think_close = *fmt.tokenizer().token_id("</think>");
+        SEPPIA_TEST_CHECK(c->try_accept(think_close));
+        const int mark = c->checkpoint();
+        for (int32_t id : fmt.tokenizer().encode(R"({"ok":true}<|im_end|>)", true)) {
+            SEPPIA_TEST_CHECK(c->try_accept(id));
+        }
+        c->rollback_to(mark);
+        bool all_ok = true;
+        for (int32_t id : fmt.tokenizer().encode(R"({"ok":123}<|im_end|>)", true)) {
+            if (!c->try_accept(id)) {
+                all_ok = false;
+                break;
+            }
+        }
+        SEPPIA_TEST_CHECK(!all_ok);
+    }
+    for (const Json& bad_rf : {
+             Json("json_object"),
+             Json{{"type", "xml"}},
+             Json{{"type", "json_schema"}, {"json_schema", {{"name", "missing_schema"}}}},
+         }) {
+        Json r = base_rf;
+        r["response_format"] = bad_rf;
+        const auto res = ts.cli.Post("/v1/chat/completions", auth, r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+        const Json err = Json::parse(res->body);
+        check_openai_error_envelope(err, "invalid_request_error", 400);
+        SEPPIA_TEST_EQ(err.at("error").at("param").get<std::string>(), "response_format");
+    }
+    {
+        FakeConfig off_cfg;
+        off_cfg.model_id = "qwen4-so-off";
+        serve::ServerOptions off_opts;
+        off_opts.structured_outputs = false;
+        TestServer ots(std::move(off_cfg), fmt, off_opts);
+        for (const Json& rf : {
+                 Json{{"type", "json_object"}},
+                 Json{{"type", "json_schema"},
+                      {"json_schema", {{"name", "x"}, {"schema", {{"type", "object"}}}}}},
+             }) {
+            Json r = base_rf;
+            r["model"] = "qwen4-so-off";
+            r["response_format"] = rf;
+            const auto res = ots.cli.Post("/v1/chat/completions", r.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+            const Json err = Json::parse(res->body);
+            check_openai_error_envelope(err, "invalid_request_error", 400);
+            SEPPIA_TEST_EQ(err.at("error").at("param").get<std::string>(), "response_format");
+        }
+    }
+}
+}
 
 int main() {
     return seppia::test::run("serve_openai_spec", [] {
@@ -649,5 +928,6 @@ int main() {
         test_tool_choice_and_parallel_tool_calls();
         test_responses_and_anthropic_extensions();
         test_cors_preflight_with_api_key();
+        test_stop_length_errors_and_response_format();
     });
 }

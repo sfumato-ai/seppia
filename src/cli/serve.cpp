@@ -74,36 +74,23 @@ Sampling generation_defaults(const std::filesystem::path& model_path) {
     if (!in) return s;
     try {
         const auto cfg = nlohmann::json::parse(in);
-        if (const auto it = cfg.find("temperature"); it != cfg.end() && it->is_number()) {
-            s.temperature = it->get<float>();
-        }
-        if (const auto it = cfg.find("top_p"); it != cfg.end() && it->is_number()) {
-            s.top_p = it->get<float>();
-        }
+        auto read_f = [&](const char* key, float lo, float hi, float& dst, bool open_lo = false) {
+            const auto it = cfg.find(key);
+            if (it == cfg.end() || !it->is_number()) return;
+            const float v = it->get<float>();
+            if ((open_lo ? v > lo : v >= lo) && v <= hi) dst = v;
+        };
+        read_f("temperature", 0.0f, 2.0f, s.temperature);
+        read_f("top_p", 0.0f, 1.0f, s.top_p, true);
         if (const auto it = cfg.find("top_k"); it != cfg.end() && it->is_number_integer()) {
             const int k = it->get<int>();
             if (k > 0) s.top_k = k;
         }
-        if (const auto it = cfg.find("min_p"); it != cfg.end() && it->is_number()) {
-            const float v = it->get<float>();
-            if (v >= 0.0f && v <= 1.0f) s.min_p = v;
-        }
-        if (const auto it = cfg.find("presence_penalty"); it != cfg.end() && it->is_number()) {
-            const float v = it->get<float>();
-            if (v >= -2.0f && v <= 2.0f) s.presence_penalty = v;
-        }
-        if (const auto it = cfg.find("frequency_penalty"); it != cfg.end() && it->is_number()) {
-            const float v = it->get<float>();
-            if (v >= -2.0f && v <= 2.0f) s.frequency_penalty = v;
-        }
-        if (const auto it = cfg.find("repetition_penalty"); it != cfg.end() && it->is_number()) {
-            const float v = it->get<float>();
-            if (v > 0.0f) s.repeat_penalty = v;
-        }
-        if (const auto it = cfg.find("repeat_penalty"); it != cfg.end() && it->is_number()) {
-            const float v = it->get<float>();
-            if (v > 0.0f) s.repeat_penalty = v;
-        }
+        read_f("min_p", 0.0f, 1.0f, s.min_p);
+        read_f("presence_penalty", -2.0f, 2.0f, s.presence_penalty);
+        read_f("frequency_penalty", -2.0f, 2.0f, s.frequency_penalty);
+        read_f("repetition_penalty", 0.0f, 1e9f, s.repeat_penalty, true);
+        read_f("repeat_penalty", 0.0f, 1e9f, s.repeat_penalty, true);
     } catch (const nlohmann::json::exception&) {
     }
     return s;
@@ -197,19 +184,19 @@ int serve(int argc, char** argv) {
         std::cerr << "seppia serve: error: --top-k must be >= 0 (0 = off)\n";
         return 2;
     }
-    if (ap.given("--min-p") && (min_p < 0.0 || min_p > 1.0)) {
+    if (ap.given("--min-p") && !(min_p >= 0.0 && min_p <= 1.0)) {
         std::cerr << "seppia serve: error: --min-p must be in [0, 1]\n";
         return 2;
     }
-    if (ap.given("--presence-penalty") && (presence_penalty < -2.0 || presence_penalty > 2.0)) {
+    if (ap.given("--presence-penalty") && !(presence_penalty >= -2.0 && presence_penalty <= 2.0)) {
         std::cerr << "seppia serve: error: --presence-penalty must be in [-2, 2]\n";
         return 2;
     }
-    if (ap.given("--frequency-penalty") && (frequency_penalty < -2.0 || frequency_penalty > 2.0)) {
+    if (ap.given("--frequency-penalty") && !(frequency_penalty >= -2.0 && frequency_penalty <= 2.0)) {
         std::cerr << "seppia serve: error: --frequency-penalty must be in [-2, 2]\n";
         return 2;
     }
-    if (ap.given("--repeat-penalty") && repeat_penalty <= 0.0) {
+    if (ap.given("--repeat-penalty") && !(repeat_penalty > 0.0)) {
         std::cerr << "seppia serve: error: --repeat-penalty must be > 0\n";
         return 2;
     }

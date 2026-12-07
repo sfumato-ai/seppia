@@ -1,7 +1,6 @@
 #include "serve/protocol.h"
 
 #include <algorithm>
-#include <cmath>
 #include <string>
 #include <utility>
 
@@ -371,16 +370,7 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens) {
         } else if (*type == "enabled" || *type == "adaptive") {
             out["enable_thinking"] = true;
             if (const auto bt = th->find("budget_tokens"); bt != th->end() && !bt->is_null()) {
-                if (bt->is_boolean() || !bt->is_number() ||
-                    (bt->is_number_float() && std::trunc(bt->get<double>()) != bt->get<double>())) {
-                    throw BadRequest("'thinking.budget_tokens' must be an integer >= 1",
-                                     "thinking");
-                }
-                const int64_t val = bt->get<int64_t>();
-                if (val < 1) {
-                    throw BadRequest("'thinking.budget_tokens' must be >= 1", "thinking");
-                }
-                out["thinking_budget_tokens"] = val;
+                out["thinking_budget_tokens"] = *bt;
             }
         } else {
             throw BadRequest("unsupported 'thinking.type': " + *type, "thinking");

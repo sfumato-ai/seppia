@@ -4,12 +4,12 @@
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "kernels/head/head.h"
-
-#include <cuda_runtime.h>
 #include "models/common/model.h"
 #include "models/common/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -42,7 +42,6 @@ inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexc
 }
 
 inline constexpr int k_penalty_chunk_tokens = 1024;
-inline constexpr int k_max_logit_bias = 1024;
 inline constexpr std::size_t k_penalty_align_bytes = 256;
 
 struct PenaltyBuf {
@@ -113,6 +112,7 @@ class LogitModifier {
         repeat_last_n_ = sampling.repeat_last_n;
         ring_.clear();
         ring_head_ = 0;
+        tokens_host_pos_ = 0;
         num_biases_ = 0;
 
         if (!sampling.logit_bias.empty()) {
@@ -159,7 +159,7 @@ class LogitModifier {
                 kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev,
                                                    static_cast<int>(chunk), 1, buf_.vocab, stream);
                 off += chunk;
-                if (off < prompt_ids.size()) cuda::sync_download(stream);
+                cuda::sync_download(stream);
             }
         }
     }
@@ -196,7 +196,12 @@ class LogitModifier {
         if (!has_penalties_ || tokens.empty()) return;
         const int n = static_cast<int>(tokens.size());
         SEPPIA_CHECK(n * 2 <= k_penalty_chunk_tokens, "LogitModifier::commit: batch too large");
-        std::memcpy(buf_.tokens_host, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
+        if (tokens_host_pos_ + n * 2 > k_penalty_chunk_tokens) {
+            cuda::sync_download(stream);
+            tokens_host_pos_ = 0;
+        }
+        int32_t* dst = buf_.tokens_host + tokens_host_pos_;
+        std::memcpy(dst, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
         int evicted = 0;
         if (repeat_last_n_ > 0) {
             const auto cap = static_cast<std::size_t>(repeat_last_n_);
@@ -204,7 +209,7 @@ class LogitModifier {
                 if (ring_.size() < cap) {
                     ring_.push_back(tok);
                 } else {
-                    buf_.tokens_host[n + evicted] = ring_[ring_head_];
+                    dst[n + evicted] = ring_[ring_head_];
                     ++evicted;
                     ring_[ring_head_] = tok;
                     ring_head_ = (ring_head_ + 1) % cap;
@@ -212,7 +217,8 @@ class LogitModifier {
             }
         }
         const int total = n + evicted;
-        CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, buf_.tokens_host,
+        tokens_host_pos_ += total;
+        CUDA_CHECK(cudaMemcpyAsync(buf_.tokens_dev, dst,
                                    static_cast<std::size_t>(total) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));
         kernels::head::update_token_counts(buf_.counts_dev, buf_.tokens_dev, n, 1, buf_.vocab,
@@ -228,6 +234,7 @@ class LogitModifier {
     kernels::head::PenaltyParams params_{};
     bool has_penalties_ = false;
     int repeat_last_n_ = 0;
+    int tokens_host_pos_ = 0;
     int num_biases_ = 0;
     std::vector<int32_t> ring_;
     std::size_t ring_head_ = 0;

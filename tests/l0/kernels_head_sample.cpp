@@ -1,6 +1,7 @@
 #include "l0_common.h"
 
 #include "kernels/head/head.h"
+#include "models/common/spec_helpers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -973,6 +974,58 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     std::printf("%s spec m=4 vs sequential m=1 penalties+min_p+verify_accept equivalence\n",
                 equiv_ok ? "PASS" : "FAIL");
     ok &= equiv_ok;
+
+    constexpr int k_mod_v = 256;
+    DeviceArray<std::byte> d_pen(models::penalty_dev_bytes(k_mod_v));
+    std::vector<std::byte> h_pen(models::penalty_host_bytes());
+    models::PenaltyBuf pbuf{};
+    models::bind_penalty_dev(d_pen.get(), k_mod_v, pbuf);
+    models::bind_penalty_host(h_pen.data(), pbuf);
+
+    const std::vector<int32_t> prompt_ids = {10, 10, 20};
+    const std::vector<float> base_logits(k_mod_v, 2.0f);
+    DeviceArray<float> d_src(k_mod_v);
+    DeviceArray<float> d_dst(k_mod_v);
+    d_src.upload(base_logits);
+
+    auto run_modifier_case = [&](int repeat_last_n, std::initializer_list<int32_t> gen_toks) {
+        Sampling sp_cfg{};
+        sp_cfg.presence_penalty = 1.0f;
+        sp_cfg.frequency_penalty = 0.5f;
+        sp_cfg.repeat_penalty = 1.0f;
+        sp_cfg.repeat_last_n = repeat_last_n;
+        models::LogitModifier mod;
+        mod.begin(pbuf, sp_cfg, prompt_ids, ctx.stream.get());
+        for (int32_t tok : gen_toks) {
+            const int32_t one[1] = {tok};
+            mod.commit(one, ctx.stream.get());
+        }
+        (void)mod.apply(d_src.get(), d_dst.get(), nullptr, 1, k_mod_v, ctx.stream.get());
+        ctx.sync();
+        return d_dst.download();
+    };
+
+    bool rln_ok = true;
+    const std::vector<float> out_zero = run_modifier_case(0, {30, 30, 40});
+    rln_ok &= std::fabs(out_zero[10] - 2.0f) < 1e-5f;
+    rln_ok &= std::fabs(out_zero[20] - 2.0f) < 1e-5f;
+    rln_ok &= std::fabs(out_zero[30] - (2.0f - 1.0f - 0.5f * 2.0f)) < 1e-5f;
+    rln_ok &= std::fabs(out_zero[40] - (2.0f - 1.0f - 0.5f * 1.0f)) < 1e-5f;
+
+    const std::vector<float> out_win2 = run_modifier_case(2, {30, 40, 50});
+    rln_ok &= std::fabs(out_win2[10] - 2.0f) < 1e-5f;
+    rln_ok &= std::fabs(out_win2[30] - 2.0f) < 1e-5f;
+    rln_ok &= std::fabs(out_win2[40] - (2.0f - 1.0f - 0.5f * 1.0f)) < 1e-5f;
+    rln_ok &= std::fabs(out_win2[50] - (2.0f - 1.0f - 0.5f * 1.0f)) < 1e-5f;
+
+    const std::vector<float> out_all = run_modifier_case(-1, {10, 30});
+    rln_ok &= std::fabs(out_all[10] - (2.0f - 1.0f - 0.5f * 3.0f)) < 1e-5f;
+    rln_ok &= std::fabs(out_all[20] - (2.0f - 1.0f - 0.5f * 1.0f)) < 1e-5f;
+    rln_ok &= std::fabs(out_all[30] - (2.0f - 1.0f - 0.5f * 1.0f)) < 1e-5f;
+    rln_ok &= std::fabs(out_all[40] - 2.0f) < 1e-5f;
+
+    std::printf("%s LogitModifier repeat_last_n={0, 2, -1} semantics\n", rln_ok ? "PASS" : "FAIL");
+    ok &= rln_ok;
     return ok;
 }
 

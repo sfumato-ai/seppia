@@ -44,6 +44,8 @@ class TokenConstraint {
     virtual void rollback_to(int mark) = 0;
 };
 
+inline constexpr int k_max_logit_bias = 1024;
+
 struct Sampling {
     float temperature = 1.0f;
     float top_p = 1.0f;

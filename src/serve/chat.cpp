@@ -290,7 +290,8 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
                 parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
                 parsed.enable_thinking, parsed.prefill_ids);
         }
-        if (parsed.thinking_budget_tokens.has_value()) {
+        if (parsed.enable_thinking && parsed.thinking_budget_tokens.has_value() &&
+            *parsed.thinking_budget_tokens < parsed.max_new_tokens) {
             parsed.sampling.constraint = grammar_.wrap_thinking_budget(
                 *parsed.thinking_budget_tokens, parsed.prefill_ids, std::move(inner_constraint));
         } else {

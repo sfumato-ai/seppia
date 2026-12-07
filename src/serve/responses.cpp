@@ -457,22 +457,9 @@ Json responses_to_chat_body(const Json& body) {
     }
 
     if (const auto tc = body.find("tool_choice"); tc != body.end() && !tc->is_null()) {
-        if (tc->is_string()) {
-            out["tool_choice"] = *tc;
-        } else if (tc->is_object()) {
-            const std::string* type = str_at(*tc, "type");
-            if (type && *type == "function") {
-                if (const std::string* name = str_at(*tc, "name")) {
-                    out["tool_choice"] = make_named_tool_choice(*name);
-                } else {
-                    out["tool_choice"] = *tc;
-                }
-            } else {
-                out["tool_choice"] = *tc;
-            }
-        } else {
-            out["tool_choice"] = *tc;
-        }
+        const std::string* type = tc->is_object() ? str_at(*tc, "type") : nullptr;
+        const std::string* name = (type && *type == "function") ? str_at(*tc, "name") : nullptr;
+        out["tool_choice"] = name ? make_named_tool_choice(*name) : *tc;
     }
 
     if (const auto r = body.find("reasoning"); r != body.end() && r->is_object()) {

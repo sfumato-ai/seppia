@@ -628,7 +628,8 @@ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
             std::move(inner));
     }
 
-    if (spec.trigger_token.has_value() && contains_token(prefill_ids, *spec.trigger_token)) {
+    if (!spec.think_open_token.has_value() ||
+        (spec.trigger_token.has_value() && contains_token(prefill_ids, *spec.trigger_token))) {
         return inner;
     }
     return std::make_shared<ThinkingBudgetConstraint>(

@@ -309,8 +309,6 @@ text::ResponseFormat parse_response_format(const Json& body, bool structured_out
     return out;
 }
 
-constexpr std::size_t k_max_logit_bias_entries = 1024;
-
 void reject_unsupported_fields(const Json& body) {
     if (const Json* m = find_non_null(body, "model")) {
         if (!m->is_string()) throw BadRequest("'model' must be a string", "model");
@@ -319,11 +317,10 @@ void reject_unsupported_fields(const Json& body) {
         if (!lp->is_boolean()) throw BadRequest("'logprobs' must be a boolean", "logprobs");
         if (lp->get<bool>()) throw BadRequest("'logprobs' is not supported", "logprobs");
     }
-    if (find_non_null(body, "top_logprobs") != nullptr) {
-        throw BadRequest("'top_logprobs' is not supported", "top_logprobs");
-    }
-    if (find_non_null(body, "audio") != nullptr) {
-        throw BadRequest("'audio' output is not supported", "audio");
+    for (const char* k : {"top_logprobs", "audio", "prediction", "web_search_options"}) {
+        if (find_non_null(body, k) != nullptr) {
+            throw BadRequest(std::string("'") + k + "' is not supported", k);
+        }
     }
     if (const Json* mod = find_non_null(body, "modalities")) {
         if (!mod->is_array()) throw BadRequest("'modalities' must be an array", "modalities");
@@ -333,19 +330,12 @@ void reject_unsupported_fields(const Json& body) {
             }
         }
     }
-    if (find_non_null(body, "prediction") != nullptr) {
-        throw BadRequest("'prediction' is not supported", "prediction");
-    }
-    if (find_non_null(body, "web_search_options") != nullptr) {
-        throw BadRequest("'web_search_options' is not supported", "web_search_options");
-    }
-    if (find_non_null(body, "functions") != nullptr) {
-        throw BadRequest("deprecated 'functions' is not supported; use 'tools' and 'tool_choice'",
-                         "functions");
-    }
-    if (find_non_null(body, "function_call") != nullptr) {
-        throw BadRequest("deprecated 'function_call' is not supported; use 'tools' and 'tool_choice'",
-                         "function_call");
+    for (const char* k : {"functions", "function_call"}) {
+        if (find_non_null(body, k) != nullptr) {
+            throw BadRequest(std::string("deprecated '") + k +
+                                 "' is not supported; use 'tools' and 'tool_choice'",
+                             k);
+        }
     }
     if (const Json* store = find_non_null(body, "store")) {
         if (!store->is_boolean()) throw BadRequest("'store' must be a boolean", "store");
@@ -428,21 +418,24 @@ std::vector<std::pair<int32_t, float>> parse_logit_bias(const Json& body, int vo
     if (!lb->is_object()) {
         throw BadRequest("'logit_bias' must be an object mapping token IDs to biases", "logit_bias");
     }
-    if (lb->size() > k_max_logit_bias_entries) {
+    if (lb->size() > static_cast<std::size_t>(k_max_logit_bias)) {
         throw BadRequest("'logit_bias' exceeds maximum of " +
-                             std::to_string(k_max_logit_bias_entries) + " entries",
+                             std::to_string(k_max_logit_bias) + " entries",
                          "logit_bias");
     }
     out.reserve(lb->size());
     for (const auto& [key, val] : lb->items()) {
-        if (key.empty() || key[0] < '0' || key[0] > '9') {
+        if (key.empty() || key[0] < '0' || key[0] > '9' || (key.size() > 1 && key[0] == '0')) {
             throw BadRequest("invalid token id '" + key + "' in 'logit_bias'", "logit_bias");
         }
         int64_t token_id = -1;
         const char* first = key.data();
         const char* last = key.data() + key.size();
         const auto [ptr, ec] = std::from_chars(first, last, token_id, 10);
-        if (ec != std::errc{} || ptr != last || token_id < 0 || token_id >= vocab_size) {
+        if (ec == std::errc::invalid_argument || ptr != last) {
+            throw BadRequest("invalid token id '" + key + "' in 'logit_bias'", "logit_bias");
+        }
+        if (ec != std::errc{} || token_id < 0 || token_id >= vocab_size) {
             throw BadRequest("token id '" + key + "' in 'logit_bias' is out of range [0, " +
                                  std::to_string(vocab_size) + ")",
                              "logit_bias");
