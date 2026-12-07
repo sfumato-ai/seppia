@@ -17,13 +17,13 @@ namespace {
 
 template <int kH, int kI, int kExperts>
 void launch_down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-                      const weights::Expert& expert, const float* conv_w, float* conv_state,
+                      const Expert& expert, const float* conv_w, float* conv_state,
                       float* out_f32, float* conv_hist_f32, const Workspace& ws, bool use_split,
-                      bool evict_first, bool enable_pdl, Stream stream) {
+                      bool evict_first, bool enable_pdl, cudaStream_t stream) {
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const auto* sc = static_cast<const uint8_t*>(expert.w2_scale);
-    const bool is_nvfp4 = expert.w2_format == weights::ExpertFormat::nvfp4;
+    const bool is_nvfp4 = expert.w2_format == ExpertFormat::nvfp4;
     dispatch_bool(is_nvfp4, [&](auto nvfp4_c) {
         const float* wf = std::decay_t<decltype(nvfp4_c)>::value ? expert.w2_factor : nullptr;
         dispatch_evict(evict_first, [&](auto evict_c) {
@@ -54,9 +54,9 @@ void launch_down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const
 }  // namespace
 
 void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-               const weights::Expert& expert, const float* conv_w, float* conv_state,
+               const Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const Workspace& ws, bool use_split,
-               bool evict_first, bool enable_pdl, const Shape& shape, Stream stream) {
+               bool evict_first, bool enable_pdl, const Shape& shape, cudaStream_t stream) {
     dispatch_tile_spec(shape, "moe::down_120a: unsupported MoE shape", [&](auto dims) {
         using D = decltype(dims);
         launch_down_120a<D::k_h, D::k_i, D::k_experts>(act_bf16, m, idx, wts, expert, conv_w,

@@ -13,7 +13,7 @@
 
 namespace seppia::kernels {
 
-inline constexpr int k_max_cuda_devices = 16;
+inline constexpr int k_max_cuda_devices = 64;
 
 namespace detail {
 
@@ -66,10 +66,11 @@ inline void set_dynamic_smem_once(std::size_t smem_bytes, bool max_carveout = fa
 
 template <auto k_kernel>
 inline void set_smem_carveout_once(int carveout = cudaSharedmemCarveoutMaxShared) {
-    static std::atomic<uint32_t> done_mask{0};
+    static std::atomic<uint64_t> done_mask{0};
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
-    const uint32_t bit = (dev >= 0 && dev < k_max_cuda_devices) ? (1u << dev) : 0u;
+    const uint64_t bit =
+        (dev >= 0 && dev < k_max_cuda_devices) ? (uint64_t{1} << dev) : uint64_t{0};
     if (bit != 0u && (done_mask.load(std::memory_order_acquire) & bit) != 0u) return;
     CUDA_CHECK(
         cudaFuncSetAttribute(k_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));

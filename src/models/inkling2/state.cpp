@@ -9,6 +9,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
+#include "nn/moe.h"
 
 #include <cuda_runtime.h>
 
@@ -447,7 +448,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     const auto attn_wb = kernels::attn::workspace_bytes(facts, profile.precision.paths, max_m,
                                                         state.cap_ctx_tokens, state.kv_format);
     const auto dense_wb = kernels::dense::workspace_bytes(facts, profile.precision.paths, max_m);
-    const auto moe_wb = kernels::moe::workspace_bytes(facts, profile.precision.paths, max_m, 0);
+    const auto moe_wb = kernels::moe::workspace_bytes(nn::moe_policy(facts, profile.precision.paths), max_m, 0);
     const auto head_wb = kernels::head::workspace_bytes(max_m);
 
     sc->attn_counter_bytes = math::align_up(attn_wb.counter_bytes, k_align_bytes);

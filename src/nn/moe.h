@@ -6,6 +6,7 @@
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/model_config.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -15,6 +16,35 @@
 #include <type_traits>
 
 namespace seppia::nn {
+
+constexpr kernels::moe::LaunchPolicy moe_policy(const gpu::Facts& facts,
+                                                const gpu::Paths& paths = {}) noexcept {
+    return kernels::moe::LaunchPolicy{
+        .cc = facts.cc(),
+        .sms = facts.sms,
+        .smem_block_optin_bytes = facts.smem_block_optin_bytes,
+        .has_fp8 = facts.has_fp8,
+        .has_clusters = facts.has_clusters,
+        .pdl = paths.pdl == gpu::PdlMode::on && facts.has_pdl,
+        .l2_evict_first =
+            paths.l2_hints == gpu::L2HintMode::evict_first && facts.has_l2_evict_first,
+        .block_scaled_mma =
+            paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma,
+        .split_down_nvfp4 = paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k,
+        .split_down_mxfp8 = paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k,
+    };
+}
+
+constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
+                                        bool has_softcap = false) noexcept {
+    return kernels::moe::Shape{
+        .hidden = cfg.hidden,
+        .inter = cfg.inter_size,
+        .experts = cfg.experts,
+        .top_k = cfg.top_k,
+        .softcap_act = has_softcap,
+    };
+}
 
 struct MoE {
     weights::Expert experts{};

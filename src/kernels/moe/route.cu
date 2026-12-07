@@ -472,7 +472,7 @@ combine_generic_kernel(const uint16_t* __restrict__ down, const float* __restric
 }  // namespace
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, Stream stream, const Shape& shape, bool use_softmax) {
+          int32_t* counts, cudaStream_t stream, const Shape& shape, bool use_softmax) {
     SEPPIA_CHECK(tokens >= 0, "moe::topk: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(shape.experts > 0 && shape.experts <= common::k_max_generic_topk_experts &&
@@ -500,7 +500,7 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
     CUDA_CHECK(cudaGetLastError());
 }
 
-void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream) {
+void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream) {
     SEPPIA_CHECK(tokens >= 0, "moe::route: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(idx != nullptr && work.tiles_n != nullptr && work.tiles != nullptr &&
@@ -551,7 +551,7 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream)
 }
 
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
-             Stream stream, const Shape& shape) {
+             cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(tokens >= 0, "moe::combine: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(shape.hidden > 0 && shape.top_k > 0, "moe::combine: invalid shape");

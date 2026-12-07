@@ -1,7 +1,7 @@
 #pragma once
 
 #include "kernels/moe/moe.h"
-#include "seppia/types.h"
+#include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -54,16 +54,16 @@ static_assert(std::is_trivially_copyable_v<StagePlanes>);
 
 std::size_t bytes(int experts, int slots) noexcept;
 Table bind(void* base, int experts, int slots);
-void seed(const Table& t, Stream stream);
-void resize(Table& t, int live_slots, Stream stream);
-void remap(const Table& t, const int32_t* idx, int n, int32_t* out, Stream stream);
+void seed(const Table& t, cudaStream_t stream);
+void resize(Table& t, int live_slots, cudaStream_t stream);
+void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream);
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,
                  TileDesc* miss_tiles, int32_t* miss_n, int32_t* miss_experts, int32_t* miss_exp_n,
-                 Stream stream);
+                 cudaStream_t stream);
 void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  const int32_t* miss_experts, const int32_t* miss_exp_n, int start, int cap,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,
-                 const StagePlanes& stage, int sms, Stream stream);
-void fill(const Table& t, int sms, Stream stream);
+                 const StagePlanes& stage, int sms, cudaStream_t stream);
+void fill(const Table& t, int sms, cudaStream_t stream);
 
 }  // namespace seppia::kernels::moe::cache

@@ -2,6 +2,7 @@
 
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
+#include "nn/moe.h"
 #include "models/qwen4/qwen4_kernels.h"
 #include "seppia/gpu.h"
 #include "seppia/weights.h"
@@ -421,8 +422,8 @@ void test_moe_v2_and_hc_suite(const gpu::Facts& facts, cudaStream_t stream) {
             DeviceArray<uint8_t> d_ws(ws_b);
             dirty_fill(d_ws, stream);
             const float* d_slots = kmoe::exl3_up_down_slots(
-                d_x.get(), m, d_idx.get(), d_wts.get(), ex, d_ws.get(), ws_b, facts, paths, stream,
-                shape);
+                d_x.get(), m, d_idx.get(), d_wts.get(), ex, d_ws.get(), ws_b,
+                nn::moe_policy(facts, paths), stream, shape);
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             std::vector<float> h_slots(static_cast<std::size_t>(p_count) * hidden);

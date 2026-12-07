@@ -1202,7 +1202,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
-    const kernels::moe::Shape shape = kernels::moe::Shape::from(model_);
+    const kernels::moe::Shape shape = nn::moe_shape(model_);
     next_hc_q8_ready = false;
 
     auto tmp = c.scope();
@@ -1313,20 +1313,21 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const float* exl3_slots_f32 = nullptr;
+            const kernels::moe::LaunchPolicy mpol =
+                nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
             if (use_exl3_v2) {
                 exl3_slots_f32 = kernels::moe::exl3_up_down_slots(
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
-                    exl3_ws.bytes, cfg_.facts, cfg_.profile.precision.paths, c.stream, shape);
+                    exl3_ws.bytes, mpol, c.stream, shape);
             } else {
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, cfg_.facts,
-                                 cfg_.profile.precision.paths, c.stream, shape);
+                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
+                                 shape);
 
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
-                                   nullptr, moe_acc.data, nullptr, mws, cfg_.facts,
-                                   cfg_.profile.precision.paths, c.stream, shape);
+                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
             if (fork_shared) {
                 state_->fork_event.wait(state_->aux_stream.get());

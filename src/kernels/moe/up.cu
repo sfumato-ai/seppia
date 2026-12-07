@@ -11,7 +11,7 @@ namespace {
 
 using namespace detail;
 
-template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_split,
+template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split,
           bool k_loop, bool k_softcap>
 __global__ void __launch_bounds__((kH / 128) * 32, 1)
 moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
@@ -62,16 +62,16 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
 }
 
 template <int kH, int kI, int kExperts, int k_fmt, bool k_softcap>
-void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weights::Expert& expert,
-                       uint16_t* out, const gpu::Facts& facts, bool split, bool evict_first,
-                       bool enable_pdl, Stream stream) {
+void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const Expert& expert,
+                       uint16_t* out, const LaunchPolicy& policy, bool split, bool evict_first,
+                       bool enable_pdl, cudaStream_t stream) {
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
     const int gy =
         m == 1 ? k_topk
-               : std::min(m * k_topk, k_fmt == 0 ? (facts.sms >= 100 ? 48 : 24) : 16);
+               : std::min(m * k_topk, k_fmt == 0 ? (policy.sms >= 100 ? 48 : 24) : 16);
     const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_evict(evict_first, [&](auto evict_c) {
@@ -109,17 +109,17 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
 }
 
 
-template <weights::ExpertFormat k_fmt>
+template <ExpertFormat k_fmt>
 struct DecodedHalfRow {
     int32_t w[8];
     float d;
     float mn;
 };
 
-template <weights::ExpertFormat k_fmt>
+template <ExpertFormat k_fmt>
 __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* sw, int sb, int l8) {
     DecodedHalfRow<k_fmt> dec{};
-    if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
+    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
         const uint32_t* blk = sw + sb * 34;
         const uint32_t hx = blk[0];
         const uint32_t hy = blk[1];
@@ -138,10 +138,10 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
         dec.w[5] = iq4nl_decode4_nibbles((q01.y >> 4) & 0x0F0F0F0Fu);
         dec.w[6] = iq4nl_decode4_nibbles((q23.x >> 4) & 0x0F0F0F0Fu);
         dec.w[7] = iq4nl_decode4_nibbles((q23.y >> 4) & 0x0F0F0F0Fu);
-    } else if constexpr (k_fmt == weights::ExpertFormat::q4_k ||
-                         k_fmt == weights::ExpertFormat::q5_k) {
-        constexpr int k_blk_words = (k_fmt == weights::ExpertFormat::q5_k) ? 44 : 36;
-        constexpr int k_qs_off = (k_fmt == weights::ExpertFormat::q5_k) ? 12 : 4;
+    } else if constexpr (k_fmt == ExpertFormat::q4_k ||
+                         k_fmt == ExpertFormat::q5_k) {
+        constexpr int k_blk_words = (k_fmt == ExpertFormat::q5_k) ? 44 : 36;
+        constexpr int k_qs_off = (k_fmt == ExpertFormat::q5_k) ? 12 : 4;
         const uint32_t* blk = sw + sb * k_blk_words;
         const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
@@ -171,7 +171,7 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
         uint32_t w5 = (qb.y >> shn) & 0x0F0F0F0Fu;
         uint32_t w6 = (qb.z >> shn) & 0x0F0F0F0Fu;
         uint32_t w7 = (qb.w >> shn) & 0x0F0F0F0Fu;
-        if constexpr (k_fmt == weights::ExpertFormat::q5_k) {
+        if constexpr (k_fmt == ExpertFormat::q5_k) {
             const uint4 qh_a = *reinterpret_cast<const uint4*>(blk + 4);
             const uint4 qh_b = *reinterpret_cast<const uint4*>(blk + 8);
             w0 |= q5k_hi_bit(qh_a.x, l8);
@@ -217,10 +217,10 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
     return dec;
 }
 
-template <weights::ExpertFormat k_fmt>
+template <ExpertFormat k_fmt>
 __device__ __forceinline__ float dot_half_lane(const DecodedHalfRow<k_fmt>& dec, int4 xlo,
                                                int4 xhi, float xd, int16_t xsum) {
-    if constexpr (k_fmt == weights::ExpertFormat::q6_k) {
+    if constexpr (k_fmt == ExpertFormat::q6_k) {
         (void)xsum;
         int dp0 = __dp4a(dec.w[0], xlo.x, 0);
         dp0 = __dp4a(dec.w[1], xlo.y, dp0);
@@ -240,7 +240,7 @@ __device__ __forceinline__ float dot_half_lane(const DecodedHalfRow<k_fmt>& dec,
         dp = __dp4a(dec.w[5], xhi.y, dp);
         dp = __dp4a(dec.w[6], xhi.z, dp);
         dp = __dp4a(dec.w[7], xhi.w, dp);
-        if constexpr (k_fmt == weights::ExpertFormat::iq4_xs) {
+        if constexpr (k_fmt == ExpertFormat::iq4_xs) {
             (void)xsum;
             return (dec.d * xd) * static_cast<float>(dp);
         } else {
@@ -249,11 +249,11 @@ __device__ __forceinline__ float dot_half_lane(const DecodedHalfRow<k_fmt>& dec,
     }
 }
 
-template <weights::ExpertFormat k_fmt>
+template <ExpertFormat k_fmt>
 inline constexpr int k_up_cpasync_warps =
-    (k_fmt == weights::ExpertFormat::q5_k || k_fmt == weights::ExpertFormat::q6_k) ? 16 : 20;
+    (k_fmt == ExpertFormat::q5_k || k_fmt == ExpertFormat::q6_k) ? 16 : 20;
 
-template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_split, bool k_softcap,
+template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
           l2::Evict E>
 __global__ void __launch_bounds__(k_up_cpasync_warps<k_fmt> * 32, 2)
 moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
@@ -447,16 +447,16 @@ moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __
     pdl_trigger();
 }
 
-template <int kH, int kI, int kExperts, weights::ExpertFormat k_fmt, bool k_split, bool k_softcap,
+template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
           l2::Evict E>
 void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
-                                int m, const gpu::Facts& facts, bool enable_pdl, uint16_t* out_bf16,
-                                Stream stream) {
+                                int m, const LaunchPolicy& policy, bool enable_pdl, uint16_t* out_bf16,
+                                cudaStream_t stream) {
     constexpr auto k_fn =
         moe_up_q8_multi_cpasync_kernel<kH, kI, kExperts, k_fmt, k_split, k_softcap, E>;
     set_smem_carveout_once<k_fn>(100);
     constexpr int k_warps = k_up_cpasync_warps<k_fmt>;
-    const int sms = facts.sms > 0 ? facts.sms : 128;
+    const int sms = policy.sms > 0 ? policy.sms : 128;
     const int max_tasks = m * k_topk * kI;
     const int grid_x = std::min(sms * 2, (max_tasks + k_warps - 1) / k_warps);
     CUDA_CHECK(pdl_launch(k_fn, dim3(grid_x), dim3(k_warps * 32), 0, stream, enable_pdl, x_bf16,
@@ -464,50 +464,50 @@ void launch_up_q8_multi_cpasync(const uint16_t* x_bf16, const int32_t* idx, cons
 }
 
 template <int kH, int kI, int kExperts, bool k_softcap>
-void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
-             uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+             uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream) {
     using D = MoeDims<kH, kI, kExperts>;
     SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
                  "moe::up: null argument");
-    const weights::ExpertFormat fmt = expert.w13_format;
-    if (fmt == weights::ExpertFormat::nvfp4) {
+    const ExpertFormat fmt = expert.w13_format;
+    if (fmt == ExpertFormat::nvfp4) {
         SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
                      "moe::up: nvfp4 requires w13_scale and w13_factor");
-    } else if (fmt == weights::ExpertFormat::mxfp8) {
+    } else if (fmt == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
     }
     SEPPIA_CHECK(kH % expert_block_qk(fmt) == 0, "moe::up: hidden dim not divisible by block size");
 
-    const bool split = expert.gate_up == weights::GateUpLayout::split;
-    const bool enable_pdl = paths.pdl == gpu::PdlMode::on && facts.has_pdl;
-    const bool evict_first = paths.l2_hints == gpu::L2HintMode::evict_first && facts.has_l2_evict_first;
-    const int gy = facts.has_clusters ? m * k_topk : std::max(k_topk, m * k_topk / k_up_slot_div);
+    const bool split = expert.gate_up == GateUpLayout::split;
+    const bool enable_pdl = policy.pdl;
+    const bool evict_first = policy.l2_evict_first;
+    const int gy = policy.has_clusters ? m * k_topk : std::max(k_topk, m * k_topk / k_up_slot_div);
     const dim3 grid(2 * kI / k_tile, gy);
     const bool loop = gy < m * k_topk;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma &&
-        (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
+    if (policy.block_scaled_mma &&
+        (fmt == ExpertFormat::nvfp4 || fmt == ExpertFormat::mxfp8)) {
         detail::up_120a(x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first,
                         enable_pdl, Shape{kH, kI, kExperts, k_topk, k_softcap}, stream);
         return;
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (std::decay_t<decltype(fmt_tag)>::value == weights::ExpertFormat::nvfp4) {
+        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) {
             launch_up_compact<kH, kI, kExperts, 0, k_softcap>(
-                x_bf16, m, idx, expert, out_bf16, facts, split, evict_first, enable_pdl, stream);
+                x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream);
         } else if constexpr (std::decay_t<decltype(fmt_tag)>::value ==
-                             weights::ExpertFormat::mxfp8) {
+                             ExpertFormat::mxfp8) {
             launch_up_compact<kH, kI, kExperts, 1, k_softcap>(
-                x_bf16, m, idx, expert, out_bf16, facts, split, evict_first, enable_pdl, stream);
+                x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream);
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
                              is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_evict(evict_first, [&](auto evict_c) {
-                    constexpr weights::ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+                    constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
                     constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
                     constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
                     if (m == 1) {
@@ -517,7 +517,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                             out_bf16));
                     } else {
                         launch_up_q8_multi_cpasync<kH, kI, kExperts, k_f, k_sp, k_softcap, k_e>(
-                            x_bf16, idx, w, m, facts, enable_pdl, out_bf16, stream);
+                            x_bf16, idx, w, m, policy, enable_pdl, out_bf16, stream);
                     }
                 });
             });
@@ -598,7 +598,7 @@ __global__ void dequant_mxfp8_kernel(const __nv_fp8_e4m3* __restrict__ codes,
     }
 }
 
-template <weights::ExpertFormat k_fmt>
+template <ExpertFormat k_fmt>
 __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
                                        const void* __restrict__ scales,
                                        const float* __restrict__ factor,
@@ -626,23 +626,110 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
     }
 }
 
-}  // namespace
 
-void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
-        uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-        const Shape& shape) {
-    dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
-        using D = decltype(dims);
-        dispatch_bool(shape.softcap_act, [&](auto soft_c) {
-            up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
-                x_bf16, m, idx, expert, out_bf16, facts, paths, stream);
+template <ExpertFormat k_fmt, bool k_split, bool k_softcap>
+__global__ void __launch_bounds__(256, 1)
+moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
+                      const uint8_t* __restrict__ w, const void* __restrict__ ws,
+                      const float* __restrict__ wfactor, int hidden, int inter, int top_k,
+                      uint16_t* __restrict__ out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int col = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (col >= inter) return;
+
+    pdl_wait();
+    const int slot = static_cast<int>(blockIdx.y);
+    const int tok = slot / top_k;
+    const int e = pdl_load_dep_i32(idx + slot);
+    const std::size_t rb = expert_row_bytes(k_fmt, hidden);
+    const std::size_t ebase = static_cast<std::size_t>(e) * (2 * static_cast<std::size_t>(inter));
+    const std::size_t row_g = k_split ? (ebase + col) : (ebase + 2 * static_cast<std::size_t>(col));
+    const std::size_t row_u =
+        k_split ? (ebase + inter + col) : (ebase + 2 * static_cast<std::size_t>(col) + 1);
+    const uint16_t* x_row = x + static_cast<std::size_t>(tok) * hidden;
+    const int n_chunks = hidden >> 5;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int chunk = lane; chunk < n_chunks; chunk += 32) {
+        uint32_t xv[16];
+        uint32_t wv[16];
+        load_x_chunk<true>(x_row + chunk * 32, xv);
+        decode_row_chunk32<k_fmt>(w + row_g * rb, ws, wfactor, e, row_g, hidden, chunk, wv);
+        acc_g += dot_bf16x2_16(wv, xv);
+        decode_row_chunk32<k_fmt>(w + row_u * rb, ws, wfactor, e, row_u, hidden, chunk, wv);
+        acc_u += dot_bf16x2_16(wv, xv);
+    }
+    const float gate = warp_reduce_sum(acc_g);
+    const float up = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        out[static_cast<std::size_t>(slot) * inter + col] =
+            f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up));
+    }
+    pdl_trigger();
+}
+
+void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+                uint16_t* out_bf16, const LaunchPolicy& policy, const Shape& shape,
+                cudaStream_t stream) {
+    SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
+    SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
+                 "moe::up: invalid MoE shape");
+    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
+                     out_bf16 != nullptr,
+                 "moe::up: null argument");
+    const ExpertFormat fmt = expert.w13_format;
+    SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::up: exl3 requires exl3_up_down_slots");
+    if (fmt == ExpertFormat::nvfp4) {
+        SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
+                     "moe::up: nvfp4 requires w13_scale and w13_factor");
+    } else if (fmt == ExpertFormat::mxfp8) {
+        SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8 requires w13_scale");
+    }
+    SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.hidden % expert_block_qk(fmt)) == 0,
+                 "moe::up: hidden dim must be divisible by 32 and expert block size");
+
+    const auto* w = static_cast<const uint8_t*>(expert.w13);
+    const bool split = expert.gate_up == GateUpLayout::split;
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, 8)),
+                    static_cast<unsigned>(m * shape.top_k));
+    dispatch_expert_format(fmt, [&](auto fmt_tag) {
+        dispatch_bool(split, [&](auto split_c) {
+            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                CUDA_CHECK(pdl_launch(
+                    moe_up_runtime_kernel<std::decay_t<decltype(fmt_tag)>::value,
+                                          std::decay_t<decltype(split_c)>::value,
+                                          std::decay_t<decltype(soft_c)>::value>,
+                    grid, dim3(256), 0, stream, policy.pdl, x_bf16, idx, w, expert.w13_scale,
+                    expert.w13_factor, shape.hidden, shape.inter, shape.top_k, out_bf16));
+            });
         });
     });
 }
 
+}  // namespace
+
+void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+        uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+        const Shape& shape) {
+    if (shape.has_fast_tile()) {
+        dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
+            using D = decltype(dims);
+            dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
+                    x_bf16, m, idx, expert, out_bf16, policy, stream);
+            });
+        });
+        return;
+    }
+    up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream);
+}
+
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols,
-                     weights::ExpertFormat format, uint16_t* out_bf16, Stream stream) {
+                     ExpertFormat format, uint16_t* out_bf16, cudaStream_t stream) {
     SEPPIA_CHECK(n >= 0 && rows > 0 && cols > 0, "moe::dequant_experts: invalid dimensions");
     if (n == 0) return;
     SEPPIA_CHECK(codes != nullptr && experts != nullptr && out_bf16 != nullptr,
@@ -651,7 +738,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
                  "moe::dequant_experts: cols not divisible by block size");
     constexpr int k_threads = 256;
 
-    if (format == weights::ExpertFormat::nvfp4) {
+    if (format == ExpertFormat::nvfp4) {
         SEPPIA_CHECK(scales != nullptr && factor != nullptr,
                      "moe::dequant_experts: nvfp4 requires scales and factor");
         const int64_t bpe = static_cast<int64_t>(rows) * (cols / 16);
@@ -663,7 +750,7 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (format == weights::ExpertFormat::mxfp8) {
+    if (format == ExpertFormat::mxfp8) {
         SEPPIA_CHECK(scales != nullptr, "moe::dequant_experts: mxfp8 requires scales");
         const int64_t bpe = static_cast<int64_t>(rows) * (cols / 32);
         const int64_t total = static_cast<int64_t>(n) * bpe;
@@ -680,8 +767,8 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
     const unsigned grid = static_cast<unsigned>((total_chunks + k_threads - 1) / k_threads);
     const auto* c = static_cast<const uint8_t*>(codes);
     dispatch_expert_format(format, [&](auto fmt_tag) {
-        constexpr weights::ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
-        if constexpr (k_f != weights::ExpertFormat::nvfp4 && k_f != weights::ExpertFormat::mxfp8) {
+        constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+        if constexpr (k_f != ExpertFormat::nvfp4 && k_f != ExpertFormat::mxfp8) {
             dequant_chunk32_kernel<k_f><<<grid, k_threads, 0, stream>>>(
                 c, scales, factor, experts, rows, cols, out_bf16, total_chunks);
         } else {

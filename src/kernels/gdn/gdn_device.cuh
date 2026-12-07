@@ -3,6 +3,7 @@
 #include "core/host/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>
@@ -43,95 +44,6 @@ __device__ __forceinline__ int key_head_of(int v_head, int k_heads, int v_per_k)
     } else {
         return v_head / v_per_k;
     }
-}
-
-// ld.global.cs emits LDG.E.EF to avoid polluting L1/L2 with single-use state_in.
-__device__ __forceinline__ float4 load_f32x4_cs(const float* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    float4 v;
-    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(p)
-                 : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const float4*>(p);
-#endif
-}
-
-__device__ __forceinline__ float2 load_f32x2_cs(const float* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    float2 v;
-    asm volatile("ld.global.cs.v2.f32 {%0, %1}, [%2];"
-                 : "=f"(v.x), "=f"(v.y)
-                 : "l"(p)
-                 : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const float2*>(p);
-#endif
-}
-
-__device__ __forceinline__ uint2 load_u32x2_cs(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint2 v;
-    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];"
-                 : "=r"(v.x), "=r"(v.y)
-                 : "l"(p)
-                 : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const uint2*>(p);
-#endif
-}
-
-__device__ __forceinline__ uint32_t load_u32_cs(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t v;
-    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const uint32_t*>(p);
-#endif
-}
-
-// st.global.cs emits GPU-scope STG.E.EF without st.global.wt STRONG.SYS stalls.
-__device__ __forceinline__ void store_f32x4_cs(float* p, float4 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
-                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
-                 : "memory");
-#else
-    *reinterpret_cast<float4*>(p) = v;
-#endif
-}
-
-__device__ __forceinline__ void store_f32x2_cs(float* p, float2 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};"
-                 :: "l"(p), "f"(v.x), "f"(v.y)
-                 : "memory");
-#else
-    *reinterpret_cast<float2*>(p) = v;
-#endif
-}
-
-__device__ __forceinline__ void store_u32x2_cs(void* p, uint2 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
-                 :: "l"(p), "r"(v.x), "r"(v.y)
-                 : "memory");
-#else
-    *reinterpret_cast<uint2*>(p) = v;
-#endif
-}
-
-__device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#else
-    *reinterpret_cast<uint32_t*>(p) = v;
-#endif
 }
 
 // ld.global.cg bypasses L1 for cross-CTA visibility after __threadfence.

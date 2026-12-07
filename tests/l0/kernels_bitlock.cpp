@@ -3,6 +3,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
+#include "nn/moe.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -210,14 +211,15 @@ uint64_t hash_moe(const GpuContext& ctx, int m) {
         ex.w2_format = ex.w13_format;
         ex.gate_up = weights::GateUpLayout::interleaved;
 
-        const moe::WorkspaceBytes wb = moe::workspace_bytes(ctx.facts, ctx.paths, 8, 64);
+        const moe::LaunchPolicy mpol = nn::moe_policy(ctx.facts, ctx.paths);
+        const moe::WorkspaceBytes wb = moe::workspace_bytes(mpol, 8, 64);
         DeviceArray<uint8_t> msc(wb.scratch_bytes);
         DeviceArray<uint32_t> mct(wb.counter_bytes / sizeof(uint32_t));
         moe::Workspace ws{msc.get(), msc.bytes(), mct.get(), mct.bytes()};
 
-        moe::up(dx.get(), m, didx.get(), ex, dact.get(), ctx.facts, ctx.paths, ctx.stream.get());
+        moe::up(dx.get(), m, didx.get(), ex, dact.get(), mpol, ctx.stream.get());
         moe::down(dact.get(), m, didx.get(), dwts.get(), ex, dcw.get(), dst.get(), dout.get(),
-                  dhist.get(), ws, ctx.facts, ctx.paths, ctx.stream.get());
+                  dhist.get(), ws, mpol, ctx.stream.get());
         ctx.sync();
         fnv.add(dact.download());
         fnv.add(dout.download());

@@ -1066,7 +1066,7 @@ exl3_moe_prefill_down_v2_k4_kernel(const uint32_t* __restrict__ w2,
 
 }  // namespace
 
-bool exl3_supports_v2(const weights::Expert& expert, int m, const Shape& shape) noexcept {
+bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept {
     if (!exl3_prefill_v2_supported(expert, shape)) return false;
     if (m < 1 || m > k_exl3_moe_max_m) return false;
     if (shape.top_k < 1 || shape.top_k > k_exl3_moe_max_topk) return false;
@@ -1083,8 +1083,8 @@ std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept {
 }
 
 const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
-                                const weights::Expert& expert, void* ws, std::size_t ws_bytes,
-                                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                                const Expert& expert, void* ws, std::size_t ws_bytes,
+                                const LaunchPolicy& policy, cudaStream_t stream,
                                 const Shape& shape, uint16_t* opt_act_bf16) {
     SEPPIA_CHECK(exl3_supports_v2(expert, m, shape),
                  "moe::exl3_up_down_slots: expert or shape does not satisfy V2 requirements");
@@ -1114,9 +1114,8 @@ const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                        stream);
     }
 
-    const int max_grid = std::max(1, (facts.sms > 0 ? facts.sms : 128) * 4);
-    const bool use_l2 =
-        (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const int max_grid = std::max(1, (policy.sms > 0 ? policy.sms : 128) * 4);
+    const bool use_l2 = policy.l2_evict_first;
 
     const MoeV2GateUpArgs k2_args{
         static_cast<const uint32_t*>(expert.w13),
@@ -1184,21 +1183,21 @@ const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* id
     return sc.z;
 }
 
-bool exl3_prefill_v2_supported(const weights::Expert& expert, const Shape& shape) noexcept {
-    if (expert.w13_format != weights::ExpertFormat::exl3 ||
-        expert.w2_format != weights::ExpertFormat::exl3) {
+bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept {
+    if (expert.w13_format != ExpertFormat::exl3 ||
+        expert.w2_format != ExpertFormat::exl3) {
         return false;
     }
     if (expert.exl3_w13_bits != 4 || expert.exl3_w2_bits != 4) return false;
-    if (expert.exl3_codebook != static_cast<uint8_t>(weights::Exl3Codebook::mcg)) return false;
-    constexpr uint8_t k_req = weights::k_exl3_flag_shared_w13_suh | weights::k_exl3_flag_moe_strips;
+    if (expert.exl3_codebook != static_cast<uint8_t>(Exl3Codebook::mcg)) return false;
+    constexpr uint8_t k_req = k_exl3_flag_shared_w13_suh | k_exl3_flag_moe_strips;
     if ((expert.exl3_flags & k_req) != k_req) return false;
     return shape.hidden > 0 && shape.inter > 0 && (shape.hidden % 128) == 0 &&
            (shape.inter % 128) == 0;
 }
 
 void exl3_prefill_rot_x(const uint16_t* x_bf16, int tokens, const void* w13_suh_f16,
-                        uint16_t* xh_f16, int hidden, Stream stream) {
+                        uint16_t* xh_f16, int hidden, cudaStream_t stream) {
     SEPPIA_CHECK(tokens >= 0, "moe::exl3_prefill_rot_x: negative tokens");
     if (tokens == 0) return;
     SEPPIA_CHECK(x_bf16 != nullptr && w13_suh_f16 != nullptr && xh_f16 != nullptr &&
@@ -1211,8 +1210,8 @@ void exl3_prefill_rot_x(const uint16_t* x_bf16, int tokens, const void* w13_suh_
     CUDA_CHECK(cudaGetLastError());
 }
 
-void exl3_wgemm_gate_up_v2(const weights::Expert& expert, const uint16_t* xh_f16, int tokens,
-                           const RouteWork& work, uint16_t* act_xh_f16, Stream stream,
+void exl3_wgemm_gate_up_v2(const Expert& expert, const uint16_t* xh_f16, int tokens,
+                           const RouteWork& work, uint16_t* act_xh_f16, cudaStream_t stream,
                            uint16_t* opt_act_bf16) {
     SEPPIA_CHECK(tokens >= 0, "moe::exl3_wgemm_gate_up_v2: negative tokens");
     if (tokens == 0) return;
@@ -1245,8 +1244,8 @@ void exl3_wgemm_gate_up_v2(const weights::Expert& expert, const uint16_t* xh_f16
     CUDA_CHECK(cudaGetLastError());
 }
 
-void exl3_wgemm_down_v2(const weights::Expert& expert, const uint16_t* act_xh_f16, int tokens,
-                        const RouteWork& work, uint16_t* down_bf16, Stream stream) {
+void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int tokens,
+                        const RouteWork& work, uint16_t* down_bf16, cudaStream_t stream) {
     SEPPIA_CHECK(tokens >= 0, "moe::exl3_wgemm_down_v2: negative tokens");
     if (tokens == 0) return;
     const Shape& s = work.shape;

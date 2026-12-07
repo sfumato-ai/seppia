@@ -454,7 +454,7 @@ Table bind(void* base, int experts, int slots) {
     return t;
 }
 
-void seed(const Table& t, Stream stream) {
+void seed(const Table& t, cudaStream_t stream) {
     validate(t);
     seed_kernel<<<1, block_threads(t.experts), 0, stream>>>(t);
     CUDA_CHECK(cudaGetLastError());
@@ -471,7 +471,7 @@ void seed(const Table& t, Stream stream) {
     }
 }
 
-void resize(Table& t, int live_slots, Stream stream) {
+void resize(Table& t, int live_slots, cudaStream_t stream) {
     validate(t);
     SEPPIA_CHECK(live_slots > 0 && live_slots <= t.slots,
                  "moe::cache::resize: live_slots out of range");
@@ -482,7 +482,7 @@ void resize(Table& t, int live_slots, Stream stream) {
     if (live_slots < t.experts) t.has_remapped = true;
 }
 
-void remap(const Table& t, const int32_t* idx, int n, int32_t* out, Stream stream) {
+void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream) {
     SEPPIA_CHECK(idx != nullptr && out != nullptr && n > 0, "moe::cache::remap: invalid input");
     SEPPIA_CHECK(n <= t.live_slots || t.live_slots == t.experts,
                  "moe::cache::remap: active set may exceed slot pool");
@@ -492,7 +492,7 @@ void remap(const Table& t, const int32_t* idx, int n, int32_t* out, Stream strea
 
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,
                  TileDesc* miss_tiles, int32_t* miss_n, int32_t* miss_experts, int32_t* miss_exp_n,
-                 Stream stream) {
+                 cudaStream_t stream) {
     SEPPIA_CHECK(work.tiles != nullptr && work.tiles_n != nullptr && hit_tiles != nullptr &&
                      hit_n != nullptr && miss_tiles != nullptr && miss_n != nullptr &&
                      miss_experts != nullptr && miss_exp_n != nullptr,
@@ -506,7 +506,7 @@ void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int
 void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  const int32_t* miss_experts, const int32_t* miss_exp_n, int start, int cap,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,
-                 const StagePlanes& stage, int sms, Stream stream) {
+                 const StagePlanes& stage, int sms, cudaStream_t stream) {
     SEPPIA_CHECK(experts > 0 && experts <= k_max_experts && cap > 0 && start >= 0 &&
                      miss_tiles != nullptr && miss_n != nullptr && miss_experts != nullptr &&
                      miss_exp_n != nullptr && out_tiles != nullptr && out_n != nullptr &&
@@ -522,7 +522,7 @@ void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void fill(const Table& t, int sms, Stream stream) {
+void fill(const Table& t, int sms, cudaStream_t stream) {
     const unsigned grid = static_cast<unsigned>(
         (sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
     fill_kernel<<<grid, k_fill_threads, 0, stream>>>(t);

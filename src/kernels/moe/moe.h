@@ -2,10 +2,9 @@
 
 #include "core/host/check.h"
 #include "core/host/math.h"
-#include "seppia/gpu_facts.h"
-#include "seppia/model_config.h"
-#include "seppia/types.h"
-#include "seppia/weights.h"
+#include "kernels/common/expert_types.h"
+
+#include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -19,9 +18,22 @@ inline constexpr int k_down_tiles = 2304 / k_tile_rows_decode;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
 
 enum class TileSpec : uint8_t {
-    unsupported = 0,
+    generic = 0,
     h2304_i1152_e128,
     h2048_i512_e256,
+};
+
+struct LaunchPolicy {
+    int cc = 0;
+    int sms = 0;
+    int smem_block_optin_bytes = 0;
+    bool has_fp8 = false;
+    bool has_clusters = false;
+    bool pdl = false;
+    bool l2_evict_first = false;
+    bool block_scaled_mma = false;
+    bool split_down_nvfp4 = true;
+    bool split_down_mxfp8 = false;
 };
 
 struct Shape {
@@ -38,21 +50,11 @@ struct Shape {
     constexpr TileSpec tile_spec() const noexcept {
         if (matches(2304, 1152, 128)) return TileSpec::h2304_i1152_e128;
         if (matches(2048, 512, 256)) return TileSpec::h2048_i512_e256;
-        return TileSpec::unsupported;
+        return TileSpec::generic;
     }
 
     constexpr bool has_fast_tile() const noexcept {
-        return tile_spec() != TileSpec::unsupported;
-    }
-
-    static constexpr Shape from(const ModelConfig& cfg, bool has_softcap = false) noexcept {
-        return Shape{
-            .hidden = cfg.hidden,
-            .inter = cfg.inter_size,
-            .experts = cfg.experts,
-            .top_k = cfg.top_k,
-            .softcap_act = has_softcap,
-        };
+        return tile_spec() != TileSpec::generic;
     }
 };
 
@@ -75,6 +77,7 @@ struct alignas(16) TileDesc {
     int32_t pad = 0;
 };
 static_assert(sizeof(TileDesc) == 16 && alignof(TileDesc) == 16);
+static_assert(std::is_trivially_copyable_v<LaunchPolicy>);
 static_assert(std::is_trivially_copyable_v<Shape>);
 static_assert(std::is_trivially_copyable_v<TileDesc>);
 
@@ -138,16 +141,14 @@ constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& s
     return bytes;
 }
 
-constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
-                                         int max_m, int max_prefill_tokens,
-                                         const Shape& shape = {}) noexcept {
+constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
+                                         int max_prefill_tokens, const Shape& shape = {}) noexcept {
     const bool need_decode_split =
-        paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k ||
-        paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k ||
-        (facts.sms >= 100 && max_m > 1);
+        shape.has_fast_tile() &&
+        (policy.split_down_nvfp4 || policy.split_down_mxfp8 || (policy.sms >= 100 && max_m > 1));
     const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
     const std::size_t q8_dec =
-        (m_clamped > 1 && shape.inter > 0)
+        (shape.has_fast_tile() && m_clamped > 1 && shape.inter > 0)
             ? math::align_up(static_cast<std::size_t>(m_clamped) * shape.top_k *
                                  static_cast<std::size_t>(shape.inter / 32) * 48u,
                              k_workspace_align_bytes)
@@ -188,102 +189,99 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
     return w;
 }
 
-void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
-        uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+        uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
         const Shape& shape = {});
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-          const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-          float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
-          const gpu::Paths& paths, Stream stream, const Shape& shape = {});
+          const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
+          float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
+          cudaStream_t stream, const Shape& shape = {});
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-               const weights::Expert& expert, const float* conv_w, float* conv_state,
-               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
-               const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
-               Stream stream, const Shape& shape = {});
+               const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
+               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape = {});
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
-                     const int32_t* experts, int n, int rows, int cols,
-                     weights::ExpertFormat format, uint16_t* out_bf16, Stream stream);
+                     const int32_t* experts, int n, int rows, int cols, ExpertFormat format,
+                     uint16_t* out_bf16, cudaStream_t stream);
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
-          int32_t* counts, Stream stream, const Shape& shape = {}, bool use_softmax = false);
+          int32_t* counts, cudaStream_t stream, const Shape& shape = {}, bool use_softmax = false);
 
-void route(const int32_t* idx, int tokens, const RouteWork& work, Stream stream);
+void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 
-void wgemm_gate_up(const weights::Expert& expert, const uint16_t* x_bf16, int tokens,
-                   const RouteWork& work, uint16_t* act_bf16, const gpu::Facts& facts,
-                   Stream stream);
+void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens, const RouteWork& work,
+                   uint16_t* act_bf16, const LaunchPolicy& policy, cudaStream_t stream);
 
-void wgemm_down(const weights::Expert& expert, const uint16_t* act_bf16, int tokens,
-                const RouteWork& work, uint16_t* down_bf16, const gpu::Facts& facts,
-                Stream stream);
+void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens, const RouteWork& work,
+                uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
 
-bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout layout,
-                         bool is_up, const gpu::Facts& facts, const Shape& shape = {}) noexcept;
+bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                         const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 
-void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8,
-                  float* out_scales, Stream stream);
+void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8, float* out_scales,
+                  cudaStream_t stream);
 
-void wgemm_gate_up_fp8(const weights::Expert& expert, const uint8_t* x_fp8, const float* x_scales,
+void wgemm_gate_up_fp8(const Expert& expert, const uint8_t* x_fp8, const float* x_scales,
                        int tokens, const RouteWork& work, uint16_t* act_bf16,
-                       const gpu::Facts& facts, Stream stream);
+                       const LaunchPolicy& policy, cudaStream_t stream);
 
-void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const float* act_scales,
+void wgemm_down_fp8(const Expert& expert, const uint8_t* act_fp8, const float* act_scales,
                     int tokens, const RouteWork& work, uint16_t* down_bf16,
-                    const gpu::Facts& facts, Stream stream);
+                    const LaunchPolicy& policy, cudaStream_t stream);
 
-bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout layout,
-                          bool is_up, const gpu::Facts& facts, const Shape& shape = {}) noexcept;
+bool wgemm_int8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                          const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 
-void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
-                   float* out_scales, Stream stream);
+void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, float* out_scales,
+                   cudaStream_t stream);
 
-void wgemm_gate_up_int8(const weights::Expert& expert, const int8_t* x_i8, const float* x_scales,
+void wgemm_gate_up_int8(const Expert& expert, const int8_t* x_i8, const float* x_scales,
                         int tokens, const RouteWork& work, uint16_t* act_bf16,
-                        const gpu::Facts& facts, Stream stream);
+                        const LaunchPolicy& policy, cudaStream_t stream);
 
-void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const float* act_scales,
+void wgemm_down_int8(const Expert& expert, const int8_t* act_i8, const float* act_scales,
                      int tokens, const RouteWork& work, uint16_t* down_bf16,
-                     const gpu::Facts& facts, Stream stream);
+                     const LaunchPolicy& policy, cudaStream_t stream);
 
-bool wgemm_q8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
-                        const gpu::Facts& facts, const Shape& shape = {}) noexcept;
+bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                        const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 
 void quantize_q8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8, float* out_ds,
-                 Stream stream);
+                 cudaStream_t stream);
 
-void wgemm_gate_up_q8(const weights::Expert& expert, const int8_t* x_i8, const float* x_ds,
-                      int tokens, const RouteWork& work, uint16_t* act_bf16,
-                      const gpu::Facts& facts, Stream stream);
+void wgemm_gate_up_q8(const Expert& expert, const int8_t* x_i8, const float* x_ds, int tokens,
+                      const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy& policy,
+                      cudaStream_t stream);
 
-void wgemm_down_q8(const weights::Expert& expert, const int8_t* act_i8, const float* act_ds,
-                   int tokens, const RouteWork& work, uint16_t* down_bf16,
-                   const gpu::Facts& facts, Stream stream);
+void wgemm_down_q8(const Expert& expert, const int8_t* act_i8, const float* act_ds, int tokens,
+                   const RouteWork& work, uint16_t* down_bf16, const LaunchPolicy& policy,
+                   cudaStream_t stream);
 
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
-             Stream stream, const Shape& shape = {});
+             cudaStream_t stream, const Shape& shape = {});
 
-bool exl3_supports_v2(const weights::Expert& expert, int m, const Shape& shape) noexcept;
+bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept;
 
 std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept;
 
 const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
-                                const weights::Expert& expert, void* ws, std::size_t ws_bytes,
-                                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                                const Expert& expert, void* ws, std::size_t ws_bytes,
+                                const LaunchPolicy& policy, cudaStream_t stream,
                                 const Shape& shape = {}, uint16_t* opt_act_bf16 = nullptr);
 
-bool exl3_prefill_v2_supported(const weights::Expert& expert, const Shape& shape) noexcept;
+bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept;
 
 void exl3_prefill_rot_x(const uint16_t* x_bf16, int tokens, const void* w13_suh_f16,
-                        uint16_t* xh_f16, int hidden, Stream stream);
+                        uint16_t* xh_f16, int hidden, cudaStream_t stream);
 
-void exl3_wgemm_gate_up_v2(const weights::Expert& expert, const uint16_t* xh_f16, int tokens,
-                           const RouteWork& work, uint16_t* act_xh_f16, Stream stream,
+void exl3_wgemm_gate_up_v2(const Expert& expert, const uint16_t* xh_f16, int tokens,
+                           const RouteWork& work, uint16_t* act_xh_f16, cudaStream_t stream,
                            uint16_t* opt_act_bf16 = nullptr);
 
-void exl3_wgemm_down_v2(const weights::Expert& expert, const uint16_t* act_xh_f16, int tokens,
-                        const RouteWork& work, uint16_t* down_bf16, Stream stream);
+void exl3_wgemm_down_v2(const Expert& expert, const uint16_t* act_xh_f16, int tokens,
+                        const RouteWork& work, uint16_t* down_bf16, cudaStream_t stream);
 
 }  // namespace seppia::kernels::moe

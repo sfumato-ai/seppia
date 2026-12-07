@@ -68,15 +68,15 @@ template <class Fp8Fn, class Q8Fn, class Int8Fn, class Bf16Fn>
 void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFormat fmt,
                        weights::GateUpLayout layout, bool is_gate_up, const std::uint16_t* in_bf16,
                        int q_rows, int q_cols, int tokens, const kernels::moe::RouteWork& work,
-                       const MissContext* miss, std::uint16_t* out_bf16, const gpu::Facts& facts,
-                       const kernels::moe::Shape& shape, Fp8Fn fp8_fn, Q8Fn q8_fn, Int8Fn int8_fn,
-                       Bf16Fn bf16_fn) {
-    const bool use_fp8 = kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, facts, shape);
+                       const MissContext* miss, std::uint16_t* out_bf16,
+                       const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
+                       Fp8Fn fp8_fn, Q8Fn q8_fn, Int8Fn int8_fn, Bf16Fn bf16_fn) {
+    const bool use_fp8 = kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape);
     const bool use_q8 =
-        !use_fp8 && kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, facts, shape);
+        !use_fp8 && kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape);
     const bool use_int8 =
-        !use_fp8 && !use_q8 && !facts.has_fp8 &&
-        kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, facts, shape);
+        !use_fp8 && !use_q8 && !policy.has_fp8 &&
+        kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape);
 
     auto tmp = c.scope();
     const bool reserve_stage = (miss != nullptr && miss->cache != nullptr);
@@ -109,7 +109,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
             kernels::moe::cache::stage_batch(
                 shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
                 miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles,
-                batch_work.tiles_n, batch_count, stage.planes, facts.sms, c.stream);
+                batch_work.tiles_n, batch_count, stage.planes, policy.sms, c.stream);
             launch_fn(stage.experts, batch_work);
         }
     };
@@ -120,7 +120,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
         if (c.is_measuring()) return;
         kernels::moe::quantize_fp8(in_bf16, q_rows, q_cols, q_codes.data, q_scales.data, c.stream);
         dispatch([&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
-            fp8_fn(ex, q_codes.data, q_scales.data, tokens, rw, out_bf16, facts, c.stream);
+            fp8_fn(ex, q_codes.data, q_scales.data, tokens, rw, out_bf16, policy, c.stream);
         });
     } else if (use_q8) {
         auto q_codes = c.alloc<std::int8_t>(q_rows, q_cols);
@@ -128,7 +128,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
         if (c.is_measuring()) return;
         kernels::moe::quantize_q8(in_bf16, q_rows, q_cols, q_codes.data, q_ds.data, c.stream);
         dispatch([&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
-            q8_fn(ex, q_codes.data, q_ds.data, tokens, rw, out_bf16, facts, c.stream);
+            q8_fn(ex, q_codes.data, q_ds.data, tokens, rw, out_bf16, policy, c.stream);
         });
     } else if (use_int8) {
         auto q_codes = c.alloc<std::int8_t>(q_rows, q_cols);
@@ -136,12 +136,12 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
         if (c.is_measuring()) return;
         kernels::moe::quantize_int8(in_bf16, q_rows, q_cols, q_codes.data, q_scales.data, c.stream);
         dispatch([&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
-            int8_fn(ex, q_codes.data, q_scales.data, tokens, rw, out_bf16, facts, c.stream);
+            int8_fn(ex, q_codes.data, q_scales.data, tokens, rw, out_bf16, policy, c.stream);
         });
     } else {
         if (c.is_measuring()) return;
         dispatch([&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
-            bf16_fn(ex, in_bf16, tokens, rw, out_bf16, facts, c.stream);
+            bf16_fn(ex, in_bf16, tokens, rw, out_bf16, policy, c.stream);
         });
     }
 }
@@ -150,8 +150,9 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
 
 kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
                                                   int max_prefill_tokens) const noexcept {
-    return kernels::moe::workspace_bytes(detail::resolve_facts(facts), detail::resolve_paths(paths),
-                                         max_m, max_prefill_tokens, shape);
+    return kernels::moe::workspace_bytes(
+        moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths)), max_m,
+        max_prefill_tokens, shape);
 }
 
 void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
@@ -162,24 +163,24 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
         throw std::invalid_argument("MoE::decode: shape mismatch");
     }
 
-    const gpu::Facts& f = detail::resolve_facts(facts);
-    const gpu::Paths& p = detail::resolve_paths(paths);
+    const kernels::moe::LaunchPolicy pol =
+        moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
 
     auto tmp = c.scope();
     auto act = c.alloc<__nv_bfloat16>(x.rows * shape.top_k, shape.inter);
     kernels::moe::Workspace mws = ws;
-    const auto wb = kernels::moe::workspace_bytes(f, p, x.rows, 0, shape);
+    const auto wb = kernels::moe::workspace_bytes(pol, x.rows, 0, shape);
     if (!detail::bind_scratch(c, mws, wb)) return;
 
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
     auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
-    kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, f, p, c.stream, shape);
+    kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, pol, c.stream, shape);
     if (tree_mask != nullptr) {
         kernels::moe::down_tree(act_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
-                                conv_hist_f32, tree_mask, mws, f, p, c.stream, shape);
+                                conv_hist_f32, tree_mask, mws, pol, c.stream, shape);
     } else {
         kernels::moe::down(act_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
-                           conv_hist_f32, mws, f, p, c.stream, shape);
+                           conv_hist_f32, mws, pol, c.stream, shape);
     }
 }
 
@@ -286,13 +287,14 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
             }
         }
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
+        const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
         run_prefill_stage(c, experts, experts.w13_format, experts.gate_up, true, x_u16, tokens,
-                          shape.hidden, tokens, hit_work, miss_ptr, act_u16, f, shape,
+                          shape.hidden, tokens, hit_work, miss_ptr, act_u16, pol, shape,
                           kernels::moe::wgemm_gate_up_fp8, kernels::moe::wgemm_gate_up_q8,
                           kernels::moe::wgemm_gate_up_int8, kernels::moe::wgemm_gate_up);
         run_prefill_stage(c, experts, experts.w2_format, weights::GateUpLayout::interleaved, false,
                           act_u16, tokens * shape.top_k, shape.inter, tokens, hit_work, miss_ptr,
-                          down_u16, f, shape, kernels::moe::wgemm_down_fp8,
+                          down_u16, pol, shape, kernels::moe::wgemm_down_fp8,
                           kernels::moe::wgemm_down_q8, kernels::moe::wgemm_down_int8,
                           kernels::moe::wgemm_down);
     }

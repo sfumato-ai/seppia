@@ -10,6 +10,7 @@
 #include "core/host/perf.h"
 #include "models/common/registry.h"
 #include "models/qwen4/qwen4_kernels.h"
+#include "nn/moe.h"
 
 #include <cuda_runtime.h>
 
@@ -492,9 +493,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
         const int hc_dim = hc_count * model_.hidden;
         const kernels::head::WorkspaceBytes hwb = kernels::head::workspace_bytes(k_max_decode_m);
-        const kernels::moe::Shape mshape = kernels::moe::Shape::from(model_);
+        const kernels::moe::Shape mshape = nn::moe_shape(model_);
         const kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
-            cfg_.facts, cfg_.profile.precision.paths, k_max_decode_m, 0, mshape);
+            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_decode_m, 0, mshape);
         const kernels::dense::WorkspaceBytes rwb = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths, k_max_decode_m, mshape.experts);
 

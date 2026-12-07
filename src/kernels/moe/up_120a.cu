@@ -16,12 +16,12 @@ namespace {
 
 template <int kH, int kI, int kExperts, bool k_softcap>
 void launch_up_120a(const uint16_t* x_bf16, int m, const int32_t* idx,
-                    const weights::Expert& expert, uint16_t* out_bf16, dim3 grid, bool split,
-                    bool loop, bool evict_first, bool enable_pdl, Stream stream) {
+                    const Expert& expert, uint16_t* out_bf16, dim3 grid, bool split,
+                    bool loop, bool evict_first, bool enable_pdl, cudaStream_t stream) {
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
-    const bool is_nvfp4 = expert.w13_format == weights::ExpertFormat::nvfp4;
+    const bool is_nvfp4 = expert.w13_format == ExpertFormat::nvfp4;
     dispatch_bool(is_nvfp4, [&](auto nvfp4_c) {
         const float* wf = std::decay_t<decltype(nvfp4_c)>::value ? expert.w13_factor : nullptr;
         dispatch_bool(split, [&](auto split_c) {
@@ -43,9 +43,9 @@ void launch_up_120a(const uint16_t* x_bf16, int m, const int32_t* idx,
 
 }  // namespace
 
-void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
+void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
              uint16_t* out_bf16, dim3 grid, bool split, bool loop, bool evict_first,
-             bool enable_pdl, const Shape& shape, Stream stream) {
+             bool enable_pdl, const Shape& shape, cudaStream_t stream) {
     dispatch_tile_spec(shape, "moe::up_120a: unsupported MoE shape", [&](auto dims) {
         using D = decltype(dims);
         dispatch_bool(shape.softcap_act, [&](auto soft_c) {

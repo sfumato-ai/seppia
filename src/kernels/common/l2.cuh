@@ -99,6 +99,78 @@ __device__ __forceinline__ uint4 ld_stream_256b(const void* ptr, uint64_t pol) {
 }
 
 template <Evict E>
+__device__ __forceinline__ uint2 ld_stream_u2(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr));
+    }
+    return r;
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint2*>(ptr));
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint32_t ld_stream_u32(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                     : "=r"(v)
+                     : "l"(ptr), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    }
+    return v;
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint32_t*>(ptr));
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint16_t ld_stream_u16(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    unsigned short v;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
+                     : "=h"(v)
+                     : "l"(ptr), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    }
+    return static_cast<uint16_t>(v);
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint16_t*>(ptr));
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint32_t ld_u32_hinted(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    }
+    return v;
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint32_t*>(ptr));
+#endif
+}
+
+template <Evict E>
 __device__ __forceinline__ uint16_t ld_u16_hinted(const void* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     unsigned short v;
@@ -207,6 +279,169 @@ __device__ __forceinline__ void st16(void* ptr, uint4 v, uint64_t pol) {
 #else
     (void)pol;
     *static_cast<uint4*>(ptr) = v;
+#endif
+}
+
+// ld.global.cs emits LDG.E.EF to avoid polluting L1/L2 with single-use state_in.
+__device__ __forceinline__ float4 load_f32x4_cs(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+
+__device__ __forceinline__ float2 load_f32x2_cs(const float* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float2 v;
+    asm volatile("ld.global.cs.v2.f32 {%0, %1}, [%2];"
+                 : "=f"(v.x), "=f"(v.y)
+                 : "l"(p)
+                 : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const float2*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 load_u32x2_cs(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p)
+                 : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const uint2*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t load_u32_cs(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const uint32_t*>(p);
+#endif
+}
+
+// st.global.cs emits GPU-scope STG.E.EF without st.global.wt STRONG.SYS stalls.
+__device__ __forceinline__ void store_f32x4_cs(float* p, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+#else
+    *reinterpret_cast<float4*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void store_f32x2_cs(float* p, float2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};"
+                 :: "l"(p), "f"(v.x), "f"(v.y)
+                 : "memory");
+#else
+    *reinterpret_cast<float2*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void store_u32x2_cs(void* p, uint2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                 :: "l"(p), "r"(v.x), "r"(v.y)
+                 : "memory");
+#else
+    *reinterpret_cast<uint2*>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(p) = v;
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_cached(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 r;
+    if constexpr (k_hinted<E>) {
+        asm("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+            : "l"(ptr), "l"(pol));
+    } else {
+        asm("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+            : "l"(ptr));
+    }
+    return r;
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint4*>(ptr));
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_cached_rw(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
+                     : "memory");
+    }
+    return r;
+#else
+    (void)pol;
+    return *static_cast<const uint4*>(ptr);
+#endif
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_rw(const void* ptr, uint64_t pol) {
+    return ld_kv<E>(ptr, pol);
+}
+
+template <Evict E>
+__device__ __forceinline__ void st8(void* ptr, uint2 v, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (k_hinted<E>) {
+        asm volatile("st.global.L2::cache_hint.v2.b32 [%0], {%1,%2}, %3;"
+                     :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol)
+                     : "memory");
+    } else {
+        asm volatile("st.global.v2.b32 [%0], {%1,%2};"
+                     :: "l"(ptr), "r"(v.x), "r"(v.y)
+                     : "memory");
+    }
+#else
+    (void)pol;
+    *static_cast<uint2*>(ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ void cp_async16(uint32_t dst, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem) : "memory");
+#else
+    (void)dst;
+    (void)gmem;
 #endif
 }
 
