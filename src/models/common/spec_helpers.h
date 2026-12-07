@@ -359,17 +359,6 @@ inline int download_draft_tokens(const draft::Proposal& prop, int max_tokens,
     return std::clamp(dev_k, 0, max_tokens);
 }
 
-inline int lookup_wide_suffix(const draft::SuffixIndex& suffix, const draft::SuffixAimd& aimd,
-                              std::span<int32_t> out_tokens, float temperature) noexcept {
-    if (temperature > 0.0f) return 0;
-    const int cap = std::min(static_cast<int>(out_tokens.size()), aimd.window_tokens());
-    if (cap < draft::k_suffix_aimd_min_tokens) return 0;
-    const draft::SuffixWideMatch m =
-        suffix.lookup_wide(out_tokens.first(static_cast<std::size_t>(cap)));
-    if (!m.is_strong() || m.count < draft::k_suffix_aimd_min_tokens) return 0;
-    return m.count;
-}
-
 template <class Inner, class Base = draft::Drafter>
 class SuffixHybridMixin : public Base {
   public:
@@ -384,8 +373,7 @@ class SuffixHybridMixin : public Base {
 
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
-        if (!wide_enabled_) return 0;
-        return lookup_wide_suffix(suffix_, aimd_, out_tokens, temperature);
+        return draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, out_tokens, temperature);
     }
 
     void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
@@ -454,8 +442,8 @@ class SuffixHybridMixin : public Base {
         : inner_(std::forward<Args>(inner_args)...),
           suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id),
           placeholder_id_(placeholder_id),
-          wide_enabled_(!settings.max_tokens_explicit ||
-                        settings.max_tokens >= draft::k_suffix_aimd_min_tokens) {
+          wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
+                                                  settings.max_tokens)) {
         if (settings.suffix_corpus_path.has_value()) {
             suffix_.load_corpus(*settings.suffix_corpus_path);
         }
@@ -477,7 +465,7 @@ class SuffixHybridMixin : public Base {
     draft::SuffixIndex suffix_;
     draft::SuffixAimd aimd_{};
     int32_t placeholder_id_ = 0;
-    bool wide_enabled_ = true;
+    int wide_max_tokens_ = draft::k_suffix_wide_max_tokens;
     uint64_t fingerprint_hash_ = 0;
 };
 

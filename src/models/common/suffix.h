@@ -25,8 +25,7 @@ inline constexpr uint32_t k_suffix_corpus_version = 1;
 inline constexpr uint32_t k_suffix_endian_tag = 0x01020304u;
 inline constexpr int32_t k_suffix_placeholder_sentinel = std::numeric_limits<int32_t>::max();
 
-struct SuffixMatch {
-    int32_t tokens[k_suffix_max_tokens] = {};
+struct SuffixWideMatch {
     int count = 0;
     int match_len = 0;
     bool from_corpus = false;
@@ -45,20 +44,14 @@ struct SuffixMatch {
     }
 };
 
-struct SuffixWideMatch {
-    int count = 0;
-    int match_len = 0;
-    bool from_corpus = false;
-    int support = 0;
-    int total_ties = 0;
-
-    constexpr bool is_strong() const noexcept {
-        return count > 0 && (from_corpus ? (match_len >= 8) : (match_len >= 7));
-    }
+struct SuffixMatch : SuffixWideMatch {
+    int32_t tokens[k_suffix_max_tokens] = {};
 };
 
 static_assert(std::is_trivially_copyable_v<SuffixWideMatch>);
 static_assert(!std::is_polymorphic_v<SuffixWideMatch>);
+static_assert(std::is_trivially_copyable_v<SuffixMatch>);
+static_assert(!std::is_polymorphic_v<SuffixMatch>);
 
 class SuffixAimd {
   public:
@@ -67,9 +60,11 @@ class SuffixAimd {
 
     constexpr void on_round(int proposed_tokens, int accepted_tokens) noexcept {
         if (proposed_tokens < k_suffix_aimd_min_tokens) return;
-        if (accepted_tokens * 4 >= proposed_tokens * 3) {
+        const int64_t prop = proposed_tokens;
+        const int64_t acc = std::clamp(accepted_tokens, 0, proposed_tokens);
+        if (acc * 4 >= prop * 3) {
             window_tokens_ = std::min(k_suffix_wide_max_tokens, window_tokens_ * 2);
-        } else if (accepted_tokens * 2 < proposed_tokens) {
+        } else if (acc * 2 < prop) {
             window_tokens_ = std::max(k_suffix_aimd_min_tokens, window_tokens_ / 2);
         }
     }
@@ -168,6 +163,23 @@ inline void sanitize_tokens(std::span<const int32_t> src, std::vector<int32_t>& 
     for (std::size_t i = 0; i < src.size(); ++i) {
         dst[i] = sanitize_token_id(src[i], placeholder_id);
     }
+}
+
+constexpr int wide_max_tokens(bool max_tokens_explicit, int max_tokens) noexcept {
+    if (!max_tokens_explicit) return k_suffix_wide_max_tokens;
+    return std::min(max_tokens, k_suffix_wide_max_tokens);
+}
+
+inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd, int max_tokens,
+                              std::span<int32_t> out_tokens, float temperature) noexcept {
+    if (temperature > 0.0f || max_tokens < k_suffix_aimd_min_tokens) return 0;
+    const int limit = std::min(max_tokens, aimd.window_tokens());
+    const int cap = static_cast<int>(
+        std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(limit)));
+    if (cap < k_suffix_aimd_min_tokens) return 0;
+    const SuffixWideMatch m = suffix.lookup_wide(out_tokens.first(static_cast<std::size_t>(cap)));
+    if (!m.is_strong() || m.count < k_suffix_aimd_min_tokens) return 0;
+    return m.count;
 }
 
 }

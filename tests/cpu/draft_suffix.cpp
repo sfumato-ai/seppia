@@ -668,8 +668,39 @@ void test_suffix_aimd() {
     aimd.on_round(8, 0);
     SEPPIA_TEST_EQ(aimd.window_tokens(), 8);
 
+    aimd.on_round(16, -5);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 8);
+    aimd.on_round(16, 100);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
+
     aimd.reset();
     SEPPIA_TEST_EQ(aimd.window_tokens(), 16);
+
+    SEPPIA_TEST_EQ(draft::wide_max_tokens(false, 4), draft::k_suffix_wide_max_tokens);
+    SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 4), 4);
+    SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 24), 24);
+    SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 256), draft::k_suffix_wide_max_tokens);
+
+    draft::SuffixIndex idx;
+    std::vector<int32_t> stream;
+    for (int i = 0; i < 8; ++i) stream.push_back(300 + i);
+    for (int i = 0; i < 80; ++i) stream.push_back(2000 + i);
+    stream.push_back(9998);
+    for (int i = 0; i < 8; ++i) stream.push_back(300 + i);
+    idx.append(0, stream);
+
+    aimd.on_round(16, 16);
+    aimd.on_round(32, 32);
+    SEPPIA_TEST_EQ(aimd.window_tokens(), 64);
+
+    std::array<int32_t, draft::k_suffix_wide_max_tokens> out{};
+    SEPPIA_TEST_EQ(draft::lookup_wide_suffix(idx, aimd, 64, out, 0.5f), 0);
+    SEPPIA_TEST_EQ(draft::lookup_wide_suffix(idx, aimd, 7, out, 0.0f), 0);
+    SEPPIA_TEST_EQ(draft::lookup_wide_suffix(idx, aimd, 24, out, 0.0f), 24);
+    SEPPIA_TEST_EQ(out[0], 2000);
+    SEPPIA_TEST_EQ(out[23], 2023);
+    SEPPIA_TEST_EQ(draft::lookup_wide_suffix(idx, aimd, draft::k_suffix_wide_max_tokens, out, 0.0f),
+                   64);
 }
 
 }  // namespace

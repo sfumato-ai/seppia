@@ -1264,8 +1264,7 @@ class SuffixDrafter final : public Drafter {
   public:
     SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream)
         : max_tokens_(std::clamp(settings.max_tokens, 1, kd::k_gamma)),
-          wide_enabled_(!settings.max_tokens_explicit ||
-                        settings.max_tokens >= k_suffix_aimd_min_tokens),
+          wide_max_tokens_(wide_max_tokens(settings.max_tokens_explicit, settings.max_tokens)),
           suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap), models::inkling2::k_image_placeholder_token_id),
           buf_dev_(static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t)),
           upload_done_(cuda::Event::create(cudaEventDisableTiming)),
@@ -1302,8 +1301,7 @@ class SuffixDrafter final : public Drafter {
 
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
-        if (!wide_enabled_) return 0;
-        return models::lookup_wide_suffix(suffix_, aimd_, out_tokens, temperature);
+        return lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, out_tokens, temperature);
     }
 
     void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
@@ -1426,7 +1424,7 @@ class SuffixDrafter final : public Drafter {
     }
 
     int max_tokens_ = kd::k_gamma;
-    bool wide_enabled_ = true;
+    int wide_max_tokens_ = k_suffix_wide_max_tokens;
     uint64_t fingerprint_hash_ = 0;
     SuffixIndex suffix_;
     SuffixAimd aimd_{};

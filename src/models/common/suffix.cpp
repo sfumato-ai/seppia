@@ -30,7 +30,8 @@ SuffixWideMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
                                   int best_ml, std::span<int32_t> out_tokens,
                                   bool from_corpus) noexcept {
     SuffixWideMatch out{};
-    const int cap = std::min(static_cast<int>(out_tokens.size()), k_suffix_wide_max_tokens);
+    const int cap = static_cast<int>(
+        std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(k_suffix_wide_max_tokens)));
     if (n_ties <= 0 || cap <= 0) return out;
     out.match_len = best_ml;
     out.from_corpus = from_corpus;
@@ -378,7 +379,8 @@ SuffixWideMatch SuffixIndex::lookup_wide(std::span<int32_t> out_tokens) const no
 
 SuffixWideMatch SuffixIndex::lookup_wide(std::span<const int32_t> context,
                                          std::span<int32_t> out_tokens) const noexcept {
-    const int cap = std::min(static_cast<int>(out_tokens.size()), k_suffix_wide_max_tokens);
+    const int cap = static_cast<int>(
+        std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(k_suffix_wide_max_tokens)));
     if (cap <= 0) return {};
     const std::span<int32_t> dst = out_tokens.first(static_cast<std::size_t>(cap));
     const SuffixWideMatch m1 = lookup_tier1(context, dst);
@@ -401,13 +403,8 @@ SuffixMatch SuffixIndex::lookup(std::span<const int32_t> context, int max_tokens
     SuffixMatch out{};
     const int cap = std::clamp(max_tokens, 0, k_suffix_max_tokens);
     if (cap <= 0) return out;
-    const SuffixWideMatch wide =
+    static_cast<SuffixWideMatch&>(out) =
         lookup_wide(context, std::span<int32_t>(out.tokens, static_cast<std::size_t>(cap)));
-    out.count = wide.count;
-    out.match_len = wide.match_len;
-    out.from_corpus = wide.from_corpus;
-    out.support = wide.support;
-    out.total_ties = wide.total_ties;
     return out;
 }
 

@@ -428,6 +428,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
+    void stage_ple_from_history(std::span<const int32_t> tokens);
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);
@@ -464,6 +465,12 @@ class Qwen4Runtime final : public ModelRuntime {
         const uint16_t* taps_ptr = nullptr;
     };
 
+    struct WideVerifyOut {
+        int accepted = 0;
+        int32_t next_tok = 0;
+        const uint16_t* taps_ptr = nullptr;
+    };
+
     void emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
                           bool sparse_qsa = true) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
@@ -471,6 +478,13 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_wide_checkpoint(bool save);
     WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, int pinned_slot,
                                 bool record_taps, bool need_final_h);
+    WideVerifyOut verify_wide_round(std::span<const int32_t> batch_tokens, int round_pos,
+                                    bool need_dflash_taps, const nn::Sampler& sampler,
+                                    const kernels::head::Workspace& hws,
+                                    const LogitModifier& modifier, TokenConstraint* constraint,
+                                    draft::Drafter& drafter);
+    const uint16_t* replay_wide_accepted(std::span<const int32_t> tokens, int round_pos,
+                                         bool need_dflash_taps, const uint16_t* decode_taps_dev);
     void rollback_recurrent_to(int accepted_idx);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
 

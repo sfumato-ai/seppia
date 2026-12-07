@@ -85,6 +85,19 @@ bool can_prefill_int8_sm86(const weights::Dense& w, int m) noexcept {
     return m >= 256 && w.rows >= 512 && w.cols >= 2048 && can_prefill_quant_dense(w, m);
 }
 
+static_assert(draft::k_suffix_wide_max_tokens + 1 < kv::k_seal_distance_tokens);
+
+std::array<std::pair<void*, std::size_t>, 4> wide_ckpt_regions(const State& st) noexcept {
+    return {{
+        {st.gdn_arena.data(), st.gdn_arena.capacity_bytes()},
+        {st.has_ple ? st.ple_state_arena.data() : nullptr,
+         st.has_ple ? st.ple_state_arena.capacity_bytes() : 0},
+        {st.qsa_tail_arena.data(), st.qsa_tail_arena.capacity_bytes()},
+        {kv::is_sealed(st.kv_fmt) ? st.kv_fixed_arena.data() : nullptr,
+         kv::is_sealed(st.kv_fmt) ? st.kv_fixed_arena.capacity_bytes() : 0},
+    }};
+}
+
 }  // namespace
 
 nn::Linear Qwen4Runtime::make_linear(const weights::Dense& w) const noexcept {
@@ -1535,13 +1548,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                                             static_cast<std::size_t>(m));
     stage_embed_if_host(tok_span);
     if (state_->has_ple) {
-        const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-        const int hist_len = static_cast<int>(state_->token_history.size());
-        const int take = std::min(n_prev, hist_len);
-        const std::span<const int32_t> prev_span(
-            take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
-            static_cast<std::size_t>(take));
-        stage_ple_async(tok_span, prev_span);
+        stage_ple_from_history(tok_span);
         state_->ple_ready_event.wait(stream_.get());
     }
 
@@ -1591,15 +1598,21 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     return state_->dev_logits;
 }
 
+void Qwen4Runtime::stage_ple_from_history(std::span<const int32_t> tokens) {
+    const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
+    const int hist_len = static_cast<int>(state_->token_history.size());
+    const int take = std::min(n_prev, hist_len);
+    const std::span<const int32_t> prev_span(
+        take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
+        static_cast<std::size_t>(take));
+    stage_ple_async(tokens, prev_span);
+}
+
 std::size_t Qwen4Runtime::wide_ckpt_bytes() const noexcept {
     constexpr std::size_t k_align_bytes = 256;
-    std::size_t total = math::align_up(state_->gdn_arena.capacity_bytes(), k_align_bytes);
-    if (state_->has_ple) {
-        total += math::align_up(state_->ple_state_arena.capacity_bytes(), k_align_bytes);
-    }
-    total += math::align_up(state_->qsa_tail_arena.capacity_bytes(), k_align_bytes);
-    if (kv::is_sealed(state_->kv_fmt)) {
-        total += math::align_up(state_->kv_fixed_arena.capacity_bytes(), k_align_bytes);
+    std::size_t total = 0;
+    for (const auto& [ptr, bytes] : wide_ckpt_regions(*state_)) {
+        if (bytes > 0 && ptr != nullptr) total += math::align_up(bytes, k_align_bytes);
     }
     return total;
 }
@@ -1610,20 +1623,12 @@ void Qwen4Runtime::copy_wide_checkpoint(bool save) {
                  "qwen4: snap_arena too small for wide checkpoint");
     auto* base = static_cast<std::byte*>(state_->snap_arena.data());
     std::size_t off = 0;
-    auto transfer = [&](void* live, std::size_t bytes) {
-        if (bytes == 0 || live == nullptr) return;
+    for (const auto& [live, bytes] : wide_ckpt_regions(*state_)) {
+        if (bytes == 0 || live == nullptr) continue;
         void* const dst = save ? static_cast<void*>(base + off) : live;
         const void* const src = save ? live : static_cast<const void*>(base + off);
         CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_.get()));
         off += math::align_up(bytes, k_align_bytes);
-    };
-    transfer(state_->gdn_arena.data(), state_->gdn_arena.capacity_bytes());
-    if (state_->has_ple) {
-        transfer(state_->ple_state_arena.data(), state_->ple_state_arena.capacity_bytes());
-    }
-    transfer(state_->qsa_tail_arena.data(), state_->qsa_tail_arena.capacity_bytes());
-    if (kv::is_sealed(state_->kv_fmt)) {
-        transfer(state_->kv_fixed_arena.data(), state_->kv_fixed_arena.capacity_bytes());
     }
 }
 
@@ -1643,21 +1648,7 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
     const int ple_layer = state_->has_ple ? model_.ple_layer_idx : -1;
-    const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
-    const int idx_ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const bool sparse_qsa = (pos0 + n) > idx_budget && (idx_budget / idx_ratio) > 0;
-
-    auto stage_ple = [&] {
-        const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-        const int hist_len = static_cast<int>(state_->token_history.size());
-        const int take = std::min(n_prev, hist_len);
-        const std::span<const int32_t> prev_span(
-            take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
-            static_cast<std::size_t>(take));
-        stage_ple_async(tokens, prev_span);
-    };
-    if (state_->has_ple && ple_layer == 0) stage_ple();
+    if (state_->has_ple && ple_layer == 0) stage_ple_from_history(tokens);
 
     nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
                               state_->prefill_scratch.capacity_bytes(), stream_.get());
@@ -1689,12 +1680,12 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
     bool hc_q8_valid = false;
     for (int il = 0; il < model_.num_layers; ++il) {
         if (il == ple_layer) {
-            if (ple_layer > 0) stage_ple();
+            if (ple_layer > 0) stage_ple_from_history(tokens);
             state_->ple_ready_event.wait(stream_.get());
         }
         run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(il, model_.num_layers, false), false, pos0, nullptr, nullptr,
-                  true, sparse_qsa, false, record_taps ? taps.data : nullptr);
+                  true, false, false, record_taps ? taps.data : nullptr);
         if (state_->has_ple && il == ple_layer) {
             state_->ple_consumed_event.record(stream_.get());
             state_->ple_dev_in_use = true;
@@ -1809,14 +1800,9 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 : std::span<const int32_t>(all_sanitized.data() + done, static_cast<std::size_t>(n));
 
         auto stage_chunk_ple = [&] {
-            const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-            const int hist_len = static_cast<int>(state_->token_history.size());
-            const int take = std::min(n_prev, hist_len);
-            const std::span<const int32_t> prev_span(
-                take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
-                static_cast<std::size_t>(take));
-            stage_ple_async(chunk_toks, prev_span);
+            stage_ple_from_history(chunk_toks);
             if (done + n < total) {
+                const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
                 const int next_n = std::min(chunk_cap, total - (done + n));
                 const std::span<const int32_t> next_toks = req.tokens.subspan(
                     static_cast<std::size_t>(done + n), static_cast<std::size_t>(next_n));

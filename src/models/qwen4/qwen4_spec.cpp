@@ -89,6 +89,84 @@ const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
     return logits;
 }
 
+Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
+    std::span<const int32_t> batch_tokens, int round_pos, bool need_dflash_taps,
+    const nn::Sampler& sampler, const kernels::head::Workspace& hws, const LogitModifier& modifier,
+    TokenConstraint* constraint, draft::Drafter& drafter) {
+    const int m = static_cast<int>(batch_tokens.size());
+    const int k_draft = m - 1;
+    copy_wide_checkpoint(true);
+    const WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, need_dflash_taps, true);
+
+    WideVerifyOut out{0, 0, wp.taps_ptr};
+    const nn::LmHead lm_head = make_lm_head();
+    const int c_mark = constraint != nullptr ? constraint->checkpoint() : 0;
+    bool mismatch = false;
+    for (int off = 0; off < m && !mismatch; off += k_max_decode_m) {
+        const int slice_m = std::min(k_max_decode_m, m - off);
+        nn::Ctx lm_ctx = nn::Ctx::over(state_->decode_scratch.data(),
+                                       state_->decode_scratch.capacity_bytes(), stream_.get());
+        const nn::Tensor<const __nv_bfloat16> h_slice{
+            wp.final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
+            model_.hidden};
+        lm_head.forward(lm_ctx, h_slice, {state_->dev_logits, slice_m, model_.vocab_size});
+        const float* slice_logits = modifier.apply(state_->dev_logits, state_->dev_logits, nullptr,
+                                                   slice_m, model_.vocab_size, stream_.get());
+        if (constraint != nullptr) {
+            const std::span<const int32_t> slice_draft =
+                slice_m > 1 ? batch_tokens.subspan(static_cast<std::size_t>(off + 1),
+                                                   static_cast<std::size_t>(slice_m - 1))
+                            : std::span<const int32_t>{};
+            apply_batch_bitmask(bitmask_buf(*state_), state_->dev_logits, model_.vocab_size,
+                                model_.vocab_size, slice_draft, constraint, stream_.get());
+            slice_logits = state_->dev_logits;
+        }
+        sampler.argmax(lm_ctx, {slice_logits, slice_m, model_.vocab_size}, state_->dev_argmax,
+                       model_.vocab_size, hws);
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_draft_tokens_pinned, state_->dev_argmax,
+                                   static_cast<std::size_t>(slice_m) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream_.get()));
+        cuda::sync_download(stream_.get());
+
+        for (int j = 0; j < slice_m; ++j) {
+            const int r = off + j;
+            const int32_t target_tok = state_->host_draft_tokens_pinned[j];
+            if (r < k_draft) {
+                if (target_tok == batch_tokens[static_cast<std::size_t>(r + 1)]) {
+                    out.accepted = r + 1;
+                } else {
+                    out.next_tok = target_tok;
+                    mismatch = true;
+                    break;
+                }
+            } else {
+                out.next_tok = target_tok;
+            }
+        }
+        if (!mismatch && constraint != nullptr && off + slice_m < m) {
+            for (int j = 0; j < slice_m; ++j) {
+                constraint->accept(batch_tokens[static_cast<std::size_t>(off + j + 1)]);
+            }
+        }
+    }
+    if (constraint != nullptr) constraint->rollback_to(c_mark);
+    drafter.on_wide_round(k_draft, out.accepted);
+    return out;
+}
+
+const uint16_t* Qwen4Runtime::replay_wide_accepted(std::span<const int32_t> tokens, int round_pos,
+                                                   bool need_dflash_taps,
+                                                   const uint16_t* decode_taps_dev) {
+    copy_wide_checkpoint(false);
+    const int n = static_cast<int>(tokens.size());
+    if (n <= k_max_decode_m) {
+        set_inputs(tokens, round_pos);
+        (void)run_decode_impl(n, true, false);
+        return decode_taps_dev;
+    }
+    return run_wide_layers(tokens, round_pos, 1, need_dflash_taps, false).taps_ptr;
+}
+
 void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
     SEPPIA_CHECK(accepted_idx >= 0 && accepted_idx < k_max_decode_m - 1,
                  "qwen4: invalid rollback snapshot index");
@@ -275,71 +353,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         if (is_wide) {
             k_draft = wide_k;
-            const int m = k_draft + 1;
             batch_tokens[0] = anchor;
-            copy_wide_checkpoint(true);
-
-            const WidePassOut wp = run_wide_layers(
-                std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
-                round_pos, 0, need_dflash_taps, true);
-            round_taps_ptr = wp.taps_ptr;
-
-            const nn::LmHead lm_head = make_lm_head();
-            const int c_mark = constraint != nullptr ? constraint->checkpoint() : 0;
-            bool mismatch = false;
-            for (int off = 0; off < m && !mismatch; off += k_max_decode_m) {
-                const int slice_m = std::min(k_max_decode_m, m - off);
-                nn::Ctx lm_ctx = nn::Ctx::over(state_->decode_scratch.data(),
-                                               state_->decode_scratch.capacity_bytes(),
-                                               stream_.get());
-                const nn::Tensor<const __nv_bfloat16> h_slice{
-                    wp.final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
-                    model_.hidden};
-                lm_head.forward(lm_ctx, h_slice,
-                                {state_->dev_logits, slice_m, model_.vocab_size});
-                const float* slice_logits =
-                    modifier.apply(state_->dev_logits, state_->dev_logits, nullptr, slice_m,
-                                   model_.vocab_size, stream_.get());
-                if (constraint != nullptr) {
-                    apply_batch_bitmask(
-                        bitmask_buf(*state_), state_->dev_logits, model_.vocab_size,
-                        model_.vocab_size,
-                        std::span<const int32_t>(batch_tokens.data() + off + 1,
-                                                 static_cast<std::size_t>(slice_m - 1)),
-                        constraint, stream_.get());
-                    slice_logits = state_->dev_logits;
-                }
-                sampler.argmax(lm_ctx, {slice_logits, slice_m, model_.vocab_size},
-                               state_->dev_argmax, model_.vocab_size, hws);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    state_->host_draft_tokens_pinned, state_->dev_argmax,
-                    static_cast<std::size_t>(slice_m) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                    stream_.get()));
-                cuda::sync_download(stream_.get());
-
-                for (int j = 0; j < slice_m; ++j) {
-                    const int r = off + j;
-                    const int32_t target_tok = state_->host_draft_tokens_pinned[j];
-                    if (r < k_draft) {
-                        if (target_tok == batch_tokens[static_cast<std::size_t>(r + 1)]) {
-                            accepted = r + 1;
-                        } else {
-                            next_tok = target_tok;
-                            mismatch = true;
-                            break;
-                        }
-                    } else {
-                        next_tok = target_tok;
-                    }
-                }
-                if (!mismatch && constraint != nullptr && off + slice_m < m) {
-                    for (int j = 0; j < slice_m; ++j) {
-                        constraint->accept(batch_tokens[static_cast<std::size_t>(off + j + 1)]);
-                    }
-                }
-            }
-            if (constraint != nullptr) constraint->rollback_to(c_mark);
-            drafter.on_wide_round(k_draft, accepted);
+            const WideVerifyOut wv = verify_wide_round(
+                std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(k_draft + 1)),
+                round_pos, need_dflash_taps, sampler, hws, modifier, constraint, drafter);
+            accepted = wv.accepted;
+            next_tok = wv.next_tok;
+            round_taps_ptr = wv.taps_ptr;
         } else {
             const int max_k =
                 std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
@@ -453,21 +473,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         if (keep_acc < k_draft) {
             if (is_wide) {
-                copy_wide_checkpoint(false);
-                const int replay_n = keep_acc + 1;
-                if (replay_n <= k_max_decode_m) {
-                    set_inputs(std::span<const int32_t>(batch_tokens.data(),
-                                                        static_cast<std::size_t>(replay_n)),
-                               round_pos);
-                    (void)run_decode_impl(replay_n, true, false);
-                    round_taps_ptr = taps_dev;
-                } else {
-                    const WidePassOut rp = run_wide_layers(
-                        std::span<const int32_t>(batch_tokens.data(),
-                                                 static_cast<std::size_t>(replay_n)),
-                        round_pos, 1, need_dflash_taps, false);
-                    round_taps_ptr = rp.taps_ptr;
-                }
+                round_taps_ptr = replay_wide_accepted(
+                    std::span<const int32_t>(batch_tokens.data(),
+                                             static_cast<std::size_t>(keep_acc + 1)),
+                    round_pos, need_dflash_taps, taps_dev);
             } else {
                 rollback_recurrent_to(keep_acc);
             }
