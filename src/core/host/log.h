@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,7 +25,13 @@ struct Entry {
     std::string message;
 };
 
+using Sink = std::function<void(std::string_view word, std::string_view fields)>;
+
 void init(Level level = Level::info);
+void set_sink(Sink sink);
+
+void progress(std::string_view word, std::string_view fields);
+void set_console_echo(bool enabled);
 void set_level(Level level);
 void emit(std::string_view word, std::string_view fields = {});
 void info(std::string_view msg);
