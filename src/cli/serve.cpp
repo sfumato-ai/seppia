@@ -1,6 +1,7 @@
 #include "cli/args.h"
 #include "cli/banner.h"
 #include "cli/commands.h"
+#include "cli/hud.h"
 #include "core/host/log.h"
 #include "core/host/os.h"
 #include "core/host/parse.h"
@@ -131,6 +132,7 @@ int serve(int argc, char** argv) {
     double repeat_penalty = 1.0;
     int repeat_last_n = 0;
     bool no_banner = false;
+    bool hud = false;
 
     ArgParser ap("seppia serve", "OpenAI-compatible HTTP/SSE server and offline seppia chat UI.");
     add_engine_flags(ap, ef);
@@ -145,6 +147,7 @@ int serve(int argc, char** argv) {
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
     ap.advanced_flag("--no-banner", "suppress startup banner", &no_banner);
+    ap.flag("--hud", "live console panel instead of per-request log lines", &hud);
     ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
               &cors_origin);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
@@ -323,6 +326,25 @@ int serve(int argc, char** argv) {
         const std::string url = "http://" + host + ":" + std::to_string(server.port());
         if (!no_banner) print_banner(stats, url, os::is_tty_stdout());
 
+        Hud panel;
+        if (hud && !os::is_tty_stdout()) {
+            log::warn("--hud needs a terminal; falling back to per-request log lines");
+        } else if (hud) {
+            Engine* engine_ptr = engine.get();
+            const std::string key_mode = api_key.empty() ? "none" : "required";
+            const bool schema_on = (so_lower == "on");
+            panel.start(
+                [engine_ptr, url, key_mode, schema_on, model_id](HudState& st) {
+                    st.stats = engine_ptr->live_stats();
+                    if (!model_id.empty()) st.stats.model_id = model_id;
+                    st.tel = serve::telemetry::sample();
+                    st.url = url;
+                    st.key_mode = key_mode;
+                    st.structured_outputs = schema_on;
+                },
+                8);
+        }
+
         bool listened = true;
         std::thread listener([&] {
             listened = server.listen();
@@ -345,6 +367,8 @@ int serve(int argc, char** argv) {
         ::close(g_stop_pipe[1]);
         g_stop_pipe[0] = g_stop_pipe[1] = -1;
 #endif
+
+        panel.stop();
 
         if (!listened) {
             log::error("listen failed on " + host + ":" + std::to_string(server.port()));
