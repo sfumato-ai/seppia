@@ -1,6 +1,8 @@
 #include "core/host/perf.h"
 
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 namespace seppia::perf {
@@ -44,22 +46,22 @@ struct PerfSinkState {
     std::atomic<bool> echo{true};
 };
 
-PerfSinkState& perf_sink_state() {
+PerfSinkState& sink_state() {
     static PerfSinkState st;
     return st;
 }
 
 void set_sink(Sink sink) {
-    auto& st = perf_sink_state();
+    auto& st = sink_state();
     std::lock_guard<std::mutex> lk(st.mu);
     st.sink = std::move(sink);
 }
 
-void set_console_echo(bool enabled) { perf_sink_state().echo.store(enabled); }
+void set_console_echo(bool enabled) { sink_state().echo.store(enabled); }
 
 void State::emit(const Summary& s) const {
     {
-        auto& sink_st = perf_sink_state();
+        auto& sink_st = sink_state();
         std::lock_guard<std::mutex> lk(sink_st.mu);
         if (sink_st.sink) sink_st.sink(s);
         if (!sink_st.echo.load()) return;

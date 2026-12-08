@@ -2,6 +2,7 @@
 #include "cli/banner.h"
 #include "cli/commands.h"
 #include "cli/hud.h"
+#include "cli/sfumato_ui.h"
 #include "core/host/log.h"
 #include "core/host/os.h"
 #include "core/host/parse.h"
@@ -262,7 +263,13 @@ int serve(int argc, char** argv) {
 
         const auto t_start = std::chrono::steady_clock::now();
         const text::ChatFormat fmt = models::load_chat_format(options.model_path);
-        std::unique_ptr<Engine> engine = open_engine(options);
+        std::unique_ptr<Engine> engine;
+        {
+            const std::string load_label =
+                !model_id.empty() ? model_id : options.model_path.stem().string();
+            LoadProgressHud loader(!no_banner && os::is_tty_stdout(), load_label);
+            engine = open_engine(options);
+        }
 
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = max_queue;
@@ -324,7 +331,7 @@ int serve(int argc, char** argv) {
             stats.ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         }
         const std::string url = "http://" + host + ":" + std::to_string(server.port());
-        if (!no_banner) print_banner(stats, url, os::is_tty_stdout());
+        if (!no_banner) print_banner(stats, url, has_colour());
 
         Hud panel;
         if (hud && !os::is_tty_stdout()) {

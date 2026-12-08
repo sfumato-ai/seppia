@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace seppia::cli {
@@ -58,7 +59,7 @@ struct HudState {
     double median_tok_s = 0.0;
 };
 
-std::string format_hud(const HudState& state, bool color, std::size_t rows);
+std::string format_hud(const HudState& state, bool color, std::size_t rows, int term_cols = 0);
 
 class HudTracker {
   public:
@@ -86,6 +87,21 @@ class HudTracker {
     double prefill_mark_s_ = 0.0;
 };
 
+class LoadProgressHud {
+  public:
+    explicit LoadProgressHud(bool enabled, std::string default_label = {});
+    ~LoadProgressHud();
+
+    LoadProgressHud(const LoadProgressHud&) = delete;
+    LoadProgressHud& operator=(const LoadProgressHud&) = delete;
+
+    void stop();
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class Hud {
   public:
     using Refresh = std::function<void(HudState&)>;
@@ -104,4 +120,4 @@ class Hud {
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace seppia::cli
+}

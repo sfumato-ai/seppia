@@ -1,6 +1,7 @@
 #include "seppia/engine.h"
 
 #include "core/cuda/check.h"
+#include "core/host/log.h"
 #include "core/host/math.h"
 #include "core/host/parse.h"
 #include "core/host/perf.h"
@@ -160,6 +161,10 @@ class LiveEngine final : public Engine {
             has_native_mtp &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
              (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
+        if (drafter_kind != draft::Kind::none) {
+            log::progress("load", "done=0 total=0 label=" +
+                                      std::string(draft::name_of(drafter_kind)) + " drafter");
+        }
         if (use_native_mtp) {
             drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings,
                                                      resolved.profile.ctx.tokens);
@@ -170,6 +175,7 @@ class LiveEngine final : public Engine {
         }
         runtime_->bind_drafter(drafter_.get());
 
+        log::progress("load", "done=0 total=0 label=warmup");
         runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
             resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config()));
 

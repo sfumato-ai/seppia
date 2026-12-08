@@ -5,6 +5,7 @@
 #include "core/cuda/check.h"
 #include "core/cuda/uploader.h"
 #include "core/host/check.h"
+#include "core/host/log.h"
 #include "core/host/checkpoint.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"
@@ -1706,6 +1707,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                      moe_plan.host_layers, model.num_layers);
     }
 
+    log::progress("load", "done=0 total=" + std::to_string(model.num_layers) + " label=weights");
     for (int il = 0; il < model.num_layers; ++il) {
         LayerWeights& lw = w->layers[static_cast<std::size_t>(il)];
         lw.idx = il;
@@ -1890,6 +1892,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         if (ld.exl3_moe_layers() > 0 && ((il + 1) % 8) == 0) {
             ld.flush();
         }
+        log::progress("load", "done=" + std::to_string(il + 1) + " total=" +
+                                  std::to_string(model.num_layers) + " label=weights");
     }
 
     ld.flush();
@@ -1969,6 +1973,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
 std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                              Stream stream) {
+    log::progress("load", "done=0 total=0 label=mtp drafter");
     checkpoint::Bundle bundle(cfg.model_path);
     cuda::Uploader uploader;
 
