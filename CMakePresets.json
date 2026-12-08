@@ -77,14 +77,12 @@
     },
     {
       "name": "cpu-asan",
+      "inherits": "cpu-tests",
       "displayName": "CPU-only tests with ASan + UBSan + LSan",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "SEPPIA_ENABLE_CUDA": "OFF",
-        "SEPPIA_BUILD_TESTS": "ON",
-        "SEPPIA_BUILD_CLI": "OFF",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined,float-cast-overflow",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined,float-cast-overflow"
@@ -92,14 +90,12 @@
     },
     {
       "name": "cpu-tsan",
+      "inherits": "cpu-tests",
       "displayName": "CPU-only tests with TSan",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "SEPPIA_ENABLE_CUDA": "OFF",
-        "SEPPIA_BUILD_TESTS": "ON",
-        "SEPPIA_BUILD_CLI": "OFF",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
@@ -171,27 +167,13 @@
     },
     {
       "name": "cpu-asan",
-      "configurePreset": "cpu-asan",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "cpu"
-        }
-      }
+      "inherits": "cpu-tests",
+      "configurePreset": "cpu-asan"
     },
     {
       "name": "cpu-tsan",
-      "configurePreset": "cpu-tsan",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "cpu"
-        }
-      }
+      "inherits": "cpu-tests",
+      "configurePreset": "cpu-tsan"
     }
   ],
   "workflowPresets": [

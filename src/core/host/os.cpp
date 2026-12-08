@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -165,22 +166,25 @@ std::size_t round_up_page_checked(std::size_t bytes) {
 }
 #endif
 
+std::optional<std::size_t> parse_u64(std::string_view sv) noexcept {
+    sv = parse::trim_ascii(sv);
+    if (sv.empty() || sv.front() < '0' || sv.front() > '9') return std::nullopt;
+    std::size_t val = 0;
+    const char* end = sv.data() + sv.size();
+    const auto [ptr, ec] = std::from_chars(sv.data(), end, val);
+    if (ec != std::errc{} || ptr != end) return std::nullopt;
+    return val;
+}
+
 std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
     try {
         std::ifstream in(path);
-        std::string tok;
-        if (!(in >> tok) || tok == "max") return std::nullopt;
-        if (tok.empty() || tok[0] < '0' || tok[0] > '9') return std::nullopt;
-        errno = 0;
-        char* end = nullptr;
-        const unsigned long long val = std::strtoull(tok.c_str(), &end, 10);
-        if (errno == ERANGE || end == tok.c_str() || *end != 0) return std::nullopt;
-        if constexpr (sizeof(unsigned long long) > sizeof(std::size_t)) {
-            if (val > static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max())) {
-                return std::nullopt;
-            }
+        std::string line;
+        if (!std::getline(in, line)) return std::nullopt;
+        for (std::string extra; std::getline(in, extra);) {
+            if (!parse::trim_ascii(extra).empty()) return std::nullopt;
         }
-        return static_cast<std::size_t>(val);
+        return parse_u64(line);
     } catch (...) {
         return std::nullopt;
     }
@@ -189,10 +193,12 @@ std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
 std::size_t read_cgroup_stat_field(const fs::path& path, std::string_view field) noexcept {
     try {
         std::ifstream in(path);
-        std::string key;
-        unsigned long long val = 0;
-        while (in >> key >> val) {
-            if (key == field) return static_cast<std::size_t>(val);
+        for (std::string line; std::getline(in, line);) {
+            const std::string_view sv = parse::trim_ascii(line);
+            const std::size_t sp = sv.find_first_of(" \t");
+            if (sp != std::string_view::npos && sv.substr(0, sp) == field) {
+                return parse_u64(sv.substr(sp + 1)).value_or(0);
+            }
         }
     } catch (...) {
     }
@@ -1392,8 +1398,8 @@ HostMemInfo host_mem_info() noexcept {
     info.commit_available_bytes = lm.available;
     info.reclaimable_ws_bytes = 0;
 #ifdef __linux__
-    info = detail::clamp_host_mem_with_cgroup(
-        info, detail::read_cgroup_v2_mem_at("/proc/self/cgroup", "/sys/fs/cgroup"));
+    info = detail::clamp_cgroup_mem(
+        info, detail::read_cgroup_mem("/proc/self/cgroup", "/sys/fs/cgroup"));
 #endif
 #endif
     if (const std::size_t over = ram_override_bytes(); over > 0) {
@@ -1408,8 +1414,8 @@ HostMemInfo host_mem_info() noexcept {
 
 namespace detail {
 
-CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path,
-                                   const fs::path& cgroup_root) noexcept {
+CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
+                             const fs::path& cgroup_root) noexcept {
     CgroupMemCap cap;
     try {
         std::ifstream cg(proc_cgroup_path);
@@ -1427,6 +1433,7 @@ CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path,
         while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n' || rel.back() == '/')) {
             rel.pop_back();
         }
+        constexpr std::size_t k_max_depth = 64;
         std::vector<fs::path> dirs;
         dirs.push_back(cgroup_root);
         std::size_t pos = 0;
@@ -1436,26 +1443,22 @@ CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path,
                 slash == std::string_view::npos ? std::string_view(rel).substr(pos)
                                                 : std::string_view(rel).substr(pos, slash - pos);
             if (!part.empty() && part != ".") {
-                if (part == "..") return cap;
+                if (part == ".." || dirs.size() >= k_max_depth) return cap;
                 dirs.push_back(dirs.back() / part);
             }
             if (slash == std::string_view::npos) break;
             pos = slash + 1;
         }
-        constexpr std::size_t k_max_depth = 64;
-        const std::size_t start = dirs.size();
-        const std::size_t stop = start > k_max_depth ? start - k_max_depth : 0;
-        for (std::size_t i = start; i > stop; --i) {
+        for (std::size_t i = dirs.size(); i > 0; --i) {
             const fs::path& dir = dirs[i - 1];
             if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
-                cap.limit = std::min(cap.limit, *lim);
+                cap.limit_bytes = std::min(cap.limit_bytes, *lim);
                 const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
                 const std::size_t inactive_file =
                     read_cgroup_stat_field(dir / "memory.stat", "inactive_file");
-                const std::size_t free_part = *lim > cur ? *lim - cur : std::size_t{0};
-                const std::size_t avail =
-                    inactive_file >= *lim - free_part ? *lim : (free_part + inactive_file);
-                cap.available = std::min(cap.available, avail);
+                const std::size_t used = cur > inactive_file ? cur - inactive_file : std::size_t{0};
+                const std::size_t avail = *lim > used ? *lim - used : std::size_t{0};
+                cap.available_bytes = std::min(cap.available_bytes, avail);
             }
         }
     } catch (...) {
@@ -1463,11 +1466,13 @@ CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path,
     return cap;
 }
 
-HostMemInfo clamp_host_mem_with_cgroup(HostMemInfo info, const CgroupMemCap& cg) noexcept {
-    if (cg.limit < std::numeric_limits<std::size_t>::max()) {
-        info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
-        info.available_bytes = std::min(info.available_bytes, cg.available);
-        info.commit_available_bytes = std::min(info.commit_available_bytes, cg.available);
+HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept {
+    if (cg.limit_bytes < std::numeric_limits<std::size_t>::max()) {
+        info.total_bytes =
+            info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit_bytes) : cg.limit_bytes;
+        const std::size_t max_avail = std::min(info.total_bytes, cg.available_bytes);
+        info.available_bytes = std::min(info.available_bytes, max_avail);
+        info.commit_available_bytes = std::min(info.commit_available_bytes, max_avail);
         info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
     }
     return info;

@@ -133,13 +133,13 @@ void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 namespace detail {
 
 struct CgroupMemCap {
-    std::size_t limit = std::numeric_limits<std::size_t>::max();
-    std::size_t available = std::numeric_limits<std::size_t>::max();
+    std::size_t limit_bytes = std::numeric_limits<std::size_t>::max();
+    std::size_t available_bytes = std::numeric_limits<std::size_t>::max();
 };
 
-CgroupMemCap read_cgroup_v2_mem_at(const std::filesystem::path& proc_cgroup_path,
-                                   const std::filesystem::path& cgroup_root) noexcept;
-HostMemInfo clamp_host_mem_with_cgroup(HostMemInfo info, const CgroupMemCap& cg) noexcept;
+CgroupMemCap read_cgroup_mem(const std::filesystem::path& proc_cgroup_path,
+                             const std::filesystem::path& cgroup_root) noexcept;
+HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept;
 
 }  // namespace detail
 
