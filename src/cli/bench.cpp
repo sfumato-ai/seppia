@@ -120,11 +120,11 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
 int bench(int argc, char** argv) {
     BenchFlags f;
     ArgParser ap("seppia bench", "End-to-end llm-serving-bench v3.3 and throughput benchmark.");
-    add_bench_flags(ap, f);
+    add_flags(ap, f);
     ap.parse(argc, argv);
 
     try {
-        validate_bench_flags(f);
+        check_flags(f);
     } catch (const std::invalid_argument& e) {
         std::cerr << "seppia bench: error: " << e.what() << "\n";
         return 2;

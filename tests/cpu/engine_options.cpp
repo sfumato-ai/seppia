@@ -764,14 +764,18 @@ void test_doctor_build_info() {
 }
 
 void test_cli_flag_fixes_and_subcommands() {
-    auto parse_engine = [](std::initializer_list<const char*> args) {
+    auto parse_argv = [](cli::ArgParser& ap, std::initializer_list<const char*> args) {
         std::vector<std::string> storage(args.begin(), args.end());
         std::vector<char*> argv;
+        argv.reserve(storage.size());
         for (std::string& s : storage) argv.push_back(s.data());
+        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+    };
+    auto parse_engine = [&](std::initializer_list<const char*> args) {
         cli::ArgParser ap("seppia", "test");
         cli::EngineFlags flags{};
         cli::add_engine_flags(ap, flags);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        parse_argv(ap, args);
         return cli::build_engine_options(ap, flags);
     };
 
@@ -878,22 +882,16 @@ void test_cli_flag_fixes_and_subcommands() {
         ap_sb.flag("--no-tools", "drop", &no_tools);
         ap_sb.exclusive({"--include-tools", "--no-tools"});
         SEPPIA_TEST_CHECK(ap_sb.help().find("-o, --out PATH") != std::string::npos);
-        std::vector<std::string> ok_args = {"seppia", "-o", "/tmp/x.bin", "--include-tools"};
-        std::vector<char*> ok_argv;
-        for (std::string& s : ok_args) ok_argv.push_back(s.data());
-        ap_sb.parse_or_throw(static_cast<int>(ok_argv.size()), ok_argv.data());
+        parse_argv(ap_sb, {"seppia", "-o", "/tmp/x.bin", "--include-tools"});
         SEPPIA_TEST_CHECK(ap_sb.given("--include-tools") && !no_tools);
     }
 
-    auto run_serve = [](std::initializer_list<const char*> args) {
-        std::vector<std::string> storage(args.begin(), args.end());
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
+    auto run_serve = [&](std::initializer_list<const char*> args) {
         cli::ArgParser ap("seppia serve", "test");
         cli::ServeFlags f{};
-        cli::add_serve_flags(ap, f);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        cli::validate_serve_flags(ap, f, 4096);
+        cli::add_flags(ap, f);
+        parse_argv(ap, args);
+        cli::check_flags(ap, f, 4096);
     };
     run_serve({"seppia", "model", "--cors-origin", "https://example.com", "--max-model-len", "0"});
     SEPPIA_TEST_THROWS(run_serve({"seppia", "model", "--cors-origin", "*\r\nX-Injected: 1"}),
@@ -903,85 +901,85 @@ void test_cli_flag_fixes_and_subcommands() {
     {
         cli::ArgParser ap("seppia serve", "test");
         cli::ServeFlags f{};
-        cli::add_serve_flags(ap, f);
+        cli::add_flags(ap, f);
         f.cors_origin = std::string("https://a") + '\0' + "b";
-        SEPPIA_TEST_THROWS(cli::validate_serve_flags(ap, f, 4096), std::invalid_argument);
+        SEPPIA_TEST_THROWS(cli::check_flags(ap, f, 4096), std::invalid_argument);
     }
     SEPPIA_TEST_THROWS(run_serve({"seppia", "model", "--max-model-len", "-1"}), std::invalid_argument);
 
-    auto run_bench = [](std::initializer_list<const char*> args) {
-        std::vector<std::string> storage(args.begin(), args.end());
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
+    auto run_bench = [&](std::initializer_list<const char*> args) {
         cli::ArgParser ap("seppia bench", "test");
         cli::BenchFlags f{};
-        cli::add_bench_flags(ap, f);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        cli::validate_bench_flags(f);
+        cli::add_flags(ap, f);
+        parse_argv(ap, args);
+        cli::check_flags(f);
     };
     run_bench({"seppia", "model", "--tokens", "64", "--runs", "1", "--repeat-long", "1", "--limit", "0",
                "--temperature", "0.7"});
-    SEPPIA_TEST_THROWS(run_bench({"seppia", "model", "--tokens", "0"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_bench({"seppia", "model", "--runs", "0"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_bench({"seppia", "model", "--repeat-long", "0"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_bench({"seppia", "model", "--limit", "-1"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_bench({"seppia", "model", "--temperature", "-0.1"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_bench({"seppia", "model", "--temperature", "2.5"}), std::invalid_argument);
+    for (const auto& bad : std::initializer_list<std::initializer_list<const char*>>{
+             {"seppia", "model", "--tokens", "0"},
+             {"seppia", "model", "--runs", "0"},
+             {"seppia", "model", "--repeat-long", "0"},
+             {"seppia", "model", "--limit", "-1"},
+             {"seppia", "model", "--temperature", "-0.1"},
+             {"seppia", "model", "--temperature", "2.5"},
+         }) {
+        SEPPIA_TEST_THROWS(run_bench(bad), std::invalid_argument);
+    }
 
-    auto run_validate = [](std::initializer_list<const char*> args) {
-        std::vector<std::string> storage(args.begin(), args.end());
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
+    auto run_validate = [&](std::initializer_list<const char*> args) {
         cli::ArgParser ap("seppia validate", "test");
         cli::ValidateFlags f{};
-        cli::add_validate_flags(ap, f);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        cli::validate_validate_flags(ap, f);
+        cli::add_flags(ap, f);
+        parse_argv(ap, args);
+        cli::check_flags(ap, f);
     };
-    run_validate({"seppia", "model", "--decode-steps", "0", "--min-top1", "0.95"});
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--record-logits", "a", "--compare-logits", "b"}),
-                       cli::ArgError);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--generate", "--path", "16"}), cli::ArgError);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--gen-tokens", "8", "--verify-path", "f.json"}),
-                       cli::ArgError);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--decode-steps", "-1"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--gen-tokens", "0"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--path", "0"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--temperature", "2.5"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--tie-margin", "-0.1"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--max-kl", "-0.1"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--max-mean-kl", "-0.1"}), std::invalid_argument);
-    SEPPIA_TEST_THROWS(run_validate({"seppia", "model", "--min-top1", "1.1"}), std::invalid_argument);
+    run_validate({"seppia", "model", "--decode-steps", "0", "--max-gap-rate", "0.5", "--min-top1", "0.95"});
+    for (const auto& conflict : std::initializer_list<std::initializer_list<const char*>>{
+             {"seppia", "model", "--record-logits", "a", "--compare-logits", "b"},
+             {"seppia", "model", "--generate", "--path", "16"},
+             {"seppia", "model", "--gen-tokens", "8", "--verify-path", "f.json"},
+         }) {
+        SEPPIA_TEST_THROWS(run_validate(conflict), cli::ArgError);
+    }
+    for (const auto& bad : std::initializer_list<std::initializer_list<const char*>>{
+             {"seppia", "model", "--decode-steps", "-1"},
+             {"seppia", "model", "--gen-tokens", "0"},
+             {"seppia", "model", "--path", "0"},
+             {"seppia", "model", "--temperature", "2.5"},
+             {"seppia", "model", "--tie-margin", "-0.1"},
+             {"seppia", "model", "--max-gap-rate", "-0.5"},
+             {"seppia", "model", "--max-gap-rate", "nan"},
+             {"seppia", "model", "--max-kl", "-0.1"},
+             {"seppia", "model", "--max-mean-kl", "-0.1"},
+             {"seppia", "model", "--min-top1", "1.1"},
+         }) {
+        SEPPIA_TEST_THROWS(run_validate(bad), std::invalid_argument);
+    }
 
-    auto run_doctor = [](std::initializer_list<const char*> args) {
-        std::vector<std::string> storage(args.begin(), args.end());
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
+    auto run_doctor = [&](std::initializer_list<const char*> args) {
         cli::ArgParser ap("seppia doctor", "test");
         cli::DoctorFlags f{};
-        cli::add_doctor_flags(ap, f);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        cli::validate_doctor_flags(f);
+        cli::add_flags(ap, f);
+        parse_argv(ap, args);
+        cli::check_flags(f);
     };
     run_doctor({"seppia", "--device", "0"});
     SEPPIA_TEST_THROWS(run_doctor({"seppia", "--device", "-1"}), std::invalid_argument);
 
-    auto run_warmup = [](std::initializer_list<const char*> args) {
-        std::vector<std::string> storage(args.begin(), args.end());
-        std::vector<char*> argv;
-        for (std::string& s : storage) argv.push_back(s.data());
+    auto run_warmup = [&](std::initializer_list<const char*> args) {
         cli::ArgParser ap("seppia warmup", "test");
         cli::WarmupFlags f{};
-        cli::add_warmup_flags(ap, f);
-        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
-        const Options opt = cli::build_engine_options(ap, f.engine);
-        cli::validate_warmup_flags(ap, f, opt);
+        cli::add_flags(ap, f);
+        parse_argv(ap, args);
+        const Options opt = cli::build_engine_options(ap, f.engine, true);
+        cli::check_flags(ap, f, opt);
         return opt;
     };
     {
         cli::ArgParser ap("seppia warmup", "test");
         cli::WarmupFlags f{};
-        cli::add_warmup_flags(ap, f);
+        cli::add_flags(ap, f);
         SEPPIA_TEST_CHECK(ap.help().find("opencode-build") != std::string::npos);
     }
     {
@@ -989,10 +987,20 @@ void test_cli_flag_fixes_and_subcommands() {
         const Options opt = run_warmup({"seppia", "--dry-run"});
         SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/env-model"));
     }
+    {
+        test::ScopedEnv e_kvd("SEPPIA_KV_DISK_DIR", "");
+        const Options opt = run_warmup({"seppia", "model", "--kv-disk-budget", "32gb"});
+        SEPPIA_TEST_CHECK(opt.tier.disk_dir.has_value());
+        SEPPIA_TEST_EQ(opt.tier.disk_dir->filename().string(), std::string("kv"));
+        SEPPIA_TEST_CHECK(opt.tier.disk_budget_bytes == (std::size_t{32} << 30));
+    }
     SEPPIA_TEST_THROWS(
         (void)run_warmup({"seppia", "model", "--preset", "opencode", "--messages", "req.json"}),
         cli::ArgError);
     SEPPIA_TEST_THROWS((void)run_warmup({"seppia", "model", "--kv-disk", "off"}), std::invalid_argument);
+    SEPPIA_TEST_THROWS(
+        (void)run_warmup({"seppia", "model", "--kv-disk", "off", "--kv-disk-budget", "32gb"}),
+        std::invalid_argument);
 }
 
 int main() {

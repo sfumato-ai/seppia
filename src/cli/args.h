@@ -226,21 +226,21 @@ struct DoctorFlags {
 
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
-Options build_engine_options(const ArgParser& ap, const EngineFlags& flags);
+Options build_engine_options(const ArgParser& ap, const EngineFlags& flags, bool default_kv_disk = false);
 
-void add_serve_flags(ArgParser& ap, ServeFlags& flags);
-void validate_serve_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
+void add_flags(ArgParser& ap, ServeFlags& flags);
+void check_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
 
-void add_bench_flags(ArgParser& ap, BenchFlags& flags);
-void validate_bench_flags(const BenchFlags& flags);
+void add_flags(ArgParser& ap, BenchFlags& flags);
+void check_flags(const BenchFlags& flags);
 
-void add_validate_flags(ArgParser& ap, ValidateFlags& flags);
-void validate_validate_flags(const ArgParser& ap, const ValidateFlags& flags);
+void add_flags(ArgParser& ap, ValidateFlags& flags);
+void check_flags(const ArgParser& ap, const ValidateFlags& flags);
 
-void add_warmup_flags(ArgParser& ap, WarmupFlags& flags);
-void validate_warmup_flags(const ArgParser& ap, const WarmupFlags& flags, const Options& opt);
+void add_flags(ArgParser& ap, WarmupFlags& flags);
+void check_flags(const ArgParser& ap, const WarmupFlags& flags, const Options& opt);
 
-void add_doctor_flags(ArgParser& ap, DoctorFlags& flags);
-void validate_doctor_flags(const DoctorFlags& flags);
+void add_flags(ArgParser& ap, DoctorFlags& flags);
+void check_flags(const DoctorFlags& flags);
 
 }

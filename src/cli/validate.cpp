@@ -599,11 +599,11 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
 int validate(int argc, char** argv) {
     ValidateFlags f;
     ArgParser ap("seppia validate", "Verify logits, greedy generation, and speculative invariance.");
-    add_validate_flags(ap, f);
+    add_flags(ap, f);
     ap.parse(argc, argv);
 
     try {
-        validate_validate_flags(ap, f);
+        check_flags(ap, f);
     } catch (const std::invalid_argument& e) {
         std::cerr << "seppia validate: error: " << e.what() << "\n";
         return 2;

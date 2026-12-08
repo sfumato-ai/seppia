@@ -65,18 +65,19 @@ int warmup(int argc, char** argv) {
     ArgParser ap("seppia warmup",
                  "Prefill an agent's system prompt + tool schemas once and park the KV on NVMe,\n"
                  "so turn 1 of every new session restores the prefix instead of prefilling it.");
-    add_warmup_flags(ap, f);
+    add_flags(ap, f);
     ap.parse(argc, argv);
 
+    Options opt;
     try {
-        Options opt = build_engine_options(ap, f.engine);
-        try {
-            validate_warmup_flags(ap, f, opt);
-        } catch (const std::invalid_argument& e) {
-            std::fprintf(stderr, "%sseppia warmup: error: %s\n", ap.usage().c_str(), e.what());
-            return 2;
-        }
+        opt = build_engine_options(ap, f.engine, true);
+        check_flags(ap, f, opt);
+    } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "%sseppia warmup: error: %s\n", ap.usage().c_str(), e.what());
+        return 2;
+    }
 
+    try {
         warm::Plan plan = f.messages.empty() ? warm::preset(f.preset) : warm::load(f.messages);
         if (ap.given("--effort")) plan.effort = f.effort;
         const text::ChatFormat fmt = models::load_chat_format(opt.model_path);
@@ -86,8 +87,6 @@ int warmup(int argc, char** argv) {
                     plan.tools.size(), os::hex_u64(warm::digest(ids)).c_str());
         if (f.dry_run) return 0;
         const bool has_disk_flag = ap.given("--kv-disk");
-        if (!opt.tier.disk_dir.has_value()) opt.tier.disk_dir = default_kv_disk_dir();
-        if (!opt.tier.disk_budget_bytes.has_value()) opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
         opt.tier.host_mode = tier::HostMode::disabled;
         if (static_cast<int>(ids.size()) < opt.tier.min_park_tokens) {
             throw std::runtime_error("prefix has " + std::to_string(ids.size()) +

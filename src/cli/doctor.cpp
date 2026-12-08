@@ -223,11 +223,11 @@ void check_history() {
 int doctor(int argc, char** argv) {
     DoctorFlags f;
     ArgParser ap("seppia doctor", "Check build metadata, GPU, model sidecars, KV disk cache, and suffix corpora.");
-    add_doctor_flags(ap, f);
+    add_flags(ap, f);
     ap.parse(argc, argv);
 
     try {
-        validate_doctor_flags(f);
+        check_flags(f);
     } catch (const std::invalid_argument& e) {
         std::fprintf(stderr, "seppia doctor: error: %s\n", e.what());
         return 2;

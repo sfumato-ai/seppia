@@ -110,11 +110,11 @@ bool is_loopback_host(std::string_view host) {
 int serve(int argc, char** argv) {
     ServeFlags f;
     ArgParser ap("seppia serve", "OpenAI-compatible HTTP/SSE server and offline seppia chat UI.");
-    add_serve_flags(ap, f);
+    add_flags(ap, f);
     ap.parse(argc, argv);
 
     try {
-        validate_serve_flags(ap, f, image::k_max_tokens);
+        check_flags(ap, f, image::k_max_tokens);
     } catch (const std::invalid_argument& e) {
         std::cerr << "seppia serve: error: " << e.what() << "\n";
         return 2;

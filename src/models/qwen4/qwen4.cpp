@@ -63,7 +63,7 @@ void grow_and_zero(cuda::Heap& heap, void* base, std::size_t target_bytes, std::
     }
 }
 
-std::unique_ptr<ModelRuntime> create_qwen4(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
 }
 
@@ -139,7 +139,7 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     return was_active != any_active();
 }
 
-void register_family() { register_factory(ArchFamily::qwen4, &create_qwen4); }
+void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
 
 Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
@@ -166,7 +166,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     if (has_layer_override(cfg_.policy.wproj) || has_layer_override(cfg_.policy.wo)) {
         throw std::invalid_argument(
             "qwen4: per-layer --layer-policy overrides are not supported on Qwen4 models "
-            "(only head= is supported)");
+            "(only head:<fmt> is supported)");
     }
 
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);

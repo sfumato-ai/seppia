@@ -81,6 +81,14 @@ bool one_of(std::string_view value, std::initializer_list<std::string_view> name
     return std::find(names.begin(), names.end(), lower) != names.end();
 }
 
+void check_range(double v, double lo, double hi, const char* msg) {
+    if (!(v >= lo && v <= hi)) throw std::invalid_argument(msg);
+}
+
+void check_nonneg(double v, const char* msg) {
+    if (!(v >= 0.0 && std::isfinite(v))) throw std::invalid_argument(msg);
+}
+
 }
 
 ArgParser::ArgParser(std::string prog, std::string description)
@@ -522,7 +530,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
 }
 
-Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
+Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool default_kv_disk) {
     Options opt = options_from_env();
 
     if (!f.model.empty()) opt.model_path = f.model;
@@ -624,14 +632,19 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
     if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);
     if (ap.given("--moe-host-mb")) opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
+    bool kv_disk_disabled = false;
     if (ap.given("--kv-disk")) {
         const std::string v = parse::ascii_lower(f.kv_disk);
         if (v == "off") {
+            kv_disk_disabled = true;
             opt.tier.disk_dir.reset();
             opt.tier.disk_budget_bytes.reset();
         } else {
             opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : std::filesystem::path(f.kv_disk);
         }
+    }
+    if (default_kv_disk && !kv_disk_disabled && !opt.tier.disk_dir.has_value()) {
+        opt.tier.disk_dir = default_kv_disk_dir();
     }
     if (ap.given("--kv-disk-budget")) {
         if (!opt.tier.disk_dir.has_value()) {
@@ -657,7 +670,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     return opt;
 }
 
-void add_serve_flags(ArgParser& ap, ServeFlags& f) {
+void add_flags(ArgParser& ap, ServeFlags& f) {
     add_engine_flags(ap, f.engine);
     ap.section("serve options");
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &f.host);
@@ -684,10 +697,7 @@ void add_serve_flags(ArgParser& ap, ServeFlags& f) {
               &f.repeat_last_n);
     ap.toggle("--structured-outputs", "on|off",
               "enforce response_format JSON schemas via XGrammar (default: on)",
-              &f.structured_outputs_opt, "on", [](std::string_view v) {
-                  const std::string lo = parse::ascii_lower(v);
-                  return lo == "on" || lo == "off";
-              });
+              &f.structured_outputs_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
     ap.alias("--no-structured-outputs", "--structured-outputs", "off");
     ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)",
                        &f.image_max_tokens);
@@ -698,34 +708,26 @@ void add_serve_flags(ArgParser& ap, ServeFlags& f) {
                        &f.max_image_tokens);
 }
 
-void validate_serve_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_tokens) {
+void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_tokens) {
     if (f.image_max_tokens < 1 || f.image_max_tokens > max_single_image_tokens || f.max_images < 0 ||
         f.max_image_tokens < 0) {
         throw std::invalid_argument("invalid image limits");
     }
-    if (f.max_model_len < 0) {
-        throw std::invalid_argument("--max-model-len must be >= 0");
-    }
+    if (f.max_model_len < 0) throw std::invalid_argument("--max-model-len must be >= 0");
     if (f.cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
         throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
     }
-    if (ap.given("--temperature") && !(f.temperature >= 0.0 && f.temperature <= 2.0)) {
-        throw std::invalid_argument("--temperature must be in [0, 2]");
-    }
+    if (ap.given("--temperature")) check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
     if (ap.given("--top-p") && !(f.top_p > 0.0 && f.top_p <= 1.0)) {
         throw std::invalid_argument("--top-p must be in (0, 1]");
     }
-    if (ap.given("--top-k") && f.top_k < 0) {
-        throw std::invalid_argument("--top-k must be >= 0 (0 = off)");
+    if (ap.given("--top-k") && f.top_k < 0) throw std::invalid_argument("--top-k must be >= 0 (0 = off)");
+    if (ap.given("--min-p")) check_range(f.min_p, 0.0, 1.0, "--min-p must be in [0, 1]");
+    if (ap.given("--presence-penalty")) {
+        check_range(f.presence_penalty, -2.0, 2.0, "--presence-penalty must be in [-2, 2]");
     }
-    if (ap.given("--min-p") && !(f.min_p >= 0.0 && f.min_p <= 1.0)) {
-        throw std::invalid_argument("--min-p must be in [0, 1]");
-    }
-    if (ap.given("--presence-penalty") && !(f.presence_penalty >= -2.0 && f.presence_penalty <= 2.0)) {
-        throw std::invalid_argument("--presence-penalty must be in [-2, 2]");
-    }
-    if (ap.given("--frequency-penalty") && !(f.frequency_penalty >= -2.0 && f.frequency_penalty <= 2.0)) {
-        throw std::invalid_argument("--frequency-penalty must be in [-2, 2]");
+    if (ap.given("--frequency-penalty")) {
+        check_range(f.frequency_penalty, -2.0, 2.0, "--frequency-penalty must be in [-2, 2]");
     }
     if (ap.given("--repeat-penalty") && !(f.repeat_penalty > 0.0 && std::isfinite(f.repeat_penalty))) {
         throw std::invalid_argument("--repeat-penalty must be > 0");
@@ -736,13 +738,12 @@ void validate_serve_flags(const ArgParser& ap, const ServeFlags& f, int max_sing
     if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
         throw std::invalid_argument("invalid --port or --max-queue");
     }
-    const std::string so_lower = parse::ascii_lower(parse::trim_ascii(f.structured_outputs_opt));
-    if (so_lower != "on" && so_lower != "off") {
+    if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
         throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
     }
 }
 
-void add_bench_flags(ArgParser& ap, BenchFlags& f) {
+void add_flags(ArgParser& ap, BenchFlags& f) {
     add_engine_flags(ap, f.engine);
     ap.section("bench options");
     ap.option("--suite", "SUITE", "benchmark suite: v3 (default), all, smoke, short, code, agent, long",
@@ -759,17 +760,15 @@ void add_bench_flags(ArgParser& ap, BenchFlags& f) {
     ap.option("--temperature", "F", "sampling temperature (default: 0.0)", &f.temperature);
 }
 
-void validate_bench_flags(const BenchFlags& f) {
+void check_flags(const BenchFlags& f) {
     if (f.tokens <= 0) throw std::invalid_argument("--tokens must be > 0");
     if (f.runs <= 0) throw std::invalid_argument("--runs must be > 0");
     if (f.repeat_long <= 0) throw std::invalid_argument("--repeat-long must be > 0");
     if (f.limit < 0) throw std::invalid_argument("--limit must be >= 0");
-    if (!(f.temperature >= 0.0 && f.temperature <= 2.0)) {
-        throw std::invalid_argument("--temperature must be in [0, 2]");
-    }
+    check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
 }
 
-void add_validate_flags(ArgParser& ap, ValidateFlags& f) {
+void add_flags(ArgParser& ap, ValidateFlags& f) {
     add_engine_flags(ap, f.engine);
     ap.section("validate options");
     ap.option("--golden", "DIR", "golden directory containing manifest.json", &f.golden);
@@ -797,32 +796,19 @@ void add_validate_flags(ArgParser& ap, ValidateFlags& f) {
                   "--path"});
 }
 
-void validate_validate_flags(const ArgParser& ap, const ValidateFlags& f) {
+void check_flags(const ArgParser& ap, const ValidateFlags& f) {
     if (f.decode_steps < 0) throw std::invalid_argument("--decode-steps must be >= 0");
-    if (ap.given("--gen-tokens") && f.gen_tokens <= 0) {
-        throw std::invalid_argument("--gen-tokens must be > 0");
-    }
-    if (ap.given("--path") && f.path_tokens <= 0) {
-        throw std::invalid_argument("--path must be > 0");
-    }
-    if (!(f.temperature >= 0.0 && f.temperature <= 2.0)) {
-        throw std::invalid_argument("--temperature must be in [0, 2]");
-    }
-    if (!(f.tie_margin >= 0.0) || !std::isfinite(f.tie_margin)) {
-        throw std::invalid_argument("--tie-margin must be >= 0");
-    }
-    if (!(f.max_kl >= 0.0) || !std::isfinite(f.max_kl)) {
-        throw std::invalid_argument("--max-kl must be >= 0");
-    }
-    if (!(f.max_mean_kl >= 0.0) || !std::isfinite(f.max_mean_kl)) {
-        throw std::invalid_argument("--max-mean-kl must be >= 0");
-    }
-    if (!(f.min_top1 >= 0.0 && f.min_top1 <= 1.0)) {
-        throw std::invalid_argument("--min-top1 must be in [0, 1]");
-    }
+    if (ap.given("--gen-tokens") && f.gen_tokens <= 0) throw std::invalid_argument("--gen-tokens must be > 0");
+    if (ap.given("--path") && f.path_tokens <= 0) throw std::invalid_argument("--path must be > 0");
+    check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
+    check_nonneg(f.tie_margin, "--tie-margin must be >= 0");
+    if (ap.given("--max-gap-rate")) check_nonneg(f.max_gap_rate, "--max-gap-rate must be >= 0");
+    check_nonneg(f.max_kl, "--max-kl must be >= 0");
+    check_nonneg(f.max_mean_kl, "--max-mean-kl must be >= 0");
+    check_range(f.min_top1, 0.0, 1.0, "--min-top1 must be in [0, 1]");
 }
 
-void add_warmup_flags(ArgParser& ap, WarmupFlags& f) {
+void add_flags(ArgParser& ap, WarmupFlags& f) {
     add_engine_flags(ap, f.engine);
     ap.section("warmup options");
     ap.option("--preset", "NAME", "built-in prefix: opencode, opencode-build, opencode-plan, none", &f.preset,
@@ -834,20 +820,20 @@ void add_warmup_flags(ArgParser& ap, WarmupFlags& f) {
     ap.flag("--dry-run", "render and count the prefix tokens without loading the GPU", &f.dry_run);
 }
 
-void validate_warmup_flags(const ArgParser& ap, const WarmupFlags& f, const Options& opt) {
+void check_flags(const ArgParser& ap, const WarmupFlags& f, const Options& opt) {
     if (opt.model_path.empty()) throw std::invalid_argument("MODEL is required");
     if (ap.given("--kv-disk") && parse::ascii_lower(f.engine.kv_disk) == "off") {
         throw std::invalid_argument("--kv-disk off is not valid for warmup");
     }
 }
 
-void add_doctor_flags(ArgParser& ap, DoctorFlags& f) {
+void add_flags(ArgParser& ap, DoctorFlags& f) {
     ap.positional("MODEL", "model directory or .gguf to inspect (optional)", &f.model, false);
     ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
     ap.flag("--json", "emit report as JSON", &f.json_out);
 }
 
-void validate_doctor_flags(const DoctorFlags& f) {
+void check_flags(const DoctorFlags& f) {
     if (f.device < 0) throw std::invalid_argument("--device must be >= 0");
 }
 
