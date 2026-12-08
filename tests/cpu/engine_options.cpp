@@ -218,7 +218,7 @@ void test_validation_and_resolve() {
 }  // namespace
 
 void test_cli_quant_flags() {
-    auto parse_args = [](std::initializer_list<const char*> args) {
+    auto parse_args = [](const std::vector<const char*>& args) {
         std::vector<std::string> storage(args.begin(), args.end());
         std::vector<char*> argv;
         argv.reserve(storage.size());
@@ -308,7 +308,7 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_CHECK(opt_hyb.drafter.suffix_corpus_path == std::filesystem::path("/tmp/c2.bin"));
         SEPPIA_TEST_CHECK(opt_hyb.drafter.shortlist_path == std::filesystem::path("/tmp/sl.bin"));
     }
-    for (const auto bad : std::vector<std::initializer_list<const char*>>{
+    for (const auto& bad : std::vector<std::vector<const char*>>{
              {"seppia", "model", "--drafter", "ngram"},
              {"seppia", "model", "--dense", "int8"},
              {"seppia", "model", "--kv", "k8v4"},
