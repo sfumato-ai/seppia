@@ -192,9 +192,10 @@ std::string format_ctx_line(const HudState& state, bool color) {
          format_commas(s.used_ctx_tokens) + " / " + format_commas(s.max_ctx_tokens) + " tok");
     append_sep(line, color);
     tint(line, color, palette::smoke400, "kv " + std::string(kv::name_of(s.kv_format)));
-    if (!s.precision_name.empty()) {
+    const std::string prec = strip_kv_token(s.precision_name);
+    if (!prec.empty()) {
         append_sep(line, color);
-        tint(line, color, palette::smoke400, s.precision_name);
+        tint(line, color, palette::smoke400, prec);
     }
     return line;
 }
@@ -533,6 +534,8 @@ LoadProgressHud::LoadProgressHud(bool enabled, std::string default_label) {
     log::set_sink([impl](std::string_view word, std::string_view fields) {
         impl->note_progress(word, fields);
     });
+    log::set_console_echo(false);
+    perf::set_console_echo(false);
     impl_->painter = std::thread([impl] {
         while (!impl->stop_flag.load()) {
             impl->paint();
@@ -550,6 +553,8 @@ void LoadProgressHud::stop() {
     impl_->cv.notify_all();
     impl_->painter.join();
     log::set_sink(nullptr);
+    log::set_console_echo(true);
+    perf::set_console_echo(true);
     if (impl_->painted) {
         const std::string_view clear = impl_->color ? "\r\x1b[K\x1b[?25h" : "\r\x1b[K";
         std::fwrite(clear.data(), 1, clear.size(), stdout);

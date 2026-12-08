@@ -308,14 +308,6 @@ int serve(int argc, char** argv) {
             log::error("cannot bind " + host + ":" + std::to_string(port));
             return 1;
         }
-        if (api_key.empty() && !is_loopback_host(host)) {
-            log::warn("listening on " + host +
-                      " with no --api-key: anyone able to reach this port can submit prompts "
-                      "and spend this GPU");
-        } else if (!api_key.empty()) {
-            log::info("API key required on /v1/* routes");
-        }
-
 #ifdef _WIN32
         g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (g_stop_event == nullptr) throw std::runtime_error("CreateEventW() failed");
@@ -331,7 +323,8 @@ int serve(int argc, char** argv) {
             stats.ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         }
         const std::string url = "http://" + host + ":" + std::to_string(server.port());
-        if (!no_banner) print_banner(stats, url, has_colour());
+        const bool use_hud = hud && os::is_tty_stdout();
+        if (!no_banner && !use_hud) print_banner(stats, url, has_colour());
 
         Hud panel;
         if (hud && !os::is_tty_stdout()) {
@@ -350,6 +343,14 @@ int serve(int argc, char** argv) {
                     st.structured_outputs = schema_on;
                 },
                 8);
+        }
+
+        if (api_key.empty() && !is_loopback_host(host)) {
+            log::warn("listening on " + host +
+                      " with no --api-key: anyone able to reach this port can submit prompts "
+                      "and spend this GPU");
+        } else if (!api_key.empty()) {
+            log::info("API key required on /v1/* routes");
         }
 
         bool listened = true;

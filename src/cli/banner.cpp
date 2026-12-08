@@ -16,7 +16,6 @@ namespace seppia::cli {
 namespace {
 
 constexpr int k_label_width = 9;
-constexpr std::size_t k_dense_label_cells = 24;
 
 std::string elide_ascii(std::string text, std::size_t cells) {
     if (text.size() <= cells) return text;
@@ -65,10 +64,12 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
     char ready_buf[32];
     std::snprintf(ready_buf, sizeof(ready_buf), "%.1f s", stats.ready_s);
 
-    const std::string dense_label =
-        elide_ascii(stats.dense_summary.empty() ? stats.precision_name
-                                                : parse::ascii_upper(stats.dense_summary),
-                    k_dense_label_cells);
+    const bool per_layer_dense = stats.dense_summary.find(':') != std::string::npos;
+    const std::string raw_dense =
+        (stats.dense_summary.empty() || (per_layer_dense && !stats.precision_name.empty()))
+            ? strip_kv_token(stats.precision_name)
+            : parse::ascii_upper(stats.dense_summary);
+    const std::string dense_label = elide_ascii(raw_dense, 36);
     const std::string_view kv_label = kv::name_of(stats.kv_format);
 
     std::string model_val = stats.model_id;

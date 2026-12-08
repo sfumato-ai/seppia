@@ -4,6 +4,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/log.h"
 #include "core/host/bump.h"
 #include "core/host/math.h"
 #include "models/common/weight_helpers.h"
@@ -81,10 +82,12 @@ void report_cache(const Weights& w) noexcept {
     }
     const unsigned long long loads = sum.hits + sum.misses;
     if (layers == 0 || loads == 0) return;
-    std::fprintf(stderr,
-                 "seppia[qwen4]: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)\n",
-                 100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
-                 sum.misses, layers);
+    char msg[192];
+    std::snprintf(msg, sizeof(msg),
+                  "qwen4: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)",
+                  100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
+                  sum.misses, layers);
+    log::info(msg);
 }
 
 }  // namespace
@@ -341,10 +344,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         }
         const std::size_t full_bytes =
             static_cast<std::size_t>(state_->num_full) * (max_b.k + max_b.v + max_b.aux + max_b.pool);
-        std::fprintf(stderr, "seppia[qwen4]: kv-grow VMM %d/%d tokens mapped (%.0f/%.0f MiB)\n",
-                     state_->mapped_ctx, state_->max_ctx,
-                     static_cast<double>(mapped_bytes) / k_mib_bytes,
-                     static_cast<double>(full_bytes) / k_mib_bytes);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "qwen4: kv-grow VMM %d/%d tokens mapped (%.0f/%.0f MiB)",
+                      state_->mapped_ctx, state_->max_ctx,
+                      static_cast<double>(mapped_bytes) / k_mib_bytes,
+                      static_cast<double>(full_bytes) / k_mib_bytes);
+        log::info(msg);
     }
 
     {
@@ -772,10 +777,12 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
     }
     state_->mapped_ctx = target_tokens;
     if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
-        std::fprintf(stderr,
-                     "seppia[qwen4]: kv-grow %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
-                     prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
-                     model_.experts);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: kv-grow %d -> %d tokens, moe-cache %d -> %d/%d slots",
+                      prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
+                      model_.experts);
+        log::info(msg);
     }
 }
 
@@ -814,10 +821,12 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     if (next_slots > weights_->moe_cache_live_slots) {
         const int prev_slots = weights_->moe_cache_live_slots;
         if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
-        std::fprintf(stderr,
-                     "seppia[qwen4]: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots\n",
-                     prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
-                     model_.experts);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: kv-shrink %d -> %d tokens, moe-cache %d -> %d/%d slots",
+                      prev_ctx, state_->mapped_ctx, prev_slots, weights_->moe_cache_live_slots,
+                      model_.experts);
+        log::info(msg);
     }
 }
 

@@ -275,4 +275,20 @@ std::string format_gb(std::size_t bytes) {
     return buf;
 }
 
+
+std::string strip_kv_token(std::string_view precision) {
+    std::string out;
+    std::size_t i = 0;
+    while (i < precision.size()) {
+        while (i < precision.size() && precision[i] == ' ') ++i;
+        const std::size_t start = i;
+        while (i < precision.size() && precision[i] != ' ') ++i;
+        const std::string_view tok = precision.substr(start, i - start);
+        if (tok.empty() || tok.starts_with("kv=")) continue;
+        if (!out.empty()) out += ' ';
+        out.append(tok);
+    }
+    return out;
+}
+
 }

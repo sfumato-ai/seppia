@@ -41,5 +41,6 @@ std::string short_gpu_name(std::string_view name);
 std::string format_commas(long long value);
 std::string gib_number(double bytes);
 std::string format_gb(std::size_t bytes);
+std::string strip_kv_token(std::string_view precision);
 
 }

@@ -1522,11 +1522,12 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);
-    std::fprintf(stderr,
-                 "seppia[qwen4]: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), "
-                 "%.2f GiB pinned host\n",
-                 slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
-                 static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
+    char msg[224];
+    std::snprintf(msg, sizeof(msg),
+                  "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
+                  slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
+                  static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
+    log::info(msg);
 }
 
 }  // namespace
@@ -1703,8 +1704,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         w->moe_pinned.reserve(static_cast<std::size_t>(backed_layers) * 6);
     }
     if (moe_plan.host_layers > 0) {
-        std::fprintf(stderr, "seppia[qwen4]: moe-host %d/%d layers zero-copy in pinned host RAM\n",
-                     moe_plan.host_layers, model.num_layers);
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "qwen4: moe-host %d/%d layers zero-copy in pinned host RAM",
+                      moe_plan.host_layers, model.num_layers);
+        log::info(msg);
     }
 
     log::progress("load", "done=0 total=" + std::to_string(model.num_layers) + " label=weights");
@@ -1907,21 +1910,23 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         const std::string_view hc_up_s = weights::name_of(w->hc_head.up.format);
         const std::string_view head_s = weights::name_of(w->lm_head.format);
         const std::string_view mode_s = weights::name_of(ld.exl3_dense_mode());
-        std::fprintf(stderr,
-                     "seppia[qwen4]: loaded EXL3 (%d native dense, %d transcoded dense [mode=%.*s, "
-                     "%.3f GiB, stacked=%d hc_di/%d qkv_z/%d ba/%d qsa_qkv, bad=%u], %d MoE layers, "
-                     "%d shared-suh, %d stripped-moe, %.3f GiB EXL3 VRAM; hc_head=%.*s/%.*s, "
-                     "head=%.*s; mtp skipped)\n",
-                     ld.exl3_dense_count(), ld.exl3_transcoded_count(),
-                     static_cast<int>(mode_s.size()), mode_s.data(),
-                     static_cast<double>(ld.exl3_transcoded_bytes()) / k_gib_bytes,
-                     ld.exl3_stacked_hc_di(), ld.exl3_stacked_qkv_z(), ld.exl3_stacked_ba(),
-                     ld.exl3_stacked_qsa_qkv(), bad_cnt, ld.exl3_moe_layers(),
-                     ld.exl3_shared_suh_layers(), ld.exl3_stripped_moe_layers(),
-                     static_cast<double>(ld.exl3_gpu_bytes()) / k_gib_bytes,
-                     static_cast<int>(hc_dn_s.size()), hc_dn_s.data(),
-                     static_cast<int>(hc_up_s.size()), hc_up_s.data(),
-                     static_cast<int>(head_s.size()), head_s.data());
+        char msg[512];
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: loaded EXL3 (%d native dense, %d transcoded dense [mode=%.*s, "
+                      "%.3f GiB, stacked=%d hc_di/%d qkv_z/%d ba/%d qsa_qkv, bad=%u], %d MoE layers, "
+                      "%d shared-suh, %d stripped-moe, %.3f GiB EXL3 VRAM; hc_head=%.*s/%.*s, "
+                      "head=%.*s; mtp skipped)",
+                      ld.exl3_dense_count(), ld.exl3_transcoded_count(),
+                      static_cast<int>(mode_s.size()), mode_s.data(),
+                      static_cast<double>(ld.exl3_transcoded_bytes()) / k_gib_bytes,
+                      ld.exl3_stacked_hc_di(), ld.exl3_stacked_qkv_z(), ld.exl3_stacked_ba(),
+                      ld.exl3_stacked_qsa_qkv(), bad_cnt, ld.exl3_moe_layers(),
+                      ld.exl3_shared_suh_layers(), ld.exl3_stripped_moe_layers(),
+                      static_cast<double>(ld.exl3_gpu_bytes()) / k_gib_bytes,
+                      static_cast<int>(hc_dn_s.size()), hc_dn_s.data(),
+                      static_cast<int>(hc_up_s.size()), hc_up_s.data(),
+                      static_cast<int>(head_s.size()), head_s.data());
+        log::info(msg);
     }
     build_caches(*w, residency, experts, stream);
     w->heap.trim();
@@ -1931,9 +1936,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
         w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle);
         if (!w->has_ple_table) {
-            std::fprintf(stderr,
-                         "seppia[qwen4]: warning: PLE n-gram table not found in checkpoint; "
-                         "running with PLE disabled (pass --ple-path to load external table)\n");
+            log::warn("qwen4: PLE n-gram table not found in checkpoint; "
+                      "running with PLE disabled (pass --ple-path to load external table)");
         }
     }
 
