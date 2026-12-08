@@ -764,14 +764,14 @@ void test_doctor_build_info() {
 }
 
 void test_cli_flag_fixes_and_subcommands() {
-    auto parse_argv = [](cli::ArgParser& ap, std::initializer_list<const char*> args) {
+    auto parse_argv = [](cli::ArgParser& ap, const std::vector<const char*>& args) {
         std::vector<std::string> storage(args.begin(), args.end());
         std::vector<char*> argv;
         argv.reserve(storage.size());
         for (std::string& s : storage) argv.push_back(s.data());
         ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
     };
-    auto parse_engine = [&](std::initializer_list<const char*> args) {
+    auto parse_engine = [&](const std::vector<const char*>& args) {
         cli::ArgParser ap("seppia", "test");
         cli::EngineFlags flags{};
         cli::add_engine_flags(ap, flags);
@@ -886,7 +886,7 @@ void test_cli_flag_fixes_and_subcommands() {
         SEPPIA_TEST_CHECK(ap_sb.given("--include-tools") && !no_tools);
     }
 
-    auto run_serve = [&](std::initializer_list<const char*> args) {
+    auto run_serve = [&](const std::vector<const char*>& args) {
         cli::ArgParser ap("seppia serve", "test");
         cli::ServeFlags f{};
         cli::add_flags(ap, f);
@@ -907,7 +907,7 @@ void test_cli_flag_fixes_and_subcommands() {
     }
     SEPPIA_TEST_THROWS(run_serve({"seppia", "model", "--max-model-len", "-1"}), std::invalid_argument);
 
-    auto run_bench = [&](std::initializer_list<const char*> args) {
+    auto run_bench = [&](const std::vector<const char*>& args) {
         cli::ArgParser ap("seppia bench", "test");
         cli::BenchFlags f{};
         cli::add_flags(ap, f);
@@ -916,7 +916,7 @@ void test_cli_flag_fixes_and_subcommands() {
     };
     run_bench({"seppia", "model", "--tokens", "64", "--runs", "1", "--repeat-long", "1", "--limit", "0",
                "--temperature", "0.7"});
-    for (const auto& bad : std::initializer_list<std::initializer_list<const char*>>{
+    for (const auto& bad : std::vector<std::vector<const char*>>{
              {"seppia", "model", "--tokens", "0"},
              {"seppia", "model", "--runs", "0"},
              {"seppia", "model", "--repeat-long", "0"},
@@ -927,7 +927,7 @@ void test_cli_flag_fixes_and_subcommands() {
         SEPPIA_TEST_THROWS(run_bench(bad), std::invalid_argument);
     }
 
-    auto run_validate = [&](std::initializer_list<const char*> args) {
+    auto run_validate = [&](const std::vector<const char*>& args) {
         cli::ArgParser ap("seppia validate", "test");
         cli::ValidateFlags f{};
         cli::add_flags(ap, f);
@@ -935,14 +935,14 @@ void test_cli_flag_fixes_and_subcommands() {
         cli::check_flags(ap, f);
     };
     run_validate({"seppia", "model", "--decode-steps", "0", "--max-gap-rate", "0.5", "--min-top1", "0.95"});
-    for (const auto& conflict : std::initializer_list<std::initializer_list<const char*>>{
+    for (const auto& conflict : std::vector<std::vector<const char*>>{
              {"seppia", "model", "--record-logits", "a", "--compare-logits", "b"},
              {"seppia", "model", "--generate", "--path", "16"},
              {"seppia", "model", "--gen-tokens", "8", "--verify-path", "f.json"},
          }) {
         SEPPIA_TEST_THROWS(run_validate(conflict), cli::ArgError);
     }
-    for (const auto& bad : std::initializer_list<std::initializer_list<const char*>>{
+    for (const auto& bad : std::vector<std::vector<const char*>>{
              {"seppia", "model", "--decode-steps", "-1"},
              {"seppia", "model", "--gen-tokens", "0"},
              {"seppia", "model", "--path", "0"},
@@ -957,7 +957,7 @@ void test_cli_flag_fixes_and_subcommands() {
         SEPPIA_TEST_THROWS(run_validate(bad), std::invalid_argument);
     }
 
-    auto run_doctor = [&](std::initializer_list<const char*> args) {
+    auto run_doctor = [&](const std::vector<const char*>& args) {
         cli::ArgParser ap("seppia doctor", "test");
         cli::DoctorFlags f{};
         cli::add_flags(ap, f);
@@ -967,7 +967,7 @@ void test_cli_flag_fixes_and_subcommands() {
     run_doctor({"seppia", "--device", "0"});
     SEPPIA_TEST_THROWS(run_doctor({"seppia", "--device", "-1"}), std::invalid_argument);
 
-    auto run_warmup = [&](std::initializer_list<const char*> args) {
+    auto run_warmup = [&](const std::vector<const char*>& args) {
         cli::ArgParser ap("seppia warmup", "test");
         cli::WarmupFlags f{};
         cli::add_flags(ap, f);
