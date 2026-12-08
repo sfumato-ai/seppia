@@ -67,3 +67,86 @@ jobs:
         run: |
           set -euo pipefail
           cmake --workflow --preset cpu-tests
+
+  cpu-asan:
+    name: CPU Tests (ASan + UBSan + LSan)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux C++20 toolchain (g++-13, Ninja)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && \
+              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 && break
+            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
+            sleep 15
+          done
+          command -v g++-13 >/dev/null
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+
+      - name: Configure and build (cpu-asan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset cpu-asan
+          cmake --build --preset cpu-asan --parallel
+
+      - name: Run CPU tests under ASan + UBSan + LSan
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          ctest --preset cpu-asan --output-on-failure
+
+  cpu-tsan:
+    name: CPU Tests (TSan)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux C++20 toolchain (g++-13, Ninja)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && \
+              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 && break
+            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
+            sleep 15
+          done
+          command -v g++-13 >/dev/null
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+
+      - name: Configure and build (cpu-tsan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset cpu-tsan
+          cmake --build --preset cpu-tsan --parallel
+
+      - name: Run CPU tests under TSan (including 5x concurrency stress loops)
+        shell: bash
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          set -euo pipefail
+          ctest --preset cpu-tsan --output-on-failure
+          for run in 1 2 3 4 5; do
+            echo "=== TSan concurrency stress loop ${run}/5 ==="
+            ./build/cpu-tsan/test_concurrency
+          done
