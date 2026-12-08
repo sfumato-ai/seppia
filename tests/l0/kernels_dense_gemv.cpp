@@ -908,6 +908,69 @@ bool test_router_softmax(const GpuContext& ctx, Rng& rng, int m, int hidden, int
     return OracleCheck{what, 1e-4, 1e-5, 1.0}(gw, rw) && ok;
 }
 
+bool test_router_softmax_nonfinite(const GpuContext& ctx) {
+    struct Case {
+        int experts;
+        int top_k;
+    };
+    const Case cases[] = {{128, 8}, {128, 12}, {320, 8}};
+    const int m = 2;
+    const int hidden = 64;
+    bool ok = true;
+    for (const Case& tc : cases) {
+        std::vector<uint16_t> hx(static_cast<std::size_t>(m) * hidden);
+        std::fill_n(hx.begin(), hidden, uint16_t{0x7FC0u});
+        std::fill_n(hx.begin() + hidden, hidden, uint16_t{0x7F80u});
+        std::vector<uint16_t> hw(static_cast<std::size_t>(tc.experts) * hidden, uint16_t{0x3F80u});
+        DeviceArray<uint16_t> dx(hx), dw(hw);
+        DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * tc.top_k);
+        DeviceArray<float> wts(static_cast<std::size_t>(m) * tc.top_k);
+
+        const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, ctx.paths, m, tc.experts);
+        const std::size_t scratch_bytes =
+            std::max(wb.scratch_bytes, static_cast<std::size_t>(m) * tc.experts * sizeof(float));
+        DeviceArray<uint8_t> scratch(scratch_bytes);
+
+        dense::Router args{};
+        args.x_bf16 = dx.get();
+        args.m = m;
+        args.w_bf16 = dw.get();
+        args.bias = nullptr;
+        args.idx = idx.get();
+        args.wts = wts.get();
+        args.hidden = hidden;
+        args.experts = tc.experts;
+        args.top_k = tc.top_k;
+        args.use_softmax = true;
+        args.workspace = {scratch.get(), scratch.bytes(), nullptr, 0};
+        dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+        const cudaError_t err = cudaStreamSynchronize(ctx.stream.get());
+        SEPPIA_TEST_EQ(err, cudaSuccess);
+
+        const auto gi = idx.download();
+        const auto gw = wts.download();
+        bool case_ok = true;
+        for (int i = 0; i < m; ++i) {
+            std::vector<uint8_t> seen(tc.experts, 0);
+            for (int r = 0; r < tc.top_k; ++r) {
+                const std::size_t off = static_cast<std::size_t>(i) * tc.top_k + r;
+                const int32_t id = gi[off];
+                const float w = gw[off];
+                if (id < 0 || id >= tc.experts || seen[id] != 0) {
+                    case_ok = false;
+                } else {
+                    seen[id] = 1;
+                }
+                if (!std::isfinite(w) || w < 0.0f) case_ok = false;
+            }
+        }
+        std::printf("%s router softmax nonfinite E=%d K=%d\n", case_ok ? "PASS" : "FAIL",
+                    tc.experts, tc.top_k);
+        ok &= case_ok;
+    }
+    return ok;
+}
+
 DenseMat make_q8_split_dense(Rng& rng, int rows, int cols, double sd) {
     DenseMat m;
     m.rows = rows;
@@ -1599,6 +1662,7 @@ int main() {
         ok &= test_router_softmax(ctx, rng, 2, 256, 37, 4, false);
         ok &= test_router_softmax(ctx, rng, 2, 256, 256, 12, false);
         ok &= test_router_softmax(ctx, rng, 2, 256, 300, 8, false);
+        ok &= test_router_softmax_nonfinite(ctx);
 
         for (int m : {1, 2, 4, 8}) {
             ok &= test_router_softmax_fused(ctx, rng, m, false, false);

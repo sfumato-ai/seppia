@@ -1540,6 +1540,84 @@ bool test_arbitrary_route_topk_combine(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_topk_nonfinite(const GpuContext& ctx) {
+    struct Case {
+        int experts;
+        int top_k;
+        bool use_softmax;
+    };
+    const Case cases[] = {
+        {128, 8, true},
+        {128, 12, true},
+        {320, 8, true},
+        {128, 8, false},
+        {320, 8, false},
+    };
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    bool ok = true;
+    for (const Case& tc : cases) {
+        const int tokens = 5;
+        moe::Shape sh{};
+        sh.hidden = 64;
+        sh.inter = 64;
+        sh.experts = tc.experts;
+        sh.top_k = tc.top_k;
+
+        std::vector<float> logits(static_cast<std::size_t>(tokens) * tc.experts, 0.0f);
+        for (int e = 0; e < tc.experts; ++e) {
+            logits[static_cast<std::size_t>(0) * tc.experts + e] = qnan;
+            logits[static_cast<std::size_t>(1) * tc.experts + e] = pinf;
+            logits[static_cast<std::size_t>(2) * tc.experts + e] = ninf;
+            logits[static_cast<std::size_t>(3) * tc.experts + e] = (e == 0) ? qnan : static_cast<float>(e % 7);
+            logits[static_cast<std::size_t>(4) * tc.experts + e] = (e == 0) ? pinf : static_cast<float>(e % 7);
+        }
+
+        DeviceArray<float> d_logits(logits);
+        DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * tc.top_k);
+        DeviceArray<float> d_wts(static_cast<std::size_t>(tokens) * tc.top_k);
+        DeviceArray<int32_t> d_counts(static_cast<std::size_t>(tc.experts));
+        const moe::WorkspaceBytes wb =
+            moe::workspace_bytes(nn::moe_policy(ctx.facts, ctx.paths), 1, tokens, sh);
+        DeviceArray<uint8_t> d_scr(wb.scratch_bytes);
+        moe::Workspace ws{d_scr.get(), d_scr.bytes(), nullptr, 0};
+        const moe::RouteWork work = moe::bind_route_work(ws, tokens, sh);
+
+        moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_counts.get(),
+                  ctx.stream.get(), sh, tc.use_softmax);
+        moe::route(d_idx.get(), tokens, work, ctx.stream.get());
+        const cudaError_t err = cudaStreamSynchronize(ctx.stream.get());
+        SEPPIA_TEST_EQ(err, cudaSuccess);
+
+        const auto got_idx = d_idx.download();
+        const auto got_wts = d_wts.download();
+        const auto got_counts = d_counts.download();
+        std::vector<int32_t> exp_counts(tc.experts, 0);
+        bool case_ok = true;
+        for (int t = 0; t < tokens; ++t) {
+            std::vector<uint8_t> seen(tc.experts, 0);
+            for (int k = 0; k < tc.top_k; ++k) {
+                const std::size_t off = static_cast<std::size_t>(t) * tc.top_k + k;
+                const int32_t id = got_idx[off];
+                const float w = got_wts[off];
+                if (id < 0 || id >= tc.experts || seen[id] != 0) {
+                    case_ok = false;
+                } else {
+                    seen[id] = 1;
+                    exp_counts[id]++;
+                }
+                if (!std::isfinite(w) || w < 0.0f) case_ok = false;
+            }
+        }
+        if (got_counts != exp_counts) case_ok = false;
+        std::printf("%s topk nonfinite E=%d K=%d %s\n", case_ok ? "PASS" : "FAIL", tc.experts,
+                    tc.top_k, tc.use_softmax ? "softmax" : "sigmoid");
+        ok &= case_ok;
+    }
+    return ok;
+}
+
 bool test_arbitrary_decode(const GpuContext& ctx, Rng& rng, const moe::Shape& sh,
                            const ExpertMatrix& w13, const ExpertMatrix& w2,
                            weights::GateUpLayout layout, int m, bool test_conv = false) {
@@ -1851,6 +1929,7 @@ int main() {
         {
             Rng arb_rng(20261207);
             ok &= test_arbitrary_route_topk_combine(ctx, arb_rng);
+            ok &= test_topk_nonfinite(ctx);
             auto run_arb = [&](const moe::Shape& sh, weights::GateUpLayout layout,
                                std::initializer_list<weights::ExpertFormat> fmts,
                                bool conv_on_bf16 = false) {

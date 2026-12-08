@@ -173,7 +173,7 @@ inline std::optional<std::size_t> try_bytes(std::string_view raw) {
 
     const double scaled = val * static_cast<double>(scale);
     if (!std::isfinite(scaled) ||
-        scaled > static_cast<double>(std::numeric_limits<std::size_t>::max())) {
+        scaled >= static_cast<double>(std::numeric_limits<std::size_t>::max())) {
         return std::nullopt;
     }
     return static_cast<std::size_t>(scaled);

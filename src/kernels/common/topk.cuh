@@ -55,9 +55,11 @@ __device__ __forceinline__ void block_sigmoid_topk_256(const float* __restrict__
                 }
             }
             if (used) continue;
-            const float s = sigmoid_f32(lrow[e]);
+            const float raw_s = sigmoid_f32(lrow[e]);
+            const float s = isfinite(raw_s) ? raw_s : 0.0f;
             const float b = bias ? bias[e] : 0.0f;
-            const uint32_t o = float_order_key(s + b + 0.0f);
+            const float score = s + b + 0.0f;
+            const uint32_t o = (isfinite(raw_s) && !isnan(score)) ? float_order_key(score) : 0u;
             const uint64_t key =
                 (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
             if (key > best_key) {
@@ -149,7 +151,8 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
         const float total_p = __shfl_sync(0xFFFFFFFFu, bsum, 0);
         const float inv_sum = total_p > 0.0f ? (1.0f / total_p) : 0.0f;
 
-        float my_v = active ? (p * inv_sum) : -1.0f;
+        const float raw_prob = p * inv_sum;
+        float my_v = active ? (isfinite(raw_prob) ? raw_prob : 0.0f) : -1.0f;
         const int32_t my_id = active ? tid : 0x7FFFFFFF;
         for (int r = 0; r < top_k; ++r) {
             float bv = my_v;
@@ -245,7 +248,8 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
                 }
             }
             if (used) continue;
-            const float prob = expf(lrow[e] - row_max) * inv_sum;
+            const float raw_prob = expf(lrow[e] - row_max) * inv_sum;
+            const float prob = isfinite(raw_prob) ? raw_prob : 0.0f;
             if (topk_better(prob, e, bv, bi)) {
                 bv = prob;
                 bi = e;
