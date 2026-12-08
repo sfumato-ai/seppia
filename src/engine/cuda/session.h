@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -19,7 +20,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
                                           bool allow_pruned_unembed, bool enable_spec);
 std::size_t free_vram_bytes();
 int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model = ModelConfig::inkling2_mini());
+                     const ModelConfig& model = ModelConfig::inkling2_mini(),
+                     std::optional<kv::Format> kv_override = std::nullopt);
 
 class Session {
   public:

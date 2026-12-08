@@ -129,7 +129,6 @@ int suffix_build(int argc, char** argv) {
     std::vector<std::string> sources;
     std::string since = "90d";
     std::string max_tokens = "16M";
-    bool include_tools = false;
     bool no_tools = false;
     bool thinking = false;
     bool stats = false;
@@ -140,7 +139,7 @@ int suffix_build(int argc, char** argv) {
     ap.option("--since", "DURATION", "only history newer than this, e.g. 90d, 12h, 2w (default 90d)",
               &since);
     ap.option("--input", "PATH", "source file or directory to index (repeatable)", &inputs);
-    ap.flag("--include-tools", "include tool calls and their inputs (default)", &include_tools);
+    ap.flag("--include-tools", "include tool calls and their inputs (default)", nullptr);
     ap.flag("--no-tools", "drop tool calls", &no_tools);
     ap.exclusive({"--include-tools", "--no-tools"});
     ap.flag("--include-thinking", "include reasoning / thinking blocks", &thinking);

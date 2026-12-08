@@ -159,19 +159,19 @@ Tiny helper-only library `seppia_test_support` (assertion macros + timing, no `m
 seppia serve /path/to/Inkling-2-Mini \
   --quant dense=int8,kv=k8v4,vision=int8 \
   --ctx auto --vision --spec \
-  --kv-host-budget auto --kv-disk-dir /tmp/seppia-kv --kv-disk-budget 64G
+  --kv-host-budget auto --kv-disk /tmp/seppia-kv --kv-disk-budget 64G
 ```
 
 | Flag | Scope | Behavior |
 |---|---|---|
-| `--quant COMP=FMT[,...]` | All commands | Unified repeatable quantization spec (`dense=<fmt>`, `kv=<fmt>`, `vision={auto,bf16,fp8,int8}`). Legacy `--dense` and `--kv` flags are rejected. |
+| `--quant COMP=FMT[,...]` | All commands | Unified repeatable quantization spec (`dense={bf16,fp8,int8,int4}`, `exl3_dense={native,q8_0}`, `draft={int4,int8,bf16}`, `kv=<fmt>`, `vision={auto,bf16,fp8,int8,int4,w4a8}`). Legacy `--dense` and `--kv` flags are rejected. |
 | `--ctx N\|auto` | All commands | Fixed context size or `auto` (`auto` fits up to `512K` tokens alongside `--vision` using remaining VRAM). |
 | `--kv-grow on\|off` / `--no-kv-grow` | All commands | Elastic CUDA VMM KV allocation (default: `on`; env `SEPPIA_KV_GROW`). Maps `16K` tokens at boot and expands in `8K` slabs while shrinking/regrowing `moe-cache` slots with zero CUDA Graph recapture. |
-| `--vision` / `--no-vision` | All commands | Enable or disable the ViT tower; `--vision-path` loads an optional `mmproj-*.gguf` sidecar. |
+| `--vision [auto\|on\|off\|PATH]` / `--no-vision` | All commands | Enable, disable, or point the ViT tower at an `mmproj-*.gguf` sidecar or Safetensors directory. |
 | `--image-max-tokens N` | `serve` | Per-image cap on `40x40` vision tiles/tokens (default: `4096`); larger images downscale to fit. |
 | `--max-image-tokens N` | `serve` | Total image-token cap across all images in a single request (default: `32768`). |
 | `--max-images N` | `serve` | Max images accepted per request (default: `16`); extra attachments are dropped gracefully with a system note. |
 | `--kv-host-budget SIZE\|auto\|off` | All commands | Pinned host-RAM KV prefix parking budget (`auto` sizes safely from available RAM). |
-| `--kv-disk-dir DIR` / `--kv-disk-budget SIZE` | All commands | Optional NVMe disk spill tier behind host-RAM KV parking. |
+| `--kv-disk off\|auto\|DIR` / `--kv-disk-budget SIZE` | All commands | Optional NVMe disk spill tier behind host-RAM KV parking (`auto` uses `$SEPPIA_KV_DISK_DIR` or `~/.cache/seppia/kv`). |
 | `--min-park-tokens N` | All commands | Minimum prompt length eligible for KV parking (default: `256`). |
 | `--structured-outputs on\|off` / `--no-structured-outputs` | `serve` | Enforce OpenAI `response_format` (`json_object` / `json_schema`) via vendored XGrammar (default: `on`; `off` returns HTTP `400`). |

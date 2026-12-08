@@ -160,18 +160,24 @@ class LiveEngine final : public Engine {
             has_native_mtp &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
              (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
+        const int draft_ctx =
+            fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config(),
+                             runtime_->kv_format());
         if (use_native_mtp) {
-            drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings,
-                                                     resolved.profile.ctx.tokens);
+            drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings, draft_ctx);
         } else {
             drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
-                                   &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());
+                                   &shared_weights, draft_ctx, runtime_->stream());
         }
         runtime_->bind_drafter(drafter_.get());
 
-        runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-            resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config()));
+        const int fitted_ctx =
+            drafter_ ? std::min(draft_ctx,
+                                fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine",
+                                                 runtime_->config(), runtime_->kv_format()))
+                     : draft_ctx;
+        runtime_->finalize_ctx_and_graphs(fitted_ctx);
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;

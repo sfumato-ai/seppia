@@ -224,7 +224,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 
     vh::run_parallel_load(vk::k_layers, load_layer, load_epilogue);
 
-    if (allow_resident || env::flag("SEPPIA_VISION_RESIDENT")) {
+    if (allow_resident || env::flag("SEPPIA_VISION_RESIDENT").value_or(false)) {
         (void)w.storage.try_promote_resident(stream);
     }
     return w;

@@ -78,7 +78,7 @@ struct Precision {
     weights::ExpertFormat w13_expert = weights::ExpertFormat::nvfp4;
     weights::ExpertFormat w2_expert = weights::ExpertFormat::nvfp4;
     kv::Format kv = kv::Format::int8;
-    VisionFormat vision = VisionFormat::int8;
+    VisionFormat vision = VisionFormat::auto_pick;
     weights::Exl3DenseMode exl3_dense = weights::Exl3DenseMode::native;
     Paths paths{};
 

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace seppia::models::qwen4 {
@@ -147,6 +148,27 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       stream_(cuda::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
+    if (edit_plan_.is_active()) {
+        throw std::invalid_argument("qwen4: --ablate and --steer are not supported on Qwen4 models");
+    }
+    if (cfg_.policy.quant_override_dir.has_value() && !cfg_.policy.quant_override_dir->empty()) {
+        throw std::invalid_argument("qwen4: --quant-override-dir is not supported on Qwen4 models");
+    }
+    if (cfg_.policy.embed != weights::DenseFormat::bf16) {
+        throw std::invalid_argument(
+            "qwen4: --layer-policy embed override is not supported on Qwen4 models");
+    }
+    const auto has_layer_override = [&](const std::vector<weights::DenseFormat>& fmts) {
+        return std::any_of(fmts.begin(), fmts.end(), [&](weights::DenseFormat f) {
+            return f != cfg_.profile.precision.dense;
+        });
+    };
+    if (has_layer_override(cfg_.policy.wproj) || has_layer_override(cfg_.policy.wo)) {
+        throw std::invalid_argument(
+            "qwen4: per-layer --layer-policy overrides are not supported on Qwen4 models "
+            "(only head= is supported)");
+    }
+
     state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();

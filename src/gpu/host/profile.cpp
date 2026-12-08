@@ -76,7 +76,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
     p.support = support;
     p.precision.w13_expert = weights::ExpertFormat::nvfp4;
     p.precision.w2_expert = weights::ExpertFormat::nvfp4;
-    p.precision.vision = VisionFormat::int8;
+    p.precision.vision = VisionFormat::auto_pick;
 
     if (preset == Preset::none) {
         p.precision.dense = weights::DenseFormat::bf16;
@@ -247,13 +247,11 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
         p.precision.kv = *overrides.kv;
     }
     if (overrides.vision) {
-        const VisionFormat resolved =
-            (*overrides.vision == VisionFormat::auto_pick) ? VisionFormat::int8 : *overrides.vision;
-        if (!is_supported(resolved, facts)) {
+        if (!is_supported(*overrides.vision, facts)) {
             throw std::invalid_argument("gpu::pick: unsupported vision format '" +
-                                        std::string(name_of(resolved)) + "'");
+                                        std::string(name_of(*overrides.vision)) + "'");
         }
-        p.precision.vision = resolved;
+        p.precision.vision = *overrides.vision;
     }
     if (overrides.exl3_dense) {
         p.precision.exl3_dense = *overrides.exl3_dense;

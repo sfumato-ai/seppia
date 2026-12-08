@@ -143,6 +143,23 @@ nlohmann::ordered_json gpu_probe_json(int device, const GpuProbe& probe) {
     return out;
 }
 
+bool has_shard_mtp(const fs::path& dir) {
+    std::error_code ec;
+    const fs::path index = dir / "model.safetensors.index.json";
+    if (!fs::is_regular_file(index, ec)) return false;
+    try {
+        const nlohmann::json j = nlohmann::json::parse(os::read_text(index));
+        const auto it = j.find("weight_map");
+        if (it == j.end() || !it->is_object()) return false;
+        for (const auto& [name, shard] : it->items()) {
+            (void)shard;
+            if (name.starts_with("mtp.") || name.starts_with("model.mtp.")) return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
 void check_model(const std::string& model) {
     std::printf("model\n");
     std::error_code ec;
@@ -157,7 +174,13 @@ void check_model(const std::string& model) {
         print_row("config", "config.json", fs::is_regular_file(path / "config.json", ec));
         print_row("tokenizer", "tokenizer.json", fs::is_regular_file(path / "tokenizer.json", ec));
         print_row("template", "chat_template.jinja", fs::is_regular_file(path / "chat_template.jinja", ec));
-        print_row("mtp", "mtp.safetensors (native MTP drafter)", fs::is_regular_file(path / "mtp.safetensors", ec));
+        const bool mtp_sidecar = fs::is_regular_file(path / "mtp.safetensors", ec);
+        const bool mtp_inline = !mtp_sidecar && has_shard_mtp(path);
+        print_row("mtp",
+                  mtp_sidecar ? "mtp.safetensors"
+                              : (mtp_inline ? "in main shards (native MTP)"
+                                            : "none (optional; mtp.safetensors or main shards)"),
+                  mtp_sidecar || mtp_inline);
     }
     const std::optional<fs::path> dflash2 = find_dflash2(path);
     print_row("dflash2", dflash2 ? dflash2->string() : "none (looked for <MODEL>/dflash2 and <MODEL>-DFlash2)",
@@ -198,23 +221,26 @@ void check_history() {
 }
 
 int doctor(int argc, char** argv) {
-    std::string model;
-    int device = 0;
-    bool json_out = false;
+    DoctorFlags f;
     ArgParser ap("seppia doctor", "Check build metadata, GPU, model sidecars, KV disk cache, and suffix corpora.");
-    ap.positional("MODEL", "model directory or .gguf to inspect (optional)", &model, false);
-    ap.option("--device", "N", "CUDA device index (default: 0)", &device);
-    ap.flag("--json", "emit report as JSON", &json_out);
+    add_doctor_flags(ap, f);
     ap.parse(argc, argv);
 
-    const BuildInfo build = BuildInfo::from(kernels::l2::cuda_toolkit_version(), kernels::l2::hints_enabled());
-    const GpuProbe gpu = probe_gpu(device);
+    try {
+        validate_doctor_flags(f);
+    } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "seppia doctor: error: %s\n", e.what());
+        return 2;
+    }
 
-    if (json_out) {
+    const BuildInfo build = BuildInfo::from(kernels::l2::cuda_toolkit_version(), kernels::l2::hints_enabled());
+    const GpuProbe gpu = probe_gpu(f.device);
+
+    if (f.json_out) {
         nlohmann::ordered_json doc = {
             {"version", std::string(k_version)},
             {"build", build.to_json()},
-            {"gpu", gpu_probe_json(device, gpu)},
+            {"gpu", gpu_probe_json(f.device, gpu)},
         };
         const std::string dumped = doc.dump(2);
         std::printf("%s\n", dumped.c_str());
@@ -223,8 +249,8 @@ int doctor(int argc, char** argv) {
 
     std::printf("seppia v%s\n", std::string(k_version).c_str());
     print_build(build);
-    print_gpu(device, gpu);
-    if (!model.empty()) check_model(model);
+    print_gpu(f.device, gpu);
+    if (!f.model.empty()) check_model(f.model);
     check_caches();
     check_history();
     return 0;

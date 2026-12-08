@@ -1381,7 +1381,7 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
             msg, sizeof(msg),
             "qwen4 load: MoE offload needs %.1f MiB freed from VRAM, but only %.1f MiB pinned "
             "host RAM is available (pin limit %s, available RAM %.1f MiB); reduce --ctx, "
-            "use --kv seal2, pick a smaller quant, or raise SEPPIA_HOST_PIN_LIMIT_MB",
+            "use --quant kv=seal2, pick a smaller quant, or raise SEPPIA_HOST_PIN_LIMIT_MB",
             static_cast<double>(p.target_bytes) / k_mib_bytes,
             static_cast<double>(pin_budget) / k_mib_bytes, limit_buf,
             static_cast<double>(mem.effective_available_bytes()) / k_mib_bytes);

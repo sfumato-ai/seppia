@@ -597,78 +597,48 @@ int run_verify_path(Options opt, const std::filesystem::path& gen_path, double t
 }
 
 int validate(int argc, char** argv) {
-    EngineFlags ef;
-    std::string golden = "tests/golden/model";
-    std::string cases_filter;
-    std::string prompts_path;
-    std::string record_logits_path;
-    std::string compare_logits_path;
-    std::string verify_path_file;
-    std::string json_out;
-    std::string effort;
-    int decode_steps = 8;
-    int gen_tokens = 0;
-    double temperature = 0.0;
-    bool generate_mode = false;
-    int path_tokens = 0;
-    double tie_margin = 0.5;
-    double max_gap_rate = -1.0;
-    double max_kl = 0.25;
-    double max_mean_kl = 0.01;
-    double min_top1 = 0.95;
-
+    ValidateFlags f;
     ArgParser ap("seppia validate", "Verify logits, greedy generation, and speculative invariance.");
-    add_engine_flags(ap, ef);
-    ap.section("validate options");
-    ap.option("--golden", "DIR", "golden directory containing manifest.json", &golden);
-    ap.option("--cases", "SUBSTR", "comma-separated case name substrings", &cases_filter);
-    ap.option("--prompts", "FILE", "JSON prompt suite for logit recording or token dump", &prompts_path);
-    ap.option("--record-logits", "PATH", "record full-vocab reference logits to PATH", &record_logits_path);
-    ap.option("--compare-logits", "PATH", "compare full-vocab logits against recorded PATH", &compare_logits_path);
-    ap.option("--verify-path", "FILE", "verify emitted token_ids in FILE against width-1 logits", &verify_path_file);
-    ap.option("--decode-steps", "N", "greedy decode steps per prompt for --record-logits (default: 8)", &decode_steps);
-    ap.option("--gen-tokens", "N", "generate up to N tokens per prompt in --prompts", &gen_tokens);
-    ap.option("--effort", "LEVEL", "reasoning effort for --prompts (default: model default)", &effort);
-    ap.option("--temperature", "F", "sampling temperature for --gen-tokens (default: 0.0)", &temperature);
-    ap.option("--json", "PATH", "write JSON report to PATH", &json_out);
-    ap.flag("--generate", "compare full Engine::generate() greedy tokens", &generate_mode);
-    ap.option("--path", "N", "validate N-token greedy path against width-1 logits", &path_tokens);
-    ap.option("--tie-margin", "X", "allowed logit gap on --path / --verify-path (default: 0.5)", &tie_margin);
-    ap.option("--max-gap-rate", "R", "allowed gaps per 10,000 tokens above --tie-margin", &max_gap_rate);
-    ap.option("--max-kl", "X", "per-stage KL limit (default: 0.25)", &max_kl);
-    ap.option("--max-mean-kl", "X", "mean KL limit (default: 0.01)", &max_mean_kl);
-    ap.option("--min-top1", "F", "minimum top-1 agreement (default: 0.95)", &min_top1);
+    add_validate_flags(ap, f);
     ap.parse(argc, argv);
 
     try {
-        Options base = build_engine_options(ap, ef);
+        validate_validate_flags(ap, f);
+    } catch (const std::invalid_argument& e) {
+        std::cerr << "seppia validate: error: " << e.what() << "\n";
+        return 2;
+    }
+
+    try {
+        Options base = build_engine_options(ap, f.engine);
         if (base.model_path.empty()) {
             std::cerr << ap.usage() << "seppia validate: error: MODEL path is required\n";
             return 2;
         }
 
-        if (!record_logits_path.empty()) {
-            if (prompts_path.empty()) {
+        if (!f.record_logits_path.empty()) {
+            if (f.prompts_path.empty()) {
                 std::cerr << "seppia validate: --record-logits requires --prompts FILE\n";
                 return 2;
             }
-            return run_record_logits(base, prompts_path, record_logits_path, decode_steps, effort);
+            return run_record_logits(base, f.prompts_path, f.record_logits_path, f.decode_steps, f.effort);
         }
-        if (!compare_logits_path.empty()) {
-            return run_compare_logits(base, compare_logits_path, max_kl, max_mean_kl, min_top1, json_out);
+        if (!f.compare_logits_path.empty()) {
+            return run_compare_logits(base, f.compare_logits_path, f.max_kl, f.max_mean_kl, f.min_top1,
+                                      f.json_out);
         }
-        if (!verify_path_file.empty()) {
-            return run_verify_path(base, verify_path_file, tie_margin, json_out);
+        if (!f.verify_path_file.empty()) {
+            return run_verify_path(base, f.verify_path_file, f.tie_margin, f.json_out);
         }
-        if (gen_tokens > 0) {
-            if (prompts_path.empty()) {
+        if (f.gen_tokens > 0) {
+            if (f.prompts_path.empty()) {
                 std::cerr << "seppia validate: --gen-tokens requires --prompts FILE\n";
                 return 2;
             }
-            return run_gen_prompts(base, prompts_path, gen_tokens, effort, temperature, json_out);
+            return run_gen_prompts(base, f.prompts_path, f.gen_tokens, f.effort, f.temperature, f.json_out);
         }
 
-        const std::filesystem::path golden_dir(golden);
+        const std::filesystem::path golden_dir(f.golden);
         if (!base.edit.ablation_path.has_value()) {
             const std::filesystem::path fallback_ablation = golden_dir / "ablation.safetensors";
             if (std::filesystem::exists(fallback_ablation)) base.edit.ablation_path = fallback_ablation;
@@ -678,7 +648,7 @@ int validate(int argc, char** argv) {
         std::map<std::pair<bool, kv::Format>, std::vector<nlohmann::json>> groups;
         for (const auto& c : manifest.at("cases")) {
             const std::string name = c.at("name").get<std::string>();
-            if (!matches_filter(name, cases_filter)) continue;
+            if (!matches_filter(name, f.cases_filter)) continue;
             kv::Format case_kv = kv::Format::bf16;
             if (c.contains("kv_format")) {
                 const std::string fmt_name = c.at("kv_format").get<std::string>();
@@ -698,10 +668,15 @@ int validate(int argc, char** argv) {
 
         Totals tot;
         Gaps gaps;
-        const bool with_spec = ef.spec || (ap.given("--drafter") && ef.drafter != "none");
+        const bool with_spec =
+            f.engine.spec ||
+            (base.overrides.drafter.has_value() && *base.overrides.drafter != draft::Kind::none) ||
+            (ap.given("--drafter") && f.engine.drafter == "auto");
         for (const auto& [key, cases] : groups) {
             Options opt = base;
-            opt.preset = gpu::Preset::none;
+            if (!ap.given("--profile") && base.preset == gpu::Preset::auto_pick) {
+                opt.preset = gpu::Preset::none;
+            }
             if (!key.first) opt.edit.ablation_path.reset();
             if (!base.overrides.kv.has_value()) {
                 opt.overrides.kv = key.second;
@@ -725,7 +700,7 @@ int validate(int argc, char** argv) {
                 opt.overrides.prefill_chunk_tokens = manifest.value("prefill_chunk", 2048);
             }
             opt.overrides.has_vision = false;
-            if (!(generate_mode || path_tokens > 0) || !with_spec) {
+            if (!(f.generate_mode || f.path_tokens > 0) || !with_spec) {
                 opt.overrides.drafter = draft::Kind::none;
             }
 
@@ -733,9 +708,9 @@ int validate(int argc, char** argv) {
             std::printf("== %s model, %.*s full-attention KV\n",
                         key.first ? "abliterated" : "original",
                         static_cast<int>(active_kv.size()), active_kv.data());
-            if (path_tokens > 0) {
-                run_path(opt, cases, path_tokens, with_spec, tie_margin, max_gap_rate, tot, gaps);
-            } else if (generate_mode) {
+            if (f.path_tokens > 0) {
+                run_path(opt, cases, f.path_tokens, with_spec, f.tie_margin, f.max_gap_rate, tot, gaps);
+            } else if (f.generate_mode) {
                 run_generate(opt, cases, tot);
             } else {
                 run_pieces(opt, cases, tot);
@@ -744,19 +719,19 @@ int validate(int argc, char** argv) {
 
         const double top1 = tot.stages > 0 ? static_cast<double>(tot.top1) / tot.stages : 0.0;
         const double mean_kl = tot.stages > 0 ? tot.sum_kl / tot.stages : 0.0;
-        const bool skip_kl = generate_mode || path_tokens > 0;
-        bool ok = (skip_kl || (tot.max_kl <= max_kl && mean_kl <= max_mean_kl)) &&
-                  top1 >= (path_tokens > 0 ? 1.0 : min_top1);
-        if (path_tokens > 0) {
+        const bool skip_kl = f.generate_mode || f.path_tokens > 0;
+        bool ok = (skip_kl || (tot.max_kl <= f.max_kl && mean_kl <= f.max_mean_kl)) &&
+                  top1 >= (f.path_tokens > 0 ? 1.0 : f.min_top1);
+        if (f.path_tokens > 0) {
             const double rate = gaps.tokens > 0
                                     ? 1e4 * static_cast<double>(gaps.over_margin) / static_cast<double>(gaps.tokens)
                                     : 0.0;
             std::printf("gaps: %zu tokens, %zu not plain argmax; above 0.1/0.25/0.5/1/2: %zu/%zu/%zu/%zu/%zu; max %.4f; rate %.2f/10k",
                         gaps.tokens, gaps.other, gaps.over[0], gaps.over[1], gaps.over[2], gaps.over[3], gaps.over[4],
                         gaps.max, rate);
-            if (max_gap_rate >= 0.0) {
-                ok = ok && rate <= max_gap_rate;
-                std::printf(" (limit %.2f)", max_gap_rate);
+            if (f.max_gap_rate >= 0.0) {
+                ok = ok && rate <= f.max_gap_rate;
+                std::printf(" (limit %.2f)", f.max_gap_rate);
             }
             std::printf("\n");
         }

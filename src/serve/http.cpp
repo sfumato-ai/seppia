@@ -15,6 +15,7 @@
 #include <exception>
 #include <locale>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -75,6 +76,9 @@ struct Server::Impl {
         : api_key(std::move(options.api_key)),
           cors_origin(std::move(options.cors_origin)),
           chat(engine, fmt, std::move(options)) {
+        if (cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+            throw std::invalid_argument("cors_origin must not contain CR, LF, or NUL");
+        }
         warm_ctype_cache();
         http.new_task_queue = [] { return new httplib::ThreadPool(8, 1024); };
         http.set_socket_options(configure_socket);

@@ -712,6 +712,16 @@ void test_cors_preflight_with_api_key() {
         const auto off_pre = ots.cli.Options("/v1/chat/completions");
         SEPPIA_TEST_CHECK(off_pre != nullptr && off_pre->status == 405);
     }
+    {
+        FakeEngine eng(FakeConfig{});
+        for (const std::string& bad :
+             {std::string("*\r\nX-Injected: 1"), std::string("https://a\nb"),
+              std::string("https://a") + '\0' + "b"}) {
+            serve::ServerOptions bad_opts;
+            bad_opts.cors_origin = bad;
+            SEPPIA_TEST_THROWS((void)serve::Server(eng, fmt, bad_opts), std::invalid_argument);
+        }
+    }
 }
 
 

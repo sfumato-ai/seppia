@@ -148,8 +148,99 @@ struct EngineFlags {
     int device = 0;
 };
 
+struct ServeFlags {
+    EngineFlags engine;
+    std::string host = "127.0.0.1";
+    std::string model_id;
+    std::string log_level = "INFO";
+    std::string structured_outputs_opt = "on";
+    std::string api_key;
+    std::string api_key_file;
+    std::string cors_origin = "*";
+    int port = 8003;
+    int max_queue = 4;
+    int max_model_len = 0;
+    int image_max_tokens = 4096;
+    int max_images = 16;
+    int max_image_tokens = 32768;
+    double temperature = -1.0;
+    double top_p = -1.0;
+    int top_k = -1;
+    double min_p = 0.0;
+    double presence_penalty = 0.0;
+    double frequency_penalty = 0.0;
+    double repeat_penalty = 1.0;
+    int repeat_last_n = 0;
+    bool no_banner = false;
+};
+
+struct BenchFlags {
+    EngineFlags engine;
+    int tokens = 512;
+    int runs = 3;
+    int repeat_long = 1;
+    int limit = 0;
+    double temperature = 0.0;
+    std::string effort;
+    std::string suite_spec = "v3";
+    std::string bench_dir;
+    std::string lengths_spec;
+    std::string json_out;
+};
+
+struct ValidateFlags {
+    EngineFlags engine;
+    std::string golden = "tests/golden/model";
+    std::string cases_filter;
+    std::string prompts_path;
+    std::string record_logits_path;
+    std::string compare_logits_path;
+    std::string verify_path_file;
+    std::string json_out;
+    std::string effort;
+    int decode_steps = 8;
+    int gen_tokens = 0;
+    double temperature = 0.0;
+    bool generate_mode = false;
+    int path_tokens = 0;
+    double tie_margin = 0.5;
+    double max_gap_rate = -1.0;
+    double max_kl = 0.25;
+    double max_mean_kl = 0.01;
+    double min_top1 = 0.95;
+};
+
+struct WarmupFlags {
+    EngineFlags engine;
+    std::string preset = "opencode";
+    std::string messages;
+    std::string effort;
+    bool dry_run = false;
+};
+
+struct DoctorFlags {
+    std::string model;
+    int device = 0;
+    bool json_out = false;
+};
+
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
 Options build_engine_options(const ArgParser& ap, const EngineFlags& flags);
+
+void add_serve_flags(ArgParser& ap, ServeFlags& flags);
+void validate_serve_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
+
+void add_bench_flags(ArgParser& ap, BenchFlags& flags);
+void validate_bench_flags(const BenchFlags& flags);
+
+void add_validate_flags(ArgParser& ap, ValidateFlags& flags);
+void validate_validate_flags(const ArgParser& ap, const ValidateFlags& flags);
+
+void add_warmup_flags(ArgParser& ap, WarmupFlags& flags);
+void validate_warmup_flags(const ArgParser& ap, const WarmupFlags& flags, const Options& opt);
+
+void add_doctor_flags(ArgParser& ap, DoctorFlags& flags);
+void validate_doctor_flags(const DoctorFlags& flags);
 
 }

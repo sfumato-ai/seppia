@@ -167,8 +167,18 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_PREFILL_CHUNK"); !v.empty()) {
         base.overrides.prefill_chunk_tokens = parse::number<int>("SEPPIA_PREFILL_CHUNK", v, v);
     }
-    apply_env_enum("SEPPIA_DRAFTER", base.overrides.drafter, draft::parse,
-                   "must be one of none, dspark, dflash2, mtp, suffix, hybrid");
+    if (const std::string v = env::str("SEPPIA_DRAFTER"); !v.empty()) {
+        if (parse::ascii_lower(v) == "auto") {
+            base.overrides.drafter.reset();
+        } else {
+            const auto parsed = draft::parse(v);
+            if (!parsed.has_value()) {
+                parse::fail("SEPPIA_DRAFTER", v,
+                            "must be one of auto, none, dspark, dflash2, mtp, suffix, hybrid");
+            }
+            base.overrides.drafter = *parsed;
+        }
+    }
     if (const std::string v = env::str("SEPPIA_DRAFTER_PATH"); !v.empty()) {
         base.drafter.weights_path = v;
     }
@@ -182,11 +192,23 @@ Options options_from_env(Options base) {
         base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
         base.drafter.min_confidence_explicit = true;
     }
-    if (!env::str("SEPPIA_EMBED_HOST").empty()) {
-        base.overrides.is_embed_host = parse_env_bool("SEPPIA_EMBED_HOST");
+    if (const std::string v = env::str("SEPPIA_DRAFT_TOKENS"); !v.empty()) {
+        base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
+        base.drafter.max_tokens_explicit = true;
     }
-    if (!env::str("SEPPIA_VISION").empty()) {
-        base.overrides.has_vision = parse_env_bool("SEPPIA_VISION");
+    if (const std::string v = env::str("SEPPIA_EMBED_HOST"); !v.empty()) {
+        if (parse::ascii_lower(v) == "auto") {
+            base.overrides.is_embed_host.reset();
+        } else {
+            base.overrides.is_embed_host = parse_env_bool("SEPPIA_EMBED_HOST");
+        }
+    }
+    if (const std::string v = env::str("SEPPIA_VISION"); !v.empty()) {
+        if (parse::ascii_lower(v) == "auto") {
+            base.overrides.has_vision.reset();
+        } else {
+            base.overrides.has_vision = parse_env_bool("SEPPIA_VISION");
+        }
     }
     if (const std::string v = env::str("SEPPIA_VRAM_BUDGET"); !v.empty()) {
         base.vram_budget_bytes = parse_vram_budget("SEPPIA_VRAM_BUDGET", v);
@@ -217,7 +239,15 @@ Options options_from_env(Options base) {
         parse_host_budget(v, base.tier);
     }
     if (const std::string v = env::str("SEPPIA_KV_DISK_DIR"); !v.empty()) {
-        base.tier.disk_dir = v;
+        const std::string lo = parse::ascii_lower(v);
+        if (lo == "off") {
+            base.tier.disk_dir.reset();
+            base.tier.disk_budget_bytes.reset();
+        } else if (lo == "auto") {
+            base.tier.disk_dir = os::home_dir() / ".cache" / "seppia" / "kv";
+        } else {
+            base.tier.disk_dir = v;
+        }
     }
     if (const std::string v = env::str("SEPPIA_KV_DISK_BUDGET"); !v.empty()) {
         base.tier.disk_budget_bytes = parse::bytes("SEPPIA_KV_DISK_BUDGET", v);
@@ -291,9 +321,14 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
         }
     }
     const gpu::Profile profile = gpu::pick(facts, options.preset, overrides);
+    if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
+        throw std::invalid_argument(
+            "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
+            "not --drafter none or --profile none");
+    }
     const weights::Policy policy =
         weights::resolve(profile.precision.dense, profile.is_embed_host, options.weight_overrides);
-    return ResolvedOptions{options, profile, policy, budget, free_vram_bytes, is_tight};
+    return ResolvedOptions{options, profile, policy, budget, free_vram_bytes};
 }
 
 }  // namespace seppia

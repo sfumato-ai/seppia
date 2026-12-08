@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
@@ -199,7 +200,7 @@ void ArgParser::store(Arg& arg, const std::string& value) {
         [&](auto* ptr) {
             using Ptr = std::decay_t<decltype(ptr)>;
             if constexpr (std::is_same_v<Ptr, bool*>) {
-                *ptr = true;
+                if (ptr) *ptr = true;
             } else if constexpr (std::is_same_v<Ptr, std::string*>) {
                 if (!arg.choices.empty() &&
                     std::find(arg.choices.begin(), arg.choices.end(), value) == arg.choices.end()) {
@@ -297,7 +298,7 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
             if (inline_value.has_value()) {
                 throw ArgError("argument " + arg->name + ": ignored explicit argument '" + *inline_value + "'");
             }
-            *std::get<bool*>(arg->target) = true;
+            if (bool* p = std::get<bool*>(arg->target)) *p = true;
         } else if (inline_value.has_value()) {
             store(*arg, *inline_value);
         } else if (arg->bare.has_value() && !aliased) {
@@ -403,9 +404,23 @@ std::string ArgParser::help(bool all) const {
             out += "\n" + pending_heading + ":\n";
             pending_heading.clear();
         }
-        const std::string left = is_flag(a) ? a.name
-                                 : a.bare.has_value() ? a.name + " [" + a.metavar + "]"
-                                                      : a.name + " " + a.metavar;
+        std::string left;
+        for (const Alias& al : aliases_) {
+            if (al.canonical == a.name && !al.value.has_value() && !al.name.starts_with("--")) {
+                if (!left.empty()) left += ", ";
+                left += al.name;
+            }
+        }
+        if (!left.empty()) left += ", ";
+        left += is_flag(a) ? a.name
+                           : a.bare.has_value() ? a.name + " [" + a.metavar + "]"
+                                                : a.name + " " + a.metavar;
+        for (const Alias& al : aliases_) {
+            if (al.canonical == a.name && al.value.has_value()) {
+                left += ", ";
+                left += al.name;
+            }
+        }
         out += format_help_row(left, a.help);
     }
     if (hidden > 0) {
@@ -416,7 +431,10 @@ std::string ArgParser::help(bool all) const {
 }
 
 std::filesystem::path default_kv_disk_dir() {
-    if (const std::string env_dir = os::env_var("SEPPIA_KV_DISK_DIR"); !env_dir.empty()) return env_dir;
+    if (const std::string env_dir = env::str("SEPPIA_KV_DISK_DIR"); !env_dir.empty()) {
+        const std::string lo = parse::ascii_lower(env_dir);
+        if (lo != "off" && lo != "auto") return env_dir;
+    }
     return os::home_dir() / ".cache" / "seppia" / "kv";
 }
 
@@ -425,7 +443,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.section("engine options");
     ap.option("--quant", "COMP=FMT[,...]",
               "quantization spec (repeatable):\n"
-              "                        dense={" + join_names(weights::k_dense_names) + "}\n"
+              "                        dense={bf16,fp8,int8,int4}\n"
               "                        exl3_dense={" + join_names(weights::k_exl3_dense_names) + "}\n"
               "                        draft={int4,int8,bf16}\n"
               "                        kv={" + join_names(kv::k_format_names) + "}\n"
@@ -443,12 +461,15 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               &f.drafter_path);
     ap.option("--suffix-corpus", "PATH", "Tier-2 suffix corpus from 'seppia suffix-build' (.bin)",
               &f.suffix_corpus);
-    ap.toggle("--vision", "auto|on|off|PATH", "vision tower; PATH selects an mmproj-*.gguf sidecar",
+    ap.toggle("--vision", "auto|on|off|PATH",
+              "vision tower; PATH selects an mmproj-*.gguf sidecar or Safetensors dir",
               &f.vision, "on", [](std::string_view v) {
                   if (one_of(v, {"auto", "on", "off"})) return true;
                   std::error_code ec;
+                  const std::filesystem::path p(v);
                   return parse::ascii_lower(v).ends_with(".gguf") ||
-                         std::filesystem::is_regular_file(std::filesystem::path(v), ec);
+                         std::filesystem::is_regular_file(p, ec) ||
+                         std::filesystem::is_directory(p, ec);
               });
     ap.alias("--no-vision", "--vision", "off");
     ap.alias("--vision-path", "--vision");
@@ -482,7 +503,8 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
     ap.advanced_option("--draft-tokens", "N",
-                       "maximum speculative draft tokens per round [1, 16]",
+                       "maximum speculative draft tokens per round [1, 16] "
+                       "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
                        &f.draft_tokens);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
@@ -538,17 +560,23 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     }
     if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
     if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;
-    if (ap.given("--drafter") && f.drafter != "auto") {
-        opt.overrides.drafter = parse::named("--drafter", f.drafter, draft::k_kind_names);
+    if (ap.given("--drafter")) {
+        if (f.drafter == "auto") {
+            opt.overrides.drafter.reset();
+        } else {
+            opt.overrides.drafter = parse::named("--drafter", f.drafter, draft::k_kind_names);
+        }
     } else if (f.spec) {
         opt.overrides.drafter = draft::Kind::dspark;
     }
     if (ap.given("--drafter-path")) opt.drafter.weights_path = f.drafter_path;
     if (ap.given("--draft-shortlist")) opt.drafter.shortlist_path = f.draft_shortlist;
     if (ap.given("--suffix-corpus")) opt.drafter.suffix_corpus_path = f.suffix_corpus;
-    if (opt.drafter.suffix_corpus_path.has_value() && opt.overrides.drafter == draft::Kind::none) {
+    if (opt.drafter.suffix_corpus_path.has_value() &&
+        (opt.overrides.drafter == draft::Kind::none ||
+         (opt.preset == gpu::Preset::none && !opt.overrides.drafter.has_value()))) {
         throw ArgError("--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
-                       "not --drafter none");
+                       "not --drafter none or --profile none");
     }
     if (ap.given("--min-confidence")) {
         opt.drafter.min_confidence = static_cast<float>(f.min_confidence);
@@ -576,7 +604,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
         if (v == "on") opt.overrides.has_vision = true;
         else if (v == "off") opt.overrides.has_vision = false;
         else if (v == "auto") opt.overrides.has_vision.reset();
-        else opt.vision_path = f.vision;
+        else {
+            opt.vision_path = f.vision;
+            opt.overrides.has_vision = true;
+        }
     }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
     if (ap.given("--layer-policy")) {
@@ -602,7 +633,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
             opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : std::filesystem::path(f.kv_disk);
         }
     }
-    if (ap.given("--kv-disk-budget")) opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
+    if (ap.given("--kv-disk-budget")) {
+        if (!opt.tier.disk_dir.has_value()) {
+            throw ArgError("--kv-disk-budget requires --kv-disk (or SEPPIA_KV_DISK_DIR)");
+        }
+        opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
+    }
     if (opt.tier.disk_dir.has_value() && !opt.tier.disk_budget_bytes.has_value()) {
         opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
     }
@@ -619,6 +655,200 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
 
     validate_options(opt);
     return opt;
+}
+
+void add_serve_flags(ArgParser& ap, ServeFlags& f) {
+    add_engine_flags(ap, f.engine);
+    ap.section("serve options");
+    ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &f.host);
+    ap.option("--port", "PORT", "port to listen on (default: 8003)", &f.port);
+    ap.option("--api-key", "KEY", "require this key on every /v1/* route (default: no auth)", &f.api_key);
+    ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
+              &f.api_key_file);
+    ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)",
+                       &f.max_queue);
+    ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
+    ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
+    ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
+    ap.advanced_flag("--no-banner", "suppress startup banner", &f.no_banner);
+    ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
+              &f.cors_origin);
+    ap.option("--temperature", "F", "default sampling temperature [0, 2]", &f.temperature);
+    ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &f.top_p);
+    ap.option("--top-k", "N", "default top_k (0 = off)", &f.top_k);
+    ap.option("--min-p", "F", "default min_p [0, 1] (0 = off)", &f.min_p);
+    ap.option("--presence-penalty", "F", "default presence_penalty [-2, 2]", &f.presence_penalty);
+    ap.option("--frequency-penalty", "F", "default frequency_penalty [-2, 2]", &f.frequency_penalty);
+    ap.option("--repeat-penalty", "F", "default repeat_penalty (> 0, 1 = off)", &f.repeat_penalty);
+    ap.option("--repeat-last-n", "N", "default repeat_last_n (-1 = prompt+gen, 0 = all gen, >0 = window)",
+              &f.repeat_last_n);
+    ap.toggle("--structured-outputs", "on|off",
+              "enforce response_format JSON schemas via XGrammar (default: on)",
+              &f.structured_outputs_opt, "on", [](std::string_view v) {
+                  const std::string lo = parse::ascii_lower(v);
+                  return lo == "on" || lo == "off";
+              });
+    ap.alias("--no-structured-outputs", "--structured-outputs", "off");
+    ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)",
+                       &f.image_max_tokens);
+    ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)",
+                       &f.max_images);
+    ap.advanced_option("--max-image-tokens", "N",
+                       "max total image tokens across all images in a request (default: 32768)",
+                       &f.max_image_tokens);
+}
+
+void validate_serve_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_tokens) {
+    if (f.image_max_tokens < 1 || f.image_max_tokens > max_single_image_tokens || f.max_images < 0 ||
+        f.max_image_tokens < 0) {
+        throw std::invalid_argument("invalid image limits");
+    }
+    if (f.max_model_len < 0) {
+        throw std::invalid_argument("--max-model-len must be >= 0");
+    }
+    if (f.cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+        throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
+    }
+    if (ap.given("--temperature") && !(f.temperature >= 0.0 && f.temperature <= 2.0)) {
+        throw std::invalid_argument("--temperature must be in [0, 2]");
+    }
+    if (ap.given("--top-p") && !(f.top_p > 0.0 && f.top_p <= 1.0)) {
+        throw std::invalid_argument("--top-p must be in (0, 1]");
+    }
+    if (ap.given("--top-k") && f.top_k < 0) {
+        throw std::invalid_argument("--top-k must be >= 0 (0 = off)");
+    }
+    if (ap.given("--min-p") && !(f.min_p >= 0.0 && f.min_p <= 1.0)) {
+        throw std::invalid_argument("--min-p must be in [0, 1]");
+    }
+    if (ap.given("--presence-penalty") && !(f.presence_penalty >= -2.0 && f.presence_penalty <= 2.0)) {
+        throw std::invalid_argument("--presence-penalty must be in [-2, 2]");
+    }
+    if (ap.given("--frequency-penalty") && !(f.frequency_penalty >= -2.0 && f.frequency_penalty <= 2.0)) {
+        throw std::invalid_argument("--frequency-penalty must be in [-2, 2]");
+    }
+    if (ap.given("--repeat-penalty") && !(f.repeat_penalty > 0.0 && std::isfinite(f.repeat_penalty))) {
+        throw std::invalid_argument("--repeat-penalty must be > 0");
+    }
+    if (ap.given("--repeat-last-n") && f.repeat_last_n < -1) {
+        throw std::invalid_argument("--repeat-last-n must be >= -1");
+    }
+    if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
+        throw std::invalid_argument("invalid --port or --max-queue");
+    }
+    const std::string so_lower = parse::ascii_lower(parse::trim_ascii(f.structured_outputs_opt));
+    if (so_lower != "on" && so_lower != "off") {
+        throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
+    }
+}
+
+void add_bench_flags(ArgParser& ap, BenchFlags& f) {
+    add_engine_flags(ap, f.engine);
+    ap.section("bench options");
+    ap.option("--suite", "SUITE", "benchmark suite: v3 (default), all, smoke, short, code, agent, long",
+              &f.suite_spec);
+    ap.option("--bench-dir", "DIR", "cache directory for llm-serving-bench v3.3 JSONL files", &f.bench_dir);
+    ap.option("--limit", "N", "cap prompts per suite category / agent sessions (default: 0 = all)", &f.limit);
+    ap.option("--lengths", "LIST", "comma-separated context lengths for long suite (e.g. 4096,32768 or 4K,32K)",
+              &f.lengths_spec);
+    ap.option("--repeat-long", "N", "repetitions for long windows > 32K (default: 1)", &f.repeat_long);
+    ap.option("--json", "PATH", "write machine-readable JSON report to PATH", &f.json_out);
+    ap.option("--tokens", "N", "maximum tokens generated per run (default: 512)", &f.tokens);
+    ap.option("--runs", "N", "repetitions per prompt / window <= 32K (default: 3)", &f.runs);
+    ap.option("--effort", "LEVEL", "reasoning effort (default: model default)", &f.effort);
+    ap.option("--temperature", "F", "sampling temperature (default: 0.0)", &f.temperature);
+}
+
+void validate_bench_flags(const BenchFlags& f) {
+    if (f.tokens <= 0) throw std::invalid_argument("--tokens must be > 0");
+    if (f.runs <= 0) throw std::invalid_argument("--runs must be > 0");
+    if (f.repeat_long <= 0) throw std::invalid_argument("--repeat-long must be > 0");
+    if (f.limit < 0) throw std::invalid_argument("--limit must be >= 0");
+    if (!(f.temperature >= 0.0 && f.temperature <= 2.0)) {
+        throw std::invalid_argument("--temperature must be in [0, 2]");
+    }
+}
+
+void add_validate_flags(ArgParser& ap, ValidateFlags& f) {
+    add_engine_flags(ap, f.engine);
+    ap.section("validate options");
+    ap.option("--golden", "DIR", "golden directory containing manifest.json", &f.golden);
+    ap.option("--cases", "SUBSTR", "comma-separated case name substrings", &f.cases_filter);
+    ap.option("--prompts", "FILE", "JSON prompt suite for logit recording or token dump", &f.prompts_path);
+    ap.option("--record-logits", "PATH", "record full-vocab reference logits to PATH", &f.record_logits_path);
+    ap.option("--compare-logits", "PATH", "compare full-vocab logits against recorded PATH",
+              &f.compare_logits_path);
+    ap.option("--verify-path", "FILE", "verify emitted token_ids in FILE against width-1 logits",
+              &f.verify_path_file);
+    ap.option("--decode-steps", "N", "greedy decode steps per prompt for --record-logits (default: 8)",
+              &f.decode_steps);
+    ap.option("--gen-tokens", "N", "generate up to N tokens per prompt in --prompts", &f.gen_tokens);
+    ap.option("--effort", "LEVEL", "reasoning effort for --prompts (default: model default)", &f.effort);
+    ap.option("--temperature", "F", "sampling temperature for --gen-tokens (default: 0.0)", &f.temperature);
+    ap.option("--json", "PATH", "write JSON report to PATH", &f.json_out);
+    ap.flag("--generate", "compare full Engine::generate() greedy tokens", &f.generate_mode);
+    ap.option("--path", "N", "validate N-token greedy path against width-1 logits", &f.path_tokens);
+    ap.option("--tie-margin", "X", "allowed logit gap on --path / --verify-path (default: 0.5)", &f.tie_margin);
+    ap.option("--max-gap-rate", "R", "allowed gaps per 10,000 tokens above --tie-margin", &f.max_gap_rate);
+    ap.option("--max-kl", "X", "per-stage KL limit (default: 0.25)", &f.max_kl);
+    ap.option("--max-mean-kl", "X", "mean KL limit (default: 0.01)", &f.max_mean_kl);
+    ap.option("--min-top1", "F", "minimum top-1 agreement (default: 0.95)", &f.min_top1);
+    ap.exclusive({"--record-logits", "--compare-logits", "--verify-path", "--gen-tokens", "--generate",
+                  "--path"});
+}
+
+void validate_validate_flags(const ArgParser& ap, const ValidateFlags& f) {
+    if (f.decode_steps < 0) throw std::invalid_argument("--decode-steps must be >= 0");
+    if (ap.given("--gen-tokens") && f.gen_tokens <= 0) {
+        throw std::invalid_argument("--gen-tokens must be > 0");
+    }
+    if (ap.given("--path") && f.path_tokens <= 0) {
+        throw std::invalid_argument("--path must be > 0");
+    }
+    if (!(f.temperature >= 0.0 && f.temperature <= 2.0)) {
+        throw std::invalid_argument("--temperature must be in [0, 2]");
+    }
+    if (!(f.tie_margin >= 0.0) || !std::isfinite(f.tie_margin)) {
+        throw std::invalid_argument("--tie-margin must be >= 0");
+    }
+    if (!(f.max_kl >= 0.0) || !std::isfinite(f.max_kl)) {
+        throw std::invalid_argument("--max-kl must be >= 0");
+    }
+    if (!(f.max_mean_kl >= 0.0) || !std::isfinite(f.max_mean_kl)) {
+        throw std::invalid_argument("--max-mean-kl must be >= 0");
+    }
+    if (!(f.min_top1 >= 0.0 && f.min_top1 <= 1.0)) {
+        throw std::invalid_argument("--min-top1 must be in [0, 1]");
+    }
+}
+
+void add_warmup_flags(ArgParser& ap, WarmupFlags& f) {
+    add_engine_flags(ap, f.engine);
+    ap.section("warmup options");
+    ap.option("--preset", "NAME", "built-in prefix: opencode, opencode-build, opencode-plan, none", &f.preset,
+              {"opencode", "opencode-build", "opencode-plan", "none"});
+    ap.option("--messages", "FILE", "OpenAI request JSON {messages|system, tools} to warm instead",
+              &f.messages);
+    ap.exclusive({"--preset", "--messages"});
+    ap.option("--effort", "LEVEL", "reasoning_effort the client sends (default: template default)", &f.effort);
+    ap.flag("--dry-run", "render and count the prefix tokens without loading the GPU", &f.dry_run);
+}
+
+void validate_warmup_flags(const ArgParser& ap, const WarmupFlags& f, const Options& opt) {
+    if (opt.model_path.empty()) throw std::invalid_argument("MODEL is required");
+    if (ap.given("--kv-disk") && parse::ascii_lower(f.engine.kv_disk) == "off") {
+        throw std::invalid_argument("--kv-disk off is not valid for warmup");
+    }
+}
+
+void add_doctor_flags(ArgParser& ap, DoctorFlags& f) {
+    ap.positional("MODEL", "model directory or .gguf to inspect (optional)", &f.model, false);
+    ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
+    ap.flag("--json", "emit report as JSON", &f.json_out);
+}
+
+void validate_doctor_flags(const DoctorFlags& f) {
+    if (f.device < 0) throw std::invalid_argument("--device must be >= 0");
 }
 
 }

@@ -17,7 +17,6 @@ struct ResolvedOptions {
     weights::Policy weight_policy{};
     std::size_t vram_budget_bytes = 0;
     std::size_t free_vram_bytes = 0;
-    bool is_vram_tight = false;
 };
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec);

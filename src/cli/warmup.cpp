@@ -61,40 +61,30 @@ std::optional<std::filesystem::path> newest_kv(const std::filesystem::path& dir,
 }
 
 int warmup(int argc, char** argv) {
-    EngineFlags ef;
-    std::string preset = "opencode";
-    std::string messages;
-    std::string effort;
-    bool dry_run = false;
-
+    WarmupFlags f;
     ArgParser ap("seppia warmup",
                  "Prefill an agent's system prompt + tool schemas once and park the KV on NVMe,\n"
                  "so turn 1 of every new session restores the prefix instead of prefilling it.");
-    add_engine_flags(ap, ef);
-    ap.section("warmup options");
-    ap.option("--preset", "NAME", "built-in prefix: opencode (build agent), opencode-plan, none",
-              &preset, {"opencode", "opencode-build", "opencode-plan", "none"});
-    ap.option("--messages", "FILE", "OpenAI request JSON {messages|system, tools} to warm instead", &messages);
-    ap.option("--effort", "LEVEL", "reasoning_effort the client sends (default: template default)", &effort);
-    ap.flag("--dry-run", "render and count the prefix tokens without loading the GPU", &dry_run);
+    add_warmup_flags(ap, f);
     ap.parse(argc, argv);
 
-    if (ef.model.empty()) {
-        std::fprintf(stderr, "%sseppia warmup: error: MODEL is required\n", ap.usage().c_str());
-        return 2;
-    }
-
     try {
-        warm::Plan plan = messages.empty() ? warm::preset(preset) : warm::load(messages);
-        if (ap.given("--effort")) plan.effort = effort;
-        const text::ChatFormat fmt = models::load_chat_format(ef.model);
+        Options opt = build_engine_options(ap, f.engine);
+        try {
+            validate_warmup_flags(ap, f, opt);
+        } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "%sseppia warmup: error: %s\n", ap.usage().c_str(), e.what());
+            return 2;
+        }
+
+        warm::Plan plan = f.messages.empty() ? warm::preset(f.preset) : warm::load(f.messages);
+        if (ap.given("--effort")) plan.effort = f.effort;
+        const text::ChatFormat fmt = models::load_chat_format(opt.model_path);
         const std::vector<int32_t> ids = warm::prefix(fmt, plan);
-        const std::string label = messages.empty() ? preset : messages;
+        const std::string label = f.messages.empty() ? f.preset : f.messages;
         std::printf("warmup: %s  %zu tokens  %zu tools  prefix %s\n", label.c_str(), ids.size(),
                     plan.tools.size(), os::hex_u64(warm::digest(ids)).c_str());
-        if (dry_run) return 0;
-
-        Options opt = build_engine_options(ap, ef);
+        if (f.dry_run) return 0;
         const bool has_disk_flag = ap.given("--kv-disk");
         if (!opt.tier.disk_dir.has_value()) opt.tier.disk_dir = default_kv_disk_dir();
         if (!opt.tier.disk_budget_bytes.has_value()) opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;

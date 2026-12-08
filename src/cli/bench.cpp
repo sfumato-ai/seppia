@@ -118,38 +118,22 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
 }
 
 int bench(int argc, char** argv) {
-    EngineFlags ef;
-    int tokens = 512;
-    int runs = 3;
-    int repeat_long = 1;
-    int limit = 0;
-    double temperature = 0.0;
-    std::string effort;
-    std::string suite_spec = "v3";
-    std::string bench_dir;
-    std::string lengths_spec;
-    std::string json_out;
-
+    BenchFlags f;
     ArgParser ap("seppia bench", "End-to-end llm-serving-bench v3.3 and throughput benchmark.");
-    add_engine_flags(ap, ef);
-    ap.section("bench options");
-    ap.option("--suite", "SUITE", "benchmark suite: v3 (default), all, smoke, short, code, agent, long", &suite_spec);
-    ap.option("--bench-dir", "DIR", "cache directory for llm-serving-bench v3.3 JSONL files", &bench_dir);
-    ap.option("--limit", "N", "cap prompts per suite category / agent sessions (default: 0 = all)", &limit);
-    ap.option("--lengths", "LIST", "comma-separated context lengths for long suite (e.g. 4096,32768 or 4K,32K)",
-              &lengths_spec);
-    ap.option("--repeat-long", "N", "repetitions for long windows > 32K (default: 1)", &repeat_long);
-    ap.option("--json", "PATH", "write machine-readable JSON report to PATH", &json_out);
-    ap.option("--tokens", "N", "maximum tokens generated per run (default: 512)", &tokens);
-    ap.option("--runs", "N", "repetitions per prompt / window <= 32K (default: 3)", &runs);
-    ap.option("--effort", "LEVEL", "reasoning effort (default: model default)", &effort);
-    ap.option("--temperature", "F", "sampling temperature (default: 0.0)", &temperature);
+    add_bench_flags(ap, f);
     ap.parse(argc, argv);
 
     try {
-        const bench::SuiteMask mask = bench::parse_suite(suite_spec);
-        const std::vector<bench::WindowSpec> windows = bench::parse_lengths(lengths_spec);
-        const Options options = build_engine_options(ap, ef);
+        validate_bench_flags(f);
+    } catch (const std::invalid_argument& e) {
+        std::cerr << "seppia bench: error: " << e.what() << "\n";
+        return 2;
+    }
+
+    try {
+        const bench::SuiteMask mask = bench::parse_suite(f.suite_spec);
+        const std::vector<bench::WindowSpec> windows = bench::parse_lengths(f.lengths_spec);
+        const Options options = build_engine_options(ap, f.engine);
         if (options.model_path.empty()) {
             std::cerr << ap.usage() << "seppia bench: error: MODEL path is required\n";
             return 2;
@@ -158,7 +142,7 @@ int bench(int argc, char** argv) {
         std::filesystem::path resolved_dir;
         bench::SuiteData suite_data;
         if (!mask.smoke) {
-            resolved_dir = bench::ensure_suite(bench_dir, mask);
+            resolved_dir = bench::ensure_suite(f.bench_dir, mask);
             suite_data = bench::load_suite(resolved_dir, mask);
         }
 
@@ -173,19 +157,19 @@ int bench(int argc, char** argv) {
 
         const text::ChatFormat fmt = models::load_chat_format(options.model_path);
         if (mask.smoke) {
-            return run_smoke(*engine, fmt, tokens, runs, temperature, effort, json_out);
+            return run_smoke(*engine, fmt, f.tokens, f.runs, f.temperature, f.effort, f.json_out);
         }
 
         const bench::LongItem* warmup_long = suite_data.long_items.empty() ? nullptr : &suite_data.long_items[0];
-        warmup_engine(*engine, fmt, effort, mask.run_long ? warmup_long : nullptr);
+        warmup_engine(*engine, fmt, f.effort, mask.run_long ? warmup_long : nullptr);
 
         bench::RunConfig cfg;
-        cfg.temperature = temperature;
-        cfg.effort = effort;
-        cfg.limit = limit;
-        cfg.max_tokens_override = ap.given("--tokens") ? tokens : 0;
-        cfg.runs = runs;
-        cfg.repeat_long = repeat_long;
+        cfg.temperature = f.temperature;
+        cfg.effort = f.effort;
+        cfg.limit = f.limit;
+        cfg.max_tokens_override = ap.given("--tokens") ? f.tokens : 0;
+        cfg.runs = f.runs;
+        cfg.repeat_long = f.repeat_long;
         cfg.windows = windows;
 
         bench::SuiteReport report;
@@ -209,8 +193,8 @@ int bench(int argc, char** argv) {
         }
 
         bench::print_report(report);
-        if (!json_out.empty()) {
-            bench::write_json(json_out, bench::report_json(report));
+        if (!f.json_out.empty()) {
+            bench::write_json(f.json_out, bench::report_json(report));
         }
         return 0;
     } catch (const std::exception& e) {

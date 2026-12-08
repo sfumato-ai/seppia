@@ -34,7 +34,8 @@ LogitsSession::LogitsSession(const Options& options) {
     const models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
     runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-        resolved, k_auto_fit_margin_bytes, "validate::LogitsSession", runtime_->config()));
+        resolved, k_auto_fit_margin_bytes, "validate::LogitsSession", runtime_->config(),
+        runtime_->kv_format()));
 }
 
 LogitsSession::~LogitsSession() noexcept {
