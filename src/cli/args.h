@@ -172,6 +172,7 @@ struct ServeFlags {
     double repeat_penalty = 1.0;
     int repeat_last_n = 0;
     bool no_banner = false;
+    bool hud = false;
 };
 
 struct BenchFlags {

@@ -1,6 +1,8 @@
 #include "cli/args.h"
 #include "cli/banner.h"
 #include "cli/commands.h"
+#include "cli/hud.h"
+#include "cli/sfumato_ui.h"
 #include "core/host/log.h"
 #include "core/host/os.h"
 #include "core/host/parse.h"
@@ -167,7 +169,13 @@ int serve(int argc, char** argv) {
 
         const auto t_start = std::chrono::steady_clock::now();
         const text::ChatFormat fmt = models::load_chat_format(options.model_path);
-        std::unique_ptr<Engine> engine = open_engine(options);
+        std::unique_ptr<Engine> engine;
+        {
+            const std::string load_label =
+                !f.model_id.empty() ? f.model_id : options.model_path.stem().string();
+            LoadProgressHud loader(!f.no_banner && os::is_tty_stdout(), load_label);
+            engine = open_engine(options);
+        }
 
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = f.max_queue;
@@ -206,14 +214,6 @@ int serve(int argc, char** argv) {
             log::error("cannot bind " + f.host + ":" + std::to_string(f.port));
             return 1;
         }
-        if (api_key.empty() && !is_loopback_host(f.host)) {
-            log::warn("listening on " + f.host +
-                      " with no --api-key: anyone able to reach this port can submit prompts "
-                      "and spend this GPU");
-        } else if (!api_key.empty()) {
-            log::info("API key required on /v1/* routes");
-        }
-
 #ifdef _WIN32
         g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (g_stop_event == nullptr) throw std::runtime_error("CreateEventW() failed");
@@ -229,7 +229,36 @@ int serve(int argc, char** argv) {
             stats.ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         }
         const std::string url = "http://" + f.host + ":" + std::to_string(server.port());
-        if (!f.no_banner) print_banner(stats, url, os::is_tty_stdout());
+        const bool use_hud = f.hud && os::is_tty_stdout();
+        if (!f.no_banner && !use_hud) print_banner(stats, url, has_colour());
+
+        Hud panel;
+        if (f.hud && !os::is_tty_stdout()) {
+            log::warn("--hud needs a terminal; falling back to per-request log lines");
+        } else if (f.hud) {
+            Engine* engine_ptr = engine.get();
+            const std::string key_mode = api_key.empty() ? "none" : "required";
+            const bool schema_on = (so_lower == "on");
+            const std::string hud_model_id = f.model_id;
+            panel.start(
+                [engine_ptr, url, key_mode, schema_on, hud_model_id](HudState& st) {
+                    st.stats = engine_ptr->live_stats();
+                    if (!hud_model_id.empty()) st.stats.model_id = hud_model_id;
+                    st.tel = serve::telemetry::sample();
+                    st.url = url;
+                    st.key_mode = key_mode;
+                    st.structured_outputs = schema_on;
+                },
+                8);
+        }
+
+        if (api_key.empty() && !is_loopback_host(f.host)) {
+            log::warn("listening on " + f.host +
+                      " with no --api-key: anyone able to reach this port can submit prompts "
+                      "and spend this GPU");
+        } else if (!api_key.empty()) {
+            log::info("API key required on /v1/* routes");
+        }
 
         bool listened = true;
         std::thread listener([&] {
@@ -253,6 +282,8 @@ int serve(int argc, char** argv) {
         ::close(g_stop_pipe[1]);
         g_stop_pipe[0] = g_stop_pipe[1] = -1;
 #endif
+
+        panel.stop();
 
         if (!listened) {
             log::error("listen failed on " + f.host + ":" + std::to_string(server.port()));

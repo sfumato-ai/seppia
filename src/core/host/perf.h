@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -35,6 +36,11 @@ struct Gate {
         hit(active, off_reason ? std::string_view(off_reason) : std::string_view{}, is_warn);
     }
 };
+
+using Sink = std::function<void(const struct Summary&)>;
+
+void set_sink(Sink sink);
+void set_console_echo(bool enabled);
 
 struct Summary {
     std::string_view kv_format = "unknown";

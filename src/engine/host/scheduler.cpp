@@ -3,6 +3,7 @@
 #include "core/host/log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <random>
@@ -166,8 +167,16 @@ void Scheduler::run_job(Job& job) {
     if (job.is_cancelled()) return;
     job.mark_started();
 
+    {
+        char started[128];
+        std::snprintf(started, sizeof(started), "id=%s prompt=%zu", job.id.c_str(),
+                      job.prompt_ids.size());
+        log::emit("start", started);
+    }
+
     int emitted = 0;
     std::vector<int32_t> batch;
+    auto last_report = std::chrono::steady_clock::now();
     const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
         batch.clear();
         bool keep_going = true;
@@ -178,6 +187,14 @@ void Scheduler::run_job(Job& job) {
             }
             batch.push_back(tok);
             ++emitted;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_report >= std::chrono::milliseconds(200)) {
+                last_report = now;
+                char progress[96];
+                std::snprintf(progress, sizeof(progress), "id=%s generated=%d", job.id.c_str(),
+                              emitted);
+                log::progress("decode", progress);
+            }
             if (stop_set_.contains(tok) || emitted >= job.max_new_tokens || job.is_cancelled()) {
                 keep_going = false;
                 break;
@@ -189,7 +206,12 @@ void Scheduler::run_job(Job& job) {
 
     try {
         const Prompt prompt{job.prompt_ids, job.images};
-        const auto on_prefill = [&](int reused) { job.record_reused_tokens(reused); };
+        const auto on_prefill = [&](int reused) {
+            job.record_reused_tokens(reused);
+            char done[96];
+            std::snprintf(done, sizeof(done), "id=%s reused=%d", job.id.c_str(), reused);
+            log::progress("prefilled", done);
+        };
         const GenerateStats st = engine_.generate(
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
             on_prefill);

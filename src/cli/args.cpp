@@ -684,6 +684,7 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
     ap.advanced_flag("--no-banner", "suppress startup banner", &f.no_banner);
+    ap.flag("--hud", "live console panel instead of per-request log lines", &f.hud);
     ap.option("--cors-origin", "ORIGIN", "CORS Access-Control-Allow-Origin (default: *, 'off' to disable)",
               &f.cors_origin);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &f.temperature);

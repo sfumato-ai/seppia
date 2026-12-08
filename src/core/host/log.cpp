@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -25,6 +27,17 @@ struct RingState {
 
 RingState& ring_state() {
     static RingState st;
+    return st;
+}
+
+struct SinkState {
+    std::mutex mu;
+    Sink sink;
+    std::atomic<bool> echo{true};
+};
+
+SinkState& sink_state() {
+    static SinkState st;
     return st;
 }
 
@@ -62,6 +75,14 @@ void init(Level level) {
 
 void set_level(Level level) { spdlog::set_level(to_spdlog(level)); }
 
+void set_sink(Sink sink) {
+    auto& st = sink_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.sink = std::move(sink);
+}
+
+void set_console_echo(bool enabled) { sink_state().echo.store(enabled); }
+
 void emit(std::string_view word, std::string_view fields) {
     std::string line(word);
     if (!fields.empty()) {
@@ -69,22 +90,39 @@ void emit(std::string_view word, std::string_view fields) {
         line += fields;
     }
     push_entry("info", line);
+
+    auto& st = sink_state();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.sink) st.sink(word, fields);
+    }
+    if (!st.echo.load()) return;
+
     line += '\n';
     std::fwrite(line.data(), 1, line.size(), stderr);
 }
 
+void progress(std::string_view word, std::string_view fields) {
+    auto& st = sink_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.sink) st.sink(word, fields);
+}
+
 void info(std::string_view msg) {
     push_entry("info", msg);
+    if (!sink_state().echo.load()) return;
     spdlog::info("{}", msg);
 }
 
 void warn(std::string_view msg) {
     push_entry("warn", msg);
+    if (!sink_state().echo.load()) return;
     spdlog::warn("{}", msg);
 }
 
 void error(std::string_view msg) {
     push_entry("error", msg);
+    if (!sink_state().echo.load()) return;
     spdlog::error("{}", msg);
 }
 

@@ -760,6 +760,7 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
     Loader ld(bundle, gptq_bundle.get(), uploader, w->heap, stream,
               cached.has_value() ? &(*cached) : nullptr);
 
+    log::progress("load", "done=0 total=" + std::to_string(k_layers) + " label=weights");
     for (int l = 0; l < k_layers; ++l) {
         const auto lu = static_cast<std::size_t>(l);
         w->layers[lu] = load_layer_impl(ld, l, policy);
@@ -767,6 +768,8 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
         w->resolved_policy.wo[lu] = w->layers[lu].wo.format;
         w->resolved_policy.w13_expert[lu] = w->layers[lu].experts.w13_format;
         w->resolved_policy.w2_expert[lu] = w->layers[lu].experts.w2_format;
+        log::progress("load", "done=" + std::to_string(l + 1) + " total=" +
+                                  std::to_string(k_layers) + " label=weights");
     }
 
     {

@@ -523,6 +523,12 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu bench_suite tests/cpu/cli_bench_suite.cpp seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_bench_suite PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/bench_suite.cpp")
   seppia_add_test(cpu cli_ppl tests/cpu/cli_ppl.cpp seppia_core_host nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu cli_hud tests/cpu/cli_hud.cpp seppia_core_host seppia_serve)
+  target_sources(test_cli_hud PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/cli/sfumato_ui.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/banner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/hud.cpp"
+  )
   target_sources(test_cli_ppl PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp")
 
   if(SEPPIA_ENABLE_CUDA)

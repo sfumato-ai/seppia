@@ -1,6 +1,7 @@
 #include "seppia/engine.h"
 
 #include "core/cuda/check.h"
+#include "core/host/log.h"
 #include "core/host/math.h"
 #include "core/host/parse.h"
 #include "core/host/perf.h"
@@ -163,6 +164,10 @@ class LiveEngine final : public Engine {
         const int draft_ctx =
             fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config(),
                              runtime_->kv_format());
+        if (drafter_kind != draft::Kind::none) {
+            log::progress("load", "done=0 total=0 label=" +
+                                      std::string(draft::name_of(drafter_kind)) + " drafter");
+        }
         if (use_native_mtp) {
             drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings, draft_ctx);
         } else {
@@ -172,6 +177,7 @@ class LiveEngine final : public Engine {
         }
         runtime_->bind_drafter(drafter_.get());
 
+        log::progress("load", "done=0 total=0 label=warmup");
         const int fitted_ctx =
             drafter_ ? std::min(draft_ctx,
                                 fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine",

@@ -1,6 +1,8 @@
 #include "core/host/perf.h"
 
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 namespace seppia::perf {
@@ -38,7 +40,32 @@ void State::note(const char* tag, const char* reason) {
     if (entry.second.empty() && reason && *reason) entry.second = reason;
 }
 
+struct PerfSinkState {
+    std::mutex mu;
+    Sink sink;
+    std::atomic<bool> echo{true};
+};
+
+PerfSinkState& sink_state() {
+    static PerfSinkState st;
+    return st;
+}
+
+void set_sink(Sink sink) {
+    auto& st = sink_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.sink = std::move(sink);
+}
+
+void set_console_echo(bool enabled) { sink_state().echo.store(enabled); }
+
 void State::emit(const Summary& s) const {
+    {
+        auto& sink_st = sink_state();
+        std::lock_guard<std::mutex> lk(sink_st.mu);
+        if (sink_st.sink) sink_st.sink(s);
+        if (!sink_st.echo.load()) return;
+    }
     const double accept = s.spec_rounds > 0
                               ? static_cast<double>(s.spec_accepted_tokens) / static_cast<double>(s.spec_rounds)
                               : 0.0;

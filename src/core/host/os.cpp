@@ -1646,6 +1646,36 @@ bool is_tty_stdout() noexcept {
 #endif
 }
 
+int terminal_cols() noexcept {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        const int w = static_cast<int>(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+        return w >= 40 ? w : 0;
+    }
+    return 0;
+#else
+    struct winsize ws {};
+    if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) {
+        return static_cast<int>(ws.ws_col);
+    }
+    return 0;
+#endif
+}
+
+bool enable_vt_output() noexcept {
+#ifdef _WIN32
+    HANDLE handle = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    if (handle == INVALID_HANDLE_VALUE || handle == nullptr) return false;
+    DWORD mode = 0;
+    if (::GetConsoleMode(handle, &mode) == 0) return false;
+    if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0) return true;
+    return ::SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+#else
+    return true;
+#endif
+}
+
 fs::path home_dir() {
     if (const std::string home = env_var("HOME"); !home.empty()) return fs::path(home);
 #ifdef _WIN32
