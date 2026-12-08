@@ -23,6 +23,15 @@ constexpr std::array<std::string_view, 5> k_wordmark = {
     "             |_|   |_|             '",
 };
 
+constexpr std::size_t k_dense_label_cells = 24;
+
+std::string elide_ascii(std::string text, std::size_t cells) {
+    if (text.size() <= cells) return text;
+    text.resize(cells > 3 ? cells - 3 : 0);
+    text += "...";
+    return text;
+}
+
 std::string format_commas(int value) {
     const std::string raw = std::to_string(value);
     std::string out;
@@ -81,9 +90,10 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
     char ready_buf[32];
     std::snprintf(ready_buf, sizeof(ready_buf), "%.1f s", stats.ready_s);
 
-    const std::string dense_label = stats.dense_summary.empty()
-                                        ? stats.precision_name
-                                        : parse::ascii_upper(stats.dense_summary);
+    const std::string dense_label =
+        elide_ascii(stats.dense_summary.empty() ? stats.precision_name
+                                                : parse::ascii_upper(stats.dense_summary),
+                    k_dense_label_cells);
     const std::string_view kv_label = kv::name_of(stats.kv_format);
 
     const std::array<std::string, 4> info = {
