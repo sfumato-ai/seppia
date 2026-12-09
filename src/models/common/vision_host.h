@@ -21,7 +21,7 @@ inline constexpr std::size_t k_align_bytes = 256;
 inline constexpr std::size_t k_blas_ws_bytes = std::size_t{8} << 20;
 inline constexpr std::size_t k_resident_headroom_bytes = std::size_t{1536} << 20;
 inline constexpr std::size_t k_weight_group_8bit = 128;
-inline constexpr std::size_t k_weight_group_int4 = 64;
+inline constexpr std::size_t k_weight_group_int4 = 32;
 
 struct WeightStorage {
     cuda::PinnedHost host_pinned;

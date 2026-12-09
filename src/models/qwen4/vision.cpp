@@ -295,7 +295,7 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts
       facts_(facts),
       paths_(paths),
       weights_(load_vision_weights(
-          path, fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int4 : fmt,
+          path, fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt,
           allow_resident, stream)) {}
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
