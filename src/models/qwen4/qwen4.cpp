@@ -9,6 +9,7 @@
 #include "core/host/math.h"
 #include "models/common/weight_helpers.h"
 #include "core/host/perf.h"
+#include "kernels/attn/attn.h"
 #include "models/common/registry.h"
 #include "models/qwen4/qwen4_kernels.h"
 #include "nn/moe.h"
@@ -29,6 +30,8 @@ constexpr std::size_t k_align_bytes = model::k_align_bytes;
 constexpr std::size_t k_max_ple_ring_bytes = std::size_t{24} << 20;
 constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
 constexpr double k_mib_bytes = 1048576.0;
+constexpr int32_t k_q4_ckpt_magic = 0x5134434B;
+constexpr int32_t k_q4_ckpt_ver = 2;
 
 struct KvLayoutBytes {
     std::size_t k = 0;
@@ -339,15 +342,23 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     }
 
     {
-        Bump b = Bump::measure();
-        std::vector<std::size_t> t_off(static_cast<std::size_t>(state_->num_full));
+        static_assert(k_max_decode_m == kernels::attn::k_max_decode_m);
+        const std::size_t tail_stride_b = math::align_up(tail_b, k_align_bytes);
+        const std::size_t pending_stride_b = math::align_up(
+            static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(idx_hd) *
+                sizeof(float),
+            k_align_bytes);
+        const auto layers = static_cast<std::size_t>(state_->num_full);
+        state_->qsa_tail_arena.resize(layers * tail_stride_b);
+        state_->qsa_pending_arena.resize(layers * pending_stride_b);
+        state_->qsa_tail_stride_elems = tail_stride_b / sizeof(float);
+        state_->qsa_pending_stride_elems = pending_stride_b / sizeof(float);
         for (int f = 0; f < state_->num_full; ++f) {
-            t_off[static_cast<std::size_t>(f)] = model::bump_offset(b, tail_b, k_align_bytes);
-        }
-        state_->qsa_tail_arena.resize(b.used_bytes(k_align_bytes));
-        for (int f = 0; f < state_->num_full; ++f) {
-            state_->qsa_k_tail[f] = reinterpret_cast<float*>(
-                state_->qsa_tail_arena.at(t_off[static_cast<std::size_t>(f)]));
+            const auto fi = static_cast<std::size_t>(f);
+            state_->qsa_k_tail[f] =
+                reinterpret_cast<float*>(state_->qsa_tail_arena.at(fi * tail_stride_b));
+            state_->qsa_k_pending[f] =
+                reinterpret_cast<float*>(state_->qsa_pending_arena.at(fi * pending_stride_b));
         }
     }
 
@@ -998,8 +1009,6 @@ void Qwen4Runtime::restore_device_checkpoint() {
 }
 
 std::vector<int32_t> Qwen4Runtime::checkpoint_metadata() const {
-    constexpr int32_t k_q4_ckpt_magic = 0x5134434B;
-    constexpr int32_t k_q4_ckpt_ver = 1;
     const int hist_len = static_cast<int>(state_->ckpt_token_history.size());
     const int tail_n = std::min(hist_len, 64);
     const uint64_t rope_u = static_cast<uint64_t>(state_->ckpt_rope_pos_delta);
@@ -1020,8 +1029,6 @@ std::vector<int32_t> Qwen4Runtime::checkpoint_metadata() const {
 
 bool Qwen4Runtime::can_adopt_device_checkpoint(std::span<const int32_t> metadata,
                                                std::span<const int32_t> tokens) const {
-    constexpr int32_t k_q4_ckpt_magic = 0x5134434B;
-    constexpr int32_t k_q4_ckpt_ver = 1;
     if (metadata.size() < 7 || tokens.empty()) return false;
     if (metadata[0] != k_q4_ckpt_magic || metadata[1] != k_q4_ckpt_ver) return false;
     const int pos = metadata[2];

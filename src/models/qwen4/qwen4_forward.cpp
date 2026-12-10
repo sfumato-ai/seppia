@@ -839,7 +839,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                                                       bool x_q8_ready, int pos0,
                                                       const int64_t* pos_dev,
                                                       const int32_t* mrope_thw, bool is_prefill,
-                                                      bool sparse_qsa) const {
+                                                      bool sparse_qsa,
+                                                      bool record_snapshots) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int q_heads = model_.q_heads;
@@ -1058,6 +1059,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         app.pos_dev = pos_dev;
         app.k_raw_tail = state_->qsa_k_tail[full_idx];
         app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
+        app.k_raw_pending =
+            (record_snapshots && !is_prefill) ? state_->qsa_k_pending[full_idx] : nullptr;
         kernels::attn::gqa_pack_and_index_append(pk, app, c.stream);
     }
 
@@ -1437,7 +1440,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         auto attn_out =
             lw.full_attn
                 ? run_qsa_layer(c, lw, full_attn_index(layer_idx, full_iv), x, x_q8_ready, pos0,
-                                pos_dev, mrope_thw, is_prefill, sparse_qsa)
+                                pos_dev, mrope_thw, is_prefill, sparse_qsa, record_snapshots)
                 : run_gdn_layer(c, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
                                 record_snapshots);
         hc_q8_valid = false;

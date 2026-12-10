@@ -121,7 +121,18 @@ __device__ __forceinline__ void qsa_append_one_block(
 
 __device__ __forceinline__ void qsa_save_tail_warp(const uint16_t* __restrict__ k_raw,
                                                    int compress_ratio, int tokens, int64_t p0,
-                                                   float* __restrict__ k_raw_tail, int lane) {
+                                                   float* __restrict__ k_raw_tail,
+                                                   float* __restrict__ k_raw_pending, int lane) {
+    if (k_raw_pending != nullptr) {
+        for (int i = 0; i < tokens; ++i) {
+            float v[4];
+            load_bf16x4(k_raw + static_cast<std::size_t>(i) * k_qsa_head_dim + 4 * lane, v);
+            *reinterpret_cast<float4*>(
+                k_raw_pending + static_cast<std::size_t>(i) * k_qsa_head_dim + 4 * lane) =
+                make_float4(v[0], v[1], v[2], v[3]);
+        }
+        return;
+    }
     const int64_t n_end = p0 + tokens;
     const int64_t tail_start = (n_end / compress_ratio) * compress_ratio;
     const int64_t write_lo = p0 > tail_start ? p0 : tail_start;
@@ -141,7 +152,8 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
                          const float* __restrict__ k_norm_weight, float norm_eps, int rotary_dim,
                          float neg_2_log_theta_over_d, int compress_ratio, int tokens,
                          int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                         float* __restrict__ k_raw_tail, uint8_t* __restrict__ k_pool_fp8) {
+                         float* __restrict__ k_raw_tail, uint8_t* __restrict__ k_pool_fp8,
+                         float* __restrict__ k_raw_pending) {
     __shared__ float s_vec[k_append_nw][k_qsa_head_dim];
 
     const int warp = static_cast<int>(threadIdx.x >> 5);
@@ -156,17 +168,39 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
     }
     if constexpr (SaveTail) {
         __syncthreads();
-        if (warp == 0) qsa_save_tail_warp(k_raw, compress_ratio, tokens, p0, k_raw_tail, lane);
+        if (warp == 0) {
+            qsa_save_tail_warp(k_raw, compress_ratio, tokens, p0, k_raw_tail, k_raw_pending, lane);
+        }
     }
 }
 
 __global__ void __launch_bounds__(32)
 qsa_save_tail_kernel(const uint16_t* __restrict__ k_raw, int compress_ratio, int tokens,
                      int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                     float* __restrict__ k_raw_tail) {
+                     float* __restrict__ k_raw_tail, float* __restrict__ k_raw_pending) {
     const int lane = static_cast<int>(threadIdx.x);
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    qsa_save_tail_warp(k_raw, compress_ratio, tokens, p0, k_raw_tail, lane);
+    qsa_save_tail_warp(k_raw, compress_ratio, tokens, p0, k_raw_tail, k_raw_pending, lane);
+}
+
+__global__ void __launch_bounds__(32)
+qsa_commit_tail_kernel(float* __restrict__ k_raw_tail, const float* __restrict__ k_raw_pending,
+                       std::size_t tail_stride_elems, std::size_t pending_stride_elems,
+                       int compress_ratio, int64_t p0, int committed) {
+    const int lane = static_cast<int>(threadIdx.x);
+    float* const tail = k_raw_tail + static_cast<std::size_t>(blockIdx.x) * tail_stride_elems;
+    const float* const pending =
+        k_raw_pending + static_cast<std::size_t>(blockIdx.x) * pending_stride_elems;
+    const int64_t p_end = p0 + committed;
+    const int64_t block_lo = (p_end / compress_ratio) * compress_ratio;
+    const int64_t write_lo = p0 > block_lo ? p0 : block_lo;
+    for (int64_t t = write_lo; t < p_end; ++t) {
+        const int slot = static_cast<int>(t % compress_ratio);
+        *reinterpret_cast<float4*>(tail + static_cast<std::size_t>(slot) * k_qsa_head_dim +
+                                   4 * lane) =
+            *reinterpret_cast<const float4*>(
+                pending + static_cast<std::size_t>(t - p0) * k_qsa_head_dim + 4 * lane);
+    }
 }
 
 template <bool IsFp8>
@@ -179,7 +213,8 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
                                  int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio,
                                  int tokens, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                                  float* __restrict__ k_raw_tail,
-                                 uint8_t* __restrict__ k_pool_fp8) {
+                                 uint8_t* __restrict__ k_pool_fp8,
+                                 float* __restrict__ k_raw_pending) {
     __shared__ float s_vec[k_append_nw][k_qsa_head_dim];
 
     const int warp = static_cast<int>(threadIdx.x >> 5);
@@ -228,7 +263,9 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
                              s_vec[warp], lane);
     }
     __syncthreads();
-    if (warp == 0) qsa_save_tail_warp(k_idx_raw, compress_ratio, tokens, p0, k_raw_tail, lane);
+    if (warp == 0) {
+        qsa_save_tail_warp(k_idx_raw, compress_ratio, tokens, p0, k_raw_tail, k_raw_pending, lane);
+    }
 }
 
 __global__ void __launch_bounds__(k_score_nt)
@@ -1235,6 +1272,8 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
                  "qsa_index_append: invalid rope_theta");
     SEPPIA_CHECK(args.k_raw != nullptr && args.k_raw_tail != nullptr && args.k_pool_fp8 != nullptr,
                  "qsa_index_append: null pointer");
+    SEPPIA_CHECK(args.k_raw_pending == nullptr || args.tokens <= k_max_decode_m,
+                 "qsa_index_append: tokens exceed k_raw_pending rows");
 
     auto s = static_cast<cudaStream_t>(stream);
     const float neg_2_log_theta_over_d =
@@ -1251,7 +1290,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
         qsa_append_blocks_kernel<true><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.norm_eps,
             args.rotary_dim, neg_2_log_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
-            args.pos_dev, args.k_raw_tail, args.k_pool_fp8);
+            args.pos_dev, args.k_raw_tail, args.k_pool_fp8, args.k_raw_pending);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1261,17 +1300,41 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
         qsa_append_blocks_kernel<false><<<grid, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.norm_eps,
             args.rotary_dim, neg_2_log_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
-            args.pos_dev, args.k_raw_tail, args.k_pool_fp8);
+            args.pos_dev, args.k_raw_tail, args.k_pool_fp8, args.k_raw_pending);
         CUDA_CHECK(cudaGetLastError());
     }
 
     qsa_save_tail_kernel<<<1, 32, 0, s>>>(static_cast<const uint16_t*>(args.k_raw),
                                           args.compress_ratio, args.tokens, args.pos0, args.pos_dev,
-                                          args.k_raw_tail);
+                                          args.k_raw_tail, args.k_raw_pending);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_commit_tail(const QsaCommitTail& args, Stream stream) {
+    if (args.layers <= 0 || args.committed <= 0) return;
+    SEPPIA_CHECK(args.head_dim == k_qsa_head_dim, "qsa_commit_tail: head_dim must be 128");
+    SEPPIA_CHECK(args.compress_ratio >= 1 && args.compress_ratio <= 16,
+                 "qsa_commit_tail: invalid compress_ratio");
+    SEPPIA_CHECK(args.committed <= k_max_decode_m && args.pos0 >= 0,
+                 "qsa_commit_tail: invalid pos0 or committed rows");
+    SEPPIA_CHECK(args.k_raw_tail != nullptr && args.k_raw_pending != nullptr,
+                 "qsa_commit_tail: null pointer");
+    SEPPIA_CHECK(args.tail_stride_elems >=
+                         static_cast<std::size_t>(args.compress_ratio) * k_qsa_head_dim &&
+                     args.pending_stride_elems >=
+                         static_cast<std::size_t>(k_max_decode_m) * k_qsa_head_dim &&
+                     args.tail_stride_elems % 4 == 0 && args.pending_stride_elems % 4 == 0,
+                 "qsa_commit_tail: invalid layer stride");
+    qsa_commit_tail_kernel<<<static_cast<unsigned>(args.layers), 32, 0,
+                             static_cast<cudaStream_t>(stream)>>>(
+        args.k_raw_tail, args.k_raw_pending, args.tail_stride_elems, args.pending_stride_elems,
+        args.compress_ratio, args.pos0, args.committed);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& append, Stream stream) {
+    SEPPIA_CHECK(append.k_raw_pending == nullptr || append.tokens <= k_max_decode_m,
+                 "gqa_pack_and_index_append: tokens exceed k_raw_pending rows");
     const int64_t max_new_blocks =
         append.pos_dev != nullptr
             ? (static_cast<int64_t>(append.tokens + append.compress_ratio - 1) /
@@ -1307,14 +1370,16 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
             pack.shape.kv_heads, pack.k_cache, pack.v_cache,
             static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
             append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
-            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8);
+            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8,
+            append.k_raw_pending);
     } else {
         gqa_pack_and_index_append_kernel<false><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
             pack.shape.kv_heads, pack.k_cache, pack.v_cache,
             static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
             append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
-            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8);
+            append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8,
+            append.k_raw_pending);
     }
     CUDA_CHECK(cudaGetLastError());
 }

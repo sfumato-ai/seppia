@@ -125,12 +125,29 @@ struct QsaIndexAppend {
     const int64_t* pos_dev = nullptr;
     float* k_raw_tail = nullptr;
     uint8_t* k_pool_fp8 = nullptr;
+    float* k_raw_pending = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
 
 void qsa_index_append(const QsaIndexAppend& args, Stream stream);
 void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& append, Stream stream);
+
+struct QsaCommitTail {
+    float* k_raw_tail = nullptr;
+    const float* k_raw_pending = nullptr;
+    std::size_t tail_stride_elems = 0;
+    std::size_t pending_stride_elems = 0;
+    int layers = 1;
+    int head_dim = k_qsa_head_dim;
+    int compress_ratio = k_qsa_compress_ratio;
+    int64_t pos0 = 0;
+    int committed = 0;
+};
+static_assert(std::is_trivially_copyable_v<QsaCommitTail>);
+static_assert(!std::is_polymorphic_v<QsaCommitTail>);
+
+void qsa_commit_tail(const QsaCommitTail& args, Stream stream);
 
 struct QsaIndexSelect {
     const void* q_idx = nullptr;

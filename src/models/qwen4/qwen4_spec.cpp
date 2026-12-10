@@ -175,6 +175,21 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
                                            state_->rollback_total_ctas, accepted_idx, stream_.get());
 }
 
+void Qwen4Runtime::commit_qsa_tail(int round_pos, int committed) {
+    kernels::attn::QsaCommitTail ct{};
+    ct.k_raw_tail = state_->qsa_k_tail[0];
+    ct.k_raw_pending = state_->qsa_k_pending[0];
+    ct.tail_stride_elems = state_->qsa_tail_stride_elems;
+    ct.pending_stride_elems = state_->qsa_pending_stride_elems;
+    ct.layers = state_->num_full;
+    ct.head_dim = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+    ct.compress_ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    ct.pos0 = round_pos;
+    ct.committed = committed;
+    kernels::attn::qsa_commit_tail(ct, stream_.get());
+}
+
 SpecStats Qwen4Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
@@ -481,6 +496,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 rollback_recurrent_to(keep_acc);
             }
         }
+        if (!is_wide) commit_qsa_tail(round_pos, keep_acc + 1);
         for (int i = 0; i <= keep_acc; ++i) {
             state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
         }

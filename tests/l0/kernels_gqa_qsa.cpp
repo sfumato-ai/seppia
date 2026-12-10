@@ -1,3 +1,4 @@
+#include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "l0_common.h"
 #include "seppia/kv.h"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <numeric>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -1393,6 +1395,204 @@ void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, in
                 top_blocks);
 }
 
+void test_qsa_narrow_commit(const GpuContext& gpu, const char* tag, bool pack_path,
+                            kv::Format fmt, int ratio, bool use_pos_dev, uint64_t seed) {
+    struct Round {
+        int m;
+        int keep;
+    };
+    constexpr Round k_rounds[] = {{8, 2}, {8, 7}, {8, 0}, {8, 1}, {1, 0}, {8, 3}, {8, 7},
+                                  {2, 0}, {2, 1}, {3, 0}, {3, 2}, {2, 0}, {8, 4}};
+    constexpr int k_num_rounds = static_cast<int>(sizeof(k_rounds) / sizeof(k_rounds[0]));
+    constexpr int k_layers = 2;
+    constexpr int k_prefill = 2048;
+    constexpr int k_total = 2103;
+    constexpr int k_rows = attn::k_max_decode_m;
+    constexpr int k_rotary = 64;
+    constexpr float k_theta = 10000000.0f;
+    constexpr float k_eps = 1e-6f;
+
+    Rng rng(seed);
+    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
+    const std::size_t key_elems = static_cast<std::size_t>(k_total) * k_qsa_d;
+    const std::size_t row_elems = static_cast<std::size_t>(k_num_rounds) * k_rows * k_qsa_d;
+    const std::size_t tail_stride = static_cast<std::size_t>(ratio) * k_qsa_d + 64;
+    const std::size_t pending_stride = static_cast<std::size_t>(k_rows) * k_qsa_d + 32;
+    const std::size_t pool_stride =
+        static_cast<std::size_t>((k_total + k_rows) / ratio + 1) * k_qsa_d;
+    auto key_at = [&](int l, int64_t t) {
+        return static_cast<std::size_t>(l) * key_elems + static_cast<std::size_t>(t) * k_qsa_d;
+    };
+    auto row_at = [&](int l, int ri, int i) {
+        return static_cast<std::size_t>(l) * row_elems +
+               (static_cast<std::size_t>(ri) * k_rows + static_cast<std::size_t>(i)) * k_qsa_d;
+    };
+
+    const auto norm_w = randn(rng, k_qsa_d, 0.25, 1.0);
+    const auto keys = randn_bf16(rng, k_layers * key_elems, 0.7);
+    auto rows = randn_bf16(rng, k_layers * row_elems, 0.7);
+    int64_t p = k_prefill;
+    for (int ri = 0; ri < k_num_rounds; ++ri) {
+        for (int l = 0; l < k_layers; ++l) {
+            for (int i = 0; i <= k_rounds[ri].keep; ++i) {
+                std::copy_n(keys.data() + key_at(l, p + i), k_qsa_d,
+                            rows.data() + row_at(l, ri, i));
+            }
+        }
+        p += k_rounds[ri].keep + 1;
+    }
+
+    std::vector<int64_t> pos_h(static_cast<std::size_t>(k_total));
+    std::iota(pos_h.begin(), pos_h.end(), int64_t{0});
+    DeviceArray<int64_t> d_pos(pos_h);
+    DeviceArray<float> d_norm_w(norm_w);
+    DeviceArray<uint16_t> d_keys(to_bf16(keys));
+    DeviceArray<uint16_t> d_rows(to_bf16(rows));
+    DeviceArray<uint16_t> d_kv_src(
+        to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_rows) * k_hkv * k_d, 0.5)));
+    DeviceArray<float> d_tail(k_layers * tail_stride);
+    DeviceArray<float> d_tail_ref(k_layers * tail_stride);
+    DeviceArray<float> d_pending(k_layers * pending_stride);
+    DeviceArray<uint8_t> d_pool(k_layers * pool_stride);
+    DeviceArray<uint8_t> d_pool_ref(k_layers * pool_stride);
+    PackedKv kv_buf(fmt, k_total + k_rows, k_hkv, k_d);
+
+    auto make_append = [&](const uint16_t* k_raw, int tokens, float* tail, uint8_t* pool) {
+        attn::QsaIndexAppend app{};
+        app.k_raw = k_raw;
+        app.k_norm_weight = d_norm_w.get();
+        app.norm_eps = k_eps;
+        app.rotary_dim = k_rotary;
+        app.rope_theta = k_theta;
+        app.head_dim = k_qsa_d;
+        app.compress_ratio = ratio;
+        app.tokens = tokens;
+        app.k_raw_tail = tail;
+        app.k_pool_fp8 = pool;
+        return app;
+    };
+    auto append_plain = [&](bool ref, int l, int64_t p0, int tokens) {
+        const auto li = static_cast<std::size_t>(l);
+        attn::QsaIndexAppend app =
+            make_append(d_keys.get() + key_at(l, p0), tokens,
+                        (ref ? d_tail_ref.get() : d_tail.get()) + li * tail_stride,
+                        (ref ? d_pool_ref.get() : d_pool.get()) + li * pool_stride);
+        app.pos0 = p0;
+        attn::qsa_index_append(app, gpu.stream.get());
+    };
+    auto append_dut = [&](int l, const uint16_t* k_raw, int64_t p0, int tokens, bool stage) {
+        const auto li = static_cast<std::size_t>(l);
+        attn::QsaIndexAppend app = make_append(k_raw, tokens, d_tail.get() + li * tail_stride,
+                                               d_pool.get() + li * pool_stride);
+        app.pos0 = use_pos_dev ? 0 : p0;
+        app.pos_dev = use_pos_dev ? d_pos.get() + p0 : nullptr;
+        app.k_raw_pending = stage ? d_pending.get() + li * pending_stride : nullptr;
+        if (!pack_path) {
+            attn::qsa_index_append(app, gpu.stream.get());
+            return;
+        }
+        attn::GqaPackKv pk{};
+        pk.format = fmt;
+        pk.k = d_kv_src.get();
+        pk.v = d_kv_src.get();
+        pk.tokens = tokens;
+        pk.pos0 = app.pos0;
+        pk.pos_dev = app.pos_dev;
+        pk.shape = shape;
+        kv_buf.bind(pk);
+        attn::gqa_pack_and_index_append(pk, app, gpu.stream.get());
+    };
+    auto check_tail = [&](int64_t p_end, int after_round) {
+        gpu.sync();
+        const auto tail_h = d_tail.download();
+        int bad = 0;
+        for (int l = 0; l < k_layers; ++l) {
+            for (int64_t t = (p_end / ratio) * ratio; t < p_end; ++t) {
+                const float* const got = tail_h.data() + static_cast<std::size_t>(l) * tail_stride +
+                                         static_cast<std::size_t>(t % ratio) * k_qsa_d;
+                const float* const want = keys.data() + key_at(l, t);
+                if (!std::equal(got, got + k_qsa_d, want)) ++bad;
+            }
+        }
+        if (bad != 0) {
+            std::printf("  qsa_narrow_commit_%s: stale tail after round %d (P=%lld, %d rows)\n",
+                        tag, after_round, static_cast<long long>(p_end), bad);
+        }
+        SEPPIA_TEST_EQ(bad, 0);
+    };
+
+    for (int l = 0; l < k_layers; ++l) {
+        append_plain(true, l, 0, k_prefill);
+        append_plain(false, l, 0, k_prefill);
+        for (int64_t t = k_prefill; t < k_total; ++t) append_plain(true, l, t, 1);
+    }
+
+    int64_t pos = k_prefill;
+    for (int ri = 0; ri < k_num_rounds; ++ri) {
+        const Round rd = k_rounds[ri];
+        const bool narrow = rd.m > 1;
+        for (int l = 0; l < k_layers; ++l) {
+            const uint16_t* const src =
+                narrow ? d_rows.get() + row_at(l, ri, 0) : d_keys.get() + key_at(l, pos);
+            append_dut(l, src, pos, rd.m, narrow);
+        }
+        if (narrow) {
+            attn::QsaCommitTail ct{};
+            ct.k_raw_tail = d_tail.get();
+            ct.k_raw_pending = d_pending.get();
+            ct.tail_stride_elems = tail_stride;
+            ct.pending_stride_elems = pending_stride;
+            ct.layers = k_layers;
+            ct.compress_ratio = ratio;
+            ct.pos0 = pos;
+            ct.committed = rd.keep + 1;
+            attn::qsa_commit_tail(ct, gpu.stream.get());
+        }
+        pos += rd.keep + 1;
+        check_tail(pos, ri);
+    }
+    for (; pos < k_total; ++pos) {
+        for (int l = 0; l < k_layers; ++l) {
+            append_dut(l, d_keys.get() + key_at(l, pos), pos, 1, false);
+        }
+    }
+    check_tail(k_total, k_num_rounds);
+
+    const auto got_pool = d_pool.download();
+    const auto ref_pool = d_pool_ref.download();
+    const int full_blocks = k_total / ratio;
+    int bad_blocks = 0;
+    for (int l = 0; l < k_layers; ++l) {
+        for (int b = 0; b < full_blocks; ++b) {
+            const std::size_t off =
+                static_cast<std::size_t>(l) * pool_stride + static_cast<std::size_t>(b) * k_qsa_d;
+            if (!std::equal(got_pool.data() + off, got_pool.data() + off + k_qsa_d,
+                            ref_pool.data() + off)) {
+                ++bad_blocks;
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(bad_blocks, 0);
+
+    attn::QsaIndexAppend over =
+        make_append(d_rows.get(), k_rows + 1, d_tail.get(), d_pool.get());
+    over.k_raw_pending = d_pending.get();
+    SEPPIA_TEST_THROWS(attn::qsa_index_append(over, gpu.stream.get()), std::runtime_error);
+    SEPPIA_TEST_THROWS(attn::gqa_pack_and_index_append(attn::GqaPackKv{}, over, gpu.stream.get()),
+                       std::runtime_error);
+    attn::QsaCommitTail over_ct{};
+    over_ct.k_raw_tail = d_tail.get();
+    over_ct.k_raw_pending = d_pending.get();
+    over_ct.tail_stride_elems = tail_stride;
+    over_ct.pending_stride_elems = pending_stride;
+    over_ct.compress_ratio = ratio;
+    over_ct.committed = k_rows + 1;
+    SEPPIA_TEST_THROWS(attn::qsa_commit_tail(over_ct, gpu.stream.get()), std::runtime_error);
+
+    std::printf("  qsa_narrow_commit_%s r=%d rounds=%d: PASS (pool bit-exact, tail invariant)\n",
+                tag, ratio, k_num_rounds);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1434,6 +1634,19 @@ int main(int argc, char** argv) {
     };
     for (const auto& c : k_sparse_decode_cases) {
         test_qsa_indexer_and_sparse_decode(gpu, c.fmt, c.m, c.ctx, c.budget, c.seed);
+    }
+
+    struct NarrowCommitCase { const char* tag; bool pack; kv::Format fmt; int ratio; bool pos_dev; uint64_t seed; };
+    constexpr NarrowCommitCase k_narrow_commit_cases[] = {
+        {"index_host_r4", false, kv::Format::bf16, k_qsa_r, false, 270},
+        {"index_pos_dev_r4", false, kv::Format::bf16, k_qsa_r, true, 271},
+        {"index_pos_dev_r2", false, kv::Format::bf16, 2, true, 272},
+        {"fused_bf16_pos_dev", true, kv::Format::bf16, k_qsa_r, true, 273},
+        {"fused_fp8_host", true, kv::Format::fp8, k_qsa_r, false, 274},
+        {"fallback_seal2_pos_dev", true, kv::Format::seal2, k_qsa_r, true, 275},
+    };
+    for (const auto& c : k_narrow_commit_cases) {
+        test_qsa_narrow_commit(gpu, c.tag, c.pack, c.fmt, c.ratio, c.pos_dev, c.seed);
     }
 
     struct GridStrideCase { int m; int n_blocks; int budget; uint64_t seed; };

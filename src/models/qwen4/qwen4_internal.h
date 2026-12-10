@@ -191,9 +191,13 @@ struct State {
     void* kv_v_win[kv::k_max_full_visits]{};
 
     cuda::Arena qsa_tail_arena;
+    cuda::Arena qsa_pending_arena;
     std::array<cuda::Heap, kv::k_max_full_visits> qsa_pool_heaps;
     float* qsa_k_tail[kv::k_max_full_visits]{};
+    float* qsa_k_pending[kv::k_max_full_visits]{};
     uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
+    std::size_t qsa_tail_stride_elems = 0;
+    std::size_t qsa_pending_stride_elems = 0;
 
     cuda::Arena gdn_arena;
     std::vector<float*> gdn_conv;
@@ -448,7 +452,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa) const;
+                                            bool sparse_qsa, bool record_snapshots) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -486,6 +490,7 @@ class Qwen4Runtime final : public ModelRuntime {
     const uint16_t* replay_wide_accepted(std::span<const int32_t> tokens, int round_pos,
                                          bool need_dflash_taps, const uint16_t* decode_taps_dev);
     void rollback_recurrent_to(int accepted_idx);
+    void commit_qsa_tail(int round_pos, int committed);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
 
     RuntimeConfig cfg_{};
