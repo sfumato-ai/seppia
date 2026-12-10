@@ -176,6 +176,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
+    state_->prefill_draft_event = cuda::Event::create();
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -214,6 +215,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
     graphs_.clear();
+    wide_graphs_.clear();
     vision_.reset();
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
@@ -249,7 +251,9 @@ std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
 
 void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
+    bound_tree_spec_dev_ = nullptr;
     graphs_.clear();
+    wide_graphs_.clear();
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
     num_taps_ = 0;
     wants_raw_hc_ = false;
@@ -403,73 +407,157 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     }
 
     const bool spec_enabled = (drafter_ != nullptr);
+    state_->spec_deferred_ready = false;
     if (spec_enabled) {
-        constexpr int k_rec_snap_slots = k_max_decode_m - 1;
-        const std::size_t conv_elems = gdn_conv_layer_elems(model_);
-        const std::size_t rec_elems = gdn_rec_layer_elems(model_);
-        const std::size_t conv_b =
-            static_cast<std::size_t>(k_max_decode_m) * conv_elems * sizeof(float);
-        const std::size_t rec_b =
-            static_cast<std::size_t>(k_rec_snap_slots) * rec_elems * sizeof(__half);
-        const int num_regions = 2 * state_->num_gdn + (state_->has_ple ? 1 : 0);
-        Bump b = Bump::measure();
-        std::vector<std::size_t> cs_off(static_cast<std::size_t>(state_->num_gdn));
-        std::vector<std::size_t> rs_off(static_cast<std::size_t>(state_->num_gdn));
-        for (int g = 0; g < state_->num_gdn; ++g) {
-            cs_off[static_cast<std::size_t>(g)] = model::bump_offset(b, conv_b, k_align_bytes);
-            rs_off[static_cast<std::size_t>(g)] = model::bump_offset(b, rec_b, k_align_bytes);
-        }
-        std::size_t ps_off = 0;
-        if (state_->has_ple) {
-            ps_off = model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * ple_conv_state_bytes(model_),
-                           k_align_bytes);
-        }
-        const std::size_t rb_off = model::bump_offset(b, static_cast<std::size_t>(num_regions) * sizeof(kernels_q4::RollbackRegion), k_align_bytes);
-        const std::size_t pl = b.used_bytes(k_align_bytes);
-        state_->snap_arena.resize(pl);
-        state_->gdn_conv_snap.resize(static_cast<std::size_t>(state_->num_gdn));
-        state_->gdn_rec_snap.resize(static_cast<std::size_t>(state_->num_gdn));
-        for (int g = 0; g < state_->num_gdn; ++g) {
-            state_->gdn_conv_snap[static_cast<std::size_t>(g)] =
-                reinterpret_cast<float*>(state_->snap_arena.at(cs_off[static_cast<std::size_t>(g)]));
-            state_->gdn_rec_snap[static_cast<std::size_t>(g)] =
-                reinterpret_cast<__half*>(state_->snap_arena.at(rs_off[static_cast<std::size_t>(g)]));
-        }
-        if (state_->has_ple) {
-            state_->ple_conv_snap = reinterpret_cast<float*>(state_->snap_arena.at(ps_off));
-        }
+        const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
+        const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
+        const int head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
+        const int qkv_dim = (2 * k_heads + v_heads) * head_dim;
+        const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+        const int hc_dim = hc_count * model_.hidden;
 
-        std::vector<kernels_q4::RollbackRegion> regions;
-        regions.reserve(static_cast<std::size_t>(num_regions));
-        uint32_t cta_cursor = 0;
-        auto push_region = [&](const void* snap, float* dst, std::size_t elems, bool is_f16) {
-            const uint32_t ctas = static_cast<uint32_t>(
-                math::ceil_div(elems, std::size_t{kernels_q4::k_rollback_cta_elems}));
-            regions.push_back(kernels_q4::RollbackRegion{
-                snap, dst, elems, cta_cursor, cta_cursor + ctas, is_f16});
-            cta_cursor += ctas;
-        };
+        const std::size_t qkv_b =
+            static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(qkv_dim) *
+            sizeof(__nv_bfloat16);
+        const std::size_t ba_b =
+            static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(2 * v_heads) *
+            sizeof(__nv_bfloat16);
+        const std::size_t ple_b =
+            state_->has_ple ? (static_cast<std::size_t>(k_max_decode_m) *
+                               static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16))
+                            : 0;
+        const std::size_t desc_b =
+            static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerDesc);
+        const std::size_t qsa_tail_b = state_->qsa_tail_arena.capacity_bytes();
+        const int idx_kv_heads =
+            model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
+        const std::size_t qsa_kidx_b =
+            static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(idx_kv_heads) *
+            static_cast<std::size_t>(idx_hd) * sizeof(__nv_bfloat16);
+        const std::size_t qsa_ptrs_b =
+            static_cast<std::size_t>(state_->num_full) * sizeof(uint16_t*);
+
+        Bump b = Bump::measure();
+        std::vector<std::size_t> qkv_off(static_cast<std::size_t>(state_->num_gdn));
+        std::vector<std::size_t> cin_off(static_cast<std::size_t>(state_->num_gdn));
+        std::vector<std::size_t> ba_off(static_cast<std::size_t>(state_->num_gdn));
         for (int g = 0; g < state_->num_gdn; ++g) {
             const auto gi = static_cast<std::size_t>(g);
-            push_region(state_->gdn_conv_snap[gi], state_->gdn_conv[gi], conv_elems, false);
-            push_region(state_->gdn_rec_snap[gi], state_->gdn_rec[gi], rec_elems, true);
+            qkv_off[gi] = model::bump_offset(b, qkv_b, k_align_bytes);
+            cin_off[gi] = model::bump_offset(b, qkv_b, k_align_bytes);
+            ba_off[gi] = model::bump_offset(b, ba_b, k_align_bytes);
         }
-        if (state_->has_ple && state_->ple_conv_snap != nullptr) {
-            push_region(state_->ple_conv_snap, state_->ple_conv, ple_conv_state_elems(model_),
-                        false);
+        std::array<std::size_t, kv::k_max_full_visits> qsa_kidx_off{};
+        for (int f = 0; f < state_->num_full; ++f) {
+            qsa_kidx_off[static_cast<std::size_t>(f)] =
+                model::bump_offset(b, qsa_kidx_b, k_align_bytes);
         }
-        state_->dev_rollback_regions =
-            reinterpret_cast<kernels_q4::RollbackRegion*>(state_->snap_arena.at(rb_off));
-        state_->snap_scratch_bytes = rb_off;
-        state_->rollback_regions_count = static_cast<int>(regions.size());
-        state_->rollback_total_ctas = static_cast<int>(cta_cursor);
-        if (!regions.empty()) {
+        const std::size_t qsa_ptrs_off =
+            qsa_ptrs_b > 0 ? model::bump_offset(b, qsa_ptrs_b, k_align_bytes) : 0;
+        const std::size_t emitted_off =
+            model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * sizeof(int32_t),
+                               k_align_bytes);
+        const std::size_t ple_off =
+            ple_b > 0 ? model::bump_offset(b, ple_b, k_align_bytes) : 0;
+        const std::size_t dec_desc_off =
+            desc_b > 0 ? model::bump_offset(b, desc_b, k_align_bytes) : 0;
+        const std::size_t wide_desc_off =
+            desc_b > 0 ? model::bump_offset(b, desc_b, k_align_bytes) : 0;
+        const std::size_t qsa_ckpt_off =
+            qsa_tail_b > 0 ? model::bump_offset(b, qsa_tail_b, k_align_bytes) : 0;
+        const std::size_t ts_off =
+            model::bump_offset(b, sizeof(kernels::TreeSpec), k_align_bytes);
+        const std::size_t tc_off =
+            model::bump_offset(b, sizeof(kernels::TreeCommit), k_align_bytes);
+
+        state_->spec_stash_arena.resize(b.used_bytes(k_align_bytes));
+        state_->gdn_qkv_stash.resize(static_cast<std::size_t>(state_->num_gdn));
+        state_->gdn_conv_in_stash.resize(static_cast<std::size_t>(state_->num_gdn));
+        state_->gdn_ba_stash.resize(static_cast<std::size_t>(state_->num_gdn));
+        for (int g = 0; g < state_->num_gdn; ++g) {
+            const auto gi = static_cast<std::size_t>(g);
+            state_->gdn_qkv_stash[gi] =
+                reinterpret_cast<__nv_bfloat16*>(state_->spec_stash_arena.at(qkv_off[gi]));
+            state_->gdn_conv_in_stash[gi] =
+                reinterpret_cast<__nv_bfloat16*>(state_->spec_stash_arena.at(cin_off[gi]));
+            state_->gdn_ba_stash[gi] =
+                reinterpret_cast<__nv_bfloat16*>(state_->spec_stash_arena.at(ba_off[gi]));
+        }
+        std::array<uint16_t*, kv::k_max_full_visits> host_qsa_ptrs{};
+        for (int f = 0; f < state_->num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            state_->qsa_k_idx_stash[fi] =
+                reinterpret_cast<__nv_bfloat16*>(state_->spec_stash_arena.at(qsa_kidx_off[fi]));
+            host_qsa_ptrs[fi] = reinterpret_cast<uint16_t*>(state_->qsa_k_idx_stash[fi]);
+        }
+        state_->dev_qsa_k_idx_ptrs =
+            qsa_ptrs_b > 0
+                ? reinterpret_cast<uint16_t**>(state_->spec_stash_arena.at(qsa_ptrs_off))
+                : nullptr;
+        state_->dev_emitted =
+            reinterpret_cast<int32_t*>(state_->spec_stash_arena.at(emitted_off));
+        state_->ple_conv_in_stash =
+            ple_b > 0 ? reinterpret_cast<__nv_bfloat16*>(state_->spec_stash_arena.at(ple_off))
+                      : nullptr;
+        state_->dev_gdn_commit_descs =
+            desc_b > 0 ? reinterpret_cast<kernels::gdn::CommitLayerDesc*>(
+                             state_->spec_stash_arena.at(dec_desc_off))
+                       : nullptr;
+        state_->dev_wide_commit_descs =
+            desc_b > 0 ? reinterpret_cast<kernels::gdn::CommitLayerDesc*>(
+                             state_->spec_stash_arena.at(wide_desc_off))
+                       : nullptr;
+        state_->wide_qsa_tail_ckpt =
+            qsa_tail_b > 0 ? reinterpret_cast<float*>(state_->spec_stash_arena.at(qsa_ckpt_off))
+                           : nullptr;
+        state_->dev_tree_spec =
+            reinterpret_cast<kernels::TreeSpec*>(state_->spec_stash_arena.at(ts_off));
+        state_->dev_tree_commit =
+            reinterpret_cast<kernels::TreeCommit*>(state_->spec_stash_arena.at(tc_off));
+
+        bool need_setup_sync = false;
+        if (state_->num_full > 0 && state_->dev_qsa_k_idx_ptrs != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(
-                state_->dev_rollback_regions, regions.data(),
-                regions.size() * sizeof(kernels_q4::RollbackRegion), cudaMemcpyHostToDevice,
-                stream_.get()));
-            cuda::sync_setup(stream_.get());
+                state_->dev_qsa_k_idx_ptrs, host_qsa_ptrs.data(),
+                static_cast<std::size_t>(state_->num_full) * sizeof(uint16_t*),
+                cudaMemcpyHostToDevice, stream_.get()));
+            need_setup_sync = true;
         }
+
+        std::vector<kernels::gdn::CommitLayerDesc> descs;
+        descs.reserve(static_cast<std::size_t>(state_->num_gdn));
+        const int full_iv =
+            model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
+        for (int il = 0; il < model_.num_layers; ++il) {
+            const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
+            if (lw.full_attn) continue;
+            const auto gi = static_cast<std::size_t>(gdn_index(il, full_iv));
+            const bool merged_ba = (lw.gdn.ba.data != nullptr);
+            kernels::gdn::CommitLayerDesc d{};
+            d.qkv_conv = state_->gdn_qkv_stash[gi];
+            d.conv_in = state_->gdn_conv_in_stash[gi];
+            d.b = state_->gdn_ba_stash[gi];
+            d.a = merged_ba ? (state_->gdn_ba_stash[gi] + v_heads)
+                            : (state_->gdn_ba_stash[gi] +
+                               static_cast<std::size_t>(k_max_decode_m) * v_heads);
+            d.a_log = lw.gdn.a_log;
+            d.dt_bias = lw.gdn.dt_bias;
+            d.conv_state = state_->gdn_conv[gi];
+            d.rec_state = state_->gdn_rec[gi];
+            d.qkv_stride = qkv_dim;
+            d.ba_stride = merged_ba ? (2 * v_heads) : v_heads;
+            d.a_is_neg_exp = lw.gdn.a_is_neg_exp;
+            descs.push_back(d);
+        }
+        if (!descs.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->dev_gdn_commit_descs, descs.data(),
+                descs.size() * sizeof(kernels::gdn::CommitLayerDesc), cudaMemcpyHostToDevice,
+                stream_.get()));
+            need_setup_sync = true;
+        }
+        if (need_setup_sync) cuda::sync_setup(stream_.get());
+        state_->spec_deferred_ready = true;
     }
 
     {
@@ -530,6 +618,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         Bump b = Bump::measure();
         const std::size_t o_tok = model::bump_offset(b, k_max_decode_m * sizeof(int32_t), k_align_bytes);
         const std::size_t o_pos = model::bump_offset(b, 2 * sizeof(int64_t), k_align_bytes);
+        const std::size_t o_ple_prev =
+            model::bump_offset(b, k_max_ple_ngram * sizeof(int32_t), k_align_bytes);
         const std::size_t o_emb =
             model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * model_.hidden * 2, k_align_bytes);
         const std::size_t o_hc =
@@ -537,7 +627,17 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t o_log =
             model::bump_offset(b, static_cast<std::size_t>(k_max_decode_m) * model_.vocab_size * 4,
                   k_align_bytes);
-        const std::size_t o_arg = model::bump_offset(b, k_max_decode_m * sizeof(int32_t), k_align_bytes);
+        const std::size_t o_arg = model::bump_offset(
+            b, static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t),
+            k_align_bytes);
+        const std::size_t o_tk_ids = model::bump_offset(
+            b, static_cast<std::size_t>(k_max_decode_m) * kernels::head::pruned::k_max_top_k *
+                   sizeof(int32_t),
+            k_align_bytes);
+        const std::size_t o_tk_vals = model::bump_offset(
+            b, static_cast<std::size_t>(k_max_decode_m) * kernels::head::pruned::k_max_top_k *
+                   sizeof(float),
+            k_align_bytes);
         const std::size_t o_acc = model::bump_offset(b, sizeof(kernels::head::AcceptResult), k_align_bytes);
         const std::size_t o_hws = model::bump_offset(b, hwb.scratch_bytes, k_align_bytes);
         const std::size_t o_hct = model::bump_offset(b, hwb.counter_bytes, k_align_bytes);
@@ -582,11 +682,14 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->fixed_io_arena.resize(pl);
         state_->dev_tokens = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tok));
         state_->dev_pos = reinterpret_cast<int64_t*>(state_->fixed_io_arena.at(o_pos));
+        state_->dev_ple_prev = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_ple_prev));
         state_->dev_embed_stage =
             reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_emb));
         state_->dev_hc_mid = reinterpret_cast<__nv_bfloat16*>(state_->fixed_io_arena.at(o_hc));
         state_->dev_logits = reinterpret_cast<float*>(state_->fixed_io_arena.at(o_log));
         state_->dev_argmax = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_arg));
+        state_->dev_topk_ids = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tk_ids));
+        state_->dev_topk_vals = reinterpret_cast<float*>(state_->fixed_io_arena.at(o_tk_vals));
         state_->dev_accept =
             reinterpret_cast<kernels::head::AcceptResult*>(state_->fixed_io_arena.at(o_acc));
         state_->head_scratch = state_->fixed_io_arena.at(o_hws);
@@ -627,7 +730,12 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                                      static_cast<std::size_t>(state_->bitmask_stride_words) *
                                      sizeof(uint32_t);
         const std::size_t pen_host_off = math::align_up(4096 + bm_bytes, k_align_bytes);
-        const std::size_t io_bytes = pen_host_off + penalty_host_bytes();
+        const std::size_t wide_desc_host_off =
+            math::align_up(pen_host_off + penalty_host_bytes(), k_align_bytes);
+        const std::size_t wide_desc_host_bytes =
+            static_cast<std::size_t>(std::max(1, state_->num_gdn)) *
+            sizeof(kernels::gdn::CommitLayerDesc);
+        const std::size_t io_bytes = wide_desc_host_off + wide_desc_host_bytes;
         auto pinned = cuda::try_pin(io_bytes);
         if (!pinned) {
             perf::state().note("unpinned_host", "qwen4: decode IO buffer fell back to pageable");
@@ -641,15 +749,25 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         constexpr std::size_t k_wide_slot_bytes =
             static_cast<std::size_t>(draft::k_suffix_wide_max_tokens + 1) * sizeof(int32_t);
-        static_assert(512 + 2 * k_wide_slot_bytes <= 4096);
+        constexpr std::size_t k_ple_prev_ring_off = 2048;
+        constexpr std::size_t k_ple_prev_ring_bytes =
+            64u * static_cast<std::size_t>(k_max_ple_ngram) * sizeof(int32_t);
+        static_assert(512 + 2 * k_wide_slot_bytes <= k_ple_prev_ring_off);
+        static_assert(k_ple_prev_ring_off + k_ple_prev_ring_bytes <= 4096);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
+        state_->host_emitted_pinned = reinterpret_cast<int32_t*>(p + 384);
+        state_->host_commit_count_pinned = reinterpret_cast<int32_t*>(p + 448);
         state_->host_wide_tokens_pinned[0] = reinterpret_cast<int32_t*>(p + 512);
         state_->host_wide_tokens_pinned[1] = reinterpret_cast<int32_t*>(p + 512 + k_wide_slot_bytes);
+        state_->host_ple_prev_ring = reinterpret_cast<int32_t*>(p + k_ple_prev_ring_off);
+        state_->ple_prev_ring_slot = 0;
         state_->host_bitmask_pinned = reinterpret_cast<uint32_t*>(p + 4096);
         bind_penalty_host(p + pen_host_off, state_->penalty_buf);
+        state_->host_wide_commit_descs_pinned =
+            reinterpret_cast<kernels::gdn::CommitLayerDesc*>(p + wide_desc_host_off);
     }
 
-    if (state_->has_ple) {
+    if (state_->has_ple && weights_->ple_uva_dev_ptr == nullptr) {
         state_->ple_copy_stream = cuda::OwnedStream::create(false);
         state_->ple_ready_event = cuda::Event::create();
         state_->ple_consumed_event = cuda::Event::create();
@@ -686,6 +804,22 @@ void Qwen4Runtime::allocate_scratch() {
         nn::Ctx m0 = nn::Ctx::measure();
         emit_decode_full(m0, m_probe, false);
         decode_bytes = std::max(decode_bytes, m0.total_bytes());
+        if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m_probe,
+                                                   kernels::head::pruned::k_max_top_k)) {
+            nn::Ctx m1 = nn::Ctx::measure();
+            emit_decode_full(m1, m_probe, false, true, HeadMode::pruned_topk,
+                             kernels::head::pruned::k_max_top_k);
+            decode_bytes = std::max(decode_bytes, m1.total_bytes());
+        }
+    }
+    if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head,
+                                               draft::k_suffix_wide_max_tokens + 1, 32)) {
+        const int max_wm = draft::k_suffix_wide_max_tokens + 1;
+        const std::size_t wide_topk_b =
+            kernels::dense::s8tc_q6k_topk_scratch_bytes(max_wm, weights_->lm_head.cols,
+                                                        model_.vocab_size, 32) +
+            static_cast<std::size_t>(max_wm) * 32u * 16u + 4096u;
+        decode_bytes = std::max(decode_bytes, wide_topk_b);
     }
     state_->decode_scratch.resize(decode_bytes);
 
@@ -699,6 +833,9 @@ void Qwen4Runtime::allocate_scratch() {
         auto hc_norm = mp.alloc<__nv_bfloat16>(m_chunk, hc_dim);
         if (num_taps_ > 0) (void)mp.alloc<uint16_t>(m_chunk, num_taps_ * model_.hidden);
         (void)mp.alloc<int32_t>(m_chunk, 3);
+        if (state_->has_ple && weights_->ple_uva_dev_ptr != nullptr) {
+            (void)mp.alloc<int32_t>(m_chunk, 1);
+        }
         {
             auto sc = mp.scope();
             if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(m_chunk, 1);
@@ -709,7 +846,7 @@ void Qwen4Runtime::allocate_scratch() {
         for (int il = 0; il < model_.num_layers; ++il) {
             run_layer(mp, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                       next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr,
-                      true, false, false, nullptr);
+                      true, false, nullptr, nullptr);
         }
         {
             bool dummy_q8 = false;
@@ -725,11 +862,63 @@ void Qwen4Runtime::allocate_scratch() {
         }
         return mp.total_bytes();
     };
+    const auto measure_wide = [&](int m_wide) -> std::size_t {
+        if (!state_->spec_deferred_ready || kv::is_sealed(state_->kv_fmt)) return 0;
+        const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
+        const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
+        const int head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
+        const int qkv_dim = (2 * k_heads + v_heads) * head_dim;
+        const int idx_kv_heads =
+            model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
+        const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+        nn::Ctx mw = nn::Ctx::measure();
+        auto hc_state = mw.alloc<__nv_bfloat16>(m_wide, hc_dim);
+        auto hc_norm = mw.alloc<__nv_bfloat16>(m_wide, hc_dim);
+        if (num_taps_ > 0) (void)mw.alloc<uint16_t>(m_wide, num_taps_ * model_.hidden);
+        (void)mw.alloc<int32_t>(m_wide, 1);
+        std::vector<__nv_bfloat16*> dummy_gdn(static_cast<std::size_t>(state_->num_gdn), nullptr);
+        for (int g = 0; g < state_->num_gdn; ++g) {
+            (void)mw.alloc<__nv_bfloat16>(m_wide, qkv_dim);
+            (void)mw.alloc<__nv_bfloat16>(m_wide, qkv_dim);
+            (void)mw.alloc<__nv_bfloat16>(m_wide, 2 * v_heads);
+        }
+        if (state_->has_ple) (void)mw.alloc<__nv_bfloat16>(m_wide, hc_dim);
+        std::array<__nv_bfloat16*, kv::k_max_full_visits> dummy_qsa{};
+        for (int f = 0; f < state_->num_full; ++f) {
+            (void)mw.alloc<__nv_bfloat16>(m_wide, idx_kv_heads * idx_hd);
+        }
+        DeferredStash def{};
+        def.gdn_qkv = dummy_gdn.data();
+        def.gdn_conv_in = dummy_gdn.data();
+        def.gdn_ba = dummy_gdn.data();
+        def.gdn_ba_split_stride = m_wide;
+        def.ple_conv_in = nullptr;
+        def.qsa_k_idx = dummy_qsa.data();
+        {
+            auto sc = mw.scope();
+            (void)mw.alloc<__nv_bfloat16>(m_wide, model_.hidden);
+        }
+        bool hc_norm_valid = false;
+        bool hc_q8_valid = false;
+        for (int il = 0; il < model_.num_layers; ++il) {
+            run_layer(mw, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                      next_layer_norm_w(il, model_.num_layers, false), false, 0, nullptr, nullptr,
+                      true, false, &def, nullptr);
+        }
+        bool dummy_q8 = false;
+        (void)run_hc_mix(mw, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
+                         dummy_q8);
+        return mw.total_bytes();
+    };
     std::size_t peak_prefill = measure_prefill(chunk_cap);
-    for (int tail_m : {63, 17, 16}) {
+    for (int tail_m : {255, 128, 63, 17, 16}) {
         if (tail_m > 0 && tail_m < chunk_cap) {
             peak_prefill = std::max(peak_prefill, measure_prefill(tail_m));
         }
+    }
+    const int wide_max = std::min(draft::k_suffix_wide_max_tokens + 1, chunk_cap);
+    if (wide_max > k_max_decode_m) {
+        peak_prefill = std::max(peak_prefill, measure_wide(wide_max));
     }
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
 }
@@ -780,7 +969,10 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
                 1, static_cast<int>(math::ceil_div(deficit, weights_->moe_cache_slot_bytes)));
             const int next_slots = std::max(weights_->moe_cache_floor_slots,
                                             weights_->moe_cache_live_slots - drop);
-            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) graphs_.clear();
+            if (weights_->set_moe_cache_slots(next_slots, stream_.get())) {
+                graphs_.clear();
+                wide_graphs_.clear();
+            }
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         }
     }
@@ -852,10 +1044,49 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     }
 }
 
+void Qwen4Runtime::init_pruned_unembed() {
+    if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready) return;
+    const weights::Dense& w = weights_->lm_head;
+    if (w.data == nullptr || w.row_map != nullptr ||
+        !kernels::head::pruned::is_supported_cols(w.cols)) {
+        return;
+    }
+    if (w.format != weights::DenseFormat::q6_k && w.format != weights::DenseFormat::int8 &&
+        w.format != weights::DenseFormat::fp8 && w.format != weights::DenseFormat::bf16) {
+        return;
+    }
+    const int rows = std::min(w.rows, model_.vocab_size);
+    const std::size_t idx_bytes = kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
+    const std::size_t ws_bytes =
+        kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
+    constexpr std::size_t k_pruned_headroom_bytes = std::size_t{256} << 20;
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    if (idx_bytes == 0 || ws_bytes == 0 ||
+        free_bytes < idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
+        return;
+    }
+    state_->pruned_unembed.index_buf = cuda::DeviceBuffer(idx_bytes);
+    state_->pruned_unembed.ws_buf = cuda::DeviceBuffer(ws_bytes);
+    state_->pruned_unembed.index = kernels::head::pruned::bind_index(
+        state_->pruned_unembed.index_buf.data(), idx_bytes, rows, w.cols);
+    state_->pruned_unembed.ws =
+        kernels::head::pruned::Workspace{state_->pruned_unembed.ws_buf.data(), ws_bytes};
+    state_->pruned_unembed.weights = w;
+    state_->pruned_unembed.weights.rows = rows;
+    kernels::head::pruned::build(state_->pruned_unembed.weights, state_->pruned_unembed.index,
+                                 stream_.get());
+    state_->pruned_unembed.ready = true;
+}
+
 void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     graphs_.clear();
+    wide_graphs_.clear();
+    state_->pruned_unembed.reset();
     allocate_state(fitted_ctx_tokens);
     allocate_scratch();
+    init_pruned_unembed();
     resize_mtp_drafter_ctx(drafter_, fitted_ctx_tokens);
     kernels::dense::q8_1_prewarm_scratch(stream_.get());
     cuda::sync_setup(stream_.get());
@@ -867,6 +1098,7 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
 }
 
 void Qwen4Runtime::reset_state() {
+    sync_pending_draft_prompt();
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
                                    state_->gdn_arena.capacity_bytes(), stream_.get()));
@@ -880,7 +1112,19 @@ void Qwen4Runtime::reset_state() {
                                    state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
     }
     if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
-        set_kv_mapped_tokens(state_->init_mapped_ctx);
+        const bool need_moe_reclaim =
+            weights_->moe_cache_slot_bytes > 0 &&
+            weights_->moe_cache_live_slots < weights_->moe_cache_max_slots;
+        bool low_free_vram = false;
+        if (!need_moe_reclaim) {
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            low_free_vram = free_bytes < (k_kv_grow_headroom_bytes * 2);
+        }
+        if (need_moe_reclaim || low_free_vram) {
+            set_kv_mapped_tokens(state_->init_mapped_ctx);
+        }
     }
     for (int f = 0; f < state_->num_full; ++f) {
         const std::size_t mapped_b = state_->qsa_pool_heaps[static_cast<std::size_t>(f)].mapped_bytes();
@@ -960,7 +1204,17 @@ void Qwen4Runtime::save_device_checkpoint() {
     state_->ckpt_rope_pos_delta = state_->rope_pos_delta;
 }
 
+void Qwen4Runtime::save_drafter_checkpoint(draft::Drafter& drafter) {
+    if (state_->prefill_draft_pending && state_->aux_stream) {
+        drafter.save_checkpoint(state_->aux_stream.get());
+        state_->prefill_draft_event.record(state_->aux_stream.get());
+    } else {
+        drafter.save_checkpoint(stream_.get());
+    }
+}
+
 void Qwen4Runtime::restore_device_checkpoint() {
+    sync_pending_draft_prompt();
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemcpyAsync(state_->gdn_arena.data(), state_->ckpt_gdn,
                                    state_->gdn_arena.capacity_bytes(), cudaMemcpyDeviceToDevice,

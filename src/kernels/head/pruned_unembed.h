@@ -11,15 +11,19 @@
 namespace seppia::kernels::head::pruned {
 
 inline constexpr int k_hidden = 2304;
+inline constexpr int k_max_hidden = 2304;
 inline constexpr int k_max_rows = 8;
-inline constexpr int k_max_top_k = 32;
+inline constexpr int k_max_top_k = 64;
 inline constexpr int k_words_per_plane = k_hidden / 32;
 inline constexpr int k_k_tiles = k_hidden / 256;
+inline constexpr int k_max_k_tiles = k_max_hidden / 256;
 inline constexpr int k_pass1_ctas = 164;
 inline constexpr std::size_t k_align_bytes = 256;
 
 static_assert(k_hidden == 2304 && (k_hidden % 256) == 0);
 static_assert(k_words_per_plane == 72 && k_k_tiles == 9);
+
+constexpr bool is_supported_cols(int cols) noexcept { return cols == 2048 || cols == 2304; }
 
 struct IndexBytes {
     std::size_t plane01_bytes = 0;
@@ -73,25 +77,26 @@ static_assert(std::is_trivially_copyable_v<Handle>);
 static_assert(std::is_trivially_copyable_v<Stats>);
 
 constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
-    if (rows <= 0 || cols != k_hidden) return IndexBytes{};
+    if (rows <= 0 || !is_supported_cols(cols)) return IndexBytes{};
     const std::size_t v = static_cast<std::size_t>(rows);
     const std::size_t v16 = math::align_up(v, static_cast<std::size_t>(16));
+    const std::size_t words_per_plane = static_cast<std::size_t>(cols / 32);
     const std::size_t p01 =
-        math::align_up(v16 * 2 * k_words_per_plane * sizeof(uint32_t), k_align_bytes);
-    const std::size_t p1 = math::align_up(v * k_words_per_plane * sizeof(uint32_t), k_align_bytes);
+        math::align_up(v16 * 2 * words_per_plane * sizeof(uint32_t), k_align_bytes);
+    const std::size_t p1 = math::align_up(v * words_per_plane * sizeof(uint32_t), k_align_bytes);
     const std::size_t m4 = math::align_up(v * 4 * sizeof(float), k_align_bytes);
     const std::size_t m2 = math::align_up(v * 2 * sizeof(float), k_align_bytes);
     const std::size_t rw = math::align_up(v * sizeof(uint32_t), k_align_bytes);
     const std::size_t mu_b =
-        math::align_up(static_cast<std::size_t>(k_hidden) * sizeof(float), k_align_bytes);
+        math::align_up(static_cast<std::size_t>(cols) * sizeof(float), k_align_bytes);
     const std::size_t acc_b =
-        math::align_up(static_cast<std::size_t>(k_hidden) * sizeof(double), k_align_bytes);
+        math::align_up(static_cast<std::size_t>(cols) * sizeof(double), k_align_bytes);
     return IndexBytes{p01, p1, p1, m4, m2, m4, mu_b,
                       p01 + 2 * p1 + 2 * m4 + m2 + 2 * rw + mu_b + acc_b};
 }
 
 inline constexpr std::size_t k_bplanes_bytes =
-    static_cast<std::size_t>(k_max_rows) * 2 * k_k_tiles * 32 * 2 * sizeof(uint32_t);
+    static_cast<std::size_t>(k_max_rows) * 2 * k_max_k_tiles * 32 * 2 * sizeof(uint32_t);
 
 inline constexpr std::size_t k_header_bytes = math::align_up(
     k_bplanes_bytes +
@@ -148,10 +153,10 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hi
 void build(const weights::Dense& w, const Index& idx, Stream stream);
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
-            const Workspace& ws, Stream stream, Stats* stats_dev = nullptr);
+            const Workspace& ws, Stream stream, Stats* stats_dev = nullptr, float softcap = 30.0f);
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
           int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,
-          Stats* stats_dev = nullptr);
+          Stats* stats_dev = nullptr, bool round_bf16_out = true);
 
 }  // namespace seppia::kernels::head::pruned

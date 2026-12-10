@@ -1,11 +1,14 @@
 #pragma once
 
+#include "kernels/common/tree_spec.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::gdn {
 
@@ -50,6 +53,11 @@ void conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* 
                          int channels, int conv_k, cudaStream_t stream,
                          float* state_snapshots = nullptr, int commit_tokens = -1,
                          int snap_tokens = -1);
+
+void conv1d_silu_deferred(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                          const float* state_in, __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
+                          int tokens, int channels, int conv_k, const TreeSpec* tree_spec,
+                          cudaStream_t stream);
 
 void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                    const float* dt_bias, int tokens, int v_heads, float* g_out, float* beta_out,
@@ -135,6 +143,40 @@ bool recurrent_step_fused_norm_gated_q8(
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
     cudaStream_t stream, __half* state_snapshots = nullptr, int commit_tokens = -1,
     int snap_tokens = -1, int ba_stride = 0);
+
+bool recurrent_step_deferred_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, const float* state_in,
+    const __nv_bfloat16* z, int z_stride, const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs,
+    float* q8_ds, int32_t* head_counters, int tokens, const TreeSpec* tree_spec,
+    cudaStream_t stream, int ba_stride = 0);
+
+struct CommitLayerDesc {
+    const __nv_bfloat16* qkv_conv = nullptr;
+    const __nv_bfloat16* conv_in = nullptr;
+    const __nv_bfloat16* a = nullptr;
+    const __nv_bfloat16* b = nullptr;
+    const float* a_log = nullptr;
+    const float* dt_bias = nullptr;
+    float* conv_state = nullptr;
+    float* rec_state = nullptr;
+    int qkv_stride = 0;
+    int ba_stride = 0;
+    bool a_is_neg_exp = false;
+};
+static_assert(std::is_trivially_copyable_v<CommitLayerDesc>);
+static_assert(!std::is_polymorphic_v<CommitLayerDesc>);
+
+void commit_conv_all_layers(const CommitLayerDesc* layers_dev, int num_layers, int channels,
+                            int conv_k, const TreeCommit* commit_dev, int linear_count,
+                            cudaStream_t stream);
+
+void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream);
+
+void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernels/common/tree_spec.h"
+#include "models/qwen4/arch.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -58,14 +60,14 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        const float* q_norm_w, const float* k_norm_w, __nv_bfloat16* q_out,
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
-                       int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       cudaStream_t stream);
+                       int64_t pos0, const int64_t* pos_dev, bool apply_rope, cudaStream_t stream,
+                       const int8_t* tree_depth_dev = nullptr);
 
 void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const float* q_norm_w,
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       cudaStream_t stream);
+                       cudaStream_t stream, const int8_t* tree_depth_dev = nullptr);
 
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
                                const float* dt_bias, int tokens, int v_heads, float* g_out,
@@ -90,11 +92,48 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
                                  float* state_snapshots = nullptr, int commit_tokens = -1,
                                  int snap_tokens = -1);
 
+void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
+                                          const __nv_bfloat16* gated_val, const float* conv_w,
+                                          const float* state_in, __nv_bfloat16* hc_state,
+                                          __nv_bfloat16* conv_in_stash, int tokens, int channels,
+                                          int conv_k, int dilation,
+                                          const kernels::TreeSpec* tree_spec, cudaStream_t stream);
+
+void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
+                               const kernels::TreeCommit* commit_dev, int linear_count,
+                               cudaStream_t stream);
+
+struct PleDeviceParams {
+    uint64_t multipliers[k_max_ple_ngram];
+    uint32_t head_vocab_sizes[k_max_ple_heads];
+    uint32_t head_offsets[k_max_ple_heads];
+    uint64_t total_rows;
+    int ngram_size;
+    int heads_per_ngram;
+    int n_heads;
+    int head_dim;
+    int32_t eos_token_id;
+    int32_t fallback_token_id;
+};
+static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
+static_assert(!std::is_polymorphic_v<PleDeviceParams>);
+
+void ple_uva_gather_dequant_iq4_nl(const void* table_dev, const PleDeviceParams& params,
+                                   const int32_t* tokens_dev, const int32_t* prev_tokens_dev,
+                                   const int8_t* tree_parent_dev, int tokens,
+                                   __nv_bfloat16* out_bf16, cudaStream_t stream);
+
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream);
 
 void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloat16* dst,
                      cudaStream_t stream);
+
+void compact_rows_u16(uint16_t* buf, int row_elems, const kernels::TreeCommit* commit_dev,
+                      cudaStream_t stream);
+
+void compact_batch_rows_u16(uint16_t* const* bufs_dev, int num_bufs, int row_elems,
+                            const kernels::TreeCommit* commit_dev, cudaStream_t stream);
 
 inline constexpr int k_rollback_cta_elems = 8192;
 

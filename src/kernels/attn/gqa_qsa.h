@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/tree_spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
 
@@ -129,7 +130,26 @@ struct QsaIndexAppend {
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);
 
+struct QsaIndexAppendBatch {
+    int layers = 0;
+    const void* k_raw[kv::k_max_full_visits]{};
+    const float* k_norm_weight[kv::k_max_full_visits]{};
+    float* k_raw_tail[kv::k_max_full_visits]{};
+    uint8_t* k_pool_fp8[kv::k_max_full_visits]{};
+    float norm_eps = 1e-6f;
+    int rotary_dim = 64;
+    float rope_theta = 10000000.0f;
+    int head_dim = k_qsa_head_dim;
+    int compress_ratio = k_qsa_compress_ratio;
+    int tokens = 0;
+    int64_t pos0 = 0;
+    const int64_t* pos_dev = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<QsaIndexAppendBatch>);
+static_assert(!std::is_polymorphic_v<QsaIndexAppendBatch>);
+
 void qsa_index_append(const QsaIndexAppend& args, Stream stream);
+void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream);
 void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& append, Stream stream);
 
 struct QsaIndexSelect {
@@ -147,6 +167,7 @@ struct QsaIndexSelect {
     std::size_t scratch_bytes = 0;
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
+    bool tree_mode = false;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -179,6 +200,7 @@ struct GqaDecode {
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
     void* out = nullptr;
+    const uint8_t* tree_attn_mask = nullptr;
     GqaShape shape{};
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
@@ -186,6 +208,20 @@ static_assert(!std::is_polymorphic_v<GqaDecode>);
 
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape = {}) noexcept;
 void gqa_decode(const GqaDecode& args, Stream stream);
+
+struct GqaCompactKv {
+    kv::Format format = kv::Format::fp8;
+    int64_t pos0 = 0;
+    const int64_t* pos_dev = nullptr;
+    int layers = 0;
+    void* k_cache[kv::k_max_full_visits]{};
+    void* v_cache[kv::k_max_full_visits]{};
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaCompactKv>);
+static_assert(!std::is_polymorphic_v<GqaCompactKv>);
+
+void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stream stream);
 
 struct GqaPrefill {
     const void* q = nullptr;
@@ -202,6 +238,7 @@ struct GqaPrefill {
     const void* v_win = nullptr;
     int tokens = 0;
     int pos0 = 0;
+    const int64_t* pos_dev = nullptr;
     int kv_len = 0;
     const int32_t* selected_blocks = nullptr;
     int top_blocks = 0;

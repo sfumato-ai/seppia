@@ -24,6 +24,40 @@ constexpr int k_dm_nt = k_dm_nw * 32;
 constexpr int k_dm_tile = 16;
 constexpr int k_direct_short_cutoff = 256;
 
+__device__ __forceinline__ bool tree_tok_visible(int tok, int64_t p0, int mi,
+                                                 const uint8_t* __restrict__ tree_attn_mask) {
+    if (tok < static_cast<int>(p0)) return true;
+    const int j = tok - static_cast<int>(p0);
+    if (tree_attn_mask == nullptr) return j <= mi;
+    return (j >= 0 && j < k_max_tree_nodes) && (((tree_attn_mask[mi] >> j) & 1u) != 0u);
+}
+
+template <class ElemT>
+__global__ void __launch_bounds__(256)
+gqa_compact_kv_kernel(GqaCompactKv args, const TreeCommit* __restrict__ commit_dev) {
+    const int n = commit_dev->count;
+    if (n <= 1) return;
+    const int layer = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (layer >= args.layers || g >= args.shape.kv_heads || d >= k_gqa_d) return;
+
+    const int64_t p0 = args.pos_dev != nullptr ? *args.pos_dev : args.pos0;
+    const int kv_heads = args.shape.kv_heads;
+    auto* const kc = static_cast<ElemT*>(args.k_cache[layer]);
+    auto* const vc = static_cast<ElemT*>(args.v_cache[layer]);
+    for (int i = 1; i < n; ++i) {
+        const int src_tok = static_cast<int>(commit_dev->path[i]);
+        if (src_tok == i) continue;
+        const std::size_t src_off =
+            (static_cast<std::size_t>(p0 + src_tok) * kv_heads + g) * k_gqa_d + d;
+        const std::size_t dst_off =
+            (static_cast<std::size_t>(p0 + i) * kv_heads + g) * k_gqa_d + d;
+        kc[dst_off] = kc[src_off];
+        vc[dst_off] = vc[src_off];
+    }
+}
+
 template <class Tag>
 __device__ __forceinline__ void load_gqa_kv_reg_short(const void* __restrict__ k_cache,
                                                       const void* __restrict__ v_cache,
@@ -221,14 +255,15 @@ pack_gqa_bf16_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restr
         *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
 }
 
-__global__ void __launch_bounds__(256)
+template <int WarpsPerCta>
+__global__ void __launch_bounds__(WarpsPerCta * 32)
 pack_gqa_fp8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ v_src,
                     int tokens, int kv_heads, int64_t pos0_val,
                     const int64_t* __restrict__ pos_dev, uint8_t* __restrict__ k_dst,
                     uint8_t* __restrict__ v_dst) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const int item = static_cast<int>(blockIdx.x) * 8 + warp;
+    const int item = static_cast<int>(blockIdx.x) * WarpsPerCta + warp;
     if (item >= tokens * kv_heads) return;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
@@ -765,6 +800,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
                            int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                            const int32_t* __restrict__ selected_blocks, int top_blocks,
                            int compress_ratio, int budget_tokens, float scale_log2e,
+                           const uint8_t* __restrict__ tree_attn_mask,
                            float* __restrict__ partials, uint16_t* __restrict__ out) {
     using S = GqaTcSplitSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
@@ -803,6 +839,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
         float mw = k_neg_init;
         float lw = 0.0f;
         for (int tok = warp; tok < ctx_len; tok += k_tc_nw) {
+            if (!tree_tok_visible(tok, p0, mi, tree_attn_mask)) continue;
             float k0[4], k1[4], v0[4], v1[4];
             load_gqa_kv_reg_short<Tag>(k_cache, v_cache, k_sink, v_sink, k_win, v_win, kv_heads, g,
                                        tok, lane, k0, k1, v0, v1);
@@ -832,7 +869,8 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
 
     const bool is_sparse =
         (selected_blocks != nullptr && top_blocks > 0 && ctx_len > budget_tokens);
-    const int n_pool_blocks = ctx_len / compress_ratio;
+    const int n_pool_blocks =
+        (tree_attn_mask != nullptr ? static_cast<int>(p0) : ctx_len) / compress_ratio;
     const int tail_start = n_pool_blocks * compress_ratio;
     const int tail_len = ctx_len - tail_start;
     const int sel_tokens = top_blocks * compress_ratio;
@@ -924,21 +962,28 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
         for (int base = sc_lo; base < sc_hi; base += k_tc_nw) {
             const int n_raw = (sc_hi - base < k_tc_nw) ? (sc_hi - base) : k_tc_nw;
             int n_tile = n_raw;
-            if (is_sparse) {
+            if (is_sparse || tree_attn_mask != nullptr) {
                 if (tid == 0) {
                     int cnt = 0;
                     for (int j = 0; j < n_raw; ++j) {
                         const int u = base + j;
                         int tok = -1;
-                        if (u < sel_tokens) {
-                            const int blk_id = sel_row[u / compress_ratio];
-                            if (blk_id >= 0 && blk_id < n_pool_blocks) {
-                                tok = blk_id * compress_ratio + (u % compress_ratio);
+                        if (is_sparse) {
+                            if (u < sel_tokens) {
+                                const int blk_id = sel_row[u / compress_ratio];
+                                if (blk_id >= 0 && blk_id < n_pool_blocks) {
+                                    tok = blk_id * compress_ratio + (u % compress_ratio);
+                                }
+                            } else {
+                                tok = tail_start + (u - sel_tokens);
                             }
                         } else {
-                            tok = tail_start + (u - sel_tokens);
+                            tok = u;
                         }
-                        if (tok >= 0 && tok < ctx_len) s_tk[cnt++] = tok;
+                        if (tok >= 0 && tok < ctx_len &&
+                            tree_tok_visible(tok, p0, mi, tree_attn_mask)) {
+                            s_tk[cnt++] = tok;
+                        }
                     }
                     while (cnt < k_tc_nw) s_tk[cnt++] = -1;
                 }
@@ -1031,6 +1076,7 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
                 } else {
                     tok = u;
                 }
+                if (tok >= 0 && !tree_tok_visible(tok, p0, mi, tree_attn_mask)) tok = -1;
             }
             s_tok_w[lane] = tok;
         }
@@ -1131,6 +1177,240 @@ gqa_decode_tc_split_kernel(const uint16_t* __restrict__ q, const uint16_t* __res
     }
 }
 
+struct GqaTcCoopFp8Smem {
+    uint16_t s_q[8 * k_gqa_d];
+    uint16_t s_k[k_tc_tile * k_gqa_d];
+    uint16_t s_v[k_tc_tile * k_gqa_d];
+    float s_s_part[k_tc_nw][k_tc_tile][9];
+    uint16_t s_p[8][k_tc_tile];
+    float s_alpha[8];
+    float s_m[8];
+    float s_l[8];
+    int s_tok[k_tc_tile];
+};
+
+static_assert(sizeof(GqaTcCoopFp8Smem) <= 32768);
+
+__global__ void __launch_bounds__(k_tc_nt, 4)
+gqa_decode_tc_split_fp8_coop_kernel(const uint16_t* __restrict__ q, const void* __restrict__ k_cache,
+                                    const void* __restrict__ v_cache, int q_heads, int kv_heads,
+                                    int m, int splits, int64_t pos0_val,
+                                    const int64_t* __restrict__ pos_dev,
+                                    const int32_t* __restrict__ selected_blocks, int top_blocks,
+                                    int compress_ratio, int budget_tokens, float scale_log2e,
+                                    const uint8_t* __restrict__ tree_attn_mask,
+                                    float* __restrict__ partials) {
+    using Tag = GqaFmtTag<GqaKvKind::fp8>;
+    __shared__ __align__(128) GqaTcCoopFp8Smem sm;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int gqa = q_heads / kv_heads;
+    const int q_groups = (gqa + 7) / 8;
+    const int item = static_cast<int>(blockIdx.x);
+    const int mi = item / q_groups;
+    const int q_group = item % q_groups;
+    const int g = static_cast<int>(blockIdx.y);
+    const int sp = static_cast<int>(blockIdx.z);
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int ctx_len = static_cast<int>(p0 + mi + 1);
+    const bool is_sparse =
+        (selected_blocks != nullptr && top_blocks > 0 && ctx_len > budget_tokens);
+    const int n_pool_blocks =
+        (tree_attn_mask != nullptr ? static_cast<int>(p0) : ctx_len) / compress_ratio;
+    const int tail_start = n_pool_blocks * compress_ratio;
+    const int tail_len = ctx_len - tail_start;
+    const int sel_tokens = top_blocks * compress_ratio;
+    const int total_slots = is_sparse ? (sel_tokens + tail_len) : ctx_len;
+
+    const int eff_splits =
+        (splits == 1 || total_slots <= 16) ? 1 : min(splits, (total_slots + 15) / 16);
+    if (sp >= eff_splits) {
+        if (tid < 8) {
+            const int q_local = q_group * 8 + tid;
+            if (q_local < gqa) {
+                const int hq = g * gqa + q_local;
+                float* const p_row =
+                    partials +
+                    (static_cast<std::size_t>(mi * q_heads + hq) * splits + sp) * k_part_stride;
+                p_row[k_gqa_d] = k_neg_init;
+                p_row[k_gqa_d + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    for (int step = 0; step < 2; ++step) {
+        const int r = step * k_tc_nw + warp;
+        gqa_tc_stage_q_row<Tag>(sm.s_q, r, q_group * 8 + r, gqa, g, mi, q_heads, q, lane);
+    }
+    if (tid < 8) {
+        sm.s_m[tid] = -INFINITY;
+        sm.s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const int chunk = (((total_slots + eff_splits - 1) / eff_splits) + 15) & ~15;
+    const int s_lo = sp * chunk;
+    const int s_hi = (s_lo + chunk < total_slots) ? (s_lo + chunk) : total_slots;
+    const int32_t* const sel_row =
+        is_sparse ? (selected_blocks + static_cast<std::size_t>(mi) * top_blocks) : nullptr;
+    const auto* const k_ptr = static_cast<const uint8_t*>(k_cache);
+    const auto* const v_ptr = static_cast<const uint8_t*>(v_cache);
+
+    float o[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f},
+                     {0.0f, 0.0f, 0.0f, 0.0f},
+                     {0.0f, 0.0f, 0.0f, 0.0f},
+                     {0.0f, 0.0f, 0.0f, 0.0f}};
+
+#pragma unroll 1
+    for (int slot_base = s_lo; slot_base < s_hi; slot_base += k_tc_tile) {
+        if (tid < k_tc_tile) {
+            const int u = slot_base + tid;
+            int tok = -1;
+            if (u < s_hi) {
+                if (is_sparse) {
+                    if (u < sel_tokens) {
+                        const int b_ord = u / compress_ratio;
+                        const int b_rem = u - b_ord * compress_ratio;
+                        const int blk = sel_row[b_ord];
+                        if (blk >= 0 && blk < n_pool_blocks) {
+                            tok = blk * compress_ratio + b_rem;
+                        }
+                    } else {
+                        tok = tail_start + (u - sel_tokens);
+                    }
+                    if (tok >= ctx_len) tok = -1;
+                } else {
+                    tok = u;
+                }
+                if (tok >= 0 && !tree_tok_visible(tok, p0, mi, tree_attn_mask)) tok = -1;
+            }
+            sm.s_tok[tid] = tok;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int idx = tid; idx < k_tc_tile * 16; idx += k_tc_nt) {
+            const int row = idx >> 4;
+            const int c = idx & 15;
+            const int tok = sm.s_tok[row];
+            uint4 rk = make_uint4(0u, 0u, 0u, 0u);
+            uint4 rv = make_uint4(0u, 0u, 0u, 0u);
+            if (tok >= 0) {
+                const std::size_t off =
+                    (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d + c * 16;
+                rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
+                rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
+            }
+            gqa_tc_store_fp8x16_f16(sm.s_k, row, c, rk);
+            gqa_tc_store_fp8x16_f16(sm.s_v, row, c, rv);
+        }
+        __syncthreads();
+
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k_sub = 0; k_sub < 4; ++k_sub) {
+            const int kk = warp * 4 + k_sub;
+            uint32_t ka[4];
+            ldmatrix_x4(ka, sm.s_k + swizzle_chunk<k_gqa_tc_dch>(lane & 15, kk * 2 + (lane >> 4)));
+            uint32_t qb[2];
+            ldmatrix_x2(qb, sm.s_q + swizzle_chunk<k_gqa_tc_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+            mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
+        }
+        sm.s_s_part[warp][gid][2 * t4 + 0] = s[0];
+        sm.s_s_part[warp][gid][2 * t4 + 1] = s[1];
+        sm.s_s_part[warp][gid + 8][2 * t4 + 0] = s[2];
+        sm.s_s_part[warp][gid + 8][2 * t4 + 1] = s[3];
+        __syncthreads();
+
+        {
+            const int qh = tid >> 4;
+            const int k = tid & 15;
+            const bool valid = (sm.s_tok[k] >= 0);
+            const float sc = valid ? (((sm.s_s_part[0][k][qh] + sm.s_s_part[1][k][qh]) +
+                                       (sm.s_s_part[2][k][qh] + sm.s_s_part[3][k][qh])) *
+                                      scale_log2e)
+                                   : -INFINITY;
+            float mx = sc;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+            }
+            const float m_old = sm.s_m[qh];
+            const float m_new = fmaxf(m_old, mx);
+            const float m_ref = (m_new == -INFINITY) ? 0.0f : m_new;
+            const float alpha = (m_old == -INFINITY) ? 0.0f : ex2_approx_ftz(m_old - m_ref);
+            const float p = valid ? ex2_approx_ftz(sc - m_ref) : 0.0f;
+            float l_add = p;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                l_add += __shfl_xor_sync(0xFFFFFFFFu, l_add, off);
+            }
+            sm.s_p[qh][k] = __half_as_ushort(__float2half_rn(p));
+            if (k == 0) {
+                sm.s_alpha[qh] = alpha;
+                sm.s_m[qh] = m_new;
+                sm.s_l[qh] = fmaf(sm.s_l[qh], alpha, l_add);
+            }
+        }
+        __syncthreads();
+
+        const float a0 = sm.s_alpha[2 * t4 + 0];
+        const float a1 = sm.s_alpha[2 * t4 + 1];
+        const uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sm.s_p[gid][t4 * 2]);
+        const uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&sm.s_p[gid][t4 * 2 + 8]);
+#pragma unroll
+        for (int im = 0; im < 4; ++im) {
+            o[im][0] *= a0;
+            o[im][2] *= a0;
+            o[im][1] *= a1;
+            o[im][3] *= a1;
+            const int dt = warp * 4 + im;
+            uint32_t va[4];
+            ldmatrix_x4_trans(
+                va, sm.s_v + swizzle_chunk<k_gqa_tc_dch>((lane & 7) + ((lane >> 4) << 3),
+                                                         dt * 2 + ((lane >> 3) & 1)));
+            mma_m16n8k16_f16(o[im], va, pb0, pb1);
+        }
+        if (slot_base + k_tc_tile < s_hi) __syncthreads();
+    }
+
+    __syncthreads();
+    auto* const s_out = reinterpret_cast<float*>(sm.s_k);
+    float* const s_out_w = s_out + warp * 8 * 64;
+#pragma unroll
+    for (int im = 0; im < 4; ++im) {
+        s_out_w[(2 * t4 + 0) * 64 + im * 16 + gid] = o[im][0];
+        s_out_w[(2 * t4 + 1) * 64 + im * 16 + gid] = o[im][1];
+        s_out_w[(2 * t4 + 0) * 64 + im * 16 + gid + 8] = o[im][2];
+        s_out_w[(2 * t4 + 1) * 64 + im * 16 + gid + 8] = o[im][3];
+    }
+    __syncwarp();
+
+    for (int r = 0; r < 8; ++r) {
+        const int q_local = q_group * 8 + r;
+        if (q_local >= gqa) continue;
+        const int hq = g * gqa + q_local;
+        float* const p_row =
+            partials + (static_cast<std::size_t>(mi * q_heads + hq) * splits + sp) * k_part_stride;
+        if (lane < 16) {
+            *reinterpret_cast<float4*>(p_row + warp * 64 + lane * 4) =
+                *reinterpret_cast<const float4*>(s_out_w + r * 64 + lane * 4);
+        }
+        if (warp == 0 && lane == 0) {
+            const float lv = sm.s_l[r];
+            p_row[k_gqa_d] = (lv > 0.0f) ? sm.s_m[r] : k_neg_init;
+            p_row[k_gqa_d + 1] = lv;
+        }
+    }
+}
+
 template <class Tag>
 __global__ void __launch_bounds__(k_dm_nt, 2)
 gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
@@ -1140,8 +1420,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                              const void* __restrict__ v_sink, const void* __restrict__ k_win,
                              const void* __restrict__ v_win, int q_heads, int kv_heads, int m,
                              int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                             float scale_log2e, float* __restrict__ partials,
-                             uint16_t* __restrict__ out) {
+                             float scale_log2e, const uint8_t* __restrict__ tree_attn_mask,
+                             float* __restrict__ partials, uint16_t* __restrict__ out) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
 
@@ -1192,6 +1472,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             float mw1 = k_neg_init, lw1 = 0.0f;
             const int my_ctx = static_cast<int>(p0 + mi + 1);
             for (int tok = warp; tok < my_ctx; tok += k_dm_nw) {
+                if (!tree_tok_visible(tok, p0, mi, tree_attn_mask)) continue;
                 float k0[4], k1[4], v0[4], v1[4];
                 load_gqa_kv_reg_short<Tag>(k_cache, v_cache, k_sink, v_sink, k_win, v_win, kv_heads,
                                            g, tok, lane, k0, k1, v0, v1);
@@ -1313,8 +1594,11 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         if (active_tile) {
             float s[4];
             gqa_tc_qk_score<Tag>(s_k, s_q_w, lane, s);
-            gqa_tc_softmax_step(s, (t0 + gid) < my_lim, (t0 + gid + 8) < my_lim, scale_log2e, m0,
-                                m1, l0, l1, o, pb0, pb1);
+            const bool v0 =
+                (t0 + gid) < my_lim && tree_tok_visible(t0 + gid, p0, warp, tree_attn_mask);
+            const bool v1 =
+                (t0 + gid + 8) < my_lim && tree_tok_visible(t0 + gid + 8, p0, warp, tree_attn_mask);
+            gqa_tc_softmax_step(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
         }
 
         if constexpr (Tag::k_is_seal) {
@@ -1386,7 +1670,8 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                   int kv_heads, int m, int splits, int64_t pos0_val,
                   const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ selected_blocks,
                   int top_blocks, int compress_ratio, int budget_tokens, float scale_log2e,
-                  float* __restrict__ partials, uint16_t* __restrict__ out) {
+                  const uint8_t* __restrict__ tree_attn_mask, float* __restrict__ partials,
+                  uint16_t* __restrict__ out) {
     using S = GqaSmem<Tag::k_is_seal>;
     extern __shared__ __align__(16) char smc[];
 
@@ -1417,7 +1702,8 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
 
     const bool is_sparse =
         (selected_blocks != nullptr && top_blocks > 0 && ctx_len > budget_tokens);
-    const int n_pool_blocks = ctx_len / compress_ratio;
+    const int n_pool_blocks =
+        (tree_attn_mask != nullptr ? static_cast<int>(p0) : ctx_len) / compress_ratio;
     const int tail_start = n_pool_blocks * compress_ratio;
     const int tail_len = ctx_len - tail_start;
     const int sel_tokens = top_blocks * compress_ratio;
@@ -1472,21 +1758,28 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     for (int base = s_lo; base < s_hi; base += k_gqa_tile) {
         const int n_raw = (s_hi - base < k_gqa_tile) ? (s_hi - base) : k_gqa_tile;
         int n_tile = n_raw;
-        if (is_sparse) {
+        if (is_sparse || tree_attn_mask != nullptr) {
             if (tid == 0) {
                 int cnt = 0;
                 for (int j = 0; j < n_raw; ++j) {
                     const int u = base + j;
                     int tok = -1;
-                    if (u < sel_tokens) {
-                        const int blk_id = sel_row[u / compress_ratio];
-                        if (blk_id >= 0 && blk_id < n_pool_blocks) {
-                            tok = blk_id * compress_ratio + (u % compress_ratio);
+                    if (is_sparse) {
+                        if (u < sel_tokens) {
+                            const int blk_id = sel_row[u / compress_ratio];
+                            if (blk_id >= 0 && blk_id < n_pool_blocks) {
+                                tok = blk_id * compress_ratio + (u % compress_ratio);
+                            }
+                        } else {
+                            tok = tail_start + (u - sel_tokens);
                         }
                     } else {
-                        tok = tail_start + (u - sel_tokens);
+                        tok = u;
                     }
-                    if (tok >= 0 && tok < ctx_len) s_toks[cnt++] = tok;
+                    if (tok >= 0 && tok < ctx_len &&
+                        tree_tok_visible(tok, p0, mi, tree_attn_mask)) {
+                        s_toks[cnt++] = tok;
+                    }
                 }
                 while (cnt < k_gqa_tile) s_toks[cnt++] = -1;
             }
@@ -1727,6 +2020,7 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
     const int gqa = args.shape.gqa();
     const int q_groups = (gqa + 7) / 8;
 
+    bool used_fp8_coop = false;
     if (use_tc_dense_m) {
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal>::k_bytes);
@@ -1736,22 +2030,44 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
-            args.pos0, args.pos_dev, scale_log2e, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out));
+            args.pos0, args.pos_dev, scale_log2e, args.tree_attn_mask,
+            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     } else if (use_tc_split) {
-        constexpr std::size_t k_smem =
-            static_cast<std::size_t>(GqaTcSplitSmem<Tag::k_is_seal>::k_bytes);
-        const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
-                        static_cast<unsigned>(args.m * q_groups));
-        gqa_decode_tc_split_kernel<Tag><<<grid, k_tc_nt, k_smem, stream>>>(
-            static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
-            gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
-            args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
-            args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            args.budget_tokens, scale_log2e, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out));
-        CUDA_CHECK(cudaGetLastError());
+        const bool can_fp8_coop = (Tag::k_kind == GqaKvKind::fp8 && splits > 1 &&
+                                   args.selected_blocks != nullptr && args.top_blocks > 0);
+        if constexpr (Tag::k_kind == GqaKvKind::fp8) {
+            if (can_fp8_coop) {
+                set_smem_carveout_once(gqa_decode_tc_split_fp8_coop_kernel);
+                const dim3 grid(static_cast<unsigned>(args.m * q_groups),
+                                static_cast<unsigned>(args.shape.kv_heads),
+                                static_cast<unsigned>(splits));
+                gqa_decode_tc_split_fp8_coop_kernel<<<grid, k_tc_nt, 0, stream>>>(
+                    static_cast<const uint16_t*>(args.q), args.k_cache, args.v_cache,
+                    args.shape.q_heads, args.shape.kv_heads, args.m, splits, args.pos0,
+                    args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
+                    args.budget_tokens, scale_log2e, args.tree_attn_mask,
+                    static_cast<float*>(args.scratch));
+                CUDA_CHECK(cudaGetLastError());
+                used_fp8_coop = true;
+            }
+        }
+        if (!used_fp8_coop) {
+            constexpr std::size_t k_smem =
+                static_cast<std::size_t>(GqaTcSplitSmem<Tag::k_is_seal>::k_bytes);
+            set_dynamic_smem_once(gqa_decode_tc_split_kernel<Tag>, k_smem, true);
+            const dim3 grid(static_cast<unsigned>(splits),
+                            static_cast<unsigned>(args.shape.kv_heads),
+                            static_cast<unsigned>(args.m * q_groups));
+            gqa_decode_tc_split_kernel<Tag><<<grid, k_tc_nt, k_smem, stream>>>(
+                static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
+                args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
+                args.m, splits, args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks,
+                args.compress_ratio, args.budget_tokens, scale_log2e, args.tree_attn_mask,
+                static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+            CUDA_CHECK(cudaGetLastError());
+        }
     } else {
         constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSmem<Tag::k_is_seal>::k_bytes);
         if constexpr (Tag::k_is_seal) {
@@ -1765,8 +2081,8 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            args.budget_tokens, scale_log2e, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out));
+            args.budget_tokens, scale_log2e, args.tree_attn_mask,
+            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1774,8 +2090,8 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
         const unsigned rgrid = static_cast<unsigned>(args.m * args.shape.q_heads);
         const bool has_sparse = (args.selected_blocks != nullptr && args.top_blocks > 0);
         const bool direct_enabled =
-            (!Tag::k_is_seal && use_tc_dense_m && splits >= 4 * args.m) ||
-            (use_tc_split && splits >= 8);
+            !used_fp8_coop && ((!Tag::k_is_seal && use_tc_dense_m && splits >= 4 * args.m) ||
+                               (use_tc_split && splits >= 8));
         gqa_reduce_splits_kernel<Tag::k_is_seal><<<rgrid, 32, 0, stream>>>(
             static_cast<const float*>(args.scratch), static_cast<const uint16_t*>(args.gate),
             gate_hs, gate_rs, args.shape.q_heads, splits, args.m, args.pos0, args.pos_dev,
@@ -1808,12 +2124,19 @@ void gqa_pack_kv(const GqaPackKv& args, Stream stream) {
     if (args.format == kv::Format::fp8) {
         SEPPIA_CHECK(args.k_cache != nullptr && args.v_cache != nullptr,
                      "gqa_pack_kv: null fp8 cache");
-        const unsigned grid =
-            static_cast<unsigned>((args.tokens * args.shape.kv_heads + 7) / 8);
-        pack_gqa_fp8_kernel<<<grid, 256, 0, s>>>(
-            static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v), args.tokens,
-            args.shape.kv_heads, args.pos0, args.pos_dev, static_cast<uint8_t*>(args.k_cache),
-            static_cast<uint8_t*>(args.v_cache));
+        const int items = args.tokens * args.shape.kv_heads;
+        if (items <= 64) {
+            pack_gqa_fp8_kernel<1><<<static_cast<unsigned>(items), 32, 0, s>>>(
+                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev,
+                static_cast<uint8_t*>(args.k_cache), static_cast<uint8_t*>(args.v_cache));
+        } else {
+            const unsigned grid = static_cast<unsigned>((items + 7) / 8);
+            pack_gqa_fp8_kernel<8><<<grid, 256, 0, s>>>(
+                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+                args.tokens, args.shape.kv_heads, args.pos0, args.pos_dev,
+                static_cast<uint8_t*>(args.k_cache), static_cast<uint8_t*>(args.v_cache));
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1916,6 +2239,21 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
         run_gqa_decode<decltype(tag)>(args, splits, use_tc_dense_m, use_tc_split, gate_hs, gate_rs,
                                       scale_log2e, s);
     });
+}
+
+void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stream stream) {
+    if (args.layers <= 0 || commit_dev == nullptr) return;
+    validate_gqa_shape(args.shape, "gqa_compact_kv: invalid shape");
+    SEPPIA_CHECK(args.layers <= kv::k_max_full_visits, "gqa_compact_kv: too many layers");
+    SEPPIA_CHECK(!kv::is_sealed(args.format), "gqa_compact_kv: sealed KV not supported");
+    const dim3 grid(static_cast<unsigned>(args.layers), static_cast<unsigned>(args.shape.kv_heads));
+    auto s = static_cast<cudaStream_t>(stream);
+    if (args.format == kv::Format::fp8) {
+        gqa_compact_kv_kernel<uint8_t><<<grid, 256, 0, s>>>(args, commit_dev);
+    } else {
+        gqa_compact_kv_kernel<uint16_t><<<grid, 256, 0, s>>>(args, commit_dev);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::attn

@@ -1156,6 +1156,176 @@ __device__ __forceinline__ void mma_q6k_smem_block(
             q6_sub32_u32(((qlb1 >> 4) & 0x0F0F0F0Fu) | hb_hi1));
 }
 
+template <int MT>
+__device__ __forceinline__ void mma_q5k_smem_block_tiled(
+    const uint32_t* ra, const uint32_t* rb, int grp, int rg, int t, int m_rem, int nblocks,
+    int blk_base, const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
+    float (&acc)[MT][4]) {
+    const uint4 ha = *reinterpret_cast<const uint4*>(ra);
+    const uint4 hb = *reinterpret_cast<const uint4*>(rb);
+    const float2 dma = __half22float2(*reinterpret_cast<const __half2*>(&ha.x));
+    const float2 dmb = __half22float2(*reinterpret_cast<const __half2*>(&hb.x));
+
+    const uint32_t qha0 = ra[4 + t];
+    const uint32_t qha1 = ra[8 + t];
+    const uint32_t qhb0 = rb[4 + t];
+    const uint32_t qhb1 = rb[8 + t];
+
+    const uint32_t qa0 = ra[12 + grp * 8 + t];
+    const uint32_t qa1 = ra[12 + grp * 8 + 4 + t];
+    const uint32_t qb0 = rb[12 + grp * 8 + t];
+    const uint32_t qb1 = rb[12 + grp * 8 + 4 + t];
+
+    const int rsh = 2 * grp;
+    const uint32_t ha0_s = qha0 >> rsh;
+    const uint32_t ha1_s = qha1 >> rsh;
+    const uint32_t hb0_s = qhb0 >> rsh;
+    const uint32_t hb1_s = qhb1 >> rsh;
+
+    auto decode_k4_fast = [](int sb, uint32_t y, uint32_t z, uint32_t w, uint32_t& sc,
+                             uint32_t& mn) {
+        const int sh = (sb & 3) * 8;
+        const uint32_t yb = y >> sh;
+        const uint32_t zb = z >> sh;
+        const uint32_t wb = w >> sh;
+        const bool hi = (sb >= 4);
+        sc = hi ? ((wb & 15u) | ((yb >> 2) & 48u)) : (yb & 63u);
+        mn = hi ? (((wb >> 4) & 15u) | ((zb >> 2) & 48u)) : (zb & 63u);
+    };
+
+    auto do_sb = [&](int sb, uint32_t a0, uint32_t b0w, uint32_t a1, uint32_t b1w) {
+        const uint32_t a_op[4] = {a0, b0w, a1, b1w};
+        uint32_t sca = 0u, mna = 0u, scb = 0u, mnb = 0u;
+        decode_k4_fast(sb, ha.y, ha.z, ha.w, sca, mna);
+        decode_k4_fast(sb, hb.y, hb.z, hb.w, scb, mnb);
+        const float sa = dma.x * static_cast<float>(sca);
+        const float ma = -(dma.y * static_cast<float>(mna));
+        const float sb_f = dmb.x * static_cast<float>(scb);
+        const float mb = -(dmb.y * static_cast<float>(mnb));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const int m_off = mt * 8;
+            const int mr = m_off + rg;
+            const int m0 = m_off + 2 * t;
+            const int m1 = m0 + 1;
+            const uint32_t x0 =
+                (mr < m_rem)
+                    ? static_cast<uint32_t>(__ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
+                    : 0u;
+            const uint32_t x1 =
+                (mr < m_rem)
+                    ? static_cast<uint32_t>(
+                          __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                    : 0u;
+            int32_t d_int[4] = {0, 0, 0, 0};
+            mma_m16n8k32_s8(d_int, a_op, x0, x1);
+            const float2 xd0 = (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb)
+                                            : make_float2(0.0f, 0.0f);
+            const float2 xd1 = (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb)
+                                            : make_float2(0.0f, 0.0f);
+            acc[mt][0] = fmaf(sa * xd0.x, static_cast<float>(d_int[0]),
+                              fmaf(ma, xd0.y, acc[mt][0]));
+            acc[mt][1] = fmaf(sa * xd1.x, static_cast<float>(d_int[1]),
+                              fmaf(ma, xd1.y, acc[mt][1]));
+            acc[mt][2] = fmaf(sb_f * xd0.x, static_cast<float>(d_int[2]),
+                              fmaf(mb, xd0.y, acc[mt][2]));
+            acc[mt][3] = fmaf(sb_f * xd1.x, static_cast<float>(d_int[3]),
+                              fmaf(mb, xd1.y, acc[mt][3]));
+        }
+    };
+
+    do_sb(2 * grp, (qa0 & 0x0F0F0F0Fu) | ((ha0_s << 4) & 0x10101010u),
+          (qb0 & 0x0F0F0F0Fu) | ((hb0_s << 4) & 0x10101010u),
+          (qa1 & 0x0F0F0F0Fu) | ((ha1_s << 4) & 0x10101010u),
+          (qb1 & 0x0F0F0F0Fu) | ((hb1_s << 4) & 0x10101010u));
+
+    do_sb(2 * grp + 1, ((qa0 >> 4) & 0x0F0F0F0Fu) | ((ha0_s << 3) & 0x10101010u),
+          ((qb0 >> 4) & 0x0F0F0F0Fu) | ((hb0_s << 3) & 0x10101010u),
+          ((qa1 >> 4) & 0x0F0F0F0Fu) | ((ha1_s << 3) & 0x10101010u),
+          ((qb1 >> 4) & 0x0F0F0F0Fu) | ((hb1_s << 3) & 0x10101010u));
+}
+
+template <int MT>
+__device__ __forceinline__ void mma_q6k_smem_block_tiled(
+    const uint8_t* pa, const uint8_t* pb, int half, int q, int rg, int t, int m_rem, int nblocks,
+    int blk_base, const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
+    float (&acc)[MT][4]) {
+    const float d_a = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(pa + 208));
+    const float d_b = quant_f16_to_f32(*reinterpret_cast<const uint16_t*>(pb + 208));
+
+    const uint32_t qla0 = detail::lds_u32_u16(pa + half * 64 + q * 32 + t * 4);
+    const uint32_t qla1 = detail::lds_u32_u16(pa + half * 64 + q * 32 + 16 + t * 4);
+    const uint32_t qlb0 = detail::lds_u32_u16(pb + half * 64 + q * 32 + t * 4);
+    const uint32_t qlb1 = detail::lds_u32_u16(pb + half * 64 + q * 32 + 16 + t * 4);
+
+    const uint32_t qha0 = detail::lds_u32_u16(pa + 128 + half * 32 + t * 4);
+    const uint32_t qha1 = detail::lds_u32_u16(pa + 128 + half * 32 + 16 + t * 4);
+    const uint32_t qhb0 = detail::lds_u32_u16(pb + 128 + half * 32 + t * 4);
+    const uint32_t qhb1 = detail::lds_u32_u16(pb + 128 + half * 32 + 16 + t * 4);
+
+    auto run_sub = [&](int sb, uint32_t wa0, uint32_t wb0, uint32_t wa1, uint32_t wb1) {
+        const float dsa0 = d_a * static_cast<float>(reinterpret_cast<const int8_t*>(pa + 192)[2 * sb]);
+        const float dsb0 = d_b * static_cast<float>(reinterpret_cast<const int8_t*>(pb + 192)[2 * sb]);
+        const float dsa1 =
+            d_a * static_cast<float>(reinterpret_cast<const int8_t*>(pa + 192)[2 * sb + 1]);
+        const float dsb1 =
+            d_b * static_cast<float>(reinterpret_cast<const int8_t*>(pb + 192)[2 * sb + 1]);
+        const uint32_t a_op0[4] = {wa0, wb0, 0u, 0u};
+        const uint32_t a_op1[4] = {wa1, wb1, 0u, 0u};
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const int m_off = mt * 8;
+            const int mr = m_off + rg;
+            const int m0 = m_off + 2 * t;
+            const int m1 = m0 + 1;
+            const float xd0 = (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x : 0.0f;
+            const float xd1 = (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x : 0.0f;
+            {
+                const uint32_t bx =
+                    (mr < m_rem)
+                        ? static_cast<uint32_t>(
+                              __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
+                        : 0u;
+                int32_t d_int[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(d_int, a_op0, bx, 0u);
+                acc[mt][0] = fmaf(dsa0 * xd0, static_cast<float>(d_int[0]), acc[mt][0]);
+                acc[mt][1] = fmaf(dsa0 * xd1, static_cast<float>(d_int[1]), acc[mt][1]);
+                acc[mt][2] = fmaf(dsb0 * xd0, static_cast<float>(d_int[2]), acc[mt][2]);
+                acc[mt][3] = fmaf(dsb0 * xd1, static_cast<float>(d_int[3]), acc[mt][3]);
+            }
+            {
+                const uint32_t bx =
+                    (mr < m_rem)
+                        ? static_cast<uint32_t>(
+                              __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                        : 0u;
+                int32_t d_int[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(d_int, a_op1, bx, 0u);
+                acc[mt][0] = fmaf(dsa1 * xd0, static_cast<float>(d_int[0]), acc[mt][0]);
+                acc[mt][1] = fmaf(dsa1 * xd1, static_cast<float>(d_int[1]), acc[mt][1]);
+                acc[mt][2] = fmaf(dsb1 * xd0, static_cast<float>(d_int[2]), acc[mt][2]);
+                acc[mt][3] = fmaf(dsb1 * xd1, static_cast<float>(d_int[3]), acc[mt][3]);
+            }
+        }
+    };
+
+    const int sh_lo = (q == 0) ? 4 : 2;
+    run_sub(half * 4 + q,
+            q6_sub32_u32((qla0 & 0x0F0F0F0Fu) | ((qha0 << sh_lo) & 0x30303030u)),
+            q6_sub32_u32((qlb0 & 0x0F0F0F0Fu) | ((qhb0 << sh_lo) & 0x30303030u)),
+            q6_sub32_u32((qla1 & 0x0F0F0F0Fu) | ((qha1 << sh_lo) & 0x30303030u)),
+            q6_sub32_u32((qlb1 & 0x0F0F0F0Fu) | ((qhb1 << sh_lo) & 0x30303030u)));
+
+    const uint32_t ha_hi0 = ((q == 0) ? qha0 : (qha0 >> 2)) & 0x30303030u;
+    const uint32_t hb_hi0 = ((q == 0) ? qhb0 : (qhb0 >> 2)) & 0x30303030u;
+    const uint32_t ha_hi1 = ((q == 0) ? qha1 : (qha1 >> 2)) & 0x30303030u;
+    const uint32_t hb_hi1 = ((q == 0) ? qhb1 : (qhb1 >> 2)) & 0x30303030u;
+    run_sub(half * 4 + q + 2, q6_sub32_u32(((qla0 >> 4) & 0x0F0F0F0Fu) | ha_hi0),
+            q6_sub32_u32(((qlb0 >> 4) & 0x0F0F0F0Fu) | hb_hi0),
+            q6_sub32_u32(((qla1 >> 4) & 0x0F0F0F0Fu) | ha_hi1),
+            q6_sub32_u32(((qlb1 >> 4) & 0x0F0F0F0Fu) | hb_hi1));
+}
+
 template <class Fn>
 void dispatch_dp4a_format(weights::DenseFormat fmt, const char* err, Fn&& fn) {
     using F = weights::DenseFormat;

@@ -5,6 +5,7 @@
 #include "core/host/math.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/quant_blocks.cuh"
 
 #include <cuda_fp16.h>
 
@@ -784,6 +785,144 @@ ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
 }
 
 __global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_deferred_kernel(const __nv_bfloat16* __restrict__ x_norm,
+                                      const __nv_bfloat16* __restrict__ gated_val,
+                                      const float* __restrict__ conv_w,
+                                      const float* __restrict__ state_in,
+                                      __nv_bfloat16* __restrict__ hc_state,
+                                      __nv_bfloat16* __restrict__ conv_in_stash, int tokens,
+                                      int channels) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const float w0 = conv_w[static_cast<std::size_t>(c) * 4 + 0];
+    const float w1 = conv_w[static_cast<std::size_t>(c) * 4 + 1];
+    const float w2 = conv_w[static_cast<std::size_t>(c) * 4 + 2];
+    const float w3 = conv_w[static_cast<std::size_t>(c) * 4 + 3];
+
+    float s0 = state_in ? state_in[0 * C + c] : 0.0f;
+    float s1 = state_in ? state_in[1 * C + c] : 0.0f;
+    float s2 = state_in ? state_in[2 * C + c] : 0.0f;
+    float s3 = state_in ? state_in[3 * C + c] : 0.0f;
+    float s4 = state_in ? state_in[4 * C + c] : 0.0f;
+    float s5 = state_in ? state_in[5 * C + c] : 0.0f;
+    float s6 = state_in ? state_in[6 * C + c] : 0.0f;
+    float s7 = state_in ? state_in[7 * C + c] : 0.0f;
+    float s8 = state_in ? state_in[8 * C + c] : 0.0f;
+
+    for (int t = 0; t < tokens; ++t) {
+        const std::size_t off = static_cast<std::size_t>(t) * C + c;
+        const __nv_bfloat16 x_raw = x_norm[off];
+        if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
+        const float xt = __bfloat162float(x_raw);
+        const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
+        const float gv = __bfloat162float(gated_val[off]);
+        const float h = __bfloat162float(hc_state[off]);
+        hc_state[off] = __float2bfloat16_rn(h + gv + silu_f32(acc));
+
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+        s3 = s4;
+        s4 = s5;
+        s5 = s6;
+        s6 = s7;
+        s7 = s8;
+        s8 = xt;
+    }
+}
+
+__device__ __forceinline__ float fetch_ple_tree_anc(const __nv_bfloat16* __restrict__ x_norm,
+                                                    const float* __restrict__ state_in,
+                                                    std::size_t C, int c, int idx) {
+    if (idx >= 0) return __bfloat162float(x_norm[static_cast<std::size_t>(idx) * C + c]);
+    return state_in ? state_in[static_cast<std::size_t>(9 + idx) * C + c] : 0.0f;
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_tree_kernel(const __nv_bfloat16* __restrict__ x_norm,
+                                  const __nv_bfloat16* __restrict__ gated_val,
+                                  const float* __restrict__ conv_w,
+                                  const float* __restrict__ state_in,
+                                  __nv_bfloat16* __restrict__ hc_state,
+                                  __nv_bfloat16* __restrict__ conv_in_stash, int tokens,
+                                  int channels, const kernels::TreeSpec* __restrict__ tree_spec) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const float w0 = conv_w[static_cast<std::size_t>(c) * 4 + 0];
+    const float w1 = conv_w[static_cast<std::size_t>(c) * 4 + 1];
+    const float w2 = conv_w[static_cast<std::size_t>(c) * 4 + 2];
+    const float w3 = conv_w[static_cast<std::size_t>(c) * 4 + 3];
+
+    for (int t = 0; t < tokens; ++t) {
+        const std::size_t off = static_cast<std::size_t>(t) * C + c;
+        const __nv_bfloat16 x_raw = x_norm[off];
+        if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
+        const float xt = __bfloat162float(x_raw);
+        const float h0 = fetch_ple_tree_anc(x_norm, state_in, C, c, tree_spec->ple_anc[t][0]);
+        const float h1 = fetch_ple_tree_anc(x_norm, state_in, C, c, tree_spec->ple_anc[t][1]);
+        const float h2 = fetch_ple_tree_anc(x_norm, state_in, C, c, tree_spec->ple_anc[t][2]);
+        const float acc = fmaf(w3, xt, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
+        const float gv = __bfloat162float(gated_val[off]);
+        const float h = __bfloat162float(hc_state[off]);
+        hc_state[off] = __float2bfloat16_rn(h + gv + silu_f32(acc));
+    }
+}
+
+__device__ __forceinline__ float select_slot9(int slot, float o0, float o1, float o2, float o3,
+                                              float o4, float o5, float o6, float o7, float o8) {
+    if (slot <= 3) {
+        if (slot <= 1) return slot == 0 ? o0 : o1;
+        return slot == 2 ? o2 : o3;
+    }
+    if (slot <= 5) return slot == 4 ? o4 : o5;
+    if (slot <= 7) return slot == 6 ? o6 : o7;
+    return o8;
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_commit_kernel(const __nv_bfloat16* __restrict__ conv_in_stash,
+                                    float* __restrict__ state, int channels,
+                                    const kernels::TreeCommit* __restrict__ commit_dev,
+                                    int linear_count) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+    const int n = commit_dev ? commit_dev->count : linear_count;
+    if (n <= 0) return;
+
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const float o0 = state[0 * C + c];
+    const float o1 = state[1 * C + c];
+    const float o2 = state[2 * C + c];
+    const float o3 = state[3 * C + c];
+    const float o4 = state[4 * C + c];
+    const float o5 = state[5 * C + c];
+    const float o6 = state[6 * C + c];
+    const float o7 = state[7 * C + c];
+    const float o8 = state[8 * C + c];
+
+    auto resolve = [&](int j) -> float {
+        const int src_i = n - 9 + j;
+        if (src_i < 0) return select_slot9(src_i + 9, o0, o1, o2, o3, o4, o5, o6, o7, o8);
+        const int tok = commit_dev ? static_cast<int>(commit_dev->path[src_i]) : src_i;
+        return __bfloat162float(conv_in_stash[static_cast<std::size_t>(tok) * C + c]);
+    };
+
+    state[0 * C + c] = resolve(0);
+    state[1 * C + c] = resolve(1);
+    state[2 * C + c] = resolve(2);
+    state[3 * C + c] = resolve(3);
+    state[4 * C + c] = resolve(4);
+    state[5 * C + c] = resolve(5);
+    state[6 * C + c] = resolve(6);
+    state[7 * C + c] = resolve(7);
+    state[8 * C + c] = resolve(8);
+}
+
+__global__ void __launch_bounds__(k_threads)
 dequant_ple_fp8_kernel(const uint8_t* __restrict__ src, float scale, int elems,
                        __nv_bfloat16* __restrict__ dst) {
     const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
@@ -811,6 +950,42 @@ select_row_bf16_kernel(const __nv_bfloat16* __restrict__ src, int row_idx, int c
     const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (idx >= cols) return;
     dst[idx] = src[static_cast<std::size_t>(row_idx) * cols + idx];
+}
+
+__global__ void __launch_bounds__(k_threads)
+compact_rows_u16_kernel(uint16_t* __restrict__ buf, int row_elems,
+                        const kernels::TreeCommit* __restrict__ commit_dev) {
+    const int n = commit_dev->count;
+    if (n <= 1) return;
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= row_elems) return;
+    const std::size_t stride = static_cast<std::size_t>(row_elems);
+    for (int i = 1; i < n; ++i) {
+        const int src = static_cast<int>(commit_dev->path[i]);
+        if (src != i) {
+            buf[static_cast<std::size_t>(i) * stride + c] =
+                buf[static_cast<std::size_t>(src) * stride + c];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+compact_batch_rows_u16_kernel(uint16_t* const* __restrict__ bufs_dev, int row_elems,
+                              const kernels::TreeCommit* __restrict__ commit_dev) {
+    const int n = commit_dev->count;
+    if (n <= 1) return;
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= row_elems) return;
+    uint16_t* const buf = bufs_dev[blockIdx.y];
+    if (buf == nullptr) return;
+    const std::size_t stride = static_cast<std::size_t>(row_elems);
+    for (int i = 1; i < n; ++i) {
+        const int src = static_cast<int>(commit_dev->path[i]);
+        if (src != i) {
+            buf[static_cast<std::size_t>(i) * stride + c] =
+                buf[static_cast<std::size_t>(src) * stride + c];
+        }
+    }
 }
 
 struct alignas(16) Half8 {
@@ -967,7 +1142,8 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
                          __nv_bfloat16* __restrict__ v_out, int q_heads, int kv_heads,
                          int total_slots, int head_dim, int rotary_dim, float eps,
                          float neg_2_log_theta_over_d, int64_t pos0,
-                         const int64_t* __restrict__ pos_dev, bool apply_rope) {
+                         const int64_t* __restrict__ pos_dev, bool apply_rope,
+                         const int8_t* __restrict__ tree_depth_dev) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
 
@@ -1004,7 +1180,10 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
         norm_w = k_norm_w;
     }
 
-    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    const int64_t delta =
+        tree_depth_dev != nullptr ? static_cast<int64_t>(tree_depth_dev[token])
+                                  : static_cast<int64_t>(token);
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
                                       neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
 }
@@ -1017,7 +1196,8 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                          __nv_bfloat16* __restrict__ k_out, int idx_q_heads, int idx_kv_heads,
                          int q_slots, int total_slots, int head_dim, int rotary_dim, float eps,
                          float neg_2_log_theta_over_d, int64_t pos0,
-                         const int64_t* __restrict__ pos_dev) {
+                         const int64_t* __restrict__ pos_dev,
+                         const int8_t* __restrict__ tree_depth_dev) {
     __shared__ float smem[k_idx_threads >> 5];
     __shared__ float s_rot[k_idx_threads];
 
@@ -1042,7 +1222,10 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                static_cast<std::size_t>(slot) * head_dim;
     __nv_bfloat16* dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * head_dim;
 
-    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    const int64_t delta =
+        tree_depth_dev != nullptr ? static_cast<int64_t>(tree_depth_dev[token])
+                                  : static_cast<int64_t>(token);
+    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
     rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
                                           neg_2_log_theta_over_d, pos, true, smem, s_rot);
 }
@@ -1389,6 +1572,215 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
     CUDA_CHECK(cudaGetLastError());
 }
 
+void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
+                                          const __nv_bfloat16* gated_val, const float* conv_w,
+                                          const float* state_in, __nv_bfloat16* hc_state,
+                                          __nv_bfloat16* conv_in_stash, int tokens, int channels,
+                                          int conv_k, int dilation,
+                                          const kernels::TreeSpec* tree_spec, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(conv_k == 4 && dilation == 3,
+                 "qwen4: ple_dilated_conv1d_silu_add_deferred requires conv_k=4, dilation=3");
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
+    if (tree_spec != nullptr) {
+        SEPPIA_CHECK(tokens <= kernels::k_max_tree_nodes,
+                     "qwen4: ple_dilated_conv1d_silu_add_deferred tree tokens > 8");
+        ple_dilated_conv_k4d3_tree_kernel<<<grid, k_threads, 0, stream>>>(
+            x_norm, gated_val, conv_w, state_in, hc_state, conv_in_stash, tokens, channels,
+            tree_spec);
+    } else {
+        ple_dilated_conv_k4d3_deferred_kernel<<<grid, k_threads, 0, stream>>>(
+            x_norm, gated_val, conv_w, state_in, hc_state, conv_in_stash, tokens, channels);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
+                               const kernels::TreeCommit* commit_dev, int linear_count,
+                               cudaStream_t stream) {
+    if (channels <= 0 || (commit_dev == nullptr && linear_count <= 0)) return;
+    SEPPIA_CHECK(conv_in_stash != nullptr && state != nullptr,
+                 "qwen4::ple_dilated_conv1d_commit: null pointer");
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
+    ple_dilated_conv_k4d3_commit_kernel<<<grid, k_threads, 0, stream>>>(
+        conv_in_stash, state, channels, commit_dev, linear_count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__device__ __forceinline__ uint64_t ple_hash_row_id(const PleDeviceParams& p,
+                                                    const int32_t* __restrict__ tokens,
+                                                    const int32_t* __restrict__ prev_tokens,
+                                                    const int8_t* __restrict__ tree_parent,
+                                                    int tok_idx, int head) {
+    const int n_gram = p.ngram_size;
+    const int n_prev = n_gram - 1;
+    const int target_n = (head / p.heads_per_ngram) + 2;
+    const int32_t eos = p.eos_token_id;
+    const int32_t cur = tokens[tok_idx];
+    const uint64_t c0 = static_cast<uint64_t>(
+        cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(p.fallback_token_id));
+    uint64_t mixed = c0 * p.multipliers[0];
+    bool cut = false;
+    int node = tok_idx;
+    int prev_back = 0;
+    for (int s = 1; s < target_n; ++s) {
+        int32_t t = -1;
+        if (!cut) {
+            if (node >= 0) {
+                node = (tree_parent != nullptr) ? static_cast<int>(tree_parent[node]) : (node - 1);
+            }
+            if (node >= 0) {
+                t = tokens[node];
+            } else {
+                ++prev_back;
+                const int pi = n_prev - prev_back;
+                if (pi >= 0 && prev_tokens != nullptr) {
+                    t = prev_tokens[pi];
+                }
+            }
+        }
+        int64_t cs = eos;
+        if (cut || t < 0 || t == eos) {
+            cut = true;
+            cs = eos;
+        } else {
+            cs = static_cast<int64_t>(t);
+        }
+        mixed ^= static_cast<uint64_t>(cs) * p.multipliers[s];
+    }
+    return (mixed % static_cast<uint64_t>(p.head_vocab_sizes[head])) +
+           static_cast<uint64_t>(p.head_offsets[head]);
+}
+
+constexpr int k_ple_uva_warps = 4;
+constexpr int k_ple_uva_threads = k_ple_uva_warps * 32;
+
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_iq4_nl_hd128_kernel(const uint8_t* __restrict__ table_dev,
+                                           PleDeviceParams params,
+                                           const int32_t* __restrict__ tokens_dev,
+                                           const int32_t* __restrict__ prev_tokens_dev,
+                                           const int8_t* __restrict__ tree_parent_dev, int tokens,
+                                           __nv_bfloat16* __restrict__ out_bf16) {
+    __shared__ uint32_t smem_rows[k_ple_uva_warps][18];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = tokens * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int tok_idx = row_linear / params.n_heads;
+    const int head = row_linear - tok_idx * params.n_heads;
+
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_row_id(params, tokens_dev, prev_tokens_dev, tree_parent_dev, tok_idx, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+    if (row_id >= params.total_rows) return;
+
+    const auto* src_u32 = reinterpret_cast<const uint32_t*>(table_dev + row_id * std::size_t{72});
+    if (lane < 18) {
+        smem_rows[warp][lane] = src_u32[lane];
+    }
+    __syncwarp();
+
+    const auto* raw = reinterpret_cast<const uint8_t*>(smem_rows[warp]);
+    __nv_bfloat16* dst = out_bf16 + static_cast<std::size_t>(row_linear) * std::size_t{128};
+    const int q_idx = lane & 15;
+    const bool hi_nib = lane >= 16;
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        const uint8_t* bp = raw + blk * 18;
+        const uint16_t d_bits =
+            static_cast<uint16_t>(static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8));
+        const float d = kernels::quant_f16_to_f32(d_bits);
+        const uint8_t qb = bp[2 + q_idx];
+        const uint8_t nib = hi_nib ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+        dst[blk * 32 + lane] =
+            __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
+    }
+}
+
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_iq4_nl_generic_kernel(const uint8_t* __restrict__ table_dev,
+                                             PleDeviceParams params,
+                                             const int32_t* __restrict__ tokens_dev,
+                                             const int32_t* __restrict__ prev_tokens_dev,
+                                             const int8_t* __restrict__ tree_parent_dev,
+                                             int tokens, __nv_bfloat16* __restrict__ out_bf16) {
+    __shared__ uint8_t smem_blk[k_ple_uva_warps][18];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = tokens * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int tok_idx = row_linear / params.n_heads;
+    const int head = row_linear - tok_idx * params.n_heads;
+
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_row_id(params, tokens_dev, prev_tokens_dev, tree_parent_dev, tok_idx, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+    if (row_id >= params.total_rows) return;
+
+    const int n_blocks = params.head_dim / 32;
+    const std::size_t row_bytes = static_cast<std::size_t>(n_blocks) * std::size_t{18};
+    const uint8_t* src_row = table_dev + row_id * row_bytes;
+    __nv_bfloat16* dst =
+        out_bf16 + static_cast<std::size_t>(row_linear) * static_cast<std::size_t>(params.head_dim);
+    const int q_idx = lane & 15;
+    const bool hi_nib = lane >= 16;
+
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        if (lane < 18) {
+            smem_blk[warp][lane] = src_row[blk * 18 + lane];
+        }
+        __syncwarp();
+        const uint8_t* bp = smem_blk[warp];
+        const uint16_t d_bits =
+            static_cast<uint16_t>(static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8));
+        const float d = kernels::quant_f16_to_f32(d_bits);
+        const uint8_t qb = bp[2 + q_idx];
+        const uint8_t nib = hi_nib ? static_cast<uint8_t>(qb >> 4) : static_cast<uint8_t>(qb & 0x0Fu);
+        dst[blk * 32 + lane] =
+            __float2bfloat16_rn(static_cast<float>(kernels::iq4nl_value(nib)) * d);
+        __syncwarp();
+    }
+}
+
+void ple_uva_gather_dequant_iq4_nl(const void* table_dev, const PleDeviceParams& params,
+                                   const int32_t* tokens_dev, const int32_t* prev_tokens_dev,
+                                   const int8_t* tree_parent_dev, int tokens,
+                                   __nv_bfloat16* out_bf16, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(table_dev != nullptr && tokens_dev != nullptr && out_bf16 != nullptr,
+                 "qwen4::ple_uva_gather_dequant_iq4_nl: null pointer");
+    SEPPIA_CHECK(params.ngram_size >= 2 && params.ngram_size <= k_max_ple_ngram &&
+                     params.n_heads > 0 && params.n_heads <= k_max_ple_heads &&
+                     params.heads_per_ngram > 0 && params.head_dim > 0 &&
+                     (params.head_dim % 32) == 0,
+                 "qwen4::ple_uva_gather_dequant_iq4_nl: invalid PleDeviceParams");
+    const int total_out_rows = tokens * params.n_heads;
+    const unsigned grid =
+        static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps));
+    const auto* table_u8 = static_cast<const uint8_t*>(table_dev);
+    if (params.head_dim == 128 && (reinterpret_cast<std::uintptr_t>(table_u8) & 3u) == 0u) {
+        ple_uva_gather_dequant_iq4_nl_hd128_kernel<<<grid, k_ple_uva_threads, 0, stream>>>(
+            table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16);
+    } else {
+        ple_uva_gather_dequant_iq4_nl_generic_kernel<<<grid, k_ple_uva_threads, 0, stream>>>(
+            table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream) {
     if (elems <= 0) return;
@@ -1413,6 +1805,23 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
     if (cols <= 0) return;
     const unsigned grid = static_cast<unsigned>(math::ceil_div(cols, k_threads));
     select_row_bf16_kernel<<<grid, k_threads, 0, stream>>>(src, row_idx, cols, dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void compact_rows_u16(uint16_t* buf, int row_elems, const kernels::TreeCommit* commit_dev,
+                      cudaStream_t stream) {
+    if (buf == nullptr || row_elems <= 0 || commit_dev == nullptr) return;
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(row_elems, k_threads));
+    compact_rows_u16_kernel<<<grid, k_threads, 0, stream>>>(buf, row_elems, commit_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void compact_batch_rows_u16(uint16_t* const* bufs_dev, int num_bufs, int row_elems,
+                            const kernels::TreeCommit* commit_dev, cudaStream_t stream) {
+    if (bufs_dev == nullptr || num_bufs <= 0 || row_elems <= 0 || commit_dev == nullptr) return;
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(row_elems, k_threads)),
+                    static_cast<unsigned>(num_bufs));
+    compact_batch_rows_u16_kernel<<<grid, k_threads, 0, stream>>>(bufs_dev, row_elems, commit_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1557,8 +1966,8 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        const float* q_norm_w, const float* k_norm_w, __nv_bfloat16* q_out,
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
-                       int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       cudaStream_t stream) {
+                       int64_t pos0, const int64_t* pos_dev, bool apply_rope, cudaStream_t stream,
+                       const int8_t* tree_depth_dev) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr,
                  "qwen4::qsa_qkv_prep_bf16: null pointer");
@@ -1578,7 +1987,7 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
     qsa_qkv_prep_bf16_kernel<<<grid, k_threads, 0, stream>>>(
         qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
         k_out, v_out, q_heads, kv_heads, total_slots, head_dim, rotary_dim, eps,
-        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope);
+        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope, tree_depth_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1586,7 +1995,7 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, const int8_t* tree_depth_dev) {
     if (tokens <= 0) return;
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int k_slots = copy_k ? idx_kv_heads : 0;
@@ -1608,7 +2017,8 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     qsa_idx_prep_bf16_kernel<<<grid, k_idx_threads, 0, stream>>>(
         qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
-        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev,
+        tree_depth_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

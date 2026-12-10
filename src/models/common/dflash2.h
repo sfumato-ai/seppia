@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/tree_spec.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
@@ -34,6 +35,8 @@ inline constexpr int k_max_conv_taps = 4;
 inline constexpr int k_ctx_chunk_rows = 256;
 inline constexpr int k_topk_chunks = 32;
 inline constexpr int k_q6k_topk_max_blocks = 512;
+inline constexpr std::size_t k_q4_tile_bytes = 288;
+inline constexpr int k_q4_topk_max_blocks = 256;
 inline constexpr int k_shortlist_tier0 = 65536;
 inline constexpr int k_shortlist_tier1 = 98304;
 inline constexpr int k_shortlist_tier2 = 151552;
@@ -53,6 +56,24 @@ constexpr int q6k_topk_blocks(int valid_vocab) noexcept {
     if (valid_vocab <= 0) return 0;
     const int tiles = (valid_vocab + 7) / 8;
     return tiles < k_q6k_topk_max_blocks ? tiles : k_q6k_topk_max_blocks;
+}
+
+constexpr std::size_t q4_lm_head_bytes(int rows, int cols) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
+    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) *
+           k_q4_tile_bytes;
+}
+
+constexpr int q4_topk_blocks(int prefix_vocab) noexcept {
+    if (prefix_vocab <= 0) return 0;
+    const int tiles = (prefix_vocab + 15) / 16;
+    return tiles < k_q4_topk_max_blocks ? tiles : k_q4_topk_max_blocks;
+}
+
+constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
+    if (hot_count <= 0) return 0;
+    const int blocks = (hot_count + 3) / 4;
+    return blocks < 128 ? blocks : 128;
 }
 
 enum class SoftcapMode : uint8_t {
@@ -127,6 +148,15 @@ struct LayerWeights {
 static_assert(std::is_trivially_copyable_v<LayerWeights>);
 static_assert(!std::is_polymorphic_v<LayerWeights>);
 
+struct SuffixHint {
+    int32_t match_len;
+    int32_t count;
+    int32_t tokens[seppia::kernels::k_max_tree_nodes - 1];
+};
+
+static_assert(std::is_trivially_copyable_v<SuffixHint>);
+static_assert(!std::is_polymorphic_v<SuffixHint>);
+
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
     int64_t prefix_len;
@@ -140,6 +170,11 @@ struct DeviceParams {
     int32_t sparse_ids[k_max_block_size * k_max_top_k];
     float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t draft_count;
+    seppia::kernels::TreeSpec tree_spec;
+    SuffixHint suffix_hint;
+    float tree_temp;
+    float tree_depth_decay;
+    int32_t tree_max_width;
 };
 
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
@@ -149,7 +184,9 @@ namespace kernels {
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
-                Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL);
+                Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
+                float tree_temp = 0.0f, float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
+                SuffixHint suffix_hint = {});
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
@@ -157,12 +194,17 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
                         Stream stream, int32_t top_k = 0, float top_p = 1.0f,
-                        uint64_t seed = 0ULL);
+                        uint64_t seed = 0ULL, float tree_temp = 0.0f,
+                        float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
+                        SuffixHint suffix_hint = {});
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
 void quantize_int4_g128(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t* out_qwords,
                         uint16_t* out_scales_f16, Stream stream);
+
+void quantize_int4_g32(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t* out_qwords,
+                       uint16_t* out_scales_f16, Stream stream);
 
 void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
                     bool add_to_out, Stream stream);
@@ -172,6 +214,13 @@ bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexce
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
                       float* stage_vals, int32_t* stage_ids, Stream stream);
+
+void repack_q6k_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles,
+                            Stream stream);
+
+void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
+                     const weights::Dense& hot_q6k_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
+                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
                            const __nv_bfloat16* base, const __nv_bfloat16* norm_w,
@@ -228,6 +277,11 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    const uint64_t* seed_dev = nullptr, int32_t* sparse_ids_out = nullptr,
                    float* sparse_probs_out = nullptr, float step_cost_ratio = 0.0f,
                    float c0_ratio = 0.0f);
+
+void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
+                   const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
+                   DeviceParams* params_dev, int slots, int top_k, int rank, float post_softcap,
+                   Stream stream);
 
 }
 
@@ -286,6 +340,13 @@ class DFlash2 final : public draft::Drafter {
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
+    bool supports_tree_mode() const noexcept override {
+        return cfg_.block_size == seppia::kernels::k_max_tree_nodes && max_tokens_ == 7 &&
+               cfg_.selector_top_k <= 16;
+    }
+    void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
+                       int max_width) noexcept override;
+    void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
 
   private:
     struct ShortlistTier {
@@ -301,13 +362,14 @@ class DFlash2 final : public draft::Drafter {
     void init_shortlist(Stream stream);
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
-    void run_draft_pass(nn::Ctx& c, int tier_idx) const;
+    void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
     draft::Proposal make_proposal(bool stochastic) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
+    void ensure_tree_graph(Stream stream);
 
     Config cfg_{};
     gpu::Facts facts_{};
@@ -384,8 +446,19 @@ class DFlash2 final : public draft::Drafter {
     std::vector<int32_t> ckpt_ctx_meta_;
 
     std::array<cuda::Graph, k_max_shortlist_tiers> draft_graphs_{};
+    std::array<cuda::Graph, k_max_shortlist_tiers> draft_tree_graphs_{};
     std::array<cuda::Graph, k_max_block_size> commit_graphs_{};
     bool graph_ready_ = false;
+    bool tree_graph_ready_ = false;
+
+    bool tree_mode_ = false;
+    float tree_temp_ = 0.0f;
+    float tree_depth_decay_ = 0.95f;
+    int32_t tree_max_width_ = 4;
+    SuffixHint suffix_hint_{};
+
+    cuda::DeviceBuffer compact_q4_buf_;
+    int compact_q4_vocab_ = 0;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

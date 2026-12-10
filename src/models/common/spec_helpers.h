@@ -371,6 +371,18 @@ class SuffixHybridMixin : public Base {
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override { return inner_.proposal_buffers(); }
 
+    bool supports_tree_mode() const noexcept override { return inner_.supports_tree_mode(); }
+
+    void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
+                       int max_width) noexcept override {
+        tree_mode_enabled_ = enabled;
+        inner_.set_tree_mode(enabled, tree_temp, depth_decay, max_width);
+    }
+
+    void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override {
+        inner_.set_suffix_hint(match_len, tokens);
+    }
+
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
         return draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, out_tokens, temperature);
@@ -467,6 +479,7 @@ class SuffixHybridMixin : public Base {
     int32_t placeholder_id_ = 0;
     int wide_max_tokens_ = draft::k_suffix_wide_max_tokens;
     uint64_t fingerprint_hash_ = 0;
+    bool tree_mode_enabled_ = false;
 };
 
 }

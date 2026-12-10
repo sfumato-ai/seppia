@@ -169,6 +169,43 @@ qsa_save_tail_kernel(const uint16_t* __restrict__ k_raw, int compress_ratio, int
     qsa_save_tail_warp(k_raw, compress_ratio, tokens, p0, k_raw_tail, lane);
 }
 
+template <bool SaveTail>
+__global__ void __launch_bounds__(k_append_nt)
+qsa_append_blocks_batch_kernel(QsaIndexAppendBatch args, float neg_2_log_theta_over_d) {
+    __shared__ float s_vec[k_append_nw][k_qsa_head_dim];
+
+    const int f = static_cast<int>(blockIdx.y);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t p0 = args.pos_dev != nullptr ? *args.pos_dev : args.pos0;
+    const auto* k_raw = static_cast<const uint16_t*>(args.k_raw[f]);
+    const float* k_norm_weight = args.k_norm_weight[f];
+    float* k_raw_tail = args.k_raw_tail[f];
+    uint8_t* k_pool_fp8 = args.k_pool_fp8[f];
+
+    const int64_t b_start = p0 / args.compress_ratio;
+    const int64_t b_end = (p0 + args.tokens) / args.compress_ratio;
+    const int64_t b = b_start + static_cast<int64_t>(blockIdx.x) * k_append_nw + warp;
+    if (b < b_end) {
+        qsa_append_one_block(k_raw, k_norm_weight, args.norm_eps, args.rotary_dim,
+                             neg_2_log_theta_over_d, args.compress_ratio, p0, b, k_raw_tail,
+                             k_pool_fp8, s_vec[warp], lane);
+    }
+    if constexpr (SaveTail) {
+        __syncthreads();
+        if (warp == 0) qsa_save_tail_warp(k_raw, args.compress_ratio, args.tokens, p0, k_raw_tail, lane);
+    }
+}
+
+__global__ void __launch_bounds__(32)
+qsa_save_tail_batch_kernel(QsaIndexAppendBatch args) {
+    const int f = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int64_t p0 = args.pos_dev != nullptr ? *args.pos_dev : args.pos0;
+    qsa_save_tail_warp(static_cast<const uint16_t*>(args.k_raw[f]), args.compress_ratio,
+                       args.tokens, p0, args.k_raw_tail[f], lane);
+}
+
 template <bool IsFp8>
 __global__ void __launch_bounds__(k_append_nt)
 gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
@@ -235,7 +272,8 @@ __global__ void __launch_bounds__(k_score_nt)
 qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __restrict__ k_pool_fp8,
                         int q_heads, int compress_ratio, int64_t pos0_val,
                         const int64_t* __restrict__ pos_dev, int max_blocks,
-                        float* __restrict__ scores, uint32_t* __restrict__ done_ctas) {
+                        float* __restrict__ scores, uint32_t* __restrict__ done_ctas,
+                        bool tree_mode) {
     __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
 
     const int mi = static_cast<int>(blockIdx.y);
@@ -247,7 +285,7 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
     const int b_first = static_cast<int>(blockIdx.x) * k_score_blocks_per_cta;
     if (b_first >= n_blocks) return;
@@ -338,7 +376,8 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                            const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads,
                            int compress_ratio, int64_t pos0_val,
                            const int64_t* __restrict__ pos_dev, int max_blocks,
-                           float* __restrict__ scores, uint32_t* __restrict__ done_ctas) {
+                           float* __restrict__ scores, uint32_t* __restrict__ done_ctas,
+                           bool tree_mode) {
     __shared__ __align__(128) uint16_t s_k[k_score_tc_bn * k_qsa_head_dim];
     __shared__ __align__(128) uint16_t s_q[k_score_tc_q_slots][k_score_tc_bm * k_qsa_head_dim];
 
@@ -356,7 +395,7 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
     const int m_end = m_base + k_score_tc_bm < m ? (m_base + k_score_tc_bm) : m;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis_max = (p0 + m_end) / compress_ratio;
+    const int64_t n_vis_max = (tree_mode ? p0 : (p0 + m_end)) / compress_ratio;
     const int n_blocks_max =
         n_vis_max < max_blocks ? static_cast<int>(n_vis_max) : max_blocks;
     if (b_first >= n_blocks_max) return;
@@ -366,7 +405,7 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
     for (int r = 0; r < 2; ++r) {
         const int mi = m_base + gid + r * 8;
         if (mi < m) {
-            const int64_t nv = (p0 + mi + 1) / compress_ratio;
+            const int64_t nv = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
             n_blocks_r[r] = nv < max_blocks ? static_cast<int>(nv) : max_blocks;
         } else {
             n_blocks_r[r] = 0;
@@ -918,8 +957,8 @@ __device__ __forceinline__ void radix_select_u64_512(
         if (tid == 0) {
             meta[0] = 0u;
             meta[1] = 0u;
-            meta[2] = static_cast<uint32_t>(k);
-            meta[3] = 0u;
+            meta[2] = static_cast<uint32_t>(k) - n_gt;
+            meta[3] = n_gt;
         }
     }
     __syncthreads();
@@ -1017,29 +1056,88 @@ __device__ __forceinline__ void select_slice_unsorted_512(
     for (int i = 0; i < k_topk_hist_bins / k_fused_topk_nt; ++i) {
         hist[tid + i * k_fused_topk_nt] = 0u;
     }
-    __syncthreads();
 
     const bool aligned4 = (reinterpret_cast<uintptr_t>(score_row) & 15u) == 0u;
     const int lo4 = aligned4 ? ((lo + 3) & ~3) : hi;
     const int hi4 = aligned4 ? (hi & ~3) : hi;
     const int head_end = (lo4 < hi) ? lo4 : hi;
+
+    float lmax = 0.0f;
     for (int b = lo + tid; b < head_end; b += k_fused_topk_nt) {
-        atomicAdd(&hist[(__float_as_uint(__ldg(score_row + b)) >> 20) & 0x7FFu], 1u);
+        lmax = fmaxf(lmax, __ldg(score_row + b));
     }
     if (hi4 > lo4) {
         const auto* const row4 = reinterpret_cast<const float4*>(score_row + lo4);
         const int vec_iters = (hi4 - lo4) >> 2;
         for (int i = tid; i < vec_iters; i += k_fused_topk_nt) {
             const float4 v = __ldg(row4 + i);
-            atomicAdd(&hist[(__float_as_uint(v.x) >> 20) & 0x7FFu], 1u);
-            atomicAdd(&hist[(__float_as_uint(v.y) >> 20) & 0x7FFu], 1u);
-            atomicAdd(&hist[(__float_as_uint(v.z) >> 20) & 0x7FFu], 1u);
-            atomicAdd(&hist[(__float_as_uint(v.w) >> 20) & 0x7FFu], 1u);
+            lmax = fmaxf(lmax, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
         }
         for (int b = hi4 + tid; b < hi; b += k_fused_topk_nt) {
-            atomicAdd(&hist[(__float_as_uint(__ldg(score_row + b)) >> 20) & 0x7FFu], 1u);
+            lmax = fmaxf(lmax, __ldg(score_row + b));
         }
     }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, off));
+    }
+    if (lane == 0) warp_buf[warp] = __float_as_uint(lmax);
+    __syncthreads();
+
+    if (tid == 0) {
+        float gm = 0.0f;
+#pragma unroll
+        for (int w = 0; w < k_fused_topk_nw; ++w) {
+            gm = fmaxf(gm, __uint_as_float(warp_buf[w]));
+        }
+        meta[6] = __float_as_uint(gm > 0.0f ? (2046.0f / gm) : 0.0f);
+    }
+    __syncthreads();
+
+    const float scale = __uint_as_float(meta[6]);
+    if (scale <= 0.0f) {
+        if (tid < k) {
+            const int b = lo + tid;
+            top_items[tid] = (b < hi) ? pack_score_block(0u, b) : 0ULL;
+        }
+        __syncthreads();
+        return;
+    }
+
+    auto lin_bin = [&](float val) -> uint32_t {
+        if (val <= 0.0f) return 0u;
+        const int b = __float2int_rz(val * scale);
+        return static_cast<uint32_t>(b < 1 ? 1 : (b > 2047 ? 2047 : b));
+    };
+
+    uint32_t zero_cnt = 0u;
+    auto hist_add = [&](float val) {
+        const uint32_t bin = lin_bin(val);
+        if (bin != 0u) atomicAdd(&hist[bin], 1u);
+        else ++zero_cnt;
+    };
+    for (int b = lo + tid; b < head_end; b += k_fused_topk_nt) {
+        hist_add(__ldg(score_row + b));
+    }
+    if (hi4 > lo4) {
+        const auto* const row4 = reinterpret_cast<const float4*>(score_row + lo4);
+        const int vec_iters = (hi4 - lo4) >> 2;
+        for (int i = tid; i < vec_iters; i += k_fused_topk_nt) {
+            const float4 v = __ldg(row4 + i);
+            hist_add(v.x);
+            hist_add(v.y);
+            hist_add(v.z);
+            hist_add(v.w);
+        }
+        for (int b = hi4 + tid; b < hi; b += k_fused_topk_nt) {
+            hist_add(__ldg(score_row + b));
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        zero_cnt += __shfl_xor_sync(0xFFFFFFFFu, zero_cnt, off);
+    }
+    if (lane == 0 && zero_cnt != 0u) atomicAdd(&hist[0], zero_cnt);
     __syncthreads();
 
     find_hist2048_thresh_512(hist, warp_buf, meta, k, tid, warp, lane);
@@ -1050,15 +1148,17 @@ __device__ __forceinline__ void select_slice_unsorted_512(
         return;
     }
 
-    auto emit_key = [&](uint32_t key, int b, bool valid) {
-        emit_bin_cand_512(valid, (key >> 20) & 0x7FFu, tb, pack_score_block(key, b), meta,
-                          top_items, cand_eq, k, lane);
+    auto emit_val = [&](float val, int b, bool valid) {
+        const uint32_t key = valid ? __float_as_uint(val) : 0u;
+        const uint32_t bin = valid ? lin_bin(val) : 0u;
+        emit_bin_cand_512(valid, bin, tb, pack_score_block(key, b), meta, top_items, cand_eq, k,
+                          lane);
     };
 
     for (int base = lo; base < head_end; base += k_fused_topk_nt) {
         const int b = base + tid;
         const bool valid = (b < head_end);
-        emit_key(valid ? __float_as_uint(__ldg(score_row + b)) : 0u, b, valid);
+        emit_val(valid ? __ldg(score_row + b) : 0.0f, b, valid);
     }
     if (hi4 > lo4) {
         const auto* const row4 = reinterpret_cast<const float4*>(score_row + lo4);
@@ -1068,21 +1168,44 @@ __device__ __forceinline__ void select_slice_unsorted_512(
             const bool valid = (i < vec_iters);
             const float4 v = valid ? __ldg(row4 + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             const int b0 = lo4 + (i << 2);
-            emit_key(__float_as_uint(v.x), b0, valid);
-            emit_key(__float_as_uint(v.y), b0 + 1, valid);
-            emit_key(__float_as_uint(v.z), b0 + 2, valid);
-            emit_key(__float_as_uint(v.w), b0 + 3, valid);
+            emit_val(v.x, b0, valid);
+            emit_val(v.y, b0 + 1, valid);
+            emit_val(v.z, b0 + 2, valid);
+            emit_val(v.w, b0 + 3, valid);
         }
         for (int base = hi4; base < hi; base += k_fused_topk_nt) {
             const int b = base + tid;
             const bool valid = (b < hi);
-            emit_key(valid ? __float_as_uint(__ldg(score_row + b)) : 0u, b, valid);
+            emit_val(valid ? __ldg(score_row + b) : 0.0f, b, valid);
         }
     }
     __syncthreads();
 
-    radix_select_u64_512<false, true>(cand_eq, meta[4], tb, meta[3], k, hist, top_items, warp_buf,
-                                      meta, tid, warp, lane);
+    const uint32_t n_gt = meta[3];
+    const uint32_t n_eq = meta[4];
+    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
+    if (need == 0u) return;
+    if (n_eq <= need) {
+        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_fused_topk_nt) {
+            top_items[n_gt + i] = cand_eq[i];
+        }
+        __syncthreads();
+        return;
+    }
+    if (n_eq <= static_cast<uint32_t>(k_fused_topk_nt)) {
+        int pad_eq = 1;
+        while (pad_eq < static_cast<int>(n_eq)) pad_eq <<= 1;
+        if (tid >= static_cast<int>(n_eq) && tid < pad_eq) cand_eq[tid] = 0ULL;
+        __syncthreads();
+        bitonic_sort_desc_512(cand_eq, pad_eq, tid);
+        if (static_cast<uint32_t>(tid) < need) {
+            top_items[n_gt + static_cast<uint32_t>(tid)] = cand_eq[tid];
+        }
+        __syncthreads();
+        return;
+    }
+    radix_select_u64_512<false, false>(cand_eq, n_eq, 0u, n_gt, k, hist, top_items, warp_buf, meta,
+                                       tid, warp, lane);
 }
 
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
@@ -1090,7 +1213,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
                              int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                              char* __restrict__ aux_base, uint32_t* __restrict__ done_ctas,
                              int32_t* __restrict__ selected_blocks,
-                             int32_t* __restrict__ selected_counts) {
+                             int32_t* __restrict__ selected_counts, bool tree_mode) {
     __shared__ uint32_t hist[k_topk_hist_bins];
     __shared__ uint64_t top_items[k_qsa_max_top_blocks];
     __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
@@ -1105,7 +1228,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
 
@@ -1271,6 +1394,53 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream) {
+    if (args.tokens <= 0 || args.layers <= 0) return;
+    SEPPIA_CHECK(args.layers <= kv::k_max_full_visits,
+                 "qsa_index_append_batch: layer count exceeds k_max_full_visits");
+    SEPPIA_CHECK(args.head_dim == k_qsa_head_dim, "qsa_index_append_batch: head_dim must be 128");
+    SEPPIA_CHECK(args.compress_ratio >= 1 && args.compress_ratio <= 16,
+                 "qsa_index_append_batch: invalid compress_ratio");
+    SEPPIA_CHECK(args.rotary_dim >= 0 && args.rotary_dim <= args.head_dim &&
+                     (args.rotary_dim % 2) == 0,
+                 "qsa_index_append_batch: invalid rotary_dim");
+    SEPPIA_CHECK(args.rotary_dim == 0 || args.rope_theta > 1.0f,
+                 "qsa_index_append_batch: invalid rope_theta");
+    for (int f = 0; f < args.layers; ++f) {
+        SEPPIA_CHECK(args.k_raw[f] != nullptr && args.k_raw_tail[f] != nullptr &&
+                         args.k_pool_fp8[f] != nullptr,
+                     "qsa_index_append_batch: null layer pointer");
+    }
+
+    auto s = static_cast<cudaStream_t>(stream);
+    const float neg_2_log_theta_over_d =
+        args.rotary_dim > 0
+            ? static_cast<float>(-2.0 * std::log(static_cast<double>(args.rope_theta)) /
+                                 static_cast<double>(args.rotary_dim))
+            : 0.0f;
+
+    const int64_t max_new_blocks =
+        args.pos_dev != nullptr
+            ? (static_cast<int64_t>(args.tokens + args.compress_ratio - 1) / args.compress_ratio + 1)
+            : ((args.pos0 + args.tokens) / args.compress_ratio - args.pos0 / args.compress_ratio);
+    if (max_new_blocks > 0 && max_new_blocks <= k_append_nw) {
+        const dim3 grid(1u, static_cast<unsigned>(args.layers));
+        qsa_append_blocks_batch_kernel<true><<<grid, k_append_nt, 0, s>>>(
+            args, neg_2_log_theta_over_d);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (max_new_blocks > 0) {
+        const dim3 grid(static_cast<unsigned>((max_new_blocks + k_append_nw - 1) / k_append_nw),
+                        static_cast<unsigned>(args.layers));
+        qsa_append_blocks_batch_kernel<false><<<grid, k_append_nt, 0, s>>>(
+            args, neg_2_log_theta_over_d);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    qsa_save_tail_batch_kernel<<<static_cast<unsigned>(args.layers), 32, 0, s>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& append, Stream stream) {
     const int64_t max_new_blocks =
         append.pos_dev != nullptr
@@ -1390,14 +1560,16 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
             const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(grid_y));
             qsa_score_blocks_tc_kernel<<<grid, k_score_tc_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
-                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas);
+                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas,
+                args.tree_mode);
         } else {
             const int raw_x = (grid_blocks + k_score_blocks_per_cta - 1) / k_score_blocks_per_cta;
             const dim3 grid(static_cast<unsigned>(std::min(raw_x, k_score_max_x_ctas)),
                             static_cast<unsigned>(args.m));
             qsa_score_blocks_kernel<<<grid, k_score_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_heads,
-                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas);
+                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores, fused_done_ctas,
+                args.tree_mode);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1411,7 +1583,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     const dim3 fgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.m));
     qsa_select_topk_fused_kernel<<<fgrid, k_fused_topk_nt, 0, s>>>(
         scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
-        fused_aux_base, fused_done_ctas, args.selected_blocks, args.selected_counts);
+        fused_aux_base, fused_done_ctas, args.selected_blocks, args.selected_counts,
+        args.tree_mode);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -171,13 +172,18 @@ class Loader {
             uploader_.read_host_batch(pending_host_reads_);
             pending_host_reads_.clear();
         }
-        if (!pending_q8_.empty()) {
+        if (!pending_q8_.empty() || !pending_s8tc_.empty()) {
             const auto* base = static_cast<const std::byte*>(q8_stage_.data());
             for (const Q8SplitJob& j : pending_q8_) {
                 kernels::dense::split_q8_0(base + j.src_off, j.num_blocks, j.dst_qs, j.dst_ds,
                                            stream_);
             }
+            for (const S8tcRepackJob& j : pending_s8tc_) {
+                kernels::dense::repack_to_s8tc(base + j.src_off, j.fmt, j.rows, j.cols, j.dst_tiles,
+                                               stream_);
+            }
             pending_q8_.clear();
+            pending_s8tc_.clear();
             q8_stage_used_ = 0;
         }
         if (!pending_exl3_repack_.empty() || !pending_exl3_transcode_.empty()) {
@@ -539,7 +545,7 @@ class Loader {
 
     weights::Dense dense(std::string_view name, int rows, int cols,
                          std::optional<weights::DenseFormat> force_fmt = std::nullopt,
-                         bool allow_exl3_transcode = true) {
+                         bool allow_exl3_transcode = true, bool allow_s8tc = true) {
         if (!is_gguf_ && !bundle_.contains(name)) {
             const std::string_view stem = strip_weight_suffix(name);
             if (has_exl3_module(bundle_, stem)) {
@@ -562,6 +568,13 @@ class Loader {
             const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported quantized dense format for " + std::string(name));
+            if (allow_s8tc && kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols) > 0) {
+                const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
+                    std::pair{&t, rows}};
+                if (const auto packed = upload_s8tc(part, rows, cols, *fmt, t.bytes)) {
+                    return *packed;
+                }
+            }
             if (*fmt == weights::DenseFormat::q8_0) {
                 const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
                     std::pair{&t, rows}};
@@ -637,6 +650,59 @@ class Loader {
         return weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
     }
 
+    std::optional<weights::Dense> upload_s8tc(
+        std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
+        int cols, weights::DenseFormat fmt, std::size_t total_bytes) {
+        const std::size_t dst_bytes = kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols);
+        if (dst_bytes == 0 || (cols % 256) != 0) return std::nullopt;
+        for (const auto& [tp, rp] : parts) {
+            if (tp == nullptr || (tp->mapped == nullptr && tp->data == nullptr) || rp < 0) {
+                return std::nullopt;
+            }
+        }
+        void* dst = heap_.alloc(dst_bytes, 256);
+        const std::size_t aligned_need = math::align_up(total_bytes, std::size_t{256});
+
+        if (aligned_need > k_q8_batch_bytes) {
+            cuda::DeviceBuffer temp_stage(aligned_need);
+            auto* dst_base = static_cast<std::byte*>(temp_stage.data());
+            std::vector<cuda::UploadSlice> slices;
+            slices.reserve(parts.size());
+            std::size_t part_off = 0;
+            for (const auto& [tp, rp] : parts) {
+                slices.push_back(cuda::UploadSlice{
+                    tp->mapped,
+                    tp->file_offset,
+                    tp->bytes,
+                    dst_base + part_off,
+                    tp->mapped ? nullptr : tp->data,
+                });
+                part_off += tp->bytes;
+            }
+            uploader_.upload(slices, stream_);
+            kernels::dense::repack_to_s8tc(temp_stage.data(), fmt, total_rows, cols, dst, stream_);
+            cuda::sync_setup(stream_);
+            return weights::Dense{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt, 0, 0,
+                                  0, weights::DenseLayout::s8tc_16x32};
+        }
+
+        if (!q8_stage_) {
+            q8_stage_ = cuda::DeviceBuffer(k_q8_batch_bytes);
+        } else if (q8_stage_used_ + aligned_need > q8_stage_.bytes()) {
+            flush();
+        }
+        auto* dst_base = static_cast<std::byte*>(q8_stage_.data()) + q8_stage_used_;
+        std::size_t part_off = 0;
+        for (const auto& [tp, rp] : parts) {
+            queue_slice(*tp, dst_base + part_off);
+            part_off += tp->bytes;
+        }
+        pending_s8tc_.push_back(S8tcRepackJob{q8_stage_used_, fmt, total_rows, cols, dst});
+        q8_stage_used_ += aligned_need;
+        return weights::Dense{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt, 0, 0, 0,
+                              weights::DenseLayout::s8tc_16x32};
+    }
+
     std::optional<weights::Dense> upload_q8_split(
         std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
         int cols, std::size_t total_bytes) {
@@ -706,6 +772,13 @@ class Loader {
         if (!fmt.has_value()) return {};
         const int total_rows = r0 + r1 + r2;
         const std::size_t total_bytes = t0.bytes + t1.bytes + t2.bytes;
+        if (kernels::dense::s8tc_matrix_bytes(*fmt, total_rows, cols) > 0) {
+            const std::array<std::pair<const checkpoint::TensorInfo*, int>, 3> parts{
+                std::pair{&t0, r0}, std::pair{&t1, r1}, std::pair{&t2, r2}};
+            if (const auto packed = upload_s8tc(parts, total_rows, cols, *fmt, total_bytes)) {
+                return *packed;
+            }
+        }
         if (*fmt == weights::DenseFormat::q8_0) {
             const std::array<std::pair<const checkpoint::TensorInfo*, int>, 3> parts{
                 std::pair{&t0, r0}, std::pair{&t1, r1}, std::pair{&t2, r2}};
@@ -1112,6 +1185,14 @@ class Loader {
         void* dst_ds = nullptr;
     };
 
+    struct S8tcRepackJob {
+        std::size_t src_off = 0;
+        weights::DenseFormat fmt = weights::DenseFormat::q8_0;
+        int rows = 0;
+        int cols = 0;
+        void* dst_tiles = nullptr;
+    };
+
     struct Exl3RepackJob {
         std::size_t src_off = 0;
         void* dst = nullptr;
@@ -1140,6 +1221,7 @@ class Loader {
     cuda::DeviceBuffer q8_stage_;
     std::size_t q8_stage_used_ = 0;
     std::vector<Q8SplitJob> pending_q8_;
+    std::vector<S8tcRepackJob> pending_s8tc_;
     cuda::DeviceBuffer exl3_stage_;
     std::size_t exl3_stage_used_ = 0;
     std::vector<Exl3RepackJob> pending_exl3_repack_;
@@ -1666,7 +1748,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->embed_on_host = true;
         }
     } else {
-        w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16);
+        w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16, true, false);
         w->embed_on_host = false;
     }
 
@@ -1679,8 +1761,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                      : std::nullopt;
     w->hc_head = load_hc(ld, "output_hc", ld.hf_prefix() + "hyper_connection_mixer.", hc_count,
                          hidden, hc_lowrank, false, hc_head_fmt);
-    w->lm_head = ld.dense(head_name, vocab, hidden, cfg.policy.head,
-                          /*allow_exl3_transcode=*/false);
+    const bool allow_head_s8tc =
+        ld.is_gguf() && bundle.contains(head_name) &&
+        bundle.require(head_name).storage == weights::Storage::q6_k;
+    w->lm_head = ld.dense(head_name, vocab, hidden, cfg.policy.head, false, allow_head_s8tc);
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -1934,10 +2018,84 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
-        w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle);
+        w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle, false);
         if (!w->has_ple_table) {
             log::warn("qwen4: PLE n-gram table not found in checkpoint; "
                       "running with PLE disabled (pass --ple-path to load external table)");
+        } else {
+            const bool can_uva = w->ple_table.is_single_shard() &&
+                                 w->ple_table.storage() == weights::Storage::iq4_nl &&
+                                 (w->ple_table.params().head_dim % 32) == 0;
+            bool uva_ok = false;
+            if (can_uva) {
+                const std::size_t ple_bytes = w->ple_table.single_shard_bytes();
+                const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
+                std::string pin_err;
+                if (auto pinned = cuda::try_pin(ple_bytes, headroom_bytes, &pin_err);
+                    pinned.has_value()) {
+                    if (void* dev_ptr = pinned->device_ptr(&pin_err); dev_ptr != nullptr) {
+                        const std::byte* src = w->ple_table.single_shard_data();
+                        std::byte* dst = pinned->data();
+                        const std::size_t n_threads = std::min<std::size_t>(
+                            8, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
+                        const std::size_t chunk = (ple_bytes + n_threads - 1) / n_threads;
+                        std::vector<std::thread> workers;
+                        workers.reserve(n_threads > 1 ? n_threads - 1 : 0);
+                        for (std::size_t t = 1; t < n_threads; ++t) {
+                            const std::size_t off = t * chunk;
+                            if (off >= ple_bytes) break;
+                            const std::size_t len = std::min(chunk, ple_bytes - off);
+                            workers.emplace_back([dst, src, off, len] {
+                                std::memcpy(dst + off, src + off, len);
+                            });
+                        }
+                        if (ple_bytes > 0) {
+                            std::memcpy(dst, src, std::min(chunk, ple_bytes));
+                        }
+                        for (auto& th : workers) {
+                            if (th.joinable()) th.join();
+                        }
+                        w->ple_uva_pinned = std::move(*pinned);
+                        w->ple_uva_dev_ptr = dev_ptr;
+                        w->ple_table.adopt_external_single_shard(w->ple_uva_pinned.data());
+
+                        const PleParams& pp = w->ple_table.params();
+                        kernels_q4::PleDeviceParams dp{};
+                        for (int i = 0; i < k_max_ple_ngram; ++i) {
+                            dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+                        }
+                        for (int h = 0; h < k_max_ple_heads; ++h) {
+                            dp.head_vocab_sizes[h] =
+                                pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+                            dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+                        }
+                        dp.total_rows = w->ple_table.total_rows();
+                        dp.ngram_size = pp.ngram_size;
+                        dp.heads_per_ngram = pp.heads_per_ngram;
+                        dp.n_heads = pp.n_heads;
+                        dp.head_dim = pp.head_dim;
+                        dp.eos_token_id = pp.eos_token_id;
+                        dp.fallback_token_id =
+                            pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
+                        w->ple_dev_params = dp;
+                        uva_ok = true;
+
+                        char msg[160];
+                        std::snprintf(msg, sizeof(msg),
+                                      "qwen4: PLE UVA pinned (%.2f GiB, zero-copy GPU gather)",
+                                      static_cast<double>(ple_bytes) / k_gib_bytes);
+                        log::info(msg);
+                    }
+                }
+                if (!uva_ok && !pin_err.empty()) {
+                    perf::state().note("ple_uva_fallback",
+                                       "qwen4: PLE UVA pin unavailable, using host staging");
+                    log::info("qwen4: PLE UVA pin skipped (" + pin_err + "); using host staging");
+                }
+            }
+            if (!uva_ok) {
+                w->ple_table.start_prefault();
+            }
         }
     }
 
@@ -2010,7 +2168,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         const std::string gp = "blk." + std::to_string(mtp_idx) + ".";
         w->enorm = ld.norm_f32(gp + "nextn.enorm.weight", static_cast<std::size_t>(hidden), false);
         w->hnorm = ld.norm_f32(gp + "nextn.hnorm.weight", static_cast<std::size_t>(hc_dim), false);
-        w->eh_proj = ld.dense(gp + "nextn.eh_proj.weight", hidden, 2 * hidden);
+        w->eh_proj = ld.dense(gp + "nextn.eh_proj.weight", hidden, 2 * hidden, std::nullopt, true,
+                              false);
         w->hc_head = load_hc(ld, gp + "nextn.hc_head", "", hc_count, hidden, hc_lowrank, false);
 
         lw.hc_attn = load_hc(ld, gp + "hc_attn", "", hc_count, hidden, hc_lowrank, true);

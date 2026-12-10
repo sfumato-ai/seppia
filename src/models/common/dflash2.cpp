@@ -64,6 +64,9 @@ struct DraftView {
     std::span<const LayerWeights> layers;
     DeviceParams* params = nullptr;
     const __nv_bfloat16* embed_stage_dev = nullptr;
+    const void* compact_q4_dev = nullptr;
+    int compact_q4_prefix_vocab = 0;
+    bool tree_mode = false;
 };
 
 struct CommitView {
@@ -75,9 +78,9 @@ struct CommitView {
 };
 
 nn::Linear make_linear_desc(int rows, int cols, weights::DenseFormat fmt, const gpu::Facts* facts,
-                            const gpu::Paths* paths) noexcept {
+                            const gpu::Paths* paths, int int4_group_elems = 128) noexcept {
     nn::Linear lin{};
-    const int group_elems = (fmt == weights::DenseFormat::int4) ? 128 : 0;
+    const int group_elems = (fmt == weights::DenseFormat::int4) ? int4_group_elems : 0;
     lin.w = weights::Dense{nullptr, nullptr, nullptr, nullptr, rows, cols, group_elems, fmt};
     lin.facts = facts;
     lin.paths = paths;
@@ -158,16 +161,18 @@ weights::Dense slice_dense_rows(const weights::Dense& src, int row_begin, int ro
         out.data = base + static_cast<std::size_t>(row_begin) * static_cast<std::size_t>(src.cols);
         out.scales = sc + row_begin;
     } else if (src.format == weights::DenseFormat::int4) {
-        SEPPIA_CHECK(src.group_elems == 128 && (src.cols % 128) == 0 && src.zeros == nullptr,
-                     "dflash2: int4 row slice requires symmetric group-128 weights");
+        SEPPIA_CHECK((src.group_elems == 128 || src.group_elems == 32) &&
+                         (src.cols % 128) == 0 && src.zeros == nullptr,
+                     "dflash2: int4 row slice requires symmetric group-32 or group-128 weights");
         const auto* base = static_cast<const std::byte*>(src.data);
         const auto* sc = static_cast<const uint16_t*>(src.scales);
         out.data = base + static_cast<std::size_t>(row_begin) *
                               (static_cast<std::size_t>(src.cols) / 2u);
         out.scales = sc + static_cast<std::size_t>(row_begin) *
-                              (static_cast<std::size_t>(src.cols) / 128u);
+                              (static_cast<std::size_t>(src.cols) /
+                               static_cast<std::size_t>(src.group_elems));
         out.zeros = nullptr;
-        out.group_elems = 128;
+        out.group_elems = src.group_elems;
     } else {
         throw std::invalid_argument("dflash2: unsupported weight format for row slice");
     }
@@ -393,6 +398,26 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);
             }
+        } else if (v.compact_q4_dev != nullptr && v.compact_q4_prefix_vocab > 0 &&
+                   num_pred >= 2 && num_pred <= 8 && hidden == 2048 && top_k <= 16 &&
+                   hw.format == weights::DenseFormat::q6_k) {
+            const int n_q4_blocks = q4_topk_blocks(v.compact_q4_prefix_vocab);
+            const int n_hot_blocks = q4_hot_tail_blocks(v.valid_vocab - v.compact_q4_prefix_vocab);
+            const int n_blocks = n_q4_blocks + n_hot_blocks;
+            const int n_q8_blocks = hidden >> 5;
+            auto q8_qs = c.alloc<int32_t>(num_pred, n_q8_blocks * 8);
+            auto q8_d = c.alloc<float>(num_pred, n_q8_blocks);
+            auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
+            auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
+            if (!c.is_measuring()) {
+                kernels::q4_lm_head_topk(pred_hidden.data, num_pred, hidden, v.compact_q4_dev,
+                                         v.compact_q4_prefix_vocab, hw, v.valid_vocab, top_k,
+                                         q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
+                                         c.stream);
+                kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
+                                    cfg.output_multiplier, pre_cap, cand_ids.data,
+                                    unary_logits.data, c.stream, hw.row_map);
+            }
         } else if (kernels::supports_q6k_lm_head_topk(hw, num_pred, top_k)) {
             const int n_blocks = q6k_topk_blocks(v.valid_vocab);
             const int n_q8_blocks = hidden >> 5;
@@ -455,13 +480,20 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
         const float post_cap = (cfg.softcap_mode == SoftcapMode::after_correction)
                                    ? cfg.final_logit_softcapping
                                    : 0.0f;
-        kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
-                               v.succ_codebook, &v.params->block_ids[0], 0, &v.params->temperature,
-                               0.0f, num_pred, top_k, rank, post_cap, v.params->draft_tokens,
-                               &v.params->draft_count, v.params->draft_confidences,
-                               v.min_confidence, c.stream, &v.params->top_k, &v.params->top_p,
-                               &v.params->seed, v.params->sparse_ids, v.params->sparse_probs,
-                               v.step_cost_ratio, v.c0_ratio);
+        if (v.tree_mode) {
+            kernels::selector_tree(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
+                                   v.succ_codebook, v.params, num_pred, top_k, rank, post_cap,
+                                   c.stream);
+        } else {
+            kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
+                                   v.succ_codebook, &v.params->block_ids[0], 0,
+                                   &v.params->temperature, 0.0f, num_pred, top_k, rank, post_cap,
+                                   v.params->draft_tokens, &v.params->draft_count,
+                                   v.params->draft_confidences, v.min_confidence, c.stream,
+                                   &v.params->top_k, &v.params->top_p, &v.params->seed,
+                                   v.params->sparse_ids, v.params->sparse_probs, v.step_cost_ratio,
+                                   v.c0_ratio);
+        }
     }
 }
 
@@ -549,7 +581,7 @@ weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
                                   std::span<const int> row_counts, int cols,
                                   weights::DenseFormat fmt, cuda::Heap& heap,
                                   cuda::DeviceBuffer& stage, cuda::Uploader& uploader,
-                                  Stream stream) {
+                                  Stream stream, int int4_group_elems = 128) {
     int total_rows = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         check_shape(*entries[i].tensor, {row_counts[i], cols});
@@ -576,17 +608,26 @@ weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
                               weights::DenseFormat::bf16};
     }
     if (fmt == weights::DenseFormat::int4) {
-        SEPPIA_CHECK((cols % 128) == 0, "dflash2: int4 weights require cols % 128 == 0");
+        SEPPIA_CHECK((cols % 128) == 0 && (int4_group_elems == 128 || int4_group_elems == 32),
+                     "dflash2: int4 weights require cols % 128 == 0 and group 32 or 128");
         const std::size_t q_bytes =
             static_cast<std::size_t>(total_rows) * (static_cast<std::size_t>(cols) / 2u);
-        const std::size_t s_bytes = static_cast<std::size_t>(total_rows) *
-                                    (static_cast<std::size_t>(cols) / 128u) * sizeof(uint16_t);
+        const std::size_t s_bytes =
+            static_cast<std::size_t>(total_rows) *
+            (static_cast<std::size_t>(cols) / static_cast<std::size_t>(int4_group_elems)) *
+            sizeof(uint16_t);
         void* q_dst = heap.alloc(q_bytes, 256);
         void* s_dst = heap.alloc(s_bytes, 256);
-        kernels::quantize_int4_g128(static_cast<const __nv_bfloat16*>(stage.data()), total_rows,
-                                    cols, static_cast<uint32_t*>(q_dst),
-                                    static_cast<uint16_t*>(s_dst), stream);
-        return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, 128,
+        if (int4_group_elems == 32) {
+            kernels::quantize_int4_g32(static_cast<const __nv_bfloat16*>(stage.data()), total_rows,
+                                       cols, static_cast<uint32_t*>(q_dst),
+                                       static_cast<uint16_t*>(s_dst), stream);
+        } else {
+            kernels::quantize_int4_g128(static_cast<const __nv_bfloat16*>(stage.data()), total_rows,
+                                        cols, static_cast<uint32_t*>(q_dst),
+                                        static_cast<uint16_t*>(s_dst), stream);
+        }
+        return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, int4_group_elems,
                               weights::DenseFormat::int4};
     }
     SEPPIA_CHECK(fmt == weights::DenseFormat::int8,
@@ -604,10 +645,11 @@ weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
 weights::Dense load_dense_matrix(const safetensors::Entry& e, int rows, int cols,
                                  weights::DenseFormat fmt, cuda::Heap& heap,
                                  cuda::DeviceBuffer& stage, cuda::Uploader& uploader,
-                                 Stream stream) {
+                                 Stream stream, int int4_group_elems = 128) {
     const safetensors::Entry entries[1] = {e};
     const int row_counts[1] = {rows};
-    return load_stacked_dense(entries, row_counts, cols, fmt, heap, stage, uploader, stream);
+    return load_stacked_dense(entries, row_counts, cols, fmt, heap, stage, uploader, stream,
+                              int4_group_elems);
 }
 
 const __nv_bfloat16* load_bf16_tensor(const safetensors::Entry& e,
@@ -650,6 +692,12 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
 
+    void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
+                       int max_width) noexcept override {
+        tree_wide_win_ = 8;
+        SuffixHybridMixin::set_tree_mode(enabled, tree_temp, depth_decay, max_width);
+    }
+
     void set_sampling(int32_t top_k, float top_p) noexcept override {
         inner_.set_sampling(top_k, top_p);
     }
@@ -662,10 +710,106 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return std::nullopt;
     }
 
+    int lookup_tree_wide(std::span<int32_t> out_tokens) const noexcept {
+        const int cap = static_cast<int>(
+            std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(wide_max_tokens_)));
+        if (cap < 15) return 0;
+        const int probe_cap = std::min(cap, draft::k_suffix_wide_max_tokens);
+        const draft::SuffixWideMatch m =
+            suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
+        const bool trigger =
+            (m.count >= 8) &&
+            (m.from_corpus ? (m.match_len >= 12)
+                           : (m.match_len >= 12 || (tree_wide_win_ >= 16 && m.match_len >= 6)));
+        if (!trigger) return 0;
+        int eff_win = tree_wide_win_;
+        if (!m.from_corpus && m.match_len >= 12 && m.count >= 16) {
+            eff_win = std::max(eff_win, std::min(32, cap + 1));
+        }
+        int k = 0;
+        if (eff_win >= 128 && m.count >= 64 && cap >= 127) k = 127;
+        else if (eff_win >= 64 && m.count >= 32 && cap >= 63) k = 63;
+        else if (eff_win >= 32 && m.count >= 16 && cap >= 31) k = 31;
+        else if (eff_win >= 16 && m.count >= 8 && cap >= 15) k = 15;
+        else if (m.match_len >= 12 && m.count >= 8 && cap >= 15) k = 15;
+        else return 0;
+        const int32_t pad_tok = out_tokens[static_cast<std::size_t>(m.count - 1)];
+        for (int i = m.count; i < k; ++i) {
+            out_tokens[static_cast<std::size_t>(i)] = pad_tok;
+        }
+        return k;
+    }
+
+    int wide_draft_tokens(std::span<int32_t> out_tokens,
+                          float temperature) const noexcept override {
+        if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+            return lookup_tree_wide(out_tokens);
+        }
+        return SuffixHybridMixin::wide_draft_tokens(out_tokens, temperature);
+    }
+
+    void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
+        if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+            const int t_round = proposed_tokens + 1;
+            const int n_acc = accepted_tokens + 1;
+            if (n_acc >= t_round) {
+                tree_wide_win_ = std::min(draft::k_suffix_wide_max_tokens + 1,
+                                          std::max(tree_wide_win_, t_round) * 2);
+            } else if (n_acc * 2 < t_round) {
+                tree_wide_win_ = std::max(8, std::min(tree_wide_win_, t_round) / 2);
+            } else {
+                tree_wide_win_ = std::max(tree_wide_win_, t_round);
+            }
+            return;
+        }
+        SuffixHybridMixin::on_wide_round(proposed_tokens, accepted_tokens);
+    }
+
+    void reset(Stream stream) override {
+        tree_wide_win_ = 8;
+        SuffixHybridMixin::reset(stream);
+    }
+
+    void restore_checkpoint(Stream stream) override {
+        tree_wide_win_ = 8;
+        SuffixHybridMixin::restore_checkpoint(stream);
+    }
+
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
         suffix_.append(token_pos, anchor_arr);
+        if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+            std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
+            const int wide_k = lookup_tree_wide(wide_probe);
+            if (wide_k >= 15) {
+                return inner_.override_proposal(
+                    std::span<const int32_t>(
+                        wide_probe.data(),
+                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                    stream);
+            }
+            tree_wide_win_ = 8;
+            const draft::SuffixMatch m = suffix_.lookup(seppia::kernels::k_max_tree_nodes - 1);
+            if (m.count > 0 && m.match_len >= 6) {
+                inner_.set_suffix_hint(
+                    m.match_len,
+                    std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)));
+            } else {
+                inner_.set_suffix_hint(0, {});
+            }
+            return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
+        }
+        std::array<int32_t, 16> wide_probe{};
+        const int wide_k =
+            draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
+        if (wide_k >= 15) {
+            return inner_.override_proposal(
+                std::span<const int32_t>(
+                    wide_probe.data(),
+                    static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                stream);
+        }
         if (auto match = lookup_override(temperature)) {
             return inner_.override_proposal(
                 std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
@@ -681,6 +825,44 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         SEPPIA_CHECK(!verified_tokens.empty(),
                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
         suffix_.append(first_verified_pos, verified_tokens);
+        if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+            std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
+            const int wide_k = lookup_tree_wide(wide_probe);
+            if (wide_k >= 15) {
+                const int commit_rows = static_cast<int>(verified_tokens.size());
+                const int commit_start = first_verified_pos - 1;
+                inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+                return inner_.override_proposal(
+                    std::span<const int32_t>(
+                        wide_probe.data(),
+                        static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                    stream);
+            }
+            tree_wide_win_ = 8;
+            const draft::SuffixMatch m = suffix_.lookup(seppia::kernels::k_max_tree_nodes - 1);
+            if (m.count > 0 && m.match_len >= 6) {
+                inner_.set_suffix_hint(
+                    m.match_len,
+                    std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)));
+            } else {
+                inner_.set_suffix_hint(0, {});
+            }
+            return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                                  first_verified_pos, temperature, seed, stream);
+        }
+        std::array<int32_t, 16> wide_probe{};
+        const int wide_k =
+            draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
+        if (wide_k >= 15) {
+            const int commit_rows = static_cast<int>(verified_tokens.size());
+            const int commit_start = first_verified_pos - 1;
+            inner_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+            return inner_.override_proposal(
+                std::span<const int32_t>(
+                    wide_probe.data(),
+                    static_cast<std::size_t>(std::min(wide_k, inner_.max_tokens()))),
+                stream);
+        }
         if (auto match = lookup_override(temperature)) {
             const int commit_rows = static_cast<int>(verified_tokens.size());
             const int commit_start = first_verified_pos - 1;
@@ -692,6 +874,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                               first_verified_pos, temperature, seed, stream);
     }
+
+  private:
+    int tree_wide_win_ = 8;
 };
 
 }
@@ -709,6 +894,13 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     const int kv_dim = cfg.kv_dim();
     const int conv_proj = cfg.conv_proj_out();
 
+    const bool use_int4_g32_heavy =
+        weight_format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        (cfg.intermediate_size % 128) == 0;
+    const weights::DenseFormat heavy_fmt =
+        use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format;
+    const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
+
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
         LayerWeights& ly = layers[static_cast<std::size_t>(l)];
@@ -718,10 +910,11 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
         ly.k_norm = {nullptr, cfg.rms_norm_eps};
         ly.qkv_proj = make_linear_desc(q_dim + 2 * kv_dim, hidden, weight_format, nullptr, nullptr);
         ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format, nullptr, nullptr);
-        ly.o_proj = make_linear_desc(hidden, q_dim, weight_format, nullptr, nullptr);
-        ly.mlp.fc1 =
-            make_linear_desc(2 * cfg.intermediate_size, hidden, weight_format, nullptr, nullptr);
-        ly.mlp.fc2 = make_linear_desc(hidden, cfg.intermediate_size, weight_format, nullptr, nullptr);
+        ly.o_proj = make_linear_desc(hidden, q_dim, heavy_fmt, nullptr, nullptr, heavy_grp);
+        ly.mlp.fc1 = make_linear_desc(2 * cfg.intermediate_size, hidden, heavy_fmt, nullptr,
+                                      nullptr, heavy_grp);
+        ly.mlp.fc2 = make_linear_desc(hidden, cfg.intermediate_size, heavy_fmt, nullptr, nullptr,
+                                      heavy_grp);
         ly.mlp.act = nn::Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
         if (cfg.conv_kernel_size > 0) {
@@ -862,10 +1055,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     safetensors::Bundle bundle(dir);
     cuda::Uploader uploader;
 
-    if (weight_format_ == weights::DenseFormat::int4) {
-        SEPPIA_CHECK((cfg_.hidden_size % 128) == 0 && (cfg_.q_dim() % 128) == 0 &&
-                         (cfg_.intermediate_size % 128) == 0,
-                     "dflash2: int4 requires hidden, q_dim, and intermediate divisible by 128");
+    if (weight_format_ == weights::DenseFormat::int4 &&
+        ((cfg_.hidden_size % 128) != 0 || (cfg_.q_dim() % 128) != 0 ||
+         (cfg_.intermediate_size % 128) != 0)) {
+        weight_format_ = weights::DenseFormat::int8;
     }
     const weights::DenseFormat codebook_fmt =
         (weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
@@ -947,6 +1140,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         }
     }
 
+    const bool use_int4_g32_heavy =
+        weight_format_ != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        (inter % 128) == 0;
+    const weights::DenseFormat heavy_fmt =
+        use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format_;
+    const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
+
     for (int l = 0; l < cfg_.num_layers; ++l) {
         LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
         const std::string pfx = "layers." + std::to_string(l) + ".";
@@ -982,23 +1182,23 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format_, &facts_, &paths_);
         ly.kv_proj.w = slice_dense_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
 
-        ly.o_proj = make_linear_desc(hidden, q_dim, weight_format_, &facts_, &paths_);
+        ly.o_proj = make_linear_desc(hidden, q_dim, heavy_fmt, &facts_, &paths_, heavy_grp);
         ly.o_proj.w = load_dense_matrix(require_tensor(bundle, pfx + "self_attn.o_proj.weight"),
-                                        hidden, q_dim, weight_format_, heap_, stage, uploader,
-                                        stream);
+                                        hidden, q_dim, heavy_fmt, heap_, stage, uploader, stream,
+                                        heavy_grp);
 
         const std::array<safetensors::Entry, 2> gu_entries = {
             require_tensor(bundle, pfx + "mlp.gate_proj.weight"),
             require_tensor(bundle, pfx + "mlp.up_proj.weight"),
         };
         const std::array<int, 2> gu_rows = {inter, inter};
-        ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, weight_format_, &facts_, &paths_);
-        ly.mlp.fc1.w = load_stacked_dense(gu_entries, gu_rows, hidden, weight_format_, heap_, stage,
-                                          uploader, stream);
-        ly.mlp.fc2 = make_linear_desc(hidden, inter, weight_format_, &facts_, &paths_);
+        ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, heavy_fmt, &facts_, &paths_, heavy_grp);
+        ly.mlp.fc1.w = load_stacked_dense(gu_entries, gu_rows, hidden, heavy_fmt, heap_, stage,
+                                          uploader, stream, heavy_grp);
+        ly.mlp.fc2 = make_linear_desc(hidden, inter, heavy_fmt, &facts_, &paths_, heavy_grp);
         ly.mlp.fc2.w = load_dense_matrix(require_tensor(bundle, pfx + "mlp.down_proj.weight"),
-                                         hidden, inter, weight_format_, heap_, stage, uploader,
-                                         stream);
+                                         hidden, inter, heavy_fmt, heap_, stage, uploader, stream,
+                                         heavy_grp);
         ly.mlp.act = nn::Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
 
@@ -1089,7 +1289,10 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     p.count_dev = &params_dev_->draft_count;
     p.max_tokens = max_tokens_;
     p.host_count = -1;
-    if (stochastic && params_dev_ != nullptr) {
+    if (tree_mode_ && supports_tree_mode() && params_dev_ != nullptr) {
+        p.tree_spec_dev = &params_dev_->tree_spec;
+        p.host_count = max_tokens_;
+    } else if (stochastic && params_dev_ != nullptr) {
         p.sparse_ids_dev = params_dev_->sparse_ids;
         p.sparse_probs_dev = params_dev_->sparse_probs;
         p.sparse_stride_elems = k_max_top_k;
@@ -1262,6 +1465,21 @@ void DFlash2::init_shortlist(Stream stream) {
     }
     CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), map_elems * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
+    if (shared_.unembed.format == weights::DenseFormat::q6_k && shared_.unembed.cols == 2048 &&
+        num_tiers_ > 1 && max_tokens_ >= 2 && max_tokens_ <= 8) {
+        const int target_vocab = tiers_[static_cast<std::size_t>(std::min(1, num_tiers_ - 2))].hot_offset;
+        const std::size_t q4_bytes = q4_lm_head_bytes(target_vocab, shared_.unembed.cols);
+        constexpr std::size_t k_q4_headroom_bytes = std::size_t{256} << 20;
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (q4_bytes > 0 && free_bytes >= q4_bytes + k_q4_headroom_bytes) {
+            compact_q4_buf_ = cuda::DeviceBuffer(q4_bytes);
+            kernels::repack_q6k_to_q4_tiles(shared_.unembed, target_vocab, compact_q4_buf_.data(),
+                                            stream);
+            compact_q4_vocab_ = target_vocab;
+        }
+    }
     cuda::sync_setup(stream);
 }
 
@@ -1359,7 +1577,7 @@ void DFlash2::sync_active_shortlist(Stream stream) {
     st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
 }
 
-void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
+void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
     const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
     DraftView dv{};
     dv.cfg = &cfg_;
@@ -1382,6 +1600,12 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx) const {
     dv.layers = layers_;
     dv.params = params_dev_;
     dv.embed_stage_dev = embed_stage_dev_;
+    if (compact_q4_buf_.data() != nullptr && st.hot_offset > 0 &&
+        st.hot_offset <= compact_q4_vocab_ && st.row_map_dev != nullptr) {
+        dv.compact_q4_dev = compact_q4_buf_.data();
+        dv.compact_q4_prefix_vocab = st.hot_offset;
+    }
+    dv.tree_mode = tree_mode;
     run_draft_graph(dv, c);
     if (!c.is_measuring()) {
         SEPPIA_CHECK(c.total_bytes() <= scratch_bytes_,
@@ -1429,14 +1653,27 @@ void DFlash2::ensure_graph(Stream stream) {
     for (int t = 0; t < num_tiers_; ++t) {
         draft_graphs_[static_cast<std::size_t>(t)].capture(stream, [this, stream, t]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_draft_pass(c, t);
+            run_draft_pass(c, t, false);
         });
         draft_graphs_[static_cast<std::size_t>(t)].instantiate(stream);
     }
+    if (supports_tree_mode()) ensure_tree_graph(stream);
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     cuda::sync_setup(stream);
     graph_ready_ = true;
+}
+
+void DFlash2::ensure_tree_graph(Stream stream) {
+    if (tree_graph_ready_ || !supports_tree_mode()) return;
+    for (int t = 0; t < num_tiers_; ++t) {
+        draft_tree_graphs_[static_cast<std::size_t>(t)].capture(stream, [this, stream, t]() {
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            run_draft_pass(c, t, true);
+        });
+        draft_tree_graphs_[static_cast<std::size_t>(t)].instantiate(stream);
+    }
+    tree_graph_ready_ = true;
 }
 
 void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos,
@@ -1463,8 +1700,27 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
     if (rows > ring_slots_) skip = rows - ring_slots_;
     const auto* base = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
 
+    auto replay_small_graphed = [&](int off_start, int count) {
+        for (int s = 0; s < count; s += cfg_.block_size) {
+            const int n = std::min(cfg_.block_size, count - s);
+            CUDA_CHECK(cudaMemcpyAsync(
+                commit_taps_stage_dev_,
+                base + static_cast<std::size_t>(off_start + s) * tap_stride,
+                static_cast<std::size_t>(n) * tap_stride * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream));
+            kernels::set_commit_pos(params_dev_, static_cast<int64_t>(start_pos + off_start + s),
+                                    stream);
+            commit_graphs_[static_cast<std::size_t>(n - 1)].launch(stream);
+        }
+    };
+
+    constexpr int k_small_graph_commit_max_rows = 64;
     for (int off = skip; off < rows; off += k_ctx_chunk_rows) {
         const int n = std::min(k_ctx_chunk_rows, rows - off);
+        if (use_cuda_graphs_ && graph_ready_ && n <= k_small_graph_commit_max_rows) {
+            replay_small_graphed(off, n);
+            continue;
+        }
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit_chunk(c, base + static_cast<std::size_t>(off) * tap_stride, n, nullptr,
                          static_cast<int64_t>(start_pos + off));
@@ -1485,15 +1741,27 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
         CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_, anchor_row, row_bytes, cudaMemcpyHostToDevice,
                                    stream));
     }
+    const bool use_tree = tree_mode_ && supports_tree_mode();
     sync_active_shortlist(stream);
+    const SuffixHint hint = suffix_hint_;
+    suffix_hint_ = {};
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), eff_temp, stream, sampling_top_k_,
-                        sampling_top_p_, seed);
-    if (use_cuda_graphs_ && graph_ready_) {
+                        sampling_top_p_, seed, use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
+                        tree_max_width_, hint);
+    if (use_tree) {
+        if (use_cuda_graphs_ && graph_ready_) {
+            ensure_tree_graph(stream);
+            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+        } else {
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            run_draft_pass(c, active_tier_, true);
+        }
+    } else if (use_cuda_graphs_ && graph_ready_) {
         draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(c, active_tier_);
+        run_draft_pass(c, active_tier_, false);
     }
 }
 
@@ -1578,7 +1846,10 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
 
     if (use_cuda_graphs_ && graph_ready_ && commit_rows <= cfg_.block_size &&
         commit_rows <= ring_slots_) {
+        const bool use_tree = tree_mode_ && supports_tree_mode();
         const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
+        const SuffixHint hint = suffix_hint_;
+        suffix_hint_ = {};
         const std::size_t tap_stride =
             static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size);
         CUDA_CHECK(cudaMemcpyAsync(commit_taps_stage_dev_, verified_taps_bf16_dev,
@@ -1590,7 +1861,9 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         cfg_.mask_token_id, cfg_.block_size,
                                         static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
-                                        sampling_top_k_, sampling_top_p_, seed);
+                                        sampling_top_k_, sampling_top_p_, seed,
+                                        use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
+                                        tree_max_width_, hint);
         } else {
             const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
             SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
@@ -1606,11 +1879,18 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             kernels::set_advance_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), eff_temp, stream,
-                                        sampling_top_k_, sampling_top_p_, seed);
+                                        sampling_top_k_, sampling_top_p_, seed,
+                                        use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
+                                        tree_max_width_, hint);
         }
         sync_active_shortlist(stream);
         commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
-        draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+        if (use_tree) {
+            ensure_tree_graph(stream);
+            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+        } else {
+            draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+        }
         length_ = next_pos;
         return make_proposal(eff_temp > 0.0f);
     }
@@ -1651,6 +1931,27 @@ draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stre
 void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {
     sampling_top_k_ = top_k;
     sampling_top_p_ = top_p;
+}
+
+void DFlash2::set_tree_mode(bool enabled, float tree_temp, float depth_decay,
+                            int max_width) noexcept {
+    tree_mode_ = enabled && supports_tree_mode();
+    tree_temp_ = tree_temp;
+    tree_depth_decay_ = depth_decay;
+    tree_max_width_ = max_width;
+}
+
+void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept {
+    suffix_hint_ = {};
+    if (match_len <= 0 || tokens.empty()) return;
+    const int n = std::min<int>(static_cast<int>(tokens.size()),
+                                seppia::kernels::k_max_tree_nodes - 1);
+    suffix_hint_.match_len = match_len;
+    suffix_hint_.count = n;
+    for (int i = 0; i < n; ++i) {
+        suffix_hint_.tokens[i] = draft::sanitize_token_id(tokens[static_cast<std::size_t>(i)],
+                                                          cfg_.mask_token_id);
+    }
 }
 
 void DFlash2::save_checkpoint(Stream stream) {

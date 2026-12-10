@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cuda/stream.h"
 #include "engine/host/options.h"
 #include "models/common/model.h"
 #include "seppia/draft.h"
@@ -34,15 +35,18 @@ class Session {
 
     Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
             int min_park_tokens) noexcept;
+    ~Session() noexcept;
 
     PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
     void note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void forget_state() noexcept;
     bool park_checkpoint();
+    void park_checkpoint_async();
 
     int used_ctx_tokens() const noexcept { return static_cast<int>(tokens_in_state_.size()); }
 
   private:
+    void wait_pending_park();
     void reset_all();
 
     models::ModelRuntime& runtime_;
@@ -53,7 +57,14 @@ class Session {
     std::vector<int32_t> tokens_in_state_;
     std::vector<int32_t> checkpoint_ids_;
     bool has_checkpoint_ = false;
+    bool checkpoint_parked_ = false;
     bool drafter_in_step_ = true;
+
+    cuda::OwnedStream park_stream_{};
+    cuda::Event park_ready_event_{};
+    cuda::Event park_draft_ready_event_{};
+    cuda::Event park_done_event_{};
+    bool park_pending_ = false;
 };
 
 }

@@ -298,8 +298,8 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
                             const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
                             const void* __restrict__ v_sink, const void* __restrict__ k_win,
                             const void* __restrict__ v_win, int q_heads, int kv_heads,
-                            int dense_tokens, int pos0, int kv_len, float scale_log2e,
-                            uint16_t* __restrict__ out) {
+                            int dense_tokens, int pos0, const int64_t* pos_dev, int kv_len,
+                            float scale_log2e, uint16_t* __restrict__ out) {
     using S = GqaDenseSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
 
@@ -349,16 +349,18 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
         __syncthreads();
     }
 
+    const int p0 = (pos_dev != nullptr) ? static_cast<int>(*pos_dev) : pos0;
+    const int kvl = (pos_dev != nullptr) ? (p0 + dense_tokens) : kv_len;
     const int row_hi = r0 + k_pf_br - 1 < rows ? (r0 + k_pf_br - 1) : (rows - 1);
-    const int kv_cta_end = min(pos0 + row_hi / gqa + 1, kv_len);
-    const int qpos_cta_min = pos0 + r0 / gqa;
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(kv_len) : 0;
+    const int kv_cta_end = min(p0 + row_hi / gqa + 1, kvl);
+    const int qpos_cta_min = p0 + r0 / gqa;
+    const int boundary = Tag::k_is_seal ? seal_boundary_dev(kvl) : 0;
 
     int qpos[2];
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row_idx = min(r0 + warp * 16 + gid + r * 8, rows - 1);
-        qpos[r] = pos0 + row_idx / gqa;
+        qpos[r] = p0 + row_idx / gqa;
     }
 
     // Keep Q in SMEM so O[32][4] (128 regs) fits within 255 regs/thread with 0 spills at D=256.
@@ -406,7 +408,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
         }
 
         float rmax[2] = {m[0], m[1]};
-        const bool need_mask = (j0 + k_pf_bc - 1 > qpos_cta_min) || (j0 + k_pf_bc > kv_len);
+        const bool need_mask = (j0 + k_pf_bc - 1 > qpos_cta_min) || (j0 + k_pf_bc > kvl);
         if (!need_mask) {
 #pragma unroll
             for (int nt = 0; nt < k_pf_bc / 8; ++nt) {
@@ -424,7 +426,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
                 for (int e = 0; e < 4; ++e) {
                     const int r = e >> 1;
                     const int k_tok = j0 + nt * 8 + t4 * 2 + (e & 1);
-                    const bool ok = (k_tok <= qpos[r]) && (k_tok < kv_len);
+                    const bool ok = (k_tok <= qpos[r]) && (k_tok < kvl);
                     const float x = ok ? (sc[nt][e] * scale_log2e) : -INFINITY;
                     sc[nt][e] = x;
                     rmax[r] = fmaxf(rmax[r], x);
@@ -544,9 +546,10 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                              const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
                              const void* __restrict__ v_sink, const void* __restrict__ k_win,
                              const void* __restrict__ v_win, int q_heads, int kv_heads,
-                             int qi_offset, int pos0, int kv_len,
-                             const int32_t* __restrict__ selected_blocks, int top_blocks,
-                             int compress_ratio, float scale_log2e, uint16_t* __restrict__ out,
+                             int qi_offset, int pos0, const int64_t* pos_dev, int total_tokens,
+                             int kv_len, const int32_t* __restrict__ selected_blocks,
+                             int top_blocks, int compress_ratio, float scale_log2e,
+                             uint16_t* __restrict__ out,
                              const uint16_t* __restrict__ k_unpacked,
                              const uint16_t* __restrict__ v_unpacked,
                              const int32_t* __restrict__ remapped_blocks,
@@ -596,9 +599,11 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     }
     __syncthreads();
 
-    const int ctx_len = pos0 + qi + 1;
-    const int kv_end = ctx_len < kv_len ? ctx_len : kv_len;
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(kv_len) : 0;
+    const int p0 = (pos_dev != nullptr) ? static_cast<int>(*pos_dev) : pos0;
+    const int kvl = (pos_dev != nullptr) ? (p0 + total_tokens) : kv_len;
+    const int ctx_len = p0 + qi + 1;
+    const int kv_end = ctx_len < kvl ? ctx_len : kvl;
+    const int boundary = Tag::k_is_seal ? seal_boundary_dev(kvl) : 0;
     const int n_pool_blocks = kv_end / compress_ratio;
     const int tail_start = n_pool_blocks * compress_ratio;
     const int tail_len = kv_end - tail_start;
@@ -848,7 +853,9 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     const int gqa = args.shape.gqa();
     const bool has_sparse = (args.selected_blocks != nullptr && args.top_blocks > 0);
     const int dense_tokens =
-        has_sparse ? std::clamp(args.budget_tokens - args.pos0, 0, args.tokens) : args.tokens;
+        args.pos_dev != nullptr
+            ? (has_sparse ? 0 : args.tokens)
+            : (has_sparse ? std::clamp(args.budget_tokens - args.pos0, 0, args.tokens) : args.tokens);
     const int sparse_tokens = args.tokens - dense_tokens;
 
     if (dense_tokens > 0) {
@@ -864,7 +871,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, dense_tokens,
-            args.pos0, kv_len, scale_log2e, static_cast<uint16_t*>(args.out));
+            args.pos0, args.pos_dev, kv_len, scale_log2e, static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -880,8 +887,9 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, dense_tokens,
-            args.pos0, kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            scale_log2e, static_cast<uint16_t*>(args.out), nullptr, nullptr, nullptr, 0);
+            args.pos0, args.pos_dev, args.tokens, kv_len, args.selected_blocks, args.top_blocks,
+            args.compress_ratio, scale_log2e, static_cast<uint16_t*>(args.out), nullptr, nullptr,
+            nullptr, 0);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -1224,8 +1232,9 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
                 static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
                 gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
                 args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, qb0,
-                args.pos0, kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio,
-                scale_log2e, static_cast<uint16_t*>(args.out), d_k_bf16, d_v_bf16, d_remap, g);
+                args.pos0, nullptr, args.tokens, kv_len, args.selected_blocks, args.top_blocks,
+                args.compress_ratio, scale_log2e, static_cast<uint16_t*>(args.out), d_k_bf16,
+                d_v_bf16, d_remap, g);
             CUDA_CHECK(cudaGetLastError());
         }
     }

@@ -12,6 +12,7 @@
 namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_small_gemm_max_m = 256;
 inline constexpr int k_max_mix_blocks = 5;
 inline constexpr int k_max_mix_queries = 4;
 inline constexpr int k_max_gates = 3;
@@ -56,6 +57,17 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+bool supports_small_gemm_q8(const weights::Dense& w, int m) noexcept;
+
+std::size_t small_gemm_q8_scratch_bytes(int m, int cols) noexcept;
+
+void prepare_small_gemm_q8(const void* x_bf16, int m, int cols, bool needs_sum, void* ws,
+                           std::size_t ws_bytes, Stream stream);
+
+void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
+                     void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
+                     const gpu::Paths& paths, Stream stream);
 
 struct Q8Scratch {
     int32_t* qs = nullptr;
@@ -150,6 +162,33 @@ void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, 
 
 void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void* dst_ds,
                 Stream stream);
+
+constexpr bool s8tc_supports_format(weights::DenseFormat fmt) noexcept {
+    return fmt == weights::DenseFormat::q8_0 || fmt == weights::DenseFormat::q5_k ||
+           fmt == weights::DenseFormat::q6_k;
+}
+
+constexpr std::size_t s8tc_tile_bytes(weights::DenseFormat fmt) noexcept {
+    switch (fmt) {
+        case weights::DenseFormat::q8_0: return 544;
+        case weights::DenseFormat::q5_k: return 384;
+        case weights::DenseFormat::q6_k: return 448;
+        default: return 0;
+    }
+}
+
+constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int cols) noexcept {
+    const std::size_t tb = s8tc_tile_bytes(fmt);
+    if (tb == 0 || rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
+    if ((fmt == weights::DenseFormat::q5_k || fmt == weights::DenseFormat::q6_k) &&
+        (cols % 256) != 0) {
+        return 0;
+    }
+    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) * tb;
+}
+
+void repack_to_s8tc(const void* src_raw, weights::DenseFormat fmt, int rows, int cols,
+                    void* dst_tiles, Stream stream);
 
 bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept;
 
@@ -330,5 +369,13 @@ void scale_i32_to_bf16(const int32_t* src_i32, int src_ld, void* dst_bf16, int d
 void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream);
 
 void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream);
+
+bool supports_s8tc_q6k_topk(const weights::Dense& w, int m, int top_k) noexcept;
+
+std::size_t s8tc_q6k_topk_scratch_bytes(int m, int cols, int valid_vocab, int top_k) noexcept;
+
+void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid_vocab, int top_k,
+                   int32_t* ids_out, float* vals_out, void* scratch, std::size_t scratch_bytes,
+                   const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 }  // namespace seppia::kernels::dense

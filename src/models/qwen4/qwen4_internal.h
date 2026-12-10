@@ -8,6 +8,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
@@ -150,6 +151,9 @@ struct Weights {
     weights::Dense lm_head{};
     std::vector<LayerWeights> layers;
 
+    cuda::PinnedHost ple_uva_pinned;
+    const void* ple_uva_dev_ptr = nullptr;
+    kernels_q4::PleDeviceParams ple_dev_params{};
     PleHostTable ple_table;
     bool has_ple_table = false;
     bool has_mtp_tensors = false;
@@ -160,11 +164,32 @@ struct Weights {
     bool exl3_mtp_disabled = false;
 };
 
+enum class HeadMode : uint8_t {
+    full_logits = 0,
+    pruned_argmax = 1,
+    pruned_topk = 2,
+};
+
 struct GraphKey {
     int m = 1;
     bool snapshots = false;
     bool sparse_qsa = false;
+    HeadMode head_mode = HeadMode::full_logits;
+    int pruned_top_k = 0;
+    bool tree_mode = false;
     bool operator==(const GraphKey&) const noexcept = default;
+};
+
+struct WideGraphKey {
+    int n = 16;
+    bool sparse_qsa = false;
+    bool record_taps = false;
+    bool need_final_h = false;
+    bool operator==(const WideGraphKey&) const noexcept = default;
+};
+
+struct WideGraphPayload {
+    __nv_bfloat16* final_h = nullptr;
 };
 
 struct State {
@@ -202,14 +227,20 @@ struct State {
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
 
-    cuda::Arena snap_arena;
-    std::vector<float*> gdn_conv_snap;
-    std::vector<__half*> gdn_rec_snap;
-    float* ple_conv_snap = nullptr;
-    kernels_q4::RollbackRegion* dev_rollback_regions = nullptr;
-    std::size_t snap_scratch_bytes = 0;
-    int rollback_regions_count = 0;
-    int rollback_total_ctas = 0;
+    cuda::Arena spec_stash_arena;
+    std::vector<__nv_bfloat16*> gdn_qkv_stash;
+    std::vector<__nv_bfloat16*> gdn_conv_in_stash;
+    std::vector<__nv_bfloat16*> gdn_ba_stash;
+    __nv_bfloat16* ple_conv_in_stash = nullptr;
+    kernels::gdn::CommitLayerDesc* dev_gdn_commit_descs = nullptr;
+    kernels::gdn::CommitLayerDesc* dev_wide_commit_descs = nullptr;
+    float* wide_qsa_tail_ckpt = nullptr;
+    kernels::TreeSpec* dev_tree_spec = nullptr;
+    kernels::TreeCommit* dev_tree_commit = nullptr;
+    std::array<__nv_bfloat16*, kv::k_max_full_visits> qsa_k_idx_stash{};
+    uint16_t** dev_qsa_k_idx_ptrs = nullptr;
+    int32_t* dev_emitted = nullptr;
+    bool spec_deferred_ready = false;
 
     cuda::Arena checkpoint_arena;
     void* ckpt_gdn = nullptr;
@@ -224,10 +255,13 @@ struct State {
     cuda::Arena fixed_io_arena;
     int32_t* dev_tokens = nullptr;
     int64_t* dev_pos = nullptr;
+    int32_t* dev_ple_prev = nullptr;
     __nv_bfloat16* dev_embed_stage = nullptr;
     __nv_bfloat16* dev_hc_mid = nullptr;
     float* dev_logits = nullptr;
     int32_t* dev_argmax = nullptr;
+    int32_t* dev_topk_ids = nullptr;
+    float* dev_topk_vals = nullptr;
     kernels::head::AcceptResult* dev_accept = nullptr;
     void* head_scratch = nullptr;
     std::size_t head_scratch_bytes = 0;
@@ -258,6 +292,8 @@ struct State {
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;
     cuda::Event join_event;
+    cuda::Event prefill_draft_event;
+    bool prefill_draft_pending = false;
 
     cuda::OwnedStream ple_copy_stream;
     cuda::Event ple_ready_event;
@@ -298,12 +334,35 @@ struct State {
     cuda::PinnedHost io_pinned;
     int32_t* host_tokens_pinned = nullptr;
     int64_t* host_pos_pinned = nullptr;
+    int32_t* host_ple_prev_ring = nullptr;
+    int ple_prev_ring_slot = 0;
     int32_t* host_out_token_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
+    int32_t* host_emitted_pinned = nullptr;
+    int32_t* host_commit_count_pinned = nullptr;
     int32_t* host_wide_tokens_pinned[2] = {nullptr, nullptr};
+    kernels::gdn::CommitLayerDesc* host_wide_commit_descs_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
+
+    struct PrunedUnembedState {
+        cuda::DeviceBuffer index_buf;
+        cuda::DeviceBuffer ws_buf;
+        kernels::head::pruned::Index index{};
+        kernels::head::pruned::Workspace ws{};
+        weights::Dense weights{};
+        bool ready = false;
+
+        void reset() noexcept {
+            ready = false;
+            index = {};
+            ws = {};
+            weights = {};
+            index_buf = {};
+            ws_buf = {};
+        }
+    } pruned_unembed;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
@@ -372,6 +431,13 @@ class Qwen4Runtime final : public ModelRuntime {
     std::size_t checkpoint_bytes() const noexcept override { return state_->ckpt_bytes; }
     std::size_t full_rows_bytes(int tokens) const noexcept override;
     void save_device_checkpoint() override;
+    void save_drafter_checkpoint(draft::Drafter& drafter) override;
+    void sync_draft_checkpoint() override { sync_pending_draft_prompt(); }
+    Stream draft_stream() const noexcept override {
+        return (state_->prefill_draft_pending && state_->aux_stream) ? state_->aux_stream.get()
+                                                                     : stream_.get();
+    }
+    bool supports_async_park() const noexcept override { return !kv::is_sealed(state_->kv_fmt); }
     void restore_device_checkpoint() override;
     std::vector<int32_t> checkpoint_metadata() const override;
     bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,
@@ -390,12 +456,15 @@ class Qwen4Runtime final : public ModelRuntime {
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
     struct QuantAct {
-        const void* data = nullptr;
+        void* data = nullptr;
         const float* scales = nullptr;
+        std::size_t ws_bytes = 0;
         int rows = 0;
         int m_pad = 0;
         int cols = 0;
         bool is_fp8 = false;
+        bool is_q8_small = false;
+        bool has_sum = false;
         bool active = false;
         bool valid() const noexcept { return active; }
     };
@@ -423,12 +492,14 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
+    void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
     void stage_ple_from_history(std::span<const int32_t> tokens);
+    void upload_ple_prev_from_history();
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);
@@ -439,16 +510,28 @@ class Qwen4Runtime final : public ModelRuntime {
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
                                          bool& x_q8_ready) const;
+    struct DeferredStash {
+        __nv_bfloat16* const* gdn_qkv = nullptr;
+        __nv_bfloat16* const* gdn_conv_in = nullptr;
+        __nv_bfloat16* const* gdn_ba = nullptr;
+        int gdn_ba_split_stride = 0;
+        __nv_bfloat16* ple_conv_in = nullptr;
+        __nv_bfloat16* const* qsa_k_idx = nullptr;
+        const kernels::TreeSpec* tree_spec = nullptr;
+    };
+
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
-                       int tokens, bool record_snapshots) const;
+                       int tokens, const DeferredStash* deferred,
+                       const int32_t* ple_tokens_dev = nullptr) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
-                                            bool is_prefill, bool record_snapshots) const;
+                                            bool is_prefill, const DeferredStash* deferred) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const LayerWeights& lw, int full_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa) const;
+                                            bool sparse_qsa,
+                                            const DeferredStash* deferred = nullptr) const;
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -458,35 +541,52 @@ class Qwen4Runtime final : public ModelRuntime {
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
                    const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
-                   bool sparse_qsa, bool record_snapshots, uint16_t* taps_out) const;
+                   bool sparse_qsa, const DeferredStash* deferred, uint16_t* taps_out,
+                   const int32_t* ple_tokens_dev = nullptr) const;
+
+    struct WideDeferredStash {
+        std::vector<__nv_bfloat16*> gdn_qkv;
+        std::vector<__nv_bfloat16*> gdn_conv_in;
+        std::vector<__nv_bfloat16*> gdn_ba;
+        __nv_bfloat16* ple_conv_in = nullptr;
+        std::array<__nv_bfloat16*, kv::k_max_full_visits> qsa_k_idx{};
+        int total_tokens = 0;
+    };
 
     struct WidePassOut {
         nn::Tensor<__nv_bfloat16> final_h{};
         const uint16_t* taps_ptr = nullptr;
+        WideDeferredStash stash{};
     };
 
     struct WideVerifyOut {
         int accepted = 0;
         int32_t next_tok = 0;
         const uint16_t* taps_ptr = nullptr;
+        WideDeferredStash stash{};
     };
 
-    void emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
-                          bool sparse_qsa = true) const;
-    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
-    std::size_t wide_ckpt_bytes() const noexcept;
-    void copy_wide_checkpoint(bool save);
+    void emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, bool sparse_qsa = true,
+                          HeadMode head_mode = HeadMode::full_logits, int pruned_top_k = 0,
+                          const kernels::TreeSpec* tree_spec_dev = nullptr) const;
+    const float* run_decode_impl(int m, bool allow_graph, bool deferred_commit,
+                                 HeadMode head_mode = HeadMode::full_logits, int pruned_top_k = 0,
+                                 const kernels::TreeSpec* tree_spec_dev = nullptr);
     WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, int pinned_slot,
                                 bool record_taps, bool need_final_h);
     WideVerifyOut verify_wide_round(std::span<const int32_t> batch_tokens, int round_pos,
                                     bool need_dflash_taps, const nn::Sampler& sampler,
+                                    kernels::head::SamplerRng& rng,
                                     const kernels::head::Workspace& hws,
                                     const LogitModifier& modifier, TokenConstraint* constraint,
                                     draft::Drafter& drafter);
-    const uint16_t* replay_wide_accepted(std::span<const int32_t> tokens, int round_pos,
-                                         bool need_dflash_taps, const uint16_t* decode_taps_dev);
-    void rollback_recurrent_to(int accepted_idx);
+    void commit_decode_deferred(int linear_count, const kernels::TreeCommit* commit_dev = nullptr,
+                                Stream commit_stream = nullptr);
+    void commit_decode_tree(int keep_tokens, int round_pos, bool need_dflash_taps,
+                            Stream commit_stream = nullptr, bool taps_already_compacted = false);
+    void commit_wide_deferred(const WideDeferredStash& ws, int keep_tokens, int round_pos);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
+    void sync_pending_draft_prompt() noexcept;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -496,10 +596,12 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<State> state_;
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
+    const kernels::TreeSpec* bound_tree_spec_dev_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
-    model::GraphCache<GraphKey, std::monostate, 32> graphs_;
+    model::GraphCache<GraphKey, std::monostate, 64> graphs_;
+    model::GraphCache<WideGraphKey, WideGraphPayload, 32> wide_graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

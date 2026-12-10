@@ -63,6 +63,7 @@ struct Proposal {
     const float* sparse_probs_dev = nullptr;
     int sparse_stride_elems = 0;
     int sparse_k_elems = 0;
+    const void* tree_spec_dev = nullptr;
 };
 
 struct SharedWeights {
@@ -86,6 +87,11 @@ class Drafter {
     virtual Proposal proposal_buffers() const noexcept = 0;
 
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
+    virtual bool supports_tree_mode() const noexcept { return false; }
+    virtual void set_tree_mode(bool /*enabled*/, float /*tree_temp*/, float /*depth_decay*/,
+                               int /*max_width*/) noexcept {}
+    virtual void set_suffix_hint(int /*match_len*/,
+                                 std::span<const int32_t> /*tokens*/) noexcept {}
     virtual void reset(Stream stream) = 0;
 
     virtual void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,

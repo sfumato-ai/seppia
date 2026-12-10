@@ -682,6 +682,54 @@ void test_int4_quant_and_gemv(GpuContext& ctx) {
         }
         OracleCheck chk{sh.label, 1.5e-2, 1.5e-2, 1.0};
         SEPPIA_TEST_CHECK(chk(bf16_download(out_dev), ref));
+
+        DeviceArray<uint32_t> q32_dev(static_cast<std::size_t>(sh.rows) * (sh.cols / 8));
+        DeviceArray<uint16_t> s32_dev(static_cast<std::size_t>(sh.rows) * (sh.cols / 32));
+        dflash2::kernels::quantize_int4_g32(reinterpret_cast<const __nv_bfloat16*>(w_dev.get()),
+                                            sh.rows, sh.cols, q32_dev.get(), s32_dev.get(),
+                                            ctx.stream.get());
+        weights::Dense w_i4_32{q32_dev.get(), s32_dev.get(), nullptr, nullptr, sh.rows, sh.cols, 32,
+                               weights::DenseFormat::int4};
+        DeviceArray<uint16_t> out32_dev(to_bf16(init_f));
+        dflash2::kernels::int4_gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(x_dev.get()),
+                                         sh.m, w_i4_32,
+                                         reinterpret_cast<__nv_bfloat16*>(out32_dev.get()), sh.add,
+                                         ctx.stream.get());
+        ctx.sync();
+        const auto q32_h = q32_dev.download();
+        const auto s32_h = s32_dev.download();
+        const int ng32 = sh.cols / 32;
+        std::vector<double> w32_exact(static_cast<std::size_t>(sh.rows) * sh.cols, 0.0);
+        for (int r = 0; r < sh.rows; ++r) {
+            for (int c = 0; c < sh.cols; ++c) {
+                const int sg = c >> 7;
+                const int rem = c & 127;
+                const int s = rem >> 5;
+                const int t = (rem & 31) >> 3;
+                const int nib = rem & 7;
+                const uint32_t qw = q32_h[static_cast<std::size_t>(r) * (sh.cols / 8) +
+                                          static_cast<std::size_t>(sg) * 16u +
+                                          static_cast<std::size_t>(t) * 4u +
+                                          static_cast<std::size_t>(s)];
+                const int qi = static_cast<int>((qw >> (4 * nib)) & 0x0Fu) - 8;
+                const float sc = seppia::kernels::quant_f16_to_f32(
+                    s32_h[static_cast<std::size_t>(r) * ng32 + (c >> 5)]);
+                w32_exact[static_cast<std::size_t>(r) * sh.cols + c] = static_cast<double>(qi) * sc;
+            }
+        }
+        std::vector<double> ref32(static_cast<std::size_t>(sh.m) * sh.rows, 0.0);
+        for (int mi = 0; mi < sh.m; ++mi) {
+            for (int r = 0; r < sh.rows; ++r) {
+                double acc = sh.add ? static_cast<double>(init_f[static_cast<std::size_t>(mi) * sh.rows + r]) : 0.0;
+                for (int c = 0; c < sh.cols; ++c) {
+                    acc += static_cast<double>(x_f[static_cast<std::size_t>(mi) * sh.cols + c]) *
+                           w32_exact[static_cast<std::size_t>(r) * sh.cols + c];
+                }
+                ref32[static_cast<std::size_t>(mi) * sh.rows + r] = acc;
+            }
+        }
+        OracleCheck chk32{sh.label, 1.5e-2, 1.5e-2, 1.0};
+        SEPPIA_TEST_CHECK(chk32(bf16_download(out32_dev), ref32));
     }
 }
 

@@ -148,6 +148,12 @@ class ModelRuntime {
     virtual std::size_t checkpoint_bytes() const noexcept = 0;
     virtual std::size_t full_rows_bytes(int tokens) const noexcept = 0;
     virtual void save_device_checkpoint() = 0;
+    virtual void save_drafter_checkpoint(draft::Drafter& drafter) {
+        drafter.save_checkpoint(stream());
+    }
+    virtual void sync_draft_checkpoint() {}
+    virtual Stream draft_stream() const noexcept { return stream(); }
+    virtual bool supports_async_park() const noexcept { return false; }
     virtual void restore_device_checkpoint() = 0;
     virtual std::vector<int32_t> checkpoint_metadata() const { return {}; }
     virtual bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,

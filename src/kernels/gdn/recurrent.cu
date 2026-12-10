@@ -404,6 +404,289 @@ recurrent_step_norm_gated_128_q8_kernel(
     }
 }
 
+template <bool k_tiled_heads, bool k_is_tree, bool k_emit_q8>
+__global__ void __launch_bounds__(k_threads, 6)
+recurrent_step_deferred_norm_gated_128_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v, int q_stride, int k_stride, int v_stride,
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+    const float* __restrict__ a_log, const float* __restrict__ dt_bias, bool a_is_neg_exp,
+    int gate_stride, const float* __restrict__ state_in, const __nv_bfloat16* __restrict__ z,
+    int z_stride, const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out,
+    int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters,
+    int k_heads, int v_heads, int v_per_k, int tokens, float eps,
+    const TreeSpec* __restrict__ tree_spec) {
+    using V = VecTraits<128>;
+    using Vec = typename V::Vec;
+    constexpr int k_head_dim = 128;
+    constexpr int k_elems = V::k_elems;
+    constexpr int k_chunk = 4;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
+
+    __shared__ int s_is_last;
+    __shared__ float4 s_q[k_chunk][32];
+    __shared__ float4 s_k[k_chunk][32];
+    __shared__ float s_decay[k_chunk];
+    __shared__ float s_beta[k_chunk];
+    // Per-lane 3-slot DFS stack (12 KiB) + 4-step chunked preload (4 KiB) = 16.04 KiB -> 6 blocks/SM.
+    __shared__ float4 sm_stack[k_is_tree ? k_max_tree_stack : 1][k_is_tree ? k_warps : 1]
+                              [k_is_tree ? 2 : 1][k_is_tree ? 32 : 1];
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int j0 = static_cast<int>(blockIdx.y) * k_cta_rows + wid * k_rows_per_warp;
+    const int i0 = lane * k_elems;
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+    const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                             static_cast<std::size_t>(j0) * k_head_dim +
+                             static_cast<std::size_t>(i0);
+    const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
+
+    Vec s0 = state_in ? V::template load_state<float>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<float>(state_in + off1) : V::zero();
+
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float dt_b = dt_bias[h];
+    uint64_t load_slots_u64 = 0ULL;
+    uint64_t save_slots_u64 = 0ULL;
+    if constexpr (k_is_tree) {
+        static_assert(alignof(TreeSpec) >= 4);
+        static_assert((offsetof(TreeSpec, load_slot) % 4) == 0);
+        static_assert((offsetof(TreeSpec, save_slot) % 4) == 0);
+        const auto* ld32 = reinterpret_cast<const uint32_t*>(tree_spec->load_slot);
+        const auto* sv32 = reinterpret_cast<const uint32_t*>(tree_spec->save_slot);
+        load_slots_u64 = static_cast<uint64_t>(__ldg(ld32)) |
+                         (static_cast<uint64_t>(__ldg(ld32 + 1)) << 32);
+        save_slots_u64 = static_cast<uint64_t>(__ldg(sv32)) |
+                         (static_cast<uint64_t>(__ldg(sv32 + 1)) << 32);
+    }
+
+    for (int base = 0; base < tokens; base += k_chunk) {
+        const int chunk = min(k_chunk, tokens - base);
+        if (wid < chunk) {
+            const int t_p = base + wid;
+            Vec qv_p = V::load_bf16(q + static_cast<std::size_t>(t_p) * q_stride +
+                                    static_cast<std::size_t>(hk) * k_head_dim + i0);
+            Vec kv_p = V::load_bf16(k + static_cast<std::size_t>(t_p) * k_stride +
+                                    static_cast<std::size_t>(hk) * k_head_dim + i0);
+            const float qinv_p = rsqrtf(warp_reduce_sum(V::dot(qv_p, qv_p)) + eps) * inv_sqrt_d;
+            const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+            s_q[wid][lane] = V::scale(qv_p, qinv_p);
+            s_k[wid][lane] = V::scale(kv_p, kinv_p);
+            if (lane == 0) {
+                const std::size_t gh = static_cast<std::size_t>(t_p) * gate_stride + h;
+                const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+                s_decay[wid] = expf(g_val);
+                s_beta[wid] = sigmoid_f32(__bfloat162float(b[gh]));
+            }
+        }
+        __syncthreads();
+
+        for (int c = 0; c < chunk; ++c) {
+            const int t = base + c;
+            if constexpr (k_is_tree) {
+                if (t > 0) {
+                    const int ld =
+                        static_cast<int>(static_cast<int8_t>((load_slots_u64 >> (t * 8)) & 0xFFu));
+                    if (ld >= 0) {
+                        s0 = sm_stack[ld][wid][0][lane];
+                        s1 = sm_stack[ld][wid][1][lane];
+                    }
+                }
+            }
+
+            const Vec qv = s_q[c][lane];
+            const Vec kv = s_k[c][lane];
+            const float decay = s_decay[c];
+            const float beta_t = s_beta[c];
+
+            s0 = V::scale(s0, decay);
+            s1 = V::scale(s1, decay);
+            const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+            const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+            const std::size_t v_base =
+                static_cast<std::size_t>(t) * v_stride + static_cast<std::size_t>(h) * k_head_dim + j0;
+            const float2 vf =
+                __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v + v_base));
+            const float delta0 = (vf.x - kv_mem0) * beta_t;
+            const float delta1 = (vf.y - kv_mem1) * beta_t;
+            s0 = V::fma(kv, delta0, s0);
+            s1 = V::fma(kv, delta1, s1);
+
+            const float o0 = warp_reduce_sum(V::dot(s0, qv));
+            const float o1 = warp_reduce_sum(V::dot(s1, qv));
+            const int row = t * v_heads + h;
+            const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+            if (lane == 0) {
+                detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
+            }
+
+            if constexpr (k_is_tree) {
+                const int sv =
+                    static_cast<int>(static_cast<int8_t>((save_slots_u64 >> (t * 8)) & 0xFFu));
+                if (sv >= 0) {
+                    sm_stack[sv][wid][0][lane] = s0;
+                    sm_stack[sv][wid][1][lane] = s1;
+                }
+            }
+        }
+        if (base + k_chunk < tokens) __syncthreads();
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const int prev = atomicAdd(head_counters + h, 1);
+        s_is_last = (prev == static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        if (threadIdx.x == 0) head_counters[h] = 0;
+        for (int t = wid; t < tokens; t += k_warps) {
+            const int row = t * v_heads + h;
+            const std::size_t row_base = static_cast<std::size_t>(row) * k_head_dim;
+            const std::size_t z_off = static_cast<std::size_t>(t) * z_stride +
+                                      static_cast<std::size_t>(h) * k_head_dim;
+            detail::rms_norm_gated_128_warp<__nv_bfloat16, float, k_emit_q8, true>(
+                out + row_base, z + z_off, norm_w, row, eps, out + row_base, q8_qs, q8_ds, lane);
+        }
+    }
+}
+
+template <int k_head_dim, bool k_tiled_heads>
+__global__ void __launch_bounds__(k_threads, 6)
+commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads, int v_heads,
+                             int v_per_k, float eps, const TreeCommit* __restrict__ commit_dev,
+                             int linear_count) {
+    using V = VecTraits<k_head_dim>;
+    using Vec = typename V::Vec;
+    constexpr int k_elems = V::k_elems;
+
+    const int n = commit_dev ? commit_dev->count : linear_count;
+    if (n <= 0) return;
+
+    const CommitLayerDesc desc = layers[blockIdx.z];
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int j_base = static_cast<int>(blockIdx.y) * k_cta_rows;
+    const int i0 = lane * k_elems;
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+
+    const float neg_a = desc.a_is_neg_exp ? desc.a_log[h] : -expf(desc.a_log[h]);
+    const float dt_b = desc.dt_bias[h];
+    const int key_dim = k_heads * k_head_dim;
+    const int qkv_stride = desc.qkv_stride;
+    const int ba_stride = desc.ba_stride;
+    const __nv_bfloat16* const k_base = desc.qkv_conv + key_dim;
+    const __nv_bfloat16* const v_base_ptr = desc.qkv_conv + 2 * key_dim;
+
+    __shared__ float4 s_k_c[k_head_dim == 128 ? k_max_tree_nodes : 1][k_head_dim == 128 ? 32 : 1];
+    __shared__ float s_v_c[k_head_dim == 128 ? k_max_tree_nodes : 1]
+                          [k_head_dim == 128 ? k_cta_rows : 1];
+    __shared__ float s_decay_c[k_head_dim == 128 ? k_max_tree_nodes : 1];
+    __shared__ float s_beta_c[k_head_dim == 128 ? k_max_tree_nodes : 1];
+
+    if constexpr (k_head_dim == 128) {
+        const int hw = tid >> 4;
+        const int hl = tid & 15;
+        const int j = j_base + hw;
+        const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                                 static_cast<std::size_t>(j) * k_head_dim +
+                                 static_cast<std::size_t>(hl * 4);
+        const std::size_t off1 = off0 + 64u;
+        Vec s0 = V::template load_state<float>(desc.rec_state + off0);
+        Vec s1 = V::template load_state<float>(desc.rec_state + off1);
+
+        for (int base = 0; base < n; base += k_max_tree_nodes) {
+            const int chunk = min(k_max_tree_nodes, n - base);
+            for (int c = wid; c < chunk; c += k_warps) {
+                const int step = base + c;
+                const int t = commit_dev ? static_cast<int>(commit_dev->path[step]) : step;
+                Vec kv_p = V::load_bf16(k_base + static_cast<std::size_t>(t) * qkv_stride +
+                                        static_cast<std::size_t>(hk) * k_head_dim + i0);
+                const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+                s_k_c[c][lane] = V::scale(kv_p, kinv_p);
+                if (lane < k_cta_rows) {
+                    s_v_c[c][lane] = __bfloat162float(
+                        __ldg(v_base_ptr + static_cast<std::size_t>(t) * qkv_stride +
+                              static_cast<std::size_t>(h) * k_head_dim + j_base + lane));
+                }
+                if (lane == 0) {
+                    const std::size_t gh = static_cast<std::size_t>(t) * ba_stride + h;
+                    const float g_val =
+                        neg_a * detail::softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
+                    s_decay_c[c] = expf(g_val);
+                    s_beta_c[c] = sigmoid_f32(__bfloat162float(desc.b[gh]));
+                }
+            }
+            __syncthreads();
+            for (int c = 0; c < chunk; ++c) {
+                const Vec kv0 = s_k_c[c][hl];
+                const Vec kv1 = s_k_c[c][hl + 16];
+                const float decay = s_decay_c[c];
+                const float beta_t = s_beta_c[c];
+                s0 = V::scale(s0, decay);
+                s1 = V::scale(s1, decay);
+                float kv_mem = V::dot(s0, kv0) + V::dot(s1, kv1);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 8);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 4);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 2);
+                kv_mem += __shfl_xor_sync(0xFFFFFFFFu, kv_mem, 1);
+                const float delta = (s_v_c[c][hw] - kv_mem) * beta_t;
+                s0 = V::fma(kv0, delta, s0);
+                s1 = V::fma(kv1, delta, s1);
+            }
+            if (base + k_max_tree_nodes < n) __syncthreads();
+        }
+        V::template store_state<float>(desc.rec_state + off0, s0);
+        V::template store_state<float>(desc.rec_state + off1, s1);
+    } else {
+        const int j0 = j_base + wid * k_rows_per_warp;
+        const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                                 static_cast<std::size_t>(j0) * k_head_dim +
+                                 static_cast<std::size_t>(i0);
+        const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
+        Vec s0 = V::template load_state<float>(desc.rec_state + off0);
+        Vec s1 = V::template load_state<float>(desc.rec_state + off1);
+        for (int step = 0; step < n; ++step) {
+            const int t = commit_dev ? static_cast<int>(commit_dev->path[step]) : step;
+            Vec kv = V::load_bf16(k_base + static_cast<std::size_t>(t) * qkv_stride +
+                                 static_cast<std::size_t>(hk) * k_head_dim + i0);
+            const float kinv = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
+            kv = V::scale(kv, kinv);
+            const std::size_t gh = static_cast<std::size_t>(t) * ba_stride + h;
+            const float g_val = neg_a * detail::softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
+            const float decay = expf(g_val);
+            const float beta_t = sigmoid_f32(__bfloat162float(desc.b[gh]));
+
+            s0 = V::scale(s0, decay);
+            s1 = V::scale(s1, decay);
+            const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+            const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+            const std::size_t v_off = static_cast<std::size_t>(t) * qkv_stride +
+                                      static_cast<std::size_t>(h) * k_head_dim + j0;
+            const float2 vf =
+                __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(v_base_ptr + v_off));
+            const float delta0 = (vf.x - kv_mem0) * beta_t;
+            const float delta1 = (vf.y - kv_mem1) * beta_t;
+            s0 = V::fma(kv, delta0, s0);
+            s1 = V::fma(kv, delta1, s1);
+        }
+        V::template store_state<float>(desc.rec_state + off0, s0);
+        V::template store_state<float>(desc.rec_state + off1, s1);
+    }
+}
+
 template <int k_head_dim, class StateT, class OutT, class SnapT, bool k_tiled_heads,
           bool k_fused_gates>
 void dispatch_recurrent_kernel(dim3 grid, const Shape& shape, const __nv_bfloat16* q,
@@ -685,6 +968,126 @@ bool recurrent_step_fused_norm_gated_q8(
     return rms_norm_gated_sigmoid_strided_q8(out, z, eff_z_stride, norm_w, tokens, shape.v_heads,
                                              shape.head_dim, shape.rms_eps, out, q8_qs, q8_ds,
                                              stream);
+}
+
+bool recurrent_step_deferred_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, const float* state_in,
+    const __nv_bfloat16* z, int z_stride, const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs,
+    float* q8_ds, int32_t* head_counters, int tokens, const TreeSpec* tree_spec,
+    cudaStream_t stream, int ba_stride) {
+    detail::validate_delta_shape(shape, q, k, v, q_stride, k_stride, v_stride, out, tokens);
+    if (tokens == 0) return false;
+    SEPPIA_CHECK(a && b && a_log && dt_bias && z && norm_w,
+                 "gdn::recurrent_step_deferred_norm_gated_q8: null pointer");
+    const int eff_z_stride = z_stride > 0 ? z_stride : shape.value_dim();
+    SEPPIA_CHECK(eff_z_stride >= shape.value_dim(),
+                 "gdn::recurrent_step_deferred_norm_gated_q8: z_stride smaller than value_dim");
+    const bool aligned_z = ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+                           ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
+                           ((eff_z_stride & 3) == 0) &&
+                           ((reinterpret_cast<std::uintptr_t>(norm_w) & 15u) == 0u);
+    const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
+    if (shape.head_dim == 128 && aligned_z && head_counters != nullptr) {
+        const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
+        const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                        static_cast<unsigned>(shape.head_dim / k_cta_rows));
+        const bool tiled = (shape.head_map == HeadMap::tiled);
+        const bool is_tree = (tree_spec != nullptr);
+        auto launch = [&](auto tiled_c, auto tree_c, auto q8_c) {
+            constexpr bool k_t = decltype(tiled_c)::value;
+            constexpr bool k_tr = decltype(tree_c)::value;
+            constexpr bool k_q8 = decltype(q8_c)::value;
+            auto fn = recurrent_step_deferred_norm_gated_128_kernel<k_t, k_tr, k_q8>;
+            if constexpr (k_tr) {
+                static const cudaError_t carve =
+                    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                CUDA_CHECK(carve);
+            }
+            fn<<<grid, k_threads, 0, stream>>>(
+                q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
+                gate_stride, state_in, z, eff_z_stride, norm_w, out, q8_qs,
+                reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
+                shape.v_per_k(), tokens, shape.rms_eps, tree_spec);
+        };
+        if (tiled) {
+            if (is_tree) {
+                if (emit_q8) launch(std::true_type{}, std::true_type{}, std::true_type{});
+                else launch(std::true_type{}, std::true_type{}, std::false_type{});
+            } else {
+                if (emit_q8) launch(std::true_type{}, std::false_type{}, std::true_type{});
+                else launch(std::true_type{}, std::false_type{}, std::false_type{});
+            }
+        } else {
+            if (is_tree) {
+                if (emit_q8) launch(std::false_type{}, std::true_type{}, std::true_type{});
+                else launch(std::false_type{}, std::true_type{}, std::false_type{});
+            } else {
+                if (emit_q8) launch(std::false_type{}, std::false_type{}, std::true_type{});
+                else launch(std::false_type{}, std::false_type{}, std::false_type{});
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return emit_q8;
+    }
+
+    SEPPIA_CHECK(tree_spec == nullptr,
+                 "gdn::recurrent_step_deferred_norm_gated_q8: tree mode requires head_dim=128");
+    recurrent_step_fused_snap16(shape, q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias,
+                                a_is_neg_exp, state_in, static_cast<float*>(nullptr), out, tokens,
+                                stream, nullptr, 0, 0, ba_stride);
+    if (emit_q8) {
+        return rms_norm_gated_sigmoid_strided_q8(out, z, eff_z_stride, norm_w, tokens,
+                                                 shape.v_heads, shape.head_dim, shape.rms_eps, out,
+                                                 q8_qs, q8_ds, stream);
+    }
+    rms_norm_gated_sigmoid_strided(out, z, eff_z_stride, norm_w, tokens, shape.v_heads,
+                                   shape.head_dim, shape.rms_eps, out, stream);
+    return false;
+}
+
+void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream) {
+    SEPPIA_CHECK(num_layers >= 0 && shape.k_heads > 0 && shape.v_heads > 0 &&
+                     (shape.v_heads % shape.k_heads) == 0 &&
+                     (shape.head_dim == 128 || shape.head_dim == 64),
+                 "gdn::commit_rec_all_layers: invalid shape");
+    if (num_layers == 0 || (commit_dev == nullptr && linear_count <= 0)) return;
+    SEPPIA_CHECK(layers_dev != nullptr, "gdn::commit_rec_all_layers: null layers_dev");
+    const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                    static_cast<unsigned>(shape.head_dim / k_cta_rows),
+                    static_cast<unsigned>(num_layers));
+    const bool tiled = (shape.head_map == HeadMap::tiled);
+    if (shape.head_dim == 128) {
+        if (tiled) {
+            commit_rec_all_layers_kernel<128, true><<<grid, k_threads, 0, stream>>>(
+                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
+                commit_dev, linear_count);
+        } else {
+            commit_rec_all_layers_kernel<128, false><<<grid, k_threads, 0, stream>>>(
+                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
+                commit_dev, linear_count);
+        }
+    } else {
+        if (tiled) {
+            commit_rec_all_layers_kernel<64, true><<<grid, k_threads, 0, stream>>>(
+                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
+                commit_dev, linear_count);
+        } else {
+            commit_rec_all_layers_kernel<64, false><<<grid, k_threads, 0, stream>>>(
+                layers_dev, shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps,
+                commit_dev, linear_count);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
+                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream) {
+    commit_conv_all_layers(layers_dev, num_layers, shape.qkv_dim(), shape.conv_k, commit_dev,
+                           linear_count, stream);
+    commit_rec_all_layers(shape, layers_dev, num_layers, commit_dev, linear_count, stream);
 }
 
 }  // namespace seppia::kernels::gdn

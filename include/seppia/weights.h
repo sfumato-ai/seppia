@@ -113,6 +113,11 @@ using kernels::k_exl3_flag_shared_w13_suh;
 using kernels::k_exl3_flag_strips;
 using kernels::k_exl3_mcg_mult;
 
+enum class DenseLayout : uint8_t {
+    row_major = 0,
+    s8tc_16x32 = 1,
+};
+
 struct Dense {
     const void* data = nullptr;
     const void* scales = nullptr;
@@ -125,6 +130,7 @@ struct Dense {
     uint8_t exl3_bits = 0;
     uint8_t exl3_codebook = 0;
     uint8_t exl3_flags = 0;
+    DenseLayout layout = DenseLayout::row_major;
     const int32_t* strip_map = nullptr;
     int map_strips = 0;
 };

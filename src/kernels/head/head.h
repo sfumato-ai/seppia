@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/host/math.h"
+#include "kernels/common/tree_spec.h"
 #include "seppia/draft.h"
 #include "seppia/types.h"
 
@@ -180,5 +181,23 @@ void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_de
                         const uint64_t* seed_dev, int step_idx, int32_t* out_token_dev,
                         int32_t* sparse_ids_out_dev, float* sparse_probs_out_dev, Stream stream,
                         float* top_prob_out_dev = nullptr);
+
+inline constexpr int k_max_pruned_topk = 64;
+
+void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int top_k,
+                 const SamplingParams& params, SamplerRng& rng, int32_t* out, Stream stream);
+
+void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
+                        const draft::Proposal& proposal, const SamplingParams& params,
+                        SamplerRng& rng, AcceptResult* out, Stream stream);
+
+void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tree_spec,
+                               AcceptResult* accept_out, TreeCommit* commit_out,
+                               int32_t* emitted_out, Stream stream);
+
+void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
+                             const TreeSpec* tree_spec, const SamplingParams& params,
+                             uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
+                             TreeCommit* commit_out, int32_t* emitted_out, Stream stream);
 
 }  // namespace seppia::kernels::head

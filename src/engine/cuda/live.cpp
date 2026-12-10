@@ -120,11 +120,11 @@ class LiveEngine final : public Engine {
         const bool has_native_mtp = runtime_->has_native_mtp();
         draft::Kind drafter_kind = resolved.profile.drafter;
         if (!requested && has_dflash2_path && drafter_kind != draft::Kind::none) {
-            drafter_kind = draft::Kind::dflash2;
+            drafter_kind = draft::Kind::hybrid;
         }
         if (runtime_->family_name() != "inkling2" && !requested) {
             if (has_dflash2_path) {
-                drafter_kind = draft::Kind::dflash2;
+                drafter_kind = draft::Kind::hybrid;
             } else if (has_native_mtp) {
                 drafter_kind = draft::Kind::mtp;
             } else if (drafter_kind == draft::Kind::dspark ||
@@ -345,7 +345,8 @@ class LiveEngine final : public Engine {
             std::vector<int32_t> generated;
             generated.reserve(static_cast<std::size_t>(budget));
             auto emit_cb = [&](std::span<const int32_t> chunk) -> bool {
-                if (!saw_first && !chunk.empty()) {
+                const bool is_first = !saw_first && !chunk.empty();
+                if (is_first) {
                     const auto t_first = std::chrono::steady_clock::now();
                     stats.ttft_s = std::chrono::duration<double>(t_first - t_req).count();
                     stats.prefill_s = stats.ttft_s;
@@ -353,7 +354,11 @@ class LiveEngine final : public Engine {
                     saw_first = true;
                 }
                 generated.insert(generated.end(), chunk.begin(), chunk.end());
-                return on_tokens ? on_tokens(chunk) : true;
+                const bool keep_going = on_tokens ? on_tokens(chunk) : true;
+                if (is_first && keep_going && budget > 1) {
+                    session_->park_checkpoint_async();
+                }
+                return keep_going;
             };
 
             const models::SpecStats dec =

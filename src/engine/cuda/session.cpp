@@ -85,10 +85,71 @@ Session::Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::S
       store_(store),
       min_park_tokens_(std::max(0, min_park_tokens)) {}
 
+Session::~Session() noexcept {
+    if (park_pending_) {
+        park_done_event_.sync_noexcept();
+        park_pending_ = false;
+    }
+}
+
+void Session::wait_pending_park() {
+    if (!park_pending_) return;
+    park_done_event_.wait(runtime_.stream());
+    park_pending_ = false;
+}
+
 bool Session::park_checkpoint() {
     if (store_ == nullptr || !has_checkpoint_) return false;
+    if (checkpoint_parked_) {
+        wait_pending_park();
+        return true;
+    }
     const int n = static_cast<int>(checkpoint_ids_.size());
     if (n < min_park_tokens_) return false;
+
+    runtime_.sync_draft_checkpoint();
+    tier::Entry entry;
+    entry.tokens = checkpoint_ids_;
+    entry.runtime_metadata = runtime_.checkpoint_metadata();
+    if (drafter_ != nullptr) {
+        const std::span<const int32_t> ctx = drafter_->context_tokens();
+        entry.drafter_context.assign(ctx.begin(), ctx.end());
+    }
+
+    std::vector<ConstDeviceSpan> src = runtime_.park_read_spans(n);
+    if (drafter_ != nullptr) {
+        const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans();
+        src.insert(src.end(), draft_spans.begin(), draft_spans.end());
+    }
+    const bool ok = store_->park(std::move(entry), src, runtime_.stream()).has_value();
+    if (ok) checkpoint_parked_ = true;
+    return ok;
+}
+
+void Session::park_checkpoint_async() {
+    if (store_ == nullptr || !has_checkpoint_ || checkpoint_parked_ ||
+        !runtime_.supports_async_park()) {
+        return;
+    }
+    const int n = static_cast<int>(checkpoint_ids_.size());
+    if (n < min_park_tokens_) return;
+
+    if (!park_stream_) {
+        park_stream_ = cuda::OwnedStream::create();
+        park_ready_event_ = cuda::Event::create();
+        park_draft_ready_event_ = cuda::Event::create();
+        park_done_event_ = cuda::Event::create();
+    }
+    wait_pending_park();
+
+    const Stream main_s = runtime_.stream();
+    const Stream draft_s = runtime_.draft_stream();
+    park_ready_event_.record(main_s);
+    park_ready_event_.wait(park_stream_.get());
+    if (draft_s != main_s) {
+        park_draft_ready_event_.record(draft_s);
+        park_draft_ready_event_.wait(park_stream_.get());
+    }
 
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
@@ -103,15 +164,21 @@ bool Session::park_checkpoint() {
         const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans();
         src.insert(src.end(), draft_spans.begin(), draft_spans.end());
     }
-    return store_->park(std::move(entry), src, runtime_.stream()).has_value();
+    if (store_->park(std::move(entry), src, park_stream_.get()).has_value()) {
+        park_done_event_.record(park_stream_.get());
+        park_pending_ = true;
+        checkpoint_parked_ = true;
+    }
 }
 
 void Session::reset_all() {
+    wait_pending_park();
     runtime_.reset_state();
     if (drafter_ != nullptr) drafter_->reset(runtime_.stream());
     tokens_in_state_.clear();
     checkpoint_ids_.clear();
     has_checkpoint_ = false;
+    checkpoint_parked_ = false;
     drafter_in_step_ = true;
 }
 
@@ -181,6 +248,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         const uint64_t restore_id = parked_match->id;
         const int matched = static_cast<int>(parked_meta->entry.tokens.size());
         park_checkpoint();
+        wait_pending_park();
 
         std::vector<DeviceSpan> parked_dst = runtime_.park_write_spans(matched);
         if (drafter_ != nullptr) {
@@ -204,6 +272,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
                 checkpoint_ids_ = parked_meta->entry.tokens;
                 tokens_in_state_ = checkpoint_ids_;
                 has_checkpoint_ = true;
+                checkpoint_parked_ = true;
                 drafter_in_step_ = true;
                 start = matched;
                 last_logits_dev = runtime_.checkpoint_logits_dev();
@@ -253,10 +322,12 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         tokens_in_state_.assign(ids.begin(), ids.end());
         drafter_in_step_ = true;
 
+        wait_pending_park();
         runtime_.save_device_checkpoint();
-        if (drafter_ != nullptr) drafter_->save_checkpoint(runtime_.stream());
+        if (drafter_ != nullptr) runtime_.save_drafter_checkpoint(*drafter_);
         checkpoint_ids_ = tokens_in_state_;
         has_checkpoint_ = true;
+        checkpoint_parked_ = false;
     }
 
     return PrefillOutcome{last_logits_dev, start, reuse, false};
@@ -271,10 +342,15 @@ void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool dr
 }
 
 void Session::forget_state() noexcept {
+    if (park_pending_) {
+        park_done_event_.sync_noexcept();
+        park_pending_ = false;
+    }
     cuda::drain_teardown(runtime_.stream());
     tokens_in_state_.clear();
     checkpoint_ids_.clear();
     has_checkpoint_ = false;
+    checkpoint_parked_ = false;
     drafter_in_step_ = true;
     try {
         runtime_.reset_state();

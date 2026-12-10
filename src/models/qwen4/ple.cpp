@@ -286,8 +286,17 @@ PleHostTable& PleHostTable::operator=(PleHostTable&& other) noexcept {
     return *this;
 }
 
+void PleHostTable::adopt_external_single_shard(const std::byte* data) noexcept {
+    prefaulter_.stop();
+    if (data == nullptr || shards_.size() != 1) return;
+    const uint64_t rows = shards_[0].row_count;
+    shards_[0] = Shard{data, 0, rows, 0, 0};
+    owned_files_.clear();
+}
+
 void PleHostTable::start_prefault() {
     if (shards_.empty() || row_bytes_ == 0 || total_rows_ == 0) return;
+    if (owned_files_.empty()) return;
     std::size_t total_bytes = 0;
     std::vector<os::PrefaultRange> ranges;
     ranges.reserve(shards_.size());
@@ -318,7 +327,8 @@ void PleHostTable::start_prefault() {
     prefaulter_.start(std::move(ranges));
 }
 
-bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle) {
+bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
+                                    bool auto_prefault) {
     prefaulter_.stop();
     shards_.clear();
     owned_files_.clear();
@@ -353,7 +363,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
             if (!sc.empty()) fp8_scale_ = sc[0];
         }
-        start_prefault();
+        if (auto_prefault) start_prefault();
         return true;
     }
 
@@ -375,7 +385,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
                          "ple: safetensors table out of bounds");
             shards_.push_back(
                 Shard{mf.data() + single->file_offset, 0, total_rows_, fidx, single->file_offset});
-            start_prefault();
+            if (auto_prefault) start_prefault();
             return true;
         }
         if (!bundle.contains(pfx + "shard_0.weight")) continue;
@@ -402,7 +412,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             row_cursor += rows;
         }
         total_rows_ = row_cursor;
-        if (!shards_.empty()) start_prefault();
+        if (!shards_.empty() && auto_prefault) start_prefault();
         return !shards_.empty();
     }
 

@@ -47,9 +47,21 @@ class PleHostTable {
     PleHostTable(PleHostTable&& other) noexcept;
     PleHostTable& operator=(PleHostTable&& other) noexcept;
 
-    bool load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle);
+    bool load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
+                          bool auto_prefault = true);
 
     bool loaded() const noexcept { return !shards_.empty(); }
+    bool is_single_shard() const noexcept { return shards_.size() == 1; }
+    const std::byte* single_shard_data() const noexcept {
+        return shards_.size() == 1 ? shards_[0].data : nullptr;
+    }
+    std::size_t single_shard_bytes() const noexcept {
+        return shards_.size() == 1
+                   ? static_cast<std::size_t>(shards_[0].row_count) * row_bytes_
+                   : 0;
+    }
+    void adopt_external_single_shard(const std::byte* data) noexcept;
+    void start_prefault();
     const PleParams& params() const noexcept { return params_; }
     weights::Storage storage() const noexcept { return storage_; }
     float fp8_scale() const noexcept { return fp8_scale_; }
@@ -69,8 +81,6 @@ class PleHostTable {
         std::size_t file_index = 0;
         std::size_t file_offset = 0;
     };
-
-    void start_prefault();
 
     PleParams params_{};
     weights::Storage storage_ = weights::Storage::bf16;

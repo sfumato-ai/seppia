@@ -30,6 +30,38 @@ __device__ __forceinline__ void insert_topk_smem(float* sm_vals, int32_t* sm_ids
     sm_ids[pos] = id;
 }
 
+__device__ __forceinline__ void warp_bitonic_merge32_desc(float& v, int32_t& id, int lane) {
+#pragma unroll
+    for (int j = 16; j > 0; j >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
+        const bool swap = ((lane & j) == 0) ? topk_better(ov, oi, v, id)
+                                            : topk_better(v, id, ov, oi);
+        if (swap) {
+            v = ov;
+            id = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ void warp_bitonic_sort32_asc(float& v, int32_t& id, int lane) {
+#pragma unroll
+    for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
+            const bool want_better = ((lane & k) == 0) != ((lane & j) == 0);
+            const bool swap = want_better ? topk_better(ov, oi, v, id)
+                                          : topk_better(v, id, ov, oi);
+            if (swap) {
+                v = ov;
+                id = oi;
+            }
+        }
+    }
+}
+
 template <bool CountExperts>
 __device__ __forceinline__ void block_sigmoid_topk_256(const float* __restrict__ lrow,
                                                        const float* __restrict__ bias, int experts,
