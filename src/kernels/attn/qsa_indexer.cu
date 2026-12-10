@@ -659,6 +659,10 @@ qsa_score_blocks_tc_prefill_kernel(const uint16_t* __restrict__ q_idx,
     }
 }
 
+__device__ __forceinline__ uint32_t nonneg_score_key(float val) {
+    return (val > 0.0f) ? __float_as_uint(val) : 0u;
+}
+
 __device__ __forceinline__ uint64_t pack_score_block(uint32_t key, int b) {
     return (static_cast<uint64_t>(key) << 32) | (0xFFFFFFFFu - static_cast<uint32_t>(b));
 }
@@ -717,7 +721,7 @@ __device__ __forceinline__ void radix_select_bin_256(const uint32_t* hist, uint3
     if (tid == 0) {
         const uint32_t rem = meta[2];
         uint32_t acc = 0u;
-        uint32_t win_w = 0u;
+        uint32_t win_w = 8u;
         for (int w = 7; w >= 0; --w) {
             const uint32_t wc = warp_buf[w];
             if (acc + wc >= rem) {
@@ -728,6 +732,11 @@ __device__ __forceinline__ void radix_select_bin_256(const uint32_t* hist, uint3
         }
         warp_buf[8] = win_w;
         warp_buf[9] = acc;
+        if (win_w == 8u) {
+            meta[0] = prefix;
+            meta[1] = mask | (bmask << shift);
+            meta[2] = (rem > acc) ? (rem - acc) : 0u;
+        }
     }
     __syncthreads();
     if (warp == static_cast<int>(warp_buf[8])) {
@@ -821,8 +830,13 @@ __device__ __forceinline__ void find_hist2048_thresh_512(const uint32_t* hist, u
     __syncthreads();
 
     if (tid == 0) {
+        meta[0] = 0u;
+        meta[1] = 0u;
+        meta[2] = 0u;
+        meta[3] = 0u;
+        meta[4] = 0u;
         uint32_t acc = 0u;
-        uint32_t win_w = 0u;
+        uint32_t win_w = static_cast<uint32_t>(k_fused_topk_nw);
         for (int w = k_fused_topk_nw - 1; w >= 0; --w) {
             const uint32_t wc = warp_buf[w];
             if (acc + wc >= static_cast<uint32_t>(k)) {
@@ -886,7 +900,7 @@ __device__ __forceinline__ void radix_select_slice_512(
         const uint32_t prefix = meta[0];
         const uint32_t mask = meta[1];
         for (int b = lo + tid; b < hi; b += k_fused_topk_nt) {
-            const uint32_t key = __float_as_uint(__ldg(score_row + b));
+            const uint32_t key = nonneg_score_key(__ldg(score_row + b));
             if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
         }
         __syncthreads();
@@ -899,18 +913,18 @@ __device__ __forceinline__ void radix_select_slice_512(
     for (int base = lo; base < hi; base += k_fused_topk_nt) {
         const int b = base + tid;
         const bool valid = (b < hi);
-        const uint32_t key = valid ? __float_as_uint(__ldg(score_row + b)) : 0u;
+        const uint32_t key = valid ? nonneg_score_key(__ldg(score_row + b)) : 0u;
         warp_emit_u64(valid && (key > thresh), pack_score_block(key, b), &meta[3], top_items,
                       static_cast<uint32_t>(k), lane);
     }
     __syncthreads();
 
-    const uint32_t n_gt = meta[3];
+    const uint32_t n_gt = meta[3] < static_cast<uint32_t>(k) ? meta[3] : static_cast<uint32_t>(k);
     const uint32_t need_eq = static_cast<uint32_t>(k) - n_gt;
     uint32_t eq_done = 0u;
     for (int base = lo; base < hi && eq_done < need_eq; base += k_fused_topk_nt) {
         const int b = base + tid;
-        const bool is_eq = (b < hi && __float_as_uint(__ldg(score_row + b)) == thresh);
+        const bool is_eq = (b < hi && nonneg_score_key(__ldg(score_row + b)) == thresh);
         const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
         const uint32_t lane_rank = static_cast<uint32_t>(__popc(ballot & ((1u << lane) - 1u)));
         if (lane == 0) warp_buf[warp] = static_cast<uint32_t>(__popc(ballot));
@@ -939,6 +953,7 @@ __device__ __forceinline__ void radix_select_u64_512(
     // before this call, so all threads must be past those reads before thread 0 rewrites meta[].
     __syncthreads();
     if constexpr (k_narrow_bin) {
+        if (n_gt >= static_cast<uint32_t>(k)) return;
         const uint32_t need = static_cast<uint32_t>(k) - n_gt;
         if (n_items <= need) {
             for (uint32_t i = static_cast<uint32_t>(tid); i < n_items; i += k_fused_topk_nt) {
@@ -1149,7 +1164,7 @@ __device__ __forceinline__ void select_slice_unsorted_512(
     }
 
     auto emit_val = [&](float val, int b, bool valid) {
-        const uint32_t key = valid ? __float_as_uint(val) : 0u;
+        const uint32_t key = valid ? nonneg_score_key(val) : 0u;
         const uint32_t bin = valid ? lin_bin(val) : 0u;
         emit_bin_cand_512(valid, bin, tb, pack_score_block(key, b), meta, top_items, cand_eq, k,
                           lane);
@@ -1181,8 +1196,10 @@ __device__ __forceinline__ void select_slice_unsorted_512(
     }
     __syncthreads();
 
-    const uint32_t n_gt = meta[3];
-    const uint32_t n_eq = meta[4];
+    const uint32_t n_gt = meta[3] < static_cast<uint32_t>(k) ? meta[3] : static_cast<uint32_t>(k);
+    const uint32_t n_eq = meta[4] < static_cast<uint32_t>(k_topk_smem_eq_cap)
+                              ? meta[4]
+                              : static_cast<uint32_t>(k_topk_smem_eq_cap);
     const uint32_t need = static_cast<uint32_t>(k) - n_gt;
     if (need == 0u) return;
     if (n_eq <= need) {
@@ -1255,7 +1272,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
             if (tid < pad_k) {
                 top_items[tid] =
                     (tid < n_blocks)
-                        ? pack_score_block(__float_as_uint(__ldg(score_row + tid)), tid)
+                        ? pack_score_block(nonneg_score_key(__ldg(score_row + tid)), tid)
                         : 0ULL;
             }
             __syncthreads();
@@ -1285,7 +1302,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
         if (tid < k) {
             const uint64_t it =
                 (tid < len)
-                    ? pack_score_block(__float_as_uint(__ldg(score_row + lo + tid)), lo + tid)
+                    ? pack_score_block(nonneg_score_key(__ldg(score_row + lo + tid)), lo + tid)
                     : 0ULL;
             __stcg(my_part + tid, it);
         }
@@ -1332,7 +1349,10 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
                               top_items, cand_eq, k, lane);
         }
         __syncthreads();
-        radix_select_u64_512<false, true>(cand_eq, meta[4], tb, meta[3], k, hist, top_items,
+        const uint32_t n_eq = meta[4] < static_cast<uint32_t>(k_topk_smem_eq_cap)
+                                  ? meta[4]
+                                  : static_cast<uint32_t>(k_topk_smem_eq_cap);
+        radix_select_u64_512<false, true>(cand_eq, n_eq, tb, meta[3], k, hist, top_items,
                                           warp_buf, meta, tid, warp, lane);
     }
 
