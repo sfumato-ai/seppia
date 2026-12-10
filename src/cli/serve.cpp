@@ -148,6 +148,8 @@ int serve(int argc, char** argv) {
 
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = f.max_queue;
+        srv_opts.thinking_budget = f.thinking_budget;
+        srv_opts.no_stop_in_thinking = f.no_stop_in_thinking;
         srv_opts.structured_outputs = (so_lower == "on");
         srv_opts.api_key = api_key;
         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));

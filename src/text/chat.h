@@ -87,12 +87,15 @@ struct ChatOptions {
     bool force_tool_call = false;
 };
 
+inline constexpr int k_think_tool_probe_tokens = 16;
+
 struct StreamOptions {
     std::vector<std::string> stop;
     std::function<std::string()> id_factory;
     bool accumulate = true;
     bool parse_think_tags = false;
     bool parallel_tool_calls = true;
+    bool think_tool_calls = false;
     nlohmann::ordered_json tools;
 };
 
@@ -201,6 +204,8 @@ class StreamParser {
     void end_body(std::vector<Delta>& out);
     void end_text(std::vector<Delta>& out);
     void route(std::string_view text, std::vector<Delta>& out);
+    bool probe_think_tool(int32_t tok, std::vector<Delta>& out);
+    void release_think_tool(std::vector<Delta>& out);
     void route_text(std::string_view text, std::vector<Delta>& out);
     void emit_reasoning(std::string_view text, std::vector<Delta>& out);
     void emit_content(std::string_view text, std::vector<Delta>& out);
@@ -230,6 +235,7 @@ class StreamParser {
     bool accumulate_ = true;
     bool parse_think_tags_ = false;
     bool parallel_tool_calls_ = true;
+    bool think_tool_calls_ = false;
     bool in_think_tag_ = false;
     State state_ = State::outside;
     std::vector<int32_t> header_ids_;
@@ -239,6 +245,10 @@ class StreamParser {
     std::string hold_;
     std::string tag_buf_;
     std::string tool_tag_buf_;
+    std::string think_tool_hold_;
+    std::size_t think_tool_tag_len_ = 0;
+    int think_tool_tokens_ = 0;
+    bool think_tool_probe_ = false;
     std::optional<ToolState> tool_;
     XmlState xml_;
     Trim trim_reasoning_;

@@ -321,7 +321,7 @@ void run_grammar_stress_for_format(const text::ChatFormat& fmt, bool is_qwen) {
                     } else {
                         auto inner = engine.create_constraint(
                             {text::ResponseFormatKind::json_object, "", false}, {});
-                        c = engine.wrap_thinking_budget(4 + (t % 3), {}, std::move(inner));
+                        c = engine.wrap_thinking_budget(4 + (t % 3), (t & 1) != 0, (t & 2) != 0, {}, std::move(inner));
                     }
 
                     if (!c) {

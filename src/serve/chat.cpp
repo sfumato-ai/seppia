@@ -26,6 +26,11 @@ constexpr auto k_poll_interval = std::chrono::milliseconds(50);
 constexpr auto k_heartbeat_interval = std::chrono::seconds(5);
 constexpr std::string_view k_heartbeat_comment = ": keep-alive\n\n";
 
+bool free_tool_calls(const ChatRequest& r) noexcept {
+    return r.tools.is_array() && !r.tools.empty() && r.tool_choice.kind == text::ToolChoiceKind::auto_mode &&
+           !r.response_format.is_constrained();
+}
+
 struct ClientDisconnected final : std::exception {
     const char* what() const noexcept override { return "client disconnected"; }
 };
@@ -195,6 +200,8 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
           return img;
       }()),
       structured_outputs_(options.structured_outputs),
+      thinking_budget_(options.thinking_budget),
+      no_stop_in_thinking_(options.no_stop_in_thinking),
       created_(static_cast<int64_t>(std::time(nullptr))),
       grammar_(fmt),
       scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
@@ -290,10 +297,12 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
                 parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
                 parsed.enable_thinking, parsed.prefill_ids);
         }
-        if (parsed.enable_thinking && parsed.thinking_budget_tokens.has_value() &&
-            *parsed.thinking_budget_tokens < parsed.max_new_tokens) {
+        const int budget = parsed.thinking_budget_tokens.value_or(thinking_budget_);
+        const bool budget_binds = budget > 0 && budget < parsed.max_new_tokens;
+        if (parsed.enable_thinking && (budget_binds || no_stop_in_thinking_)) {
             parsed.sampling.constraint = grammar_.wrap_thinking_budget(
-                *parsed.thinking_budget_tokens, parsed.prefill_ids, std::move(inner_constraint));
+                budget_binds ? budget : 0, no_stop_in_thinking_, free_tool_calls(parsed),
+                parsed.prefill_ids, std::move(inner_constraint));
         } else {
             parsed.sampling.constraint = std::move(inner_constraint);
         }
@@ -327,6 +336,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     stream_opts.stop = std::move(request.stop);
     stream_opts.accumulate = !request.stream;
     stream_opts.parallel_tool_calls = request.parallel_tool_calls;
+    stream_opts.think_tool_calls = free_tool_calls(request);
     stream_opts.tools = std::move(request.tools);
     text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
 

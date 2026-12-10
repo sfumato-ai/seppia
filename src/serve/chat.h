@@ -24,6 +24,8 @@ struct ServerOptions {
     Sampling sampling{};
     ImageOptions images{};
     bool structured_outputs = true;
+    int thinking_budget = 0;
+    bool no_stop_in_thinking = false;
     std::string api_key;
     std::string cors_origin = "*";
 };
@@ -62,6 +64,8 @@ class ChatService {
     const Sampling sampling_defaults_;
     const ImageOptions image_options_;
     const bool structured_outputs_;
+    const int thinking_budget_;
+    const bool no_stop_in_thinking_;
     const int64_t created_;
     text::GrammarEngine grammar_;
     Scheduler scheduler_;

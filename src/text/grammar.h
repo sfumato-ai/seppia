@@ -65,6 +65,8 @@ class GrammarEngine {
                                                             std::span<const int32_t> prefill_ids);
 
     std::shared_ptr<TokenConstraint> wrap_thinking_budget(int budget_tokens,
+                                                          bool ban_stop_in_thinking,
+                                                          bool tool_call_ends_thinking,
                                                           std::span<const int32_t> prefill_ids,
                                                           std::shared_ptr<TokenConstraint> inner);
 

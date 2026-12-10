@@ -537,7 +537,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());
     if (options.check_room && room <= 0) {
         throw BadRequest("prompt has " + std::to_string(rendered.ids.size()) +
-                             " tokens; the model context is " + std::to_string(max_model_len),
+                             " tokens, which exceeds the model's maximum context length of " +
+                             std::to_string(max_model_len) + " tokens (context_length_exceeded)",
                          "messages");
     }
 

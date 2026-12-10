@@ -734,6 +734,95 @@ void check_openai_error_envelope(const Json& err, std::string_view expected_type
     SEPPIA_TEST_EQ(e.at("code").get<int>(), expected_code);
 }
 
+void test_thinking_guard_wiring() {
+    const text::ChatFormat qfmt = test::make_qwen4_chat_format();
+    const Json tools = Json::parse(R"([
+        {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+    ])");
+    std::string reply = "</think>ok<|im_end|>";
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-guard";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) { return qfmt.tokenizer().encode(reply, true); };
+    serve::ServerOptions opts;
+    opts.no_stop_in_thinking = true;
+    opts.thinking_budget = 4;
+    TestServer ts(std::move(cfg), qfmt, opts);
+    const int32_t im_end = *qfmt.tokenizer().token_id("<|im_end|>");
+    const int32_t think_close = *qfmt.tokenizer().token_id("</think>");
+    const int32_t tool_open = *qfmt.tokenizer().token_id("<tool_call>");
+    const int32_t tool_close = *qfmt.tokenizer().token_id("</tool_call>");
+    const int32_t word = qfmt.tokenizer().encode("x", false).at(0);
+    const int words = static_cast<int>((qfmt.tokenizer().vocab_size() + 31) / 32);
+    std::vector<uint32_t> mask(static_cast<std::size_t>(words), 0u);
+    const Json base = {{"model", "qwen4-guard"}, {"messages", Json::array({{{"role", "user"}, {"content", "go"}}})}};
+    const auto post = [&](const Json& r) {
+        const auto res = ts.cli.Post("/v1/chat/completions", r.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        return std::make_pair(ts.engine.calls().back().sampling.constraint, Json::parse(res->body));
+    };
+    {
+        const auto c = post(base).first;
+        SEPPIA_TEST_CHECK(c != nullptr && c->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(!bitmask_allows(mask, im_end));
+        for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(c->try_accept(word));
+        SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(bitmask_allows(mask, think_close) && !bitmask_allows(mask, word));
+    }
+    {
+        Json r = base;
+        r["tools"] = tools;
+        const auto c = post(r).first;
+        SEPPIA_TEST_CHECK(c != nullptr && c->try_accept(tool_open));
+        SEPPIA_TEST_CHECK(!c->try_accept(im_end));
+        for (const int32_t id : qfmt.tokenizer().encode("<function=read>", false)) SEPPIA_TEST_CHECK(c->try_accept(id));
+        for (int i = 0; i < 6; ++i) SEPPIA_TEST_CHECK(c->try_accept(word));
+        SEPPIA_TEST_CHECK(c->try_accept(tool_close));
+        SEPPIA_TEST_CHECK(c->try_accept(im_end));
+    }
+    {
+        Json r = base;
+        r["tools"] = tools;
+        r["tool_choice"] = "required";
+        const auto c = post(r).first;
+        SEPPIA_TEST_CHECK(c != nullptr && c->try_accept(tool_open));
+        SEPPIA_TEST_CHECK(!c->try_accept(im_end));
+        SEPPIA_TEST_CHECK(c->try_accept(tool_close));
+        SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(bitmask_allows(mask, think_close) && !bitmask_allows(mask, im_end));
+    }
+    {
+        Json r = base;
+        r["enable_thinking"] = false;
+        SEPPIA_TEST_CHECK(post(r).first == nullptr);
+    }
+    {
+        Json r = base;
+        r["thinking_budget_tokens"] = 100;
+        r["max_completion_tokens"] = 8;
+        const auto c = post(r).first;
+        SEPPIA_TEST_CHECK(c != nullptr);
+        for (int i = 0; i < 6; ++i) SEPPIA_TEST_CHECK(c->try_accept(word));
+        SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(bitmask_allows(mask, word) && !bitmask_allows(mask, im_end));
+    }
+    reply = "plan\n<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    {
+        Json r = base;
+        r["tools"] = tools;
+        const Json msg = post(r).second.at("choices").at(0).at("message");
+        SEPPIA_TEST_EQ(msg.at("tool_calls").size(), std::size_t{1});
+        SEPPIA_TEST_EQ(msg.at("tool_calls").at(0).at("function").at("name").get<std::string>(), "read");
+    }
+    {
+        Json r = base;
+        r["tools"] = tools;
+        r["tool_choice"] = "required";
+        const Json msg = post(r).second.at("choices").at(0).at("message");
+        SEPPIA_TEST_CHECK(!msg.contains("tool_calls") || msg.at("tool_calls").empty());
+    }
+}
+
 void test_stop_length_errors_and_response_format() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     FakeConfig cfg;
@@ -1124,5 +1213,6 @@ int main() {
         test_stop_length_errors_and_response_format();
         test_chat_completions_timings();
         test_anthropic_branch_checkpoint_split();
+        test_thinking_guard_wiring();
     });
 }

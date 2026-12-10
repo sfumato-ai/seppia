@@ -721,6 +721,12 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)",
                        &f.max_queue);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
+    ap.option("--thinking-budget", "N",
+              "default thinking_budget_tokens for requests that set none; forces </think> after N thinking tokens (0 = off)",
+              &f.thinking_budget);
+    ap.flag("--no-stop-in-thinking",
+            "mask stop tokens until </think>, or until </tool_call> when reasoning opens a tool call; an orphan </tool_call> forces </think>",
+            &f.no_stop_in_thinking);
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
     ap.advanced_flag("--no-banner", "suppress startup banner", &f.no_banner);
@@ -775,6 +781,9 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     }
     if (ap.given("--repeat-last-n") && f.repeat_last_n < -1) {
         throw std::invalid_argument("--repeat-last-n must be >= -1");
+    }
+    if (f.thinking_budget < 0) {
+        throw std::invalid_argument("--thinking-budget must be >= 0");
     }
     if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
         throw std::invalid_argument("invalid --port or --max-queue");

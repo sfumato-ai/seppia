@@ -1,6 +1,7 @@
 #include "text/grammar.h"
 
 #include "core/check.h"
+#include "text/unicode.h"
 
 #include <dlpack/dlpack.h>
 #include <xgrammar/xgrammar.h>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -329,15 +331,21 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
   public:
     ThinkingBudgetConstraint(int budget_tokens, std::optional<int32_t> think_open_token,
                              int32_t think_close_token, bool start_in_thinking,
+                             std::vector<int32_t> banned_in_thinking, int32_t tool_open_token,
+                             int32_t tool_close_token, const Tokenizer* tokenizer,
                              std::shared_ptr<TokenConstraint> inner)
         : budget_tokens_(budget_tokens),
           think_open_token_(think_open_token),
           think_close_token_(think_close_token),
+          banned_in_thinking_(std::move(banned_in_thinking)),
+          tool_open_token_(tool_open_token),
+          tool_close_token_(tool_close_token),
+          tokenizer_(tokenizer),
           inner_(std::move(inner)),
           phase_(start_in_thinking ? Phase::thinking : Phase::waiting_open) {}
 
     bool is_active() const noexcept override {
-        if (phase_ == Phase::forcing_close) return true;
+        if (phase_ == Phase::forcing_close || masks_stops()) return true;
         return inner_ != nullptr && inner_->is_active();
     }
 
@@ -347,6 +355,17 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         if (phase_ == Phase::forcing_close) {
             const int32_t allowed[1] = {think_close_token_};
             set_allowed_tokens(dst_words, word_count, allowed);
+            return true;
+        }
+        if (masks_stops()) {
+            const bool inner_set =
+                inner_ != nullptr && inner_->is_active() && inner_->fill_bitmask(dst_words, word_count);
+            if (!inner_set) {
+                std::memset(dst_words, 0xFF, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
+            }
+            for (const int32_t id : banned_in_thinking_) {
+                if (id >= 0 && (id >> 5) < word_count) dst_words[id >> 5] &= ~(uint32_t{1} << (id & 31));
+            }
             return true;
         }
         if (inner_ != nullptr && inner_->is_active()) {
@@ -360,24 +379,30 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         if (phase_ == Phase::forcing_close) {
             if (token != think_close_token_) return false;
             if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-            history_.push_back(Step{phase_, think_tokens_, inner_mark});
+            push_step(inner_mark);
             phase_ = Phase::done;
             return true;
         }
+        if (masks_stops() && std::ranges::find(banned_in_thinking_, token) != banned_in_thinking_.end()) {
+            return false;
+        }
         if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-        history_.push_back(Step{phase_, think_tokens_, inner_mark});
+        push_step(inner_mark);
         if (phase_ == Phase::waiting_open) {
             if (think_open_token_.has_value() && token == *think_open_token_) {
                 phase_ = Phase::thinking;
                 think_tokens_ = 0;
             }
+            return true;
+        }
+        if (phase_ == Phase::tool_probe) {
+            if (probe(token)) return true;
+            end_probe();
+        }
+        if (phase_ == Phase::tool_in_thinking) {
+            if (token == think_close_token_ || token == tool_close_token_) phase_ = Phase::done;
         } else if (phase_ == Phase::thinking) {
-            if (token == think_close_token_) {
-                phase_ = Phase::done;
-            } else {
-                ++think_tokens_;
-                if (think_tokens_ >= budget_tokens_) phase_ = Phase::forcing_close;
-            }
+            think_step(token);
         }
         return true;
     }
@@ -393,9 +418,11 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         const int cur = static_cast<int>(history_.size());
         SEPPIA_CHECK(mark >= 0 && mark <= cur, "thinking_budget: rollback mark out of range");
         if (mark == cur) return;
-        const Step& s = history_[static_cast<std::size_t>(mark)];
+        Step& s = history_[static_cast<std::size_t>(mark)];
         phase_ = s.prev_phase;
         think_tokens_ = s.prev_think_tokens;
+        probe_tokens_ = s.prev_probe_tokens;
+        probe_ = std::move(s.prev_probe);
         if (inner_ != nullptr) inner_->rollback_to(s.inner_mark);
         history_.resize(static_cast<std::size_t>(mark));
     }
@@ -404,6 +431,8 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     enum class Phase : uint8_t {
         waiting_open,
         thinking,
+        tool_probe,
+        tool_in_thinking,
         forcing_close,
         done,
     };
@@ -412,14 +441,83 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         Phase prev_phase = Phase::waiting_open;
         int prev_think_tokens = 0;
         int inner_mark = 0;
+        int prev_probe_tokens = 0;
+        std::string prev_probe;
     };
+
+    static constexpr std::string_view k_function_open = "<function=";
+
+    bool masks_stops() const noexcept {
+        const bool in_reasoning =
+            phase_ == Phase::thinking || phase_ == Phase::tool_probe || phase_ == Phase::tool_in_thinking;
+        return in_reasoning && !banned_in_thinking_.empty();
+    }
+
+    void push_step(int inner_mark) {
+        history_.push_back(Step{phase_, think_tokens_, inner_mark, probe_tokens_,
+                                phase_ == Phase::tool_probe ? probe_ : std::string()});
+    }
+
+    void think_step(int32_t token) {
+        if (token == think_close_token_) {
+            phase_ = Phase::done;
+        } else if (token == tool_open_token_) {
+            phase_ = Phase::tool_probe;
+            probe_.clear();
+            probe_tokens_ = 0;
+        } else if (!banned_in_thinking_.empty() && token == tool_close_token_) {
+            phase_ = Phase::forcing_close;
+        } else {
+            count_thinking(1);
+        }
+    }
+
+    void count_thinking(int n) {
+        think_tokens_ += n;
+        if (think_tokens_ >= budget_tokens_) phase_ = Phase::forcing_close;
+    }
+
+    bool probe(int32_t token) {
+        if (tokenizer_ == nullptr || tokenizer_->is_special(token)) return false;
+        probe_ += tokenizer_->token_bytes_view(token);
+        ++probe_tokens_;
+        const std::string_view core = unicode::py_strip(probe_);
+        const std::string_view after =
+            core.empty() ? core : std::string_view(probe_).substr(static_cast<std::size_t>(core.data() - probe_.data()));
+        if (after.size() < k_function_open.size()) {
+            if (!k_function_open.starts_with(after) || probe_tokens_ >= k_think_tool_probe_tokens) {
+                phase_ = Phase::thinking;
+                count_thinking(1 + probe_tokens_);
+            }
+            return true;
+        }
+        if (after.starts_with(k_function_open)) {
+            phase_ = Phase::tool_in_thinking;
+        } else {
+            phase_ = Phase::thinking;
+            count_thinking(1 + probe_tokens_);
+        }
+        return true;
+    }
+
+    void end_probe() {
+        phase_ = Phase::thinking;
+        count_thinking(1 + probe_tokens_);
+        if (phase_ == Phase::forcing_close) phase_ = Phase::thinking;
+    }
 
     int budget_tokens_ = 0;
     std::optional<int32_t> think_open_token_;
     int32_t think_close_token_ = -1;
+    std::vector<int32_t> banned_in_thinking_;
+    int32_t tool_open_token_ = -1;
+    int32_t tool_close_token_ = -1;
+    const Tokenizer* tokenizer_ = nullptr;
     std::shared_ptr<TokenConstraint> inner_;
     Phase phase_ = Phase::waiting_open;
     int think_tokens_ = 0;
+    int probe_tokens_ = 0;
+    std::string probe_;
     std::vector<Step> history_;
 };
 
@@ -612,12 +710,20 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
 }
 
 std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
-    int budget_tokens, std::span<const int32_t> prefill_ids,
-    std::shared_ptr<TokenConstraint> inner) {
-    if (budget_tokens <= 0) return inner;
+    int budget_tokens, bool ban_stop_in_thinking, bool tool_call_ends_thinking,
+    std::span<const int32_t> prefill_ids, std::shared_ptr<TokenConstraint> inner) {
+    if (budget_tokens <= 0 && !ban_stop_in_thinking) return inner;
 
     ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
     if (!spec.think_close_token.has_value()) return inner;
+
+    if (budget_tokens <= 0) budget_tokens = std::numeric_limits<int>::max();
+    std::vector<int32_t> banned;
+    if (ban_stop_in_thinking) {
+        banned = fmt_.stop_ids();
+        std::erase(banned, *spec.think_close_token);
+    }
+    const int32_t tool_open = tool_call_ends_thinking ? spec.tool_open_token.value_or(-1) : -1;
 
     if (spec.is_inline_tags) {
         if (contains_token(prefill_ids, *spec.think_close_token)) return inner;
@@ -625,6 +731,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
                                        contains_token(prefill_ids, *spec.think_open_token);
         return std::make_shared<ThinkingBudgetConstraint>(
             budget_tokens, spec.think_open_token, *spec.think_close_token, start_in_thinking,
+            std::move(banned), tool_open, spec.tool_close_token.value_or(-1), &fmt_.tokenizer(),
             std::move(inner));
     }
 
@@ -633,7 +740,8 @@ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
         return inner;
     }
     return std::make_shared<ThinkingBudgetConstraint>(
-        budget_tokens, spec.think_open_token, *spec.think_close_token, false, std::move(inner));
+        budget_tokens, spec.think_open_token, *spec.think_close_token, false, std::move(banned),
+        tool_open, spec.tool_close_token.value_or(-1), &fmt_.tokenizer(), std::move(inner));
 }
 
 }  // namespace seppia::text
