@@ -33,13 +33,15 @@ class Slab {
     explicit Slab(std::size_t budget_bytes, std::size_t align_bytes = 256);
 
     std::optional<SlabAllocation> alloc(Entry& entry, std::size_t payload_bytes,
-                                        std::vector<SlabEvicted>* evicted_out = nullptr);
+                                        std::vector<SlabEvicted>* evicted_out = nullptr,
+                                        uint64_t protected_id = 0);
     std::optional<SlabAllocation> alloc(Entry&& entry, std::size_t payload_bytes,
-                                        std::vector<SlabEvicted>* evicted_out = nullptr) {
-        return alloc(entry, payload_bytes, evicted_out);
+                                        std::vector<SlabEvicted>* evicted_out = nullptr,
+                                        uint64_t protected_id = 0) {
+        return alloc(entry, payload_bytes, evicted_out, protected_id);
     }
     std::optional<SlabEvicted> free(uint64_t id);
-    std::optional<SlabEvicted> evict_lru();
+    std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0);
     std::vector<SlabEvicted> clear();
 
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens) const;

@@ -79,22 +79,25 @@ class HostRam final : public Store {
     }
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
-                                 Stream stream) override {
+                                 Stream stream, uint64_t protected_id = 0) override {
         const std::size_t total_bytes = validate_spans(src, "HostRam", "park");
         std::lock_guard lock(mu_);
 
+        const uint64_t host_protected = is_spill_id(protected_id) ? 0 : protected_id;
+        const uint64_t disk_protected = is_spill_id(protected_id) ? unwrap_spill_id(protected_id) : 0;
         std::vector<SlabEvicted> evicted;
-        auto alloc = slab_.alloc(entry, total_bytes, &evicted);
+        auto alloc = slab_.alloc(entry, total_bytes, &evicted, host_protected);
         if (!alloc) {
             if (spill_tier_) {
-                if (auto disk_id = spill_tier_->park(std::move(entry), src, stream)) {
+                if (auto disk_id =
+                        spill_tier_->park(std::move(entry), src, stream, disk_protected)) {
                     return wrap_spill_id(*disk_id);
                 }
             }
             return std::nullopt;
         }
 
-        drain_and_spill_locked(evicted);
+        drain_and_spill_locked(evicted, disk_protected);
         copy_spans_d2h(pinned_.data() + alloc->offset_bytes, src, stream);
 
         cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
@@ -133,19 +136,23 @@ class HostRam final : public Store {
         return true;
     }
 
-    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
+    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
+                                       uint64_t protected_id = 0) override {
         std::lock_guard lock(mu_);
+        const uint64_t host_protected = is_spill_id(protected_id) ? 0 : protected_id;
+        const uint64_t disk_protected = is_spill_id(protected_id) ? unwrap_spill_id(protected_id) : 0;
         std::vector<SlabEvicted> evicted;
-        auto alloc = slab_.alloc(entry, blob.size(), &evicted);
+        auto alloc = slab_.alloc(entry, blob.size(), &evicted, host_protected);
         if (!alloc) {
             if (spill_tier_) {
-                if (auto disk_id = spill_tier_->park_bytes(std::move(entry), blob)) {
+                if (auto disk_id =
+                        spill_tier_->park_bytes(std::move(entry), blob, disk_protected)) {
                     return wrap_spill_id(*disk_id);
                 }
             }
             return std::nullopt;
         }
-        drain_and_spill_locked(evicted);
+        drain_and_spill_locked(evicted, disk_protected);
         if (!blob.empty()) {
             std::memcpy(pinned_.data() + alloc->offset_bytes, blob.data(), blob.size());
         }
@@ -204,7 +211,8 @@ class HostRam final : public Store {
     }
 
   private:
-    void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted) {
+    void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted,
+                                uint64_t disk_protected = 0) {
         for (const SlabEvicted& ev : evicted) {
             if (auto it = events_.find(ev.id); it != events_.end()) {
                 it->second.sync();
@@ -215,7 +223,7 @@ class HostRam final : public Store {
                 if (spill_tier_ && ev.meta) {
                     const std::span<const std::byte> slice(pinned_.data() + ev.offset_bytes,
                                                            ev.payload_bytes);
-                    (void)spill_tier_->park_bytes(ev.meta->entry, slice);
+                    (void)spill_tier_->park_bytes(ev.meta->entry, slice, disk_protected);
                 }
             }
         }

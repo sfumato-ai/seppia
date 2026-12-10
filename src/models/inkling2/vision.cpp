@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "models/inkling2/vision.h"
 
 #include "core/cuda/check.h"
@@ -110,7 +111,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
     const checkpoint::Bundle bundle(path);
     if (vh::find_first(bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight",
                                 "mm.2.weight"}) == nullptr) {
-        throw std::runtime_error("vision weights: no vision tower in " + path.string());
+        throw std::runtime_error("vision weights: no vision tower in " + os::path_utf8(path));
     }
 
     constexpr std::size_t k_h = vk::k_hidden;

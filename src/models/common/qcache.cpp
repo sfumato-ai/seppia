@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "models/common/qcache.h"
 
 #include "core/host/log.h"
@@ -32,7 +33,7 @@ uint64_t hash_file_meta(uint64_t h, const std::filesystem::path& p) {
     const uint64_t sz = std::filesystem::file_size(p, ec);
     const auto mtime = std::filesystem::last_write_time(p, ec);
     const auto ticks = static_cast<uint64_t>(mtime.time_since_epoch().count());
-    h = math::hash_combine(h, math::fnv1a64(p.filename().string()));
+    h = math::hash_combine(h, math::fnv1a64(os::path_utf8(p.filename())));
     h = math::hash_combine(h, sz);
     h = math::hash_combine(h, ticks);
     return h;
@@ -97,7 +98,7 @@ uint64_t fingerprint(const std::filesystem::path& model_path) {
     std::error_code ec;
     const fs::path canonical = fs::weakly_canonical(model_path, ec);
     const fs::path& base = ec ? model_path : canonical;
-    uint64_t h = math::fnv1a64(base.filename().string());
+    uint64_t h = math::fnv1a64(os::path_utf8(base.filename()));
 
     if (fs::is_regular_file(base, ec)) {
         h = math::hash_combine(h, 1u);
@@ -109,16 +110,16 @@ uint64_t fingerprint(const std::filesystem::path& model_path) {
         std::vector<fs::path> fallback;
         for (const auto& entry : fs::directory_iterator(base, ec)) {
             if (!entry.is_regular_file(ec)) continue;
-            const std::string ext = parse::ascii_lower(entry.path().extension().string());
+            const std::string ext = parse::ascii_lower(os::path_utf8(entry.path().extension()));
             if (ext == ".safetensors") {
                 shards.push_back(entry.path());
-            } else if (!entry.path().filename().string().starts_with('.')) {
+            } else if (!os::path_utf8(entry.path().filename()).starts_with('.')) {
                 fallback.push_back(entry.path());
             }
         }
         auto& files = shards.empty() ? fallback : shards;
         std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
-            return a.filename().string() < b.filename().string();
+            return os::path_utf8(a.filename()) < os::path_utf8(b.filename());
         });
         h = math::hash_combine(h, static_cast<uint64_t>(files.size()));
         for (const fs::path& f : files) h = hash_file_meta(h, f);
@@ -222,7 +223,7 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, ec);
         if (ec) {
-            log::warn("qcache: unable to create directory " + parent.string() + ": " + ec.message());
+            log::warn("qcache: unable to create directory " + os::path_utf8(parent) + ": " + ec.message());
             return false;
         }
     }
@@ -271,13 +272,13 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     auto fail_write = [&](std::string_view detail) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp_path, rm_ec);
-        log::warn("qcache: " + std::string(detail) + " " + file_path.string());
+        log::warn("qcache: " + std::string(detail) + " " + os::path_utf8(file_path));
         return false;
     };
 
     std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
-        log::warn("qcache: unable to write " + file_path.string());
+        log::warn("qcache: unable to write " + os::path_utf8(file_path));
         return false;
     }
 

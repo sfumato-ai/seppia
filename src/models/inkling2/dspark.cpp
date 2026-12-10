@@ -70,7 +70,7 @@ std::filesystem::path find_dspark_in_dir(const std::filesystem::path& dir) {
     std::error_code ec;
     for (const fs::directory_entry& entry : fs::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
-        const std::string lower = parse::ascii_lower(entry.path().filename().string());
+        const std::string lower = parse::ascii_lower(os::path_utf8(entry.path().filename()));
         if (lower.starts_with("dspark-") && lower.ends_with(".gguf")) {
             ggufs.push_back(entry.path());
         }
@@ -90,11 +90,11 @@ std::filesystem::path resolve_weights_file(const Settings& settings,
         if (fs::is_directory(explicit_path)) {
             if (fs::path found = find_dspark_in_dir(explicit_path); !found.empty()) return found;
             throw std::runtime_error("draft::dspark: no mtp.safetensors or dspark-*.gguf in " +
-                                     explicit_path.string());
+                                     os::path_utf8(explicit_path));
         }
         if (!fs::is_regular_file(explicit_path)) {
             throw std::runtime_error("draft::dspark: weights file not found: " +
-                                     explicit_path.string());
+                                     os::path_utf8(explicit_path));
         }
         return explicit_path;
     }
@@ -110,7 +110,7 @@ std::filesystem::path resolve_weights_file(const Settings& settings,
     }
     throw std::runtime_error(
         "draft::dspark: unable to locate mtp.safetensors or dspark-*.gguf near " +
-        model_path.string());
+        os::path_utf8(model_path));
 }
 
 bool shape_matches(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& info,
@@ -227,7 +227,7 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
 
     uint64_t fp = math::fnv1a64("seppia.draft.dspark.v2");
     fp = math::hash_combine(fp, static_cast<uint64_t>(Kind::dspark));
-    fp = math::hash_combine(fp, math::fnv1a64(weights_file.filename().string()));
+    fp = math::hash_combine(fp, math::fnv1a64(os::path_utf8(weights_file.filename())));
     std::error_code fs_ec;
     fp = math::hash_combine(fp, static_cast<uint64_t>(std::filesystem::file_size(weights_file, fs_ec)));
     fp = math::hash_combine(fp, static_cast<uint64_t>(bundle.size()));

@@ -122,6 +122,38 @@ int main() {
         fs::remove_all(spill_dir, ec);
     }
 
+    {
+        Slab prot_slab(1024, 256);
+        const auto s1 = prot_slab.alloc(make_entry({1, 2}), 256);
+        const auto s2 = prot_slab.alloc(make_entry({3, 4}), 256);
+        const auto s3 = prot_slab.alloc(make_entry({5, 6}), 256);
+        SEPPIA_TEST_CHECK(s1.has_value() && s2.has_value() && s3.has_value());
+
+        std::vector<SlabEvicted> ev;
+        const auto s4 = prot_slab.alloc(make_entry({7, 8}), 512, &ev, s1->id);
+        SEPPIA_TEST_CHECK(s4.has_value());
+        SEPPIA_TEST_CHECK(prot_slab.meta(s1->id) != nullptr);
+        SEPPIA_TEST_CHECK(prot_slab.meta(s2->id) == nullptr);
+
+        ev.clear();
+        const auto sup = prot_slab.alloc(make_entry({1, 2, 3, 4}), 256, &ev, s1->id);
+        SEPPIA_TEST_CHECK(sup.has_value());
+        SEPPIA_TEST_CHECK(prot_slab.meta(s1->id) != nullptr);
+
+        Slab frag_slab(1024, 256);
+        const auto f1 = frag_slab.alloc(make_entry({10, 11}), 256);
+        const auto f2 = frag_slab.alloc(make_entry({20, 21}), 256);
+        const auto f3 = frag_slab.alloc(make_entry({30, 31}), 256);
+        SEPPIA_TEST_CHECK(f1.has_value() && f2.has_value() && f3.has_value());
+        ev.clear();
+        const auto too_wide = frag_slab.alloc(make_entry({40, 41}), 768, &ev, f2->id);
+        SEPPIA_TEST_CHECK(!too_wide.has_value());
+        SEPPIA_TEST_CHECK(ev.empty());
+        SEPPIA_TEST_CHECK(frag_slab.meta(f1->id) != nullptr);
+        SEPPIA_TEST_CHECK(frag_slab.meta(f2->id) != nullptr);
+        SEPPIA_TEST_CHECK(frag_slab.meta(f3->id) != nullptr);
+    }
+
     const auto all_cleared = slab.clear();
     SEPPIA_TEST_CHECK(!all_cleared.empty());
     SEPPIA_TEST_CHECK(slab.usage().slots_used == 0);

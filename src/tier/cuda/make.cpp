@@ -33,7 +33,7 @@ class CudaDisk final : public Store {
     std::shared_ptr<const Meta> meta(uint64_t id) const override { return inner_->meta(id); }
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
-                                 Stream stream) override {
+                                 Stream stream, uint64_t protected_id = 0) override {
         const std::size_t total_bytes = validate_spans(src, "CudaDisk", "park");
         std::vector<std::byte> host(total_bytes);
         if (total_bytes > 0) {
@@ -41,7 +41,7 @@ class CudaDisk final : public Store {
         }
         copy_spans_d2h(host.data(), src, stream);
         if (total_bytes > 0) cuda::sync_download(stream);
-        return inner_->park_bytes(std::move(entry), host);
+        return inner_->park_bytes(std::move(entry), host, protected_id);
     }
 
     bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) override {
@@ -63,8 +63,9 @@ class CudaDisk final : public Store {
         return true;
     }
 
-    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
-        return inner_->park_bytes(std::move(entry), blob);
+    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
+                                       uint64_t protected_id = 0) override {
+        return inner_->park_bytes(std::move(entry), blob, protected_id);
     }
 
     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {

@@ -2121,7 +2121,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     uint64_t h = 14695981039346656037ULL;
     h = math::fnv1a64(&model, sizeof(model), h);
-    const std::string path_s = cfg.model_path.string();
+    const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
     if (ld.exl3_dense_count() > 0 || ld.exl3_transcoded_count() > 0 || ld.exl3_moe_layers() > 0) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));
@@ -2240,7 +2240,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
 
     uint64_t h = 14695981039346656037ULL;
     h = math::fnv1a64(&model, sizeof(model), h);
-    const std::string path_s = cfg.model_path.string();
+    const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
     h = math::fnv1a64(&mtp_idx, sizeof(mtp_idx), h);
     w->hash = h;

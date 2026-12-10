@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "core/cuda/check.h"
 #include "core/cuda/uploader.h"
 #include "core/host/check.h"
@@ -720,7 +721,7 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
 
 uint64_t compute_model_hash(const checkpoint::Bundle& bundle,
                             const weights::Policy& resolved) noexcept {
-    uint64_t h = math::fnv1a64(bundle.path().filename().string());
+    uint64_t h = math::fnv1a64(os::path_utf8(bundle.path().filename()));
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.container()));
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.size()));
     h = math::hash_combine(h, weights::hash(resolved));

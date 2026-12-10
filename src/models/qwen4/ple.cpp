@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "models/qwen4/ple.h"
 
 #include "core/host/check.h"
@@ -338,7 +339,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
 
     std::unordered_map<std::string, std::size_t> file_idx;
     auto map_file = [&](const std::filesystem::path& path) -> std::size_t {
-        const std::string key = path.string();
+        const std::string key = os::path_utf8(path);
         if (auto it = file_idx.find(key); it != file_idx.end()) {
             return it->second;
         }

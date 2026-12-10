@@ -3,6 +3,7 @@
 #include "core/cuda/check.h"
 #include "core/host/log.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "core/host/parse.h"
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
@@ -481,7 +482,7 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
     const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
     fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
     if (dir.filename().empty()) dir = dir.parent_path();
-    const std::string stem = parse::ascii_lower(dir.filename().string());
+    const std::string stem = parse::ascii_lower(os::path_utf8(dir.filename()));
     const std::array<std::pair<fs::path, std::string>, 4> wanted{{
         {dir, "dflash2"},
         {dir.parent_path(), stem + "-dflash2"},
@@ -492,7 +493,7 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
         if (root.empty()) continue;
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             if (!it->is_directory(ec)) continue;
-            if (parse::ascii_lower(it->path().filename().string()) != name) continue;
+            if (parse::ascii_lower(os::path_utf8(it->path().filename())) != name) continue;
             if (dflash2::is_dflash2_checkpoint(it->path())) return it->path();
         }
         ec.clear();

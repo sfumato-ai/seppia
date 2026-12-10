@@ -438,7 +438,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error(path.string() + ": cannot open (win32 error " +
+        throw std::runtime_error(path_utf8(path) + ": cannot open (win32 error " +
                                  std::to_string(GetLastError()) + ")");
     }
     BY_HANDLE_FILE_INFORMATION info{};
@@ -446,13 +446,13 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
         (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
         GetFileType(file) != FILE_TYPE_DISK) {
         CloseHandle(file);
-        throw std::runtime_error(path.string() + ": not a regular file");
+        throw std::runtime_error(path_utf8(path) + ": not a regular file");
     }
     LARGE_INTEGER li{};
     if (!GetFileSizeEx(file, &li) || li.QuadPart < 0) {
         const DWORD err = GetLastError();
         CloseHandle(file);
-        throw std::runtime_error(path.string() + ": cannot stat (win32 error " +
+        throw std::runtime_error(path_utf8(path) + ": cannot stat (win32 error " +
                                  std::to_string(err) + ")");
     }
     size_ = static_cast<std::size_t>(li.QuadPart);
@@ -465,7 +465,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
         const DWORD err = GetLastError();
         CloseHandle(file);
         size_ = 0;
-        throw std::runtime_error(path.string() + ": CreateFileMappingW failed (win32 error " +
+        throw std::runtime_error(path_utf8(path) + ": CreateFileMappingW failed (win32 error " +
                                  std::to_string(err) + ")");
     }
     void* view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
@@ -474,24 +474,24 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     CloseHandle(file);
     if (!view) {
         size_ = 0;
-        throw std::runtime_error(path.string() + ": MapViewOfFile failed (win32 error " +
+        throw std::runtime_error(path_utf8(path) + ": MapViewOfFile failed (win32 error " +
                                  std::to_string(err) + ")");
     }
     data_ = static_cast<const std::byte*>(view);
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        throw std::runtime_error(path.string() + ": cannot open: " + std::generic_category().message(errno));
+        throw std::runtime_error(path_utf8(path) + ": cannot open: " + std::generic_category().message(errno));
     }
     struct stat st {};
     if (::fstat(fd, &st) != 0) {
         const int err = errno;
         ::close(fd);
-        throw std::runtime_error(path.string() + ": cannot stat: " + std::generic_category().message(err));
+        throw std::runtime_error(path_utf8(path) + ": cannot stat: " + std::generic_category().message(err));
     }
     if (!S_ISREG(st.st_mode)) {
         ::close(fd);
-        throw std::runtime_error(path.string() + ": not a regular file");
+        throw std::runtime_error(path_utf8(path) + ": not a regular file");
     }
     size_ = static_cast<std::size_t>(st.st_size);
     if (size_ == 0) {
@@ -503,7 +503,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     ::close(fd);
     if (view == MAP_FAILED) {
         size_ = 0;
-        throw std::runtime_error(path.string() + ": mmap failed: " + std::generic_category().message(err));
+        throw std::runtime_error(path_utf8(path) + ": mmap failed: " + std::generic_category().message(err));
     }
     data_ = static_cast<const std::byte*>(view);
 #endif
@@ -938,7 +938,7 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
     }
     bool invalid_param = false;
     const std::size_t done =
-        read_overlapped(h, path_.string(), "NO_BUFFERING", aligned_offset_bytes, aligned_dst,
+        read_overlapped(h, path_utf8(path_), "NO_BUFFERING", aligned_offset_bytes, aligned_dst,
                         aligned_bytes, expected, align, &invalid_param);
     if (invalid_param) direct_->align_bytes.store(0, std::memory_order_release);
     if (invalid_param || done < expected) fallback_copy(done);
@@ -962,14 +962,14 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
             }
             continue;
         }
-        if (n == 0) throw std::runtime_error(path_.string() + ": unexpected EOF in read_direct");
+        if (n == 0) throw std::runtime_error(path_utf8(path_) + ": unexpected EOF in read_direct");
         if (errno == EINTR) continue;
         if (errno == EINVAL) {
             direct_->align_bytes.store(0, std::memory_order_release);
             fallback_copy(done);
             return;
         }
-        throw std::runtime_error(path_.string() + ": pread O_DIRECT failed: " +
+        throw std::runtime_error(path_utf8(path_) + ": pread O_DIRECT failed: " +
                                  std::generic_category().message(errno));
     }
 #endif
@@ -1019,7 +1019,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
         });
         HANDLE h = static_cast<HANDLE>(direct_->cached_handle);
         if (h && h != INVALID_HANDLE_VALUE) {
-            (void)read_overlapped(h, path_.string(), "SEQUENTIAL_SCAN", offset_bytes, dst, bytes,
+            (void)read_overlapped(h, path_utf8(path_), "SEQUENTIAL_SCAN", offset_bytes, dst, bytes,
                                   bytes, 0, nullptr);
             return;
         }
@@ -1043,11 +1043,11 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
                 const ssize_t got = ::pread(fd, out, want, static_cast<off_t>(off));
                 if (got < 0) {
                     if (errno == EINTR) continue;
-                    throw std::runtime_error(path_.string() + ": pread cached failed: " +
+                    throw std::runtime_error(path_utf8(path_) + ": pread cached failed: " +
                                              std::generic_category().message(errno));
                 }
                 if (got == 0) {
-                    throw std::runtime_error(path_.string() + ": unexpected EOF in read_cached");
+                    throw std::runtime_error(path_utf8(path_) + ": unexpected EOF in read_cached");
                 }
                 out += got;
                 off += static_cast<std::size_t>(got);
@@ -1063,13 +1063,13 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
 template <class Out>
 Out read_stream(const fs::path& path) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) throw std::runtime_error(path.string() + ": cannot open");
+    if (!in) throw std::runtime_error(path_utf8(path) + ": cannot open");
     const std::streamoff sz = in.tellg();
-    if (sz < 0) throw std::runtime_error(path.string() + ": cannot determine size");
+    if (sz < 0) throw std::runtime_error(path_utf8(path) + ": cannot determine size");
     Out out(static_cast<std::size_t>(sz), typename Out::value_type{});
     in.seekg(0, std::ios::beg);
     if (sz > 0 && !in.read(reinterpret_cast<char*>(out.data()), sz)) {
-        throw std::runtime_error(path.string() + ": read failed");
+        throw std::runtime_error(path_utf8(path) + ": read failed");
     }
     return out;
 }
@@ -1086,14 +1086,14 @@ FileHandle open_readonly(const fs::path& path) {
                            nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("os::open_readonly: cannot open " + path.string() +
+        throw std::runtime_error("os::open_readonly: cannot open " + path_utf8(path) +
                                  " (win32 error " + std::to_string(GetLastError()) + ")");
     }
     return reinterpret_cast<FileHandle>(h);
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        throw std::runtime_error("os::open_readonly: cannot open " + path.string() + ": " +
+        throw std::runtime_error("os::open_readonly: cannot open " + path_utf8(path) + ": " +
                                  std::generic_category().message(errno));
     }
     return static_cast<FileHandle>(fd);
@@ -1159,21 +1159,70 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         fs::remove(tmp, ec);
         return;
     }
-    throw std::runtime_error(tmp.string() + ": MoveFileExW failed (win32 error " +
+    throw std::runtime_error(path_utf8(tmp) + ": MoveFileExW failed (win32 error " +
                              std::to_string(err) + ")");
 #else
     (void)accept_existing_on_race;
     std::error_code ec;
     fs::rename(tmp, final_path, ec);
-    if (ec) throw std::runtime_error(tmp.string() + ": rename failed: " + ec.message());
+    if (ec) throw std::runtime_error(path_utf8(tmp) + ": rename failed: " + ec.message());
 #endif
 }
+
+#ifdef _WIN32
+std::wstring win_utf8_to_wide(std::string_view s) {
+    if (s.empty()) return {};
+    const int n =
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n) <= 0) {
+        return {};
+    }
+    return out;
+}
+
+std::string win_wide_to_utf8(std::wstring_view s) {
+    if (s.empty()) return {};
+    const int n =
+        WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr,
+                            nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n,
+                            nullptr, nullptr) <= 0) {
+        return {};
+    }
+    return out;
+}
+
+std::wstring win_env_wide(const wchar_t* name) {
+    DWORD cap = GetEnvironmentVariableW(name, nullptr, 0);
+    while (cap > 0) {
+        std::wstring out(static_cast<std::size_t>(cap), L'\0');
+        const DWORD got = GetEnvironmentVariableW(name, out.data(), cap);
+        if (got == 0) return {};
+        if (got < cap) {
+            out.resize(got);
+            return out;
+        }
+        cap = got;
+    }
+    return {};
+}
+#endif
 
 void* open_library(std::initializer_list<const char*> names) noexcept {
     for (const char* name : names) {
         if (!name || !*name) continue;
 #ifdef _WIN32
-        if (HMODULE lib = LoadLibraryA(name)) return reinterpret_cast<void*>(lib);
+        try {
+            const std::wstring w = win_utf8_to_wide(name);
+            if (!w.empty()) {
+                if (HMODULE lib = LoadLibraryW(w.c_str())) return reinterpret_cast<void*>(lib);
+            }
+        } catch (...) {
+        }
 #else
         if (void* lib = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL)) return lib;
 #endif
@@ -1686,27 +1735,32 @@ bool enable_utf8_output() noexcept {
 }
 
 fs::path home_dir() {
-    if (const std::string home = env_var("HOME"); !home.empty()) return fs::path(home);
 #ifdef _WIN32
-    if (const std::string prof = env_var("USERPROFILE"); !prof.empty()) {
-        return fs::path(prof);
-    }
-    const std::string drive = env_var("HOMEDRIVE");
-    const std::string path = env_var("HOMEPATH");
+    if (const std::wstring home = win_env_wide(L"HOME"); !home.empty()) return fs::path(home);
+    if (const std::wstring prof = win_env_wide(L"USERPROFILE"); !prof.empty()) return fs::path(prof);
+    const std::wstring drive = win_env_wide(L"HOMEDRIVE");
+    const std::wstring path = win_env_wide(L"HOMEPATH");
     if (!drive.empty() && !path.empty()) return fs::path(drive + path);
-#endif
     return {};
+#else
+    if (const std::string home = env_var("HOME"); !home.empty()) return path_from_utf8(home);
+    return {};
+#endif
 }
 
 std::string env_var(const char* name) {
     if (!name || !*name) return {};
 #ifdef _WIN32
-    char* buf = nullptr;
+    const std::wstring wname = win_utf8_to_wide(name);
+    if (wname.empty()) return {};
+    wchar_t* buf = nullptr;
     std::size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
-    std::string out(buf);
-    std::free(buf);
-    return out;
+    if (_wdupenv_s(&buf, &len, wname.c_str()) != 0 || !buf) return {};
+    struct FreeGuard {
+        wchar_t* ptr = nullptr;
+        ~FreeGuard() noexcept { std::free(ptr); }
+    } guard{buf};
+    return win_wide_to_utf8(guard.ptr);
 #else
     const char* val = std::getenv(name);
     return val ? std::string(val) : std::string{};
@@ -1716,7 +1770,10 @@ std::string env_var(const char* name) {
 void set_env(const char* name, const char* value) {
     if (!name || !*name) return;
 #ifdef _WIN32
-    _putenv_s(name, value ? value : "");
+    const std::wstring wname = win_utf8_to_wide(name);
+    if (wname.empty()) return;
+    const std::wstring wval = value ? win_utf8_to_wide(value) : std::wstring{};
+    _wputenv_s(wname.c_str(), wval.c_str());
 #else
     if (value != nullptr) {
         ::setenv(name, value, 1);
@@ -1729,7 +1786,9 @@ void set_env(const char* name, const char* value) {
 void unset_env(const char* name) {
     if (!name || !*name) return;
 #ifdef _WIN32
-    _putenv_s(name, "");
+    const std::wstring wname = win_utf8_to_wide(name);
+    if (wname.empty()) return;
+    _wputenv_s(wname.c_str(), L"");
 #else
     ::unsetenv(name);
 #endif
@@ -1769,7 +1828,9 @@ std::string local_time_hms_ms() {
 fs::path unique_temp_path(const fs::path& target) {
     static std::atomic<uint64_t> seq{0};
     const uint64_t tag = seq.fetch_add(1, std::memory_order_relaxed);
-    return target.string() + ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag);
+    fs::path out = target;
+    out += ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag);
+    return out;
 }
 
 }  // namespace seppia::os

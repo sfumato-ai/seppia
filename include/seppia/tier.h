@@ -90,10 +90,11 @@ class Store {
     virtual std::shared_ptr<const Meta> meta(uint64_t id) const = 0;
 
     virtual std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
-                                         Stream stream) = 0;
+                                         Stream stream, uint64_t protected_id = 0) = 0;
     virtual bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) = 0;
 
-    virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) = 0;
+    virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
+                                               uint64_t protected_id = 0) = 0;
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
 
     virtual void remove(uint64_t id) = 0;

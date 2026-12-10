@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "models/common/suffix.h"
 
 #include "core/host/check.h"
@@ -142,18 +143,18 @@ SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
 void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     os::MappedFile mf(path);
     if (mf.size() < sizeof(SuffixCorpusHeader)) {
-        throw std::runtime_error(path.string() + ": suffix corpus too small");
+        throw std::runtime_error(os::path_utf8(path) + ": suffix corpus too small");
     }
     SuffixCorpusHeader hdr{};
     std::memcpy(&hdr, mf.data(), sizeof(hdr));
     if (std::memcmp(hdr.magic, "SEPSUF01", 8) != 0) {
-        throw std::runtime_error(path.string() + ": invalid suffix corpus magic");
+        throw std::runtime_error(os::path_utf8(path) + ": invalid suffix corpus magic");
     }
     if (hdr.endian_tag != k_suffix_endian_tag) {
-        throw std::runtime_error(path.string() + ": suffix corpus endianness mismatch");
+        throw std::runtime_error(os::path_utf8(path) + ": suffix corpus endianness mismatch");
     }
     if (hdr.version != k_suffix_corpus_version) {
-        throw std::runtime_error(path.string() + ": unsupported suffix corpus version " +
+        throw std::runtime_error(os::path_utf8(path) + ": unsupported suffix corpus version " +
                                  std::to_string(hdr.version));
     }
     if (hdr.num_entries > hdr.num_tokens || hdr.tokens_offset < sizeof(SuffixCorpusHeader) ||
@@ -161,24 +162,24 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
         (hdr.tokens_offset % sizeof(int32_t)) != 0 || (hdr.sa_offset % sizeof(uint32_t)) != 0 ||
         hdr.max_depth < 3 || hdr.max_depth > static_cast<uint32_t>(k_suffix_max_match) ||
         hdr.num_tokens > (std::size_t{1} << 31)) {
-        throw std::runtime_error(path.string() + ": corrupt suffix corpus header");
+        throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus header");
     }
     const uint64_t tok_bytes = hdr.num_tokens * sizeof(int32_t);
     const uint64_t sa_bytes = hdr.num_entries * sizeof(uint32_t);
     if (hdr.tokens_offset > mf.size() || tok_bytes > mf.size() - hdr.tokens_offset ||
         hdr.sa_offset > mf.size() || sa_bytes > mf.size() - hdr.sa_offset) {
-        throw std::runtime_error(path.string() + ": truncated suffix corpus payload");
+        throw std::runtime_error(os::path_utf8(path) + ": truncated suffix corpus payload");
     }
     const uint64_t tokens_end = hdr.tokens_offset + tok_bytes;
     const uint64_t sa_end = hdr.sa_offset + sa_bytes;
     if (!(tokens_end <= hdr.sa_offset || sa_end <= hdr.tokens_offset)) {
-        throw std::runtime_error(path.string() + ": overlapping suffix corpus payload");
+        throw std::runtime_error(os::path_utf8(path) + ": overlapping suffix corpus payload");
     }
     const auto* toks = reinterpret_cast<const int32_t*>(mf.data() + hdr.tokens_offset);
     const auto* sa = reinterpret_cast<const uint32_t*>(mf.data() + hdr.sa_offset);
     if (hdr.num_entries > 0 &&
         (sa[0] >= hdr.num_tokens || sa[hdr.num_entries - 1] >= hdr.num_tokens)) {
-        throw std::runtime_error(path.string() + ": corrupt suffix corpus SA bounds");
+        throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus SA bounds");
     }
 
     corpus_file_ = std::move(mf);
@@ -435,7 +436,7 @@ void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
     const std::filesystem::path tmp = os::unique_temp_path(out_path);
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) throw std::runtime_error(tmp.string() + ": failed to open for writing");
+        if (!f) throw std::runtime_error(os::path_utf8(tmp) + ": failed to open for writing");
         f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!tokens.empty()) {
             f.write(reinterpret_cast<const char*>(tokens.data()),
@@ -448,7 +449,7 @@ void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
         if (!f.good()) {
             std::error_code ec;
             std::filesystem::remove(tmp, ec);
-            throw std::runtime_error(out_path.string() + ": write failed");
+            throw std::runtime_error(os::path_utf8(out_path) + ": write failed");
         }
     }
     os::atomic_replace(tmp, out_path);

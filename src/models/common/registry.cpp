@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "models/common/registry.h"
 
 #include "core/host/gguf.h"
@@ -21,7 +22,7 @@ namespace seppia::models {
 namespace {
 
 bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
-    return parse::ascii_lower(p.extension().string()) == ext;
+    return parse::ascii_lower(os::path_utf8(p.extension())) == ext;
 }
 
 std::optional<std::filesystem::path> find_single_gguf(const std::filesystem::path& dir) {
@@ -30,7 +31,7 @@ std::optional<std::filesystem::path> find_single_gguf(const std::filesystem::pat
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
         if (!entry.is_regular_file()) continue;
         if (!has_extension_ci(entry.path(), ".gguf")) continue;
-        if (!found || entry.path().filename().string() < found->filename().string()) {
+        if (!found || os::path_utf8(entry.path().filename()) < os::path_utf8(found->filename())) {
             found = entry.path();
         }
     }
@@ -203,7 +204,7 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
     const std::filesystem::path cfg_path = dir / "config.json";
     if (std::filesystem::is_regular_file(cfg_path)) {
         std::ifstream f(cfg_path);
-        if (!f) throw std::runtime_error("models::detect_model: cannot open " + cfg_path.string());
+        if (!f) throw std::runtime_error("models::detect_model: cannot open " + os::path_utf8(cfg_path));
         nlohmann::json j = nlohmann::json::parse(f);
         parse_json_config(j, out);
         return out;

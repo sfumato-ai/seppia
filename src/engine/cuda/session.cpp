@@ -98,7 +98,7 @@ void Session::wait_pending_park() {
     park_pending_ = false;
 }
 
-bool Session::park_checkpoint(bool warmed_prefix) {
+bool Session::park_checkpoint(bool warmed_prefix, uint64_t protected_id) {
     if (store_ == nullptr || !has_checkpoint_) return false;
     if (checkpoint_parked_ && !warmed_prefix) {
         wait_pending_park();
@@ -123,7 +123,8 @@ bool Session::park_checkpoint(bool warmed_prefix) {
         const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans();
         src.insert(src.end(), draft_spans.begin(), draft_spans.end());
     }
-    const bool ok = store_->park(std::move(entry), src, runtime_.stream()).has_value();
+    const bool ok =
+        store_->park(std::move(entry), src, runtime_.stream(), protected_id).has_value();
     if (ok) checkpoint_parked_ = true;
     return ok;
 }
@@ -155,7 +156,7 @@ void Session::park_checkpoint_async() {
 
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
-    entry.warmed_prefix = warmed_prefix;
+    entry.warmed_prefix = false;
     entry.runtime_metadata = runtime_.checkpoint_metadata();
     if (drafter_ != nullptr) {
         const std::span<const int32_t> ctx = drafter_->context_tokens();
@@ -243,6 +244,8 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
             }
         }
         if (parked_meta == nullptr) {
+            perf::state().note("tier_restore_meta_reject",
+                               "parked prefix rejected due to metadata/drafter incompatibility");
             parked_match.reset();
         }
     }
@@ -250,7 +253,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
     if (parked_match.has_value()) {
         const uint64_t restore_id = parked_match->id;
         const int matched = static_cast<int>(parked_meta->entry.tokens.size());
-        park_checkpoint();
+        park_checkpoint(false, restore_id);
         wait_pending_park();
 
         std::vector<DeviceSpan> parked_dst = runtime_.park_write_spans(matched);

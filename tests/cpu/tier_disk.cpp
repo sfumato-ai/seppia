@@ -477,6 +477,48 @@ void test_layout_v3_metadata_and_corruption() {
     }
 }
 
+void test_protected_id_survives_park() {
+    test::TempDir tmp("disk_prot");
+    auto store = disk::open(tmp.path(), 512, make_fp());
+
+    const auto b1 = make_blob(200, 1);
+    const auto b2 = make_blob(200, 2);
+    const auto b3 = make_blob(200, 3);
+    const auto id1 = store->park_bytes(make_entry({1, 2, 3}), b1);
+    const auto id2 = store->park_bytes(make_entry({4, 5, 6}), b2);
+    SEPPIA_TEST_CHECK(id1.has_value() && id2.has_value());
+
+    const auto id3 = store->park_bytes(make_entry({7, 8, 9}), b3, *id1);
+    SEPPIA_TEST_CHECK(id3.has_value());
+    SEPPIA_TEST_CHECK(store->meta(*id1) != nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id2) == nullptr);
+    expect_blob(*store, *id1, b1);
+
+    const auto id_sup = store->park_bytes(make_entry({1, 2, 3, 4}), b2, *id1);
+    SEPPIA_TEST_CHECK(id_sup.has_value());
+    SEPPIA_TEST_CHECK(store->meta(*id1) != nullptr);
+
+    const auto big = make_blob(400, 4);
+    SEPPIA_TEST_CHECK(!store->park_bytes(make_entry({9, 9}), big, *id1).has_value());
+    SEPPIA_TEST_CHECK(store->meta(*id1) != nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id_sup) != nullptr);
+
+    test::TempDir tmp2("disk_prot_warm");
+    auto store2 = disk::open(tmp2.path(), 512, make_fp());
+    auto warm = make_entry({10, 20});
+    warm.warmed_prefix = true;
+    const auto w_id = store2->park_bytes(warm, make_blob(150, 5));
+    const auto p_id = store2->park_bytes(make_entry({30, 40}), make_blob(150, 6));
+    const auto o_id = store2->park_bytes(make_entry({50, 60}), make_blob(150, 7));
+    SEPPIA_TEST_CHECK(w_id.has_value() && p_id.has_value() && o_id.has_value());
+
+    SEPPIA_TEST_CHECK(
+        !store2->park_bytes(make_entry({70, 80}), make_blob(250, 8), *p_id).has_value());
+    SEPPIA_TEST_CHECK(store2->meta(*w_id) != nullptr);
+    SEPPIA_TEST_CHECK(store2->meta(*p_id) != nullptr);
+    SEPPIA_TEST_CHECK(store2->meta(*o_id) != nullptr);
+}
+
 }
 
 int main() {
@@ -491,5 +533,6 @@ int main() {
         test_failed_warm_replacement_keeps_snapshot();
         test_unremovable_snapshot_does_not_hide_shorter_prefix();
         test_layout_v3_metadata_and_corruption();
+        test_protected_id_survives_park();
     });
 }

@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "core/host/checkpoint.h"
 
 #include "core/host/parse.h"
@@ -12,7 +13,7 @@ namespace seppia::checkpoint {
 bool is_gguf_file(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
     if (!fs::is_regular_file(path)) return false;
-    if (parse::ascii_lower(path.extension().string()) == ".gguf") return true;
+    if (parse::ascii_lower(os::path_utf8(path.extension())) == ".gguf") return true;
     std::ifstream in(path, std::ios::binary);
     char magic[4]{};
     return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
@@ -42,8 +43,8 @@ std::filesystem::path canonical_key(const std::filesystem::path& p) {
 
 std::vector<std::filesystem::path> discover_split_gguf_siblings(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
-    if (parse::ascii_lower(path.extension().string()) != ".gguf") return {};
-    const std::string stem = path.stem().string();
+    if (parse::ascii_lower(os::path_utf8(path.extension())) != ".gguf") return {};
+    const std::string stem = os::path_utf8(path.stem());
     const std::size_t of_pos = stem.rfind("-of-");
     if (of_pos == std::string::npos || of_pos < 2) return {};
 
@@ -58,7 +59,7 @@ std::vector<std::filesystem::path> discover_split_gguf_siblings(const std::files
     if (!parse_decimal(idx_sv, idx) || idx != 1) return {};
 
     const std::string prefix = stem.substr(0, of_pos - width - 1);
-    const std::string ext = path.extension().string();
+    const std::string ext = os::path_utf8(path.extension());
     const fs::path parent = path.parent_path();
 
     std::vector<fs::path> siblings;
@@ -101,7 +102,7 @@ Bundle::Bundle(const std::filesystem::path& path, std::span<const std::filesyste
 
     for (const auto& extra : extra_paths) {
         if (!extra.empty()) {
-            throw std::runtime_error("checkpoint " + path_.string() +
+            throw std::runtime_error("checkpoint " + os::path_utf8(path_) +
                                      ": extra GGUF paths require a GGUF checkpoint");
         }
     }
@@ -137,7 +138,7 @@ void Bundle::add_gguf_file(const std::filesystem::path& file_path, bool external
     index_.reserve(index_.size() + gf->tensors().size());
     for (const gguf::TensorInfo& t : gf->tensors()) {
         if (index_.contains(t.name)) {
-            throw std::runtime_error("checkpoint " + path_.string() + ": duplicate tensor " +
+            throw std::runtime_error("checkpoint " + os::path_utf8(path_) + ": duplicate tensor " +
                                      t.name);
         }
         TensorInfo info{
@@ -173,7 +174,7 @@ const TensorInfo* Bundle::find(std::string_view name) const noexcept {
 const TensorInfo& Bundle::require(std::string_view name) const {
     const TensorInfo* t = find(name);
     if (!t) {
-        throw std::runtime_error("checkpoint " + path_.string() + ": missing tensor " +
+        throw std::runtime_error("checkpoint " + os::path_utf8(path_) + ": missing tensor " +
                                  std::string(name));
     }
     return *t;
@@ -182,7 +183,7 @@ const TensorInfo& Bundle::require(std::string_view name) const {
 void Bundle::read_bytes(std::string_view name, void* dst, std::size_t dst_bytes) const {
     const TensorInfo& t = require(name);
     if (dst_bytes != t.bytes) {
-        throw std::runtime_error("checkpoint " + path_.string() + ": tensor " + std::string(name) +
+        throw std::runtime_error("checkpoint " + os::path_utf8(path_) + ": tensor " + std::string(name) +
                                  " size mismatch (got " + std::to_string(dst_bytes) + ", need " +
                                  std::to_string(t.bytes) + ")");
     }
@@ -200,7 +201,7 @@ std::vector<float> Bundle::read_f32(std::string_view name) const {
     if (!gguf_files_.empty()) {
         const auto it = index_.find(name);
         if (it == index_.end()) {
-            throw std::runtime_error("checkpoint " + path_.string() + ": missing tensor " +
+            throw std::runtime_error("checkpoint " + os::path_utf8(path_) + ": missing tensor " +
                                      std::string(name));
         }
         return tensor_gguf_[it->second]->read_f32(name);

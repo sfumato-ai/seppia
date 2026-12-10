@@ -6,6 +6,7 @@
 #include "models/common/graph.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
+#include "models/qwen4/mtp_window.h"
 #include "models/qwen4/qwen4_internal.h"
 #include "seppia/draft.h"
 
@@ -118,17 +119,18 @@ class MtpDrafter final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     int max_ctx() const noexcept { return max_ctx_tokens_; }
-    bool has_pending_hc(int cell) const noexcept { return cell >= 0 && pending_hc_pos_ == cell; }
+    bool has_pending_hc(int abs_pos) const noexcept { return abs_pos >= 0 && pending_hc_pos_ == abs_pos; }
+    bool in_window(int abs_pos) const noexcept { return window_.contains(abs_pos); }
     void resize_ctx(int fitted_ctx_tokens);
-    void commit_pending_kv(int32_t token, int cell, Stream stream);
+    void commit_pending_kv(int32_t token, int abs_pos, Stream stream);
     void commit_verified_kv(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                            int cell0, Stream stream);
+                            int abs_pos0, Stream stream);
     int32_t propose_d1(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                        float* out_conf, Stream stream);
     int32_t advance_d1(std::span<const int32_t> verified_tokens,
                        const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                        float temperature, uint64_t seed, float* out_conf, Stream stream);
-    draft::Proposal continue_after_d1(int cell0, bool stochastic, float initial_conf,
+    draft::Proposal continue_after_d1(int abs_pos0, bool stochastic, float initial_conf,
                                       Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     draft::Proposal append_suffix_slots(int existing_count, std::span<const int32_t> suffix_tokens,
@@ -144,8 +146,8 @@ class MtpDrafter final : public draft::Drafter {
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     int active_draft_vocab() const noexcept;
     void stage_single_host_embed(int32_t token, Stream stream);
-    void stage_step_inputs(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_cell0,
-                           int chain_cell0, int steps, float temperature, uint64_t seed,
+    void stage_step_inputs(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_pos0,
+                           int chain_pos0, int steps, float temperature, uint64_t seed,
                            Stream stream);
     void emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
                          std::span<const int32_t> host_tokens, const __nv_bfloat16* host_emb_dev,
@@ -161,19 +163,19 @@ class MtpDrafter final : public draft::Drafter {
                          const int64_t* pos_dev, int draft_vocab, bool stochastic) const;
     int run_adaptive_tail(int steps, int draft_vocab, bool stochastic, float initial_conf,
                           bool have_initial_conf, Stream stream);
-    int32_t run_d1_step(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_cell0,
-                        int chain_cell0, int steps, nn::Tensor<const __nv_bfloat16> first_hc_in,
+    int32_t run_d1_step(int32_t anchor_token, std::span<const int32_t> kv_tokens, int kv_pos0,
+                        int chain_pos0, int steps, nn::Tensor<const __nv_bfloat16> first_hc_in,
                         const __nv_bfloat16* kv_hc_rows, MtpGraphMode mode, const void* taps_key,
                         float temperature, uint64_t seed, float* out_conf, Stream stream);
     void emit_chain(nn::Ctx& c, int start_step, int end_step,
                     nn::Tensor<const __nv_bfloat16> first_hc_in, int draft_vocab,
                     bool stochastic) const;
     draft::Proposal make_proposal(int produced, bool stochastic, int draft_vocab) const noexcept;
-    draft::Proposal run_chain(int32_t anchor_token, int cell0,
+    draft::Proposal run_chain(int32_t anchor_token, int abs_pos0,
                               nn::Tensor<const __nv_bfloat16> first_hc_in, float temperature,
                               uint64_t seed, Stream stream);
-    void run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat16* hc_rows_dev, int cell0,
-                      Stream stream);
+    void run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat16* hc_rows_dev,
+                      int abs_pos0, Stream stream);
 
     Qwen4Runtime& rt_;
     std::unique_ptr<MtpWeights> weights_;
@@ -223,8 +225,10 @@ class MtpDrafter final : public draft::Drafter {
 
     model::GraphCache<MtpGraphKey, std::monostate, 32> draft_graphs_;
 
+    MtpWindow window_{};
     int pending_hc_pos_ = -1;
     int ckpt_hc_pos_ = -1;
+    int ckpt_pos_base_ = 0;
     int32_t last_d1_tok_ = 0;
     bool has_checkpoint_ = false;
     std::vector<int32_t> ckpt_ctx_meta_;

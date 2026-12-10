@@ -180,6 +180,16 @@ std::string hex_u64(uint64_t value);
 std::string local_time_hms_ms();
 std::filesystem::path unique_temp_path(const std::filesystem::path& target);
 
+inline std::string path_utf8(const std::filesystem::path& p) {
+    const std::u8string u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+inline std::filesystem::path path_from_utf8(std::string_view s) {
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
 }  // namespace seppia::os
 
 namespace seppia::env {

@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "core/host/safetensors.h"
 
 #include "core/host/convert.h"
@@ -16,7 +17,7 @@ namespace {
 constexpr uint64_t k_max_header_bytes = uint64_t{100} << 20;
 
 [[noreturn]] void fail(const std::filesystem::path& path, std::string_view what) {
-    throw std::runtime_error("safetensors " + path.string() + ": " + std::string(what));
+    throw std::runtime_error("safetensors " + os::path_utf8(path) + ": " + std::string(what));
 }
 
 std::optional<std::size_t> dtype_elem_bytes(std::string_view dtype) noexcept {

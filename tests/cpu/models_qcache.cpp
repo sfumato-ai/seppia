@@ -221,6 +221,17 @@ void test_readonly_and_env_defaults() {
     }
 }
 
+void test_unicode_paths() {
+    test::TempDir tmp("qcache_u8");
+    const std::string utf8_name =
+        "\xE6\xA8\xA1\xE5\x9E\x8B_\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88_\xF0\x9F\x94\xA5_caf\xC3\xA9.safetensors";
+    const std::filesystem::path u8_path = tmp.path() / os::path_from_utf8(utf8_name);
+    SEPPIA_TEST_EQ(os::path_utf8(u8_path.filename()), utf8_name);
+    write_file(u8_path, "weights");
+    const uint64_t fp = qcache::fingerprint(tmp.path());
+    SEPPIA_TEST_CHECK(fp != 0);
+}
+
 }
 
 int main() {
@@ -229,5 +240,6 @@ int main() {
         test_round_trip_and_atomic_overwrite();
         test_invalidation_cases();
         test_readonly_and_env_defaults();
+        test_unicode_paths();
     });
 }

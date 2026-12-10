@@ -1,3 +1,4 @@
+#include "core/host/os.h"
 #include "core/host/gguf.h"
 
 #include "core/host/check.h"
@@ -14,7 +15,7 @@ namespace {
 constexpr int k_max_array_depth = 8;
 
 [[noreturn]] void fail(const std::filesystem::path& path, std::string_view what) {
-    throw std::runtime_error("gguf " + path.string() + ": " + std::string(what));
+    throw std::runtime_error("gguf " + os::path_utf8(path) + ": " + std::string(what));
 }
 
 struct Cursor {
@@ -404,7 +405,7 @@ std::vector<std::byte> File::read_bytes(std::string_view name) const {
 std::vector<float> File::read_f32(std::string_view name) const {
     const TensorInfo& t = require(name);
     return decode_scalar_f32(t.storage, t.data, t.bytes, t.numel(),
-                             "gguf " + mapped_.path().string() + ": tensor " + t.name, false);
+                             "gguf " + os::path_utf8(mapped_.path()) + ": tensor " + t.name, false);
 }
 
 }  // namespace seppia::gguf

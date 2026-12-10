@@ -57,12 +57,23 @@ SlabEvicted Slab::erase_at(std::size_t index, bool superseded) {
 }
 
 std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_bytes,
-                                          std::vector<SlabEvicted>* evicted_out) {
+                                          std::vector<SlabEvicted>* evicted_out,
+                                          uint64_t protected_id) {
     const std::size_t need_bytes = align_size(payload_bytes);
     if (need_bytes > budget_bytes_) return std::nullopt;
+    if (protected_id != 0) {
+        for (const Slot& s : slots_) {
+            if (s.id == protected_id) {
+                const std::size_t after = budget_bytes_ - (s.offset_bytes + s.aligned_bytes);
+                if (std::max(s.offset_bytes, after) < need_bytes) return std::nullopt;
+                break;
+            }
+        }
+    }
 
     for (std::size_t i = slots_.size(); i > 0; --i) {
         const std::size_t idx = i - 1;
+        if (slots_[idx].id == protected_id) continue;
         if (is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
             SlabEvicted ev = erase_at(idx, true);
             if (evicted_out) evicted_out->push_back(std::move(ev));
@@ -71,7 +82,7 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
 
     std::optional<std::size_t> gap = find_gap(need_bytes);
     while (!gap) {
-        auto ev = evict_lru();
+        auto ev = evict_lru(protected_id);
         if (!ev) return std::nullopt;
         if (evicted_out) evicted_out->push_back(std::move(*ev));
         gap = find_gap(need_bytes);
@@ -96,12 +107,15 @@ std::optional<SlabEvicted> Slab::free(uint64_t id) {
     return std::nullopt;
 }
 
-std::optional<SlabEvicted> Slab::evict_lru() {
-    if (slots_.empty()) return std::nullopt;
-    std::size_t best = 0;
-    for (std::size_t i = 1; i < slots_.size(); ++i) {
-        if (slots_[i].last_used_tick < slots_[best].last_used_tick) best = i;
+std::optional<SlabEvicted> Slab::evict_lru(uint64_t protected_id) {
+    std::size_t best = slots_.size();
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].id == protected_id) continue;
+        if (best == slots_.size() || slots_[i].last_used_tick < slots_[best].last_used_tick) {
+            best = i;
+        }
     }
+    if (best == slots_.size()) return std::nullopt;
     return erase_at(best, false);
 }
 

@@ -231,7 +231,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& path, gpu::Vision
 }
 
 int rank_mmproj_name(const std::filesystem::path& p) {
-    const std::string low = parse::ascii_lower(p.filename().string());
+    const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
     if (low.find("bf16") != std::string::npos) return 0;
     if (low.find("f16") != std::string::npos) return 1;
     if (low.find("f32") != std::string::npos) return 2;
@@ -244,7 +244,7 @@ std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::
     std::vector<std::filesystem::path> matches;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (ec || !entry.is_regular_file(ec)) continue;
-        const std::string name = parse::ascii_lower(entry.path().filename().string());
+        const std::string name = parse::ascii_lower(os::path_utf8(entry.path().filename()));
         if (name.rfind("mmproj", 0) == 0 && name.size() > 5 &&
             name.compare(name.size() - 5, 5, ".gguf") == 0) {
             matches.push_back(entry.path());
@@ -253,7 +253,7 @@ std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::
     std::sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) {
         const int ra = rank_mmproj_name(a);
         const int rb = rank_mmproj_name(b);
-        return ra != rb ? (ra < rb) : (a.filename().string() < b.filename().string());
+        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
     });
     for (const auto& cand : matches) {
         try {
