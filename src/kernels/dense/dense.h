@@ -140,6 +140,10 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 
+// w[rows][cols] += scale * b[rows][rank] * a[rank][cols]
+void lora_merge_bf16(void* w_bf16, const float* a, const float* b, int rows, int cols, int rank,
+                     float scale, Stream stream);
+
 void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream);
 
 void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,

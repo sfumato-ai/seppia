@@ -275,7 +275,32 @@ dequant_tile_fp8_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
     }
 }
 
+__global__ void __launch_bounds__(256) lora_merge_bf16_kernel(__nv_bfloat16* __restrict__ w,
+                                                               const float* __restrict__ a,
+                                                               const float* __restrict__ b,
+                                                               int rows, int cols, int rank,
+                                                               float scale) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<int64_t>(rows) * cols) return;
+    const int64_t row = i / cols;
+    const int64_t col = i % cols;
+    const float* br = b + row * rank;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) acc = fmaf(__ldg(br + r), __ldg(a + r * static_cast<int64_t>(cols) + col), acc);
+    w[i] = __float2bfloat16(__bfloat162float(w[i]) + scale * acc);
+}
+
 }  // namespace
+
+void lora_merge_bf16(void* w_bf16, const float* a, const float* b, int rows, int cols, int rank,
+                     float scale, Stream stream) {
+    SEPPIA_CHECK(rows > 0 && cols > 0 && rank > 0 && w_bf16 && a && b,
+                 "dense::lora_merge_bf16: invalid arguments");
+    const int64_t n = static_cast<int64_t>(rows) * cols;
+    lora_merge_bf16_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(w_bf16), a, b, rows, cols, rank, scale);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
     SEPPIA_CHECK(w.rows >= 0 && w.cols > 0 && (w.cols % 8 == 0), "dense::dequant_rows: bad shape");

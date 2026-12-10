@@ -1579,6 +1579,38 @@ void run_gemv_bench(const GpuContext& ctx) {
     }
 }
 
+bool test_lora_merge(GpuContext& ctx, int rows, int cols, int rank, float scale) {
+    LockGen g(0x10a4u + static_cast<uint64_t>(rows) * 31 + rank);
+    const std::vector<float> w = g.vec_bf16(static_cast<std::size_t>(rows) * cols, 0.5f);
+    const std::vector<float> a = g.vec(static_cast<std::size_t>(rank) * cols, 0.25f);
+    const std::vector<float> b = g.vec(static_cast<std::size_t>(rows) * rank, 0.25f);
+    std::vector<double> ref(w.size());
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            double acc = 0.0;
+            for (int k = 0; k < rank; ++k) {
+                acc += static_cast<double>(b[static_cast<std::size_t>(r) * rank + k]) *
+                       a[static_cast<std::size_t>(k) * cols + c];
+            }
+            const std::size_t i = static_cast<std::size_t>(r) * cols + c;
+            ref[i] = w[i] + scale * acc;
+        }
+    }
+    DeviceArray<uint16_t> dw(to_bf16(w));
+    DeviceArray<float> da(a);
+    DeviceArray<float> db(b);
+    dense::lora_merge_bf16(dw.get(), da.get(), db.get(), rows, cols, rank, scale, ctx.stream.get());
+    ctx.sync();
+    const std::vector<float> got = bf16_download(dw);
+    const double err = max_abs(got, ref);
+    double peak = 0.0;
+    for (double v : ref) peak = std::max(peak, std::fabs(v));
+    const bool ok = err <= peak * (1.0 / 128.0);
+    std::printf("  lora_merge %dx%d r=%d scale=%.2f: max_abs=%.3g peak=%.3g %s\n", rows, cols, rank,
+                static_cast<double>(scale), err, peak, ok ? "ok" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1602,6 +1634,11 @@ int main() {
             ok &= test_gemv(ctx, rng, 2, 256, k_h, fmt);
             ok &= test_dequant_and_quantize(ctx, rng, fmt);
         }
+        for (auto fmt : {weights::DenseFormat::q5_k, weights::DenseFormat::iq4_xs}) {
+            ok &= test_dequant_and_quantize(ctx, rng, fmt);
+        }
+        ok &= test_lora_merge(ctx, 64, 256, 8, 2.0f);
+        ok &= test_lora_merge(ctx, 96, 2048, 32, 0.5f);
         ok &= test_proj(ctx, rng, 8, weights::DenseFormat::bf16, false, false);
         ok &= test_proj(ctx, rng, 4, weights::DenseFormat::int4, false, true, false);
         ok &= test_proj_row_map(ctx, rng, 1, weights::DenseFormat::int8);
