@@ -223,6 +223,7 @@ void test_memory_math_and_profiles() {
 }
 
 void test_ple_host_table_gather_and_pretouch() {
+    const test::ScopedEnv force_prefault("SEPPIA_PLE_PREFAULT", "1");
     const seppia::test::TempDir tmp("seppia_ple_test");
     const std::filesystem::path st_path = tmp.child("model.safetensors");
 

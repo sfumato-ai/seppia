@@ -45,6 +45,7 @@ struct Entry {
     std::vector<int32_t> tokens;
     std::vector<int32_t> drafter_context;
     std::vector<int32_t> runtime_metadata;
+    bool warmed_prefix = false;
 };
 
 struct Meta {

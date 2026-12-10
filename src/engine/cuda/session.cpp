@@ -98,18 +98,20 @@ void Session::wait_pending_park() {
     park_pending_ = false;
 }
 
-bool Session::park_checkpoint() {
+bool Session::park_checkpoint(bool warmed_prefix) {
     if (store_ == nullptr || !has_checkpoint_) return false;
-    if (checkpoint_parked_) {
+    if (checkpoint_parked_ && !warmed_prefix) {
         wait_pending_park();
         return true;
     }
+    wait_pending_park();
     const int n = static_cast<int>(checkpoint_ids_.size());
     if (n < min_park_tokens_) return false;
 
     runtime_.sync_draft_checkpoint();
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
+    entry.warmed_prefix = warmed_prefix;
     entry.runtime_metadata = runtime_.checkpoint_metadata();
     if (drafter_ != nullptr) {
         const std::span<const int32_t> ctx = drafter_->context_tokens();
@@ -153,6 +155,7 @@ void Session::park_checkpoint_async() {
 
     tier::Entry entry;
     entry.tokens = checkpoint_ids_;
+    entry.warmed_prefix = warmed_prefix;
     entry.runtime_metadata = runtime_.checkpoint_metadata();
     if (drafter_ != nullptr) {
         const std::span<const int32_t> ctx = drafter_->context_tokens();

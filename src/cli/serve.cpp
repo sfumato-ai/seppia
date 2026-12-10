@@ -2,6 +2,7 @@
 #include "cli/banner.h"
 #include "cli/commands.h"
 #include "cli/hud.h"
+#include "cli/sampling_defaults.h"
 #include "cli/sfumato_ui.h"
 #include "core/host/log.h"
 #include "core/host/os.h"
@@ -11,8 +12,6 @@
 #include "serve/http.h"
 #include "models/common/registry.h"
 #include "text/chat.h"
-
-#include <nlohmann/json.hpp>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -32,7 +31,6 @@
 #include <csignal>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -68,35 +66,6 @@ constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Lev
     {"error", log::Level::error},
     {"off", log::Level::off},
 });
-
-Sampling generation_defaults(const std::filesystem::path& model_path) {
-    Sampling s;
-    if (!std::filesystem::is_directory(model_path)) return s;
-    std::ifstream in(model_path / "generation_config.json");
-    if (!in) return s;
-    try {
-        const auto cfg = nlohmann::json::parse(in);
-        auto read_f = [&](const char* key, float lo, float hi, float& dst, bool open_lo = false) {
-            const auto it = cfg.find(key);
-            if (it == cfg.end() || !it->is_number()) return;
-            const float v = it->get<float>();
-            if ((open_lo ? v > lo : v >= lo) && v <= hi) dst = v;
-        };
-        read_f("temperature", 0.0f, 2.0f, s.temperature);
-        read_f("top_p", 0.0f, 1.0f, s.top_p, true);
-        if (const auto it = cfg.find("top_k"); it != cfg.end() && it->is_number_integer()) {
-            const int k = it->get<int>();
-            if (k > 0) s.top_k = k;
-        }
-        read_f("min_p", 0.0f, 1.0f, s.min_p);
-        read_f("presence_penalty", -2.0f, 2.0f, s.presence_penalty);
-        read_f("frequency_penalty", -2.0f, 2.0f, s.frequency_penalty);
-        read_f("repetition_penalty", 0.0f, 1e9f, s.repeat_penalty, true);
-        read_f("repeat_penalty", 0.0f, 1e9f, s.repeat_penalty, true);
-    } catch (const nlohmann::json::exception&) {
-    }
-    return s;
-}
 
 bool is_loopback_host(std::string_view host) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(host));
@@ -186,7 +155,8 @@ int serve(int argc, char** argv) {
             parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
         srv_opts.max_model_len = f.max_model_len;
         srv_opts.model_id = f.model_id;
-        srv_opts.sampling = generation_defaults(options.model_path);
+        const sampling::Defaults model_sampling = sampling::load(options.model_path);
+        srv_opts.sampling = model_sampling.values;
         if (ap.given("--temperature")) srv_opts.sampling.temperature = static_cast<float>(f.temperature);
         if (ap.given("--top-p")) srv_opts.sampling.top_p = static_cast<float>(f.top_p);
         if (ap.given("--top-k")) {
@@ -203,6 +173,10 @@ int serve(int argc, char** argv) {
             srv_opts.sampling.repeat_penalty = static_cast<float>(f.repeat_penalty);
         }
         if (ap.given("--repeat-last-n")) srv_opts.sampling.repeat_last_n = f.repeat_last_n;
+        const bool cli_sampling = ap.given("--temperature") || ap.given("--top-p") || ap.given("--top-k") ||
+                                  ap.given("--min-p") || ap.given("--presence-penalty") ||
+                                  ap.given("--frequency-penalty") || ap.given("--repeat-penalty") ||
+                                  ap.given("--repeat-last-n");
         srv_opts.images.enabled = engine->has_vision();
         srv_opts.images.limits.max_tokens = f.image_max_tokens;
         srv_opts.images.limits.tile_px = engine->vision_tile_px();
@@ -259,6 +233,8 @@ int serve(int argc, char** argv) {
         } else if (!api_key.empty()) {
             log::info("API key required on /v1/* routes");
         }
+        log::info("sampling defaults (" + std::string(sampling::label(model_sampling.origin)) +
+                  (cli_sampling ? " + CLI flags" : "") + "): " + sampling::describe(srv_opts.sampling));
 
         bool listened = true;
         std::thread listener([&] {

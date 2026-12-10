@@ -8,9 +8,6 @@
 #include <stdexcept>
 
 namespace seppia::checkpoint {
-namespace {
-
-constexpr std::size_t k_max_gguf_shards = 256;
 
 bool is_gguf_file(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
@@ -20,6 +17,10 @@ bool is_gguf_file(const std::filesystem::path& path) {
     char magic[4]{};
     return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
 }
+
+namespace {
+
+constexpr std::size_t k_max_gguf_shards = 256;
 
 bool parse_decimal(std::string_view sv, std::size_t& out) noexcept {
     if (sv.empty() || sv.size() > 5) return false;

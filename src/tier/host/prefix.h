@@ -25,6 +25,9 @@ std::optional<PrefixMatch> find_longest_prefix(const std::vector<SlotT>& slots,
     const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
     const SlotT* best = nullptr;
     for (const SlotT& s : slots) {
+        if constexpr (requires { s.is_restorable; }) {
+            if (!s.is_restorable) continue;
+        }
         const auto& toks = s.meta->entry.tokens;
         if (toks.size() < min_len ||
             (allow_equal ? toks.size() > prompt.size() : toks.size() >= prompt.size())) {

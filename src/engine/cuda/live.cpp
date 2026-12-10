@@ -417,7 +417,7 @@ class LiveEngine final : public Engine {
             out.reused_tokens = pre.reused_tokens;
             out.reuse = pre.reuse;
             out.prefill_s = seconds_since(t0);
-            out.parked = session_->park_checkpoint();
+            out.parked = session_->park_checkpoint(true);
             out.fingerprint = fingerprint_;
             out.parking = store_->stats();
             refresh_vram_cache();
