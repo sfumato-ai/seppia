@@ -1311,6 +1311,8 @@ void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, in
                 pool_fp8[static_cast<std::size_t>(b) * k_qsa_d + d] = enc;
                 ref_pool[static_cast<std::size_t>(b)][d] = static_cast<double>(fp8_e4m3_to_f32(enc));
             }
+        } else if (tie_mode == 3) {
+            pool_fp8[static_cast<std::size_t>(b) * k_qsa_d] = f32_to_e4m3(0.0f);
         } else {
             float v = 1.0f;
             if (tie_mode == 1 && (b % 199 == 7)) {
@@ -1455,6 +1457,7 @@ int main(int argc, char** argv) {
     // missing barrier there let slow warps take the wrong path and push n_gt past k (OOB write).
     test_qsa_fused_topk_exact(gpu, "radix_fallback_prefill_rows", 512, 20000, 512, 1, 264);
     test_qsa_fused_topk_exact(gpu, "cand_eq_ties_prefill_rows", 512, 20000, 512, 2, 265);
+    test_qsa_fused_topk_exact(gpu, "all_zero_multi_cta", 8, 20000, 512, 3, 266);
 
     struct SparsePrefillCase { kv::Format fmt; int ctx; int pos0; int budget; bool gate; uint64_t seed; };
     constexpr SparsePrefillCase k_sparse_prefill_cases[] = {
