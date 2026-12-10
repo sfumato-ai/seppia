@@ -185,12 +185,12 @@ bool supports_small_gemm_hc_mix(const weights::Dense& down_w, const weights::Den
     if ((silu_rows + tail_rows) != down_w.rows || down_w.rows > k_hc_mix_max_rows) return false;
     if (group_dim <= 0 || (group_dim & 31) != 0 || groups * group_dim != up_w.rows) return false;
     if (up_w.layout != weights::DenseLayout::s8tc_16x32 || up_w.cols != 256 ||
-        up_w.format != weights::DenseFormat::q6_k || up_w.data == nullptr ||
-        up_w.row_map != nullptr || (reinterpret_cast<std::uintptr_t>(up_w.data) & 15u) != 0u) {
+        !s8tc_supports_format(up_w.format) || up_w.data == nullptr || up_w.row_map != nullptr ||
+        (reinterpret_cast<std::uintptr_t>(up_w.data) & 15u) != 0u) {
         return false;
     }
     return down_w.layout == weights::DenseLayout::s8tc_16x32 &&
-           down_w.format == weights::DenseFormat::q8_0 && down_w.data != nullptr &&
+           s8tc_supports_format(down_w.format) && down_w.data != nullptr &&
            down_w.row_map == nullptr && (down_w.cols & 255) == 0 && (down_w.cols >> 8) >= 8 &&
            (reinterpret_cast<std::uintptr_t>(down_w.data) & 15u) == 0u;
 }
@@ -246,8 +246,13 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
 
     const auto* xn_ptr = static_cast<const __nv_bfloat16*>(xn_bf16);
     const dim3 qgrid(static_cast<unsigned>((m * in_nb + 3) / 4));
-    quantize_x_q8_1_dyn_kernel<false><<<qgrid, 128, 0, stream>>>(xn_ptr, m, hc_dim, in_nb, in_qs,
-                                                                 in_ds);
+    if (q8_1_needs_sum(down_w.format)) {
+        quantize_x_q8_1_dyn_kernel<true><<<qgrid, 128, 0, stream>>>(xn_ptr, m, hc_dim, in_nb, in_qs,
+                                                                    in_ds);
+    } else {
+        quantize_x_q8_1_dyn_kernel<false><<<qgrid, 128, 0, stream>>>(xn_ptr, m, hc_dim, in_nb,
+                                                                     in_qs, in_ds);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;

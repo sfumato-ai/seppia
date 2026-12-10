@@ -3757,7 +3757,7 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
     const Q8ScratchDev q8_out = slot_of(base_q8, spec.q8_out_slot);
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(silu_bf16_out);
-    if (w.layout == weights::DenseLayout::s8tc_16x32 && w.format == weights::DenseFormat::q8_0 &&
+    if (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format) &&
         w.row_map == nullptr) {
         detail::s8tc_silu_q8_fused(w, m, q8_in.qs, q8_in.ds, q8_in.split_partial, q8_in.split_done,
                                    out_u16, tail_out, q8_out.qs, q8_out.ds, spec, facts.sms, use_l2,
@@ -3772,7 +3772,10 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
 
 bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_dim) noexcept {
     if (!can_prepare_q8_1(w, m) || w.row_map != nullptr) return false;
-    if (w.format != weights::DenseFormat::q6_k && w.format != weights::DenseFormat::q8_0) {
+    const bool s8tc_ok = w.layout == weights::DenseLayout::s8tc_16x32 && groups == 4 &&
+                         s8tc_supports_format(w.format);
+    if (!s8tc_ok && w.format != weights::DenseFormat::q6_k &&
+        w.format != weights::DenseFormat::q8_0) {
         return false;
     }
     if (groups <= 0 || group_dim <= 0 || (group_dim & 31) != 0) return false;
@@ -3825,12 +3828,13 @@ bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_
 bool can_gemv_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up,
                         int m) noexcept {
     if (!supports_gemv_swiglu(w_gate, w_up, m)) return false;
-    if (w_gate.format != weights::DenseFormat::q8_0) return false;
     if (w_gate.layout == weights::DenseLayout::s8tc_16x32 &&
-        w_up.layout == weights::DenseLayout::s8tc_16x32) {
+        w_up.layout == weights::DenseLayout::s8tc_16x32 &&
+        s8tc_supports_format(w_gate.format)) {
         return (w_gate.rows & 31) == 0 && (w_gate.rows >> 5) <= k_q8_max_blocks &&
                (w_gate.rows >> 5) <= k_q8_done_max_tiles && (w_gate.cols & 255) == 0;
     }
+    if (w_gate.format != weights::DenseFormat::q8_0) return false;
     if (w_gate.layout != weights::DenseLayout::row_major ||
         w_up.layout != weights::DenseLayout::row_major || w_gate.scales == nullptr ||
         w_up.scales == nullptr) {
@@ -3865,7 +3869,7 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
     if (w_gate.layout == weights::DenseLayout::s8tc_16x32 &&
         w_up.layout == weights::DenseLayout::s8tc_16x32 &&
-        w_gate.format == weights::DenseFormat::q8_0 && (w_gate.rows & 31) == 0) {
+        s8tc_supports_format(w_gate.format) && (w_gate.rows & 31) == 0) {
         const bool emit = (q8_out_slot >= 0);
         SEPPIA_CHECK(!emit || q8_out_slot != q8_in_slot,
                      "dense::gemv_swiglu_bf16_prepared: aliasing q8 slots");

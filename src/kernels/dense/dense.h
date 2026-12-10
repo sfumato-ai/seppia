@@ -164,15 +164,31 @@ void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void*
                 Stream stream);
 
 constexpr bool s8tc_supports_format(weights::DenseFormat fmt) noexcept {
-    return fmt == weights::DenseFormat::q8_0 || fmt == weights::DenseFormat::q5_k ||
-           fmt == weights::DenseFormat::q6_k;
+    switch (fmt) {
+        case weights::DenseFormat::q4_0:
+        case weights::DenseFormat::q5_0:
+        case weights::DenseFormat::q8_0:
+        case weights::DenseFormat::q4_k:
+        case weights::DenseFormat::q5_k:
+        case weights::DenseFormat::q6_k:
+        case weights::DenseFormat::iq4_nl:
+        case weights::DenseFormat::iq4_xs:
+            return true;
+        default:
+            return false;
+    }
 }
 
 constexpr std::size_t s8tc_tile_bytes(weights::DenseFormat fmt) noexcept {
     switch (fmt) {
+        case weights::DenseFormat::q4_0: return 288;
+        case weights::DenseFormat::q5_0: return 352;
         case weights::DenseFormat::q8_0: return 544;
+        case weights::DenseFormat::q4_k: return 320;
         case weights::DenseFormat::q5_k: return 384;
         case weights::DenseFormat::q6_k: return 448;
+        case weights::DenseFormat::iq4_nl: return 288;
+        case weights::DenseFormat::iq4_xs: return 320;
         default: return 0;
     }
 }
@@ -180,7 +196,8 @@ constexpr std::size_t s8tc_tile_bytes(weights::DenseFormat fmt) noexcept {
 constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int cols) noexcept {
     const std::size_t tb = s8tc_tile_bytes(fmt);
     if (tb == 0 || rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
-    if ((fmt == weights::DenseFormat::q5_k || fmt == weights::DenseFormat::q6_k) &&
+    if ((fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k ||
+         fmt == weights::DenseFormat::q6_k || fmt == weights::DenseFormat::iq4_xs) &&
         (cols % 256) != 0) {
         return 0;
     }
