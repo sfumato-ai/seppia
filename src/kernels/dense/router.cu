@@ -12,7 +12,7 @@ namespace cg = cooperative_groups;
 namespace seppia::kernels::dense {
 
 namespace detail {
-void launch_router_fast_l2(const Router& args, bool use_pdl, Stream stream);
+void launch_router_fast_l2(const Router& args, int sms, bool use_pdl, bool use_l2, Stream stream);
 }
 
 namespace {
@@ -26,8 +26,8 @@ enum class RouterSync : uint8_t {
     cluster_reduce,
 };
 
-template <int Cl, int M, RouterSync Mode>
-__global__ void __launch_bounds__(32 * k_experts / Cl)
+template <int Cl, int M, RouterSync Mode, l2::Evict Evict>
+__global__ void __launch_bounds__(32 * k_experts / Cl, (Cl == 16) ? 2 : 1)
 router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
               const float* __restrict__ bias, int* __restrict__ idx, float* __restrict__ wts,
               float* __restrict__ ws_logits, uint32_t zero_opaque) {
@@ -62,11 +62,12 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
     }
 #endif
 
+    const uint64_t wpol = l2::policy<Evict>();
     const auto* wr = reinterpret_cast<const uint8_t*>(w + static_cast<std::size_t>(row) * k_h);
     uint4 wv[k_ch];
 #pragma unroll
     for (int i = 0; i < k_ch; ++i) {
-        wv[i] = l2::ld_stream<l2::Evict::none>(wr + (static_cast<std::size_t>(i) * 32 + lane) * 16, 0);
+        wv[i] = l2::ld_stream_256b<Evict>(wr + (static_cast<std::size_t>(i) * 32 + lane) * 16, wpol);
     }
 
     pdl_wait_fenced(zero_opaque);
@@ -128,26 +129,31 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
     }
 }
 
-template <int Cl, RouterSync Mode>
-void launch_router_sync(const Router& args, bool use_pdl, Stream stream) {
+template <int Cl, int M, RouterSync Mode>
+void launch_router_sync_m(const Router& args, bool use_pdl, bool use_l2, Stream stream) {
     auto* x = static_cast<const __nv_bfloat16*>(args.x_bf16);
     auto* w = static_cast<const __nv_bfloat16*>(args.w_bf16);
     auto* ws_logits = static_cast<float*>(args.workspace.scratch);
     const int cluster_dim = (Mode == RouterSync::cluster_reduce) ? Cl : 1;
     const bool coop = (Mode == RouterSync::coop_grid);
 
-    auto go = [&](auto mc) {
-        constexpr int k_m = decltype(mc)::value;
-        launch_dense(router_kernel<Cl, k_m, Mode>, dim3(static_cast<unsigned>(Cl)),
-                     32 * k_experts / Cl, 0, cluster_dim, coop, use_pdl, stream, x, w, args.bias,
-                     args.idx, args.wts, ws_logits, 0u);
-    };
-    dispatch_m(args.m, "dense::router: m must be in 1..8", go);
+    l2::dispatch_evict(use_l2, [&](auto ev_c) {
+        launch_dense(router_kernel<Cl, M, Mode, decltype(ev_c)::value>,
+                     dim3(static_cast<unsigned>(Cl)), 32 * k_experts / Cl, 0, cluster_dim, coop,
+                     use_pdl, stream, x, w, args.bias, args.idx, args.wts, ws_logits, 0u);
+    });
+}
+
+template <int Cl, RouterSync Mode>
+void launch_router_sync(const Router& args, bool use_pdl, bool use_l2, Stream stream) {
+    dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
+        launch_router_sync_m<Cl, decltype(mc)::value, Mode>(args, use_pdl, use_l2, stream);
+    });
 }
 
 int pick_cluster_size_16_or_8() {
     static const int cl = [] {
-        auto k = router_kernel<16, 8, RouterSync::cluster_reduce>;
+        auto k = router_kernel<16, 8, RouterSync::cluster_reduce, l2::Evict::none>;
         if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
             (void)cudaGetLastError();
             return 8;
@@ -174,7 +180,7 @@ int pick_cluster_size_16_or_8() {
 
 }  // namespace
 
-__device__ __forceinline__ uint32_t router_f32_order_key(float v) {
+__device__ __forceinline__ uint32_t f32_order_key(float v) {
     const uint32_t u = __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
@@ -190,7 +196,7 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
         const int e = i * 32 + lane;
         const float val = __ldcg(lrow + e);
         v[i] = val;
-        const uint32_t ord = isnan(val) ? 0u : router_f32_order_key(val);
+        const uint32_t ord = isnan(val) ? 0u : f32_order_key(val);
         key[i] = (static_cast<uint64_t>(ord) << 8) | static_cast<uint64_t>(255 - e);
     }
 
@@ -251,7 +257,7 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
 }
 
 template <int M, int RowsPerCta, l2::Evict Evict>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                 const __nv_bfloat16* __restrict__ w,
                                 const __nv_bfloat16* __restrict__ extra_w,
@@ -276,7 +282,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 
     auto run_extra = [&]() {
         const uint4 wve =
-            l2::ld_stream<Evict>(reinterpret_cast<const uint4*>(extra_w) + tid, wpol);
+            l2::ld_stream_256b<Evict>(reinterpret_cast<const uint4*>(extra_w) + tid, wpol);
         if (rank == k_grid) pdl_wait_fenced(zero_opaque);
         float wf[8];
         unpack_bf16x8(wve, wf);
@@ -308,8 +314,8 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
     uint4 wv[RowsPerCta];
 #pragma unroll
     for (int r = 0; r < RowsPerCta; ++r) {
-        wv[r] =
-            l2::ld_stream<Evict>(wu4 + static_cast<std::size_t>(e0 + r) * k_hidden_u4 + tid, wpol);
+        wv[r] = l2::ld_stream_256b<Evict>(wu4 + static_cast<std::size_t>(e0 + r) * k_hidden_u4 + tid,
+                                          wpol);
     }
     pdl_wait_fenced(zero_opaque);
 
@@ -424,7 +430,7 @@ router_generic_logits_vec_kernel(const __nv_bfloat16* __restrict__ x,
         const auto* wu4 = reinterpret_cast<const uint4*>(w) +
                           static_cast<std::size_t>(e) * hidden_u4;
         for (int idx = sk * 32 + lane; idx < hidden_u4; idx += 64) {
-            const uint4 wv = l2::ld_stream<Evict>(wu4 + idx, wpol);
+            const uint4 wv = l2::ld_stream_256b<Evict>(wu4 + idx, wpol);
             float wf[8];
             unpack_bf16x8(wv, wf);
 #pragma unroll
@@ -616,16 +622,17 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
     }
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     if (mode == gpu::GatesRouterPath::cluster_reduce) {
         if (pick_cluster_size_16_or_8() == 16) {
-            launch_router_sync<16, RouterSync::cluster_reduce>(args, use_pdl, stream);
+            launch_router_sync<16, RouterSync::cluster_reduce>(args, use_pdl, use_l2, stream);
         } else {
-            launch_router_sync<8, RouterSync::cluster_reduce>(args, use_pdl, stream);
+            launch_router_sync<8, RouterSync::cluster_reduce>(args, use_pdl, use_l2, stream);
         }
     } else if (mode == gpu::GatesRouterPath::coop_grid) {
-        launch_router_sync<16, RouterSync::coop_grid>(args, use_pdl, stream);
+        launch_router_sync<16, RouterSync::coop_grid>(args, use_pdl, use_l2, stream);
     } else {
-        detail::launch_router_fast_l2(args, use_pdl, stream);
+        detail::launch_router_fast_l2(args, facts.sms, use_pdl, use_l2, stream);
     }
 }
 

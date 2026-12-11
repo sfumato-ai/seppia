@@ -64,8 +64,7 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     paths.sliding_prefill = (facts.l2_bytes >= slide_bias_1024_bytes(model))
                                 ? SlidingPrefillPath::split_1024_l2
                                 : SlidingPrefillPath::whole_chunk;
-    paths.gates_router =
-        facts.has_clusters ? GatesRouterPath::cluster_reduce : GatesRouterPath::non_coop;
+    paths.gates_router = GatesRouterPath::non_coop;
     paths.l2_hints = facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
     paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
     return paths;

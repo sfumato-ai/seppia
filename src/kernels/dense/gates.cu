@@ -11,7 +11,7 @@ namespace cg = cooperative_groups;
 namespace seppia::kernels::dense {
 
 namespace detail {
-void launch_gates_l2_fused(const Gates& args, int l2_b, bool use_pdl, Stream stream);
+void launch_gates_l2_fused(const Gates& args, int l2_b, bool use_pdl, bool use_l2, Stream stream);
 }
 
 namespace {
@@ -47,7 +47,7 @@ struct GateCfg {
     static_assert(k_cpc <= k_nt && k_row % 16 == 0 && k_rpc == 4);
 };
 
-template <int Cl, int M, bool UseCluster>
+template <int Cl, int M, bool UseCluster, l2::Evict Evict>
 __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKernelArgs a) {
     using C = GateCfg<Cl>;
     constexpr int k_dch = k_h / (8 * 32);
@@ -89,6 +89,7 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
     }
 #endif
 
+    const uint64_t wpol = l2::policy<Evict>();
     {
         const auto* fsrc = reinterpret_cast<const uint8_t*>(a.w_forget) +
                            (static_cast<std::size_t>(g) * k_h + rank * C::k_cpc) * C::k_row;
@@ -97,9 +98,9 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
         constexpr int k_rch = C::k_row / 16;
         for (int k = t; k < C::k_cpc * k_rch; k += C::k_nt) {
             const int dst = (k / k_rch) * C::k_rs + (k % k_rch) * 16;
-            l2::cp_async16<l2::Evict::none>(fg + dst, fsrc + static_cast<std::size_t>(k) * 16, 0);
-            l2::cp_async16<l2::Evict::none>(fg + C::k_slice + dst,
-                                            gsrc + static_cast<std::size_t>(k) * 16, 0);
+            l2::cp_async16<Evict>(fg + dst, fsrc + static_cast<std::size_t>(k) * 16, wpol);
+            l2::cp_async16<Evict>(fg + C::k_slice + dst,
+                                  gsrc + static_cast<std::size_t>(k) * 16, wpol);
         }
         cp_async_commit();
     }
@@ -111,7 +112,7 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
             half * k_h;
 #pragma unroll
         for (int i = 0; i < k_dch; ++i) {
-            wv[i] = l2::ld_stream<l2::Evict::none>(wr + (i * 32 + lane) * 8, 0);
+            wv[i] = l2::ld_stream_256b<Evict>(wr + (i * 32 + lane) * 8, wpol);
         }
     }
 
@@ -310,16 +311,19 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
 
 template <int M>
 void launch_gates_m(int num_gates, const GateKernelArgs& a, gpu::GatesRouterPath mode, bool use_pdl,
-                    Stream stream) {
+                    bool use_l2, Stream stream) {
     using C = GateCfg<k_cl>;
     const dim3 grid(static_cast<unsigned>(num_gates * k_cl));
-    if (mode == gpu::GatesRouterPath::cluster_reduce) {
-        launch_dense(gates_fused_kernel<k_cl, M, true>, grid, C::k_nt, C::k_smem, k_cl, false,
-                     use_pdl, stream, a);
-    } else {
-        launch_dense(gates_fused_kernel<k_cl, M, false>, grid, C::k_nt, C::k_smem, 1, true,
-                     use_pdl, stream, a);
-    }
+    l2::dispatch_evict(use_l2, [&](auto ev_c) {
+        constexpr l2::Evict k_ev = decltype(ev_c)::value;
+        if (mode == gpu::GatesRouterPath::cluster_reduce) {
+            launch_dense(gates_fused_kernel<k_cl, M, true, k_ev>, grid, C::k_nt, C::k_smem, k_cl,
+                         false, use_pdl, stream, a);
+        } else {
+            launch_dense(gates_fused_kernel<k_cl, M, false, k_ev>, grid, C::k_nt, C::k_smem, 1,
+                         true, use_pdl, stream, a);
+        }
+    });
 }
 
 int pick_l2_blocks(int num_gates, int m, const Workspace& ws, const gpu::Facts& facts) {
@@ -330,6 +334,7 @@ int pick_l2_blocks(int num_gates, int m, const Workspace& ws, const gpu::Facts& 
         return facts.sms >= num_gates * b &&
                ws.scratch_bytes >= gates_down_bytes(m) + ss_bytes;
     };
+    if (num_gates == 1 && fit(128)) return 128;
     if (num_gates == 1 && fit(64)) return 64;
     if (fit(32)) return 32;
     if (fit(16)) return 16;
@@ -386,12 +391,13 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
     a.zero_opaque = 0u;
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     if (l2_b > 0) {
-        detail::launch_gates_l2_fused(args, l2_b, use_pdl, stream);
+        detail::launch_gates_l2_fused(args, l2_b, use_pdl, use_l2, stream);
         return;
     }
     dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
-        launch_gates_m<decltype(mc)::value>(args.num_gates, a, mode, use_pdl, stream);
+        launch_gates_m<decltype(mc)::value>(args.num_gates, a, mode, use_pdl, use_l2, stream);
     });
 }
 

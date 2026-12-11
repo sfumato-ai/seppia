@@ -185,7 +185,31 @@ int main() {
         h100.has_coop_launch = true;
         const Profile p = pick(h100, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p.support == Support::untested);
+        SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, h100));
+    }
+
+    {
+        Facts rtx_pro_6000{};
+        rtx_pro_6000.cc_major = 12;
+        rtx_pro_6000.cc_minor = 0;
+        rtx_pro_6000.sms = 188;
+        rtx_pro_6000.l2_bytes = 128ULL << 20;
+        rtx_pro_6000.vram_bytes = 96ULL << 30;
+        rtx_pro_6000.cuda_runtime_version = 13040;
+        rtx_pro_6000.cuda_driver_version = 13040;
+        rtx_pro_6000.has_fp8 = true;
+        rtx_pro_6000.has_clusters = true;
+        rtx_pro_6000.has_pdl = true;
+        rtx_pro_6000.has_l2_evict_first = true;
+        rtx_pro_6000.has_coop_launch = true;
+        rtx_pro_6000.has_graph_conditionals = true;
+        rtx_pro_6000.has_block_scaled_mma = true;
+        const Profile p = pick(rtx_pro_6000, Preset::auto_pick);
+        SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
+        SEPPIA_TEST_CHECK(p.precision.paths.attn == AttnPath::cluster_reduce);
+        SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
+        SEPPIA_TEST_CHECK(is_supported(p.precision.paths, rtx_pro_6000));
     }
 
     {
