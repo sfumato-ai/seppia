@@ -580,8 +580,9 @@ class Qwen4Runtime final : public ModelRuntime {
                                     const kernels::head::Workspace& hws,
                                     const LogitModifier& modifier, TokenConstraint* constraint,
                                     draft::Drafter& drafter);
+    void commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree, Stream s);
     void commit_decode_deferred(int linear_count, const kernels::TreeCommit* commit_dev = nullptr,
-                                Stream commit_stream = nullptr);
+                                Stream commit_stream = nullptr, int round_pos = -1);
     void commit_decode_tree(int keep_tokens, int round_pos, bool need_dflash_taps,
                             Stream commit_stream = nullptr, bool taps_already_compacted = false);
     void commit_wide_deferred(const WideDeferredStash& ws, int keep_tokens, int round_pos);

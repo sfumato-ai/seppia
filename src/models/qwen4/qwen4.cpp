@@ -1253,7 +1253,7 @@ void Qwen4Runtime::restore_device_checkpoint() {
 
 std::vector<int32_t> Qwen4Runtime::checkpoint_metadata() const {
     constexpr int32_t k_q4_ckpt_magic = 0x5134434B;
-    constexpr int32_t k_q4_ckpt_ver = 1;
+    constexpr int32_t k_q4_ckpt_ver = 2;
     const int hist_len = static_cast<int>(state_->ckpt_token_history.size());
     const int tail_n = std::min(hist_len, 64);
     const uint64_t rope_u = static_cast<uint64_t>(state_->ckpt_rope_pos_delta);
@@ -1275,7 +1275,7 @@ std::vector<int32_t> Qwen4Runtime::checkpoint_metadata() const {
 bool Qwen4Runtime::can_adopt_device_checkpoint(std::span<const int32_t> metadata,
                                                std::span<const int32_t> tokens) const {
     constexpr int32_t k_q4_ckpt_magic = 0x5134434B;
-    constexpr int32_t k_q4_ckpt_ver = 1;
+    constexpr int32_t k_q4_ckpt_ver = 2;
     if (metadata.size() < 7 || tokens.empty()) return false;
     if (metadata[0] != k_q4_ckpt_magic || metadata[1] != k_q4_ckpt_ver) return false;
     const int pos = metadata[2];

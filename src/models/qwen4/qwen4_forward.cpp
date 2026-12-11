@@ -1223,8 +1223,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         pk.v_win = state_->kv_v_win[full_idx];
         pk.shape = shape;
 
-        const bool is_tree = (deferred != nullptr && deferred->tree_spec != nullptr);
-        if (is_tree) {
+        if (stash_k_idx) {
             kernels::attn::gqa_pack_kv(pk, c.stream);
         } else {
             kernels::attn::QsaIndexAppend app{};
@@ -1696,7 +1695,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
         def.gdn_ba = state_->gdn_ba_stash.data();
         def.gdn_ba_split_stride = k_max_decode_m;
         def.ple_conv_in = state_->ple_conv_in_stash;
-        def.qsa_k_idx = is_tree ? state_->qsa_k_idx_stash.data() : nullptr;
+        def.qsa_k_idx = state_->qsa_k_idx_stash.data();
         def.tree_spec = tree_spec_dev;
         def_ptr = &def;
     }
@@ -1877,14 +1876,49 @@ void Qwen4Runtime::stage_ple_from_history(std::span<const int32_t> tokens) {
     stage_ple_async(tokens, prev_span);
 }
 
+void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree,
+                                       Stream s) {
+    if (state_->num_full <= 0 || keep_tokens <= 0) return;
+    const int idx_kv_heads =
+        model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
+    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+    const int idx_ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    const int rotary_dim = model_.effective_rotary_dim();
+    const int full_iv =
+        model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
+    if (compact_tree && keep_tokens > 1 && state_->dev_qsa_k_idx_ptrs != nullptr) {
+        kernels_q4::compact_batch_rows_u16(state_->dev_qsa_k_idx_ptrs, state_->num_full,
+                                           idx_kv_heads * idx_hd, state_->dev_tree_commit, s);
+    }
+    kernels::attn::QsaIndexAppendBatch batch{};
+    batch.layers = state_->num_full;
+    batch.norm_eps = model_.rms_norm_eps;
+    batch.rotary_dim = rotary_dim;
+    batch.rope_theta = model_.rope_theta;
+    batch.head_dim = idx_hd;
+    batch.compress_ratio = idx_ratio;
+    batch.tokens = keep_tokens;
+    batch.pos0 = round_pos;
+    batch.pos_dev = nullptr;
+    for (int il = 0; il < model_.num_layers; ++il) {
+        const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
+        if (!lw.full_attn) continue;
+        const int f = full_attn_index(il, full_iv);
+        batch.k_raw[f] = state_->qsa_k_idx_stash[static_cast<std::size_t>(f)];
+        batch.k_norm_weight[f] = lw.qsa.idx_k_norm;
+        batch.k_raw_tail[f] = state_->qsa_k_tail[f];
+        batch.k_pool_fp8[f] = state_->qsa_k_pool[f];
+    }
+    kernels::attn::qsa_index_append_batch(batch, s);
+}
+
 void Qwen4Runtime::commit_decode_deferred(int linear_count,
                                           const kernels::TreeCommit* commit_dev,
-                                          Stream commit_stream) {
+                                          Stream commit_stream, int round_pos) {
     if (commit_dev == nullptr && linear_count <= 0) return;
     Stream s = commit_stream ? commit_stream : stream_.get();
     if (state_->num_gdn > 0) {
-        const int full_iv =
-            model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
         kernels::gdn::HeadMap hm = kernels::gdn::HeadMap::grouped;
         for (int il = 0; il < model_.num_layers; ++il) {
             const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
@@ -1893,7 +1927,6 @@ void Qwen4Runtime::commit_decode_deferred(int linear_count,
                 break;
             }
         }
-        (void)full_iv;
         const kernels::gdn::Shape shape{
             .k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads,
             .v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads,
@@ -1910,6 +1943,9 @@ void Qwen4Runtime::commit_decode_deferred(int linear_count,
         const int hc_dim = hc_count * model_.hidden;
         kernels_q4::ple_dilated_conv1d_commit(state_->ple_conv_in_stash, state_->ple_conv, hc_dim,
                                               commit_dev, linear_count, s);
+    }
+    if (commit_dev == nullptr && linear_count > 0 && round_pos >= 0) {
+        commit_qsa_deferred(linear_count, round_pos, false, s);
     }
 }
 
@@ -1940,40 +1976,7 @@ void Qwen4Runtime::commit_decode_tree(int keep_tokens, int round_pos, bool need_
         kernels_q4::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
                                      state_->dev_tree_commit, s);
     }
-    if (state_->num_full > 0) {
-        const int idx_kv_heads =
-            model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
-        const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-        const int idx_ratio =
-            model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-        const int rotary_dim = model_.effective_rotary_dim();
-        const int full_iv =
-            model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
-        if (keep_tokens > 1 && state_->dev_qsa_k_idx_ptrs != nullptr) {
-            kernels_q4::compact_batch_rows_u16(state_->dev_qsa_k_idx_ptrs, state_->num_full,
-                                               idx_kv_heads * idx_hd, state_->dev_tree_commit, s);
-        }
-        kernels::attn::QsaIndexAppendBatch batch{};
-        batch.layers = state_->num_full;
-        batch.norm_eps = model_.rms_norm_eps;
-        batch.rotary_dim = rotary_dim;
-        batch.rope_theta = model_.rope_theta;
-        batch.head_dim = idx_hd;
-        batch.compress_ratio = idx_ratio;
-        batch.tokens = keep_tokens;
-        batch.pos0 = round_pos;
-        batch.pos_dev = nullptr;
-        for (int il = 0; il < model_.num_layers; ++il) {
-            const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
-            if (!lw.full_attn) continue;
-            const int f = full_attn_index(il, full_iv);
-            batch.k_raw[f] = state_->qsa_k_idx_stash[static_cast<std::size_t>(f)];
-            batch.k_norm_weight[f] = lw.qsa.idx_k_norm;
-            batch.k_raw_tail[f] = state_->qsa_k_tail[f];
-            batch.k_pool_fp8[f] = state_->qsa_k_pool[f];
-        }
-        kernels::attn::qsa_index_append_batch(batch, s);
-    }
+    commit_qsa_deferred(keep_tokens, round_pos, true, s);
 }
 
 void Qwen4Runtime::commit_wide_deferred(const WideDeferredStash& ws, int keep_tokens,

@@ -1395,6 +1395,133 @@ void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, in
                 top_blocks);
 }
 
+void test_qsa_deferred_partial_accept(const GpuContext& gpu, int compress_ratio, int layers,
+                                      uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_rotary = 64;
+    constexpr float k_theta = 10000000.0f;
+    constexpr float k_eps = 1e-6f;
+    constexpr int k_prefix = 9;
+    constexpr int k_max_m = 8;
+    const std::array<int, 5> round_accepts = {2, 1, 5, 3, 4};
+
+    int total_acc = k_prefix;
+    for (int a : round_accepts) total_acc += a;
+    const int max_blocks = (total_acc + k_max_m + compress_ratio - 1) / compress_ratio;
+
+    std::vector<DeviceArray<uint16_t>> d_k_ref;
+    std::vector<DeviceArray<uint16_t>> d_k_stash;
+    std::vector<DeviceArray<float>> d_norm_w;
+    std::vector<DeviceArray<float>> d_tail_ref;
+    std::vector<DeviceArray<float>> d_tail_def;
+    std::vector<DeviceArray<uint8_t>> d_pool_ref;
+    std::vector<DeviceArray<uint8_t>> d_pool_def;
+    std::vector<std::vector<uint16_t>> h_k_all(static_cast<std::size_t>(layers));
+
+    for (int l = 0; l < layers; ++l) {
+        auto k_f = randn_bf16(rng, static_cast<std::size_t>(total_acc) * k_qsa_d, 0.7);
+        h_k_all[static_cast<std::size_t>(l)] = to_bf16(k_f);
+        d_k_ref.emplace_back(h_k_all[static_cast<std::size_t>(l)]);
+        d_k_stash.emplace_back(static_cast<std::size_t>(k_max_m) * k_qsa_d);
+        d_norm_w.emplace_back(randn(rng, k_qsa_d, 0.25, 1.0));
+        d_tail_ref.emplace_back(static_cast<std::size_t>(compress_ratio) * k_qsa_d);
+        d_tail_def.emplace_back(static_cast<std::size_t>(compress_ratio) * k_qsa_d);
+        d_pool_ref.emplace_back(static_cast<std::size_t>(max_blocks) * k_qsa_d);
+        d_pool_def.emplace_back(static_cast<std::size_t>(max_blocks) * k_qsa_d);
+
+        attn::QsaIndexAppend app{};
+        app.k_raw = d_k_ref[static_cast<std::size_t>(l)].get();
+        app.k_norm_weight = d_norm_w[static_cast<std::size_t>(l)].get();
+        app.norm_eps = k_eps;
+        app.rotary_dim = k_rotary;
+        app.rope_theta = k_theta;
+        app.head_dim = k_qsa_d;
+        app.compress_ratio = compress_ratio;
+        app.tokens = k_prefix;
+        app.pos0 = 0;
+        app.k_raw_tail = d_tail_ref[static_cast<std::size_t>(l)].get();
+        app.k_pool_fp8 = d_pool_ref[static_cast<std::size_t>(l)].get();
+        attn::qsa_index_append(app, gpu.stream.get());
+
+        app.k_raw_tail = d_tail_def[static_cast<std::size_t>(l)].get();
+        app.k_pool_fp8 = d_pool_def[static_cast<std::size_t>(l)].get();
+        attn::qsa_index_append(app, gpu.stream.get());
+    }
+
+    int cur_pos = k_prefix;
+    for (int acc : round_accepts) {
+        for (int l = 0; l < layers; ++l) {
+            std::vector<uint16_t> draft_rows(static_cast<std::size_t>(k_max_m) * k_qsa_d);
+            const auto& full_k = h_k_all[static_cast<std::size_t>(l)];
+            std::copy_n(full_k.data() + static_cast<std::size_t>(cur_pos) * k_qsa_d,
+                        static_cast<std::size_t>(acc) * k_qsa_d, draft_rows.data());
+            const auto junk = to_bf16(
+                randn_bf16(rng, static_cast<std::size_t>(k_max_m - acc) * k_qsa_d, 3.0));
+            std::copy_n(junk.data(), junk.size(),
+                        draft_rows.data() + static_cast<std::size_t>(acc) * k_qsa_d);
+            CUDA_CHECK(cudaMemcpyAsync(d_k_stash[static_cast<std::size_t>(l)].get(),
+                                       draft_rows.data(), draft_rows.size() * sizeof(uint16_t),
+                                       cudaMemcpyHostToDevice, gpu.stream.get()));
+
+            for (int t = 0; t < acc; ++t) {
+                attn::QsaIndexAppend ref_app{};
+                ref_app.k_raw = d_k_ref[static_cast<std::size_t>(l)].get() +
+                                static_cast<std::size_t>(cur_pos + t) * k_qsa_d;
+                ref_app.k_norm_weight = d_norm_w[static_cast<std::size_t>(l)].get();
+                ref_app.norm_eps = k_eps;
+                ref_app.rotary_dim = k_rotary;
+                ref_app.rope_theta = k_theta;
+                ref_app.head_dim = k_qsa_d;
+                ref_app.compress_ratio = compress_ratio;
+                ref_app.tokens = 1;
+                ref_app.pos0 = cur_pos + t;
+                ref_app.k_raw_tail = d_tail_ref[static_cast<std::size_t>(l)].get();
+                ref_app.k_pool_fp8 = d_pool_ref[static_cast<std::size_t>(l)].get();
+                attn::qsa_index_append(ref_app, gpu.stream.get());
+            }
+        }
+
+        attn::QsaIndexAppendBatch batch{};
+        batch.layers = layers;
+        batch.norm_eps = k_eps;
+        batch.rotary_dim = k_rotary;
+        batch.rope_theta = k_theta;
+        batch.head_dim = k_qsa_d;
+        batch.compress_ratio = compress_ratio;
+        batch.tokens = acc;
+        batch.pos0 = cur_pos;
+        for (int l = 0; l < layers; ++l) {
+            batch.k_raw[l] = d_k_stash[static_cast<std::size_t>(l)].get();
+            batch.k_norm_weight[l] = d_norm_w[static_cast<std::size_t>(l)].get();
+            batch.k_raw_tail[l] = d_tail_def[static_cast<std::size_t>(l)].get();
+            batch.k_pool_fp8[l] = d_pool_def[static_cast<std::size_t>(l)].get();
+        }
+        attn::qsa_index_append_batch(batch, gpu.stream.get());
+        cur_pos += acc;
+    }
+    gpu.sync();
+
+    const int n_blocks = cur_pos / compress_ratio;
+    const int tail_valid = cur_pos % compress_ratio;
+    for (int l = 0; l < layers; ++l) {
+        const auto p_ref = d_pool_ref[static_cast<std::size_t>(l)].download();
+        const auto p_def = d_pool_def[static_cast<std::size_t>(l)].download();
+        for (int i = 0; i < n_blocks * k_qsa_d; ++i) {
+            SEPPIA_TEST_EQ(p_def[static_cast<std::size_t>(i)], p_ref[static_cast<std::size_t>(i)]);
+        }
+        const auto t_ref = d_tail_ref[static_cast<std::size_t>(l)].download();
+        const auto t_def = d_tail_def[static_cast<std::size_t>(l)].download();
+        for (int s = 0; s < tail_valid; ++s) {
+            for (int d = 0; d < k_qsa_d; ++d) {
+                const auto idx = static_cast<std::size_t>(s) * k_qsa_d + static_cast<std::size_t>(d);
+                SEPPIA_TEST_EQ(t_def[idx], t_ref[idx]);
+            }
+        }
+    }
+    std::printf("  qsa_deferred_partial_accept r=%d layers=%d pos=%d: bit-exact PASS\n",
+                compress_ratio, layers, cur_pos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1494,6 +1621,9 @@ int main(int argc, char** argv) {
     for (const auto& c : k_short_cases) {
         test_gqa_short_ctx_decode(gpu, c.fmt, c.ctx, c.m, c.pos_dev, c.seed);
     }
+
+    test_qsa_deferred_partial_accept(gpu, 2, 4, 430);
+    test_qsa_deferred_partial_accept(gpu, 4, 4, 431);
 
     std::printf("PASS: kernels_gqa_qsa\n");
     return 0;

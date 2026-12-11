@@ -791,7 +791,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 commit_decode_tree(keep_acc + 1, round_pos, need_dflash_taps);
             }
         } else {
-            commit_decode_deferred(keep_acc + 1);
+            commit_decode_deferred(keep_acc + 1, nullptr, nullptr, round_pos);
         }
         for (int i = 0; i <= keep_acc; ++i) {
             state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);

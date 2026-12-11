@@ -1557,10 +1557,11 @@ void launch_mix_gate_router_m(int ns, const MixKernelArgs& ma, const GateL2Args&
     const dim3 grid(static_cast<unsigned>(2 * M + k_b));
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
     dispatch_bool(has_copies, [&](auto hc_c) {
+        constexpr bool k_hc = decltype(hc_c)::value;
         dispatch_ns(ns, "dense::mix_gate_router: invalid nblocks", [&](auto ns_c) {
             constexpr int k_ns = decltype(ns_c)::value;
             if constexpr (k_ns >= 2) {
-                launch_dense(mix_gate_router_kernel<k_ns, k_b, M, decltype(hc_c)::value>, grid,
+                launch_dense(mix_gate_router_kernel<k_ns, k_b, M, k_hc>, grid,
                              k_l2_nt, 0, 1, false, use_pdl, stream, ma, ga, rt, ws_norm, counters);
             } else {
                 SEPPIA_CHECK(false, "dense::mix_gate_router: invalid nblocks");
