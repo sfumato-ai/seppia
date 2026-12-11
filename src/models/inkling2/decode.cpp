@@ -12,9 +12,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 
 namespace seppia::models::inkling2 {
 namespace {
@@ -26,6 +28,29 @@ namespace head = kernels::head;
 namespace moe = kernels::moe;
 
 constexpr float k_logit_softcap = 30.0f;
+
+enum class Step1Head : uint8_t {
+    full,
+    pruned_greedy,
+    pruned_topk,
+    gemv_topk,
+};
+
+Step1Head pick_step1_head(const weights::Dense& unembed, bool pruned_ready,
+                          const head::SamplingParams& sp, bool has_modifier) noexcept {
+    if (has_modifier) return Step1Head::full;
+    if (sp.temperature <= 0.0f) {
+        return pruned_ready ? Step1Head::pruned_greedy : Step1Head::full;
+    }
+    const int pruned_limit =
+        (unembed.format == weights::DenseFormat::bf16) ? head::pruned::k_max_top_k : 8;
+    if (pruned_ready && sp.top_k >= 1 && sp.top_k <= pruned_limit) return Step1Head::pruned_topk;
+    if (!pruned_ready && unembed.format == weights::DenseFormat::bf16 &&
+        dense::supports_gemv_topk(unembed, 1, sp.top_k)) {
+        return Step1Head::gemv_topk;
+    }
+    return Step1Head::full;
+}
 
 }  // namespace
 
@@ -191,19 +216,6 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
     return stats;
 }
 
-namespace {
-
-int pruned_topk_limit(const weights::Dense& unembed) noexcept {
-    return (unembed.format == weights::DenseFormat::bf16) ? head::pruned::k_max_top_k : 16;
-}
-
-bool gemv_topk_beneficial(const weights::Dense& unembed, int top_k) noexcept {
-    return (unembed.format == weights::DenseFormat::bf16) &&
-           dense::supports_gemv_topk(unembed, 1, top_k);
-}
-
-}  // namespace
-
 SpecStats Inkling2Runtime::run_plain_decode_constrained(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
@@ -218,14 +230,8 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
     LogitModifier modifier;
     modifier.begin(scratch_->penalty_buf, sampling, prompt_ids, s);
     TokenConstraint* constraint = sampling.constraint.get();
-    const bool use_pruned_greedy =
-        (sp.temperature <= 0.0f) && !modifier.is_active() && pruned_unembed_.ready;
-    const bool use_pruned_topk = (sp.temperature > 0.0f) && !modifier.is_active() &&
-                                 sp.top_k >= 1 && sp.top_k <= pruned_topk_limit(weights_->unembed) &&
-                                 pruned_unembed_.ready;
-    const bool use_gemv_topk = (sp.temperature > 0.0f) && !modifier.is_active() &&
-                               !pruned_unembed_.ready &&
-                               gemv_topk_beneficial(weights_->unembed, sp.top_k);
+    const Step1Head step1_head =
+        pick_step1_head(weights_->unembed, pruned_unembed_.ready, sp, modifier.is_active());
 
     const float* logits = first_logits_dev;
     int pos = start_pos;
@@ -270,12 +276,13 @@ SpecStats Inkling2Runtime::run_plain_decode_constrained(
 
         const int32_t tok_in[1] = {tok};
         ctrl::set_step_inputs(tok_in, 1, pos, scratch_->token_dev, scratch_->pos_dev, s);
-        const bool constraint_active = constraint != nullptr && constraint->is_active();
-        if (!constraint_active && use_pruned_greedy) {
+        const Step1Head active_head =
+            (constraint != nullptr && constraint->is_active()) ? Step1Head::full : step1_head;
+        if (active_head == Step1Head::pruned_greedy) {
             run_greedy_step1();
             logits = nullptr;
-        } else if (!constraint_active && (use_pruned_topk || use_gemv_topk)) {
-            run_topk_step1(sp.top_k, use_pruned_topk, sp, rng);
+        } else if (active_head == Step1Head::pruned_topk || active_head == Step1Head::gemv_topk) {
+            run_topk_step1(sp.top_k, active_head == Step1Head::pruned_topk, sp, rng);
             logits = nullptr;
         } else {
             logits = run_step(1);
@@ -322,12 +329,8 @@ SpecStats Inkling2Runtime::run_plain_decode(
 
     sample_one_row(first_logits_dev, sp, rng, scratch_->sampled_dev, s);
 
-    const bool use_pruned_greedy = (sp.temperature <= 0.0f) && pruned_unembed_.ready;
-    const bool use_pruned_topk = (sp.temperature > 0.0f) && sp.top_k >= 1 &&
-                                 sp.top_k <= pruned_topk_limit(weights_->unembed) &&
-                                 pruned_unembed_.ready;
-    const bool use_gemv_topk = (sp.temperature > 0.0f) && !pruned_unembed_.ready &&
-                               gemv_topk_beneficial(weights_->unembed, sp.top_k);
+    const Step1Head step1_head =
+        pick_step1_head(weights_->unembed, pruned_unembed_.ready, sp, false);
     int pos = start_pos;
     bool inflight_step = false;
     int inflight_pos = -1;
@@ -338,10 +341,10 @@ SpecStats Inkling2Runtime::run_plain_decode(
                             &dev_blk->chain_tokens[slot], state_->control_ptrs(),
                             scratch_->undo[static_cast<std::size_t>(slot)], s);
         chain_done_[static_cast<std::size_t>(slot)].record(s);
-        if (use_pruned_greedy) {
+        if (step1_head == Step1Head::pruned_greedy) {
             run_greedy_step1();
-        } else if (use_pruned_topk || use_gemv_topk) {
-            run_topk_step1(sp.top_k, use_pruned_topk, sp, rng);
+        } else if (step1_head == Step1Head::pruned_topk || step1_head == Step1Head::gemv_topk) {
+            run_topk_step1(sp.top_k, step1_head == Step1Head::pruned_topk, sp, rng);
         } else {
             const float* next_logits = run_step(1);
             sample_one_row(next_logits, sp, rng, scratch_->sampled_dev, s);
@@ -715,18 +718,12 @@ std::size_t Inkling2Runtime::measure_decode_scratch(int max_m) {
                        {}, hws);
         peak = std::max(peak, m.total_bytes());
     }
-    {
+    for (const auto& [max_k, use_pruned] : std::array<std::pair<int, bool>, 2>{
+             {{head::pruned::k_max_top_k, true}, {dense::k_gemv_topk_max_k, false}}}) {
         nn::Ctx m = nn::Ctx::measure();
         int32_t* dummy_ids = nullptr;
         float* dummy_vals = nullptr;
-        emit_topk_head1(m, head::pruned::k_max_top_k, true, dummy_ids, dummy_vals);
-        peak = std::max(peak, m.total_bytes());
-    }
-    {
-        nn::Ctx m = nn::Ctx::measure();
-        int32_t* dummy_ids = nullptr;
-        float* dummy_vals = nullptr;
-        emit_topk_head1(m, dense::k_gemv_topk_max_k, false, dummy_ids, dummy_vals);
+        emit_topk_head1(m, max_k, use_pruned, dummy_ids, dummy_vals);
         peak = std::max(peak, m.total_bytes());
     }
     return peak;

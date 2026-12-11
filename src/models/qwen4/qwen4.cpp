@@ -1084,11 +1084,7 @@ std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
         return 0;
     }
     const weights::Dense& w = weights_->lm_head;
-    const int rows = std::min(w.rows, model_.vocab_size);
-    const std::size_t idx_bytes = kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
-    const std::size_t ws_bytes =
-        kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
-    return idx_bytes + ws_bytes;
+    return kernels::head::pruned::reserve_bytes(std::min(w.rows, model_.vocab_size), w.cols);
 }
 
 void Qwen4Runtime::init_pruned_unembed() {

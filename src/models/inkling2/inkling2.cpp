@@ -165,10 +165,7 @@ bool Inkling2Runtime::can_use_pruned_unembed() const noexcept {
 
 std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
     if (!can_use_pruned_unembed() || pruned_unembed_.ready) return 0;
-    const int rows = std::min(weights_->unembed.rows, k_vocab_unpadded);
-    const std::size_t idx_bytes = head::pruned::index_bytes(rows, k_hidden).total_bytes;
-    const std::size_t ws_bytes = head::pruned::workspace_bytes(head::pruned::k_max_rows, rows);
-    return idx_bytes + ws_bytes;
+    return head::pruned::reserve_bytes(std::min(weights_->unembed.rows, k_vocab_unpadded), k_hidden);
 }
 
 void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
@@ -245,7 +242,8 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
                                  scratch_->sampled_dev, pruned_unembed_.ws, stream_.get());
         }
         if (slot == 0 && (pruned_unembed_.ready ||
-                          kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1))) {
+                          (weights_->unembed.format == weights::DenseFormat::bf16 &&
+                           kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1)))) {
             nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
             int32_t* dummy_ids = nullptr;
             float* dummy_vals = nullptr;

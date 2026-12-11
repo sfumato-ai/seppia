@@ -1104,8 +1104,10 @@ bool test_topk_softcap(GpuContext& ctx) {
     std::vector<float> h_vals(static_cast<std::size_t>(k_batch) * k_top_k);
     for (int r = 0; r < k_batch; ++r) {
         for (int k = 0; k < k_top_k; ++k) {
-            h_ids[static_cast<std::size_t>(r) * k_top_k + k] = base_ids[k];
-            h_vals[static_cast<std::size_t>(r) * k_top_k + k] = base_vals[k];
+            h_ids[static_cast<std::size_t>(r) * k_top_k + static_cast<std::size_t>(k)] =
+                base_ids[static_cast<std::size_t>(k)];
+            h_vals[static_cast<std::size_t>(r) * k_top_k + static_cast<std::size_t>(k)] =
+                base_vals[static_cast<std::size_t>(k)];
         }
     }
     DeviceArray<int32_t> d_ids(h_ids);

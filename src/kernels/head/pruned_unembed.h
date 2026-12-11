@@ -137,6 +137,10 @@ constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
 }
 
+constexpr std::size_t reserve_bytes(int rows, int cols = k_hidden) noexcept {
+    return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows);
+}
+
 inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden, int sms = 0,
                         MmaMode mma_mode = MmaMode::auto_select) noexcept {
     const IndexBytes b = index_bytes(rows, cols);
