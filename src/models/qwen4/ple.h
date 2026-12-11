@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/host/checkpoint.h"
-#include "core/host/os.h"
+#include "core/checkpoint.h"
+#include "core/os.h"
 #include "models/qwen4/arch.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"

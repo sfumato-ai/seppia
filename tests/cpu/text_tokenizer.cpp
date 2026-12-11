@@ -1,4 +1,4 @@
-#include "core/host/gguf.h"
+#include "core/gguf.h"
 #include "models/inkling2/prompt_format.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"

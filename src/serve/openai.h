@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/host/scheduler.h"
+#include "engine/scheduler.h"
 #include "image/image.h"
 #include "seppia/engine.h"
 #include "text/chat.h"

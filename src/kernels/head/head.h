@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/math.h"
+#include "core/math.h"
 #include "kernels/common/tree_spec.h"
 #include "seppia/draft.h"
 #include "seppia/types.h"

@@ -1,6 +1,6 @@
 #include "nn/moe.h"
 
-#include "core/host/math.h"
+#include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "nn/nn_internal.h"
 

@@ -1,4 +1,4 @@
-#include "core/host/os.h"
+#include "core/os.h"
 #include "test_support.h"
 
 #include <cstdlib>
@@ -168,6 +168,63 @@ void test_synthetic_cgroup_v2_parser() {
     }
 }
 
+void test_synthetic_cgroup_v1_parser() {
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    test::TempDir tmp("os_cgroup_v1");
+    const fs::path& root = tmp.path();
+
+    auto run_case = [&](const char* name, const std::string& proc_text, std::size_t host_total,
+                        auto&& setup) {
+        const fs::path cg_root = root / name;
+        const fs::path proc_cg = root / (std::string("proc_") + name);
+        write_text(proc_cg, proc_text);
+        setup(cg_root);
+        return os::detail::read_cgroup_v1_mem(proc_cg, cg_root, host_total);
+    };
+
+    {
+        const auto cap = run_case("v1_limit", "4:cpu,memory:/kubepods/pod1\n", 64 * k_gib,
+                                  [&](const fs::path& cg) {
+                                      write_text(cg / "memory" / "kubepods" / "memory.limit_in_bytes",
+                                                 std::to_string(16 * k_gib) + "\n");
+                                      write_text(cg / "memory" / "kubepods" / "pod1" /
+                                                     "memory.limit_in_bytes",
+                                                 std::to_string(8 * k_gib) + "\n");
+                                      write_text(cg / "memory" / "kubepods" / "pod1" /
+                                                     "memory.usage_in_bytes",
+                                                 std::to_string(3 * k_gib) + "\n");
+                                      write_text(cg / "memory" / "kubepods" / "pod1" / "memory.stat",
+                                                 "inactive_file " + std::to_string(k_gib / 2) +
+                                                     "\ntotal_inactive_file " +
+                                                     std::to_string(1 * k_gib) + "\n");
+                                  });
+        SEPPIA_TEST_EQ(cap.limit_bytes, 8 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 6 * k_gib);
+    }
+
+    {
+        const auto cap = run_case("v1_unlimited", "4:memory:/free\n", 64 * k_gib,
+                                  [&](const fs::path& cg) {
+                                      write_text(cg / "memory" / "free" / "memory.limit_in_bytes",
+                                                 std::to_string(std::size_t{9223372036854771712ULL}) +
+                                                     "\n");
+                                  });
+        SEPPIA_TEST_EQ(cap.limit_bytes, k_max);
+        SEPPIA_TEST_EQ(cap.available_bytes, k_max);
+    }
+
+    {
+        const auto cap = run_case("v1_traversal", "4:memory:/a/../escape\n", 64 * k_gib,
+                                  [&](const fs::path& cg) {
+                                      write_text(cg / "memory" / "memory.limit_in_bytes",
+                                                 std::to_string(4 * k_gib) + "\n");
+                                  });
+        SEPPIA_TEST_EQ(cap.limit_bytes, k_max);
+        SEPPIA_TEST_EQ(cap.available_bytes, k_max);
+    }
+}
+
 void test_clamp_cgroup_mem() {
     constexpr std::size_t k_gib = std::size_t{1} << 30;
     const os::HostMemInfo host{64 * k_gib, 48 * k_gib, 48 * k_gib, 2 * k_gib};
@@ -230,6 +287,7 @@ void test_live_cgroup_mem_info() {
 int main() {
     return seppia::test::run("os_cgroup_mem_info", [] {
         test_synthetic_cgroup_v2_parser();
+        test_synthetic_cgroup_v1_parser();
         test_clamp_cgroup_mem();
         test_live_cgroup_mem_info();
     });

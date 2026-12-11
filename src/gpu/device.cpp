@@ -1,0 +1,123 @@
+#include "seppia/gpu.h"
+
+#include "core/cuda_check.h"
+#include "core/os.h"
+#include "kernels/common/l2.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace seppia::gpu {
+
+namespace detail {
+int max_potential_cluster_size() noexcept;
+}  // namespace detail
+
+Facts read(int device_index) {
+    static const bool has_driver =
+        os::open_library({"nvcuda.dll", "libcuda.so.1", "libcuda.so"}) != nullptr;
+    if (!has_driver) throw std::runtime_error("gpu::read: NVIDIA CUDA driver not found");
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    if (count <= 0) throw std::runtime_error("gpu::read: no CUDA devices available");
+    if (device_index < 0 || device_index >= count) {
+        throw std::invalid_argument("gpu::read: device index " + std::to_string(device_index) +
+                                    " out of range [0, " + std::to_string(count) + ")");
+    }
+    CUDA_CHECK(cudaSetDevice(device_index));
+
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device_index));
+
+    Facts f{};
+    const std::size_t name_len = std::min(std::strlen(prop.name), f.name.size() - 1);
+    std::memcpy(f.name.data(), prop.name, name_len);
+    f.name[name_len] = '\0';
+    f.cc_major = prop.major;
+    f.cc_minor = prop.minor;
+    f.sms = prop.multiProcessorCount;
+    f.smem_per_sm_bytes = static_cast<int>(prop.sharedMemPerMultiprocessor);
+    f.smem_block_bytes = static_cast<int>(prop.sharedMemPerBlock);
+
+    int optin_smem = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                      device_index));
+    f.smem_block_optin_bytes = optin_smem;
+
+    int sm_clock_khz = 0;
+    if (cudaDeviceGetAttribute(&sm_clock_khz, cudaDevAttrClockRate, device_index) == cudaSuccess) {
+        f.sm_clock_khz = sm_clock_khz;
+    }
+
+    int mem_clock_khz = 0;
+    int bus_width_bits = 0;
+    if (cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, device_index) ==
+            cudaSuccess &&
+        cudaDeviceGetAttribute(&bus_width_bits, cudaDevAttrGlobalMemoryBusWidth, device_index) ==
+            cudaSuccess &&
+        mem_clock_khz > 0 && bus_width_bits > 0) {
+        f.mem_bw_gbps = (static_cast<std::size_t>(mem_clock_khz) * 2ULL *
+                         static_cast<std::size_t>(bus_width_bits) / 8ULL) /
+                        1000000ULL;
+    }
+
+    f.l2_bytes = prop.l2CacheSize > 0 ? static_cast<std::size_t>(prop.l2CacheSize) : 0;
+    f.vram_bytes = prop.totalGlobalMem;
+
+    CUDA_CHECK(cudaRuntimeGetVersion(&f.cuda_runtime_version));
+    CUDA_CHECK(cudaDriverGetVersion(&f.cuda_driver_version));
+
+    int coop = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));
+    f.has_coop_launch = (coop != 0);
+
+    const int cc = f.cc();
+    f.has_fp8 = (cc >= 89);
+    f.has_pdl = (cc >= 90);
+
+    f.cuda_toolkit_version = kernels::l2::cuda_toolkit_version();
+    f.has_l2_hints_compiled = kernels::l2::hints_enabled();
+    f.has_l2_evict_first = (f.has_l2_hints_compiled && cc >= 80 &&
+                            f.cuda_runtime_version >= 13040 && f.cuda_driver_version >= 12040);
+
+    int cluster_attr = 0;
+#if CUDART_VERSION >= 11080
+    if (cudaDeviceGetAttribute(&cluster_attr, cudaDevAttrClusterLaunch, device_index) !=
+        cudaSuccess) {
+        cluster_attr = 0;
+    }
+#endif
+    constexpr int k_min_cluster_size = 16;
+    f.has_clusters =
+        (cc >= 90 && cluster_attr != 0 && detail::max_potential_cluster_size() >= k_min_cluster_size);
+
+#if CUDART_VERSION >= 12080
+    f.has_graph_conditionals =
+        (f.cuda_runtime_version >= 12080 && f.cuda_driver_version >= 12080);
+#else
+    f.has_graph_conditionals = false;
+#endif
+
+#if defined(SEPPIA_HAS_SM120F)
+    f.has_block_scaled_mma = (cc >= 120 && cc < 130);
+#elif defined(SEPPIA_HAS_SM120A)
+    f.has_block_scaled_mma =
+#if defined(SEPPIA_HAS_SM120A_ARCH)
+        (cc == 120) ||
+#endif
+#if defined(SEPPIA_HAS_SM121A_ARCH)
+        (cc == 121) ||
+#endif
+        false;
+#else
+    f.has_block_scaled_mma = false;
+#endif
+
+    return f;
+}
+
+}  // namespace seppia::gpu

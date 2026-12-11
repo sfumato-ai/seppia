@@ -1,5 +1,5 @@
-#include "core/host/log.h"
-#include "engine/host/fake.h"
+#include "core/log.h"
+#include "engine/fake.h"
 #include "serve/protocol.h"
 #include "serve/http.h"
 #include "text/chat.h"

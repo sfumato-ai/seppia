@@ -1,7 +1,7 @@
 #include "cli/banner.h"
 #include "cli/hud.h"
 #include "cli/sfumato_ui.h"
-#include "core/host/log.h"
+#include "core/log.h"
 #include "seppia/draft.h"
 #include "test_support.h"
 

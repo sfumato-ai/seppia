@@ -1,6 +1,6 @@
-#include "core/host/checkpoint.h"
-#include "core/host/convert.h"
-#include "core/host/safetensors.h"
+#include "core/checkpoint.h"
+#include "core/convert.h"
+#include "core/safetensors.h"
 #include "test_support.h"
 
 #include <cstddef>

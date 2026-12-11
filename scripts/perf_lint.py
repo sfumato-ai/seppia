@@ -21,13 +21,28 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 SCAN_ROOTS = (ROOT / "src", ROOT / "include")
 
-HOT_DIRS = ("src/nn/", "src/models/", "src/kernels/", "src/tier/", "src/engine/cuda/")
-PIN_DIRS = ("src/nn/", "src/models/", "src/tier/", "src/engine/cuda/")
+HOT_DIRS = (
+    "src/nn/",
+    "src/models/",
+    "src/kernels/",
+    "src/tier/",
+    "src/engine/live.cpp",
+    "src/engine/session.",
+    "src/engine/validate.",
+)
+PIN_DIRS = (
+    "src/nn/",
+    "src/models/",
+    "src/tier/",
+    "src/engine/live.cpp",
+    "src/engine/session.",
+    "src/engine/validate.",
+)
 KERNEL_NN_DIRS = ("src/kernels/", "src/nn/")
 TEXT_DIRS = ("src/text/",)
 COMMON_MODELS_DIR = "src/models/common/"
 REGISTRY_FILE = "src/models/common/registry.cpp"
-GETENV_ALLOWED_PREFIXES = ("src/cli/", "src/engine/host/options.cpp", "src/core/host/os.")
+GETENV_ALLOWED_PREFIXES = ("src/cli/", "src/engine/options.cpp", "src/core/os.", "src/core/os/")
 LT_ALLOWED_FILES = {"src/kernels/blas/blas.cpp"}
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
@@ -182,11 +197,11 @@ def scan_file(path: Path) -> list[Finding]:
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if is_hot:
             if m := HOT_SYNC_ALLOC_RE.search(code):
-                out.append(Finding(rel, ln, "hot-path-sync-alloc", f"{m.group(1)}() in hot-path file (use core/cuda helpers)"))
+                out.append(Finding(rel, ln, "hot-path-sync-alloc", f"{m.group(1)}() in hot-path file (use core/ semantic helpers)"))
             if rel not in LT_ALLOWED_FILES and LT_HEURISTIC_RE.search(code):
                 out.append(Finding(rel, ln, "uncached-lt-heuristic", "cublasLtMatmulAlgoGetHeuristic() outside src/kernels/blas/blas.cpp"))
         if is_getenv_forbidden and HOT_GETENV_RE.search(code):
-            out.append(Finding(rel, ln, "hot-getenv", "getenv() outside src/cli/, src/engine/host/options.cpp, or src/core/host/os.*"))
+            out.append(Finding(rel, ln, "hot-getenv", "getenv() outside src/cli/, src/engine/options.cpp, or src/core/os/"))
         if is_kernel and STATIC_DEV_MAILBOX_RE.search(code):
             out.append(Finding(rel, ln, "static-device-mailbox", "mutable __device__ global mailbox (use caller Arena workspace)"))
         if is_pin and UNBOUNDED_PIN_RE.search(code):
@@ -255,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if findings:
         print_findings(findings, "perf-lint FAILED")
-        print("\nUse core/cuda semantic helpers or justify irreducible raw barriers with `// perf-lint-ok: <reason>`.")
+        print("\nUse core/ semantic helpers or justify irreducible raw barriers with `// perf-lint-ok: <reason>`.")
         return 1
     print(f"perf-lint OK (0 violations; {counts})")
     return 0

@@ -1,7 +1,7 @@
 #include "cli/history.h"
 
-#include "core/host/os.h"
-#include "core/host/parse.h"
+#include "core/os.h"
+#include "core/parse.h"
 
 #include <nlohmann/json.hpp>
 

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/host/gguf.h"
-#include "core/host/math.h"
+#include "core/gguf.h"
+#include "core/math.h"
 
 #include <cstddef>
 #include <cstdint>

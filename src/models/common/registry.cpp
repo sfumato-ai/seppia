@@ -1,8 +1,8 @@
-#include "core/host/os.h"
+#include "core/os.h"
 #include "models/common/registry.h"
 
-#include "core/host/gguf.h"
-#include "core/host/parse.h"
+#include "core/gguf.h"
+#include "core/parse.h"
 #include "models/common/probe_helpers.h"
 #include "models/inkling2/probe.h"
 #include "models/qwen4/probe.h"

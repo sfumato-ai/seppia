@@ -1,7 +1,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/gdn/gdn_device.cuh"
 
-#include "core/cuda/check.h"
+#include "core/cuda_check.h"
 
 #include <cuda_fp16.h>
 

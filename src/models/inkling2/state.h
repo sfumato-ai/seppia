@@ -1,11 +1,11 @@
 #pragma once
 
-#include "core/cuda/arena.h"
-#include "core/cuda/graph.h"
-#include "core/cuda/heap.h"
-#include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
-#include "core/host/check.h"
+#include "core/arena.h"
+#include "core/graph.h"
+#include "core/heap.h"
+#include "core/memory.h"
+#include "core/stream.h"
+#include "core/check.h"
 #include "kernels/control/control.h"
 #include "kernels/head/head.h"
 #include "models/common/spec_helpers.h"

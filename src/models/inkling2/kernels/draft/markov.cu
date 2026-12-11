@@ -1,6 +1,6 @@
 #include "models/inkling2/kernels/draft/draft.h"
 
-#include "core/host/check.h"
+#include "core/check.h"
 #include "models/inkling2/kernels/draft/device.cuh"
 
 #include <cmath>

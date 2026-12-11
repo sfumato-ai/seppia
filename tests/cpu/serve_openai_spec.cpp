@@ -1,4 +1,4 @@
-#include "engine/host/fake.h"
+#include "engine/fake.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/model.h"
 #include "qwen4_chat_fixture.h"

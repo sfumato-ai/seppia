@@ -1,7 +1,7 @@
 #include "image/image.h"
 
-#include "core/host/math.h"
-#include "core/host/parse.h"
+#include "core/math.h"
+#include "core/parse.h"
 
 #include <stb/stb_image.h>
 #include <webp/decode.h>

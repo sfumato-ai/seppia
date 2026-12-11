@@ -1,8 +1,8 @@
 #include "models/inkling2/edit.h"
 #include "test_support.h"
 
-#include "core/host/convert.h"
-#include "core/host/safetensors.h"
+#include "core/convert.h"
+#include "core/safetensors.h"
 
 #include <cmath>
 #include <cstdio>

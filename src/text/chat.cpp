@@ -1,8 +1,8 @@
 #include "text/chat.h"
 
-#include "core/host/gguf.h"
-#include "core/host/os.h"
-#include "core/host/parse.h"
+#include "core/gguf.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "text/jinja.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"

@@ -1,9 +1,9 @@
 #include "models/inkling2/inkling2.h"
 
-#include "core/cuda/check.h"
-#include "core/cuda/memory.h"
-#include "core/host/check.h"
-#include "core/host/perf.h"
+#include "core/cuda_check.h"
+#include "core/memory.h"
+#include "core/check.h"
+#include "core/perf.h"
 #include "models/common/registry.h"
 #include "models/inkling2/runtime_internal.h"
 #include "models/inkling2/kernels/draft/draft.h"

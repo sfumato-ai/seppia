@@ -1,10 +1,10 @@
 #pragma once
 
-#include "core/cuda/check.h"
-#include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
-#include "core/host/convert.h"
-#include "core/host/math.h"
+#include "core/cuda_check.h"
+#include "core/memory.h"
+#include "core/stream.h"
+#include "core/convert.h"
+#include "core/math.h"
 #include "seppia/gpu.h"
 #include "test_support.h"
 

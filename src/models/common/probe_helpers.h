@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/gguf.h"
+#include "core/gguf.h"
 #include "models/common/registry.h"
 #include "models/common/weight_helpers.h"
 

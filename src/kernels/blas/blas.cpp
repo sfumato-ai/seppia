@@ -1,8 +1,8 @@
 #include "kernels/blas/blas.h"
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
-#include "core/host/perf.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
+#include "core/perf.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>

@@ -1,7 +1,7 @@
 #include "kernels/head/pruned_unembed.h"
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"

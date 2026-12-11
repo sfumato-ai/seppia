@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/cuda/memory.h"
-#include "models/common/vision_host.h"
+#include "core/memory.h"
+#include "models/common/vision.h"
 #include "models/qwen4/kernels/vision/vision.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"

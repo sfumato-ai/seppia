@@ -1,9 +1,9 @@
-#include "core/host/os.h"
+#include "core/os.h"
 #include "models/qwen4/ple.h"
 
-#include "core/host/check.h"
-#include "core/host/gguf.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/gguf.h"
+#include "core/math.h"
 #include "models/common/weight_helpers.h"
 
 #include <algorithm>

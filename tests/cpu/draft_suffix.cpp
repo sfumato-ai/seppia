@@ -1,5 +1,5 @@
 #include "cli/history.h"
-#include "core/host/os.h"
+#include "core/os.h"
 #include "models/common/suffix.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"

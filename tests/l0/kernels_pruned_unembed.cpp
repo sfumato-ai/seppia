@@ -1,7 +1,7 @@
 #include "l0_common.h"
 
-#include "core/cuda/graph.h"
-#include "core/host/safetensors.h"
+#include "core/graph.h"
+#include "core/safetensors.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"

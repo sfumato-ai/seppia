@@ -17,9 +17,9 @@
 #include <vector>
 
 #ifdef SEPPIA_HAS_CUDA
-#include "core/cuda/graph.h"
-#include "core/cuda/heap.h"
-#include "core/cuda/memory.h"
+#include "core/graph.h"
+#include "core/heap.h"
+#include "core/memory.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"

@@ -4,8 +4,8 @@
 #error "up_120a.cu requires sm_120a, sm_121a, or sm_120f"
 #endif
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
 #include "kernels/moe/moe_device.cuh"
 
 #include <cstdint>

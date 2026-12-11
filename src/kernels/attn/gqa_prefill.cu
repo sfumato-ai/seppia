@@ -1,6 +1,6 @@
 #include "kernels/attn/gqa_common.cuh"
 
-#include "core/cuda/memory.h"
+#include "core/memory.h"
 
 #include <algorithm>
 #include <array>

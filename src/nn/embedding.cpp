@@ -1,6 +1,6 @@
 #include "nn/embedding.h"
 
-#include "core/host/perf.h"
+#include "core/perf.h"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"

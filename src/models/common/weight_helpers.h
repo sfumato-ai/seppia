@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/host/bump.h"
-#include "core/host/gguf.h"
-#include "core/host/math.h"
+#include "core/bump.h"
+#include "core/gguf.h"
+#include "core/math.h"
 #include "seppia/weights.h"
 
 #include <cstddef>

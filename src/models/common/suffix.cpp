@@ -1,8 +1,8 @@
-#include "core/host/os.h"
+#include "core/os.h"
 #include "models/common/suffix.h"
 
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 
 #include <algorithm>
 #include <array>

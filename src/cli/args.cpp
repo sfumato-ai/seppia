@@ -1,8 +1,8 @@
 #include "cli/args.h"
 
-#include "core/host/os.h"
-#include "core/host/parse.h"
-#include "engine/host/options.h"
+#include "core/os.h"
+#include "core/parse.h"
+#include "engine/options.h"
 #include "models/common/qcache.h"
 
 #include <algorithm>

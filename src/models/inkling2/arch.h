@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/math.h"
+#include "core/math.h"
 
 #include <array>
 #include <cstddef>

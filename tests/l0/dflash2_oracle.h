@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/check.h"
+#include "core/check.h"
 
 #include <algorithm>
 #include <cmath>

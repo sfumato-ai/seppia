@@ -1,5 +1,5 @@
-#include "core/cuda/arena.h"
-#include "core/cuda/memory.h"
+#include "core/arena.h"
+#include "core/memory.h"
 #include "kernels/norm/norm.h"
 #include "l0_common.h"
 #include "models/common/graph.h"

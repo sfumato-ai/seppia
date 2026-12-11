@@ -1,7 +1,7 @@
 #include "cli/args.h"
 #include "cli/commands.h"
 #include "cli/warm.h"
-#include "core/host/os.h"
+#include "core/os.h"
 #include "seppia/engine.h"
 #include "models/common/registry.h"
 #include "text/chat.h"

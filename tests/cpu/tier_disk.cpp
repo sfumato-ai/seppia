@@ -1,5 +1,5 @@
-#include "core/host/os.h"
-#include "tier/host/disk.h"
+#include "core/os.h"
+#include "tier/disk.h"
 #include "test_support.h"
 
 #include <cstddef>

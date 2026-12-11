@@ -1,6 +1,6 @@
 #include "serve/http.h"
 
-#include "core/host/log.h"
+#include "core/log.h"
 #include "serve/auth.h"
 #include "serve/protocol.h"
 #include "serve/web_ui.h"

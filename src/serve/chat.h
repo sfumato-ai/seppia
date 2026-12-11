@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/host/scheduler.h"
+#include "engine/scheduler.h"
 #include "seppia/engine.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"

@@ -1,5 +1,5 @@
 #include <cstdlib>
-#include "core/host/convert.h"
+#include "core/convert.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"

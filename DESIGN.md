@@ -18,13 +18,13 @@ It loads both **Hugging Face Safetensors** directories and **community GGUF v3**
 
 ## 2. Module Map & Dependency DAG
 
-Calls go strictly downward with **1 folder = 1 static library** (`seppia_library()` glob with `CONFIGURE_DEPENDS`; mixed CPU/CUDA modules split into `host/` and `cuda/` subfolders; pure-host CUDA API wrappers compile as `.cpp`). See [docs/MODULES.md](docs/MODULES.md) for the exact per-file table.
+Calls go strictly downward with explicit static library targets in `CMakeLists.txt` (pure-host CUDA API wrappers compile as `.cpp` inside `*_cuda` targets, keeping CPU-only `*_host` targets CUDA-free). See [docs/MODULES.md](docs/MODULES.md) for the exact per-file table.
 
-- `src/cli` → `src/serve` + `src/text` + `src/image` + `src/engine/cuda` (`seppia_serve` links `seppia_engine_host`, `seppia_text`, and `seppia_image`, never CUDA)
-- `src/engine/cuda` (`live.cpp`, `session.{h,cpp}`, `validate.{h,cpp}`) → `src/engine/host` + `src/tier/cuda` + `src/gpu/cuda` + `src/models/common` + `src/models/{inkling2,qwen4}`
+- `src/cli` → `src/serve` + `src/text` + `src/image` + `seppia_engine_cuda` (`seppia_serve` links `seppia_engine_host`, `seppia_text`, and `seppia_image`, never CUDA)
+- `src/engine/{live.cpp,session.{h,cpp},validate.{h,cpp}}` → `seppia_engine_host` + `seppia_tier_cuda` + `seppia_gpu_cuda` + `src/models/common` + `src/models/{inkling2,qwen4}`
 - `src/models/{inkling2,qwen4}` → `src/models/common` + `src/nn` + `src/kernels/*`
-- `src/nn` (`ctx`, `tensor`, `norm`, `rope`, `linear`, `mlp`, `embedding`, `attn`, `moe`, `head`) → `src/kernels/*` + `src/core/cuda`
-- `src/kernels/{attn,dense,gdn,moe,control,head,norm,rope}` → `src/kernels/common` (`INTERFACE`, `.cuh` only) → `src/core/cuda` → `src/core/host` (leaf; zero `include/seppia/` deps in `perf.h`)
+- `src/nn` (`ctx`, `tensor`, `norm`, `rope`, `linear`, `mlp`, `embedding`, `attn`, `moe`, `head`) → `src/kernels/*` + `seppia_core_cuda`
+- `src/kernels/{attn,dense,gdn,moe,control,head,norm,rope}` → `src/kernels/common` (`INTERFACE`, `.cuh` only) → `seppia_core_cuda` → `seppia_core_host` (leaf; zero `include/seppia/` deps in `perf.h`)
 - `src/kernels/blas` (`STATIC`, cached cuBLASLt `blas.{h,cpp}`) is linked by `seppia_nn`, `seppia_model_inkling2`, and `seppia_model_qwen4`.
 
 ---
@@ -32,8 +32,8 @@ Calls go strictly downward with **1 folder = 1 static library** (`seppia_library
 ## 3. Life of a Request
 
 1. **HTTP / CLI (`src/serve/`):** `POST /v1/chat/completions` validates OpenAI JSON, decodes any base64 `data:` images (`src/image/`), renders Jinja template via `ChatFormat` (4-entry incremental render cache; loads tokenizer from `tokenizer.json` or embedded GGUF `tokenizer.ggml.*` metadata), replaces `<|unused_200054|>` with negative content-hash image token IDs, and **moves** `prompt_ids` into a `Job`.
-2. **Scheduler (`src/engine/host/`):** Enqueues `Job` into bounded FIFO (`active + waiting <= 1 + max_queue`, else HTTP `503 Retry-After: 1`). Single worker thread passes a `CancelToken` into `Engine::generate()` so client disconnect or shutdown cancels mid-prefill as well as mid-decode.
-3. **Prefix Reuse & KV Tiering (`src/engine/cuda/session.cpp` + `src/tier/`):**
+2. **Scheduler (`src/engine/scheduler.{h,cpp}`):** Enqueues `Job` into bounded FIFO (`active + waiting <= 1 + max_queue`, else HTTP `503 Retry-After: 1`). Single worker thread passes a `CancelToken` into `Engine::generate()` so client disconnect or shutdown cancels mid-prefill as well as mid-decode.
+3. **Prefix Reuse & KV Tiering (`src/engine/session.cpp` + `src/tier/`):**
    - Priority order: (a) `ReuseMode::parked` (strictly longer match `>= min_park_tokens` in `tier::Store` → park live, restore best; if `restore()` returns `false` due to tight-budget LRU eviction, fall back cleanly to reset + prefill), (b) `ReuseMode::extend` (live state is strict prefix), (c) `ReuseMode::checkpoint` (last post-prefill device checkpoint is prefix), (d) `ReuseMode::none` (park live, reset).
 4. **Chunked Prefill (`src/models/inkling2/prefill.cpp`, `src/models/qwen4/qwen4_forward.cpp`):** Processes remaining suffix in `prefill_chunk_tokens` slices (shrinking/aligning chunk boundaries so no `PromptImage` straddles two chunks), checking `cancel.is_requested()` between chunks. Encodes images entering the chunk (`VisionEncoder::encode`, transient VRAM released after chunk), overwrites `B0` rows, runs 48 visits (`kernels::dense::dequant_rows()` for non-BF16 dense weights, `kernels::moe::wgemm()` for routed experts, `kernels::attn::prefill_lb()` for low-bit KV or `kernels::attn::prefill()` for BF16/FP8 KV), writes KV caches + optional drafter taps (sanitizing negative image token IDs before `Drafter::note_prompt()`), saves device checkpoint and last logits.
 5. **Decode / Speculative Loop (`src/models/common/graph.cpp`, `src/models/inkling2/{decode,spec}.cpp`, `src/models/qwen4/qwen4_{forward,spec}.cpp`):**
@@ -66,7 +66,7 @@ All engine-lifetime and decode-lifetime memory is allocated at start-up. **Zero 
 Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD headers `gpu_facts.h`, `weights.h`, `edit_visit.h` free of `<filesystem>`/`<string>`/`<vector>`/`<memory>`). Zero registries, factories, or dynamic plugins; all choices resolve once at start-up.
 
 ### 5.1 GPU Profile (`include/seppia/{gpu_facts,gpu}.h`, `seppia::gpu`)
-- **Contract:** Kernel-safe `Facts` (`std::array<char, 128> name`, `smem_block_optin_bytes`, `cuda_runtime_version`, `cuda_driver_version`, `has_fp8`, runtime-verified multi-CTA `has_clusters` [false on `sm_86`/`sm_89`/`sm_120`], `has_pdl`, `has_l2_evict_first`, `has_coop_launch`, CUDA 12.8 `has_graph_conditionals`, exact `cc == 120` + `SEPPIA_HAS_SM120A` `has_block_scaled_mma`) and `Paths` (`AttnPath`, `DenseM1Path`, `MoeDownPath`, `MoeMmaPath`, `PrefillGemmPath`, `SlidingPrefillPath`, `GatesRouterPath` defaulting to `non_coop`, `L2HintMode`, `PdlMode`); host-only `Support`, `Preset`, `CtxLimit`, `PathOverrides`, `Precision`, `Overrides`, `Profile`, `read()` (in `src/gpu/cuda/device.cpp`), pure `pick()`, `is_supported()`, `describe()`, `fit_ctx()`.
+- **Contract:** Kernel-safe `Facts` (`std::array<char, 128> name`, `smem_block_optin_bytes`, `cuda_runtime_version`, `cuda_driver_version`, `has_fp8`, runtime-verified multi-CTA `has_clusters` [false on `sm_86`/`sm_89`/`sm_120`], `has_pdl`, `has_l2_evict_first`, `has_coop_launch`, CUDA 12.8 `has_graph_conditionals`, exact `cc == 120` + `SEPPIA_HAS_SM120A` `has_block_scaled_mma`) and `Paths` (`AttnPath`, `DenseM1Path`, `MoeDownPath`, `MoeMmaPath`, `PrefillGemmPath`, `SlidingPrefillPath`, `GatesRouterPath` defaulting to `non_coop`, `L2HintMode`, `PdlMode`); host-only `Support`, `Preset`, `CtxLimit`, `PathOverrides`, `Precision`, `Overrides`, `Profile`, `read()` (in `src/gpu/device.cpp`), pure `pick()`, `is_supported()`, `describe()`, `fit_ctx()`.
 - **Support rule:** `is_supported(kv::Format, facts)` checks `!kv::spec(fmt).is_hw_fp8_required || facts.has_fp8`; `is_supported(DenseFormat/ExpertFormat, facts)` returns `true` for all formats (FP8 has software decode on `sm_86`, hardware on `sm_89+`). Adding a new KV or weight format requires **0 edits in `src/gpu/`**.
 - **Serving presets:** `rtx_3090` & `rtx_4090` (24 GB): `int8` dense, `k8v4` KV, `CtxMode::auto_fit` (cap `512,000`), `prefill_chunk_tokens = 2048`, `draft::Kind::dspark`, `is_embed_host = true`, `has_vision = false`. `rtx_5090` (32 GB): `fp8` dense, `fp8` KV, `CtxMode::fixed` (`262,144` tested default), `prefill_chunk_tokens = 3072`, `draft::Kind::dspark`, `is_embed_host = false`, `has_vision = true`. `none`: `bf16` dense, `has_fp8 ? fp8 : int8` KV, `65,536` ctx, `has_vision = true`.
 
@@ -87,8 +87,8 @@ Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD he
 
 ### 5.3 KV Storage Tier (`include/seppia/tier.h`, `seppia::tier`)
 - **Contract:** `Store` (`kind`, `find_prefix`, `meta` returning `std::shared_ptr<const Meta>`, `park`/`restore` taking `std::span<const ConstDeviceSpan>`/`std::span<const DeviceSpan>` with span validation, `cudaStreamWaitEvent` on `restore()`, `restore_bytes()` CPU-read event sync, and full-entry strict-prefix superseding, `park_bytes`/`restore_bytes`, `remove`, `clear`, `stats` thread-safe), `Fingerprint` (serialized field-by-field), `Settings`, `tier::make()` (returns `nullptr` if both host and disk are disabled).
-- **Today:** `tier::HostRam` (`src/tier/host/slab.{h,cpp}` + `src/tier/cuda/{host_ram.cpp,make.cpp}`): 2 MiB hugepage pinned slab, first-fit gap allocator, LRU eviction, per-entry `cuda::Event` fence, optional `std::unique_ptr<Store> spill_tier` with disjoint entry ID partitioning.
-- **Add NVMe disk tier:** Add `src/tier/host/disk.{h,cpp}` + wire in `src/tier/cuda/make.cpp` + `tests/cpu/tier_disk.cpp`. **0 files outside Seam 3.**
+- **Today:** `tier::HostRam` (`src/tier/slab.{h,cpp}` + `src/tier/{host_ram.cpp,make.cpp}`): 2 MiB hugepage pinned slab, first-fit gap allocator, LRU eviction, per-entry `cuda::Event` fence, optional `std::unique_ptr<Store> spill_tier` with disjoint entry ID partitioning.
+- **Add NVMe disk tier:** Add `src/tier/disk.{h,cpp}` + wire in `src/tier/make.cpp` + `tests/cpu/tier_disk.cpp`. **0 files outside Seam 3.**
 
 ### 5.4 Drafter (`include/seppia/draft.h`, `seppia::draft`)
 - **Contract:** `Kind` (`none`, `dspark`, `suffix`, `hybrid`), `Mode` (`distribution`, `greedy_only`), `Settings`, `Proposal` (`max_tokens`, `host_count`, `logits_stride_elems` % 4 == 0, `count_dev == nullptr` ⇒ `max_tokens`, fixed-address lifetime), inline `SharedWeights`, `Drafter` (`has_taps`, `max_tokens`, `fingerprint_hash`, `proposal_buffers`, `reset`, `note_prompt`, `propose`, `advance` with `verified_tokens_dev` + `first_verified_pos` = `P+1` & `taps[i]` at `P+i`, `finish_round` for terminal speculative rounds, checkpoints), and `draft::make()` (returns `nullptr` for `Kind::none`; called before `gpu::fit_ctx()`).
@@ -100,7 +100,7 @@ Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD he
   - **ALL dense decode GEMVs AND `dequant_rows(const weights::Dense&, void* out_bf16, Stream)` live in `src/kernels/dense/`.**
   - **ALL MoE expert kernels — decode `up`/`down`, prefill `route`, grouped `wgemm`, AND GPU LRU slot cache (`cache.cu`) — live in `src/kernels/moe/`.**
   - **Shared GGUF block structs & dequants** live once in `src/kernels/common/quant_blocks.cuh` (safe unaligned loads for 17B/18B/22B/34B/210B blocks).
-  - **Model-agnostic containers** live in `src/core/host/{safetensors,gguf,checkpoint}.{h,cpp}` and `src/models/common/nvfp4_reorder.{h,cpp}`; **Inkling-2-Mini schema and key maps** live in `src/models/inkling2/name_map.{h,cpp}`.
+  - **Model-agnostic containers** live in `src/core/{safetensors,gguf,checkpoint}.{h,cpp}` and `src/models/common/nvfp4_reorder.{h,cpp}`; **Inkling-2-Mini schema and key maps** live in `src/models/inkling2/name_map.{h,cpp}`.
 - **Internal `WeightTile<Fmt>` contract (`src/kernels/dense/weight_tile.cuh`):** Block-cursor design amortizing K-quant scale headers once per super-block and hoisting `row_map` + per-row scales once per row:
   - `static constexpr int k_block_k;` (`8` for BF16, `16` for FP8/INT8, `32` for Q8_0/Q5_0/MXFP4, `128` for GPTQ INT4, `256` for Q4_K/Q6_K)
   - `static constexpr bool k_has_row_scale;` (`true` for `int8`/`fp8`, `false` for block-scaled/BF16)
@@ -128,6 +128,6 @@ Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD he
   - **CPU (`ctest -L cpu`):** zero CUDA, runs on Mac (incl. Apple Silicon ARM64) & Linux (`design_headers`, `core_*`, `weights_policy`, `gpu_profile`, `kv_math`, `tier_host`, `edit_parser`, `model_*`, `text_*`, `image_decode`, `engine_*`, `serve_stats_http`).
   - **L0 (`ctest -L l0`, `RESOURCE_LOCK gpu`, `SKIP_RETURN_CODE 77`):** GPU <2 GB synthetic, FP64 CPU oracles (`-fno-fast-math -ffp-contract=off` scoped to oracle TUs) + bit-lock hashes per `gpu::Precision`.
   - **L1 (`ctest -L l1`, `RESOURCE_LOCK gpu`, `SKIP_RETURN_CODE 77`):** GPU + model weights, teacher-forced parity + **eager vs CUDA-graph bit-identity** (`Options::use_cuda_graphs`).
-  - **L2 (`seppia validate`):** full-model golden KL/top-1 + greedy + long-path gap check via `src/engine/cuda/validate.{h,cpp}`.
+  - **L2 (`seppia validate`):** full-model golden KL/top-1 + greedy + long-path gap check via `src/engine/validate.{h,cpp}`.
   - **Perf-Lint (`scripts/perf_lint.py --strict`):** CI gate across `src/` & `include/` with zero baseline debt.
 

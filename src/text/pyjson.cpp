@@ -1,6 +1,6 @@
 #include "text/pyjson.h"
 
-#include "core/host/check.h"
+#include "core/check.h"
 
 #include "text/unicode.h"
 

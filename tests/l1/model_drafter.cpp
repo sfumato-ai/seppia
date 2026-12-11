@@ -1,6 +1,6 @@
 #include "l1_common.h"
 
-#include "engine/cuda/validate.h"
+#include "engine/validate.h"
 
 #include <algorithm>
 #include <cstdio>

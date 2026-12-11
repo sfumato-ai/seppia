@@ -1,8 +1,8 @@
 #include "cli/warm.h"
 
 #include "cli/opencode.h"
-#include "core/host/math.h"
-#include "core/host/os.h"
+#include "core/math.h"
+#include "core/os.h"
 
 #include <algorithm>
 #include <array>

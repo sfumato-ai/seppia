@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/bump.h"
+#include "core/bump.h"
 #include "nn/tensor.h"
 
 #include <cuda_bf16.h>

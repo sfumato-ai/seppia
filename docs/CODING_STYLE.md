@@ -66,10 +66,10 @@ void tier::evict_to_fit(std::size_t need_bytes);
 - **Cache cuBLASLt plans in `kernels::blas`.** Route GEMMs through `kernels::blas::gemm` rather than re-running heuristics per call.
 - **Check every CUDA call and kernel launch.** Wrap CUDA runtime APIs in `CUDA_CHECK(...)` and cuBLASLt calls in `kernels::blas::check(...)`. After `<<<...>>>` launches, call `CUDA_CHECK(cudaGetLastError())`. It is asynchronous and catches invalid grid or SMEM configs immediately.
 - **Cold-Path Primitives Over Inline Linter Pragmas.** `scripts/perf_lint.py` enforces every rule strictly across `src/` and `include/` with zero baseline file and zero file-level exemptions. Never sprinkle `// perf-lint-ok:` or `// NOLINT` tags for routine cold-path operations. Route them through explicit semantic helpers in `src/core/`:
-  - **One-time env reads:** `seppia::env::{str, integer, integer_or, floating, floating_or, flag}` in `core/host/os.h`.
-  - **Cold-path stream drains:** `seppia::cuda::sync_download`, `seppia::cuda::sync_setup`, `seppia::cuda::sync_diagnostic`, and `noexcept` `seppia::cuda::drain_teardown` in `core/cuda/check.h`.
-  - **Bounded host and device allocations:** `cuda::Arena` plus `Bump` or `nn::Ctx` for device scratch, and `cuda::try_pin` after an explicit `os::ram_available_bytes` budget check in `core/cuda/memory.h`.
-  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers such as VMM unmap teardown in `src/core/cuda/heap.cpp` and benchmark timing fences in `src/cli/bench.cpp`.
+  - **One-time env reads:** `seppia::env::{str, integer, integer_or, floating, floating_or, flag}` in `core/os.h`.
+  - **Cold-path stream drains:** `seppia::cuda::sync_download`, `seppia::cuda::sync_setup`, `seppia::cuda::sync_diagnostic`, and `noexcept` `seppia::cuda::drain_teardown` in `core/cuda_check.h`.
+  - **Bounded host and device allocations:** `cuda::Arena` plus `Bump` or `nn::Ctx` for device scratch, and `cuda::try_pin` after an explicit `os::ram_available_bytes` budget check in `core/memory.h`.
+  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers such as VMM unmap teardown in `src/core/heap.cpp` and benchmark timing fences in `src/cli/bench.cpp`.
 - **Zero silent fallbacks.** Every degraded path must emit one structured `[seppia:perf]` or `perf::state().note(...)` entry stating reason and impact, latched per request or via `std::call_once`.
 - **Device kernel hygiene.** Mark non-aliasing pointers `__restrict__`, pass tile and head dims as `template <int ...>` constants, use vectorized loads like `float4` and `uint4`, and never use STL containers on device.
 

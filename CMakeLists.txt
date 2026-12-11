@@ -154,7 +154,18 @@ macro(seppia_library name dir)
   endif()
 endmacro()
 
-seppia_library(seppia_core_host src/core/host)
+seppia_static_library(seppia_core_host
+  src/core/checkpoint.cpp
+  src/core/gguf.cpp
+  src/core/layout.cpp
+  src/core/log.cpp
+  src/core/os/fs.cpp
+  src/core/os/mem.cpp
+  src/core/os/proc.cpp
+  src/core/os/term.cpp
+  src/core/perf.cpp
+  src/core/safetensors.cpp
+)
 seppia_link(seppia_core_host PUBLIC Threads::Threads)
 seppia_link(seppia_core_host PRIVATE spdlog::spdlog nlohmann_json::nlohmann_json)
 if(UNIX AND NOT APPLE)
@@ -164,10 +175,15 @@ endif()
 seppia_library(seppia_weights src/weights)
 seppia_link(seppia_weights PUBLIC seppia_core_host)
 
-seppia_library(seppia_gpu_host src/gpu/host)
+seppia_static_library(seppia_gpu_host
+  src/gpu/profile.cpp
+)
 seppia_link(seppia_gpu_host PUBLIC seppia_core_host)
 
-seppia_library(seppia_tier_host src/tier/host)
+seppia_static_library(seppia_tier_host
+  src/tier/disk.cpp
+  src/tier/slab.cpp
+)
 seppia_link(seppia_tier_host PUBLIC seppia_core_host)
 
 seppia_library(seppia_text src/text)
@@ -193,7 +209,7 @@ target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_tex
 target_link_libraries(seppia_model_qwen4_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_models_common_host
-  src/models/common/dflash2_host.cpp
+  src/models/common/dflash2_config.cpp
   src/models/common/nvfp4_reorder.cpp
   src/models/common/qcache.cpp
   src/models/common/registry.cpp
@@ -206,7 +222,11 @@ seppia_library(seppia_image src/image)
 seppia_link(seppia_image PUBLIC seppia_core_host)
 seppia_link(seppia_image PRIVATE seppia_stb seppia_webp)
 
-seppia_library(seppia_engine_host src/engine/host)
+seppia_static_library(seppia_engine_host
+  src/engine/fake.cpp
+  src/engine/options.cpp
+  src/engine/scheduler.cpp
+)
 seppia_link(seppia_engine_host PUBLIC
   seppia_core_host
   seppia_gpu_host
@@ -241,7 +261,13 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQU
 endif()
 
 if(SEPPIA_ENABLE_CUDA)
-  seppia_library(seppia_core_cuda src/core/cuda)
+  seppia_static_library(seppia_core_cuda
+    src/core/arena.cpp
+    src/core/graph.cpp
+    src/core/heap.cpp
+    src/core/memory.cpp
+    src/core/uploader.cpp
+  )
   seppia_link(seppia_core_cuda PUBLIC seppia_core_host CUDA::cudart)
   if(SEPPIA_HAS_SM120A_ENABLED)
     set(_seppia_120_defs SEPPIA_HAS_SM120A=1)
@@ -340,7 +366,7 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_models_common
     src/models/common/dflash2.cpp
     src/models/common/dflash2_kernels.cu
-    src/models/common/vision_host.cpp
+    src/models/common/vision.cpp
   )
   target_compile_definitions(seppia_models_common PUBLIC SEPPIA_HAS_CUDA=1)
   target_link_libraries(seppia_models_common PUBLIC
@@ -387,11 +413,17 @@ if(SEPPIA_ENABLE_CUDA)
   target_sources(seppia_model_inkling2 PRIVATE "${DRAFT_SHORTLIST_INC}")
   target_include_directories(seppia_model_inkling2 PRIVATE "${CMAKE_BINARY_DIR}/generated")
 
-  seppia_library(seppia_gpu_cuda src/gpu/cuda)
+  seppia_static_library(seppia_gpu_cuda
+    src/gpu/cluster_probe.cu
+    src/gpu/device.cpp
+  )
   seppia_link(seppia_gpu_cuda PUBLIC seppia_gpu_host seppia_core_cuda)
   seppia_link(seppia_gpu_cuda PRIVATE seppia_kernels_common)
 
-  seppia_library(seppia_tier_cuda src/tier/cuda)
+  seppia_static_library(seppia_tier_cuda
+    src/tier/host_ram.cpp
+    src/tier/make.cpp
+  )
   seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
 
   seppia_static_library(seppia_model_qwen4
@@ -411,7 +443,11 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_kernels_control
   )
 
-  seppia_library(seppia_engine_cuda src/engine/cuda)
+  seppia_static_library(seppia_engine_cuda
+    src/engine/live.cpp
+    src/engine/session.cpp
+    src/engine/validate.cpp
+  )
   seppia_link(seppia_engine_cuda PUBLIC
     seppia_engine_host
     seppia_tier_cuda

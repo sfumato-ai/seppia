@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
 #include "kernels/common/attr_cache.h"
 
 #include <cuda_runtime.h>

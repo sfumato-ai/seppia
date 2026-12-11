@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/cuda/arena.h"
-#include "core/cuda/heap.h"
-#include "core/cuda/memory.h"
+#include "core/arena.h"
+#include "core/heap.h"
+#include "core/memory.h"
 #include "models/common/graph.h"
 #include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"

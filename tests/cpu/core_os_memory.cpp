@@ -1,5 +1,5 @@
-#include "core/host/os.h"
-#include "core/host/perf.h"
+#include "core/os.h"
+#include "core/perf.h"
 #include "test_support.h"
 
 #include <cstddef>
@@ -362,6 +362,72 @@ void test_readonly_file_and_library() {
     SEPPIA_TEST_CHECK(os::library_symbol(nullptr, "sym") == nullptr);
 }
 
+void test_direct_writer_and_file_io() {
+    test::TempDir tmp("os_direct_writer");
+    const auto p = tmp.child("direct.bin");
+    constexpr std::size_t k_align = os::DirectWriter::k_align_bytes;
+    constexpr std::size_t k_total = 32 * 1024;
+
+    SEPPIA_TEST_THROWS(os::DirectWriter(p, 0), std::invalid_argument);
+    SEPPIA_TEST_THROWS(os::DirectWriter(p, 1234), std::invalid_argument);
+
+    std::vector<uint8_t> expected(k_total, 0);
+    for (std::size_t i = 0; i < 16384; ++i) {
+        expected[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    }
+    constexpr std::size_t k_unaligned_len = 5003;
+    std::vector<uint8_t> unaligned_src(k_unaligned_len + 13, 0);
+    for (std::size_t i = 0; i < k_unaligned_len; ++i) {
+        unaligned_src[7 + i] = static_cast<uint8_t>((i * 197u + 11u) & 0xFFu);
+        expected[16384 + i] = unaligned_src[7 + i];
+    }
+
+    {
+        void* aligned_src = os::alloc_host(16384);
+        std::memcpy(aligned_src, expected.data(), 16384);
+        os::DirectWriter w(p, k_total);
+        SEPPIA_TEST_THROWS(w.write_at(128, aligned_src, k_align), std::invalid_argument);
+        SEPPIA_TEST_THROWS(w.write_at(0, nullptr, k_align), std::invalid_argument);
+        w.write_at(0, aligned_src, 16384);
+        w.flush_range(0, 16384);
+        os::free_host(aligned_src, 16384);
+
+        os::DirectWriter moved(std::move(w));
+        moved.write_at(16384, unaligned_src.data() + 7, k_unaligned_len);
+        moved.flush_range(16384, 8192);
+        moved.close();
+        moved.close();
+    }
+
+    os::MappedFile mf(p);
+    SEPPIA_TEST_EQ(mf.size(), k_total);
+    SEPPIA_TEST_CHECK(std::memcmp(mf.data(), expected.data(), k_total) == 0);
+
+    void* direct_buf = os::alloc_host(k_total);
+    std::memset(direct_buf, 0xFF, k_total);
+    mf.read_direct(0, direct_buf, k_total);
+    SEPPIA_TEST_CHECK(std::memcmp(direct_buf, expected.data(), k_total) == 0);
+    os::free_host(direct_buf, k_total);
+
+    std::vector<uint8_t> cached_buf(k_unaligned_len, 0);
+    mf.read_cached(16384, cached_buf.data(), cached_buf.size());
+    SEPPIA_TEST_CHECK(std::memcmp(cached_buf.data(), expected.data() + 16384, cached_buf.size()) ==
+                      0);
+    mf.advise_dontneed(0, k_total);
+    (void)os::MappedFile::prefers_file_backed_tail(k_total);
+
+    const auto sp = tmp.child("sync.bin");
+    std::FILE* fp = os::open_file_write(sp);
+    SEPPIA_TEST_CHECK(fp != nullptr);
+    const char msg[] = "seppia-sync-test";
+    SEPPIA_TEST_EQ(std::fwrite(msg, 1, sizeof(msg) - 1, fp), sizeof(msg) - 1);
+    SEPPIA_TEST_EQ(std::fflush(fp), 0);
+    os::sync_file(fp, sp);
+    std::fclose(fp);
+    SEPPIA_TEST_EQ(os::read_text(sp), std::string("seppia-sync-test"));
+    SEPPIA_TEST_THROWS(os::sync_file(nullptr, sp), std::runtime_error);
+}
+
 void test_async_prefaulter_lifecycle() {
     test::TempDir tmp("os_prefault");
     const auto p = tmp.child("blob.bin");
@@ -414,6 +480,7 @@ int main() {
         test_pin_limit_policy();
         test_pageable_fallback_lifecycle();
         test_mapped_file_direct_and_cached();
+        test_direct_writer_and_file_io();
         test_atomic_replace();
         test_readonly_file_and_library();
         test_async_prefaulter_lifecycle();

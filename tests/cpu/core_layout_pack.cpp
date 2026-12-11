@@ -1,5 +1,5 @@
-#include "core/host/bump.h"
-#include "core/host/layout.h"
+#include "core/bump.h"
+#include "core/layout.h"
 #include "test_support.h"
 
 #include <cstddef>

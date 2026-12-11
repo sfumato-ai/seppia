@@ -2,8 +2,8 @@
 
 #include "cli/args.h"
 #include "cli/sfumato_ui.h"
-#include "core/host/check.h"
-#include "core/host/parse.h"
+#include "core/check.h"
+#include "core/parse.h"
 #include "seppia/draft.h"
 #include "seppia/kv.h"
 

@@ -1,5 +1,5 @@
-#include "core/cuda/memory.h"
-#include "core/host/os.h"
+#include "core/memory.h"
+#include "core/os.h"
 #include "test_support.h"
 
 #include <cstddef>

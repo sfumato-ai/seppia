@@ -1,9 +1,9 @@
 #include "cli/hud.h"
 
 #include "cli/sfumato_ui.h"
-#include "core/host/log.h"
-#include "core/host/os.h"
-#include "core/host/perf.h"
+#include "core/log.h"
+#include "core/os.h"
+#include "core/perf.h"
 #include "seppia/draft.h"
 #include "seppia/kv.h"
 

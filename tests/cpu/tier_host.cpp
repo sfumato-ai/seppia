@@ -1,5 +1,5 @@
-#include "tier/host/disk.h"
-#include "tier/host/slab.h"
+#include "tier/disk.h"
+#include "tier/slab.h"
 #include "test_support.h"
 
 #include <cstddef>

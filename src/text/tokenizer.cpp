@@ -1,8 +1,8 @@
 #include "text/tokenizer.h"
 
-#include "core/host/gguf.h"
-#include "core/host/math.h"
-#include "core/host/os.h"
+#include "core/gguf.h"
+#include "core/math.h"
+#include "core/os.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>

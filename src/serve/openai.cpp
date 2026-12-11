@@ -1,7 +1,7 @@
 #include "serve/openai.h"
 #include "serve/telemetry.h"
 
-#include "core/host/log.h"
+#include "core/log.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"

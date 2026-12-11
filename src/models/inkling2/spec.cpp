@@ -1,8 +1,8 @@
 #include "models/inkling2/runtime_internal.h"
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
 

@@ -1,7 +1,7 @@
-#include "core/host/checkpoint.h"
-#include "core/host/convert.h"
-#include "core/host/gguf.h"
-#include "core/host/math.h"
+#include "core/checkpoint.h"
+#include "core/convert.h"
+#include "core/gguf.h"
+#include "core/math.h"
 #include "gguf_writer.h"
 #include "test_support.h"
 

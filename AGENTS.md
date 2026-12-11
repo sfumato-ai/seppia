@@ -34,11 +34,11 @@ python3 scripts/perf_lint.py --strict
 python3 scripts/perf_lint.py --report
 ```
 
-Red flags blocked unless routed through `core/cuda` semantic helpers, reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers:
+Red flags blocked unless routed through `core/` semantic helpers, reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers:
 - `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
-- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/models/`, `src/kernels/`, `src/tier/`, or `src/engine/cuda/`.
+- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/models/`, `src/kernels/`, `src/tier/`, or `src/engine/{live,session,validate}.*`.
 - Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
-- Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/` and `src/engine/host/options.cpp`.
+- Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/`.
 - Mutable `__device__` global mailboxes in `src/kernels/`. Pass caller-owned Arena workspace pointers instead.
 - Unbounded `PinnedHost`, `MappedHost`, `cudaHostRegister`, `cudaHostAlloc`, or `cudaMallocHost` allocations without checking `ram_available_bytes`, `ram_total_bytes`, `budget`, or `cuda::try_pin()`.
 
@@ -71,6 +71,13 @@ Red flags in `nsys stats` or GUI timeline:
 - `nvtx_sum`: `decode_round` significantly larger than `verify_graph + draft_advance`, or unexpected spikes in `prefill_chunk` or `kv_restore`.
 - `cuda_gpu_kern_sum`: naive or unfused fallback kernels or cooperative-grid stalls climbing into the top 10.
 - `cuda_gpu_mem_time_sum`: large unexpected Host-to-Device or Device-to-Host copy stalls during decode steps.
+
+## Fast Local Build & Host Resource Discipline
+
+- **Shared cross-worktree C++/CUDA `ccache`:** Local (`/home/lurenss/.local/bin/ccache` 4.10.2, `CCACHE_DIR=/mnt/stash4t/ccache`, `CCACHE_NOHASHDIR=1`, `CCACHE_BASEDIR=/mnt/stash4t/seppia-wt`) and RTX 3090 (`/media/zuppif/Cancro/inkling-lab/tools/bin/ccache` 4.10.2, `CCACHE_DIR=/media/zuppif/Cancro/ccache`, `CCACHE_NOHASHDIR=1`, `CCACHE_BASEDIR=/media/zuppif/Cancro/inkling-lab`). Always pass `-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache` at `cmake` configure; add `-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache` on hosts with `ccache >= 4.10` (older `ccache 4.5.1` segfaults wrapping CUDA `nvcc`). Delete finished worktrees and build directories immediately after merge.
+- **Narrow local targets + mandatory multi-arch CUDA spill audit:** For fast local iteration, build only `--preset sm86` (3090) or `--preset sm89` (4090) with `--target seppia` plus the 1-2 touched test targets instead of bare `cmake --build` across every unrelated target; let GitHub CI run the full Linux+Windows CPU matrix. Before merging any `.cu` or `.cuh` change, compile and spill-audit across supported arches (`sm86`/`sm89`, `python3 scripts/check_spills.py <build-dir> --strict-hot`) and verify on owned GPUs.
+- **Physical host guard (`sfumato-guard`) & zero `/tmp` RAM waste:** Wrap every local build (`sfumato-guard build`) and heavy GPU/RAM run (`sfumato-guard gpu`) in `/home/lurenss/.local/bin/sfumato-guard` (shared `/tmp/sfumato_heavy.lock`, 14 GiB / 38 GiB cgroup cap, 0 swap, `-j4` max, NVMe `TMPDIR`). Never place worktrees, build directories, or `--kv-disk` caches in `/tmp` (`tmpfs` = RAM); use NVMe (`/mnt/stash4t/seppia-wt/` locally; `/media/zuppif/Cancro/inkling-lab/` on 3090 serialized via `flock /tmp/seppia_3090_build.lock` and `flock /tmp/seppia_3090_gpu.lock`).
+- **Targeted `compute-sanitizer` only:** Run `--tool racecheck` or `--tool synccheck` only on focused L0 kernel tests (`test_kernels_*`, `test_models_lora_fold`) — never full multi-block lifecycle tests. Use `--tool memcheck` for lifecycle tests.
 
 ## Pre-Code and Test Discipline
 

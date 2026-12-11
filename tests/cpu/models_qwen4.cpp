@@ -1,4 +1,4 @@
-#include "core/host/os.h"
+#include "core/os.h"
 #include "models/common/registry.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"

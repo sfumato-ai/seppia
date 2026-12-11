@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/cuda/graph.h"
-#include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
+#include "core/graph.h"
+#include "core/memory.h"
+#include "core/stream.h"
 #include "kernels/attn/attn.h"
 #include "kernels/blas/blas.h"
 #include "kernels/control/control.h"

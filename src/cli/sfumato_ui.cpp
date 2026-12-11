@@ -1,6 +1,6 @@
 #include "cli/sfumato_ui.h"
 
-#include "core/host/os.h"
+#include "core/os.h"
 
 #include <algorithm>
 #include <array>

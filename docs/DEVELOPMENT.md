@@ -9,18 +9,16 @@ Dependencies flow strictly downward:
 
 ```text
 src/
-├── core/
-│   ├── host/          # OS, Bump, layout, math, GGUF, Safetensors, Perf
-│   └── cuda/          # CUDA RAII, Arena, Heap, Stream, Graph, PinnedUploader
+├── core/              # OS (os.h + os/{fs,mem,proc,term}.cpp), Bump, layout, math, GGUF, Safetensors, Perf, CUDA RAII (cuda_check.h, Arena, Heap, Stream, Graph, Uploader)
 ├── weights/           # Dense and expert weight policies and storage descriptors
-├── gpu/               # Hardware facts and runtime precision/path selection
+├── gpu/               # Hardware facts and runtime precision/path selection (profile.cpp, device.cpp, cluster_probe.cu)
 ├── kernels/           # Hand-tuned CUDA/PTX kernels (attn, blas, control, dense, head, moe, norm, rope)
 ├── nn/                # Composable primitives: one primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, embedding, rope, attn, moe, head)
 ├── models/
-│   ├── common/        # 100% model-agnostic runtime (model.h, registry, graph, qcache, nvfp4_reorder, suffix)
+│   ├── common/        # 100% model-agnostic runtime (model.h, registry, graph, stage, vision, dflash2, qcache, nvfp4_reorder, suffix)
 │   └── <family>/      # Self-contained model family folder + family-only kernels/
-├── tier/              # KV and weight residency tiers (host RAM, disk, slab)
-├── engine/            # Session lifecycle, scheduler, and runtime orchestration
+├── tier/              # KV and weight residency tiers (slab, disk, prefix, host_ram, make)
+├── engine/            # Session lifecycle, scheduler, options, validate, fake, live
 ├── text/              # Tokenizer, Jinja chat templates, streaming UTF-8
 ├── image/             # Native image decode for multimodal prompts
 ├── serve/             # OpenAI-compatible HTTP server and web UI

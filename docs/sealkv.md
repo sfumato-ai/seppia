@@ -41,7 +41,7 @@ The paper H100 kernel replicates its BF16 LUT 32 times across 128 KiB of shared 
 - `decode_seal` streams K and V half-blocks separately to eliminate register spills across `sm_86` and `sm_89` with `STACK:0 LOCAL:0`, decoding CPTC windows directly into `mma.m16n8k16` FP16 fragments and folding block means and per-token V scales in registers.
 - `prefill_seal` runs BF16 FlashAttention on chunk 0 and cooperatively decodes 4 sealed blocks per CTA stage across 8 warps on continuation chunks.
 - `seal_step` runs once at the top of `Decoder::decode`, reads `*pos_dev` on device with zero host sync, and captures cleanly inside CUDA graphs.
-- `State` appends the 12 MiB sink and ring buffers to `checkpoint_parts`, giving bit-exact prefix extend, GPU checkpoint, and host-RAM or NVMe parking compatibility with zero changes to `src/tier/` or `src/engine/cuda/session.cpp`.
+- `State` appends the 12 MiB sink and ring buffers to `checkpoint_parts`, giving bit-exact prefix extend, GPU checkpoint, and host-RAM or NVMe parking compatibility with zero changes to `src/tier/` or `src/engine/session.cpp`.
 
 ## Verified Quality on Inkling-2-Mini
 

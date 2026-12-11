@@ -2,8 +2,8 @@
 #include "cli/bench_suite.h"
 #include "cli/commands.h"
 #include "cli/ppl_eval.h"
-#include "core/host/math.h"
-#include "engine/cuda/validate.h"
+#include "core/math.h"
+#include "engine/validate.h"
 #include "seppia/engine.h"
 #include "text/tokenizer.h"
 

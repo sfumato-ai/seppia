@@ -1,7 +1,7 @@
 #include "models/qwen4/qwen4_internal.h"
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/qwen4_kernels.h"
 

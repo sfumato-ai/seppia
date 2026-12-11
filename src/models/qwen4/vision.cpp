@@ -1,13 +1,13 @@
 #include "models/qwen4/vision.h"
 
-#include "core/cuda/check.h"
-#include "core/host/bump.h"
-#include "core/host/check.h"
-#include "core/host/checkpoint.h"
-#include "core/host/convert.h"
-#include "core/host/math.h"
-#include "core/host/os.h"
-#include "core/host/parse.h"
+#include "core/cuda_check.h"
+#include "core/bump.h"
+#include "core/check.h"
+#include "core/checkpoint.h"
+#include "core/convert.h"
+#include "core/math.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime.h>

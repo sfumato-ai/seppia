@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "kernels/common/expert_types.h"
 
 #include <cuda_runtime.h>

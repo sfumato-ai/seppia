@@ -1,6 +1,6 @@
 #include "text/grammar.h"
 
-#include "core/host/check.h"
+#include "core/check.h"
 
 #include <dlpack/dlpack.h>
 #include <xgrammar/xgrammar.h>

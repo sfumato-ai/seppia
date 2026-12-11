@@ -1,6 +1,6 @@
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
-#include "core/cuda/memory.h"
+#include "core/memory.h"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/weight_tile.cuh"
 #include <array>

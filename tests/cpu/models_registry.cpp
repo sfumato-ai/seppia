@@ -1,4 +1,4 @@
-#include "core/host/log.h"
+#include "core/log.h"
 #include "models/common/registry.h"
 #include "inkling2_chat_fixture.h"
 #include "qwen4_chat_fixture.h"

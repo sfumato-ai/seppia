@@ -30,10 +30,10 @@ Whenever any fast-path gate unexpectedly drops to `OFF` or a fallback note fires
 
 ### Adding a New Fallback Hook
 
-Include `"core/host/perf.h"` and add one line on the slow path (zero cost on the fast path):
+Include `"core/perf.h"` and add one line on the slow path (zero cost on the fast path):
 
 ```cpp
-#include "core/host/perf.h"
+#include "core/perf.h"
 
 seppia::perf::state().note("my_fallback_tag", "plain-English reason this slow path ran");
 ```
@@ -59,15 +59,15 @@ python3 scripts/perf_lint.py --report
 ### Rules Checked
 
 - `device-sync`: `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
-- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/nn/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/engine/cuda/`).
+- `hot-path-sync-alloc`: `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in runtime hot-path files (`src/nn/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/engine/{live,session,validate}.*`).
 - `uncached-lt-heuristic`: `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
-- `hot-getenv`: uncached `getenv()` / `std::getenv()` anywhere outside `src/cli/` and `src/engine/host/options.cpp`.
+- `hot-getenv`: uncached `getenv()` / `std::getenv()` anywhere outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/`.
 - `static-device-mailbox`: mutable `__device__` global arrays in `src/kernels/` (must come from caller-owned Arena workspace).
 - `unbounded-pin`: `PinnedHost` / `MappedHost` / `cudaHostRegister` / `cudaHostAlloc` / `cudaMallocHost` without checking host memory budget (`ram_available_bytes` / `ram_total_bytes` / `budget`).
 
 ### Zero-Pragma Cold-Path Helpers
 
-Do not annotate routine cold-path syncs or pinned allocations with inline `// perf-lint-ok:` pragmas. Use `src/core/cuda/` semantic helpers (`cuda::sync_download`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`, `cuda::try_pin`). Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (`core/cuda/heap.cpp` VMM teardown and `cli/bench.cpp` timing fence).
+Do not annotate routine cold-path syncs or pinned allocations with inline `// perf-lint-ok:` pragmas. Use `src/core/` semantic helpers (`cuda::sync_download`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`, `cuda::try_pin`). Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (`core/heap.cpp` VMM teardown and `cli/bench.cpp` timing fence).
 
 GitHub Actions runs `python3 scripts/perf_lint.py` automatically on every PR touching `src/` or `include/` via `.github/workflows/perf-lint.yml`.
 

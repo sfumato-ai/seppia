@@ -1,6 +1,6 @@
-#include "core/cuda/check.h"
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "kernels/moe/cache.h"
 
 #include <cuda_runtime.h>

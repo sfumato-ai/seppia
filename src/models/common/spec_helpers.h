@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
-#include "core/host/math.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
+#include "core/math.h"
 #include "kernels/head/head.h"
 #include "models/common/model.h"
 #include "models/common/suffix.h"

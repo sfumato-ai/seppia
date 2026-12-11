@@ -1,7 +1,7 @@
 #include "models/inkling2/edit.h"
 
-#include "core/host/math.h"
-#include "core/host/safetensors.h"
+#include "core/math.h"
+#include "core/safetensors.h"
 
 #include <algorithm>
 #include <bit>

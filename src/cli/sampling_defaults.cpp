@@ -1,8 +1,8 @@
 #include "cli/sampling_defaults.h"
 
-#include "core/host/checkpoint.h"
-#include "core/host/gguf.h"
-#include "core/host/log.h"
+#include "core/checkpoint.h"
+#include "core/gguf.h"
+#include "core/log.h"
 
 #include <nlohmann/json.hpp>
 

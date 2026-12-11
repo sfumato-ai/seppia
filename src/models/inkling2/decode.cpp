@@ -1,7 +1,7 @@
 #include "models/inkling2/runtime_internal.h"
 
-#include "core/cuda/check.h"
-#include "core/host/check.h"
+#include "core/cuda_check.h"
+#include "core/check.h"
 #include "nn/attn.h"
 #include "nn/head.h"
 #include "nn/moe.h"

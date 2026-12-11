@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/host/math.h"
-#include "core/host/string_map.h"
+#include "core/math.h"
+#include "core/string_map.h"
 
 #include <array>
 #include <cstddef>

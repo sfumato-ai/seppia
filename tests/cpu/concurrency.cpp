@@ -1,6 +1,6 @@
-#include "core/host/log.h"
-#include "engine/host/fake.h"
-#include "engine/host/scheduler.h"
+#include "core/log.h"
+#include "engine/fake.h"
+#include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
 #include "models/common/model.h"
@@ -9,7 +9,7 @@
 #include "serve/telemetry.h"
 #include "test_support.h"
 #include "text/grammar.h"
-#include "tier/host/disk.h"
+#include "tier/disk.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>

@@ -1,9 +1,9 @@
 #pragma once
 
-#include "core/cuda/arena.h"
-#include "core/cuda/heap.h"
-#include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
+#include "core/arena.h"
+#include "core/heap.h"
+#include "core/memory.h"
+#include "core/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"

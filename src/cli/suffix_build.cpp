@@ -1,7 +1,7 @@
 #include "cli/args.h"
 #include "cli/commands.h"
 #include "cli/history.h"
-#include "core/host/os.h"
+#include "core/os.h"
 #include "models/common/suffix.h"
 #include "text/tokenizer.h"
 

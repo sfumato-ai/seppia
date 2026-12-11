@@ -1,8 +1,8 @@
 #include "cli/ppl_eval.h"
 
-#include "core/host/math.h"
-#include "core/host/os.h"
-#include "core/host/parse.h"
+#include "core/math.h"
+#include "core/os.h"
+#include "core/parse.h"
 
 #include <algorithm>
 #include <cmath>

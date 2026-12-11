@@ -1,5 +1,5 @@
-#include "engine/host/fake.h"
-#include "engine/host/scheduler.h"
+#include "engine/fake.h"
+#include "engine/scheduler.h"
 #include "test_support.h"
 
 #include <atomic>

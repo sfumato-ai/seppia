@@ -1,6 +1,6 @@
 #include "serve/chat.h"
 
-#include "core/host/log.h"
+#include "core/log.h"
 
 #include <httplib.h>
 

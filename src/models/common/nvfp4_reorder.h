@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/convert.h"
+#include "core/convert.h"
 #include "seppia/weights.h"
 
 #include <array>

@@ -1,7 +1,7 @@
 #include "cli/bench_suite.h"
 
-#include "core/host/os.h"
-#include "core/host/parse.h"
+#include "core/os.h"
+#include "core/parse.h"
 
 #include <algorithm>
 #include <cctype>

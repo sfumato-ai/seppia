@@ -1,9 +1,9 @@
 #pragma once
 
-#include "core/cuda/graph.h"
-#include "core/cuda/heap.h"
-#include "core/cuda/memory.h"
-#include "core/cuda/stream.h"
+#include "core/graph.h"
+#include "core/heap.h"
+#include "core/memory.h"
+#include "core/stream.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "models/inkling2/arch.h"
 #include "seppia/draft.h"

@@ -1,6 +1,6 @@
 #include "models/common/nvfp4_reorder.h"
 
-#include "core/host/convert.h"
+#include "core/convert.h"
 
 #include <algorithm>
 #include <bit>

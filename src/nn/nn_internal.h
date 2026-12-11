@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/cuda/check.h"
+#include "core/cuda_check.h"
 #include "nn/ctx.h"
 #include "nn/norm.h"
 #include "seppia/gpu_facts.h"

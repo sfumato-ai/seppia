@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/host/check.h"
+#include "core/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/head/head.h"
 

@@ -1,7 +1,7 @@
 #include "kernels/gdn/gdn_device.cuh"
 
-#include "core/cuda/check.h"
-#include "core/host/math.h"
+#include "core/cuda_check.h"
+#include "core/math.h"
 
 #include <cstdint>
 #include <type_traits>
