@@ -362,7 +362,7 @@ void test_arg_parser() {
         SEPPIA_TEST_CHECK(common.find("--mmproj") == std::string::npos);
         for (const char* name : {"--profile", "--prefill-chunk", "--min-confidence", "--draft-tokens",
                                  "--draft-shortlist",
-                                 "--ple-path", "--layer-policy", "--quant-override-dir", "--ablate",
+                                 "--ple-path", "--lora", "--layer-policy", "--quant-override-dir", "--ablate",
                                  "--steer", "--steer-scale", "--min-park-tokens", "--qcache-dir",
                                  "--no-qcache", "--no-cuda-graphs"}) {
             SEPPIA_TEST_CHECK(common.find(std::string(name) + " ") == std::string::npos);
@@ -426,6 +426,22 @@ void test_arg_parser() {
         SEPPIA_TEST_CHECK(!off.tier.disk_dir.has_value());
         os::unset_env("SEPPIA_KV_DISK_DIR");
         SEPPIA_TEST_CHECK(cli::default_kv_disk_dir().filename() == "kv");
+    }
+    {
+        const Options lo = parse({"seppia", "model", "--lora", "/tmp/a.gguf", "--lora",
+                                  "D:\\l\\b.gguf:0.5", "--lora", "C:\\l\\c.gguf", "--lora",
+                                  "/tmp/peft_dir:-0.25"});
+        SEPPIA_TEST_EQ(lo.loras.size(), std::size_t{4});
+        SEPPIA_TEST_CHECK(lo.loras[0].first == std::filesystem::path("/tmp/a.gguf"));
+        SEPPIA_TEST_NEAR(lo.loras[0].second, 1.0f, 1e-6f);
+        SEPPIA_TEST_CHECK(lo.loras[1].first == std::filesystem::path("D:\\l\\b.gguf"));
+        SEPPIA_TEST_NEAR(lo.loras[1].second, 0.5f, 1e-6f);
+        SEPPIA_TEST_CHECK(lo.loras[2].first == std::filesystem::path("C:\\l\\c.gguf"));
+        SEPPIA_TEST_NEAR(lo.loras[2].second, 1.0f, 1e-6f);
+        SEPPIA_TEST_CHECK(lo.loras[3].first == std::filesystem::path("/tmp/peft_dir"));
+        SEPPIA_TEST_NEAR(lo.loras[3].second, -0.25f, 1e-6f);
+        SEPPIA_TEST_THROWS((void)parse({"seppia", "model", "--lora", "/tmp/a.gguf:nan"}),
+                           std::invalid_argument);
     }
     {
         SEPPIA_TEST_CHECK(!parse({"seppia", "model", "--drafter", "auto"}).overrides.drafter.has_value());

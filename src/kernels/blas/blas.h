@@ -14,6 +14,11 @@ void bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy,
                int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,
                gpu::PrefillGemmPath path = gpu::PrefillGemmPath::heuristic, int sms = 0);
 
+bool try_bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy, bool y_f32,
+                   int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,
+                   bool trans_w = true,
+                   gpu::PrefillGemmPath path = gpu::PrefillGemmPath::heuristic, int sms = 0);
+
 bool fp8_gemm(const void* x_fp8, int ldx, const void* w_fp8, int ldw, void* y, int ldy, bool y_f32,
               int m, int n, int k, bool fast_accum, void* workspace, std::size_t workspace_bytes,
               Stream stream, gpu::PrefillGemmPath path = gpu::PrefillGemmPath::heuristic,

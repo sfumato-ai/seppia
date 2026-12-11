@@ -56,6 +56,7 @@ struct Gemm {
     void* workspace = nullptr;
     std::size_t workspace_bytes = 0;
     bool fast_accum = false;
+    bool trans_w = true;
     gpu::PrefillGemmPath gemm_path = gpu::PrefillGemmPath::heuristic;
     int sms = 0;
 };
@@ -157,6 +158,7 @@ struct AlgoKey {
     std::size_t workspace_bytes = 0;
     bool fast_accum = false;
     bool want_pinned = false;
+    bool trans_w = true;
 
     bool operator==(const AlgoKey&) const = default;
 };
@@ -174,7 +176,8 @@ struct AlgoKeyHash {
         mix(static_cast<uint64_t>(a.ldy));
         mix((static_cast<uint64_t>(a.ab_type) << 16) | (static_cast<uint64_t>(a.cd_type) << 8) |
             static_cast<uint64_t>(a.compute));
-        mix((static_cast<uint64_t>(a.fast_accum) << 1) | static_cast<uint64_t>(a.want_pinned));
+        mix((static_cast<uint64_t>(a.fast_accum) << 2) |
+            (static_cast<uint64_t>(a.want_pinned) << 1) | static_cast<uint64_t>(a.trans_w));
         mix(static_cast<uint64_t>(a.workspace_bytes));
         return h;
     }
@@ -214,7 +217,9 @@ bool try_pinned_algo(cublasLtHandle_t h, const Descs& d, cublasComputeType_t com
 }
 
 bool qualifies_for_pinned(const Gemm& g) noexcept {
-    if (g.gemm_path != gpu::PrefillGemmPath::pinned_algo || g.k < k_pinned_min_k) return false;
+    if (!g.trans_w || g.gemm_path != gpu::PrefillGemmPath::pinned_algo || g.k < k_pinned_min_k) {
+        return false;
+    }
     if (g.ab_type == CUDA_R_8F_E4M3) return g.m >= 128 && g.n >= 256;
     if (g.ab_type == CUDA_R_16BF && g.cd_type != CUDA_R_16BF) return false;
     return g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 128) > static_cast<int64_t>(g.sms / 2);
@@ -223,7 +228,7 @@ bool qualifies_for_pinned(const Gemm& g) noexcept {
 void build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy) {
     const cudaDataType scale_type = g.compute == CUBLAS_COMPUTE_32I ? CUDA_R_32I : CUDA_R_32F;
     check(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
-    const cublasOperation_t op_w = CUBLAS_OP_T;
+    const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = CUBLAS_OP_N;
     check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
     check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
@@ -232,7 +237,9 @@ void build_descs(const Gemm& g, Descs& d, int64_t ldw, int64_t ldx, int64_t ldy)
         check(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)),
               "FAST_ACCUM");
     }
-    check(cublasLtMatrixLayoutCreate(&d.w, g.ab_type, g.k, g.n, ldw), "MatrixLayoutW");
+    const int w_rows = g.trans_w ? g.k : g.n;
+    const int w_cols = g.trans_w ? g.n : g.k;
+    check(cublasLtMatrixLayoutCreate(&d.w, g.ab_type, w_rows, w_cols, ldw), "MatrixLayoutW");
     check(cublasLtMatrixLayoutCreate(&d.x, g.ab_type, g.k, g.m, ldx), "MatrixLayoutX");
     check(cublasLtMatrixLayoutCreate(&d.y, g.cd_type, g.n, g.m, ldy), "MatrixLayoutY");
 }
@@ -316,7 +323,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     SEPPIA_CHECK(g.w != nullptr && g.x != nullptr && g.y != nullptr,
                  "blas::run_gemm: null matrix pointer");
 
-    const int64_t ldw = g.ldw > 0 ? g.ldw : g.k;
+    const int64_t ldw = g.ldw > 0 ? g.ldw : (g.trans_w ? g.k : g.n);
     const int64_t ldx = g.ldx > 0 ? g.ldx : g.k;
     const int64_t ldy = g.ldy > 0 ? g.ldy : g.n;
 
@@ -337,7 +344,8 @@ bool run_gemm(const Gemm& g, Stream stream) {
                       static_cast<int>(g.compute),
                       ws_bytes,
                       g.fast_accum,
-                      want_pinned};
+                      want_pinned,
+                      g.trans_w};
 
     thread_local std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algo_cache;
     auto it = algo_cache.find(key);
@@ -377,26 +385,34 @@ bool run_gemm(const Gemm& g, Stream stream) {
 
 }  // namespace
 
+bool try_bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy, bool y_f32,
+                   int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,
+                   bool trans_w, gpu::PrefillGemmPath path, int sms) {
+    return run_gemm(Gemm{.w = w,
+                         .x = x,
+                         .y = y,
+                         .m = m,
+                         .n = n,
+                         .k = k,
+                         .ab_type = CUDA_R_16BF,
+                         .cd_type = y_f32 ? CUDA_R_32F : CUDA_R_16BF,
+                         .compute = CUBLAS_COMPUTE_32F,
+                         .ldw = ldw,
+                         .ldx = ldx,
+                         .ldy = ldy,
+                         .workspace = workspace,
+                         .workspace_bytes = workspace_bytes,
+                         .trans_w = trans_w,
+                         .gemm_path = path,
+                         .sms = sms},
+                    stream);
+}
+
 void bf16_gemm(const void* x, int ldx, const void* w, int ldw, void* y, int ldy, bool y_f32,
                int m, int n, int k, void* workspace, std::size_t workspace_bytes, Stream stream,
                gpu::PrefillGemmPath path, int sms) {
-    if (!run_gemm(Gemm{.w = w,
-                       .x = x,
-                       .y = y,
-                       .m = m,
-                       .n = n,
-                       .k = k,
-                       .ab_type = CUDA_R_16BF,
-                       .cd_type = y_f32 ? CUDA_R_32F : CUDA_R_16BF,
-                       .compute = CUBLAS_COMPUTE_32F,
-                       .ldw = ldw,
-                       .ldx = ldx,
-                       .ldy = ldy,
-                       .workspace = workspace,
-                       .workspace_bytes = workspace_bytes,
-                       .gemm_path = path,
-                       .sms = sms},
-                  stream)) {
+    if (!try_bf16_gemm(x, ldx, w, ldw, y, ldy, y_f32, m, n, k, workspace, workspace_bytes, stream,
+                       true, path, sms)) {
         throw std::runtime_error("blas::bf16_gemm: cuBLASLt has no algorithm for " +
                                  std::to_string(m) + " x " + std::to_string(n) + " x " +
                                  std::to_string(k));

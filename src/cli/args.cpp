@@ -517,6 +517,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
+    ap.advanced_option("--lora", "PATH[:SCALE]",
+                       "GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load "
+                       "(repeatable, default scale 1.0)",
+                       &f.lora);
     ap.advanced_option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
     ap.advanced_option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides",
                        &f.quant_override_dir);
@@ -625,6 +629,23 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         }
     }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
+    for (const std::string& raw : f.lora) {
+        std::string path = raw;
+        float scale = 1.0f;
+        const std::size_t colon = raw.rfind(':');
+        if (colon != std::string::npos && colon > 1 && colon + 1 < raw.size()) {
+            const std::string tail = raw.substr(colon + 1);
+            char* end = nullptr;
+            const float v = std::strtof(tail.c_str(), &end);
+            if (end != nullptr && end != tail.c_str() && *end == '\0') {
+                if (!std::isfinite(v)) parse::fail("--lora", raw, "scale must be finite");
+                path = raw.substr(0, colon);
+                scale = v;
+            }
+        }
+        if (path.empty()) parse::fail("--lora", raw, "expected PATH[:SCALE]");
+        opt.loras.emplace_back(path, scale);
+    }
     if (ap.given("--layer-policy")) {
         auto saved_dir = opt.weight_overrides.quant_override_dir;
         opt.weight_overrides = weights::parse_overrides(f.layer_policy);

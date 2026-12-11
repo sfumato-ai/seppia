@@ -23,6 +23,7 @@ SCAN_ROOTS = (ROOT / "src", ROOT / "include")
 
 HOT_DIRS = (
     "src/nn/",
+    "src/lora/",
     "src/models/",
     "src/kernels/",
     "src/tier/",
@@ -33,6 +34,7 @@ HOT_DIRS = (
 )
 PIN_DIRS = (
     "src/nn/",
+    "src/lora/",
     "src/models/",
     "src/tier/",
     "src/edit/",
@@ -69,9 +71,10 @@ UNBOUNDED_PIN_RE = re.compile(
 )
 
 LAYER_INCLUDE_LEAK_RE = {
-    "kernels": re.compile(r'#\s*include\s*["<](?:nn/|models/|engine/|serve/|cli/|text/)'),
+    "kernels": re.compile(r'#\s*include\s*["<](?:lora/|nn/|models/|engine/|serve/|cli/|text/)'),
+    "lora": re.compile(r'#\s*include\s*["<](?:nn/|models/|engine/|serve/|cli/|text/)'),
     "nn": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|cli/|text/)'),
-    "text": re.compile(r'#\s*include\s*["<](?:kernels/|nn/|models/|engine/|serve/|cli/)'),
+    "text": re.compile(r'#\s*include\s*["<](?:kernels/|lora/|nn/|models/|engine/|serve/|cli/)'),
     "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|serve/|cli/)'),
 }
 MODEL_PRED_LEAK_RE = re.compile(
@@ -139,6 +142,8 @@ def has_nearby(lines: list[str], idx: int, tokens: tuple[str, ...], window: int)
 def layer_of(rel: str) -> str | None:
     if rel.startswith("src/kernels/"):
         return "kernels"
+    if rel.startswith("src/lora/"):
+        return "lora"
     if rel.startswith("src/nn/"):
         return "nn"
     if rel.startswith("src/text/"):
