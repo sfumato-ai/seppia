@@ -68,7 +68,8 @@ const float* Qwen4Runtime::run_step(int m) { return run_decode_impl(m, true, fal
 const float* Qwen4Runtime::run_step_eager(int m) { return run_decode_impl(m, false, false); }
 
 void Qwen4Runtime::run_greedy_step1() {
-    if (state_->pruned_unembed.ready) {
+    if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
+        state_->pruned_unembed.ready) {
         (void)run_decode_impl(1, true, false, HeadMode::pruned_argmax, 0);
         return;
     }
@@ -106,14 +107,18 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
     WideVerifyOut out{0, 0, wp.taps_ptr, std::move(wp.stash)};
     const nn::LmHead lm_head = make_lm_head();
     const bool is_greedy = sampler.params.temperature <= 0.0f;
+    const bool constrain_active = (constraint != nullptr && constraint->is_active());
     const bool use_s8tc_greedy =
-        is_greedy && !modifier.is_active() && constraint == nullptr && m > k_max_decode_m &&
+        is_greedy && !modifier.is_active() && !constrain_active &&
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1) &&
         kernels::dense::s8tc_q6k_topk_scratch_bytes(m, weights_->lm_head.cols, model_.vocab_size,
                                                     1) <= state_->decode_scratch.capacity_bytes();
+    const bool use_q6k_greedy =
+        !use_s8tc_greedy && is_greedy && !modifier.is_active() && !constrain_active &&
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const bool use_pruned_greedy =
-        !use_s8tc_greedy && is_greedy && state_->pruned_unembed.ready && !modifier.is_active() &&
-        constraint == nullptr;
+        !use_s8tc_greedy && !use_q6k_greedy && is_greedy && state_->pruned_unembed.ready &&
+        !modifier.is_active() && !constrain_active;
     const std::size_t s8tc_topk_need =
         (!is_greedy && sampler.params.top_k >= 1 &&
          kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, sampler.params.top_k))
@@ -123,21 +128,21 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
                1024u)
             : 0u;
     const bool use_s8tc_topk =
-        !is_greedy && !modifier.is_active() && constraint == nullptr && s8tc_topk_need > 0u &&
+        !is_greedy && !modifier.is_active() && !constrain_active && s8tc_topk_need > 0u &&
         s8tc_topk_need <= state_->decode_scratch.capacity_bytes();
     const bool use_q6k_topk =
-        !use_s8tc_topk && !is_greedy && !modifier.is_active() && constraint == nullptr &&
+        !use_s8tc_topk && !is_greedy && !modifier.is_active() && !constrain_active &&
         sampler.params.top_k >= 1 && sampler.params.top_k <= kernels::head::pruned::k_max_top_k &&
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k);
     const bool use_pruned_topk =
         !use_s8tc_topk && !use_q6k_topk && !is_greedy && !modifier.is_active() &&
-        constraint == nullptr && sampler.params.top_k >= 1 &&
+        !constrain_active && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= kernels::head::pruned::k_max_top_k && state_->pruned_unembed.ready;
     const uint64_t rng_start = rng.counter;
-    const int c_mark = constraint != nullptr ? constraint->checkpoint() : 0;
-    const bool batch_fast_head =
-        (constraint == nullptr) &&
-        (use_s8tc_greedy || use_pruned_greedy || use_s8tc_topk || use_q6k_topk || use_pruned_topk);
+    const int c_mark = constrain_active ? constraint->checkpoint() : 0;
+    const bool batch_fast_head = !constrain_active &&
+                                 (use_s8tc_greedy || use_q6k_greedy || use_pruned_greedy ||
+                                  use_s8tc_topk || use_q6k_topk || use_pruned_topk);
     if (batch_fast_head) {
         if (use_s8tc_greedy) {
             kernels::dense::s8tc_q6k_topk(wp.final_h.data, m, weights_->lm_head, model_.vocab_size,
@@ -171,7 +176,16 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
                     model_.hidden};
                 kernels::head::SamplerRng slice_rng{rng.seed,
                                                     rng_start + static_cast<uint64_t>(off)};
-                if (use_pruned_greedy) {
+                if (use_q6k_greedy &&
+                    kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, slice_m, 1)) {
+                    auto sc = lm_ctx.scope();
+                    auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                        slice_m, weights_->lm_head.cols, model_.vocab_size, 1));
+                    kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
+                                                  model_.vocab_size, 1, state_->dev_argmax + off,
+                                                  nullptr, ws.data, ws.bytes, cfg_.facts,
+                                                  cfg_.profile.precision.paths, stream_.get());
+                } else if (use_pruned_greedy) {
                     kernels::head::pruned::argmax(
                         h_slice.data, slice_m, state_->pruned_unembed.weights,
                         state_->pruned_unembed.index, state_->dev_argmax + off,
@@ -233,7 +247,7 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
             const float* slice_logits = modifier.apply(state_->dev_logits, state_->dev_logits,
                                                        nullptr, slice_m, model_.vocab_size,
                                                        stream_.get());
-            if (constraint != nullptr) {
+            if (constrain_active) {
                 const std::span<const int32_t> slice_draft =
                     slice_m > 1 ? batch_tokens.subspan(static_cast<std::size_t>(off + 1),
                                                        static_cast<std::size_t>(slice_m - 1))
@@ -274,7 +288,7 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
                     out.next_tok = target_tok;
                 }
             }
-            if (!mismatch && constraint != nullptr && off + slice_m < m) {
+            if (!mismatch && constrain_active && off + slice_m < m) {
                 for (int j = 0; j < slice_m; ++j) {
                     constraint->accept(batch_tokens[static_cast<std::size_t>(off + j + 1)]);
                 }
@@ -284,7 +298,7 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
     if (!is_greedy) {
         rng.counter = rng_start + static_cast<uint64_t>(out.accepted + 1);
     }
-    if (constraint != nullptr) constraint->rollback_to(c_mark);
+    if (constrain_active) constraint->rollback_to(c_mark);
     drafter.on_wide_round(k_draft, out.accepted);
     return out;
 }
@@ -317,30 +331,29 @@ SpecStats Qwen4Runtime::run_plain_decode(
                                  logits_dev, modifier, constraint);
     };
 
-    const bool can_pruned_greedy =
-        state_->pruned_unembed.ready && !modifier.is_active() && constraint == nullptr &&
-        sampler.params.temperature <= 0.0f && sampling.forced.empty();
-    const bool can_pruned_topk =
-        (state_->pruned_unembed.ready ||
-         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k)) &&
-        !modifier.is_active() && constraint == nullptr && sampler.params.temperature > 0.0f &&
-        sampler.params.top_k >= 1 && sampler.params.top_k <= kernels::head::pruned::k_max_top_k &&
-        sampling.forced.empty();
+    const bool supports_fast_greedy =
+        (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
+         state_->pruned_unembed.ready) &&
+        !modifier.is_active() && sampler.params.temperature <= 0.0f && sampling.forced.empty();
+    const bool supports_fast_topk =
+        (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k) ||
+         state_->pruned_unembed.ready) &&
+        !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
+        sampler.params.top_k <= kernels::head::pruned::k_max_top_k && sampling.forced.empty();
 
     const float* logits = first_logits_dev;
     int pos = start_pos;
     stats.finish = FinishReason::length;
 
     int32_t next_tok_pruned = -1;
+    bool have_pruned_tok = false;
     for (int step = 0; step < max_new_tokens; ++step) {
         if (cancel.is_requested()) {
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int32_t tok =
-            (step > 0 && (can_pruned_greedy || can_pruned_topk))
-                ? next_tok_pruned
-                : select_token(logits, step);
+        const int32_t tok = have_pruned_tok ? next_tok_pruned : select_token(logits, step);
+        have_pruned_tok = false;
         if (constraint != nullptr) constraint->accept(tok);
         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
         ++stats.generated_tokens;
@@ -365,13 +378,14 @@ SpecStats Qwen4Runtime::run_plain_decode(
             stats.finish = FinishReason::ctx_limit;
             break;
         }
-        if (can_pruned_greedy || can_pruned_topk) {
+        const bool constrain_next = (constraint != nullptr && constraint->is_active());
+        if (!constrain_next && (supports_fast_greedy || supports_fast_topk)) {
             if (pos < static_cast<int>(state_->token_history.size())) {
                 state_->token_history.resize(static_cast<std::size_t>(pos));
             }
             const std::array<int32_t, 1> tok_arr{tok};
             set_inputs(tok_arr, pos);
-            if (can_pruned_greedy) {
+            if (supports_fast_greedy) {
                 (void)run_decode_impl(1, true, false, HeadMode::pruned_argmax, 0);
             } else {
                 (void)run_decode_impl(1, true, false, HeadMode::pruned_topk,
@@ -386,6 +400,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
                                        sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
             cuda::sync_download(stream_.get());
             next_tok_pruned = *state_->host_out_token_pinned;
+            have_pruned_tok = true;
         } else {
             logits = decode_logits(tok, pos);
         }
@@ -465,28 +480,35 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const bool can_wide_verify = !modifier.has_penalties() && !kv::is_sealed(state_->kv_fmt) &&
                                  state_->spec_deferred_ready && (wide_chunk_cap > k_max_decode_m);
     const bool need_dflash_taps = drafter.has_taps() && num_taps_ > 0;
-    const bool use_pruned_greedy =
-        state_->pruned_unembed.ready && !modifier.is_active() && constraint == nullptr &&
-        sampler.params.temperature <= 0.0f;
-    const bool use_pruned_topk =
-        (state_->pruned_unembed.ready ||
-         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m,
-                                                sampler.params.top_k)) &&
-        !modifier.is_active() && constraint == nullptr && sampler.params.temperature > 0.0f &&
-        sampler.params.top_k >= 1 && sampler.params.top_k <= kernels::head::pruned::k_max_top_k;
+    const bool supports_fast_greedy =
+        (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m, 1) ||
+         state_->pruned_unembed.ready) &&
+        !modifier.is_active() && sampler.params.temperature <= 0.0f;
+    const bool supports_fast_topk =
+        (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m,
+                                                sampler.params.top_k) ||
+         state_->pruned_unembed.ready) &&
+        !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
+        sampler.params.top_k <= kernels::head::pruned::k_max_top_k;
 
-    const bool can_tree_verify =
+    const bool supports_tree_verify =
         drafter.supports_tree_mode() && !weights_->embed_on_host &&
         (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
         !kv::is_sealed(state_->kv_fmt) &&
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16) &&
-        !modifier.is_active() && constraint == nullptr && (use_pruned_greedy || use_pruned_topk);
+        !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
     const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
     struct TreeModeGuard {
         draft::Drafter& d;
         ~TreeModeGuard() noexcept { d.set_tree_mode(false, 0.0f, 0.95f, 4); }
     } tree_guard{drafter};
-    drafter.set_tree_mode(can_tree_verify, tree_temp, 0.95f, 4);
+    bool tree_mode_enabled = false;
+    auto sync_tree_mode = [&](bool want) noexcept {
+        if (want == tree_mode_enabled) return;
+        drafter.set_tree_mode(want, want ? tree_temp : 0.0f, 0.95f, 4);
+        tree_mode_enabled = want;
+    };
+    sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
 
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
@@ -524,6 +546,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int rem_ctx = state_->max_ctx - pos;
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         const int round_pos = pos;
+        const bool constrain_round = (constraint != nullptr && constraint->is_active());
+        const bool use_fast_greedy = !constrain_round && supports_fast_greedy;
+        const bool use_fast_topk = !constrain_round && supports_fast_topk;
+        const bool round_tree_ok = !constrain_round && supports_tree_verify;
 
         int wide_k = 0;
         if (can_wide_verify) {
@@ -533,7 +559,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 wide_k = drafter.wide_draft_tokens(
                     std::span<int32_t>(batch_tokens.data() + 1, static_cast<std::size_t>(wide_cap)),
                     0.0f);
-                if (constraint != nullptr && wide_k > 0) {
+                if (constrain_round && wide_k > 0) {
                     wide_k = clip_constrained_draft(
                         constraint, std::span<const int32_t>(batch_tokens.data() + 1,
                                                              static_cast<std::size_t>(wide_k)));
@@ -548,7 +574,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             else if (wide_k >= 31) wide_k = 31;
             else wide_k = 15;
         }
-        const bool is_tree = !is_wide && can_tree_verify && prop.tree_spec_dev != nullptr &&
+        const bool is_tree = !is_wide && round_tree_ok && prop.tree_spec_dev != nullptr &&
                              rem_ctx >= k_max_decode_m;
         int k_draft = 0;
         int accepted = 0;
@@ -562,7 +588,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             batch_tokens[0] = anchor;
             WideVerifyOut wv = verify_wide_round(
                 std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(k_draft + 1)),
-                round_pos, need_dflash_taps, sampler, rng, hws, modifier, constraint, drafter);
+                round_pos, need_dflash_taps, sampler, rng, hws, modifier,
+                constrain_round ? constraint : nullptr, drafter);
             accepted = wv.accepted;
             next_tok = wv.next_tok;
             round_taps_ptr = wv.taps_ptr;
@@ -576,7 +603,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
                                        2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream_.get()));
 
-            if (use_pruned_greedy) {
+            if (use_fast_greedy) {
                 (void)run_decode_impl(k_max_decode_m, true, true, HeadMode::pruned_argmax, 0,
                                       tree_spec_dev);
                 kernels::head::verify_accept_tree_greedy(
@@ -600,7 +627,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_max_decode_m - 1);
             next_tok = state_->host_accept_pinned->next;
-            if (!use_pruned_greedy) {
+            if (!use_fast_greedy) {
                 rng.counter += static_cast<uint64_t>(accepted + 1);
             }
             batch_tokens[0] = anchor;
@@ -618,14 +645,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 std::memcpy(state_->host_draft_tokens_pinned, batch_tokens.data() + 1,
                             static_cast<std::size_t>(k_draft) * sizeof(int32_t));
             } else {
-                k_draft = (can_tree_verify && prop.tree_spec_dev != nullptr)
+                k_draft = (prop.tree_spec_dev != nullptr)
                               ? 0
                               : download_draft_tokens(prop, max_k, state_->host_draft_count_pinned,
                                                       state_->host_draft_tokens_pinned,
                                                       stream_.get());
             }
 
-            if (constraint != nullptr && k_draft > 0) {
+            if (constrain_round && k_draft > 0) {
                 k_draft = clip_constrained_draft(
                     constraint, std::span<const int32_t>(state_->host_draft_tokens_pinned,
                                                          static_cast<std::size_t>(k_draft)));
@@ -633,13 +660,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
             if (k_draft == 0) {
                 int32_t single_tok = 0;
-                if (use_pruned_greedy || use_pruned_topk) {
+                if (use_fast_greedy || use_fast_topk) {
                     if (round_pos < static_cast<int>(state_->token_history.size())) {
                         state_->token_history.resize(static_cast<std::size_t>(round_pos));
                     }
                     const std::array<int32_t, 1> tok_arr{anchor};
                     set_inputs(tok_arr, round_pos);
-                    if (use_pruned_greedy) {
+                    if (use_fast_greedy) {
                         (void)run_decode_impl(1, true, false, HeadMode::pruned_argmax, 0);
                     } else {
                         (void)run_decode_impl(1, true, false, HeadMode::pruned_topk,
@@ -682,6 +709,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 }
                 const std::array<int32_t, 1> verified{single_tok};
                 anchor = single_tok;
+                sync_tree_mode(supports_tree_verify &&
+                               !(constraint != nullptr && constraint->is_active()));
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
@@ -702,11 +731,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
             clipped.host_count = k_draft;
             clipped.count_dev = nullptr;
 
-            if (use_pruned_greedy) {
+            if (use_fast_greedy) {
                 (void)run_decode_impl(m, true, true, HeadMode::pruned_argmax, 0);
                 kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped,
                                                     state_->dev_accept, stream_.get());
-            } else if (use_pruned_topk) {
+            } else if (use_fast_topk) {
                 (void)run_decode_impl(m, true, true, HeadMode::pruned_topk, sampler.params.top_k);
                 kernels::head::verify_accept_topk(state_->dev_topk_ids, state_->dev_topk_vals, m,
                                                   sampler.params.top_k, clipped, sampler.params,
@@ -715,7 +744,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 const float* logits = run_decode_impl(m, true, true);
                 logits = modifier.apply(logits, state_->dev_logits, state_->dev_tokens + 1, m,
                                         model_.vocab_size, stream_.get());
-                if (constraint != nullptr) {
+                if (constrain_round) {
                     apply_batch_bitmask(
                         bitmask_buf(*state_), state_->dev_logits, model_.vocab_size,
                         model_.vocab_size,
@@ -742,7 +771,23 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
         committed[static_cast<std::size_t>(accepted)] = next_tok;
 
-        const int round_len = accepted + 1;
+        const int raw_round_len = accepted + 1;
+        int round_len = raw_round_len;
+        if (constraint != nullptr && !constrain_round) {
+            for (int i = 0; i < raw_round_len; ++i) {
+                constraint->accept(committed[static_cast<std::size_t>(i)]);
+                if (constraint->is_active() && i + 1 < raw_round_len) {
+                    round_len = i + 1;
+                    break;
+                }
+            }
+        }
+        const int keep_round_acc = round_len - 1;
+        if (round_len < raw_round_len && sampler.params.temperature > 0.0f &&
+            (is_tree || is_wide)) {
+            rng.counter -= static_cast<uint64_t>(raw_round_len - round_len);
+        }
+
         bool hit_stop = false;
         int emit_n = 0;
         for (int i = 0; i < round_len; ++i) {
@@ -754,7 +799,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
         }
         stats.rounds += 1;
-        stats.accepted_tokens += accepted;
+        stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
@@ -765,12 +810,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
-        const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
+        const int keep_acc = terminal ? std::max(0, emit_n - 1) : keep_round_acc;
 
         if (is_wide) {
             commit_wide_deferred(wide_stash, keep_acc + 1, round_pos);
         } else if (is_tree) {
-            if (terminal && keep_acc < accepted) {
+            if (keep_acc < accepted) {
                 *state_->host_commit_count_pinned = keep_acc + 1;
                 CUDA_CHECK(cudaMemcpyAsync(&state_->dev_tree_commit->count,
                                            state_->host_commit_count_pinned, sizeof(int32_t),
@@ -807,7 +852,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             break;
         }
 
-        if (constraint != nullptr) {
+        if (constraint != nullptr && constrain_round) {
             for (int i = 0; i < round_len; ++i) {
                 constraint->accept(committed[static_cast<std::size_t>(i)]);
             }
@@ -815,7 +860,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
         modifier.commit(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             stream_.get());
-        anchor = next_tok;
+        anchor = committed[static_cast<std::size_t>(round_len - 1)];
+        sync_tree_mode(supports_tree_verify &&
+                       !(constraint != nullptr && constraint->is_active()));
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, round_taps_ptr, round_pos + 1, sampler.params.temperature, next_draft_seed(),

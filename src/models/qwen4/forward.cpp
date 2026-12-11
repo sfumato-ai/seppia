@@ -1748,7 +1748,17 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8);
-    if (head_mode == HeadMode::pruned_argmax && state_->pruned_unembed.ready) {
+    if (head_mode == HeadMode::pruned_argmax &&
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1)) {
+        auto sc = c.scope();
+        auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+            m, weights_->lm_head.cols, model_.vocab_size, 1));
+        if (!c.is_measuring()) {
+            kernels::dense::s8tc_q6k_topk(final_h.data, m, weights_->lm_head, model_.vocab_size, 1,
+                                          state_->dev_argmax, nullptr, ws.data, ws.bytes,
+                                          cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        }
+    } else if (head_mode == HeadMode::pruned_argmax && state_->pruned_unembed.ready) {
         if (!c.is_measuring()) {
             kernels::head::pruned::argmax(
                 final_h.data, m, state_->pruned_unembed.weights, state_->pruned_unembed.index,

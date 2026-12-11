@@ -822,6 +822,11 @@ void Qwen4Runtime::allocate_scratch() {
         nn::Ctx m0 = nn::Ctx::measure();
         emit_decode_full(m0, m_probe, false);
         decode_bytes = std::max(decode_bytes, m0.total_bytes());
+        if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m_probe, 1)) {
+            nn::Ctx ma = nn::Ctx::measure();
+            emit_decode_full(ma, m_probe, false, true, HeadMode::pruned_argmax, 0);
+            decode_bytes = std::max(decode_bytes, ma.total_bytes());
+        }
         if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m_probe,
                                                    kernels::head::pruned::k_max_top_k)) {
             nn::Ctx m1 = nn::Ctx::measure();
@@ -1063,8 +1068,13 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
 }
 
 void Qwen4Runtime::init_pruned_unembed() {
-    if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready) return;
+    if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready || cfg_.facts.cc_major >= 10) {
+        return;
+    }
     const weights::Dense& w = weights_->lm_head;
+    if (kernels::dense::supports_s8tc_q6k_topk(w, 1, 1)) {
+        return;
+    }
     if (w.data == nullptr || w.row_map != nullptr ||
         !kernels::head::pruned::is_supported_cols(w.cols)) {
         return;

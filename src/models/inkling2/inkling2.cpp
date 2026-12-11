@@ -164,7 +164,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     scratch_->reset_counters(stream_.get());
     inkling2::reset_state(*state_, stream_.get());
 
-    if (cfg_.use_pruned_unembed && !pruned_unembed_.ready &&
+    if (cfg_.use_pruned_unembed && !pruned_unembed_.ready && cfg_.facts.cc_major < 10 &&
         weights_->unembed.data != nullptr && weights_->unembed.row_map == nullptr &&
         weights_->unembed.cols == head::pruned::k_hidden &&
         (weights_->unembed.format == weights::DenseFormat::int8 ||

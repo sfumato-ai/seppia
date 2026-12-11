@@ -458,9 +458,9 @@ quantize_q8_mma_u4_kernel(const uint16_t* __restrict__ act, int nslots, uint32_t
     const int blk = tid >> 2;
     const int t = tid & 3;
     if (blk >= nslots * k_blks_per_slot) return;
+    pdl_wait();
     const uint32_t gmask = 0xFu << ((static_cast<int>(threadIdx.x) & 31) & ~3);
-    const uint4 v =
-        __ldg(reinterpret_cast<const uint4*>(act + static_cast<std::size_t>(blk) * 32 + t * 8));
+    const uint4 v = load_ro_u4(act + static_cast<std::size_t>(blk) * 32 + t * 8);
     __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
                                 __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
     vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),
