@@ -211,7 +211,7 @@ target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_
 target_link_libraries(seppia_model_inkling2_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen4_host
-  src/models/qwen4/moe_host.cpp
+  src/models/qwen4/placement.cpp
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt_format.cpp
@@ -454,12 +454,12 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_link(seppia_tier_cuda PUBLIC seppia_tier_host seppia_core_cuda)
 
   seppia_static_library(seppia_model_qwen4
+    src/models/qwen4/forward.cpp
+    src/models/qwen4/kernels.cu
+    src/models/qwen4/load.cpp
     src/models/qwen4/mtp.cpp
     src/models/qwen4/qwen4.cpp
-    src/models/qwen4/qwen4_forward.cpp
-    src/models/qwen4/qwen4_kernels.cu
-    src/models/qwen4/qwen4_load.cpp
-    src/models/qwen4/qwen4_spec.cpp
+    src/models/qwen4/spec.cpp
     src/models/qwen4/vision.cpp
     src/models/qwen4/kernels/vision/vision.cu
   )

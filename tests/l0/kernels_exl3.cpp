@@ -3,7 +3,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "nn/moe.h"
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 #include "seppia/gpu.h"
 #include "seppia/weights.h"
 

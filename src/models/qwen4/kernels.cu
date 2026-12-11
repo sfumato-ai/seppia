@@ -1,4 +1,4 @@
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 
 #include "core/cuda_check.h"
 #include "core/check.h"

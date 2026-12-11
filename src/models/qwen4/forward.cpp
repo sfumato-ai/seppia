@@ -1,4 +1,4 @@
-#include "models/qwen4/qwen4_internal.h"
+#include "models/qwen4/internal.h"
 
 #include "core/cuda_check.h"
 #include "core/check.h"
@@ -16,7 +16,7 @@
 #include "nn/moe.h"
 #include "kernels/rope/rope.h"
 #include "models/common/suffix.h"
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 
 #include <cuda_runtime.h>
 

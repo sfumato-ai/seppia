@@ -1,4 +1,4 @@
-#include "models/qwen4/moe_host.h"
+#include "models/qwen4/placement.h"
 
 #include <algorithm>
 #include <limits>

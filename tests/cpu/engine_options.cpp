@@ -5,7 +5,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "engine/options.h"
-#include "models/qwen4/moe_host.h"
+#include "models/qwen4/placement.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
 #include "inkling2_chat_fixture.h"

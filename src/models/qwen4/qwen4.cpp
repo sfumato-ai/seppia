@@ -1,6 +1,6 @@
 #include "models/qwen4/qwen4.h"
 #include "models/qwen4/mtp.h"
-#include "models/qwen4/qwen4_internal.h"
+#include "models/qwen4/internal.h"
 
 #include "core/cuda_check.h"
 #include "core/check.h"
@@ -10,7 +10,7 @@
 #include "models/common/weight_helpers.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 
 #include <cuda_runtime.h>

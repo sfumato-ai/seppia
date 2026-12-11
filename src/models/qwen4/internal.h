@@ -16,7 +16,7 @@
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 #include "models/qwen4/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"

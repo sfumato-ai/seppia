@@ -7,7 +7,7 @@
 #include "models/common/spec_helpers.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/mtp_window.h"
-#include "models/qwen4/qwen4_internal.h"
+#include "models/qwen4/internal.h"
 #include "seppia/draft.h"
 
 #include <cuda_bf16.h>

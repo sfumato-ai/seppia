@@ -1,6 +1,6 @@
-#include "models/qwen4/moe_host.h"
+#include "models/qwen4/placement.h"
 #include "models/qwen4/mtp.h"
-#include "models/qwen4/qwen4_internal.h"
+#include "models/qwen4/internal.h"
 
 #include "core/cuda_check.h"
 #include "core/uploader.h"

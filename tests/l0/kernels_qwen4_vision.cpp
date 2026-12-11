@@ -1,7 +1,7 @@
 #include "l0_common.h"
 
 #include "models/qwen4/kernels/vision/vision.h"
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 #include "models/qwen4/vision.h"
 #include <cstdlib>
 

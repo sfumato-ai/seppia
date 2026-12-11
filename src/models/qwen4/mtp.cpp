@@ -11,7 +11,7 @@
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
 #include "models/common/dflash2.h"
-#include "models/qwen4/qwen4_kernels.h"
+#include "models/qwen4/kernels.h"
 
 #include <cuda_runtime.h>
 

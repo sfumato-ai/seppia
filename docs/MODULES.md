@@ -16,7 +16,7 @@ seppia (single CLI binary: src/cli)
   │     │     ├── seppia_tier_host (src/tier: disk, slab)             [CUDA-free]
   │     │     ├── seppia_models_common_host          [CUDA-free: registry, qcache, nvfp4_reorder, suffix]
   │     │     ├── seppia_model_inkling2_host         [CUDA-free: name_map, edit parser]
-  │     │     ├── seppia_model_qwen4_host            [CUDA-free: moe_host, ple]
+  │     │     ├── seppia_model_qwen4_host            [CUDA-free: placement, ple]
   │     │     └── seppia_weights (src/weights)       [CUDA-free]
   │     ├── seppia_text (src/text)                   [CUDA-free]
   │     └── seppia_image (src/image)                 [CUDA-free]
@@ -126,7 +126,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `src/nn/{ctx,tensor,norm,rope,linear,mlp,embedding,attn,moe,head}.{h,cpp}` | `seppia_nn` | `seppia::nn` | Trivially copyable, non-polymorphic primitives + `nn::Ctx::measure()` / `over()` / RAII `c.scope()` scratch bump allocator |
 | `src/models/common/{registry,qcache,nvfp4_reorder,suffix,dflash2,vision}.{h,cpp}`, `{model,graph,stage,spec_helpers,weight_helpers}.h`, `dflash2_config.cpp`, `dflash2_kernels.cu`, `vision_kernels.cuh` | `seppia_models_common_host`, `seppia_models_common` | `seppia::models`, `seppia::qcache`, `seppia::draft`, `seppia::dflash2`, `seppia::models::vision_host`, `seppia::kernels::vision_common` | Model-agnostic `ModelRuntime` interface, `config.json` + GGUF auto-detection registry, header-only `GraphCache`/spec/weight helpers, DFlash2 block-diffusion drafter, shared vision host & CUDA kernels, NVFP4 reorder, qcache, suffix index |
 | `src/models/inkling2/{arch,name_map,edit,weights,state,vision,dspark,inkling2}.{h,cpp}` + `kernels/{vision,draft}/` | `seppia_model_inkling2_host`, `seppia_model_inkling2` | `seppia::models::inkling2`, `seppia::draft`, `seppia::edit` | Self-contained Inkling-2-Mini runtime (`nn::Ctx` prefill/decode/vision scratch, SealKV, CUDA 12.8 conditional switch graphs, DSpark + hybrid drafter, edit loader) |
-| `src/models/qwen4/{arch,moe_host,mtp,ple,qwen4,vision}.{h,cpp}`, `qwen4_{forward,load,spec}.cpp`, `qwen4_kernels.{h,cu}`, `kernels/vision/` | `seppia_model_qwen4_host`, `seppia_model_qwen4` | `seppia::models::qwen4` | Self-contained Qwen4-35B-A3B runtime (GDN + GQA/QSA hybrid layers, 0-GiB host-RAM PLE n-gram table, per-expert GPU LRU cache, native MTP + DFlash2 drafters, W4A8 vision) |
+| `src/models/qwen4/{arch,placement,mtp,ple,qwen4,vision}.{h,cpp}`, `{forward,load,spec}.cpp`, `internal.h`, `kernels.{h,cu}`, `kernels/vision/` | `seppia_model_qwen4_host`, `seppia_model_qwen4` | `seppia::models::qwen4` | Self-contained Qwen4-35B-A3B runtime (GDN + GQA/QSA hybrid layers, 0-GiB host-RAM PLE n-gram table, per-expert GPU LRU cache, native MTP + DFlash2 drafters, W4A8 vision) |
 
 ### `src/text/`, `src/image/`, `src/engine/`, `src/serve/`, `src/cli/`, `web/`
 | Folder & Files | Library | Namespace | One-Line Job |
