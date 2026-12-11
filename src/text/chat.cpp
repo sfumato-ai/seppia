@@ -359,6 +359,7 @@ const Json* param_schema(const Json& tools, std::string_view function, std::stri
         const Json* name = get_field(*fn, "name");
         if (name == nullptr || !name->is_string() || name->get_ref<const std::string&>() != function) continue;
         const Json* params = get_field(*fn, "parameters");
+        if (params == nullptr) params = get_field(*fn, "input_schema");
         const Json* props = params != nullptr ? get_field(*params, "properties") : nullptr;
         if (props == nullptr) return nullptr;
         const auto it = props->find(std::string(param));
@@ -388,6 +389,10 @@ std::string coerce_param(const Json& tools, std::string_view function, std::stri
                          std::string_view raw) {
     const Json* schema = param_schema(tools, function, param);
     if (schema == nullptr || !is_string_schema(*schema)) {
+        const std::string_view lit = parse::trim_ascii(raw);
+        if (lit == "True") return "true";
+        if (lit == "False") return "false";
+        if (lit == "None") return "null";
         try {
             const Json value = py::json_loads(raw);
             if (!value.is_number_float() || std::isfinite(value.get<double>())) return py::json_dumps(value);
@@ -783,11 +788,14 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         }
         tool_schemas = tools;
     }
+    const bool has_tools = tools.is_array() && !tools.empty();
     context["messages"] = std::move(msgs);
     context["tools"] = std::move(tool_schemas);
     context["documents"] = nullptr;
     context["add_generation_prompt"] = d.add_generation_prompt;
-    context["reasoning_effort"] = effort;
+    context["reasoning_effort"] =
+        (!quant_effort && !py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none")
+                                                                                    : effort;
 
     if (d.normalize_content_parts) {
         for (Json& m : context["messages"]) {
@@ -814,7 +822,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
             prompt.prefill_ids =
                 thinking_off ? no_thinking_prefill() : std::vector<int32_t>{data_->think_open_id};
         }
-    } else if (!py::truthy(options.enable_thinking) && !options.force_tool_call) {
+    } else if (!py::truthy(options.enable_thinking) && !options.force_tool_call && !has_tools) {
         prompt.text += d.turn_open;
         prompt.text += d.text_channel;
         prompt.prefill_ids = no_thinking_prefill();

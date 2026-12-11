@@ -743,6 +743,79 @@ void test_turn_boundary_gen_prompt(const ChatFormat& qwen, const ChatFormat& ink
     SEPPIA_TEST_EQ(ink_off.ids[ink_split], *inkling.tokenizer().token_id("<|message_model|>"));
 }
 
+void test_python_literal_param_coercion(const ChatFormat& qwen) {
+    const OJson tools = OJson::parse(R"([
+      {"name": "get_weather", "input_schema": {"type": "object", "properties": {
+        "city": {"type": "string"},
+        "detailed": {"type": "boolean"},
+        "dry_run": {"type": "boolean"},
+        "cursor": {"type": ["integer", "null"]},
+        "raw_flag": {"type": "string"}
+      }}}
+    ])");
+    StreamOptions opts;
+    opts.tools = tools;
+    const QwenRun run = run_qwen(
+        qwen,
+        special_ids(
+            qwen,
+            "<tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nTokyo\n</parameter>\n"
+            "<parameter=detailed>\nTrue\n</parameter>\n"
+            "<parameter=dry_run>\n False \n</parameter>\n"
+            "<parameter=cursor>\nNone\n</parameter>\n"
+            "<parameter=raw_flag>\nTrue\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>"),
+        false, std::move(opts));
+    SEPPIA_TEST_EQ(run.result.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(
+        run.result.tool_calls[0].arguments,
+        R"({"city":"Tokyo","detailed":true,"dry_run":false,"cursor":null,"raw_flag":"True"})");
+
+    const QwenRun schemaless = run_qwen(
+        qwen,
+        special_ids(
+            qwen,
+            "<tool_call>\n<function=ping>\n"
+            "<parameter=a>\nTrue\n</parameter>\n"
+            "<parameter=b>\nFalse\n</parameter>\n"
+            "<parameter=c>\nNone\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>"),
+        false);
+    SEPPIA_TEST_EQ(schemaless.result.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(schemaless.result.tool_calls[0].arguments, R"({"a":true,"b":false,"c":null})");
+}
+
+void test_channel_no_thinking_with_tools() {
+    constexpr const char* k_tmpl =
+        "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}"
+        "<|message_system|><|content_text|>effort={{ eff }}<|end_message|>"
+        "{%- for m in messages -%}<|message_user|><|content_text|>{{ m.content }}<|end_message|>{%- endfor -%}";
+    const ChatFormat fmt = seppia::test::make_inkling2_chat_format(k_tmpl);
+    const OJson msgs = OJson::array({{{"role", "user"}, {"content", "Weather in Tokyo?"}}});
+    const OJson tools = OJson::parse(
+        R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])");
+
+    ChatOptions off;
+    off.enable_thinking = false;
+
+    const RenderedPrompt no_tools = fmt.render(msgs, nullptr, off);
+    SEPPIA_TEST_CHECK(no_tools.text.find("effort=none") != std::string::npos);
+    SEPPIA_TEST_CHECK(no_tools.text.ends_with("<|message_model|><|content_text|>"));
+    SEPPIA_TEST_CHECK(no_tools.prefill_ids == fmt.no_thinking_prefill());
+
+    const RenderedPrompt with_tools = fmt.render(msgs, tools, off);
+    SEPPIA_TEST_CHECK(with_tools.text.find("effort=none") != std::string::npos);
+    SEPPIA_TEST_CHECK(!with_tools.text.ends_with("<|message_model|><|content_text|>"));
+    SEPPIA_TEST_CHECK(with_tools.prefill_ids.empty());
+
+    ChatOptions off_low = off;
+    off_low.reasoning_effort = "low";
+    const RenderedPrompt explicit_effort = fmt.render(msgs, tools, off_low);
+    SEPPIA_TEST_CHECK(explicit_effort.text.find("effort=low") != std::string::npos);
+    SEPPIA_TEST_CHECK(explicit_effort.prefill_ids.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -762,6 +835,8 @@ int main() {
         test_qwen_fallbacks(qwen);
         test_qwen_text(qwen);
         test_qwen_render(qwen);
+        test_python_literal_param_coercion(qwen);
+        test_channel_no_thinking_with_tools();
         test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
     });
