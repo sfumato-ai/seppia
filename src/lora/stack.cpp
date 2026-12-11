@@ -125,12 +125,20 @@ struct SourceFile {
             const gguf::TensorInfo& t = gf->require(name);
             if (t.storage != weights::Storage::bf16 || t.bytes != need) return nullptr;
             if (t.ne.size() == 2 && t.ne[0] == dc && t.ne[1] == dr) return t.data;
+            if (t.ne.size() == 3 && t.ne[0] == dc &&
+                t.ne[1] * t.ne[2] == static_cast<int64_t>(dr)) {
+                return t.data;
+            }
             if (t.ne.size() == 1 && dr == 1 && t.ne[0] == dc) return t.data;
             return nullptr;
         }
         const safetensors::TensorInfo& t = st->require(name);
         if (t.storage != weights::Storage::bf16 || t.bytes != need) return nullptr;
         if (t.shape.size() == 2 && t.shape[0] == dr && t.shape[1] == dc) return t.data;
+        if (t.shape.size() == 3 && t.shape[0] * t.shape[1] == static_cast<int64_t>(dr) &&
+            t.shape[2] == dc) {
+            return t.data;
+        }
         return nullptr;
     }
 
@@ -202,6 +210,8 @@ struct Entry {
     int dora_elems = 0;
     int rank = 0;
     int rank_in = 0;
+    int a_experts = 0;
+    int b_experts = 0;
     int r1 = 0;
     int c1 = 0;
     int r2 = 0;
@@ -381,6 +391,18 @@ void validate_dora(const std::string& where, const safetensors::File& map, const
     }
 }
 
+void check_3d_storage(const std::string& where, const std::string& name,
+                      const safetensors::TensorInfo& v) {
+    if (!v.storage.has_value() || !is_adapter_storage(*v.storage)) {
+        throw std::runtime_error(where + "tensor '" + name + "' has unsupported dtype " +
+                                 v.dtype_name);
+    }
+    if (v.shape.size() != 3 || v.shape[0] < 1 || v.shape[1] < 1 || v.shape[2] < 1) {
+        throw std::runtime_error(where + "tensor '" + name + "' has shape " + format_shape(v.shape) +
+                                 ", expected 3-D [experts, rows, cols]");
+    }
+}
+
 void parse_lora_entry(const std::string& where, const safetensors::File& map, const StemGroup& g,
                       const Linear& lin, std::optional<double> tensor_alpha,
                       std::optional<double> cfg_alpha, std::optional<double> meta_alpha,
@@ -390,16 +412,47 @@ void parse_lora_entry(const std::string& where, const safetensors::File& map, co
     }
     const safetensors::TensorInfo& va = map.require(g.at(KeyRole::lora_down));
     const safetensors::TensorInfo& vb = map.require(g.at(KeyRole::lora_up));
-    check_2d_storage(where, g.at(KeyRole::lora_down), va);
-    check_2d_storage(where, g.at(KeyRole::lora_up), vb);
-    if (va.shape[1] != lin.cols) {
-        throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) +
-                                 ", expected [rank, " + std::to_string(lin.cols) + "]");
+
+    int rank_in = 0;
+    int rank_out = 0;
+    int out_rows = 0;
+    if (lin.experts > 0) {
+        check_3d_storage(where, g.at(KeyRole::lora_down), va);
+        check_3d_storage(where, g.at(KeyRole::lora_up), vb);
+        const int ea = static_cast<int>(va.shape[0]);
+        const int eb = static_cast<int>(vb.shape[0]);
+        if ((ea != lin.experts && ea != 1) || (eb != lin.experts && eb != 1)) {
+            throw std::runtime_error(where + "batched expert count mismatch: lora_A=" +
+                                     format_shape(va.shape) + " lora_B=" + format_shape(vb.shape) +
+                                     ", expected experts=" + std::to_string(lin.experts) + " or 1");
+        }
+        if (va.shape[2] != lin.cols) {
+            throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) +
+                                     ", expected [experts|1, rank, " + std::to_string(lin.cols) +
+                                     "]");
+        }
+        if (g.has(KeyRole::lora_mid) || g.has(KeyRole::dora_scale) || g.target.swap_up_halves) {
+            throw std::runtime_error(where +
+                                     "3-D batched MoE LoRA does not support lora_mid/DoRA/swap");
+        }
+        rank_in = static_cast<int>(va.shape[1]);
+        out_rows = static_cast<int>(vb.shape[1]);
+        rank_out = static_cast<int>(vb.shape[2]);
+        e.a_experts = ea;
+        e.b_experts = eb;
+    } else {
+        check_2d_storage(where, g.at(KeyRole::lora_down), va);
+        check_2d_storage(where, g.at(KeyRole::lora_up), vb);
+        if (va.shape[1] != lin.cols) {
+            throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) +
+                                     ", expected [rank, " + std::to_string(lin.cols) + "]");
+        }
+        rank_in = static_cast<int>(va.shape[0]);
+        out_rows = static_cast<int>(vb.shape[0]);
+        rank_out = static_cast<int>(vb.shape[1]);
     }
-    const int rank_in = static_cast<int>(va.shape[0]);
-    const int rank_out = static_cast<int>(vb.shape[1]);
-    check_out_rows(where, static_cast<int>(vb.shape[0]), lin, g.target.row_offset,
-                   g.target.from_alias);
+
+    check_out_rows(where, out_rows, lin, g.target.row_offset, g.target.from_alias);
     if (g.has(KeyRole::lora_mid)) {
         const safetensors::TensorInfo& vm = map.require(g.at(KeyRole::lora_mid));
         check_tucker_1x1(where, g.at(KeyRole::lora_mid), vm);
@@ -417,7 +470,7 @@ void parse_lora_entry(const std::string& where, const safetensors::File& map, co
     const double denom = use_rslora ? std::sqrt(static_cast<double>(rank_in))
                                     : static_cast<double>(rank_in);
     e.kind = AdapterKind::lora;
-    e.out_rows = static_cast<int>(vb.shape[0]);
+    e.out_rows = out_rows;
     e.rank = rank_out;
     e.rank_in = rank_in;
     e.alpha_scale = static_cast<float>(alpha / denom);
@@ -764,27 +817,44 @@ void load_gguf_file(Stack::Impl& impl, std::size_t file_idx, const File& file,
                      where + "GGUF LoRA tensors must be F32, F16, or BF16");
         int cols = 0;
         int rank_a = 0;
-        if (ta.ne.size() == 2) {
-            cols = static_cast<int>(ta.ne[0]);
-            rank_a = static_cast<int>(ta.ne[1]);
-        } else if (ta.ne.size() == 1) {
-            cols = static_cast<int>(ta.ne[0]);
-            rank_a = 1;
-        } else {
-            throw std::runtime_error(where + "lora_a has shape " + format_shape(ta.ne) +
-                                     ", expected [cols, rank] or [cols]");
-        }
+        int a_experts = 0;
         int rank_b = 0;
         int rows = 0;
-        if (tb.ne.size() == 2) {
+        int b_experts = 0;
+        if (lin.experts > 0) {
+            if (ta.ne.size() != 3 || tb.ne.size() != 3) {
+                throw std::runtime_error(where + "batched MoE GGUF LoRA requires 3-D tensors");
+            }
+            cols = static_cast<int>(ta.ne[0]);
+            rank_a = static_cast<int>(ta.ne[1]);
+            a_experts = static_cast<int>(ta.ne[2]);
             rank_b = static_cast<int>(tb.ne[0]);
             rows = static_cast<int>(tb.ne[1]);
-        } else if (tb.ne.size() == 1 && rank_a == 1) {
-            rank_b = 1;
-            rows = static_cast<int>(tb.ne[0]);
+            b_experts = static_cast<int>(tb.ne[2]);
+            SEPPIA_CHECK((a_experts == lin.experts || a_experts == 1) &&
+                             (b_experts == lin.experts || b_experts == 1),
+                         where + "GGUF batched expert count mismatch");
         } else {
-            throw std::runtime_error(where + "lora_b has shape " + format_shape(tb.ne) +
-                                     ", expected [rank, rows]");
+            if (ta.ne.size() == 2) {
+                cols = static_cast<int>(ta.ne[0]);
+                rank_a = static_cast<int>(ta.ne[1]);
+            } else if (ta.ne.size() == 1) {
+                cols = static_cast<int>(ta.ne[0]);
+                rank_a = 1;
+            } else {
+                throw std::runtime_error(where + "lora_a has shape " + format_shape(ta.ne) +
+                                         ", expected [cols, rank] or [cols]");
+            }
+            if (tb.ne.size() == 2) {
+                rank_b = static_cast<int>(tb.ne[0]);
+                rows = static_cast<int>(tb.ne[1]);
+            } else if (tb.ne.size() == 1 && rank_a == 1) {
+                rank_b = 1;
+                rows = static_cast<int>(tb.ne[0]);
+            } else {
+                throw std::runtime_error(where + "lora_b has shape " + format_shape(tb.ne) +
+                                         ", expected [rank, rows]");
+            }
         }
         SEPPIA_CHECK(rank_a > 0 && rank_a == rank_b && cols == lin.cols,
                      where + "LoRA shape mismatch: lora_a=" + format_shape(ta.ne) +
@@ -805,6 +875,8 @@ void load_gguf_file(Stack::Impl& impl, std::size_t file_idx, const File& file,
         e.scale = static_cast<float>(static_cast<double>(file.strength) * alpha_sc);
         e.rank = rank_a;
         e.rank_in = rank_a;
+        e.a_experts = a_experts;
+        e.b_experts = b_experts;
         e.t0 = ta.name;
         e.t1 = tb.name;
 
@@ -1322,6 +1394,59 @@ HostFactors read_host(const Stack& stack, Apply apply, std::string_view key) {
     hf.items = read_factors_host(stack, apply, key, hf.storage.data(),
                                  reinterpret_cast<std::uintptr_t>(hf.storage.data()));
     return hf;
+}
+
+std::size_t moe_factor_bytes(const Stack& stack, Apply apply, std::string_view key) {
+    if (!stack.impl) return 0;
+    const auto it = stack.impl->by_target.find(std::string(strip_prefixes(key)));
+    if (it == stack.impl->by_target.end()) return 0;
+    std::size_t bytes = 0;
+    for (const Entry& e : it->second) {
+        if (stack.files[e.file_idx].apply != apply) continue;
+        if (e.strength == 0.0f || e.scale == 0.0f) continue;
+        SEPPIA_CHECK(e.a_experts > 0 && e.b_experts > 0 && e.kind == AdapterKind::lora,
+                     "lora::moe_factor_bytes: target is not a 3-D batched MoE LoRA");
+        bytes += bf16_aligned_bytes(e.a_experts * e.rank, e.in_cols);
+        bytes += bf16_aligned_bytes(e.b_experts * e.out_rows, e.rank);
+    }
+    return bytes;
+}
+
+std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, Apply apply, std::string_view key,
+                                              std::byte* host_dst, std::uintptr_t va_base) {
+    std::vector<MoeFactors> out;
+    if (!stack.impl) return out;
+    const auto it = stack.impl->by_target.find(std::string(strip_prefixes(key)));
+    if (it == stack.impl->by_target.end()) return out;
+
+    std::size_t off = 0;
+    auto emit_tensor = [&](const SourceFile& src, const std::string& name, int rows,
+                           int cols) -> const uint16_t* {
+        const std::size_t bytes =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
+        if (const std::byte* raw = src.raw_bf16_if_exact(name, rows, cols, false)) {
+            if (bytes > 0) std::memcpy(host_dst + off, raw, bytes);
+        } else {
+            const std::vector<uint16_t> bf = src.read_bf16_2d(name, rows, cols, rows, cols, false);
+            if (bytes > 0) std::memcpy(host_dst + off, bf.data(), bytes);
+        }
+        const std::uintptr_t va = va_base + off;
+        off += math::align_up(bytes, detail::k_align_bytes);
+        return reinterpret_cast<const uint16_t*>(va);
+    };
+
+    for (const Entry& e : it->second) {
+        if (stack.files[e.file_idx].apply != apply) continue;
+        if (e.strength == 0.0f || e.scale == 0.0f) continue;
+        SEPPIA_CHECK(e.a_experts > 0 && e.b_experts > 0 && e.kind == AdapterKind::lora,
+                     "lora::read_moe_factors_host: target is not a 3-D batched MoE LoRA");
+        const SourceFile& src = stack.impl->sources[e.file_idx];
+        const uint16_t* a = emit_tensor(src, e.t0, e.a_experts * e.rank, e.in_cols);
+        const uint16_t* b = emit_tensor(src, e.t1, e.b_experts * e.out_rows, e.rank);
+        out.push_back(MoeFactors{a, b, e.a_experts, e.b_experts, e.rank, e.out_rows, e.row_offset,
+                                 e.scale});
+    }
+    return out;
 }
 
 void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias) {

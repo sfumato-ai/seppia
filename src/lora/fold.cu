@@ -476,6 +476,24 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
     return items;
 }
 
+std::vector<MoeFactors> read_moe_factors(const Stack& stack, Apply apply, std::string_view key,
+                                         void* memory, Stream stream, cuda::Uploader* uploader) {
+    const std::size_t bytes = moe_factor_bytes(stack, apply, key);
+    if (bytes == 0) return {};
+    SEPPIA_CHECK(memory != nullptr, "lora::read_moe_factors: null device memory");
+    std::vector<std::byte> stage(bytes);
+    std::vector<MoeFactors> items = read_moe_factors_host(
+        stack, apply, key, stage.data(), reinterpret_cast<std::uintptr_t>(memory));
+    if (uploader != nullptr) {
+        const cuda::UploadSlice sl{nullptr, 0, bytes, memory, stage.data()};
+        uploader->upload(std::span<const cuda::UploadSlice>(&sl, 1), stream);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(memory, stage.data(), bytes, cudaMemcpyHostToDevice, stream));
+        cuda::sync_setup(stream);
+    }
+    return items;
+}
+
 void fold_f32(float* w, int rows, int cols, std::span<const Factors> factors, Stream stream,
               void* scratch, std::size_t scratch_bytes) {
     fold_impl<float>(w, rows, cols, factors, stream, scratch, scratch_bytes);

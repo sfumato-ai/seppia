@@ -718,7 +718,8 @@ __device__ __forceinline__ void store_up_tile(int warp, int lane, int g, int t, 
                                               uint64_t mask, const float (&d)[4],
                                               float (&red)[k_warps][32][4],
                                               float (&tile_out)[k_tile][k_max_m + 1],
-                                              uint16_t* __restrict__ out) {
+                                              uint16_t* __restrict__ out,
+                                              const float2* __restrict__ delta_gu = nullptr) {
 #pragma unroll
     for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
     __syncthreads();
@@ -741,11 +742,22 @@ __device__ __forceinline__ void store_up_tile(int warp, int lane, int g, int t, 
         if (kmask != 0u) {
             const float gate = k_split ? tile_out[p][n] : tile_out[2 * p][n];
             const float up = k_split ? tile_out[p + 8][n] : tile_out[2 * p + 1][n];
-            const uint16_t ab = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up));
-            while (kmask != 0u) {
-                const int k = __ffs(kmask) - 1;
-                kmask &= kmask - 1u;
-                out[(static_cast<std::size_t>(n) * k_topk + k) * kI + tile * 8 + p] = ab;
+            if (delta_gu == nullptr) {
+                const uint16_t ab = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up));
+                while (kmask != 0u) {
+                    const int k = __ffs(kmask) - 1;
+                    kmask &= kmask - 1u;
+                    out[(static_cast<std::size_t>(n) * k_topk + k) * kI + tile * 8 + p] = ab;
+                }
+            } else {
+                while (kmask != 0u) {
+                    const int k = __ffs(kmask) - 1;
+                    kmask &= kmask - 1u;
+                    const std::size_t oi =
+                        (static_cast<std::size_t>(n) * k_topk + k) * kI + tile * 8 + p;
+                    const float2 dg = delta_gu[oi];
+                    out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(gate + dg.x, up + dg.y));
+                }
             }
         }
     }
@@ -756,7 +768,8 @@ template <int kH, int kI, int kExperts, int k_fmt, bool k_split, bool k_loop, bo
 __global__ void __launch_bounds__((kH / 128) * 32)
 moe_up_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                    const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
-                   const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out) {
+                   const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out,
+                   const float2* __restrict__ delta_gu = nullptr) {
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kH;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
@@ -788,7 +801,7 @@ moe_up_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ i
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_frag(f, d);
         store_up_tile<D::k_up_warps, k_split, kI, k_softcap>(warp, lane, g, t, tile, m, mask, d,
-                                                             red, tile_out, out);
+                                                             red, tile_out, out, delta_gu);
         if constexpr (k_loop) __syncthreads();
     });
 }
@@ -802,6 +815,28 @@ __device__ __forceinline__ float dot_bf16x2_16(const uint32_t (&a)[16],
         acc = fmaf(bf16_hi_to_f32(a[i]), bf16_hi_to_f32(b[i]), acc);
     }
     return acc;
+}
+
+__device__ __forceinline__ void decode_tree_ancestors(uint8_t mask, int mm, int& i1, int& i2,
+                                                      int& i3) {
+    uint32_t anc = static_cast<uint32_t>(mask) & ((1u << mm) - 1u);
+    i1 = 2;
+    i2 = 1;
+    i3 = 0;
+    if (anc != 0u) {
+        const int p1 = 31 - __clz(anc);
+        i1 = 3 + p1;
+        anc ^= (1u << p1);
+        if (anc != 0u) {
+            const int p2 = 31 - __clz(anc);
+            i2 = 3 + p2;
+            anc ^= (1u << p2);
+            i3 = (anc != 0u) ? (3 + (31 - __clz(anc))) : 2;
+        } else {
+            i2 = 2;
+            i3 = 1;
+        }
+    }
 }
 
 template <int TileCols = k_tile, bool Tree = false, int kH = k_h>
@@ -836,24 +871,10 @@ __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
         };
 #pragma unroll 1
         for (int mm = 0; mm < m; ++mm) {
-            uint32_t anc = static_cast<uint32_t>(__ldg(tree_mask + mm)) & ((1u << mm) - 1u);
             int i1 = 2;
             int i2 = 1;
             int i3 = 0;
-            if (anc != 0u) {
-                const int p1 = 31 - __clz(anc);
-                i1 = 3 + p1;
-                anc ^= (1u << p1);
-                if (anc != 0u) {
-                    const int p2 = 31 - __clz(anc);
-                    i2 = 3 + p2;
-                    anc ^= (1u << p2);
-                    i3 = (anc != 0u) ? (3 + (31 - __clz(anc))) : 2;
-                } else {
-                    i2 = 2;
-                    i3 = 1;
-                }
-            }
+            decode_tree_ancestors(__ldg(tree_mask + mm), mm, i1, i2, i3);
             const float v0 = sbuf[mm][col];
             out[static_cast<std::size_t>(mm) * hidden + ch] =
                 conv4_residual(cw, load_e(i3), load_e(i2), load_e(i1), v0);
@@ -1217,7 +1238,8 @@ template <int kH, int kI, int kExperts, int k_fmt, bool k_split, bool k_m1,
 __global__ void __launch_bounds__((kH / 128) * 32)
 moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                       const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
-                      const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out) {
+                      const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out,
+                      const float2* __restrict__ delta_gu = nullptr) {
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kH;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
@@ -1268,10 +1290,15 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         }
         __syncwarp();
         if (lane < 8) {
-            const float gate = k_split ? tile_out[lane][0] : tile_out[2 * lane][0];
-            const float up = k_split ? tile_out[lane + 8][0] : tile_out[2 * lane + 1][0];
-            out[static_cast<std::size_t>(u) * kI + tile * 8 + lane] =
-                f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up));
+            float gate = k_split ? tile_out[lane][0] : tile_out[2 * lane][0];
+            float up = k_split ? tile_out[lane + 8][0] : tile_out[2 * lane + 1][0];
+            const std::size_t oi = static_cast<std::size_t>(u) * kI + tile * 8 + lane;
+            if (delta_gu != nullptr) {
+                const float2 dg = delta_gu[oi];
+                gate += dg.x;
+                up += dg.y;
+            }
+            out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(gate, up));
         }
         return;
     }
@@ -1298,7 +1325,7 @@ moe_up_compact_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_fast_frag(f, d);
         store_up_tile<D::k_up_warps, k_split, kI, k_softcap>(warp, lane, g, t, tile, m, mask, d,
-                                                             red, tile_out, out);
+                                                             red, tile_out, out, delta_gu);
         if (u + gridDim.y < u_count) __syncthreads();
     }
 }
@@ -1308,7 +1335,8 @@ template <int kH, int kI, int kExperts, int k_fmt, bool k_split, bool k_softcap,
 __global__ void __launch_bounds__((kH / 256) * 32, 3)
 moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                          const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
-                         const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out) {
+                         const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out,
+                         const float2* __restrict__ delta_gu = nullptr) {
     constexpr int k_k = kH;
     constexpr int k_cb = FastLayout<k_fmt>::code_bytes(k_k);
     constexpr int k_sb = FastLayout<k_fmt>::scale_bytes(k_k);
@@ -1365,7 +1393,7 @@ moe_up_compact_w9_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
         mma_fast_weights<k_fmt>(fa, xrow, c0, d);
         mma_fast_weights<k_fmt>(fb, xrow, c1, d);
         store_up_tile<k_warps, k_split, kI, k_softcap>(warp, lane, g, t, tile, m, mask, d, red,
-                                                       tile_out, out);
+                                                       tile_out, out, delta_gu);
         if (u + gridDim.y < u_count) __syncthreads();
     }
 }
@@ -1574,7 +1602,8 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
                                           const uint8_t* __restrict__ w,
                                           const uint8_t* __restrict__ ws,
                                           const float* __restrict__ wfactor,
-                                          uint16_t* __restrict__ out) {
+                                          uint16_t* __restrict__ out,
+                                          const float2* __restrict__ delta_gu = nullptr) {
     static_assert(kH == 2304 && kI == 1152);
     constexpr int k_cb = FastLayout<0>::code_bytes(kH);
     constexpr int k_sb = FastLayout<0>::scale_bytes(kH);
@@ -1629,8 +1658,13 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
         }
         if (p == 1) pdl_trigger();
         if (hl == 0) {
-            out[static_cast<std::size_t>(exp_slot) * kI + col0 + p] =
-                f32_to_bf16_bits(swiglu_act<k_softcap>(ag, au));
+            const std::size_t oi = static_cast<std::size_t>(exp_slot) * kI + col0 + p;
+            if (delta_gu != nullptr) {
+                const float2 dg = delta_gu[oi];
+                ag += dg.x;
+                au += dg.y;
+            }
+            out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(ag, au));
         }
         if (p == 0) __syncwarp();
     }

@@ -147,6 +147,7 @@ std::optional<std::string> canonical_to_gguf(std::string_view name);
 
 namespace seppia::models::inkling2 {
 
+std::string lora_expert_key(int layer, std::string_view proj);
 std::vector<lora::Linear> lora_linears(int emb_rows);
 lora::KeyPolicy lora_policy(std::string expected_arch = {});
 

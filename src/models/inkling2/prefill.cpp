@@ -608,6 +608,7 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
     }
     nn::MoE moe_layer{};
     moe_layer.experts = layer.experts;
+    moe_layer.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
     moe_layer.router_w = reinterpret_cast<const __nv_bfloat16*>(layer.router_bf16);
     moe_layer.router_bias = layer.router_bias;
     moe_layer.facts = &cfg_.facts;

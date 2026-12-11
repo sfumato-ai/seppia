@@ -505,6 +505,7 @@ void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, con
 
     nn::MoE moe_mod{};
     moe_mod.experts = layer.experts;
+    moe_mod.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
     moe_mod.facts = &cfg_.facts;
     moe_mod.paths = &p_cfg;
     moe::Workspace mws{};

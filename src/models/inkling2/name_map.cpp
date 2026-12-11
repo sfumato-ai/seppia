@@ -454,6 +454,15 @@ std::optional<lora::Alias> map_lora_alias(const void*, std::string_view raw_key)
     if (part == "mlp.gate" || part == "mlp.router" || part == "ffn_gate_inp") {
         return lora::Alias{canonical_name(TensorRole::router_weight, layer), 0, false};
     }
+    if (part == "mlp.experts.w1" || part == "mlp.experts.gate_proj" || part == "ffn_gate_exps") {
+        return lora::Alias{lora_expert_key(layer, "w1"), 0, false};
+    }
+    if (part == "mlp.experts.w3" || part == "mlp.experts.up_proj" || part == "ffn_up_exps") {
+        return lora::Alias{lora_expert_key(layer, "w3"), 0, false};
+    }
+    if (part == "mlp.experts.w2" || part == "mlp.experts.down_proj" || part == "ffn_down_exps") {
+        return lora::Alias{lora_expert_key(layer, "w2"), 0, false};
+    }
 
     if (is_loop_layer(layer)) {
         struct CtrlMap {
@@ -495,12 +504,16 @@ std::optional<lora::Alias> map_lora_alias(const void*, std::string_view raw_key)
 
 }  // namespace
 
+std::string lora_expert_key(int layer, std::string_view proj) {
+    return "layers." + std::to_string(layer) + ".mlp.experts." + std::string(proj);
+}
+
 std::vector<lora::Linear> lora_linears(int emb_rows) {
     using seppia::model::TensorRole;
     using seppia::model::canonical_name;
 
     std::vector<lora::Linear> out;
-    out.reserve(static_cast<std::size_t>(k_layers) * 9 + 2);
+    out.reserve(static_cast<std::size_t>(k_layers) * 12 + 2);
     const int eff_emb_rows = emb_rows > 0 ? emb_rows : k_vocab_padded;
     out.push_back({canonical_name(TensorRole::embed), eff_emb_rows, k_hidden,
                    eff_emb_rows > k_vocab_unpadded ? k_vocab_unpadded : 0});
@@ -512,6 +525,9 @@ std::vector<lora::Linear> lora_linears(int emb_rows) {
                        k_hidden});
         out.push_back({canonical_name(TensorRole::attn_wo, l), k_hidden, k_q_heads * k_head_dim});
         out.push_back({canonical_name(TensorRole::router_weight, l), k_experts, k_hidden});
+        out.push_back({lora_expert_key(l, "w1"), k_inter, k_hidden, 0, false, k_experts});
+        out.push_back({lora_expert_key(l, "w3"), k_inter, k_hidden, 0, false, k_experts});
+        out.push_back({lora_expert_key(l, "w2"), k_hidden, k_inter, 0, false, k_experts});
         if (is_loop_layer(l)) {
             constexpr std::array<TensorRole, 4> k_down = {
                 TensorRole::loop_attn_down,

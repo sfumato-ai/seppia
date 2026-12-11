@@ -2,6 +2,7 @@
 
 #include "core/heap.h"
 #include "core/memory.h"
+#include "kernels/moe/moe.h"
 #include "models/inkling2/arch.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
@@ -50,6 +51,7 @@ struct Layer {
     const uint16_t* mlp1_gate_gain = nullptr;
 
     weights::Expert experts{};
+    kernels::moe::ExpertLora experts_lora{};
 };
 
 struct Weights {

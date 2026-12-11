@@ -41,6 +41,7 @@ struct Linear {
     int cols = 0;
     int base_rows = 0;
     bool has_bias = false;
+    int experts = 0;
 };
 
 struct Alias {
@@ -174,6 +175,20 @@ static_assert(std::is_default_constructible_v<Factors>);
 static_assert(std::is_trivially_copyable_v<Factors>);
 static_assert(!std::is_polymorphic_v<Factors>);
 
+struct MoeFactors {
+    const uint16_t* a = nullptr;
+    const uint16_t* b = nullptr;
+    int a_experts = 0;
+    int b_experts = 0;
+    int rank = 0;
+    int out_rows = 0;
+    int row_offset = 0;
+    float scale = 0.0f;
+};
+static_assert(std::is_default_constructible_v<MoeFactors>);
+static_assert(std::is_trivially_copyable_v<MoeFactors>);
+static_assert(!std::is_polymorphic_v<MoeFactors>);
+
 struct HostFactors {
     std::vector<std::byte> storage;
     std::vector<Factors> items;
@@ -262,6 +277,12 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
 std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key,
                                        std::byte* host_dst, std::uintptr_t va_base);
 HostFactors read_host(const Stack& stack, Apply apply, std::string_view key);
+std::size_t moe_factor_bytes(const Stack& stack, Apply apply, std::string_view key);
+std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, Apply apply, std::string_view key,
+                                              std::byte* host_dst, std::uintptr_t va_base);
+std::vector<MoeFactors> read_moe_factors(const Stack& stack, Apply apply, std::string_view key,
+                                         void* memory, Stream stream,
+                                         cuda::Uploader* uploader = nullptr);
 void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias);
 
 Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept;

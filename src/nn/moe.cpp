@@ -70,13 +70,14 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        int q_rows, int q_cols, int tokens, const kernels::moe::RouteWork& work,
                        const MissContext* miss, std::uint16_t* out_bf16,
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
-                       Fp8Fn fp8_fn, Q8Fn q8_fn, Int8Fn int8_fn, Bf16Fn bf16_fn) {
-    const bool use_fp8 = kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape);
-    const bool use_q8 =
-        !use_fp8 && kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape);
-    const bool use_int8 =
-        !use_fp8 && !use_q8 && !policy.has_fp8 &&
-        kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape);
+                       Fp8Fn fp8_fn, Q8Fn q8_fn, Int8Fn int8_fn, Bf16Fn bf16_fn,
+                       bool force_bf16 = false) {
+    const bool use_fp8 =
+        !force_bf16 && kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape);
+    const bool use_q8 = !force_bf16 && !use_fp8 &&
+                        kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape);
+    const bool use_int8 = !force_bf16 && !use_fp8 && !use_q8 && !policy.has_fp8 &&
+                          kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape);
 
     auto tmp = c.scope();
     const bool reserve_stage = (miss != nullptr && miss->cache != nullptr);
@@ -165,17 +166,48 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
 
     const kernels::moe::LaunchPolicy pol =
         moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
+    const bool has_lora_up = (lora != nullptr && lora->has_up());
+    const bool has_lora_down = (lora != nullptr && lora->has_down());
 
     auto tmp = c.scope();
     auto act = c.alloc<__nv_bfloat16>(x.rows * shape.top_k, shape.inter);
+    Tensor<float2> delta_gu{};
+    Tensor<float> z_up{};
+    if (has_lora_up) {
+        delta_gu = c.alloc<float2>(x.rows * shape.top_k, shape.inter);
+        z_up = c.alloc<float>(x.rows * shape.top_k, lora->max_up_rank());
+    }
+    Tensor<float> z_down{};
+    Tensor<float> z_sum{};
+    if (has_lora_down) {
+        const int r_down = lora->max_down_rank();
+        z_down = c.alloc<float>(x.rows * shape.top_k, r_down);
+        z_sum = c.alloc<float>(x.rows, r_down);
+    }
     kernels::moe::Workspace mws = ws;
     const auto wb = kernels::moe::workspace_bytes(pol, x.rows, 0, shape);
     if (!detail::bind_scratch(c, mws, wb)) return;
 
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
     auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
-    kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, pol, c.stream, shape);
-    if (tree_mask != nullptr) {
+    if (has_lora_up) {
+        kernels::moe::lora_gate_up_decode(x_u16, x.rows, idx, *lora, delta_gu.data, z_up.data,
+                                          shape, c.stream);
+    }
+    kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, pol, c.stream, shape,
+                     has_lora_up ? delta_gu.data : nullptr);
+    if (has_lora_down) {
+        if (tree_mask != nullptr) {
+            kernels::moe::down_tree(act_u16, x.rows, idx, wts, experts, nullptr, nullptr, out_f32,
+                                    nullptr, tree_mask, mws, pol, c.stream, shape);
+        } else {
+            kernels::moe::down(act_u16, x.rows, idx, wts, experts, nullptr, nullptr, out_f32,
+                               nullptr, mws, pol, c.stream, shape);
+        }
+        kernels::moe::lora_down_decode(act_u16, x.rows, idx, wts, *lora, conv_w, conv_state,
+                                       out_f32, conv_hist_f32, tree_mask, z_down.data, z_sum.data,
+                                       shape, c.stream);
+    } else if (tree_mask != nullptr) {
         kernels::moe::down_tree(act_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
                                 conv_hist_f32, tree_mask, mws, pol, c.stream, shape);
     } else {
@@ -239,7 +271,10 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_buf.data);
 
     const bool use_cache = (cache != nullptr && cache->active());
-    const bool use_exl3_v2 = !use_cache && kernels::moe::exl3_prefill_v2_supported(experts, shape);
+    const bool has_lora_up = (lora != nullptr && lora->has_up());
+    const bool has_lora_down = (lora != nullptr && lora->has_down());
+    const bool use_exl3_v2 =
+        !use_cache && !has_lora_up && kernels::moe::exl3_prefill_v2_supported(experts, shape);
     if (use_exl3_v2) {
         auto xh_buf = c.alloc<std::uint16_t>(tokens, shape.hidden);
         if (!c.is_measuring()) {
@@ -288,10 +323,29 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
         }
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
         const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
-        run_prefill_stage(c, experts, experts.w13_format, experts.gate_up, true, x_u16, tokens,
-                          shape.hidden, tokens, hit_work, miss_ptr, act_u16, pol, shape,
-                          kernels::moe::wgemm_gate_up_fp8, kernels::moe::wgemm_gate_up_q8,
-                          kernels::moe::wgemm_gate_up_int8, kernels::moe::wgemm_gate_up);
+        {
+            auto up_lora_scope = c.scope();
+            Tensor<float2> delta_gu{};
+            if (has_lora_up) {
+                delta_gu = c.alloc<float2>(tokens * shape.top_k, shape.inter);
+                auto z_up = c.alloc<float>(tokens * shape.top_k, lora->max_up_rank());
+                if (!c.is_measuring()) {
+                    kernels::moe::lora_gate_up_prefill(x_u16, tokens, idx.data, work, *lora,
+                                                       delta_gu.data, z_up.data, shape, c.stream);
+                }
+            }
+            const float2* dgu = has_lora_up ? delta_gu.data : nullptr;
+            run_prefill_stage(
+                c, experts, experts.w13_format, experts.gate_up, true, x_u16, tokens, shape.hidden,
+                tokens, hit_work, miss_ptr, act_u16, pol, shape, kernels::moe::wgemm_gate_up_fp8,
+                kernels::moe::wgemm_gate_up_q8, kernels::moe::wgemm_gate_up_int8,
+                [dgu](const weights::Expert& ex, const std::uint16_t* in_p, int toks,
+                      const kernels::moe::RouteWork& rw, std::uint16_t* out_p,
+                      const kernels::moe::LaunchPolicy& lp, cudaStream_t st) {
+                    kernels::moe::wgemm_gate_up(ex, in_p, toks, rw, out_p, lp, st, dgu);
+                },
+                has_lora_up);
+        }
         run_prefill_stage(c, experts, experts.w2_format, weights::GateUpLayout::interleaved, false,
                           act_u16, tokens * shape.top_k, shape.inter, tokens, hit_work, miss_ptr,
                           down_u16, pol, shape, kernels::moe::wgemm_down_fp8,
@@ -299,9 +353,21 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
                           kernels::moe::wgemm_down);
     }
 
+    auto* out_u16 = reinterpret_cast<std::uint16_t*>(out.data);
     if (!c.is_measuring()) {
-        kernels::moe::combine(down_u16, wts.data, tokens,
-                              reinterpret_cast<std::uint16_t*>(out.data), c.stream, shape);
+        kernels::moe::combine(down_u16, wts.data, tokens, out_u16, c.stream, shape);
+    }
+    if (has_lora_down) {
+        auto down_lora_scope = c.scope();
+        const int r_down = lora->max_down_rank();
+        auto slot_to_pos = c.alloc<std::int32_t>(tokens * shape.top_k, 1);
+        auto z_down = c.alloc<float>(tokens * shape.top_k, r_down);
+        auto z_sum = c.alloc<float>(tokens, r_down);
+        if (!c.is_measuring()) {
+            kernels::moe::lora_down_prefill(act_u16, tokens, idx.data, wts.data, work, *lora,
+                                            out_u16, slot_to_pos.data, z_down.data, z_sum.data,
+                                            shape, c.stream);
+        }
     }
 }
 

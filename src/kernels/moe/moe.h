@@ -92,6 +92,44 @@ struct RouteWork {
     Shape shape{};
 };
 
+struct LoraProj {
+    const uint16_t* a = nullptr;
+    const uint16_t* b = nullptr;
+    int a_experts = 0;
+    int b_experts = 0;
+    int rank = 0;
+    float scale = 0.0f;
+};
+
+struct ExpertLora {
+    static constexpr int k_max_adapters = 4;
+    LoraProj w1[k_max_adapters]{};
+    LoraProj w3[k_max_adapters]{};
+    LoraProj w2[k_max_adapters]{};
+    int n_w1 = 0;
+    int n_w3 = 0;
+    int n_w2 = 0;
+
+    constexpr bool has_up() const noexcept { return n_w1 > 0 || n_w3 > 0; }
+    constexpr bool has_down() const noexcept { return n_w2 > 0; }
+    constexpr bool empty() const noexcept { return !has_up() && !has_down(); }
+
+    constexpr int max_up_rank() const noexcept {
+        int r = 0;
+        for (int i = 0; i < n_w1; ++i) r = w1[i].rank > r ? w1[i].rank : r;
+        for (int i = 0; i < n_w3; ++i) r = w3[i].rank > r ? w3[i].rank : r;
+        return r;
+    }
+
+    constexpr int max_down_rank() const noexcept {
+        int r = 0;
+        for (int i = 0; i < n_w2; ++i) r = w2[i].rank > r ? w2[i].rank : r;
+        return r;
+    }
+};
+static_assert(std::is_trivially_copyable_v<LoraProj>);
+static_assert(std::is_trivially_copyable_v<ExpertLora>);
+
 constexpr int down_tiles(int hidden = 2304) noexcept {
     return hidden > 0 ? math::ceil_div(hidden, k_tile_rows_decode) : 0;
 }
@@ -191,7 +229,7 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
-        const Shape& shape = {});
+        const Shape& shape = {}, const float2* delta_gu = nullptr);
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
@@ -213,7 +251,8 @@ void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* i
 void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens, const RouteWork& work,
-                   uint16_t* act_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+                   uint16_t* act_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+                   const float2* delta_gu = nullptr);
 
 void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens, const RouteWork& work,
                 uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
@@ -262,6 +301,23 @@ void wgemm_down_q8(const Expert& expert, const int8_t* act_i8, const float* act_
 
 void combine(const uint16_t* down_bf16, const float* wts, int tokens, uint16_t* out_bf16,
              cudaStream_t stream, const Shape& shape = {});
+
+void lora_gate_up_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const ExpertLora& lora,
+                         float2* delta_gu, float* z_buf, const Shape& shape, cudaStream_t stream);
+
+void lora_gate_up_prefill(const uint16_t* x_bf16, int tokens, const int32_t* idx,
+                          const RouteWork& work, const ExpertLora& lora, float2* delta_gu,
+                          float* z_buf, const Shape& shape, cudaStream_t stream);
+
+void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+                      const ExpertLora& lora, const float* conv_w, float* conv_state,
+                      float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+                      float* z_buf, float* z_sum, const Shape& shape, cudaStream_t stream);
+
+void lora_down_prefill(const uint16_t* act_bf16, int tokens, const int32_t* idx, const float* wts,
+                       const RouteWork& work, const ExpertLora& lora, uint16_t* out_bf16,
+                       int32_t* slot_to_pos, float* z_buf, float* z_sum, const Shape& shape,
+                       cudaStream_t stream);
 
 bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept;
 

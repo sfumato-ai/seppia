@@ -763,6 +763,34 @@ class Loader {
         return ex;
     }
 
+    kernels::moe::ExpertLora load_experts_lora(int layer) {
+        kernels::moe::ExpertLora out{};
+        if (lora_ == nullptr) return out;
+        auto load_proj = [&](std::string_view proj, kernels::moe::LoraProj* dst, int& dst_n,
+                             int expected_rows) {
+            const std::string key = lora_expert_key(layer, proj);
+            if (!has_lora(key)) return;
+            const std::size_t bytes = lora::moe_factor_bytes(*lora_, lora::Apply::fold, key);
+            if (bytes == 0) return;
+            void* mem = heap_.alloc(bytes, 256);
+            const std::vector<lora::MoeFactors> items =
+                lora::read_moe_factors(*lora_, lora::Apply::fold, key, mem, stream_, &uploader_);
+            SEPPIA_CHECK(items.size() <= static_cast<std::size_t>(kernels::moe::ExpertLora::k_max_adapters),
+                         "inkling2 load: too many stacked MoE LoRA adapters on " + key);
+            for (const lora::MoeFactors& mf : items) {
+                SEPPIA_CHECK(mf.row_offset == 0 && mf.out_rows == expected_rows,
+                             "inkling2 load: sliced MoE LoRA rows unsupported on " + key);
+                dst[dst_n++] = kernels::moe::LoraProj{mf.a, mf.b, mf.a_experts, mf.b_experts,
+                                                      mf.rank, mf.scale};
+            }
+            record_lora_applied(key, bytes);
+        };
+        load_proj("w1", out.w1, out.n_w1, k_inter);
+        load_proj("w3", out.w3, out.n_w3, k_inter);
+        load_proj("w2", out.w2, out.n_w2, k_hidden);
+        return out;
+    }
+
   private:
     const checkpoint::Bundle& bundle_;
     const safetensors::Bundle* gptq_ = nullptr;
@@ -942,6 +970,7 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
     }
 
     layer.experts = ld.load_experts(l);
+    layer.experts_lora = ld.load_experts_lora(l);
     ld.flush();
     return layer;
 }

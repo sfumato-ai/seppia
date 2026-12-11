@@ -140,8 +140,9 @@ __device__ __forceinline__ void load_w_stage_8bit(unsigned char* w_smem, uint32_
 }
 
 template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
-          int k_tm, bool k_softcap>
-__device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g) {
+          int k_tm, bool k_softcap, bool k_has_delta = false>
+__device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
+                                                   const float2* __restrict__ delta_gu = nullptr) {
     const int k_cols = k_k > 0 ? k_k : g.k;
     const int n_ks = k_cols / k_bk;
     const int ne = k_mode == WgemmMode::up ? 2 * (kI > 0 ? kI : g.inter) : (kH > 0 ? kH : g.hidden);
@@ -265,11 +266,22 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g) {
                 const int inter_ep = kI > 0 ? kI : g.inter;
                 const int pair_base = n_tile * 64 + warp * 8 + c * 2;
                 if (kH == 0 && pair_base >= inter_ep) continue;
-                const float g0 = acc[mt][0][2 * half];
-                const float u0 = acc[mt][1][2 * half];
-                const float g1 = acc[mt][0][2 * half + 1];
-                const float u1 = acc[mt][1][2 * half + 1];
-                uint16_t* dst = g.out + static_cast<std::size_t>(pb + row) * inter_ep + pair_base;
+                float g0 = acc[mt][0][2 * half];
+                float u0 = acc[mt][1][2 * half];
+                float g1 = acc[mt][0][2 * half + 1];
+                float u1 = acc[mt][1][2 * half + 1];
+                const std::size_t base_idx = static_cast<std::size_t>(pb + row) * inter_ep + pair_base;
+                if constexpr (k_has_delta) {
+                    const float2 d0 = delta_gu[base_idx];
+                    g0 += d0.x;
+                    u0 += d0.y;
+                    if (kH > 0 || pair_base + 1 < inter_ep) {
+                        const float2 d1 = delta_gu[base_idx + 1];
+                        g1 += d1.x;
+                        u1 += d1.y;
+                    }
+                }
+                uint16_t* dst = g.out + base_idx;
                 dst[0] = f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0));
                 if (kH > 0 || pair_base + 1 < inter_ep) {
                     dst[1] = f32_to_bf16_bits(swiglu_act<k_softcap>(g1, u1));
@@ -279,12 +291,18 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g) {
                 for (int nt = 0; nt < 2; ++nt) {
                     const int cl = warp * 16 + nt * 8 + c * 2;
                     if (kH == 0 && n0 + cl >= ne) continue;
-                    const float c0 = acc[mt][nt][2 * half];
-                    const float c1 = acc[mt][nt][2 * half + 1];
+                    float c0 = acc[mt][nt][2 * half];
+                    float c1 = acc[mt][nt][2 * half + 1];
                     if constexpr (k_mode == WgemmMode::up) {
                         const int inter_ep = kI > 0 ? kI : g.inter;
-                        g.out[static_cast<std::size_t>(pb + row) * inter_ep + (n0 + cl) / 2] =
-                            f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1));
+                        const std::size_t oi =
+                            static_cast<std::size_t>(pb + row) * inter_ep + (n0 + cl) / 2;
+                        if constexpr (k_has_delta) {
+                            const float2 dg = delta_gu[oi];
+                            c0 += dg.x;
+                            c1 += dg.y;
+                        }
+                        g.out[oi] = f32_to_bf16_bits(swiglu_act<k_softcap>(c0, c1));
                     } else {
                         const int hidden_ep = kH > 0 ? kH : g.hidden;
                         const int dst = g.w.pair_dst[pb + row];
@@ -305,7 +323,13 @@ __global__ void __launch_bounds__(k_nt) wgemm_generic_kernel(const WgemmArgs g) 
 
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, 1) wgemm_generic_runtime_kernel(const WgemmArgs g) {
-    wgemm_generic_body<0, 0, k_fmt, k_mode, k_split, 0, k_tm, k_softcap>(g);
+    wgemm_generic_body<0, 0, k_fmt, k_mode, k_split, 0, k_tm, k_softcap, false>(g);
+}
+
+template <ExpertFormat k_fmt, bool k_split, int k_tm, bool k_softcap>
+__global__ void __launch_bounds__(k_nt, 1)
+wgemm_generic_lora_kernel(const WgemmArgs g, const float2* __restrict__ delta_gu) {
+    wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, k_split, 0, k_tm, k_softcap, true>(g, delta_gu);
 }
 
 template <bool k_is_fp8, int k_cols, int k_lanes>
@@ -1656,7 +1680,7 @@ template <int kH, int kI, WgemmMode k_mode, bool k_softcap>
 void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                     ExpertFormat fmt, GateUpLayout layout,
                     const uint16_t* a_bf16, int tokens, const RouteWork& work, uint16_t* out_bf16,
-                    cudaStream_t stream, const char* tag) {
+                    cudaStream_t stream, const char* tag, const float2* delta_gu = nullptr) {
     constexpr bool k_is_up = k_mode == WgemmMode::up;
     constexpr int k_k = k_is_up ? kH : kI;
     const int k_val = k_k > 0 ? k_k : (k_is_up ? work.shape.hidden : work.shape.inter);
@@ -1692,6 +1716,16 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
             dispatch_bool(split, [&](auto split_c) {
                 dispatch_bool(tr == 32, [&](auto tr32_c) {
                     constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                    if constexpr (k_mode == WgemmMode::up) {
+                        if (delta_gu != nullptr) {
+                            wgemm_generic_lora_kernel<std::decay_t<decltype(fmt_tag)>::value,
+                                                      std::decay_t<decltype(split_c)>::value, k_tm,
+                                                      k_softcap>
+                                <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g, delta_gu);
+                            CUDA_CHECK(cudaGetLastError());
+                            return;
+                        }
+                    }
                     if constexpr (kH > 0) {
                         wgemm_generic_kernel<kH, kI, std::decay_t<decltype(fmt_tag)>::value, k_mode,
                                              std::decay_t<decltype(split_c)>::value, k_k, k_tm,
@@ -1932,12 +1966,13 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 }  // namespace
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
-                   const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&, cudaStream_t stream) {
+                   const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&,
+                   cudaStream_t stream, const float2* delta_gu) {
     dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
-            x_bf16, tokens, work, act_bf16, stream, "moe::wgemm_gate_up: invalid args");
+            x_bf16, tokens, work, act_bf16, stream, "moe::wgemm_gate_up: invalid args", delta_gu);
     });
 }
 
