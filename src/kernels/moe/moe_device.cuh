@@ -1547,34 +1547,31 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
     constexpr int k_sb = FastLayout<0>::scale_bytes(kH);
     constexpr int k_chunks = kH / 32;
     constexpr int k_sc_u4 = (2 * k_sb) / 16;
-    constexpr int k_total_tasks = k_topk * kI;
 
     __shared__ uint4 sc_sh[k_topk][k_sc_u4];
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int hw = tid >> 4;
+    const int exp_slot = tid >> 4;
     const int hl = tid & 15;
     const int grid_x = static_cast<int>(gridDim.x);
-    const int stride = grid_x * k_topk;
     const uint64_t wpol = l2::policy<E>();
     const uint32_t hmask = (tid & 16) ? 0xFFFF0000u : 0x0000FFFFu;
-    const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[hw]);
+    const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[exp_slot]);
 
     pdl_wait();
+    const int e = pdl_load_dep_i32(idx + exp_slot);
+    const float factor = load_ro_f32(wfactor + e);
+    const std::size_t exp_row_base = static_cast<std::size_t>(e) * (2 * kI);
+    const std::size_t out_exp_base = static_cast<std::size_t>(exp_slot) * kI;
 
 #pragma unroll 1
-    for (int task = hw * grid_x + static_cast<int>(blockIdx.x); task < k_total_tasks;
-         task += stride) {
-        const int exp_slot = task / kI;
-        const int col = task - exp_slot * kI;
-        const int e = pdl_load_dep_i32(idx + exp_slot);
-        const std::size_t row =
-            static_cast<std::size_t>(e) * (2 * kI) + static_cast<std::size_t>(2 * col);
+    for (int col = static_cast<int>(blockIdx.x); col < kI; col += grid_x) {
+        const std::size_t row = exp_row_base + static_cast<std::size_t>(2 * col);
         const uint8_t* wbase = w + row * k_cb;
         {
             const uint8_t* sbase = ws + row * k_sb;
-            sc_sh[hw][hl] = l2::ld_stream_256b<E>(sbase + 16 * hl, wpol);
-            if (hl < 2) sc_sh[hw][16 + hl] = l2::ld_stream<E>(sbase + 16 * (16 + hl), wpol);
+            sc_sh[exp_slot][hl] = l2::ld_stream_256b<E>(sbase + 16 * hl, wpol);
+            if (hl < 2) sc_sh[exp_slot][16 + hl] = l2::ld_stream<E>(sbase + 16 * (16 + hl), wpol);
         }
 
         float ag = 0.0f;
@@ -1625,11 +1622,10 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
         ag = half_warp_reduce_sum(ag);
         au = half_warp_reduce_sum(au);
         if (hl == 0) {
-            const float factor = load_ro_f32(wfactor + e);
-            store_swiglu_slot<k_softcap>(static_cast<std::size_t>(exp_slot) * kI + col,
-                                         ag * factor, au * factor, delta_gu, out);
+            store_swiglu_slot<k_softcap>(out_exp_base + col, ag * factor, au * factor, delta_gu,
+                                         out);
         }
-        if (task + stride < k_total_tasks) __syncwarp(hmask);
+        if (col + grid_x < kI) __syncwarp(hmask);
     }
     pdl_trigger();
 }
@@ -1646,29 +1642,25 @@ moe_up_m1_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
     constexpr int k_cb = FastLayout<1>::code_bytes(kH);
     constexpr int k_sb = FastLayout<1>::scale_bytes(kH);
     constexpr int k_u4_row = k_cb / 16;
-    constexpr int k_total_tasks = k_topk * kI;
 
     __shared__ uint8_t sc_sh[k_topk][2 * k_sb];
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int hw = tid >> 4;
+    const int exp_slot = tid >> 4;
     const int hl = tid & 15;
     const int grid_x = static_cast<int>(gridDim.x);
-    const int stride = grid_x * k_topk;
     const uint64_t wpol = l2::policy<E>();
     const uint32_t hmask = lane_group_mask<16>();
-    auto* sc_u32 = reinterpret_cast<uint32_t*>(sc_sh[hw]);
+    auto* sc_u32 = reinterpret_cast<uint32_t*>(sc_sh[exp_slot]);
 
     pdl_wait();
+    const int e = pdl_load_dep_i32(idx + exp_slot);
+    const std::size_t exp_row_base = static_cast<std::size_t>(e) * (2 * kI);
+    const std::size_t out_exp_base = static_cast<std::size_t>(exp_slot) * kI;
 
 #pragma unroll 1
-    for (int task = hw * grid_x + static_cast<int>(blockIdx.x); task < k_total_tasks;
-         task += stride) {
-        const int exp_slot = task / kI;
-        const int col = task - exp_slot * kI;
-        const int e = pdl_load_dep_i32(idx + exp_slot);
-        const std::size_t row =
-            static_cast<std::size_t>(e) * (2 * kI) + static_cast<std::size_t>(2 * col);
+    for (int col = static_cast<int>(blockIdx.x); col < kI; col += grid_x) {
+        const std::size_t row = exp_row_base + static_cast<std::size_t>(2 * col);
         const uint8_t* wbase = w + row * k_cb;
         load_stream_u32_16<(2 * k_sb) / 4, E>(sc_u32, ws + row * k_sb, hl, wpol);
 
@@ -1693,7 +1685,7 @@ moe_up_m1_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
                 const int iu = 16 * s + hl;
                 const bool is_up = (s >= 9);
                 const int u_in_row = is_up ? (iu - k_u4_row) : iu;
-                const float d = dot_mxfp8_u4_bf16(q, sc_sh[hw][iu >> 1], x + 16 * u_in_row);
+                const float d = dot_mxfp8_u4_bf16(q, sc_sh[exp_slot][iu >> 1], x + 16 * u_in_row);
                 if (!is_up) ag += d;
                 else au += d;
             }
@@ -1701,16 +1693,15 @@ moe_up_m1_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
         ag = half_warp_reduce_sum(ag);
         au = half_warp_reduce_sum(au);
         if (hl == 0) {
-            store_swiglu_slot<k_softcap>(static_cast<std::size_t>(exp_slot) * kI + col, ag, au,
-                                         delta_gu, out);
+            store_swiglu_slot<k_softcap>(out_exp_base + col, ag, au, delta_gu, out);
         }
-        if (task + stride < k_total_tasks) __syncwarp(hmask);
+        if (col + grid_x < kI) __syncwarp(hmask);
     }
     pdl_trigger();
 }
 
 template <int kH, int kI, int kExperts, bool k_softcap, l2::Evict E>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128, 6)
 moe_up_multi_stream_mxfp8_interleaved_kernel(const uint16_t* __restrict__ x,
                                              const int32_t* __restrict__ idx,
                                              const uint8_t* __restrict__ w,
@@ -4329,8 +4320,35 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
 }
 
 inline bool resolve_evict_first(const LaunchPolicy& policy) noexcept {
-    return (SEPPIA_L2_HINTS != 0) ? policy.l2_evict_first : (policy.cc >= 80);
+    return policy.l2_evict_first;
 }
+
+constexpr int pick_balanced_grid(int total, int sms) noexcept {
+    if (sms <= 0) return total;
+    const int max_resident = sms * 8;
+    const int min_grid = (total < sms * 2) ? total : (sms * 2);
+    int best_d = (total < max_resident) ? total : max_resident;
+    int best_cost = 0x7FFFFFFF;
+    for (int k = 1; k * k <= total; ++k) {
+        if ((total % k) != 0) continue;
+        const int divs[2] = {k, total / k};
+        for (int d : divs) {
+            if (d < min_grid || d > max_resident) continue;
+            const int ctas_per_sm = (d + sms - 1) / sms;
+            const int cost = ctas_per_sm * (total / d);
+            if (cost < best_cost || (cost == best_cost && d < best_d)) {
+                best_cost = cost;
+                best_d = d;
+            }
+        }
+    }
+    return best_d;
+}
+
+static_assert(pick_balanced_grid(1152, 82) == 384);
+static_assert(pick_balanced_grid(1152, 128) == 384);
+static_assert(pick_balanced_grid(1152, 170) == 1152);
+static_assert(pick_balanced_grid(1152, 188) == 1152);
 
 template <int kH, int kI, int kExperts, int k_fmt, bool k_softcap>
 inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, const Expert& expert,
@@ -4350,7 +4368,7 @@ inline void launch_up_fast_impl(const uint16_t* x, int m, const int32_t* idx, co
         dispatch_evict(evict_first, [&](auto evict_c) {
             if constexpr (kH == 2304 && kI == 1152 && kExperts == 128) {
                 if (m == 1 && !std::decay_t<decltype(split_c)>::value) {
-                    const int grid_x = std::min(kI, sms * 8);
+                    const int grid_x = pick_balanced_grid(kI, sms);
                     if constexpr (k_fmt == 0) {
                         CUDA_CHECK(pdl_launch(
                             moe_up_m1_stream_nvfp4_interleaved_kernel<
@@ -4428,7 +4446,7 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                         conv_w, conv_state, out, conv_hist));
                 });
             } else if constexpr (kI == 1152) {
-                const int grid_x = std::min(kH / 2, sms * 8);
+                const int grid_x = pick_balanced_grid(kH / 2, sms);
                 CUDA_CHECK(pdl_launch(
                     moe_down_m1_stream2_mxfp8_kernel<std::decay_t<decltype(evict_c)>::value>,
                     dim3(grid_x), dim3(128), 0, stream, enable_pdl, act, idx, wts, w, sc, conv_w,
@@ -4444,7 +4462,7 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
 
         if constexpr (kH == 2304 && kI == 1152 && kExperts == 128 && k_fmt == 1) {
             if (m <= 2) {
-                const int grid_x = std::min(kH / 2, sms * 8);
+                const int grid_x = pick_balanced_grid(kH / 2, sms);
                 CUDA_CHECK(pdl_launch(
                     moe_down_multi_stream_mxfp8_kernel<2304, 1152, 128,
                                                        std::decay_t<decltype(evict_c)>::value,

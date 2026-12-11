@@ -141,6 +141,13 @@ void run_synthetic_suite(const GpuContext& ctx) {
         idx_buf.get(), idx_buf.bytes(), rows, k_hidden, 128, head::pruned::MmaMode::s8);
     const head::pruned::Index idx_s8_wide = head::pruned::bind_index(
         idx_buf.get(), idx_buf.bytes(), rows, k_hidden, 188, head::pruned::MmaMode::s8);
+    SEPPIA_TEST_EQ(head::pruned::default_pass1_ctas(82, head::pruned::MmaMode::b1_xor), 164);
+    SEPPIA_TEST_EQ(head::pruned::default_pass1_ctas(128, head::pruned::MmaMode::b1_xor), 128);
+    SEPPIA_TEST_EQ(head::pruned::default_pass1_ctas(128, head::pruned::MmaMode::s8), 256);
+    SEPPIA_TEST_EQ(head::pruned::default_pass1_ctas(170, head::pruned::MmaMode::s8), 340);
+    SEPPIA_TEST_EQ(head::pruned::default_pass1_ctas(188, head::pruned::MmaMode::s8), 376);
+    SEPPIA_TEST_EQ(idx_s8.pass1_ctas, 256);
+    SEPPIA_TEST_EQ(idx_s8_wide.pass1_ctas, 376);
 
     for (weights::DenseFormat fmt :
          {weights::DenseFormat::int8, weights::DenseFormat::fp8, weights::DenseFormat::bf16}) {

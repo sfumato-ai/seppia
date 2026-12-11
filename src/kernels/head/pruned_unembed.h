@@ -26,9 +26,10 @@ enum class MmaMode : uint8_t {
     s8 = 2,
 };
 
-constexpr int default_pass1_ctas(int sms) noexcept {
+constexpr int default_pass1_ctas(int sms, MmaMode mma_mode = MmaMode::auto_select) noexcept {
     if (sms <= 0) return 164;
-    const int n = sms * 2;
+    const int n =
+        (mma_mode == MmaMode::b1_xor && sms * 2 > 164) ? sms : (sms * 2);
     return n < k_max_ctas ? n : k_max_ctas;
 }
 
@@ -170,7 +171,9 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hi
     idx.mu_acc = reinterpret_cast<double*>(p);
     idx.rows = rows;
     idx.cols = cols;
-    idx.pass1_ctas = sms > 0 ? default_pass1_ctas(sms) : 0;
+    idx.pass1_ctas = (sms > 0 && mma_mode != MmaMode::auto_select)
+                         ? default_pass1_ctas(sms, mma_mode)
+                         : 0;
     idx.mma_mode = mma_mode;
     return idx;
 }

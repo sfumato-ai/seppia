@@ -81,8 +81,10 @@ Facts read(int device_index) {
 
     f.cuda_toolkit_version = kernels::l2::cuda_toolkit_version();
     f.has_l2_hints_compiled = kernels::l2::hints_enabled();
-    f.has_l2_evict_first = (f.has_l2_hints_compiled && cc >= 80 &&
-                            f.cuda_runtime_version >= 13040 && f.cuda_driver_version >= 12040);
+    f.has_l2_evict_first =
+        (cc >= 80) &&
+        (!f.has_l2_hints_compiled ||
+         (f.cuda_runtime_version >= 13040 && f.cuda_driver_version >= 12040));
 
     int cluster_attr = 0;
 #if CUDART_VERSION >= 11080

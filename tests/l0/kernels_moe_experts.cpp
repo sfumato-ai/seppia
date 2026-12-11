@@ -303,14 +303,16 @@ bool test_dequant(const GpuContext& ctx, const ExpertMatrix& w) {
 
 bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                          const ExpertMatrix& w2, weights::GateUpLayout layout, int m,
-                         gpu::MoeDownPath down_path) {
+                         gpu::MoeDownPath down_path, int sms_override = 0) {
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
     const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_h, 1.0);
     const std::vector<int32_t> idx = make_routing(rng, m);
     DeviceArray<uint16_t> dx(to_bf16(x)), dact(static_cast<std::size_t>(m) * k_topk * k_i);
     DeviceArray<int32_t> didx(idx);
 
-    moe::up(dx.get(), m, didx.get(), ex, dact.get(), nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get());
+    gpu::Facts facts = ctx.facts;
+    if (sms_override > 0) facts.sms = sms_override;
+    moe::up(dx.get(), m, didx.get(), ex, dact.get(), nn::moe_policy(facts, ctx.paths), ctx.stream.get());
     ctx.sync();
 
     const bool split = (layout == weights::GateUpLayout::split);
@@ -384,13 +386,13 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     gpu::Paths p = ctx.paths;
     p.moe_down_nvfp4 = down_path;
     p.moe_down_mxfp8 = down_path;
-    const moe::WorkspaceBytes wb = moe::workspace_bytes(nn::moe_policy(ctx.facts, p), 8, 256);
+    const moe::WorkspaceBytes wb = moe::workspace_bytes(nn::moe_policy(facts, p), 8, 256);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
     DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
     moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
 
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, dcw.get(), dst.get(), dout.get(),
-              dhist.get(), ws, nn::moe_policy(ctx.facts, p), ctx.stream.get());
+              dhist.get(), ws, nn::moe_policy(facts, p), ctx.stream.get());
     ctx.sync();
 
     const auto got_hist = dhist.download();
@@ -1854,6 +1856,17 @@ int main() {
         }
         {
             Rng rng_spec(20261211);
+            for (int sms : {82, 128, 188}) {
+                ok &= test_decode_up_down(ctx, rng_spec, w13_nv, w2_nv,
+                                          weights::GateUpLayout::interleaved, 1,
+                                          gpu::MoeDownPath::split_k, sms);
+                ok &= test_decode_up_down(ctx, rng_spec, w13_mx, w2_mx,
+                                          weights::GateUpLayout::interleaved, 1,
+                                          gpu::MoeDownPath::fused_persistent, sms);
+                ok &= test_decode_up_down(ctx, rng_spec, w13_mx, w2_mx,
+                                          weights::GateUpLayout::interleaved, 2,
+                                          gpu::MoeDownPath::fused_persistent, sms);
+            }
             for (int m : {2, 6}) {
                 ok &= test_decode_up_down(ctx, rng_spec, w13_nv, w2_nv,
                                           weights::GateUpLayout::interleaved, m,

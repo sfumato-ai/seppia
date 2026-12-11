@@ -150,21 +150,7 @@ __device__ __forceinline__ void mma_s8_plane_accum(int32_t (&acc)[4], const uint
 }
 
 __device__ __forceinline__ uint2 ld_u2_stream(const uint2* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint2 r;
-    if constexpr (l2::k_hinted<l2::Evict::first>) {
-        // Streaming L1-bypass + L2 evict_first keeps est_buf and metadata hot in L2 across stages.
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-                     : "=r"(r.x), "=r"(r.y) : "l"(ptr), "l"(pol));
-    } else {
-        asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
-                     : "=r"(r.x), "=r"(r.y) : "l"(ptr));
-    }
-    return r;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
+    return l2::ld_stream_u2<l2::Evict::first>(ptr, pol);
 }
 
 __device__ __forceinline__ uint32_t pack_f16x2_ru(float a, float b) {
@@ -2466,9 +2452,9 @@ DeviceCaps current_device_caps() {
     return caps;
 }
 
-int resolve_pass1_ctas(const Index& idx) {
+int resolve_pass1_ctas(const Index& idx, bool use_s8) {
     if (idx.pass1_ctas > 0) return std::min(idx.pass1_ctas, k_max_ctas);
-    return default_pass1_ctas(current_device_caps().sms);
+    return default_pass1_ctas(current_device_caps().sms, use_s8 ? MmaMode::s8 : MmaMode::b1_xor);
 }
 
 bool resolve_use_s8(const Index& idx) {
@@ -2547,9 +2533,9 @@ void launch_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, float softca
                      int32_t* ids_out, float* vals_out, const ScratchView& sv, Stream stream,
                      Stats* stats_dev) {
     const int rows = idx.rows;
-    const int pass1_ctas = resolve_pass1_ctas(idx);
-    const int n_cands = pass1_ctas * std::min(8, k_max_ctas / std::max(1, pass1_ctas));
     const bool use_s8 = resolve_use_s8(idx);
+    const int pass1_ctas = resolve_pass1_ctas(idx, use_s8);
+    const int n_cands = pass1_ctas * std::min(8, k_max_ctas / std::max(1, pass1_ctas));
     const auto* w_data = static_cast<const uint8_t*>(w.data);
     const auto* w_scales = static_cast<const float*>(w.scales);
     const unsigned filter_grid =
