@@ -88,9 +88,7 @@ inline void dispatch_seal_format(kv::Format fmt, Fn&& fn) {
 
 template <int LutMode>
 __device__ __forceinline__ constexpr int seal_lut_bytes() {
-    if constexpr (LutMode == 1) return 512 * 32 * 2 * 2;
-    if constexpr (LutMode == 2) return 512 * 8 * 2 * 2;
-    return 1024 * 2;
+    return LutMode == 1 ? (512 * 32 * 2 * 2) : (1024 * 2);
 }
 
 template <int LutMode>
@@ -99,14 +97,6 @@ __device__ __forceinline__ void fill_seal_lut(uint16_t* lut, int tid, int nt) {
         auto* const lut32 = reinterpret_cast<uint32_t*>(lut);
         for (int i = tid; i < 512 * 32; i += nt) {
             const uint32_t p = static_cast<uint32_t>(i >> 5);
-            const uint32_t pair = static_cast<uint32_t>(cptc10_f16(2u * p)) |
-                                  (static_cast<uint32_t>(cptc10_f16(2u * p + 1u)) << 16);
-            lut32[i] = pair;
-        }
-    } else if constexpr (LutMode == 2) {
-        auto* const lut32 = reinterpret_cast<uint32_t*>(lut);
-        for (int i = tid; i < 512 * 8; i += nt) {
-            const uint32_t p = static_cast<uint32_t>(i >> 3);
             const uint32_t pair = static_cast<uint32_t>(cptc10_f16(2u * p)) |
                                   (static_cast<uint32_t>(cptc10_f16(2u * p + 1u)) << 16);
             lut32[i] = pair;
@@ -123,9 +113,6 @@ __device__ __forceinline__ uint16_t read_seal_lut(const uint16_t* lut, uint32_t 
     if constexpr (LutMode == 1) {
         // Bank (addr/4)%32 == lane with pairs packed per 4B bank word -> 0% bank conflicts.
         return lut[((w >> 1) << 6) | (static_cast<uint32_t>(lane) << 1) | (w & 1u)];
-    } else if constexpr (LutMode == 2) {
-        // 8-way bank-striped pairs partition 32 lanes into 8 independent bank groups (<=4-way).
-        return lut[((w >> 1) << 4) | (static_cast<uint32_t>(lane & 7) << 1) | (w & 1u)];
     } else {
         return lut[w];
     }

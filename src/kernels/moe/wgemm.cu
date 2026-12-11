@@ -500,6 +500,11 @@ __device__ __forceinline__ void mma_m16n8k32_s8_bias(int32_t (&d)[4], const uint
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(k_bias));
 }
 
+__device__ __forceinline__ void unbias_s32x4(const int32_t (&t)[4], float (&f)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) f[i] = __uint_as_float(static_cast<uint32_t>(t[i])) - 12582912.0f;
+}
+
 constexpr int fp8_smem_bytes(int fmt, int k, int tm) noexcept {
     const int a_bytes = 3 * tm * 128;
     const int w_bytes = (fmt == k_fmt_nvfp4 ? 3 : 4) * k_tn * 80;
@@ -542,7 +547,6 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
     const int scale_row_bytes =
         k_k > 0 ? C::k_scale_row_bytes : (k_fmt == k_fmt_nvfp4 ? k_cols / 16 : k_cols / 32);
     const int sc_bytes = k_fmt == k_fmt_nvfp4 ? 0 : (k_tn * scale_row_bytes);
-    constexpr bool k_expert_loop = false;
 
     extern __shared__ __align__(128) unsigned char smem[];
     unsigned char* a_smem = smem;
@@ -555,13 +559,11 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
 
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
-    const int tiles_n = *g.w.tiles_n;
-    if (tile_idx >= tiles_n) return;
-    const TileDesc tile0 = g.w.tiles[tile_idx];
-    const int e = tile0.expert;
-    if constexpr (k_expert_loop) {
-        if (tile_idx > 0 && g.w.tiles[tile_idx - 1].expert == e) return;
-    }
+    if (tile_idx >= *g.w.tiles_n) return;
+    const TileDesc tile = g.w.tiles[tile_idx];
+    const int e = tile.expert;
+    const int pb = tile.pair_begin;
+    const int n = tile.pairs;
     const int n0 = (blk % ntiles_n) * k_tn;
     const uint8_t* code_tile = g.codes + (static_cast<int64_t>(e) * ne + n0) * code_row_bytes;
     const uint8_t* scale_tile =
@@ -570,10 +572,10 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
     const uint32_t a_smem_addr = smem_addr(a_smem);
     const uint32_t adst0 = static_cast<uint32_t>(2 * swizzle_chunk<C::k_kch>(tid >> 3, tid & 7));
     constexpr int k_cpr = C::k_wcode_bytes / 16;
-    const uint8_t* const wsrc_base =
+    const uint8_t* wsrc0 =
         code_tile + static_cast<int64_t>(tid / k_cpr) * code_row_bytes + (tid % k_cpr) * 16;
     const uint32_t wdst0 = static_cast<uint32_t>((tid / k_cpr) * C::k_wstride_bytes + (tid % k_cpr) * 16);
-    const uint8_t* const ssrc_base = scale_tile + static_cast<int64_t>(tid) * scale_row_bytes;
+    const uint8_t* ssrc = scale_tile + static_cast<int64_t>(tid) * scale_row_bytes;
 
     if constexpr (k_fmt == k_fmt_mxfp8) {
         for (int id = tid; id < sc_bytes / 4; id += k_nt) {
@@ -594,34 +596,16 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
     const int base_lane = lane & ~3;
     const float factor = k_fmt == k_fmt_nvfp4 ? (__ldg(g.factors + e) * (1.0f / 64.0f)) : 1.0f;
 
-    const int tile_end = [&]() {
-        if constexpr (!k_expert_loop) {
-            return tile_idx + 1;
-        } else {
-            int end = tile_idx + 1;
-            while (end < tiles_n && g.w.tiles[end].expert == e) ++end;
-            return end;
-        }
-    }();
-
-    for (int ti = tile_idx; ti < tile_end; ++ti) {
-        const TileDesc tile = ti == tile_idx ? tile0 : g.w.tiles[ti];
-        const int pb = tile.pair_begin;
-        const int n = tile.pairs;
-
-        const uint8_t* asrc[k_tm / 32];
-        int asz[k_tm / 32];
-        init_a_ptrs_8bit<k_mode, k_tm>(g.a, g.w, k_cols, pb, n, tid, asrc, asz);
-        auto load_a = [&](uint32_t stage) SEPPIA_INLINE_LAMBDA {
-            load_a_stage_8bit<k_tm, C::k_bk>(a_smem_addr, stage, adst0, asrc, asz);
-        };
-
-        const uint8_t* wsrc0 = wsrc_base;
-        const uint8_t* ssrc = ssrc_base;
-        auto load_w = [&](uint32_t slot) SEPPIA_INLINE_LAMBDA {
-            load_w_stage_8bit<k_fmt == k_fmt_nvfp4, C::k_wcode_bytes, C::k_wstride_bytes>(
-                w_smem, slot, wdst0, tid, code_row_bytes, wsrc0, ssrc);
-        };
+    const uint8_t* asrc[k_tm / 32];
+    int asz[k_tm / 32];
+    init_a_ptrs_8bit<k_mode, k_tm>(g.a, g.w, k_cols, pb, n, tid, asrc, asz);
+    auto load_a = [&](uint32_t stage) SEPPIA_INLINE_LAMBDA {
+        load_a_stage_8bit<k_tm, C::k_bk>(a_smem_addr, stage, adst0, asrc, asz);
+    };
+    auto load_w = [&](uint32_t slot) SEPPIA_INLINE_LAMBDA {
+        load_w_stage_8bit<k_fmt == k_fmt_nvfp4, C::k_wcode_bytes, C::k_wstride_bytes>(
+            w_smem, slot, wdst0, tid, code_row_bytes, wsrc0, ssrc);
+    };
 
         if constexpr (k_fmt == k_fmt_mxfp8) {
             load_w(0u);
@@ -817,13 +801,9 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
             cp_async_wait<0>();
         };
 
-        dispatch_mact<k_tm>(mact, kloop);
-        store_wgemm_8bit_epilogue<kH, kI, k_mode, k_tm, k_softcap>(
-            acc, mact, n, pb, n0, warp, lane, c, factor, g.a_scales, g.w, g.out, hidden, inter);
-        if constexpr (k_expert_loop) {
-            if (ti + 1 < tile_end) __syncthreads();
-        }
-    }
+    dispatch_mact<k_tm>(mact, kloop);
+    store_wgemm_8bit_epilogue<kH, kI, k_mode, k_tm, k_softcap>(
+        acc, mact, n, pb, n0, warp, lane, c, factor, g.a_scales, g.w, g.out, hidden, inter);
 }
 
 constexpr int int8_smem_bytes(int fmt, int k, int tm) noexcept {
@@ -1058,19 +1038,11 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
                 }
                 mma_m16n8k32_s8(t0, af1, b0[1][0], b1[1][0]);
                 mma_m16n8k32_s8(t1, af1, b0[1][1], b1[1][1]);
-                const float f0[4] = {
-                    __uint_as_float(static_cast<uint32_t>(t0[0])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t0[1])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t0[2])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t0[3])) - 12582912.0f,
-                };
-                const float f1[4] = {
-                    __uint_as_float(static_cast<uint32_t>(t1[0])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t1[1])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t1[2])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t1[3])) - 12582912.0f,
-                };
+                float f0[4], f1[4];
+                unbias_s32x4(t0, f0);
+                unbias_s32x4(t1, f1);
                 accum_scaled_mma(acc[mt], f0, f1, sm[0].x, sm[0].y, sm[1].x, sm[1].y);
+                // Scheduling barrier prevents ptxas from overlapping mt tiles and spilling acc.
                 asm volatile("" : "+f"(acc[mt][0][0]), "+f"(acc[mt][1][0]));
             }
         }
@@ -1091,21 +1063,48 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
                 int32_t t0[4], t1[4];
                 mma_m16n8k32_s8_bias(t0, ac, b0[0], b1[0]);
                 mma_m16n8k32_s8_bias(t1, ac, b0[1], b1[1]);
-                const float f0[4] = {
-                    __uint_as_float(static_cast<uint32_t>(t0[0])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t0[1])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t0[2])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t0[3])) - 12582912.0f,
-                };
-                const float f1[4] = {
-                    __uint_as_float(static_cast<uint32_t>(t1[0])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t1[1])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t1[2])) - 12582912.0f,
-                    __uint_as_float(static_cast<uint32_t>(t1[3])) - 12582912.0f,
-                };
+                float f0[4], f1[4];
+                unbias_s32x4(t0, f0);
+                unbias_s32x4(t1, f1);
                 accum_scaled_mma(acc[mt], f0, f1, sm[0].x, sm[0].y, sm[1].x, sm[1].y);
+                // Scheduling barrier prevents ptxas from overlapping mt tiles and spilling acc.
                 asm volatile("" : "+f"(acc[mt][0][0]), "+f"(acc[mt][1][0]));
             }
+        }
+    };
+
+    auto run_mxfp8_64 = [&](uint32_t a_stage, const unsigned char* ws, int kk_base,
+                            int sc_base) SEPPIA_INLINE_LAMBDA {
+#pragma unroll 1
+        for (int lkk = 0; lkk < 2; ++lkk) {
+            uint32_t b0[2], b1[2];
+            float2 sm[2];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int row = warp * 16 + nt * 8 + (lane >> 2);
+                const uint32_t r0 = *reinterpret_cast<const uint32_t*>(
+                    ws + row * C::k_wstride_bytes + lkk * 32 + c * 4);
+                const uint32_t r1 = *reinterpret_cast<const uint32_t*>(
+                    ws + row * C::k_wstride_bytes + lkk * 32 + 16 + c * 4);
+                b0[nt] = e4m3x4_to_s8x4_lut(r0);
+                b1[nt] = e4m3x4_to_s8x4_lut(r1);
+                const int col0 = warp * 16 + nt * 8 + c * 2;
+                const int sc_col = sc_base + lkk;
+                if constexpr (k_tm <= 32) {
+                    sm[nt] = make_float2(
+                        e8m0_to_f32(sc_smem[col0 * scale_row_bytes + sc_col]),
+                        e8m0_to_f32(sc_smem[(col0 + 1) * scale_row_bytes + sc_col]));
+                } else {
+                    sm[nt] = make_float2(
+                        e8m0_to_f32(__ldg(scale_tile + static_cast<int64_t>(col0) * scale_row_bytes +
+                                          sc_col)),
+                        e8m0_to_f32(__ldg(scale_tile +
+                                          static_cast<int64_t>(col0 + 1) * scale_row_bytes +
+                                          sc_col)));
+                }
+            }
+            const uint32_t a_kk = a_stage + (a_off0 ^ static_cast<uint32_t>((kk_base + lkk) << 5));
+            run_mxfp8_kk(a_kk, b0, b1, sm);
         }
     };
 
@@ -1131,30 +1130,6 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
             w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
         } else if constexpr (k_tm <= 32) {
             const uint32_t a_stage = a_smem_addr + a_rd;
-            auto run_half = [&](int half, const unsigned char* ws) SEPPIA_INLINE_LAMBDA {
-#pragma unroll 1
-                for (int lkk = 0; lkk < 2; ++lkk) {
-                    const int kk = half * 2 + lkk;
-                    uint32_t b0[2], b1[2];
-                    float2 sm[2];
-#pragma unroll
-                    for (int nt = 0; nt < 2; ++nt) {
-                        const int row = warp * 16 + nt * 8 + (lane >> 2);
-                        const uint32_t r0 = *reinterpret_cast<const uint32_t*>(
-                            ws + row * C::k_wstride_bytes + lkk * 32 + c * 4);
-                        const uint32_t r1 = *reinterpret_cast<const uint32_t*>(
-                            ws + row * C::k_wstride_bytes + lkk * 32 + 16 + c * 4);
-                        b0[nt] = e4m3x4_to_s8x4_lut(r0);
-                        b1[nt] = e4m3x4_to_s8x4_lut(r1);
-                        const int col0 = warp * 16 + nt * 8 + c * 2;
-                        sm[nt] = make_float2(
-                            e8m0_to_f32(sc_smem[col0 * scale_row_bytes + ks * 4 + kk]),
-                            e8m0_to_f32(sc_smem[(col0 + 1) * scale_row_bytes + ks * 4 + kk]));
-                    }
-                    const uint32_t a_kk = a_stage + (a_off0 ^ static_cast<uint32_t>(kk << 5));
-                    run_mxfp8_kk(a_kk, b0, b1, sm);
-                }
-            };
             cp_async_wait<1>();
             __syncthreads();
             if (ks + 1 < n_ks) {
@@ -1164,7 +1139,7 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
                 w_wr = ring_step(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
             }
             cp_async_commit();
-            run_half(0, w_smem + w_rd);
+            run_mxfp8_64(a_stage, w_smem + w_rd, 0, ks * 4);
             w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
 
             cp_async_wait<1>();
@@ -1174,7 +1149,7 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
                 w_wr = ring_step(w_wr, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
             }
             cp_async_commit();
-            run_half(1, w_smem + w_rd);
+            run_mxfp8_64(a_stage, w_smem + w_rd, 2, ks * 4 + 2);
             w_rd = ring_step(w_rd, static_cast<uint32_t>(C::k_w_bytes), C::k_ws);
             a_rd ^= static_cast<uint32_t>(C::k_a_bytes);
         } else {
@@ -1188,32 +1163,7 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
             }
             cp_async_commit();
 
-            const uint32_t a_stage = a_smem_addr + a_rd;
-            const unsigned char* ws = w_smem + w_rd;
-#pragma unroll 1
-            for (int kk = 0; kk < 2; ++kk) {
-                uint32_t b0[2], b1[2];
-                float2 sm[2];
-#pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-                    const int row = warp * 16 + nt * 8 + (lane >> 2);
-                    const uint32_t r0 = *reinterpret_cast<const uint32_t*>(
-                        ws + row * C::k_wstride_bytes + kk * 32 + c * 4);
-                    const uint32_t r1 = *reinterpret_cast<const uint32_t*>(
-                        ws + row * C::k_wstride_bytes + kk * 32 + 16 + c * 4);
-                    b0[nt] = e4m3x4_to_s8x4_lut(r0);
-                    b1[nt] = e4m3x4_to_s8x4_lut(r1);
-                    const int col0 = warp * 16 + nt * 8 + c * 2;
-                    sm[nt] = make_float2(
-                        e8m0_to_f32(__ldg(scale_tile + static_cast<int64_t>(col0) * scale_row_bytes +
-                                          ks * 2 + kk)),
-                        e8m0_to_f32(__ldg(scale_tile +
-                                          static_cast<int64_t>(col0 + 1) * scale_row_bytes +
-                                          ks * 2 + kk)));
-                }
-                const uint32_t a_kk = a_stage + (a_off0 ^ static_cast<uint32_t>(kk << 5));
-                run_mxfp8_kk(a_kk, b0, b1, sm);
-            }
+            run_mxfp8_64(a_smem_addr + a_rd, w_smem + w_rd, 0, ks * 2);
             a_rd ^= static_cast<uint32_t>(C::k_a_bytes);
             w_rd ^= static_cast<uint32_t>(C::k_w_bytes);
         }
@@ -2274,7 +2224,8 @@ bool wgemm_int8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
     const int fmt = format == ExpertFormat::nvfp4 ? k_fmt_nvfp4 : k_fmt_mxfp8;
-    return fast_smem_fits(policy, int8_smem_bytes(fmt, k, 128));
+    const int need_smem = std::max(int8_smem_bytes(fmt, k, 32), int8_smem_bytes(fmt, k, 128));
+    return need_smem <= 49152 && fast_smem_fits(policy, need_smem);
 }
 
 void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,

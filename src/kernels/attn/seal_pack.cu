@@ -8,7 +8,6 @@ namespace {
 
 constexpr int k_pack_nw = 4;
 constexpr int k_pack_nt = k_pack_nw * 32;
-constexpr int k_pack_b2_smem_rows = 128;
 
 __device__ __forceinline__ void pairwise_mean_16(const uint16_t* rows_16, int lane, float (&mu)[4]) {
     float grp[4][4];
@@ -35,10 +34,7 @@ struct PackBlockSmem {
     static constexpr int k_rows_off = 0;
     static constexpr int k_mu_off = k_rows_off + k_seal_blk * k_d * 2;
     static constexpr int k_vit_off = k_mu_off + k_d * 4;
-    static constexpr int k_vit_warp_bytes =
-        (B == 2) ? seal_viterbi_b2_smem_bytes<k_pack_b2_smem_rows>() : ViterbiWarpSmem<B>::k_bytes;
-    static constexpr int k_bytes = k_vit_off + k_pack_nw * k_vit_warp_bytes;
-    static constexpr int k_min_blocks = 2;
+    static constexpr int k_bytes = k_vit_off + k_pack_nw * ViterbiWarpSmem<B>::k_bytes;
 };
 
 struct PackBlockParams {
@@ -56,7 +52,7 @@ struct PackBlockParams {
 };
 
 template <int B>
-__global__ void __launch_bounds__(k_pack_nt, PackBlockSmem<B>::k_min_blocks)
+__global__ void __launch_bounds__(k_pack_nt, 2)
 pack_seal_blocks_kernel(const PackBlockParams p) {
     using S = PackBlockSmem<B>;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(B * 256 + 32);
@@ -112,29 +108,28 @@ pack_seal_blocks_kernel(const PackBlockParams p) {
     for (int e = 0; e < 4; ++e) mu_hat[e] = s_mu[4 * lane + e];
 
     char* const blk = cache + (static_cast<std::size_t>(bi) * k_hkv + g) * k_blk_bytes;
-    char* const vit_smem = smc + S::k_vit_off + warp * S::k_vit_warp_bytes;
+    char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
+    auto encode_slots = [&](auto&& run_viterbi) {
+        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
+            float x[4], z[4];
+            load_bf16x4(s_rows + slot * k_d + 4 * lane, x);
+            uint16_t a_bf16 = 0u;
+            prepare_residual(x, mu_hat, z, a_bf16);
+            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
+            run_viterbi(z, dst_words);
+            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+        }
+    };
     if constexpr (B == 2) {
         float cb_f[32];
         seal_precompute_cb_f32_b2(cb_f, lane);
-        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
-            float x[4], z[4];
-            load_bf16x4(s_rows + slot * k_d + 4 * lane, x);
-            uint16_t a_bf16 = 0u;
-            prepare_residual(x, mu_hat, z, a_bf16);
-            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-            seal_viterbi_warp_b2<k_pack_b2_smem_rows>(z, cb_f, dst_words, vit_smem, lane);
-            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
-        }
+        encode_slots([&](const float (&z)[4], uint32_t* dst_words) {
+            seal_viterbi_warp_b2<128>(z, cb_f, dst_words, vit_smem, lane);
+        });
     } else {
-        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
-            float x[4], z[4];
-            load_bf16x4(s_rows + slot * k_d + 4 * lane, x);
-            uint16_t a_bf16 = 0u;
-            prepare_residual(x, mu_hat, z, a_bf16);
-            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
+        encode_slots([&](const float (&z)[4], uint32_t* dst_words) {
             seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
-            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
-        }
+        });
     }
 }
 
@@ -308,42 +303,32 @@ void run_pack_seal(const PackKv& args, cudaStream_t stream) {
     const int64_t b_end = n_end / k_seal_blk;
     if (b_end > b_start) {
         const int n_blocks = static_cast<int>(b_end - b_start);
+        auto make_params = [&](const void* src0, const void* win0, void* cache0, int kv_base,
+                               const void* src1 = nullptr, const void* win1 = nullptr,
+                               void* cache1 = nullptr) {
+            return PackBlockParams{
+                .src0 = static_cast<const uint16_t*>(src0),
+                .src1 = static_cast<const uint16_t*>(src1),
+                .win0 = static_cast<const uint16_t*>(win0),
+                .win1 = static_cast<const uint16_t*>(win1),
+                .cache0 = static_cast<char*>(cache0),
+                .cache1 = static_cast<char*>(cache1),
+                .aux_cache = static_cast<char*>(args.aux_cache),
+                .pos0 = args.pos0,
+                .b_start = b_start,
+                .n_blocks = n_blocks,
+                .kv_base = kv_base,
+            };
+        };
         if constexpr (B_K == B_V) {
-            PackBlockParams p{};
-            p.src0 = static_cast<const uint16_t*>(args.k);
-            p.src1 = static_cast<const uint16_t*>(args.v);
-            p.win0 = static_cast<const uint16_t*>(args.k_win);
-            p.win1 = static_cast<const uint16_t*>(args.v_win);
-            p.cache0 = static_cast<char*>(args.k_cache);
-            p.cache1 = static_cast<char*>(args.v_cache);
-            p.aux_cache = static_cast<char*>(args.aux_cache);
-            p.pos0 = args.pos0;
-            p.b_start = b_start;
-            p.n_blocks = n_blocks;
-            p.kv_base = 0;
-            launch_pack_seal_blocks<B_K>(p, 2, stream);
+            launch_pack_seal_blocks<B_K>(
+                make_params(args.k, args.k_win, args.k_cache, 0, args.v, args.v_win, args.v_cache),
+                2, stream);
         } else {
-            PackBlockParams pk{};
-            pk.src0 = static_cast<const uint16_t*>(args.k);
-            pk.win0 = static_cast<const uint16_t*>(args.k_win);
-            pk.cache0 = static_cast<char*>(args.k_cache);
-            pk.aux_cache = static_cast<char*>(args.aux_cache);
-            pk.pos0 = args.pos0;
-            pk.b_start = b_start;
-            pk.n_blocks = n_blocks;
-            pk.kv_base = 0;
-            launch_pack_seal_blocks<B_K>(pk, 1, stream);
-
-            PackBlockParams pv{};
-            pv.src0 = static_cast<const uint16_t*>(args.v);
-            pv.win0 = static_cast<const uint16_t*>(args.v_win);
-            pv.cache0 = static_cast<char*>(args.v_cache);
-            pv.aux_cache = static_cast<char*>(args.aux_cache);
-            pv.pos0 = args.pos0;
-            pv.b_start = b_start;
-            pv.n_blocks = n_blocks;
-            pv.kv_base = 1;
-            launch_pack_seal_blocks<B_V>(pv, 1, stream);
+            launch_pack_seal_blocks<B_K>(make_params(args.k, args.k_win, args.k_cache, 0), 1,
+                                         stream);
+            launch_pack_seal_blocks<B_V>(make_params(args.v, args.v_win, args.v_cache, 1), 1,
+                                         stream);
         }
     }
 

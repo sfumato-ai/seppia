@@ -196,8 +196,6 @@ struct Prefill {
     int proj_ld = 0;
     void* out = nullptr;
     Shape shape{};
-    const void* k_cur = nullptr;
-    const void* v_cur = nullptr;
 };
 
 void prefill(const Prefill& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);

@@ -1900,7 +1900,7 @@ int main() {
         for (int tokens : {9, 200, 600}) {
             ok &= test_prefill_moe_quant(ctx, rng, w13_nv, w2_nv, tokens, PrefillQuant::int8);
         }
-        for (int tokens : {200, 600}) {
+        for (int tokens : {9, 200, 600}) {
             ok &= test_prefill_moe_quant(ctx, rng, w13_mx, w2_mx, tokens, PrefillQuant::int8);
         }
 
