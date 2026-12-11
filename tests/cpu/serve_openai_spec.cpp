@@ -929,6 +929,130 @@ void test_stop_length_errors_and_response_format() {
         }
     }
 }
+void test_chat_completions_timings() {
+    {
+        GenerateStats st{};
+        st.prompt_tokens = 250;
+        st.reused_tokens = 200;
+        st.generated_tokens = 21;
+        st.prefill_s = 0.05;
+        st.decode_s = 0.2;
+        const serve::Json t = serve::timings_json(st);
+        SEPPIA_TEST_EQ(t.at("cache_n").get<int>(), 200);
+        SEPPIA_TEST_EQ(t.at("prompt_n").get<int>(), 50);
+        SEPPIA_TEST_NEAR(t.at("prompt_ms").get<double>(), 50.0, 1e-6);
+        SEPPIA_TEST_NEAR(t.at("prompt_per_token_ms").get<double>(), 1.0, 1e-6);
+        SEPPIA_TEST_NEAR(t.at("prompt_per_second").get<double>(), 1000.0, 1e-6);
+        SEPPIA_TEST_EQ(t.at("predicted_n").get<int>(), 21);
+        SEPPIA_TEST_NEAR(t.at("predicted_ms").get<double>(), 200.0, 1e-6);
+        SEPPIA_TEST_NEAR(t.at("predicted_per_token_ms").get<double>(), 10.0, 1e-6);
+        SEPPIA_TEST_NEAR(t.at("predicted_per_second").get<double>(), 100.0, 1e-6);
+        SEPPIA_TEST_CHECK(!t.contains("spec_rounds"));
+        SEPPIA_TEST_CHECK(!t.contains("draft_n_accepted"));
+    }
+    {
+        GenerateStats st{};
+        st.prompt_tokens = 10;
+        st.reused_tokens = 99;
+        st.generated_tokens = 1;
+        st.prefill_s = 0.0;
+        st.decode_s = 0.02;
+        st.spec_rounds = 4;
+        st.spec_accepted_tokens = 11;
+        const serve::Json t = serve::timings_json(st);
+        SEPPIA_TEST_EQ(t.at("cache_n").get<int>(), 10);
+        SEPPIA_TEST_EQ(t.at("prompt_n").get<int>(), 0);
+        SEPPIA_TEST_NEAR(t.at("prompt_ms").get<double>(), 0.0, 1e-9);
+        SEPPIA_TEST_NEAR(t.at("prompt_per_token_ms").get<double>(), 0.0, 1e-9);
+        SEPPIA_TEST_NEAR(t.at("prompt_per_second").get<double>(), 0.0, 1e-9);
+        SEPPIA_TEST_EQ(t.at("predicted_n").get<int>(), 1);
+        SEPPIA_TEST_NEAR(t.at("predicted_per_second").get<double>(), 50.0, 1e-6);
+        SEPPIA_TEST_EQ(t.at("spec_rounds").get<int>(), 4);
+        SEPPIA_TEST_EQ(t.at("draft_n_accepted").get<int>(), 11);
+    }
+    {
+        GenerateStats zero{};
+        zero.prefill_s = 0.0;
+        zero.decode_s = 0.0;
+        const serve::Json t = serve::timings_json(zero);
+        SEPPIA_TEST_NEAR(t.at("prompt_per_second").get<double>(), 0.0, 1e-9);
+        SEPPIA_TEST_NEAR(t.at("predicted_per_second").get<double>(), 0.0, 1e-9);
+    }
+
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-timings";
+    cfg.max_ctx_tokens = 8192;
+    cfg.token_delay_s = 0.002;
+    cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("</think>one two three four<|im_end|>", true);
+    };
+    TestServer ts(std::move(cfg), fmt);
+
+    const Json req1 = {
+        {"model", "qwen4-timings"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hello"}}})},
+    };
+    const auto r1 = ts.cli.Post("/v1/chat/completions", req1.dump(), "application/json");
+    SEPPIA_TEST_CHECK(r1 != nullptr && r1->status == 200);
+    const Json b1 = Json::parse(r1->body);
+    SEPPIA_TEST_CHECK(b1.contains("timings") && b1.at("timings").is_object());
+    const Json& t1 = b1.at("timings");
+    SEPPIA_TEST_EQ(t1.at("cache_n").get<int>(), 0);
+    SEPPIA_TEST_EQ(t1.at("prompt_n").get<int>(), b1.at("usage").at("prompt_tokens").get<int>());
+    SEPPIA_TEST_EQ(t1.at("predicted_n").get<int>(), b1.at("usage").at("completion_tokens").get<int>());
+    SEPPIA_TEST_CHECK(t1.at("prompt_ms").get<double>() >= 0.0);
+    SEPPIA_TEST_CHECK(t1.at("predicted_ms").get<double>() > 0.0);
+    SEPPIA_TEST_CHECK(t1.at("predicted_per_second").get<double>() > 0.0);
+    SEPPIA_TEST_CHECK(!t1.contains("spec_rounds"));
+
+    const Json req_stream_usage = {
+        {"model", "qwen4-timings"},
+        {"messages",
+         Json::array({{{"role", "user"}, {"content", "hello"}},
+                      {{"role", "assistant"}, {"content", "one two three four"}},
+                      {{"role", "user"}, {"content", "again"}}})},
+        {"stream", true},
+        {"stream_options", {{"include_usage", true}}},
+    };
+    const auto rs1 = ts.cli.Post("/v1/chat/completions", req_stream_usage.dump(), "application/json");
+    SEPPIA_TEST_CHECK(rs1 != nullptr && rs1->status == 200);
+    bool saw_done = false;
+    const std::vector<Json> chunks1 = parse_openai_sse_chunks(rs1->body, saw_done);
+    SEPPIA_TEST_CHECK(saw_done && chunks1.size() >= 3);
+    for (std::size_t i = 0; i + 1 < chunks1.size(); ++i) {
+        SEPPIA_TEST_CHECK(!chunks1[i].contains("timings"));
+    }
+    const Json& last1 = chunks1.back();
+    SEPPIA_TEST_CHECK(last1.at("choices").empty());
+    SEPPIA_TEST_CHECK(last1.contains("usage") && last1.contains("timings"));
+    SEPPIA_TEST_EQ(last1.at("timings").at("cache_n").get<int>() +
+                       last1.at("timings").at("prompt_n").get<int>(),
+                   last1.at("usage").at("prompt_tokens").get<int>());
+    SEPPIA_TEST_EQ(last1.at("timings").at("predicted_n").get<int>(),
+                   last1.at("usage").at("completion_tokens").get<int>());
+    SEPPIA_TEST_CHECK(last1.at("timings").at("predicted_per_second").get<double>() > 0.0);
+
+    const Json req_stream_plain = {
+        {"model", "qwen4-timings"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "plain stream"}}})},
+        {"stream", true},
+    };
+    const auto rs2 = ts.cli.Post("/v1/chat/completions", req_stream_plain.dump(), "application/json");
+    SEPPIA_TEST_CHECK(rs2 != nullptr && rs2->status == 200);
+    const std::vector<Json> chunks2 = parse_openai_sse_chunks(rs2->body, saw_done);
+    SEPPIA_TEST_CHECK(saw_done && chunks2.size() >= 2);
+    for (std::size_t i = 0; i + 1 < chunks2.size(); ++i) {
+        SEPPIA_TEST_CHECK(!chunks2[i].contains("timings"));
+    }
+    const Json& last2 = chunks2.back();
+    SEPPIA_TEST_EQ(last2.at("choices")[0].at("finish_reason").get<std::string>(), "stop");
+    SEPPIA_TEST_CHECK(last2.contains("timings") && last2.at("timings").is_object());
+    SEPPIA_TEST_CHECK(last2.at("timings").at("prompt_n").get<int>() > 0);
+    SEPPIA_TEST_CHECK(last2.at("timings").at("predicted_n").get<int>() > 0);
+    SEPPIA_TEST_CHECK(last2.at("timings").at("predicted_per_second").get<double>() > 0.0);
+}
+
 }
 
 int main() {
@@ -939,5 +1063,6 @@ int main() {
         test_responses_and_anthropic_extensions();
         test_cors_preflight_with_api_key();
         test_stop_length_errors_and_response_format();
+        test_chat_completions_timings();
     });
 }

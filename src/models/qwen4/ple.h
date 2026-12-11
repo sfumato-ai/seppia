@@ -38,6 +38,14 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
 
 std::size_t storage_row_bytes(weights::Storage storage, int cols);
 
+enum class PleIoMode : uint8_t {
+    mmap,
+    direct,
+    ram,
+};
+
+PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept;
+
 class PleHostTable {
   public:
     PleHostTable() noexcept = default;
@@ -52,6 +60,10 @@ class PleHostTable {
 
     bool loaded() const noexcept { return !shards_.empty(); }
     bool is_single_shard() const noexcept { return shards_.size() == 1; }
+    PleIoMode io_mode() const noexcept { return io_mode_; }
+    bool is_unbuffered_direct() const noexcept {
+        return io_mode_ == PleIoMode::direct && is_unbuffered_direct_;
+    }
     const std::byte* single_shard_data() const noexcept {
         return shards_.size() == 1 ? shards_[0].data : nullptr;
     }
@@ -60,7 +72,11 @@ class PleHostTable {
                    ? static_cast<std::size_t>(shards_[0].row_count) * row_bytes_
                    : 0;
     }
+    std::size_t total_bytes() const noexcept {
+        return static_cast<std::size_t>(total_rows_) * row_bytes_;
+    }
     void adopt_external_single_shard(const std::byte* data) noexcept;
+    bool enable_direct_io() noexcept;
     void start_prefault();
     const PleParams& params() const noexcept { return params_; }
     weights::Storage storage() const noexcept { return storage_; }
@@ -89,6 +105,10 @@ class PleHostTable {
     uint64_t total_rows_ = 0;
     std::vector<os::MappedFile> owned_files_;
     std::vector<Shard> shards_;
+    std::vector<std::size_t> direct_align_bytes_;
+    std::size_t max_direct_align_bytes_ = 0;
+    PleIoMode io_mode_ = PleIoMode::mmap;
+    bool is_unbuffered_direct_ = false;
     os::AsyncPrefaulter prefaulter_;
 };
 

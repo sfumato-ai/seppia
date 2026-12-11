@@ -64,15 +64,19 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
 Json error_body(int status, std::string_view message,
                 const std::optional<std::string>& param = std::nullopt);
 Json delta_json(const text::Delta& delta);
+Json timings_json(const GenerateStats& stats);
 Json chunk_json(std::string_view id, int64_t created, std::string_view model_id, Json delta,
                 const std::optional<std::string>& finish_reason, bool include_usage,
-                std::optional<int> completion_tokens = std::nullopt);
+                std::optional<int> completion_tokens = std::nullopt,
+                const std::optional<GenerateStats>& timings = std::nullopt);
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                       int prompt_tokens, int completion_tokens, int cached_tokens = 0,
-                      int reasoning_tokens = 0);
+                      int reasoning_tokens = 0,
+                      const std::optional<GenerateStats>& timings = std::nullopt);
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
                      const text::Completion& result, int prompt_tokens, int completion_tokens,
-                     int cached_tokens = 0);
+                     int cached_tokens = 0,
+                     const std::optional<GenerateStats>& timings = std::nullopt);
 Json stats_json(const LiveStats& stats, const SchedulerStats& queue);
 
 std::string dump(const Json& value);

@@ -28,7 +28,8 @@ class SseWriter {
     virtual void write_delta(const text::Delta& delta, int output_tokens) = 0;
     virtual void finish(const std::optional<std::string>& finish_reason,
                         const std::optional<std::string>& stop_sequence, int output_tokens,
-                        int cached_tokens = 0, int reasoning_tokens = 0) = 0;
+                        int cached_tokens = 0, int reasoning_tokens = 0,
+                        const std::optional<GenerateStats>& timings = std::nullopt) = 0;
     virtual void fail(std::string_view message, int output_tokens) = 0;
 };
 
@@ -60,7 +61,8 @@ Json protocol_error_body(ApiProtocol protocol, int status, std::string_view mess
                          const std::optional<std::string>& param = std::nullopt);
 Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t created,
                               std::string_view model_id, const text::Completion& result,
-                              int input_tokens, int output_tokens, int cached_tokens = 0);
+                              int input_tokens, int output_tokens, int cached_tokens = 0,
+                              const std::optional<GenerateStats>& timings = std::nullopt);
 
 std::unique_ptr<SseWriter> make_anthropic_sse_writer(SseSink& sink, std::string_view job_id,
                                                      std::string_view model_id, int input_tokens);

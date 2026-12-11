@@ -518,7 +518,10 @@ void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
 
 void Qwen4Runtime::pretouch_ple_async(std::span<const int32_t> tokens,
                                       std::span<const int32_t> prev_tokens) {
-    if (!state_->has_ple || tokens.empty()) return;
+    if (!state_->has_ple || tokens.empty() ||
+        weights_->ple_table.io_mode() == PleIoMode::direct) {
+        return;
+    }
     if (!state_->ple_pretouch_checked) {
         state_->ple_pretouch_enabled = env::flag("SEPPIA_PLE_PRETOUCH").value_or(true);
         state_->ple_pretouch_checked = true;

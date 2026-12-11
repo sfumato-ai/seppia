@@ -9,12 +9,14 @@
 
 #include <array>
 #include <chrono>
-#include <thread>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -288,6 +290,200 @@ void test_ple_host_table_gather_and_pretouch() {
     reassigned.stop_prefault();
 }
 
+struct ScopedDir {
+    std::filesystem::path dir;
+    explicit ScopedDir(const std::filesystem::path& p) : dir(p) {
+        std::filesystem::create_directories(dir);
+    }
+    ~ScopedDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::filesystem::path pick_direct_test_root() {
+#ifdef __linux__
+    std::error_code ec;
+    const std::filesystem::path var_tmp("/var/tmp");
+    if (std::filesystem::is_directory(var_tmp, ec) && !ec) return var_tmp;
+#endif
+    return std::filesystem::temp_directory_path();
+}
+
+void write_safetensors_file(
+    const std::filesystem::path& path,
+    const std::vector<std::tuple<std::string, std::size_t, std::size_t, std::vector<std::byte>>>&
+        tensors) {
+    std::string header = "{";
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        const auto& [name, rows, cols, bytes] = tensors[i];
+        if (i > 0) header += ",";
+        header += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(rows) +
+                  "," + std::to_string(cols) + "],\"data_offsets\":[" + std::to_string(offset) +
+                  "," + std::to_string(offset + bytes.size()) + "]}";
+        offset += bytes.size();
+    }
+    header += "}";
+    const uint64_t hlen = static_cast<uint64_t>(header.size());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    for (const auto& [name, rows, cols, bytes] : tensors) {
+        (void)name;
+        (void)rows;
+        (void)cols;
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    SEPPIA_TEST_CHECK(out.good());
+}
+
+void verify_direct_vs_mmap_parity(const q4::PleParams& pp, const checkpoint::Bundle& bundle,
+                                  const std::vector<int32_t>& ids, bool expect_single_shard) {
+    q4::PleHostTable mmap_tbl;
+    SEPPIA_TEST_CHECK(mmap_tbl.load_from_bundle(pp, bundle, false));
+    SEPPIA_TEST_EQ(mmap_tbl.is_single_shard(), expect_single_shard);
+    SEPPIA_TEST_CHECK(mmap_tbl.io_mode() == q4::PleIoMode::mmap);
+
+    q4::PleHostTable direct_tbl;
+    SEPPIA_TEST_CHECK(direct_tbl.load_from_bundle(pp, bundle, false));
+    const bool unbuffered = direct_tbl.enable_direct_io();
+    SEPPIA_TEST_CHECK(direct_tbl.io_mode() == q4::PleIoMode::direct);
+    SEPPIA_TEST_EQ(direct_tbl.is_unbuffered_direct(), unbuffered);
+    direct_tbl.start_prefault();
+    SEPPIA_TEST_CHECK(!direct_tbl.prefault_done());
+    SEPPIA_TEST_EQ(direct_tbl.prefaulted_bytes(), std::size_t{0});
+
+    direct_tbl.gather_rows_raw(ids, nullptr);
+
+    const std::size_t rb = mmap_tbl.row_bytes();
+    SEPPIA_TEST_EQ(direct_tbl.row_bytes(), rb);
+    SEPPIA_TEST_EQ(direct_tbl.total_rows(), mmap_tbl.total_rows());
+
+    std::vector<std::byte> ref(ids.size() * rb, std::byte{0xAA});
+    std::vector<std::byte> got(ids.size() * rb, std::byte{0x55});
+    mmap_tbl.gather_rows_raw(ids, ref.data());
+    direct_tbl.gather_rows_raw(ids, got.data());
+    SEPPIA_TEST_CHECK(std::memcmp(ref.data(), got.data(), ref.size()) == 0);
+
+    const std::array<int32_t, 1> oob{static_cast<int32_t>(direct_tbl.total_rows())};
+    std::vector<std::byte> one(rb);
+    SEPPIA_TEST_THROWS(direct_tbl.gather_rows_raw(oob, one.data()), std::exception);
+
+    q4::PleHostTable moved(std::move(direct_tbl));
+    SEPPIA_TEST_CHECK(moved.io_mode() == q4::PleIoMode::direct);
+    std::vector<std::byte> got_moved(ids.size() * rb, std::byte{0x33});
+    moved.gather_rows_raw(ids, got_moved.data());
+    SEPPIA_TEST_CHECK(std::memcmp(ref.data(), got_moved.data(), ref.size()) == 0);
+}
+
+void test_ple_direct_io_parity() {
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+    const std::filesystem::path root =
+        pick_direct_test_root() / ("seppia_ple_direct_" + std::to_string(os::process_id()));
+    const ScopedDir guard(root);
+
+    {
+        const std::filesystem::path gguf_path = root / "ple_iq4nl.gguf";
+        constexpr int k_rows = 300;
+        constexpr int k_cols = 128;
+        const std::size_t rb = q4::storage_row_bytes(weights::Storage::iq4_nl, k_cols);
+        SEPPIA_TEST_EQ(rb, std::size_t{72});
+
+        test::GgufWriter w;
+        w.header(1, 1);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.str("per_layer_token_embd.weight");
+        w.pod<uint32_t>(2);
+        w.pod<uint64_t>(static_cast<uint64_t>(k_cols));
+        w.pod<uint64_t>(static_cast<uint64_t>(k_rows));
+        w.pod<uint32_t>(20u);
+        w.pod<uint64_t>(0u);
+        w.pad_to(32);
+
+        std::vector<std::byte> payload(static_cast<std::size_t>(k_rows) * rb);
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<std::byte>((i * 131u + 17u) & 0xFFu);
+        }
+        w.raw(payload.data(), payload.size());
+        w.write_to(gguf_path);
+
+        const os::MappedFile probe(gguf_path);
+        const std::size_t align = probe.direct_align_bytes();
+        const checkpoint::Bundle bundle(gguf_path);
+
+        std::vector<int32_t> small_ids{0, 1, 55, 56, 57, 113, 114, 170, 227, 298, 299};
+        verify_direct_vs_mmap_parity(pp, bundle, small_ids, true);
+
+        std::vector<int32_t> parallel_ids(2048);
+        for (std::size_t i = 0; i < parallel_ids.size(); ++i) {
+            parallel_ids[i] = static_cast<int32_t>((i * 37u + 13u) % k_rows);
+        }
+        verify_direct_vs_mmap_parity(pp, bundle, parallel_ids, true);
+
+        if (align > 0) {
+            q4::PleHostTable tbl;
+            SEPPIA_TEST_CHECK(tbl.load_from_bundle(pp, bundle, false));
+            SEPPIA_TEST_CHECK(tbl.enable_direct_io());
+            SEPPIA_TEST_CHECK(tbl.is_unbuffered_direct());
+        }
+    }
+
+    {
+        const std::filesystem::path st_dir = root / "sharded";
+        std::filesystem::create_directories(st_dir);
+        constexpr int k_cols = 128;
+        const std::size_t rb = static_cast<std::size_t>(k_cols) * sizeof(uint16_t);
+        auto make_rows = [&](int row_base, int count) {
+            std::vector<std::byte> out(static_cast<std::size_t>(count) * rb);
+            for (int r = 0; r < count; ++r) {
+                for (std::size_t b = 0; b < rb; ++b) {
+                    out[static_cast<std::size_t>(r) * rb + b] =
+                        static_cast<std::byte>(((row_base + r) * 29u + b * 7u + 3u) & 0xFFu);
+                }
+            }
+            return out;
+        };
+
+        const std::string pfx = "model.layers.1.ple.ple_embedding.ngram_embedding.";
+        write_safetensors_file(st_dir / "part0.safetensors",
+                               {{pfx + "shard_0.weight", 45, k_cols, make_rows(0, 45)},
+                                {pfx + "shard_1.weight", 37, k_cols, make_rows(45, 37)}});
+        write_safetensors_file(st_dir / "part1.safetensors",
+                               {{pfx + "shard_2.weight", 61, k_cols, make_rows(82, 61)}});
+        {
+            std::ofstream idx(st_dir / "model.safetensors.index.json", std::ios::trunc);
+            idx << "{\"weight_map\":{\"" << pfx << "shard_0.weight\":\"part0.safetensors\",\""
+                << pfx << "shard_1.weight\":\"part0.safetensors\",\"" << pfx
+                << "shard_2.weight\":\"part1.safetensors\"}}";
+            SEPPIA_TEST_CHECK(idx.good());
+        }
+
+        const checkpoint::Bundle bundle(st_dir);
+        constexpr int k_total_rows = 45 + 37 + 61;
+
+        std::vector<int32_t> boundary_ids{0, 14, 15, 16, 44, 45, 60, 81, 82, 97, 98, 141, 142};
+        verify_direct_vs_mmap_parity(pp, bundle, boundary_ids, false);
+
+        std::vector<int32_t> parallel_ids(1536);
+        for (std::size_t i = 0; i < parallel_ids.size(); ++i) {
+            parallel_ids[i] = static_cast<int32_t>((i * 53u + 11u) % k_total_rows);
+        }
+        verify_direct_vs_mmap_parity(pp, bundle, parallel_ids, false);
+    }
+
+    {
+        test::ScopedEnv low_ram("SEPPIA_HOST_RAM_MB", "64");
+        SEPPIA_TEST_CHECK(q4::select_ple_host_io_mode(std::size_t{32} << 20) ==
+                          q4::PleIoMode::direct);
+    }
+    if (os::host_mem_info().effective_available_bytes() > (std::size_t{8} << 30)) {
+        SEPPIA_TEST_CHECK(q4::select_ple_host_io_mode(std::size_t{1} << 20) == q4::PleIoMode::mmap);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -295,6 +491,7 @@ int main() {
     test_layer_pattern();
     test_ple_hash_parity();
     test_ple_host_table_gather_and_pretouch();
+    test_ple_direct_io_parity();
     test_memory_math_and_profiles();
     return 0;
 }

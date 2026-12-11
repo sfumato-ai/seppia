@@ -40,6 +40,16 @@ std::optional<Clock::time_point> Job::started_at() const {
     return started_at_;
 }
 
+GenerateStats Job::wait_stats() const {
+    std::unique_lock lock(mu_);
+    cv_.wait(lock, [&] { return finished_; });
+    if (stats_.has_value()) return *stats_;
+    GenerateStats fallback{};
+    fallback.prompt_tokens = static_cast<int>(prompt_ids.size());
+    fallback.reused_tokens = reused_tokens_.load(std::memory_order_acquire);
+    return fallback;
+}
+
 JobBatch Job::take(Clock::duration timeout) {
     std::unique_lock lock(mu_);
     cv_.wait_for(lock, timeout, [&] { return !tokens_.empty() || failure_.has_value() || end_; });
@@ -54,6 +64,13 @@ JobBatch Job::take(Clock::duration timeout) {
 void Job::mark_started() {
     std::lock_guard lock(mu_);
     started_at_ = Clock::now();
+}
+
+void Job::record_stats(const GenerateStats& stats) {
+    std::lock_guard lock(mu_);
+    stats_ = stats;
+    reused_tokens_.store(stats.reused_tokens > 0 ? stats.reused_tokens : 0,
+                         std::memory_order_release);
 }
 
 void Job::push(const std::vector<int32_t>& tokens) {
@@ -77,6 +94,7 @@ void Job::finish() {
     {
         std::lock_guard lock(mu_);
         end_ = true;
+        finished_ = true;
     }
     cv_.notify_all();
 }
@@ -215,6 +233,7 @@ void Scheduler::run_job(Job& job) {
         const GenerateStats st = engine_.generate(
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
             on_prefill);
+        job.record_stats(st);
         char fields[256];
         std::snprintf(fields, sizeof(fields),
                       "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",

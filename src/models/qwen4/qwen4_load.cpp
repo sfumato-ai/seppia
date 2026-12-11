@@ -2082,7 +2082,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
                         char msg[160];
                         std::snprintf(msg, sizeof(msg),
-                                      "qwen4: PLE UVA pinned (%.2f GiB, zero-copy GPU gather)",
+                                      "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
                                       static_cast<double>(ple_bytes) / k_gib_bytes);
                         log::info(msg);
                     }
@@ -2094,7 +2094,26 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 }
             }
             if (!uva_ok) {
-                w->ple_table.start_prefault();
+                const std::size_t ple_bytes = w->ple_table.total_bytes();
+                if (select_ple_host_io_mode(ple_bytes) == PleIoMode::direct) {
+                    const bool unbuffered = w->ple_table.enable_direct_io();
+                    perf::state().note(
+                        "ple_direct_io",
+                        "qwen4: host RAM tight; streaming PLE table via direct SSD reads");
+                    char msg[192];
+                    std::snprintf(
+                        msg, sizeof(msg),
+                        unbuffered ? "qwen4: PLE io=direct (%.2f GiB unbuffered SSD, 0 B host RAM)"
+                                   : "qwen4: PLE io=direct (%.2f GiB, O_DIRECT unavailable)",
+                        static_cast<double>(ple_bytes) / k_gib_bytes);
+                    log::info(msg);
+                } else {
+                    w->ple_table.start_prefault();
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg), "qwen4: PLE io=mmap (%.2f GiB)",
+                                  static_cast<double>(ple_bytes) / k_gib_bytes);
+                    log::info(msg);
+                }
             }
         }
     }

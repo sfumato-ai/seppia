@@ -679,9 +679,46 @@ Json delta_json(const text::Delta& d) {
                                    {"function", {{"arguments", tc.arguments}}}}})}};
 }
 
+Json timings_json(const GenerateStats& stats) {
+    const int cache_n = std::clamp(stats.reused_tokens, 0, std::max(0, stats.prompt_tokens));
+    const int prompt_n = std::max(0, stats.prompt_tokens - cache_n);
+    const int predicted_n = std::max(0, stats.generated_tokens);
+    const double prefill_s =
+        (std::isfinite(stats.prefill_s) && stats.prefill_s > 0.0) ? stats.prefill_s : 0.0;
+    const double decode_s =
+        (std::isfinite(stats.decode_s) && stats.decode_s > 0.0) ? stats.decode_s : 0.0;
+    const double prompt_ms = prefill_s * 1000.0;
+    const double predicted_ms = decode_s * 1000.0;
+    const double prompt_per_second = prefill_s > 0.0 ? static_cast<double>(prompt_n) / prefill_s : 0.0;
+    const double prompt_per_token_ms = prompt_n > 0 ? prompt_ms / static_cast<double>(prompt_n) : 0.0;
+    const int predicted_denom = predicted_n > 1 ? (predicted_n - 1) : predicted_n;
+    const double predicted_per_second =
+        decode_s > 0.0 ? static_cast<double>(predicted_denom) / decode_s : 0.0;
+    const double predicted_per_token_ms =
+        predicted_denom > 0 ? predicted_ms / static_cast<double>(predicted_denom) : 0.0;
+
+    Json out{
+        {"cache_n", cache_n},
+        {"prompt_n", prompt_n},
+        {"prompt_ms", prompt_ms},
+        {"prompt_per_token_ms", prompt_per_token_ms},
+        {"prompt_per_second", prompt_per_second},
+        {"predicted_n", predicted_n},
+        {"predicted_ms", predicted_ms},
+        {"predicted_per_token_ms", predicted_per_token_ms},
+        {"predicted_per_second", predicted_per_second},
+    };
+    if (stats.spec_rounds > 0) {
+        out["spec_rounds"] = stats.spec_rounds;
+        out["draft_n_accepted"] = std::max(0, stats.spec_accepted_tokens);
+    }
+    return out;
+}
+
 Json chunk_json(std::string_view id, int64_t created, std::string_view model_id, Json delta,
                 const std::optional<std::string>& finish_reason, bool include_usage,
-                std::optional<int> completion_tokens) {
+                std::optional<int> completion_tokens,
+                const std::optional<GenerateStats>& timings) {
     Json c{{"id", id},
            {"object", "chat.completion.chunk"},
            {"created", created},
@@ -696,25 +733,28 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
         c["usage"] = nullptr;
         if (completion_tokens.has_value()) c["x_completion_tokens"] = *completion_tokens;
     }
+    if (timings.has_value()) c["timings"] = timings_json(*timings);
     return c;
 }
 
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
                       int prompt_tokens, int completion_tokens, int cached_tokens,
-                      int reasoning_tokens) {
-    return Json{{"id", id},
-                {"object", "chat.completion.chunk"},
-                {"created", created},
-                {"model", model_id},
-                {"system_fingerprint", nullptr},
-                {"choices", Json::array()},
-                {"usage",
-                 usage_json(prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens)}};
+                      int reasoning_tokens, const std::optional<GenerateStats>& timings) {
+    Json out{{"id", id},
+             {"object", "chat.completion.chunk"},
+             {"created", created},
+             {"model", model_id},
+             {"system_fingerprint", nullptr},
+             {"choices", Json::array()},
+             {"usage",
+              usage_json(prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens)}};
+    if (timings.has_value()) out["timings"] = timings_json(*timings);
+    return out;
 }
 
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
                      const text::Completion& result, int prompt_tokens, int completion_tokens,
-                     int cached_tokens) {
+                     int cached_tokens, const std::optional<GenerateStats>& timings) {
     Json message{{"role", "assistant"},
                  {"content", !result.content.empty() || result.tool_calls.empty() ? Json(result.content) : Json()},
                  {"reasoning_content", result.reasoning_content.empty() ? Json() : Json(result.reasoning_content)},
@@ -728,18 +768,20 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
         }
         message["tool_calls"] = std::move(calls);
     }
-    return Json{{"id", id},
-                {"object", "chat.completion"},
-                {"created", created},
-                {"model", model_id},
-                {"system_fingerprint", nullptr},
-                {"choices",
-                 Json::array({Json{{"index", 0},
-                                   {"message", std::move(message)},
-                                   {"logprobs", nullptr},
-                                   {"finish_reason",
-                                    result.finish_reason.has_value() ? Json(*result.finish_reason) : Json()}}})},
-                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, result.reasoning_tokens)}};
+    Json out{{"id", id},
+             {"object", "chat.completion"},
+             {"created", created},
+             {"model", model_id},
+             {"system_fingerprint", nullptr},
+             {"choices",
+              Json::array({Json{{"index", 0},
+                                {"message", std::move(message)},
+                                {"logprobs", nullptr},
+                                {"finish_reason",
+                                 result.finish_reason.has_value() ? Json(*result.finish_reason) : Json()}}})},
+             {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, result.reasoning_tokens)}};
+    if (timings.has_value()) out["timings"] = timings_json(*timings);
+    return out;
 }
 
 template <class T>
