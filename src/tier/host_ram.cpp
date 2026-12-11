@@ -87,6 +87,7 @@ class HostRam final : public Store {
         const uint64_t disk_protected = is_spill_id(protected_id) ? unwrap_spill_id(protected_id) : 0;
         std::vector<SlabEvicted> evicted;
         auto alloc = slab_.alloc(entry, total_bytes, &evicted, host_protected);
+        drain_and_spill_locked(evicted, disk_protected);
         if (!alloc) {
             if (spill_tier_) {
                 if (auto disk_id =
@@ -97,7 +98,6 @@ class HostRam final : public Store {
             return std::nullopt;
         }
 
-        drain_and_spill_locked(evicted, disk_protected);
         copy_spans_d2h(pinned_.data() + alloc->offset_bytes, src, stream);
 
         cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
@@ -143,6 +143,7 @@ class HostRam final : public Store {
         const uint64_t disk_protected = is_spill_id(protected_id) ? unwrap_spill_id(protected_id) : 0;
         std::vector<SlabEvicted> evicted;
         auto alloc = slab_.alloc(entry, blob.size(), &evicted, host_protected);
+        drain_and_spill_locked(evicted, disk_protected);
         if (!alloc) {
             if (spill_tier_) {
                 if (auto disk_id =
@@ -152,7 +153,6 @@ class HostRam final : public Store {
             }
             return std::nullopt;
         }
-        drain_and_spill_locked(evicted, disk_protected);
         if (!blob.empty()) {
             std::memcpy(pinned_.data() + alloc->offset_bytes, blob.data(), blob.size());
         }
