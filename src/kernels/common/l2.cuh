@@ -27,16 +27,15 @@ enum class Evict : uint8_t {
 template <Evict E>
 inline constexpr bool k_hinted = (SEPPIA_L2_HINTS != 0) && (E != Evict::none);
 
+template <Evict E>
+inline constexpr bool k_cs_fallback = (SEPPIA_L2_HINTS == 0) && (E == Evict::first);
+
 template <class Fn>
 inline void dispatch_evict(bool evict_first, Fn&& fn) {
-#if SEPPIA_L2_HINTS
     if (evict_first) {
         fn(std::integral_constant<Evict, Evict::first>{});
         return;
     }
-#else
-    (void)evict_first;
-#endif
     fn(std::integral_constant<Evict, Evict::none>{});
 }
 
@@ -66,6 +65,10 @@ __device__ __forceinline__ uint4 ld_stream(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -86,6 +89,10 @@ __device__ __forceinline__ uint4 ld_stream_256b(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -106,6 +113,10 @@ __device__ __forceinline__ uint2 ld_stream_u2(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
                      : "=r"(r.x), "=r"(r.y)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
                      : "=r"(r.x), "=r"(r.y)
@@ -126,6 +137,8 @@ __device__ __forceinline__ uint32_t ld_stream_u32(const void* ptr, uint64_t pol)
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(v)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     }
@@ -144,6 +157,8 @@ __device__ __forceinline__ uint16_t ld_stream_u16(const void* ptr, uint64_t pol)
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
                      : "=h"(v)
                      : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     }
@@ -160,6 +175,8 @@ __device__ __forceinline__ uint32_t ld_u32_hinted(const void* ptr, uint64_t pol)
     uint32_t v;
     if constexpr (k_hinted<E>) {
         asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
     }
@@ -176,6 +193,8 @@ __device__ __forceinline__ uint16_t ld_u16_hinted(const void* ptr, uint64_t pol)
     unsigned short v;
     if constexpr (k_hinted<E>) {
         asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
     }
@@ -192,6 +211,8 @@ __device__ __forceinline__ uint8_t ld_u8_hinted(const void* ptr, uint64_t pol) {
     unsigned short v;
     if constexpr (k_hinted<E>) {
         asm volatile("ld.global.nc.L2::cache_hint.u8 %0, [%1], %2;" : "=h"(v) : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.u8 %0, [%1];" : "=h"(v) : "l"(ptr));
     } else {
         asm volatile("ld.global.nc.u8 %0, [%1];" : "=h"(v) : "l"(ptr));
     }
@@ -211,6 +232,11 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, uint64_t pol) {
         asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                      : "l"(ptr), "l"(pol)
+                     : "memory");
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                     : "l"(ptr)
                      : "memory");
     } else {
         asm volatile("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -270,6 +296,10 @@ __device__ __forceinline__ void st16(void* ptr, uint4 v, uint64_t pol) {
     if constexpr (k_hinted<E>) {
         asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;"
                      :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol)
+                     : "memory");
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("st.global.cs.v4.b32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                      : "memory");
     } else {
         asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};"

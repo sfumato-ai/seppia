@@ -62,55 +62,6 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     });
 }
 
-template <int kH, int kI, int kExperts, int k_fmt, bool k_softcap>
-void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const Expert& expert,
-                       uint16_t* out, const LaunchPolicy& policy, bool split, bool evict_first,
-                       bool enable_pdl, cudaStream_t stream, const float2* delta_gu) {
-    using D = MoeDims<kH, kI, kExperts>;
-    const auto* w = static_cast<const uint8_t*>(expert.w13);
-    const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
-    const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
-    const int gy =
-        m == 1 ? k_topk
-               : std::min(m * k_topk, k_fmt == 0 ? (policy.sms >= 100 ? 48 : 24) : 16);
-    const dim3 grid(2 * kI / k_tile, gy);
-    dispatch_bool(split, [&](auto split_c) {
-        dispatch_evict(evict_first, [&](auto evict_c) {
-            if constexpr (k_fmt == 0 && kH == 2304 && kI == 1152 && kExperts == 128) {
-                if (m == 1 && !std::decay_t<decltype(split_c)>::value) {
-                    CUDA_CHECK(pdl_launch(
-                        moe_up_m1_stream_nvfp4_interleaved_kernel<
-                            2304, 1152, k_softcap, std::decay_t<decltype(evict_c)>::value>,
-                        dim3(kI / 2), dim3(128), 0, stream, enable_pdl, x, idx, w, ws, wf, out,
-                        delta_gu));
-                    return;
-                }
-                if constexpr (k_softcap) {
-                    if (m > 1) {
-                        CUDA_CHECK(pdl_launch(
-                            moe_up_compact_w9_kernel<2304, 1152, 128, 0,
-                                                     std::decay_t<decltype(split_c)>::value, true,
-                                                     std::decay_t<decltype(evict_c)>::value>,
-                            grid, dim3(D::k_split_warps * 32), 0, stream, enable_pdl, x, idx, w, ws,
-                            wf, m, out, delta_gu));
-                        return;
-                    }
-                }
-            }
-            dispatch_bool(m == 1, [&](auto m1_c) {
-                CUDA_CHECK(pdl_launch(
-                    moe_up_compact_kernel<kH, kI, kExperts, k_fmt,
-                                          std::decay_t<decltype(split_c)>::value,
-                                          std::decay_t<decltype(m1_c)>::value, k_softcap,
-                                          std::decay_t<decltype(evict_c)>::value>,
-                    grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x, idx, w, ws, wf, m,
-                    out, delta_gu));
-            });
-        });
-    });
-}
-
-
 template <ExpertFormat k_fmt>
 struct DecodedHalfRow {
     int32_t w[8];
@@ -494,27 +445,27 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
 
     const bool split = expert.gate_up == GateUpLayout::split;
     const bool enable_pdl = policy.pdl;
-    const bool evict_first = policy.l2_evict_first;
+    const bool evict_first = resolve_evict_first(policy);
     const int gy = policy.has_clusters ? m * k_topk : std::max(k_topk, m * k_topk / k_up_slot_div);
     const dim3 grid(2 * kI / k_tile, gy);
     const bool loop = gy < m * k_topk;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (delta_gu == nullptr && policy.block_scaled_mma &&
+    if (policy.block_scaled_mma &&
         (fmt == ExpertFormat::nvfp4 || fmt == ExpertFormat::mxfp8)) {
-        detail::up_120a(x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first,
-                        enable_pdl, Shape{kH, kI, kExperts, k_topk, k_softcap}, stream);
+        detail::up_120a(x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl,
+                        Shape{kH, kI, kExperts, k_topk, k_softcap}, stream, delta_gu);
         return;
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
         if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) {
-            launch_up_compact<kH, kI, kExperts, 0, k_softcap>(
+            launch_up_fast_impl<kH, kI, kExperts, 0, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream,
                 delta_gu);
         } else if constexpr (std::decay_t<decltype(fmt_tag)>::value ==
                              ExpertFormat::mxfp8) {
-            launch_up_compact<kH, kI, kExperts, 1, k_softcap>(
+            launch_up_fast_impl<kH, kI, kExperts, 1, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream,
                 delta_gu);
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
