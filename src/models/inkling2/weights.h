@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
+#include <utility>
 
 namespace seppia::models::inkling2 {
 
@@ -65,7 +67,8 @@ struct Weights {
     cuda::MappedHost embed_host;
 };
 
-std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
-                                      const weights::Policy& policy, Stream stream);
+std::unique_ptr<Weights> load_weights(
+    const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
+    std::span<const std::pair<std::filesystem::path, float>> loras = {});
 
 }

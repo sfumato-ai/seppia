@@ -1244,6 +1244,19 @@ std::vector<std::string> matched_targets(const Stack& stack, Apply apply) {
     return out;
 }
 
+void verify_all_applied(const Stack& stack, Apply apply,
+                        const std::unordered_set<std::string>& applied, std::string_view context) {
+    const auto expected = matched_targets(stack, apply);
+    std::string missed;
+    int miss_count = 0;
+    for (const std::string& t : expected) {
+        if (applied.contains(t)) continue;
+        if (miss_count++ < 8) missed += " " + t;
+    }
+    SEPPIA_CHECK(miss_count == 0, std::string(context) + ": " + std::to_string(miss_count) +
+                                      " matched LoRA target(s) were not folded:" + missed);
+}
+
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key) {
     std::size_t bytes = 0;
     for (const PlannedItem& p : plan_target(stack, apply, key)) {
@@ -1329,6 +1342,23 @@ void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<
                 b.strength * vals[static_cast<std::size_t>(i)];
         }
     }
+}
+
+uint64_t hash_files(uint64_t seed,
+                    std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
+    uint64_t h = seed;
+    for (const auto& [lora_path, lora_scale] : loras) {
+        h = math::fnv1a64(os::path_utf8(lora_path), h);
+        h = math::fnv1a64(&lora_scale, sizeof(lora_scale), h);
+        std::error_code ec;
+        std::filesystem::path size_path = lora_path;
+        if (std::filesystem::is_directory(lora_path, ec)) {
+            size_path = lora_path / "adapter_model.safetensors";
+        }
+        const auto lora_file_bytes = std::filesystem::file_size(size_path, ec);
+        h = math::hash_combine(h, ec ? 0u : static_cast<uint64_t>(lora_file_bytes));
+    }
+    return h;
 }
 
 }  // namespace seppia::lora

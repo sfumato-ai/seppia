@@ -207,7 +207,7 @@ seppia_static_library(seppia_model_inkling2_host
   src/models/inkling2/probe.cpp
   src/models/inkling2/prompt_format.cpp
 )
-target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_text)
+target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_text seppia_lora_host)
 target_link_libraries(seppia_model_inkling2_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen4_host
@@ -422,6 +422,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_model_inkling2_host
     seppia_models_common
     seppia_kernels_control
+    seppia_lora
   )
 
   set(DRAFT_SHORTLIST_INC "${CMAKE_BINARY_DIR}/generated/models/inkling2/kernels/draft/draft_shortlist.inc")

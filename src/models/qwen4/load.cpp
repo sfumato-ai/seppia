@@ -2529,16 +2529,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     uploader.drain();
     cuda::sync_setup(stream);
     if (lora_stack) {
-        const auto expected = lora::matched_targets(*lora_stack, lora::Apply::fold);
-        std::string missed;
-        int miss_count = 0;
-        for (const std::string& t : expected) {
-            if (ld.lora_applied_targets().contains(t)) continue;
-            if (miss_count++ < 8) missed += " " + t;
-        }
-        SEPPIA_CHECK(miss_count == 0,
-                     "qwen4 load: " + std::to_string(miss_count) +
-                         " matched LoRA target(s) were not folded:" + missed);
+        lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
+                                 "qwen4 load");
         SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
                      "qwen4 load: nonfinite or FP16-overflow weight after LoRA fold");
         char msg[256];
@@ -2702,17 +2694,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
-    for (const auto& [lora_path, lora_scale] : cfg.loras) {
-        h = math::fnv1a64(os::path_utf8(lora_path), h);
-        h = math::fnv1a64(&lora_scale, sizeof(lora_scale), h);
-        std::error_code ec;
-        std::filesystem::path size_path = lora_path;
-        if (std::filesystem::is_directory(lora_path, ec)) {
-            size_path = lora_path / "adapter_model.safetensors";
-        }
-        const auto lora_file_bytes = std::filesystem::file_size(size_path, ec);
-        h = math::hash_combine(h, ec ? 0u : static_cast<uint64_t>(lora_file_bytes));
-    }
+    h = lora::hash_files(h, cfg.loras);
     if (ld.exl3_dense_count() > 0 || ld.exl3_transcoded_count() > 0 || ld.exl3_moe_layers() > 0) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));
         h = math::hash_combine(h, static_cast<uint64_t>(w->hc_head.down.format));

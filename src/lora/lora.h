@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -252,6 +253,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
 bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
 bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
 std::vector<std::string> matched_targets(const Stack& stack, Apply apply);
+void verify_all_applied(const Stack& stack, Apply apply,
+                        const std::unordered_set<std::string>& applied, std::string_view context);
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
 std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key,
                                   void* memory, Stream stream,
@@ -263,6 +266,8 @@ void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<
 
 Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept;
 uint64_t hash(const Factors& f) noexcept;
+uint64_t hash_files(uint64_t seed,
+                    std::span<const std::pair<std::filesystem::path, float>> loras) noexcept;
 bool try_slice_factors(std::span<const Factors> src, int row_begin, int count,
                        std::vector<Factors>& dst);
 uint32_t seed_of(std::string_view key) noexcept;

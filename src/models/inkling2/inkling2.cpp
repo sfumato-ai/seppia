@@ -51,7 +51,7 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     stream_ = cuda::OwnedStream::create();
     capture_stream_ = cuda::OwnedStream::create();
 
-    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get());
+    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras);
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 

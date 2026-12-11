@@ -4,7 +4,9 @@
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
+#include "core/math.h"
 #include "kernels/dense/dense.h"
+#include "lora/lora.h"
 #include "models/inkling2/weights.h"
 #include "core/log.h"
 #include "models/inkling2/name_map.h"
@@ -19,16 +21,21 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace seppia::models::inkling2 {
 inline constexpr int k_unembed_slice_rows = 16384;
+inline constexpr std::size_t k_lora_fold_scratch_bytes = std::size_t{32} << 20;
+inline constexpr double k_gib_bytes = 1024.0 * 1024.0 * 1024.0;
 using seppia::model::TensorRole;
 using seppia::model::GptqNames;
+using seppia::model::canonical_name;
 using seppia::model::gptq_names;
 using seppia::model::gguf_scale_name;
 using seppia::model::validate_gguf_arch;
@@ -69,6 +76,16 @@ class Loader {
     cuda::Heap& heap() noexcept { return heap_; }
     Stream stream() const noexcept { return stream_; }
 
+    void set_lora(const lora::Stack* lora) noexcept { lora_ = lora; }
+    bool has_lora(std::string_view key) const noexcept {
+        return lora_ != nullptr && lora::has_entries(*lora_, lora::Apply::fold, key);
+    }
+    int lora_tensors() const noexcept { return lora_tensors_; }
+    std::size_t lora_bytes() const noexcept { return lora_bytes_; }
+    const std::unordered_set<std::string>& lora_applied_targets() const noexcept {
+        return lora_applied_;
+    }
+
     std::string tensor_name(TensorRole role, int layer = -1) const {
         return is_gguf_ ? gguf_name(role, layer) : safetensors_name(role, layer);
     }
@@ -86,11 +103,16 @@ class Loader {
     }
 
     ~Loader() noexcept {
-        if (quant_stage_) cuda::drain_teardown(stream_);
+        if (quant_stage_ || lora_factor_stage_ || lora_fold_scratch_ || lora_raw_stage_) {
+            cuda::drain_teardown(stream_);
+        }
     }
 
     void release_scratch() noexcept {
         quant_stage_.reset();
+        lora_factor_stage_.reset();
+        lora_fold_scratch_.reset();
+        lora_raw_stage_.reset();
         nvfp4_raw_.clear();
         nvfp4_raw_.shrink_to_fit();
     }
@@ -132,12 +154,94 @@ class Loader {
 
     void flush() { host_stage_.flush_to(pending_, uploader_, stream_); }
 
-    void* ensure_quant_stage(std::size_t bytes) {
-        if (quant_stage_.bytes() < bytes) {
-            if (quant_stage_) cuda::sync_setup(stream_);
-            quant_stage_ = cuda::DeviceBuffer(bytes);
+    void* ensure_stage(cuda::DeviceBuffer& buf, std::size_t bytes) {
+        const std::size_t aligned = math::align_up(bytes, std::size_t{256});
+        if (buf.bytes() < aligned) {
+            if (buf) cuda::sync_setup(stream_);
+            buf = cuda::DeviceBuffer(aligned);
         }
-        return quant_stage_.data();
+        return buf.data();
+    }
+
+    void* ensure_quant_stage(std::size_t bytes) { return ensure_stage(quant_stage_, bytes); }
+
+    std::vector<lora::Factors> load_lora_factors(std::string_view key) {
+        const std::size_t fac_bytes = lora::factor_bytes(*lora_, lora::Apply::fold, key);
+        void* fac_ptr = ensure_stage(lora_factor_stage_, std::max<std::size_t>(fac_bytes, 256));
+        std::vector<lora::Factors> factors =
+            lora::read_factors(*lora_, lora::Apply::fold, key, fac_ptr, stream_, &uploader_);
+        if (!lora_fold_scratch_) lora_fold_scratch_ = cuda::DeviceBuffer(k_lora_fold_scratch_bytes);
+        return factors;
+    }
+
+    void fold_bf16_slice(void* dst_bf16, int slice_rows, int cols,
+                         std::span<const lora::Factors> factors, int row_begin = 0) {
+        bool needs_slice = (row_begin > 0);
+        if (!needs_slice) {
+            for (const lora::Factors& f : factors) {
+                if (f.row_offset + f.out_rows > slice_rows) {
+                    needs_slice = true;
+                    break;
+                }
+            }
+        }
+        if (needs_slice) {
+            std::vector<lora::Factors> sub;
+            SEPPIA_CHECK(lora::try_slice_factors(factors, row_begin, slice_rows, sub),
+                         "inkling2 load: non-sliceable LoRA adapter exceeds destination rows");
+            if (!sub.empty()) {
+                lora::fold_bf16(dst_bf16, slice_rows, cols, sub, stream_,
+                                lora_fold_scratch_.data(), lora_fold_scratch_.bytes());
+            }
+            return;
+        }
+        lora::fold_bf16(dst_bf16, slice_rows, cols, factors, stream_, lora_fold_scratch_.data(),
+                        lora_fold_scratch_.bytes());
+    }
+
+    void record_lora_applied(std::string_view key, std::size_t bytes) {
+        lora_applied_.emplace(key);
+        ++lora_tensors_;
+        lora_bytes_ += bytes;
+    }
+
+    void fold_device_bf16(std::string_view key, void* dst_bf16, int rows, int cols) {
+        const std::vector<lora::Factors> factors = load_lora_factors(key);
+        fold_bf16_slice(dst_bf16, rows, cols, factors, 0);
+        record_lora_applied(key, static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
+                                     sizeof(uint16_t));
+    }
+
+    void dequant_quant_rows_to_bf16(const checkpoint::TensorInfo& t, weights::DenseFormat fmt,
+                                    std::size_t row_bytes, void* dst_bf16, int first_row,
+                                    int rows, int cols) {
+        const std::size_t q_off = static_cast<std::size_t>(first_row) * row_bytes;
+        const std::size_t q_bytes = static_cast<std::size_t>(rows) * row_bytes;
+        const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+        const std::size_t raw_a = math::align_up(q_bytes, std::size_t{256});
+        const std::size_t split_a =
+            (fmt == weights::DenseFormat::q8_0)
+                ? math::align_up(elems + (elems / 32) * sizeof(uint16_t), std::size_t{256})
+                : 0u;
+        auto* raw_base = static_cast<std::byte*>(ensure_stage(lora_raw_stage_, raw_a + split_a));
+        const cuda::UploadSlice sl{
+            t.mapped,
+            t.file_offset + q_off,
+            q_bytes,
+            raw_base,
+            t.mapped ? nullptr : (t.data ? (t.data + q_off) : nullptr),
+        };
+        uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+        weights::Dense src{raw_base, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
+        if (fmt == weights::DenseFormat::q8_0) {
+            const std::size_t n_blk = elems / 32;
+            SEPPIA_CHECK(q_bytes == n_blk * 34, "inkling2 load: q8_0 LoRA base size mismatch");
+            std::byte* qs = raw_base + raw_a;
+            kernels::dense::split_q8_0(raw_base, n_blk, qs, qs + elems, stream_);
+            src = weights::Dense{qs, qs + elems, nullptr, nullptr, rows, cols, 0,
+                                 weights::DenseFormat::q8_0};
+        }
+        kernels::dense::dequant_rows(src, dst_bf16, stream_);
     }
 
     weights::Dense alloc_row_quant(weights::DenseFormat fmt, int rows, int cols) {
@@ -315,11 +419,21 @@ class Loader {
 
     weights::Dense load_dense_single(TensorRole role, int layer, int rows, int cols,
                                      weights::DenseFormat req_fmt, bool pad_unembed = false) {
-        if (auto gptq = try_load_gptq(role, layer, rows, cols)) return *gptq;
+        const std::string lora_key = canonical_name(role, layer);
+        const bool use_lora = has_lora(lora_key);
+        if (use_lora) {
+            SEPPIA_CHECK(gptq_ == nullptr,
+                         "inkling2 load: LoRA fold is unsupported with quant_override_dir");
+        } else if (auto gptq = try_load_gptq(role, layer, rows, cols)) {
+            return *gptq;
+        }
         SEPPIA_CHECK(req_fmt != weights::DenseFormat::int4,
                      "weights: DenseFormat::int4 requires quant_override_dir tensor");
 
         const checkpoint::TensorInfo& t = require_role(role, layer);
+        const bool quant =
+            (req_fmt == weights::DenseFormat::fp8 || req_fmt == weights::DenseFormat::int8);
+
         if (!is_float_storage(t.storage)) {
             const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported dense storage format");
@@ -329,18 +443,58 @@ class Loader {
             const std::size_t copy_rows = std::min<std::size_t>(static_cast<std::size_t>(rows), src_rows);
             SEPPIA_CHECK(copy_rows >= static_cast<std::size_t>(pad_unembed ? k_vocab_unpadded : rows),
                          "weights: quantized dense matrix has too few rows");
-            const std::size_t dst_bytes = static_cast<std::size_t>(rows) * *need_row;
-            void* d = heap_.alloc(dst_bytes, 256);
-            if (copy_rows < static_cast<std::size_t>(rows)) {
-                CUDA_CHECK(cudaMemsetAsync(d, 0, dst_bytes, stream_));
+            if (!use_lora) {
+                const std::size_t dst_bytes = static_cast<std::size_t>(rows) * *need_row;
+                void* d = heap_.alloc(dst_bytes, 256);
+                if (copy_rows < static_cast<std::size_t>(rows)) {
+                    CUDA_CHECK(cudaMemsetAsync(d, 0, dst_bytes, stream_));
+                }
+                queue_slice(t, d, 0, copy_rows * *need_row);
+                return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
             }
-            queue_slice(t, d, 0, copy_rows * *need_row);
-            return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
+
+            const std::vector<lora::Factors> factors = load_lora_factors(lora_key);
+            const int copy_n = static_cast<int>(copy_rows);
+            if (quant) {
+                weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
+                if (copy_n < rows) {
+                    CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.data), 0,
+                                               static_cast<std::size_t>(rows) * cols, stream_));
+                    CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.scales), 0,
+                                               static_cast<std::size_t>(rows) * sizeof(float),
+                                               stream_));
+                }
+                const int chunk_rows = pad_unembed ? k_unembed_slice_rows : copy_n;
+                void* stage_ptr = ensure_quant_stage(
+                    static_cast<std::size_t>(std::min(chunk_rows, copy_n)) * cols *
+                    sizeof(uint16_t));
+                for (int r = 0; r < copy_n; r += chunk_rows) {
+                    const int n = std::min(chunk_rows, copy_n - r);
+                    dequant_quant_rows_to_bf16(t, *fmt, *need_row, stage_ptr, r, n, cols);
+                    fold_bf16_slice(stage_ptr, n, cols, factors, r);
+                    quantize_rows(d, r, stage_ptr, n);
+                }
+                record_lora_applied(lora_key, static_cast<std::size_t>(rows) * cols +
+                                                  static_cast<std::size_t>(rows) * sizeof(float));
+                return d;
+            }
+            const std::size_t dst_bytes = static_cast<std::size_t>(rows) * cols * sizeof(uint16_t);
+            void* d = heap_.alloc(dst_bytes, 256);
+            if (copy_n < rows) CUDA_CHECK(cudaMemsetAsync(d, 0, dst_bytes, stream_));
+            const int chunk_rows = pad_unembed ? k_unembed_slice_rows : copy_n;
+            for (int r = 0; r < copy_n; r += chunk_rows) {
+                const int n = std::min(chunk_rows, copy_n - r);
+                auto* dst_chunk =
+                    static_cast<std::byte*>(d) + static_cast<std::size_t>(r) * cols * sizeof(uint16_t);
+                dequant_quant_rows_to_bf16(t, *fmt, *need_row, dst_chunk, r, n, cols);
+                fold_bf16_slice(dst_chunk, n, cols, factors, r);
+            }
+            record_lora_applied(lora_key, dst_bytes);
+            return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0,
+                                  weights::DenseFormat::bf16};
         }
 
-        const bool quant =
-            (req_fmt == weights::DenseFormat::fp8 || req_fmt == weights::DenseFormat::int8);
-        if (quant) {
+        if (quant && !use_lora) {
             if (auto hit = try_load_cached(role, layer, rows, cols, req_fmt)) return *hit;
         }
         const std::size_t src_row_bytes =
@@ -348,6 +502,8 @@ class Loader {
             (t.storage == weights::Storage::f32 ? 4u : 2u);
         const int src_rows = static_cast<int>(t.bytes / src_row_bytes);
         const int copy_rows = std::min(rows, src_rows);
+        std::vector<lora::Factors> factors;
+        if (use_lora) factors = load_lora_factors(lora_key);
 
         if (pad_unembed && quant) {
             weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
@@ -364,9 +520,15 @@ class Loader {
                 const int n = std::min(k_unembed_slice_rows, copy_rows - r);
                 upload_as_bf16_rows(t, stage_ptr, n, cols, r);
                 flush();
+                if (use_lora) fold_bf16_slice(stage_ptr, n, cols, factors, r);
                 quantize_rows(d, r, stage_ptr, n);
             }
-            quantized_.push_back(QuantizedRecord{role, layer, d});
+            if (use_lora) {
+                record_lora_applied(lora_key, static_cast<std::size_t>(rows) * cols +
+                                                  static_cast<std::size_t>(rows) * sizeof(float));
+            } else {
+                quantized_.push_back(QuantizedRecord{role, layer, d});
+            }
             return d;
         }
 
@@ -377,9 +539,15 @@ class Loader {
             if (copy_rows < rows) CUDA_CHECK(cudaMemsetAsync(stage_ptr, 0, stage_bytes, stream_));
             upload_as_bf16_rows(t, stage_ptr, copy_rows, cols, 0);
             flush();
+            if (use_lora) fold_bf16_slice(stage_ptr, copy_rows, cols, factors, 0);
             weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
             quantize_rows(d, 0, stage_ptr, rows);
-            quantized_.push_back(QuantizedRecord{role, layer, d});
+            if (use_lora) {
+                record_lora_applied(lora_key, static_cast<std::size_t>(rows) * cols +
+                                                  static_cast<std::size_t>(rows) * sizeof(float));
+            } else {
+                quantized_.push_back(QuantizedRecord{role, layer, d});
+            }
             return d;
         }
 
@@ -387,13 +555,23 @@ class Loader {
         void* d = heap_.alloc(dst_bytes, 256);
         if (copy_rows < rows) CUDA_CHECK(cudaMemsetAsync(d, 0, dst_bytes, stream_));
         upload_as_bf16_rows(t, d, copy_rows, cols, 0);
+        if (use_lora) {
+            flush();
+            fold_bf16_slice(d, copy_rows, cols, factors, 0);
+            record_lora_applied(lora_key, dst_bytes);
+        }
         return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0,
                               weights::DenseFormat::bf16};
     }
 
     weights::Dense load_wproj(int layer, bool full, weights::DenseFormat req_fmt) {
         const int r_rows = proj_rows(full);
-        if (auto gptq = try_load_gptq(TensorRole::attn_wproj, layer, r_rows, k_hidden)) {
+        const std::string lora_key = canonical_name(TensorRole::attn_wproj, layer);
+        const bool use_lora = has_lora(lora_key);
+        if (use_lora) {
+            SEPPIA_CHECK(gptq_ == nullptr,
+                         "inkling2 load: LoRA fold is unsupported with quant_override_dir");
+        } else if (auto gptq = try_load_gptq(TensorRole::attn_wproj, layer, r_rows, k_hidden)) {
             return *gptq;
         }
         if (is_gguf_ && find_role(TensorRole::attn_wproj, layer) != nullptr) {
@@ -415,7 +593,7 @@ class Loader {
             else if (segs[static_cast<std::size_t>(s)]->storage != first_st) all_same_quant = false;
         }
 
-        if (all_same_quant && !is_float_storage(first_st)) {
+        if (!use_lora && all_same_quant && !is_float_storage(first_st)) {
             const auto fmt = model::storage_to_dense(first_st);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported wproj segment format");
             const auto row_b = weights::storage_bytes(first_st, k_hidden, 1);
@@ -433,7 +611,7 @@ class Loader {
 
         const bool quant =
             (req_fmt == weights::DenseFormat::fp8 || req_fmt == weights::DenseFormat::int8);
-        if (quant) {
+        if (quant && !use_lora) {
             if (auto hit = try_load_cached(TensorRole::attn_wproj, layer, r_rows, k_hidden, req_fmt)) {
                 return *hit;
             }
@@ -467,13 +645,25 @@ class Loader {
             }
         }
 
-        if (quant) {
+        if (use_lora) {
             flush();
+            const std::vector<lora::Factors> factors = load_lora_factors(lora_key);
+            fold_bf16_slice(bf16_dst, r_rows, k_hidden, factors, 0);
+        }
+
+        if (quant) {
+            if (!use_lora) flush();
             weights::Dense d = alloc_row_quant(req_fmt, r_rows, k_hidden);
             quantize_rows(d, 0, bf16_dst, r_rows);
-            quantized_.push_back(QuantizedRecord{TensorRole::attn_wproj, layer, d});
+            if (use_lora) {
+                record_lora_applied(lora_key, static_cast<std::size_t>(r_rows) * k_hidden +
+                                                  static_cast<std::size_t>(r_rows) * sizeof(float));
+            } else {
+                quantized_.push_back(QuantizedRecord{TensorRole::attn_wproj, layer, d});
+            }
             return d;
         }
+        if (use_lora) record_lora_applied(lora_key, bf16_bytes);
         return weights::Dense{bf16_dst, nullptr, nullptr, nullptr, r_rows, k_hidden, 0,
                               weights::DenseFormat::bf16};
     }
@@ -580,12 +770,19 @@ class Loader {
     cuda::Heap& heap_;
     Stream stream_ = nullptr;
     const qcache::Archive* qcache_ = nullptr;
+    const lora::Stack* lora_ = nullptr;
     bool is_gguf_ = false;
     std::vector<cuda::UploadSlice> pending_;
     model::HostStage host_stage_;
     cuda::DeviceBuffer quant_stage_;
+    cuda::DeviceBuffer lora_factor_stage_;
+    cuda::DeviceBuffer lora_fold_scratch_;
+    cuda::DeviceBuffer lora_raw_stage_;
     std::vector<std::byte> nvfp4_raw_;
     std::vector<QuantizedRecord> quantized_;
+    int lora_tensors_ = 0;
+    std::size_t lora_bytes_ = 0;
+    std::unordered_set<std::string> lora_applied_;
 };
 
 void save_qcache(const std::filesystem::path& file_path, uint64_t cache_key,
@@ -676,6 +873,10 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
     layer.mlp_conv = ld.f32(TensorRole::mlp_sconv_weight, l, k_hidden * k_conv_k);
     layer.router_bias = ld.f32(TensorRole::router_bias, l, k_experts);
     layer.router_bf16 = ld.upload_bf16_from_f32(ld.host_f32(TensorRole::router_weight, l));
+    if (const std::string rkey = canonical_name(TensorRole::router_weight, l); ld.has_lora(rkey)) {
+        ld.flush();
+        ld.fold_device_bf16(rkey, const_cast<uint16_t*>(layer.router_bf16), k_experts, k_hidden);
+    }
 
     if (l > 0) {
         const std::vector<float> aq = ld.host_f32(TensorRole::attn_res_query, l);
@@ -712,6 +913,32 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
         layer.mlp1_gate_down = ld.upload_bf16_from_f32(down[3]);
         layer.mlp1_gate_forget = ld.upload_bf16_from_f32(forget[3]);
         layer.mlp1_gate_gain = ld.upload_bf16_from_f32(gain[3]);
+
+        bool flushed_ctrl = false;
+        auto fold_ctrl = [&](TensorRole r, const uint16_t* base, std::size_t elem_off, int rows,
+                             int cols) {
+            const std::string key = canonical_name(r, l);
+            if (!ld.has_lora(key)) return;
+            if (!flushed_ctrl) {
+                ld.flush();
+                flushed_ctrl = true;
+            }
+            ld.fold_device_bf16(key, const_cast<uint16_t*>(base) + elem_off, rows, cols);
+        };
+        constexpr std::size_t k_down_elems =
+            static_cast<std::size_t>(k_gate_rank) * static_cast<std::size_t>(2 * k_hidden);
+        constexpr std::size_t k_up_elems =
+            static_cast<std::size_t>(k_hidden) * static_cast<std::size_t>(k_gate_rank);
+        for (int g = 0; g < 3; ++g) {
+            const auto gu = static_cast<std::size_t>(g);
+            fold_ctrl(k_ctrl[gu][0], layer.qkv_gate_down, gu * k_down_elems, k_gate_rank,
+                      2 * k_hidden);
+            fold_ctrl(k_ctrl[gu][1], layer.qkv_gate_forget, gu * k_up_elems, k_hidden, k_gate_rank);
+            fold_ctrl(k_ctrl[gu][2], layer.qkv_gate_gain, gu * k_up_elems, k_hidden, k_gate_rank);
+        }
+        fold_ctrl(k_ctrl[3][0], layer.mlp1_gate_down, 0, k_gate_rank, 2 * k_hidden);
+        fold_ctrl(k_ctrl[3][1], layer.mlp1_gate_forget, 0, k_hidden, k_gate_rank);
+        fold_ctrl(k_ctrl[3][2], layer.mlp1_gate_gain, 0, k_hidden, k_gate_rank);
     }
 
     layer.experts = ld.load_experts(l);
@@ -719,23 +946,25 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
     return layer;
 }
 
-uint64_t compute_model_hash(const checkpoint::Bundle& bundle,
-                            const weights::Policy& resolved) noexcept {
+uint64_t compute_model_hash(const checkpoint::Bundle& bundle, const weights::Policy& resolved,
+                            std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
     uint64_t h = math::fnv1a64(os::path_utf8(bundle.path().filename()));
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.container()));
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.size()));
     h = math::hash_combine(h, weights::hash(resolved));
-    return h;
+    return lora::hash_files(h, loras);
 }
 
 }  // namespace
 
-std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
-                                      const weights::Policy& policy, Stream stream) {
+std::unique_ptr<Weights> load_weights(
+    const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
+    std::span<const std::pair<std::filesystem::path, float>> loras) {
     const checkpoint::Bundle bundle(model_path);
+    std::string gguf_arch;
     if (bundle.container() == weights::Container::gguf) {
-        const auto arch_name = bundle.gguf()->kv_string("general.architecture").value_or("");
-        validate_gguf_arch(arch_name);
+        gguf_arch = std::string(bundle.gguf()->kv_string("general.architecture").value_or(""));
+        validate_gguf_arch(gguf_arch);
     }
 
     std::unique_ptr<safetensors::Bundle> gptq_bundle;
@@ -751,7 +980,7 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
     uint64_t qc_key = 0;
     std::filesystem::path qc_path;
     std::optional<qcache::Archive> cached;
-    if (qc.enabled && !qc.dir.empty()) {
+    if (loras.empty() && qc.enabled && !qc.dir.empty()) {
         qc_key = qcache::key(qcache::fingerprint(model_path), weights::hash(policy));
         qc_path = qcache::path(qc.dir, qc_key);
         cached = qcache::load(qc_path, qc_key);
@@ -760,6 +989,30 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
     cuda::Uploader uploader;
     Loader ld(bundle, gptq_bundle.get(), uploader, w->heap, stream,
               cached.has_value() ? &(*cached) : nullptr);
+
+    const checkpoint::TensorInfo& emb = ld.require_role(TensorRole::embed);
+    const std::size_t emb_row_bytes =
+        is_float_storage(emb.storage)
+            ? static_cast<std::size_t>(k_hidden) * (emb.storage == weights::Storage::f32 ? 4u : 2u)
+            : [&] {
+                  const auto rb = weights::storage_bytes(emb.storage, k_hidden, 1);
+                  SEPPIA_CHECK(rb.has_value(), "weights: invalid embed block size");
+                  return *rb;
+              }();
+    const int emb_rows = static_cast<int>(emb.bytes / emb_row_bytes);
+
+    std::unique_ptr<lora::Stack> lora_stack;
+    if (!loras.empty()) {
+        std::vector<lora::File> lfiles;
+        lfiles.reserve(loras.size());
+        for (const auto& [path, scale] : loras) {
+            lfiles.push_back(lora::File{path, scale, lora::Apply::fold});
+        }
+        const std::vector<lora::Linear> linears = lora_linears(emb_rows);
+        lora_stack = std::make_unique<lora::Stack>(
+            lora::open(lfiles, linears, lora_policy(gguf_arch)));
+        ld.set_lora(lora_stack.get());
+    }
 
     log::progress("load", "done=0 total=" + std::to_string(k_layers) + " label=weights");
     for (int l = 0; l < k_layers; ++l) {
@@ -794,21 +1047,13 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
         w->message_queries = ld.upload_f32(mq);
     }
 
-    const checkpoint::TensorInfo& emb = ld.require_role(TensorRole::embed);
-    const std::size_t emb_row_bytes =
-        is_float_storage(emb.storage)
-            ? static_cast<std::size_t>(k_hidden) * (emb.storage == weights::Storage::f32 ? 4u : 2u)
-            : [&] {
-                  const auto rb = weights::storage_bytes(emb.storage, k_hidden, 1);
-                  SEPPIA_CHECK(rb.has_value(), "weights: invalid embed block size");
-                  return *rb;
-              }();
-    const int emb_rows = static_cast<int>(emb.bytes / emb_row_bytes);
-
     if (policy.is_embed_host) {
-        const bool direct_copy = !is_float_storage(emb.storage) || emb.storage == weights::Storage::bf16;
+        const std::string emb_key = canonical_name(TensorRole::embed);
+        const bool emb_lora = ld.has_lora(emb_key);
+        const bool direct_copy =
+            !emb_lora && (!is_float_storage(emb.storage) || emb.storage == weights::Storage::bf16);
         const weights::DenseFormat fmt =
-            is_float_storage(emb.storage) ? weights::DenseFormat::bf16 : [&] {
+            (emb_lora || is_float_storage(emb.storage)) ? weights::DenseFormat::bf16 : [&] {
                 const auto f = model::storage_to_dense(emb.storage);
                 SEPPIA_CHECK(f.has_value(), "weights: unsupported host embed format");
                 return *f;
@@ -818,7 +1063,36 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
         auto mapped = cuda::try_map(map_bytes);
         if (!mapped) throw std::runtime_error("weights: insufficient host RAM for --embed-host");
         w->embed_host = std::move(*mapped);
-        if (direct_copy) {
+        if (emb_lora) {
+            const std::vector<lora::Factors> factors = ld.load_lora_factors(emb_key);
+            const std::optional<weights::DenseFormat> src_qfmt =
+                is_float_storage(emb.storage) ? std::nullopt : model::storage_to_dense(emb.storage);
+            SEPPIA_CHECK(is_float_storage(emb.storage) || src_qfmt.has_value(),
+                         "weights: unsupported host embed format for LoRA");
+            const std::size_t slice_bytes =
+                static_cast<std::size_t>(std::min(k_unembed_slice_rows, emb_rows)) * k_hidden *
+                sizeof(uint16_t);
+            void* stage_ptr = ld.ensure_quant_stage(slice_bytes);
+            auto* host_dst = static_cast<std::byte*>(w->embed_host.data());
+            for (int r = 0; r < emb_rows; r += k_unembed_slice_rows) {
+                const int n = std::min(k_unembed_slice_rows, emb_rows - r);
+                if (is_float_storage(emb.storage)) {
+                    ld.upload_as_bf16_rows(emb, stage_ptr, n, k_hidden, r);
+                    ld.flush();
+                } else {
+                    ld.dequant_quant_rows_to_bf16(emb, *src_qfmt, emb_row_bytes, stage_ptr, r, n,
+                                                  k_hidden);
+                }
+                ld.fold_bf16_slice(stage_ptr, n, k_hidden, factors, r);
+                const std::size_t n_bytes =
+                    static_cast<std::size_t>(n) * k_hidden * sizeof(uint16_t);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    host_dst + static_cast<std::size_t>(r) * k_hidden * sizeof(uint16_t), stage_ptr,
+                    n_bytes, cudaMemcpyDeviceToHost, stream));
+                cuda::sync_download(stream);
+            }
+            ld.record_lora_applied(emb_key, map_bytes);
+        } else if (direct_copy) {
             uploader.read_host(w->embed_host.data(), emb.mapped, emb.file_offset, map_bytes,
                                emb.data);
         } else {
@@ -844,13 +1118,23 @@ std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
     ld.flush();
     uploader.drain();
     cuda::sync_setup(stream);
+
+    if (lora_stack) {
+        lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
+                                 "inkling2 load");
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "inkling2: folded LoRA into %d tensor(s) (%.3f GiB)",
+                      ld.lora_tensors(), static_cast<double>(ld.lora_bytes()) / k_gib_bytes);
+        log::info(msg);
+    }
     ld.release_scratch();
 
-    if (qc.enabled && !qc.dir.empty() && !cached.has_value() && !ld.quantized().empty()) {
+    if (loras.empty() && qc.enabled && !qc.dir.empty() && !cached.has_value() &&
+        !ld.quantized().empty()) {
         save_qcache(qc_path, qc_key, ld.quantized(), stream);
     }
 
-    w->model_hash = compute_model_hash(bundle, w->resolved_policy);
+    w->model_hash = compute_model_hash(bundle, w->resolved_policy, loras);
     return w;
 }
 

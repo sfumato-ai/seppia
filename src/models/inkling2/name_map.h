@@ -1,11 +1,13 @@
 #pragma once
 
+#include "lora/lora.h"
 #include "models/inkling2/arch.h"
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace seppia::model {
 
@@ -142,3 +144,10 @@ std::optional<std::string> canonical_to_safetensors(std::string_view name);
 std::optional<std::string> canonical_to_gguf(std::string_view name);
 
 }  // namespace seppia::model
+
+namespace seppia::models::inkling2 {
+
+std::vector<lora::Linear> lora_linears(int emb_rows);
+lora::KeyPolicy lora_policy(std::string expected_arch = {});
+
+}  // namespace seppia::models::inkling2

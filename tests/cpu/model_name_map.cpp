@@ -1,12 +1,17 @@
+#include "core/safetensors.h"
+#include "lora/lora.h"
+#include "models/inkling2/arch.h"
 #include "models/inkling2/name_map.h"
 #include "test_support.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include "models/inkling2/arch.h"
+#include <vector>
 
 namespace {
 
@@ -229,6 +234,106 @@ void test_gptq_mappings() {
     SEPPIA_TEST_THROWS((void)gptq_names(TensorRole::attn_wo, 24);, std::invalid_argument);
 }
 
+void test_inkling2_lora_mappings() {
+    namespace i2 = seppia::models::inkling2;
+    const lora::KeyPolicy policy = i2::lora_policy();
+    SEPPIA_TEST_CHECK(policy.alias != nullptr);
+
+    auto resolve = [&](std::string_view raw) {
+        return policy.alias(policy.ctx, lora::strip_prefixes(raw));
+    };
+
+    const auto lm_head = resolve("language_model.lm_head");
+    SEPPIA_TEST_CHECK(lm_head.has_value() && lm_head->target_key == "unembed" &&
+                      lm_head->row_offset == 0);
+    const auto st_unembed = resolve("model.llm.unembed.weight");
+    SEPPIA_TEST_CHECK(st_unembed.has_value() && st_unembed->target_key == "unembed");
+    const auto gguf_emb = resolve("token_embd.weight");
+    SEPPIA_TEST_CHECK(gguf_emb.has_value() && gguf_emb->target_key == "embed");
+
+    const auto q0 = resolve("language_model.layers.0.attn.wq_du");
+    SEPPIA_TEST_CHECK(q0.has_value() && q0->target_key == "layers.0.attn.wproj" &&
+                      q0->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::q)]);
+    const auto g0 = resolve("language_model.layers.0.attn.gate_attn");
+    SEPPIA_TEST_CHECK(g0.has_value() && g0->target_key == "layers.0.attn.wproj" &&
+                      g0->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::gate)]);
+    const auto r0 = resolve("language_model.layers.0.attn.wr_du");
+    SEPPIA_TEST_CHECK(r0.has_value() && r0->target_key == "layers.0.attn.wproj" &&
+                      r0->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::rel)]);
+    const auto k0 = resolve("language_model.layers.0.attn.wk_dv");
+    SEPPIA_TEST_CHECK(k0.has_value() && k0->target_key == "layers.0.attn.wproj" &&
+                      k0->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::k)]);
+    const auto v0 = resolve("language_model.layers.0.attn.wv_dv");
+    SEPPIA_TEST_CHECK(v0.has_value() && v0->target_key == "layers.0.attn.wproj" &&
+                      v0->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::v)]);
+    const auto o0 = resolve("language_model.layers.0.attn.wo_ud");
+    SEPPIA_TEST_CHECK(o0.has_value() && o0->target_key == "layers.0.attn.wo" && o0->row_offset == 0);
+    const auto router0 = resolve("blk.0.ffn_gate_inp.weight");
+    SEPPIA_TEST_CHECK(router0.has_value() && router0->target_key == "layers.0.mlp.router.weight");
+
+    SEPPIA_TEST_CHECK(!resolve("layers.0.attn.k_sconv.weight_proj").has_value());
+    const auto kd5 = resolve("model.llm.layers.5.attn.k_sconv.weight_proj");
+    SEPPIA_TEST_CHECK(kd5.has_value() && kd5->target_key == "layers.5.attn.wproj" &&
+                      kd5->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::k_dyn)]);
+
+    SEPPIA_TEST_CHECK(!resolve("layers.5.controllers.attn.down_weight").has_value());
+    const auto ctrl6 = resolve("model.llm.layers.6.controllers.attn.down_weight");
+    SEPPIA_TEST_CHECK(ctrl6.has_value() && ctrl6->target_key == "layers.6.loop.attn.down");
+
+    test::TempDir tmp("seppia_inkling2_lora");
+    const std::filesystem::path dir = tmp.child("rosetta_mini");
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream cfg(dir / "adapter_config.json", std::ios::binary);
+        cfg << R"({"r": 4, "lora_alpha": 4, "use_rslora": false})";
+    }
+    const std::vector<std::byte> a_h(static_cast<std::size_t>(4) * i2::k_hidden * 2u, std::byte{0});
+    const std::vector<std::byte> b_q(static_cast<std::size_t>(i2::k_q_heads * i2::k_head_dim) * 4u * 2u,
+                                     std::byte{0});
+    const std::vector<std::byte> b_k(static_cast<std::size_t>(i2::k_kv_dim) * 4u * 2u, std::byte{0});
+    const std::vector<std::byte> a_o(static_cast<std::size_t>(4) * (i2::k_q_heads * i2::k_head_dim) * 2u,
+                                     std::byte{0});
+    const std::vector<std::byte> b_o(static_cast<std::size_t>(i2::k_hidden) * 4u * 2u, std::byte{0});
+    const std::vector<std::byte> b_head(static_cast<std::size_t>(i2::k_vocab_padded) * 4u * 2u,
+                                        std::byte{0});
+
+    const std::vector<safetensors::WriteTensor> tensors = {
+        {"language_model.layers.0.attn.wq_du.lora_A.weight", weights::Storage::bf16,
+         {4, static_cast<uint64_t>(i2::k_hidden)}, a_h},
+        {"language_model.layers.0.attn.wq_du.lora_B.weight", weights::Storage::bf16,
+         {static_cast<uint64_t>(i2::k_q_heads * i2::k_head_dim), 4}, b_q},
+        {"language_model.layers.0.attn.wk_dv.lora_A.weight", weights::Storage::bf16,
+         {4, static_cast<uint64_t>(i2::k_hidden)}, a_h},
+        {"language_model.layers.0.attn.wk_dv.lora_B.weight", weights::Storage::bf16,
+         {static_cast<uint64_t>(i2::k_kv_dim), 4}, b_k},
+        {"language_model.layers.0.attn.wo_ud.lora_A.weight", weights::Storage::bf16,
+         {4, static_cast<uint64_t>(i2::k_q_heads * i2::k_head_dim)}, a_o},
+        {"language_model.layers.0.attn.wo_ud.lora_B.weight", weights::Storage::bf16,
+         {static_cast<uint64_t>(i2::k_hidden), 4}, b_o},
+        {"language_model.lm_head.lora_A.weight", weights::Storage::bf16,
+         {4, static_cast<uint64_t>(i2::k_hidden)}, a_h},
+        {"language_model.lm_head.lora_B.weight", weights::Storage::bf16,
+         {static_cast<uint64_t>(i2::k_vocab_padded), 4}, b_head},
+    };
+    safetensors::write_file(dir / "adapter_model.safetensors", tensors);
+
+    const std::vector<lora::File> files = {lora::File{dir, 1.0f, lora::Apply::fold}};
+    const lora::Stack stack =
+        lora::open(files, i2::lora_linears(i2::k_vocab_padded), i2::lora_policy());
+    SEPPIA_TEST_EQ(stack.stats.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(stack.stats[0].matched_adapters, std::size_t{4});
+    SEPPIA_TEST_EQ(stack.stats[0].skipped_tensors, std::size_t{0});
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "layers.0.attn.wproj"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "layers.0.attn.wo"));
+    SEPPIA_TEST_CHECK(lora::has_entries(stack, lora::Apply::fold, "unembed"));
+
+    const lora::HostFactors wp =
+        lora::read_host(stack, lora::Apply::fold, "layers.0.attn.wproj");
+    SEPPIA_TEST_EQ(wp.items.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(wp.items[0].row_offset, i2::k_seg_begin[i2::seg_index(i2::Seg::q)]);
+    SEPPIA_TEST_EQ(wp.items[1].row_offset, i2::k_seg_begin[i2::seg_index(i2::Seg::k)]);
+}
+
 }  // namespace
 
 int main() {
@@ -237,5 +342,6 @@ int main() {
         test_global_mappings();
         test_layer_mappings();
         test_gptq_mappings();
+        test_inkling2_lora_mappings();
     });
 }
