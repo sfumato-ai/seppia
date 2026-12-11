@@ -668,6 +668,46 @@ class Loader {
                               weights::DenseFormat::bf16};
     }
 
+    weights::Dense load_gate_matrix(std::span<const float> vals, int rows, int cols,
+                                    weights::DenseFormat fmt,
+                                    std::span<const TensorRole> lora_roles, int layer,
+                                    int part_rows) {
+        const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+        SEPPIA_CHECK(vals.size() == elems, "weights: gate matrix numel mismatch");
+        const bool quant = (fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8);
+        const std::size_t bf16_bytes = elems * sizeof(uint16_t);
+        void* bf16_ptr = quant ? ensure_quant_stage(bf16_bytes) : heap_.alloc(bf16_bytes, 256);
+        host_stage_.upload_bf16_to(bf16_ptr, vals, uploader_, stream_);
+
+        bool any_lora = false;
+        for (TensorRole r : lora_roles) {
+            if (has_lora(canonical_name(r, layer))) {
+                any_lora = true;
+                break;
+            }
+        }
+        if (any_lora || quant) flush();
+
+        if (any_lora) {
+            const std::size_t part_elems =
+                static_cast<std::size_t>(part_rows) * static_cast<std::size_t>(cols);
+            for (std::size_t g = 0; g < lora_roles.size(); ++g) {
+                const std::string key = canonical_name(lora_roles[g], layer);
+                if (!has_lora(key)) continue;
+                fold_device_bf16(key, static_cast<uint16_t*>(bf16_ptr) + g * part_elems,
+                                 part_rows, cols);
+            }
+        }
+
+        if (quant) {
+            weights::Dense d = alloc_row_quant(fmt, rows, cols);
+            quantize_rows(d, 0, bf16_ptr, rows);
+            return d;
+        }
+        return weights::Dense{bf16_ptr, nullptr, nullptr, nullptr, rows, cols, 0,
+                              weights::DenseFormat::bf16};
+    }
+
     weights::Expert load_experts(int layer) {
         weights::Expert ex{};
         const checkpoint::TensorInfo& w13 = require_role(TensorRole::experts_w13, layer);
@@ -935,38 +975,30 @@ Layer load_layer_impl(Loader& ld, int l, const weights::Policy& policy) {
             for (std::size_t i = 0; i < 3; ++i) out.insert(out.end(), parts[i].begin(), parts[i].end());
             return out;
         };
-        layer.qkv_gate_down = ld.upload_bf16_from_f32(concat3(down));
-        layer.qkv_gate_forget = ld.upload_bf16_from_f32(concat3(forget));
-        layer.qkv_gate_gain = ld.upload_bf16_from_f32(concat3(gain));
-        layer.mlp1_gate_down = ld.upload_bf16_from_f32(down[3]);
-        layer.mlp1_gate_forget = ld.upload_bf16_from_f32(forget[3]);
-        layer.mlp1_gate_gain = ld.upload_bf16_from_f32(gain[3]);
-
-        bool flushed_ctrl = false;
-        auto fold_ctrl = [&](TensorRole r, const uint16_t* base, std::size_t elem_off, int rows,
-                             int cols) {
-            const std::string key = canonical_name(r, l);
-            if (!ld.has_lora(key)) return;
-            if (!flushed_ctrl) {
-                ld.flush();
-                flushed_ctrl = true;
-            }
-            ld.fold_device_bf16(key, const_cast<uint16_t*>(base) + elem_off, rows, cols);
-        };
-        constexpr std::size_t k_down_elems =
-            static_cast<std::size_t>(k_gate_rank) * static_cast<std::size_t>(2 * k_hidden);
-        constexpr std::size_t k_up_elems =
-            static_cast<std::size_t>(k_hidden) * static_cast<std::size_t>(k_gate_rank);
-        for (int g = 0; g < 3; ++g) {
-            const auto gu = static_cast<std::size_t>(g);
-            fold_ctrl(k_ctrl[gu][0], layer.qkv_gate_down, gu * k_down_elems, k_gate_rank,
-                      2 * k_hidden);
-            fold_ctrl(k_ctrl[gu][1], layer.qkv_gate_forget, gu * k_up_elems, k_hidden, k_gate_rank);
-            fold_ctrl(k_ctrl[gu][2], layer.qkv_gate_gain, gu * k_up_elems, k_hidden, k_gate_rank);
-        }
-        fold_ctrl(k_ctrl[3][0], layer.mlp1_gate_down, 0, k_gate_rank, 2 * k_hidden);
-        fold_ctrl(k_ctrl[3][1], layer.mlp1_gate_forget, 0, k_hidden, k_gate_rank);
-        fold_ctrl(k_ctrl[3][2], layer.mlp1_gate_gain, 0, k_hidden, k_gate_rank);
+        const weights::DenseFormat gate_fmt =
+            (policy.wo[lu] == weights::DenseFormat::int8 ||
+             policy.wo[lu] == weights::DenseFormat::fp8)
+                ? policy.wo[lu]
+                : weights::DenseFormat::bf16;
+        const std::array<TensorRole, 3> qkv_down_roles = {k_ctrl[0][0], k_ctrl[1][0], k_ctrl[2][0]};
+        const std::array<TensorRole, 3> qkv_forget_roles = {k_ctrl[0][1], k_ctrl[1][1],
+                                                            k_ctrl[2][1]};
+        const std::array<TensorRole, 3> qkv_gain_roles = {k_ctrl[0][2], k_ctrl[1][2], k_ctrl[2][2]};
+        layer.qkv_gate_down = ld.load_gate_matrix(concat3(down), 3 * k_gate_rank, 2 * k_hidden,
+                                                  gate_fmt, qkv_down_roles, l, k_gate_rank);
+        layer.qkv_gate_forget = ld.load_gate_matrix(concat3(forget), 3 * k_hidden, k_gate_rank,
+                                                    gate_fmt, qkv_forget_roles, l, k_hidden);
+        layer.qkv_gate_gain = ld.load_gate_matrix(concat3(gain), 3 * k_hidden, k_gate_rank,
+                                                  gate_fmt, qkv_gain_roles, l, k_hidden);
+        layer.mlp1_gate_down = ld.load_gate_matrix(down[3], k_gate_rank, 2 * k_hidden, gate_fmt,
+                                                   std::span<const TensorRole>(&k_ctrl[3][0], 1), l,
+                                                   k_gate_rank);
+        layer.mlp1_gate_forget = ld.load_gate_matrix(forget[3], k_hidden, k_gate_rank, gate_fmt,
+                                                     std::span<const TensorRole>(&k_ctrl[3][1], 1),
+                                                     l, k_hidden);
+        layer.mlp1_gate_gain = ld.load_gate_matrix(gain[3], k_hidden, k_gate_rank, gate_fmt,
+                                                   std::span<const TensorRole>(&k_ctrl[3][2], 1), l,
+                                                   k_gate_rank);
     }
 
     layer.experts = ld.load_experts(l);

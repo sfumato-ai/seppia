@@ -70,6 +70,63 @@ int choose_chunk_len(int chunk_pos0, int max_end, std::span<const PromptImage> i
     return end - chunk_pos0;
 }
 
+weights::Dense slice_gate_weight(const weights::Dense& w, int gate_idx, int rows) noexcept {
+    weights::Dense sub = w;
+    sub.rows = rows;
+    const std::size_t elem_bytes =
+        (w.format == weights::DenseFormat::bf16) ? sizeof(uint16_t) : std::size_t{1};
+    sub.data = static_cast<const std::byte*>(w.data) +
+               static_cast<std::size_t>(gate_idx) * static_cast<std::size_t>(rows) *
+                   static_cast<std::size_t>(w.cols) * elem_bytes;
+    if (w.scales != nullptr) {
+        sub.scales = static_cast<const float*>(w.scales) +
+                     static_cast<std::size_t>(gate_idx) * static_cast<std::size_t>(rows);
+    }
+    return sub;
+}
+
+void run_prefill_gates(nn::Ctx& c, const dense::GateRows& rows, int num_gates, int t_len,
+                       const weights::Dense& down, const weights::Dense& forget,
+                       const weights::Dense& gain, const float* norm_w, uint16_t* out,
+                       const nn::Workspace& blas_ws, const gpu::Paths& paths, int sms) {
+    auto g_scope = c.scope();
+    auto gin = c.alloc<uint16_t>(num_gates * t_len, 2 * k_hidden);
+    auto g16 = c.alloc<uint16_t>(t_len, k_gate_rank);
+    auto fpre = c.alloc<float>(t_len, k_hidden);
+    auto gpre = c.alloc<float>(t_len, k_hidden);
+    const bool need_dequant = (down.format != weights::DenseFormat::bf16 ||
+                               forget.format != weights::DenseFormat::bf16 ||
+                               gain.format != weights::DenseFormat::bf16);
+    auto w_tmp = need_dequant ? c.alloc<uint16_t>(k_gate_rank, 2 * k_hidden)
+                              : nn::Tensor<uint16_t>{};
+    if (c.is_measuring()) return;
+    const std::size_t slab = static_cast<std::size_t>(t_len) * k_hidden;
+    dense::gate_inputs(rows, num_gates, t_len, gin.data, c.stream);
+    auto resolve_bf16 = [&](const weights::Dense& w, int g, int part_rows) -> const void* {
+        const weights::Dense sub = slice_gate_weight(w, g, part_rows);
+        if (sub.format == weights::DenseFormat::bf16) return sub.data;
+        dense::dequant_rows(sub, w_tmp.data, c.stream);
+        return w_tmp.data;
+    };
+    for (int g = 0; g < num_gates; ++g) {
+        const auto gu = static_cast<std::size_t>(g);
+        const void* d_bf16 = resolve_bf16(down, g, k_gate_rank);
+        blas::bf16_gemm(gin.data + gu * t_len * 2 * k_hidden, 2 * k_hidden, d_bf16, 2 * k_hidden,
+                        g16.data, k_gate_rank, false, t_len, k_gate_rank, 2 * k_hidden,
+                        blas_ws.data, blas_ws.bytes, c.stream, paths.prefill_gemm, sms);
+        const void* f_bf16 = resolve_bf16(forget, g, k_hidden);
+        blas::bf16_gemm(g16.data, k_gate_rank, f_bf16, k_gate_rank, fpre.data, k_hidden, true,
+                        t_len, k_hidden, k_gate_rank, blas_ws.data, blas_ws.bytes, c.stream,
+                        paths.prefill_gemm, sms);
+        const void* g_bf16 = resolve_bf16(gain, g, k_hidden);
+        blas::bf16_gemm(g16.data, k_gate_rank, g_bf16, k_gate_rank, gpre.data, k_hidden, true,
+                        t_len, k_hidden, k_gate_rank, blas_ws.data, blas_ws.bytes, c.stream,
+                        paths.prefill_gemm, sms);
+        dense::gate_apply(rows.h[g], rows.msg[g], fpre.data, gpre.data, norm_w + gu * k_hidden,
+                          t_len, out + gu * slab, c.stream);
+    }
+}
+
 }  // namespace
 
 PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
@@ -265,36 +322,6 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
     }
 }
 
-void Inkling2Runtime::prefill_gates(nn::Ctx& c, const dense::GateRows& rows, int num_gates,
-                                    int t_len, const uint16_t* down, const uint16_t* forget,
-                                    const uint16_t* gain, const float* norm_w, uint16_t* out,
-                                    const nn::Workspace& blas_ws) {
-    auto g_scope = c.scope();
-    auto gin = c.alloc<uint16_t>(num_gates * t_len, 2 * k_hidden);
-    auto g16 = c.alloc<uint16_t>(t_len, k_gate_rank);
-    auto fpre = c.alloc<float>(t_len, k_hidden);
-    auto gpre = c.alloc<float>(t_len, k_hidden);
-    if (c.is_measuring()) return;
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    const std::size_t slab = static_cast<std::size_t>(t_len) * k_hidden;
-    dense::gate_inputs(rows, num_gates, t_len, gin.data, c.stream);
-    for (int g = 0; g < num_gates; ++g) {
-        const auto gu = static_cast<std::size_t>(g);
-        blas::bf16_gemm(gin.data + gu * t_len * 2 * k_hidden, 2 * k_hidden,
-                        down + gu * k_gate_rank * 2 * k_hidden, 2 * k_hidden, g16.data, k_gate_rank,
-                        false, t_len, k_gate_rank, 2 * k_hidden, blas_ws.data, blas_ws.bytes,
-                        c.stream, paths.prefill_gemm, cfg_.facts.sms);
-        blas::bf16_gemm(g16.data, k_gate_rank, forget + gu * k_hidden * k_gate_rank, k_gate_rank,
-                        fpre.data, k_hidden, true, t_len, k_hidden, k_gate_rank, blas_ws.data,
-                        blas_ws.bytes, c.stream, paths.prefill_gemm, cfg_.facts.sms);
-        blas::bf16_gemm(g16.data, k_gate_rank, gain + gu * k_hidden * k_gate_rank, k_gate_rank,
-                        gpre.data, k_hidden, true, t_len, k_hidden, k_gate_rank, blas_ws.data,
-                        blas_ws.bytes, c.stream, paths.prefill_gemm, cfg_.facts.sms);
-        dense::gate_apply(rows.h[g], rows.msg[g], fpre.data, gpre.data, norm_w + gu * k_hidden,
-                          t_len, out + gu * slab, c.stream);
-    }
-}
-
 void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
                                           const std::vector<ChunkImageSpan>& chunk_imgs,
                                           std::span<const int32_t> chunk_tokens,
@@ -390,8 +417,9 @@ void Inkling2Runtime::prefill_visit_attn(
                 grows.h[g] = mixf.data + (layer.full ? static_cast<std::size_t>(g) : 0u) * slab;
                 grows.msg[g] = msgs_buf + static_cast<std::size_t>(g) * slab;
             }
-            prefill_gates(c, grows, 3, t_len, layer.qkv_gate_down, layer.qkv_gate_forget,
-                          layer.qkv_gate_gain, layer.attn_norm3, xin.data, blas_ws);
+            run_prefill_gates(c, grows, 3, t_len, layer.qkv_gate_down, layer.qkv_gate_forget,
+                              layer.qkv_gate_gain, layer.attn_norm3, xin.data, blas_ws, paths,
+                              cfg_.facts.sms);
         } else if (!c.is_measuring()) {
             dense::Mix ap = make_mix_args(t_len, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu],
                                           base, write, prev_mlp_edit, partial_out, attn_q, attn_nq,
@@ -630,9 +658,9 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
         dense::GateRows grows{};
         grows.h[0] = mixm.data;
         grows.msg[0] = msgs_buf + 3 * slab;
-        prefill_gates(c, grows, 1, t_len, layer.mlp1_gate_down, layer.mlp1_gate_forget,
-                      layer.mlp1_gate_gain, layer.mlp_norm, reinterpret_cast<uint16_t*>(xm.data),
-                      blas_ws);
+        run_prefill_gates(c, grows, 1, t_len, layer.mlp1_gate_down, layer.mlp1_gate_forget,
+                          layer.mlp1_gate_gain, layer.mlp_norm,
+                          reinterpret_cast<uint16_t*>(xm.data), blas_ws, paths, cfg_.facts.sms);
     } else if (!c.is_measuring()) {
         dense::Mix mp = make_mix_args(t_len, bt->mlp_blocks_dev[vu], bt->mlp_nblocks[vu], mbase, y,
                                       edit_.attn_at(v), part, layer.mlp_query, 1, layer.mlp_norm,

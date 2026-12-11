@@ -687,38 +687,48 @@ bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
 }
 
 bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared,
-                int sms_override = 0) {
+                int sms_override = 0, weights::DenseFormat fmt = weights::DenseFormat::bf16,
+                bool force_coop = false) {
     const std::size_t n = static_cast<std::size_t>(g_cnt) * m * k_h;
     const std::vector<float> h = randn(rng, h_shared ? static_cast<std::size_t>(m) * k_h : n, 1.0);
     const std::vector<float> msg = randn(rng, n, 1.0);
-    const std::vector<float> wd = randn_bf16(rng, static_cast<std::size_t>(g_cnt) * 64 * 2 * k_h, 0.02);
-    const std::vector<float> wf = randn_bf16(rng, static_cast<std::size_t>(g_cnt) * k_h * 64, 0.1);
-    const std::vector<float> wg = randn_bf16(rng, static_cast<std::size_t>(g_cnt) * k_h * 64, 0.1);
+    const DenseMat wd_m = make_dense(rng, g_cnt * 64, 2 * k_h, fmt, 0.02);
+    const DenseMat wf_m = make_dense(rng, g_cnt * k_h, 64, fmt, 0.1);
+    const DenseMat wg_m = make_dense(rng, g_cnt * k_h, 64, fmt, 0.1);
     const std::vector<float> nw = randn(rng, static_cast<std::size_t>(g_cnt) * k_h, 0.1, 1.0);
 
     DeviceArray<float> dh(h), dm(msg), dnw(nw), dof(n);
-    DeviceArray<uint16_t> dwd(to_bf16(wd)), dwf(to_bf16(wf)), dwg(to_bf16(wg)), dob(n);
+    DeviceArray<uint16_t> dob(n);
     gpu::Facts facts = ctx.facts;
     if (sms_override > 0) facts.sms = sms_override;
-    const dense::WorkspaceBytes wb = dense::workspace_bytes(facts, ctx.paths, 8);
+    gpu::Paths paths = ctx.paths;
+    if (force_coop) paths.gates_router = gpu::GatesRouterPath::coop_grid;
+    const dense::WorkspaceBytes wb = dense::workspace_bytes(facts, paths, 8);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
     DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
     CUDA_CHECK(cudaMemsetAsync(counters.get(), 0, counters.bytes(), ctx.stream.get()));
 
+    const weights::Dense wd_d = wd_m.desc();
+    const weights::Dense wf_d = wf_m.desc();
+    const weights::Dense wg_d = wg_m.desc();
     dense::Gates args{};
     args.h = dh.get();
     args.h_shared = h_shared;
     args.msg = dm.get();
     args.num_gates = g_cnt;
     args.m = m;
-    args.w_down = dwd.get();
-    args.w_forget = dwf.get();
-    args.w_gain = dwg.get();
+    args.w_down = wd_d.data;
+    args.w_forget = wf_d.data;
+    args.w_gain = wg_d.data;
+    args.w_down_scales = static_cast<const float*>(wd_d.scales);
+    args.w_forget_scales = static_cast<const float*>(wf_d.scales);
+    args.w_gain_scales = static_cast<const float*>(wg_d.scales);
+    args.weight_format = fmt;
     args.norm_w = dnw.get();
     args.out_bf16 = dob.get();
     args.out_f32 = dof.get();
     args.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
-    dense::gates(args, facts, ctx.paths, ctx.stream.get());
+    dense::gates(args, facts, paths, ctx.stream.get());
     ctx.sync();
 
     const auto got_gated = dof.download();
@@ -745,7 +755,7 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
             for (int d = 0; d < 64; ++d) {
                 double s = 0.0, s_lo = 0.0, s_hi = 0.0;
                 for (int k = 0; k < 2 * k_h; ++k) {
-                    const double w = static_cast<double>(wd[(static_cast<std::size_t>(g) * 64 + d) * 2 * k_h + k]);
+                    const double w = wd_m.ref_vals[(static_cast<std::size_t>(g) * 64 + d) * 2 * k_h + k];
                     s += w * xs[k];
                     s_lo += std::min(w * xs_lo[k], w * xs_hi[k]);
                     s_hi += std::max(w * xs_lo[k], w * xs_hi[k]);
@@ -759,8 +769,8 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
                 double df = 0.0, df_lo = 0.0, df_hi = 0.0;
                 double dg = 0.0, dg_lo = 0.0, dg_hi = 0.0;
                 for (int d = 0; d < 64; ++d) {
-                    const double wfv = static_cast<double>(wf[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]);
-                    const double wgv = static_cast<double>(wg[(static_cast<std::size_t>(g) * k_h + c) * 64 + d]);
+                    const double wfv = wf_m.ref_vals[(static_cast<std::size_t>(g) * k_h + c) * 64 + d];
+                    const double wgv = wg_m.ref_vals[(static_cast<std::size_t>(g) * k_h + c) * 64 + d];
                     df += wfv * gd[d];
                     df_lo += std::min(wfv * gd_lo[d], wfv * gd_hi[d]);
                     df_hi += std::max(wfv * gd_lo[d], wfv * gd_hi[d]);
@@ -788,8 +798,14 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
             }
         }
     }
-    bool ok = OracleCheck{"gates gated", 2e-3, 2e-3, 1.0}(got_gated, gated_ref);
-    ok &= OracleCheck{"gates out", 1.0 / 64.0, 4e-3, 0.05}(bf16_download(dob), out, &outr);
+    char tag_g[96], tag_o[96];
+    const auto fn = weights::name_of(fmt);
+    std::snprintf(tag_g, sizeof(tag_g), "gates gated g=%d m=%d %.*s%s", g_cnt, m,
+                  static_cast<int>(fn.size()), fn.data(), force_coop ? " coop" : "");
+    std::snprintf(tag_o, sizeof(tag_o), "gates out g=%d m=%d %.*s%s", g_cnt, m,
+                  static_cast<int>(fn.size()), fn.data(), force_coop ? " coop" : "");
+    bool ok = OracleCheck{tag_g, 2e-3, 2e-3, 1.0}(got_gated, gated_ref);
+    ok &= OracleCheck{tag_o, 1.0 / 64.0, 4e-3, 0.05}(bf16_download(dob), out, &outr);
     return ok;
 }
 
@@ -1017,17 +1033,18 @@ bool test_mix_router_fused(const GpuContext& ctx, Rng& rng, int m, int nb, int s
 }
 
 bool test_mix_gate_router_fused(const GpuContext& ctx, Rng& rng, int m, int nb,
-                                int sms_override = 0) {
+                                int sms_override = 0,
+                                weights::DenseFormat fmt = weights::DenseFormat::bf16) {
     const std::size_t n = static_cast<std::size_t>(m) * k_h;
     const MixBlockTable tbl(rng, nb, n);
     DeviceArray<float> dbase(randn(rng, n, 1.0)), dwrite(randn(rng, n, 0.7)),
         dmsg(randn(rng, n, 1.0));
     DeviceArray<float> dq(randn(rng, k_h, 0.05)), dnw(randn(rng, k_h, 0.1, 1.0));
-    DeviceArray<uint16_t> dwd(to_bf16(randn_bf16(rng, std::size_t{64} * 2 * k_h, 0.02))),
-        dwf(to_bf16(randn_bf16(rng, std::size_t{k_h} * 64, 0.1))),
-        dwg(to_bf16(randn_bf16(rng, std::size_t{k_h} * 64, 0.1))),
-        drw(to_bf16(randn_bf16(
-            rng, static_cast<std::size_t>(seppia::models::inkling2::k_experts) * k_h, 0.02)));
+    const DenseMat wd_m = make_dense(rng, 64, 2 * k_h, fmt, 0.02);
+    const DenseMat wf_m = make_dense(rng, k_h, 64, fmt, 0.1);
+    const DenseMat wg_m = make_dense(rng, k_h, 64, fmt, 0.1);
+    DeviceArray<uint16_t> drw(to_bf16(randn_bf16(
+        rng, static_cast<std::size_t>(seppia::models::inkling2::k_experts) * k_h, 0.02)));
     DeviceArray<float> dbias(randn(rng, seppia::models::inkling2::k_experts, 0.1));
     DeviceArray<float> mix_ref(n), mix_got(n);
     DeviceArray<uint16_t> xm_ref(n), xm_got(n);
@@ -1047,14 +1064,21 @@ bool test_mix_gate_router_fused(const GpuContext& ctx, Rng& rng, int m, int nb,
     ma.out_f32 = mix_ref.get();
     ma.m = m;
 
+    const weights::Dense wd_d = wd_m.desc();
+    const weights::Dense wf_d = wf_m.desc();
+    const weights::Dense wg_d = wg_m.desc();
     dense::Gates ga{};
     ga.h = mix_ref.get();
     ga.msg = dmsg.get();
     ga.num_gates = 1;
     ga.m = m;
-    ga.w_down = dwd.get();
-    ga.w_forget = dwf.get();
-    ga.w_gain = dwg.get();
+    ga.w_down = wd_d.data;
+    ga.w_forget = wf_d.data;
+    ga.w_gain = wg_d.data;
+    ga.w_down_scales = static_cast<const float*>(wd_d.scales);
+    ga.w_forget_scales = static_cast<const float*>(wf_d.scales);
+    ga.w_gain_scales = static_cast<const float*>(wg_d.scales);
+    ga.weight_format = fmt;
     ga.norm_w = dnw.get();
     ga.out_bf16 = xm_ref.get();
     ga.workspace = ws.view();
@@ -1083,13 +1107,16 @@ bool test_mix_gate_router_fused(const GpuContext& ctx, Rng& rng, int m, int nb,
 
     const auto xr = bf16_download(xm_ref);
     const std::vector<double> xr_d(xr.begin(), xr.end());
+    const auto fn = weights::name_of(fmt);
     char what[96];
-    std::snprintf(what, sizeof(what), "mix_gate_router M=%d nb=%d sms=%d", m, nb, ws.facts.sms);
+    std::snprintf(what, sizeof(what), "mix_gate_router M=%d nb=%d sms=%d %.*s", m, nb, ws.facts.sms,
+                  static_cast<int>(fn.size()), fn.data());
     return OracleCheck{what, 1.0 / 64.0, 4e-3, 0.05}(bf16_download(xm_got), xr_d) &&
            check_router_parity(what, idx_ref, idx_got, wts_ref, wts_got, 1e-3, 1e-4);
 }
 
-bool test_mix_pair_gates_fused(const GpuContext& ctx, Rng& rng, int m, int nb, int q_cnt) {
+bool test_mix_pair_gates_fused(const GpuContext& ctx, Rng& rng, int m, int nb, int q_cnt,
+                               weights::DenseFormat fmt = weights::DenseFormat::bf16) {
     const std::size_t n = static_cast<std::size_t>(m) * k_h;
     const MixBlockTable tbl(rng, nb, n);
     const MixBlockTable mtbl(rng, 1, n);
@@ -1098,9 +1125,9 @@ bool test_mix_pair_gates_fused(const GpuContext& ctx, Rng& rng, int m, int nb, i
     DeviceArray<float> dq(randn(rng, static_cast<std::size_t>(q_cnt) * k_h, 0.05)),
         dmq(randn(rng, std::size_t{4} * k_h, 0.05)),
         dnw(randn(rng, std::size_t{3} * k_h, 0.1, 1.0));
-    DeviceArray<uint16_t> dwd(to_bf16(randn_bf16(rng, std::size_t{3} * 64 * 2 * k_h, 0.02))),
-        dwf(to_bf16(randn_bf16(rng, std::size_t{3} * k_h * 64, 0.1))),
-        dwg(to_bf16(randn_bf16(rng, std::size_t{3} * k_h * 64, 0.1)));
+    const DenseMat wd_m = make_dense(rng, 3 * 64, 2 * k_h, fmt, 0.02);
+    const DenseMat wf_m = make_dense(rng, 3 * k_h, 64, fmt, 0.1);
+    const DenseMat wg_m = make_dense(rng, 3 * k_h, 64, fmt, 0.1);
     DeviceArray<float> h_ref(static_cast<std::size_t>(q_cnt) * n),
         h_got(static_cast<std::size_t>(q_cnt) * n);
     DeviceArray<float> msg_ref(std::size_t{4} * n), msg_got(std::size_t{4} * n);
@@ -1126,15 +1153,22 @@ bool test_mix_pair_gates_fused(const GpuContext& ctx, Rng& rng, int m, int nb, i
     mb.out_f32 = msg_ref.get();
     mb.m = m;
 
+    const weights::Dense wd_d = wd_m.desc();
+    const weights::Dense wf_d = wf_m.desc();
+    const weights::Dense wg_d = wg_m.desc();
     dense::Gates ga{};
     ga.h = h_ref.get();
     ga.h_shared = (q_cnt == 1);
     ga.msg = msg_ref.get();
     ga.num_gates = 3;
     ga.m = m;
-    ga.w_down = dwd.get();
-    ga.w_forget = dwf.get();
-    ga.w_gain = dwg.get();
+    ga.w_down = wd_d.data;
+    ga.w_forget = wf_d.data;
+    ga.w_gain = wg_d.data;
+    ga.w_down_scales = static_cast<const float*>(wd_d.scales);
+    ga.w_forget_scales = static_cast<const float*>(wf_d.scales);
+    ga.w_gain_scales = static_cast<const float*>(wg_d.scales);
+    ga.weight_format = fmt;
     ga.norm_w = dnw.get();
     ga.out_bf16 = out_ref.get();
     ga.workspace = ws.view();
@@ -1152,8 +1186,10 @@ bool test_mix_pair_gates_fused(const GpuContext& ctx, Rng& rng, int m, int nb, i
 
     const auto xr = bf16_download(out_ref);
     const std::vector<double> xr_d(xr.begin(), xr.end());
+    const auto fn = weights::name_of(fmt);
     char what[96];
-    std::snprintf(what, sizeof(what), "mix_pair_gates M=%d nb=%d q=%d", m, nb, q_cnt);
+    std::snprintf(what, sizeof(what), "mix_pair_gates M=%d nb=%d q=%d %.*s", m, nb, q_cnt,
+                  static_cast<int>(fn.size()), fn.data());
     return OracleCheck{what, 1.0 / 64.0, 4e-3, 0.05}(bf16_download(out_got), xr_d);
 }
 
@@ -2302,9 +2338,12 @@ int main() {
             const int max_barrier_ctas = (sms >= 160) ? 132 : (sms >= 112 ? 68 : 36);
             if (ctx.facts.sms * 2 >= max_barrier_ctas) {
                 for (int m : {1, 2}) {
-                    ok &= test_gates(ctx, extra_rng, 1, m, false, sms);
+                    for (auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
+                                     weights::DenseFormat::fp8}) {
+                        ok &= test_gates(ctx, extra_rng, 1, m, false, sms, fmt);
+                        ok &= test_mix_gate_router_fused(ctx, extra_rng, m, 3, sms, fmt);
+                    }
                     ok &= test_mix_router_fused(ctx, extra_rng, m, 3, sms);
-                    ok &= test_mix_gate_router_fused(ctx, extra_rng, m, 3, sms);
                 }
             }
             for (auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
@@ -2312,13 +2351,23 @@ int main() {
                 for (int m : {1, 2, 4, 8}) ok &= test_proj_conv(ctx, extra_rng, m, fmt, sms);
             }
         }
+        for (auto fmt : {weights::DenseFormat::int8, weights::DenseFormat::fp8}) {
+            ok &= test_gates(ctx, extra_rng, 3, 2, true, 0, fmt);
+            ok &= test_gates(ctx, extra_rng, 3, 2, false, 0, fmt, true);
+        }
         for (int m : {4, 8}) {
             ok &= test_mix_router_fused(ctx, extra_rng, m, 2);
-            ok &= test_mix_gate_router_fused(ctx, extra_rng, m, 3);
+            for (auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
+                             weights::DenseFormat::fp8}) {
+                ok &= test_mix_gate_router_fused(ctx, extra_rng, m, 3, 0, fmt);
+            }
         }
         for (int m : {1, 2, 4}) {
-            ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 2, 1);
-            ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 3, 3);
+            for (auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
+                             weights::DenseFormat::fp8}) {
+                ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 2, 1, fmt);
+                ok &= test_mix_pair_gates_fused(ctx, extra_rng, m, 3, 3, fmt);
+            }
         }
 
         SEPPIA_TEST_CHECK(ok);

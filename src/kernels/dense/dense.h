@@ -302,6 +302,10 @@ struct Gates {
     const void* w_down = nullptr;
     const void* w_forget = nullptr;
     const void* w_gain = nullptr;
+    const float* w_down_scales = nullptr;
+    const float* w_forget_scales = nullptr;
+    const float* w_gain_scales = nullptr;
+    weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     const float* norm_w = nullptr;
     void* out_bf16 = nullptr;
     float* out_f32 = nullptr;

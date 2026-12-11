@@ -43,12 +43,12 @@ struct Layer {
     int attn_query_count = 0;
     const float* mlp_query = nullptr;
 
-    const uint16_t* qkv_gate_down = nullptr;
-    const uint16_t* qkv_gate_forget = nullptr;
-    const uint16_t* qkv_gate_gain = nullptr;
-    const uint16_t* mlp1_gate_down = nullptr;
-    const uint16_t* mlp1_gate_forget = nullptr;
-    const uint16_t* mlp1_gate_gain = nullptr;
+    weights::Dense qkv_gate_down{};
+    weights::Dense qkv_gate_forget{};
+    weights::Dense qkv_gate_gain{};
+    weights::Dense mlp1_gate_down{};
+    weights::Dense mlp1_gate_forget{};
+    weights::Dense mlp1_gate_gain{};
 
     weights::Expert experts{};
     kernels::moe::ExpertLora experts_lora{};
