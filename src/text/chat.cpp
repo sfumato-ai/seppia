@@ -563,6 +563,16 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
     }
 
     if (dialect.framing == ChatFraming::inline_tags) {
+        const std::string_view turn_open =
+            dialect.turn_open.empty() ? dialect.probe_token : dialect.turn_open;
+        const std::string_view turn_close =
+            dialect.turn_close.empty() ? dialect.probe_token_alt : dialect.turn_close;
+        if (!turn_open.empty()) {
+            if (const auto id = tok.token_id(turn_open)) data->turn_open_id = *id;
+        }
+        if (!turn_close.empty()) {
+            if (const auto id = tok.token_id(turn_close)) data->turn_close_id = *id;
+        }
         if (!dialect.think_open.empty()) {
             if (const auto id = tok.token_id(dialect.think_open)) data->think_open_id = *id;
         }
@@ -797,6 +807,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
     } catch (const TemplateError& e) {
         throw ChatError(std::string("chat template error: ") + e.what());
     }
+    bool appended_gen_prompt = false;
     if (data_->is_inline_tags()) {
         if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
             const bool thinking_off = quant_effort ? (tier_level == "off") : !py::truthy(options.enable_thinking);
@@ -807,8 +818,20 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         prompt.text += d.turn_open;
         prompt.text += d.text_channel;
         prompt.prefill_ids = no_thinking_prefill();
+        appended_gen_prompt = true;
     }
     prompt.ids = encode_prompt(*data_, prompt.text);
+    if ((d.add_generation_prompt || appended_gen_prompt) && data_->turn_open_id >= 0 && prompt.ids.size() > 1) {
+        constexpr std::size_t k_max_gen_prompt_scan = 32;
+        const std::size_t lo =
+            prompt.ids.size() > k_max_gen_prompt_scan ? prompt.ids.size() - k_max_gen_prompt_scan : 1;
+        for (std::size_t i = prompt.ids.size(); i-- > lo;) {
+            if (prompt.ids[i] == data_->turn_open_id) {
+                prompt.gen_prompt_tokens = static_cast<int>(prompt.ids.size() - i);
+                break;
+            }
+        }
+    }
     return prompt;
 }
 

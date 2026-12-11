@@ -101,6 +101,7 @@ GenerateStats FakeEngine::generate(
             sampling,
             static_cast<int>(prompt.images.size()),
             image_tokens,
+            prompt.checkpoint_split,
         });
         if (!last_seq_.empty() && last_seq_.size() < prompt.ids.size() &&
             std::equal(last_seq_.begin(), last_seq_.end(), prompt.ids.begin())) {

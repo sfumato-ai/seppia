@@ -703,6 +703,46 @@ void test_custom_chat_dialect() {
     SEPPIA_TEST_EQ(*c.finish_reason, std::string("stop"));
 }
 
+void test_turn_boundary_gen_prompt(const ChatFormat& qwen, const ChatFormat& inkling) {
+    const nlohmann::ordered_json msgs_a = nlohmann::ordered_json::array({
+        {{"role", "user"}, {"content", "Summarize notes.txt"}},
+        {{"role", "tool"}, {"content", "file contents here"}},
+    });
+    const nlohmann::ordered_json msgs_s = nlohmann::ordered_json::array({
+        {{"role", "user"}, {"content", "Summarize notes.txt"}},
+        {{"role", "tool"}, {"content", "file contents here"}},
+        {{"role", "user"}, {"content", "Describe your most recent action."}},
+    });
+    ChatOptions think_on;
+    think_on.enable_thinking = true;
+    const RenderedPrompt a = qwen.render(msgs_a, nullptr, think_on);
+    const RenderedPrompt s = qwen.render(msgs_s, nullptr, think_on);
+    SEPPIA_TEST_CHECK(a.gen_prompt_tokens > 0);
+    SEPPIA_TEST_CHECK(static_cast<std::size_t>(a.gen_prompt_tokens) < a.ids.size());
+    const std::size_t split = a.ids.size() - static_cast<std::size_t>(a.gen_prompt_tokens);
+    SEPPIA_TEST_EQ(a.ids[split], *qwen.tokenizer().token_id("<|im_start|>"));
+    SEPPIA_TEST_CHECK(split < s.ids.size());
+    SEPPIA_TEST_CHECK(std::equal(a.ids.begin(), a.ids.begin() + static_cast<std::ptrdiff_t>(split), s.ids.begin()));
+
+    ChatOptions think_off;
+    think_off.enable_thinking = false;
+    const RenderedPrompt a_off = qwen.render(msgs_a, nullptr, think_off);
+    const RenderedPrompt s_off = qwen.render(msgs_s, nullptr, think_off);
+    SEPPIA_TEST_CHECK(a_off.gen_prompt_tokens > a.gen_prompt_tokens);
+    const std::size_t split_off = a_off.ids.size() - static_cast<std::size_t>(a_off.gen_prompt_tokens);
+    SEPPIA_TEST_EQ(a_off.ids[split_off], *qwen.tokenizer().token_id("<|im_start|>"));
+    SEPPIA_TEST_CHECK(split_off < s_off.ids.size());
+    SEPPIA_TEST_CHECK(
+        std::equal(a_off.ids.begin(), a_off.ids.begin() + static_cast<std::ptrdiff_t>(split_off), s_off.ids.begin()));
+
+    const RenderedPrompt ink_on = inkling.render(msgs_a, nullptr, think_on);
+    SEPPIA_TEST_EQ(ink_on.gen_prompt_tokens, 0);
+    const RenderedPrompt ink_off = inkling.render(msgs_a, nullptr, think_off);
+    SEPPIA_TEST_CHECK(ink_off.gen_prompt_tokens > 0);
+    const std::size_t ink_split = ink_off.ids.size() - static_cast<std::size_t>(ink_off.gen_prompt_tokens);
+    SEPPIA_TEST_EQ(ink_off.ids[ink_split], *inkling.tokenizer().token_id("<|message_model|>"));
+}
+
 }  // namespace
 
 int main() {
@@ -722,6 +762,7 @@ int main() {
         test_qwen_fallbacks(qwen);
         test_qwen_text(qwen);
         test_qwen_render(qwen);
+        test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
     });
 }

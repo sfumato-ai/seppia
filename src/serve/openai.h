@@ -39,6 +39,7 @@ struct ChatRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<int32_t> prefill_ids;
     std::vector<PromptImage> images;
+    int checkpoint_split = 0;
     int max_new_tokens = 0;
     Sampling sampling{};
     std::vector<std::string> stop;

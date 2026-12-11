@@ -32,6 +32,7 @@ class FakeEngine final : public Engine {
         Sampling sampling{};
         int image_count = 0;
         int image_tokens = 0;
+        int checkpoint_split = 0;
         int yielded_tokens = 0;
         FinishReason finish = FinishReason::stop;
         bool cancelled = false;

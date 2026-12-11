@@ -8,6 +8,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/perf.h"
+#include "seppia/kv.h"
 
 #include <cuda_runtime.h>
 
@@ -312,31 +313,71 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         reuse = ReuseMode::none;
     }
 
+    const int reused_tokens = start;
     if (static_cast<std::size_t>(start) < n) {
+        const int min_split = std::max(min_park_tokens_, kv::k_seal_sink_tokens);
+        const int split = prompt.checkpoint_split;
+        bool use_split = split > 0 && static_cast<std::size_t>(split) < n && split >= min_split;
+        if (use_split) {
+            for (const PromptImage& img : prompt.images) {
+                if (img.token_pos >= split) {
+                    use_split = false;
+                    break;
+                }
+            }
+        }
+
+        auto save_checkpoint_at = [&](std::size_t ckpt_len) {
+            wait_pending_park();
+            runtime_.save_device_checkpoint();
+            if (drafter_ != nullptr) runtime_.save_drafter_checkpoint(*drafter_);
+            checkpoint_ids_.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(ckpt_len));
+            has_checkpoint_ = true;
+            checkpoint_parked_ = false;
+        };
+
+        const bool record_taps = drafter_ != nullptr && drafter_->has_taps();
+        if (use_split && start < split) {
+            if (reuse == ReuseMode::checkpoint && has_checkpoint_ && !checkpoint_parked_) {
+                park_checkpoint();
+            }
+            const models::PrefillRequest head_req{
+                .tokens = ids.subspan(static_cast<std::size_t>(start),
+                                      static_cast<std::size_t>(split - start)),
+                .images = prompt.images,
+                .start_pos = start,
+                .record_taps = record_taps,
+                .cancel = cancel,
+            };
+            const models::PrefillResult head_pre = runtime_.prefill(head_req, drafter_);
+            if (head_pre.cancelled) {
+                return PrefillOutcome{nullptr, reused_tokens, reuse, true};
+            }
+            save_checkpoint_at(static_cast<std::size_t>(split));
+            start = split;
+        }
+
         const models::PrefillRequest req{
             .tokens = ids.subspan(static_cast<std::size_t>(start)),
-            .images = prompt.images,
+            .images = use_split ? std::span<const PromptImage>{} : prompt.images,
             .start_pos = start,
-            .record_taps = drafter_ != nullptr && drafter_->has_taps(),
+            .record_taps = record_taps,
             .cancel = cancel,
         };
         const models::PrefillResult pre = runtime_.prefill(req, drafter_);
         if (pre.cancelled) {
-            return PrefillOutcome{nullptr, start, reuse, true};
+            return PrefillOutcome{nullptr, reused_tokens, reuse, true};
         }
         last_logits_dev = pre.last_logits_dev;
         tokens_in_state_.assign(ids.begin(), ids.end());
         drafter_in_step_ = true;
 
-        wait_pending_park();
-        runtime_.save_device_checkpoint();
-        if (drafter_ != nullptr) runtime_.save_drafter_checkpoint(*drafter_);
-        checkpoint_ids_ = tokens_in_state_;
-        has_checkpoint_ = true;
-        checkpoint_parked_ = false;
+        if (!use_split || !has_checkpoint_ || start > split) {
+            save_checkpoint_at(n);
+        }
     }
 
-    return PrefillOutcome{last_logits_dev, start, reuse, false};
+    return PrefillOutcome{last_logits_dev, reused_tokens, reuse, false};
 }
 
 void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool drafter_synced) {

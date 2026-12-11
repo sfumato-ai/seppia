@@ -30,7 +30,7 @@ struct JobBatch {
 class Job {
   public:
     Job(std::vector<int32_t>&& prompt_ids, int max_new_tokens, Sampling sampling,
-        std::vector<PromptImage>&& images = {});
+        std::vector<PromptImage>&& images = {}, int checkpoint_split = 0);
 
     Job(const Job&) = delete;
     Job& operator=(const Job&) = delete;
@@ -38,6 +38,7 @@ class Job {
     const std::string id;
     const std::vector<int32_t> prompt_ids;
     const std::vector<PromptImage> images;
+    const int checkpoint_split;
     const int max_new_tokens;
     const Sampling sampling;
     const Clock::time_point submitted_at;

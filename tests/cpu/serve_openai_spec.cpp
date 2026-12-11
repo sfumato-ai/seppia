@@ -929,6 +929,7 @@ void test_stop_length_errors_and_response_format() {
         }
     }
 }
+
 void test_chat_completions_timings() {
     {
         GenerateStats st{};
@@ -1053,6 +1054,64 @@ void test_chat_completions_timings() {
     SEPPIA_TEST_CHECK(last2.at("timings").at("predicted_per_second").get<double>() > 0.0);
 }
 
+void test_anthropic_branch_checkpoint_split() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-branch";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) { return fmt.tokenizer().encode("</think>ok<|im_end|>", true); };
+    TestServer ts(std::move(cfg), fmt);
+
+    const Json tools = Json::array({{{"name", "read_file"},
+                                     {"description", "Read file"},
+                                     {"input_schema",
+                                      {{"type", "object"},
+                                       {"properties", {{"path", {{"type", "string"}}}}},
+                                       {"required", Json::array({"path"})}}}}});
+    const Json tool_res = {{"type", "tool_result"}, {"tool_use_id", "toolu_01"}, {"content", "body"}};
+    const Json base_msgs = Json::array({
+        {{"role", "user"}, {"content", "Summarize notes.txt"}},
+        {{"role", "assistant"},
+         {"content",
+          Json::array({{{"type", "tool_use"},
+                        {"id", "toolu_01"},
+                        {"name", "read_file"},
+                        {"input", {{"path", "notes.txt"}}}}})}},
+    });
+
+    Json req_a = {{"model", "qwen4-branch"},
+                  {"max_tokens", 8},
+                  {"system", "You are a coding agent."},
+                  {"tools", tools},
+                  {"messages", base_msgs}};
+    req_a["messages"].push_back({{"role", "user"}, {"content", Json::array({tool_res})}});
+
+    Json req_s = {{"model", "qwen4-branch"},
+                  {"max_tokens", 8},
+                  {"system", "You are a coding agent."},
+                  {"tools", tools},
+                  {"messages", base_msgs}};
+    req_s["messages"].push_back(
+        {{"role", "user"},
+         {"content", Json::array({tool_res, {{"type", "text"}, {"text", "Describe your action."}}})}});
+
+    const auto res_a = ts.cli.Post("/v1/messages", req_a.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res_a != nullptr && res_a->status == 200);
+    const auto res_s = ts.cli.Post("/v1/messages", req_s.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res_s != nullptr && res_s->status == 200);
+
+    const auto calls = ts.engine.calls();
+    SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
+    const auto& ca = calls[0];
+    const auto& cs = calls[1];
+    SEPPIA_TEST_CHECK(ca.checkpoint_split > 0);
+    SEPPIA_TEST_CHECK(static_cast<std::size_t>(ca.checkpoint_split) < ca.prompt_ids.size());
+    SEPPIA_TEST_CHECK(static_cast<std::size_t>(ca.checkpoint_split) < cs.prompt_ids.size());
+    SEPPIA_TEST_CHECK(std::equal(ca.prompt_ids.begin(),
+                                 ca.prompt_ids.begin() + static_cast<std::ptrdiff_t>(ca.checkpoint_split),
+                                 cs.prompt_ids.begin()));
+}
+
 }
 
 int main() {
@@ -1064,5 +1123,6 @@ int main() {
         test_cors_preflight_with_api_key();
         test_stop_length_errors_and_response_format();
         test_chat_completions_timings();
+        test_anthropic_branch_checkpoint_split();
     });
 }
