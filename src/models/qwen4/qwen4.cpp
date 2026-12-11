@@ -1067,22 +1067,35 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     }
 }
 
+bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
+    if (!cfg_.use_pruned_unembed || weights_ == nullptr) return false;
+    const weights::Dense& w = weights_->lm_head;
+    if (kernels::dense::supports_s8tc_q6k_topk(w, 1, 1)) return false;
+    if (w.data == nullptr || w.row_map != nullptr ||
+        !kernels::head::pruned::is_supported_cols(w.cols)) {
+        return false;
+    }
+    return w.format == weights::DenseFormat::q6_k || w.format == weights::DenseFormat::int8 ||
+           w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::bf16;
+}
+
+std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
+    if (!can_use_pruned_unembed() || (state_ != nullptr && state_->pruned_unembed.ready)) {
+        return 0;
+    }
+    const weights::Dense& w = weights_->lm_head;
+    const int rows = std::min(w.rows, model_.vocab_size);
+    const std::size_t idx_bytes = kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
+    const std::size_t ws_bytes =
+        kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
+    return idx_bytes + ws_bytes;
+}
+
 void Qwen4Runtime::init_pruned_unembed() {
-    if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready || cfg_.facts.cc_major >= 10) {
+    if (!can_use_pruned_unembed() || state_->pruned_unembed.ready) {
         return;
     }
     const weights::Dense& w = weights_->lm_head;
-    if (kernels::dense::supports_s8tc_q6k_topk(w, 1, 1)) {
-        return;
-    }
-    if (w.data == nullptr || w.row_map != nullptr ||
-        !kernels::head::pruned::is_supported_cols(w.cols)) {
-        return;
-    }
-    if (w.format != weights::DenseFormat::q6_k && w.format != weights::DenseFormat::int8 &&
-        w.format != weights::DenseFormat::fp8 && w.format != weights::DenseFormat::bf16) {
-        return;
-    }
     const int rows = std::min(w.rows, model_.vocab_size);
     const std::size_t idx_bytes = kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
     const std::size_t ws_bytes =
@@ -1093,12 +1106,15 @@ void Qwen4Runtime::init_pruned_unembed() {
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     if (idx_bytes == 0 || ws_bytes == 0 ||
         free_bytes < idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
+        perf::state().note("pruned_unembed_oom",
+                           "qwen4: insufficient free VRAM for pruned unembed index");
         return;
     }
     state_->pruned_unembed.index_buf = cuda::DeviceBuffer(idx_bytes);
     state_->pruned_unembed.ws_buf = cuda::DeviceBuffer(ws_bytes);
     state_->pruned_unembed.index = kernels::head::pruned::bind_index(
-        state_->pruned_unembed.index_buf.data(), idx_bytes, rows, w.cols);
+        state_->pruned_unembed.index_buf.data(), idx_bytes, rows, w.cols, cfg_.facts.sms,
+        kernels::head::pruned::default_mma_mode(cfg_.facts.cc_major));
     state_->pruned_unembed.ws =
         kernels::head::pruned::Workspace{state_->pruned_unembed.ws_buf.data(), ws_bytes};
     state_->pruned_unembed.weights = w;

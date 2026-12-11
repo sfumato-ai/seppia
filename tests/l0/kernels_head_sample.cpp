@@ -1093,6 +1093,76 @@ bool test_min_p_sampling(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_topk_softcap(GpuContext& ctx) {
+    constexpr int k_top_k = 4;
+    constexpr int k_batch = 256;
+    constexpr int k_rounds = 16;
+    constexpr int k_trials = k_batch * k_rounds;
+    const std::vector<int32_t> base_ids = {101, 202, 303, 404};
+    const std::vector<float> base_vals = {120.0f, 60.0f, 30.0f, 0.0f};
+    std::vector<int32_t> h_ids(static_cast<std::size_t>(k_batch) * k_top_k);
+    std::vector<float> h_vals(static_cast<std::size_t>(k_batch) * k_top_k);
+    for (int r = 0; r < k_batch; ++r) {
+        for (int k = 0; k < k_top_k; ++k) {
+            h_ids[static_cast<std::size_t>(r) * k_top_k + k] = base_ids[k];
+            h_vals[static_cast<std::size_t>(r) * k_top_k + k] = base_vals[k];
+        }
+    }
+    DeviceArray<int32_t> d_ids(h_ids);
+    DeviceArray<float> d_vals(h_vals);
+    DeviceArray<int32_t> d_out(k_batch);
+
+    const head::SamplingParams sp_cap{
+        .temperature = 1.0f, .top_k = k_top_k, .top_p = 1.0f, .softcap = 30.0f, .min_p = 0.0f};
+    const std::vector<double> ref_p = probs_oracle(base_vals, k_top_k, sp_cap);
+    SEPPIA_TEST_CHECK(ref_p[0] > 0.3 && ref_p[0] < 0.75);
+    SEPPIA_TEST_CHECK(ref_p[1] > 0.15 && ref_p[1] < 0.5);
+
+    std::vector<int> counts(k_top_k, 0);
+    head::SamplerRng sr{424242, 0};
+    for (int rd = 0; rd < k_rounds; ++rd) {
+        head::sample_topk(d_ids.get(), d_vals.get(), k_batch, k_top_k, sp_cap, sr, d_out.get(),
+                          ctx.stream.get());
+        ctx.sync();
+        const auto toks = d_out.download();
+        for (int r = 0; r < k_batch; ++r) {
+            const int32_t tok = toks[static_cast<std::size_t>(r)];
+            int slot = -1;
+            for (int k = 0; k < k_top_k; ++k) {
+                if (base_ids[static_cast<std::size_t>(k)] == tok) slot = k;
+            }
+            if (slot < 0) return false;
+            ++counts[static_cast<std::size_t>(slot)];
+        }
+    }
+
+    bool ok = true;
+    double max_err = 0.0;
+    for (int k = 0; k < k_top_k; ++k) {
+        const double emp = static_cast<double>(counts[static_cast<std::size_t>(k)]) / k_trials;
+        const double err = std::fabs(emp - ref_p[static_cast<std::size_t>(k)]);
+        max_err = std::max(max_err, err);
+        if (err > 0.03) ok = false;
+    }
+
+    const head::SamplingParams sp_nocap{
+        .temperature = 1.0f, .top_k = k_top_k, .top_p = 1.0f, .softcap = 0.0f, .min_p = 0.0f};
+    head::SamplerRng sr_nc{424242, 0};
+    head::sample_topk(d_ids.get(), d_vals.get(), 64, k_top_k, sp_nocap, sr_nc, d_out.get(),
+                      ctx.stream.get());
+    ctx.sync();
+    const auto nocap_toks = d_out.download();
+    int nocap_top0 = 0;
+    for (int r = 0; r < 64; ++r) {
+        if (nocap_toks[static_cast<std::size_t>(r)] == base_ids[0]) ++nocap_top0;
+    }
+    if (nocap_top0 != 64) ok = false;
+
+    std::printf("%s sample_topk softcap=30.0 distribution (max_err=%.4f, nocap_top0=%d/64)\n",
+                ok ? "PASS" : "FAIL", max_err, nocap_top0);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1108,6 +1178,7 @@ int main() {
         ok &= test_bitmask_and_softcap(ctx, rng);
         ok &= test_penalties_bias_and_counts(ctx, rng);
         ok &= test_min_p_sampling(ctx, rng);
+        ok &= test_topk_softcap(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

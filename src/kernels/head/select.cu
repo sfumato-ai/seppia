@@ -341,14 +341,16 @@ residual_fallback_kernel(const float* __restrict__ p, int vocab, const float* __
 
 __device__ __forceinline__ void compute_sorted_topk_probs(const float* vals, int k,
                                                           float temperature, float top_p,
-                                                          float min_p, float* probs) {
+                                                          float min_p, float softcap,
+                                                          float* probs) {
     const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
-    const float zmax = vals[0] * inv_t;
+    const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const float zmax = transform_logit(vals[0], softcap, inv_sc, inv_t);
     const float min_z =
         (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax)) : -CUDART_INF_F;
     float sum = 0.0f;
     for (int i = 0; i < k; ++i) {
-        const float z = vals[i] * inv_t;
+        const float z = transform_logit(vals[i], softcap, inv_sc, inv_t);
         const float w = (i == 0 || z >= min_z) ? expf(z - zmax) : 0.0f;
         probs[i] = w;
         sum += w;
@@ -400,7 +402,7 @@ __device__ __forceinline__ int32_t sample_cdf_topk(const int32_t* ids, const flo
 
 __global__ void __launch_bounds__(32)
 sample_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals,
-                   int rows, int top_k, float temperature, float top_p, float min_p,
+                   int rows, int top_k, float temperature, float top_p, float min_p, float softcap,
                    unsigned long long seed, unsigned long long counter,
                    int32_t* __restrict__ out) {
     __shared__ float probs[k_max_pruned_topk];
@@ -408,7 +410,7 @@ sample_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict
     if (r >= rows || threadIdx.x != 0) return;
     const int32_t* ids = topk_ids + static_cast<std::size_t>(r) * top_k;
     const float* vals = topk_vals + static_cast<std::size_t>(r) * top_k;
-    compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, probs);
+    compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
     const float u = static_cast<float>(random_bits(seed, counter + static_cast<unsigned long long>(r),
                                                    0x544F504Bu, 0u)) *
                     (1.0f / 16777216.0f);
@@ -421,8 +423,9 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
                           const int32_t* __restrict__ drafts, const int32_t* __restrict__ count_dev,
                           int n_cap, const int32_t* __restrict__ sparse_ids,
                           const float* __restrict__ sparse_probs, int sparse_stride, int sparse_k,
-                          float temperature, float top_p, float min_p, unsigned long long seed,
-                          unsigned long long counter, AcceptResult* __restrict__ out) {
+                          float temperature, float top_p, float min_p, float softcap,
+                          unsigned long long seed, unsigned long long counter,
+                          AcceptResult* __restrict__ out) {
     __shared__ float probs[k_max_pruned_topk];
     __shared__ float resid[k_max_pruned_topk];
     if (threadIdx.x != 0) return;
@@ -434,7 +437,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
         for (; acc < n; ++acc) {
             const int32_t* ids = topk_ids + static_cast<std::size_t>(acc) * top_k;
             const float* vals = topk_vals + static_cast<std::size_t>(acc) * top_k;
-            compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, probs);
+            compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
             const float u =
                 static_cast<float>(random_bits(seed, counter + static_cast<unsigned long long>(acc),
                                                0x544F504Bu, 0u)) *
@@ -448,7 +451,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
         }
         const int32_t* ids = topk_ids + static_cast<std::size_t>(acc) * top_k;
         const float* vals = topk_vals + static_cast<std::size_t>(acc) * top_k;
-        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, probs);
+        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
         const float u =
             static_cast<float>(random_bits(seed, counter + static_cast<unsigned long long>(acc),
                                            0x544F504Bu, 0u)) *
@@ -462,7 +465,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
     for (; acc < n; ++acc) {
         const int32_t* ids = topk_ids + static_cast<std::size_t>(acc) * top_k;
         const float* vals = topk_vals + static_cast<std::size_t>(acc) * top_k;
-        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, probs);
+        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
         const int32_t d = drafts[acc];
         float pd = 0.0f;
         for (int k = 0; k < top_k; ++k) {
@@ -486,7 +489,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
     const int32_t* ids = topk_ids + static_cast<std::size_t>(acc) * top_k;
     const float* vals = topk_vals + static_cast<std::size_t>(acc) * top_k;
     if (acc == n) {
-        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, probs);
+        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
     }
     float rsum = 0.0f;
     if (acc < n) {
@@ -556,7 +559,7 @@ __global__ void __launch_bounds__(32)
 verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
                                const float* __restrict__ topk_vals, int top_k,
                                const TreeSpec* __restrict__ tree_spec, float temperature,
-                               float top_p, float min_p, unsigned long long seed,
+                               float top_p, float min_p, float softcap, unsigned long long seed,
                                unsigned long long counter, AcceptResult* __restrict__ accept_out,
                                TreeCommit* __restrict__ commit_out,
                                int32_t* __restrict__ emitted_out) {
@@ -569,7 +572,7 @@ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
     for (;;) {
         const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * top_k;
         const float* vals = topk_vals + static_cast<std::size_t>(cur) * top_k;
-        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, probs);
+        compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
         const float u =
             static_cast<float>(
                 random_bits(seed, counter + static_cast<unsigned long long>(accepted),
@@ -780,8 +783,8 @@ void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int 
     const unsigned long long ctr = rng.counter;
     rng.counter += static_cast<uint64_t>(rows);
     sample_topk_kernel<<<static_cast<unsigned>(rows), 32, 0, stream>>>(
-        topk_ids, topk_vals, rows, top_k, params.temperature, params.top_p, params.min_p, rng.seed,
-        ctr, out);
+        topk_ids, topk_vals, rows, top_k, params.temperature, params.top_p, params.min_p,
+        params.softcap, rng.seed, ctr, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -807,8 +810,8 @@ void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, 
         topk_ids, topk_vals, m, top_k, proposal.tokens_dev, proposal.count_dev, n_cap,
         use_sparse ? proposal.sparse_ids_dev : nullptr,
         use_sparse ? proposal.sparse_probs_dev : nullptr, proposal.sparse_stride_elems,
-        proposal.sparse_k_elems, params.temperature, params.top_p, params.min_p, rng.seed, ctr,
-        out);
+        proposal.sparse_k_elems, params.temperature, params.top_p, params.min_p, params.softcap,
+        rng.seed, ctr, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -832,7 +835,7 @@ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, in
                  "head::verify_accept_tree_topk: invalid top_k");
     verify_accept_tree_topk_kernel<<<1, 32, 0, stream>>>(
         topk_ids, topk_vals, top_k, tree_spec, params.temperature, params.top_p, params.min_p,
-        rng_seed, rng_counter, accept_out, commit_out, emitted_out);
+        params.softcap, rng_seed, rng_counter, accept_out, commit_out, emitted_out);
     CUDA_CHECK(cudaGetLastError());
 }
 

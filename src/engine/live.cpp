@@ -162,8 +162,10 @@ class LiveEngine final : public Engine {
             has_native_mtp &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
              (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
+        const std::size_t fit_margin_bytes =
+            k_auto_fit_margin_bytes + runtime_->finalize_reserve_bytes();
         const int draft_ctx =
-            fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config(),
+            fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", runtime_->config(),
                              runtime_->kv_format());
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
@@ -181,7 +183,7 @@ class LiveEngine final : public Engine {
         log::progress("load", "done=0 total=0 label=warmup");
         const int fitted_ctx =
             drafter_ ? std::min(draft_ctx,
-                                fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine",
+                                fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine",
                                                  runtime_->config(), runtime_->kv_format()))
                      : draft_ctx;
         runtime_->finalize_ctx_and_graphs(fitted_ctx);

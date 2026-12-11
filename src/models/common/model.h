@@ -123,6 +123,7 @@ class ModelRuntime {
         return nullptr;
     }
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
+    virtual std::size_t finalize_reserve_bytes() const noexcept { return 0; }
     virtual void finalize_ctx_and_graphs(int fitted_ctx_tokens) = 0;
     virtual void reset_state() = 0;
 

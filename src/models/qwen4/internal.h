@@ -406,6 +406,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<draft::Drafter> make_native_drafter(
         draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
+    std::size_t finalize_reserve_bytes() const noexcept override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
 
@@ -492,6 +493,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
+    bool can_use_pruned_unembed() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);

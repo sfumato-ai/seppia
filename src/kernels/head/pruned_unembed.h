@@ -17,8 +17,24 @@ inline constexpr int k_max_top_k = 64;
 inline constexpr int k_words_per_plane = k_hidden / 32;
 inline constexpr int k_k_tiles = k_hidden / 256;
 inline constexpr int k_max_k_tiles = k_max_hidden / 256;
-inline constexpr int k_pass1_ctas = 164;
+inline constexpr int k_max_ctas = 512;
 inline constexpr std::size_t k_align_bytes = 256;
+
+enum class MmaMode : uint8_t {
+    auto_select = 0,
+    b1_xor = 1,
+    s8 = 2,
+};
+
+constexpr int default_pass1_ctas(int sms) noexcept {
+    if (sms <= 0) return 164;
+    const int n = sms * 2;
+    return n < k_max_ctas ? n : k_max_ctas;
+}
+
+constexpr MmaMode default_mma_mode(int cc_major) noexcept {
+    return cc_major >= 10 ? MmaMode::s8 : MmaMode::b1_xor;
+}
 
 static_assert(k_hidden == 2304 && (k_hidden % 256) == 0);
 static_assert(k_words_per_plane == 72 && k_k_tiles == 9);
@@ -49,6 +65,8 @@ struct Index {
     double* mu_acc = nullptr;
     int rows = 0;
     int cols = 0;
+    int pass1_ctas = 0;
+    MmaMode mma_mode = MmaMode::auto_select;
 };
 
 struct Workspace {
@@ -100,9 +118,9 @@ inline constexpr std::size_t k_bplanes_bytes =
 
 inline constexpr std::size_t k_header_bytes = math::align_up(
     k_bplanes_bytes +
-        sizeof(float) * (6 * k_max_rows + k_max_rows * k_pass1_ctas + k_max_rows * k_max_top_k) +
+        sizeof(float) * (6 * k_max_rows + k_max_rows * k_max_ctas + k_max_rows * k_max_top_k) +
         sizeof(uint64_t) * k_max_rows +
-        sizeof(int32_t) * (k_max_rows * k_pass1_ctas + k_max_rows * k_max_top_k) +
+        sizeof(int32_t) * (k_max_rows + k_max_rows * k_max_ctas + k_max_rows * k_max_top_k) +
         sizeof(uint32_t) * 16,
     k_align_bytes);
 
@@ -113,13 +131,14 @@ constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     const std::size_t est = math::align_up(est_slots * v * sizeof(float), k_align_bytes);
     const std::size_t surv_rows = math::align_up(3 * v * sizeof(int32_t), k_align_bytes);
     const std::size_t surv_masks = math::align_up(3 * v * sizeof(uint8_t), k_align_bytes);
-    const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_pass1_ctas * k_max_top_k;
+    const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_max_ctas * k_max_top_k;
     const std::size_t topk_vals = math::align_up(topk_elems * sizeof(float), k_align_bytes);
     const std::size_t topk_ids = math::align_up(topk_elems * sizeof(int32_t), k_align_bytes);
     return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
 }
 
-inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden) noexcept {
+inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden, int sms = 0,
+                        MmaMode mma_mode = MmaMode::auto_select) noexcept {
     const IndexBytes b = index_bytes(rows, cols);
     if (!base || b.total_bytes == 0 || bytes < b.total_bytes) return Index{};
     auto* p = static_cast<uint8_t*>(base);
@@ -147,6 +166,8 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hi
     idx.mu_acc = reinterpret_cast<double*>(p);
     idx.rows = rows;
     idx.cols = cols;
+    idx.pass1_ctas = sms > 0 ? default_pass1_ctas(sms) : 0;
+    idx.mma_mode = mma_mode;
     return idx;
 }
 

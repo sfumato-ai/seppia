@@ -10,6 +10,7 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/moe.h"
+#include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/spec_helpers.h"
 #include "models/inkling2/arch.h"
@@ -62,6 +63,17 @@ struct TreeSpecRuntime {
         accept_ready = false;
         bound_prop = nullptr;
     }
+};
+
+struct TopkGraphKey {
+    int top_k = 0;
+    bool use_pruned = false;
+    bool operator==(const TopkGraphKey&) const noexcept = default;
+};
+
+struct TopkGraphPayload {
+    int32_t* ids_dev = nullptr;
+    float* vals_dev = nullptr;
 };
 
 struct PrunedUnembed {
@@ -138,6 +150,7 @@ class Inkling2Runtime final : public ModelRuntime {
     draft::SharedWeights shared_drafter_weights() const noexcept override;
     kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
+    std::size_t finalize_reserve_bytes() const noexcept override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
     void set_inputs(std::span<const int32_t> tokens, int position) override;
@@ -173,6 +186,11 @@ class Inkling2Runtime final : public ModelRuntime {
 
   private:
     void init_segments();
+    bool can_use_pruned_unembed() const noexcept;
+    void emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, int32_t*& ids_out,
+                         float*& vals_out);
+    void run_topk_step1(int top_k, bool use_pruned, const kernels::head::SamplingParams& params,
+                        kernels::head::SamplerRng& rng);
     void sample_one_row(const float* logits_dev, const kernels::head::SamplingParams& params,
                         kernels::head::SamplerRng& rng, int32_t* out_dev, Stream s);
     int32_t sample_host_token(const float* logits_dev, const kernels::head::SamplingParams& sp,
@@ -273,6 +291,7 @@ class Inkling2Runtime final : public ModelRuntime {
     std::array<cuda::Event, 2> chain_done_;
     std::array<cuda::Graph, k_decode_widths.size()> step_graphs_;
     cuda::Graph greedy_step1_graph_;
+    model::GraphCache<TopkGraphKey, TopkGraphPayload, 8> topk_step1_graphs_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
     std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};
