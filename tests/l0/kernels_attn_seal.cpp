@@ -583,7 +583,7 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
 }
 
 bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0, int t_len,
-                      bool fused_rel) {
+                      bool fused_rel, bool pass_cur = false) {
     const int n_total = pos0 + t_len;
     const kv::Spec sp = kv::spec(fmt);
     const std::size_t nblks = kv::blocks(fmt, n_total);
@@ -607,15 +607,15 @@ bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0,
         pack_sealed_chunk(ctx, fmt, dk0.get(), dv0.get(), pos0, 0, dk.get(), dv.get(), da.get(),
                           dks.get(), dvs.get(), dkw.get(), dvw.get());
     }
-    {
-        const std::size_t off = static_cast<std::size_t>(pos0) * k_hkv * k_d;
-        const std::size_t n1 = static_cast<std::size_t>(t_len) * k_hkv * k_d;
-        DeviceArray<uint16_t> dk1(std::span<const uint16_t>(k_bf16.data() + off, n1));
-        DeviceArray<uint16_t> dv1(std::span<const uint16_t>(v_bf16.data() + off, n1));
-        pack_sealed_chunk(ctx, fmt, dk1.get(), dv1.get(), t_len, pos0, dk.get(), dv.get(), da.get(),
-                          dks.get(), dvs.get(), dkw.get(), dvw.get());
-        ctx.sync();
-    }
+    DeviceArray<uint16_t> dk_cur(
+        std::span<const uint16_t>(k_bf16.data() + static_cast<std::size_t>(pos0) * k_hkv * k_d,
+                                  static_cast<std::size_t>(t_len) * k_hkv * k_d));
+    DeviceArray<uint16_t> dv_cur(
+        std::span<const uint16_t>(v_bf16.data() + static_cast<std::size_t>(pos0) * k_hkv * k_d,
+                                  static_cast<std::size_t>(t_len) * k_hkv * k_d));
+    pack_sealed_chunk(ctx, fmt, dk_cur.get(), dv_cur.get(), t_len, pos0, dk.get(), dv.get(), da.get(),
+                      dks.get(), dvs.get(), dkw.get(), dvw.get());
+    ctx.sync();
 
     const auto hk = dk.download();
     const auto hv = dv.download();
@@ -659,16 +659,33 @@ bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0,
     pf.proj = dproj.get();
     pf.proj_ld = k_cols;
     pf.out = dout.get();
+    if (pass_cur) {
+        pf.k_cur = dk_cur.get();
+        pf.v_cur = dv_cur.get();
+    }
     attn::prefill(pf, ctx.facts, ctx.paths, ctx.stream.get());
     ctx.sync();
 
     const std::vector<float> got = bf16_download(dout);
     std::vector<double> ref(got.size(), 0.0);
+    const int cur_pos_start =
+        pass_cur ? std::max(k_p, ((pos0 + k_blk - 1) / k_blk) * k_blk) : n_total;
     for (int g = 0; g < k_hkv; ++g) {
         std::vector<std::array<double, k_d>> k_all(n_total), v_all(n_total);
         for (int t = 0; t < n_total; ++t) {
-            k_all[t] = read_3region_row(hk, ha, hks, hkw, fmt, false, n_total, g, t);
-            v_all[t] = read_3region_row(hv, ha, hvs, hvw, fmt, true, n_total, g, t);
+            if (t >= cur_pos_start) {
+                std::array<double, k_d> rk{}, rv{};
+                for (int d = 0; d < k_d; ++d) {
+                    const std::size_t idx = (static_cast<std::size_t>(t) * k_hkv + g) * k_d + d;
+                    rk[d] = kh[idx];
+                    rv[d] = vh[idx];
+                }
+                k_all[t] = rotate_seal_cpu(rk);
+                v_all[t] = rotate_seal_cpu(rv);
+            } else {
+                k_all[t] = read_3region_row(hk, ha, hks, hkw, fmt, false, n_total, g, t);
+                v_all[t] = read_3region_row(hv, ha, hvs, hvw, fmt, true, n_total, g, t);
+            }
         }
         for (int ti = 0; ti < t_len; ++ti) {
             const int qpos = pos0 + ti;
@@ -718,8 +735,9 @@ bool run_prefill_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int pos0,
     }
 
     char label[128];
-    std::snprintf(label, sizeof(label), "prefill_seal %s pos0=%d len=%d fused=%d",
-                  std::string(kv::name_of(fmt)).c_str(), pos0, t_len, fused_rel ? 1 : 0);
+    std::snprintf(label, sizeof(label), "prefill_seal %s pos0=%d len=%d fused=%d cur=%d",
+                  std::string(kv::name_of(fmt)).c_str(), pos0, t_len, fused_rel ? 1 : 0,
+                  pass_cur ? 1 : 0);
     OracleCheck chk{label, 0.025, 0.02, 1.0};
     return chk(got, ref);
 }
@@ -915,6 +933,9 @@ int main() {
             ok &= run_prefill_case(ctx, rng, fmt, 0, 500, true);
             ok &= run_prefill_case(ctx, rng, fmt, 517, 153, true);
             ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false);
+            ok &= run_prefill_case(ctx, rng, fmt, 517, 153, true, true);
+            ok &= run_prefill_case(ctx, rng, fmt, 517, 400, true, true);
+            ok &= run_prefill_case(ctx, rng, fmt, 512, 512, true, true);
         }
         SEPPIA_TEST_CHECK(ok);
     });

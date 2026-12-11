@@ -704,7 +704,7 @@ bool test_prefill_moe_quant(const GpuContext& ctx, Rng& rng, const ExpertMatrix&
             for (int c = 0; c < cols; ++c) out_raw[c] = tmp[c];
             const uint8_t* rc = &codes[row_idx * (cols / 2)];
             const uint8_t* rs = &scales[row_idx * (cols / 16)];
-            const int grp_cols = is_fp8 ? 32 : 128;
+            const int grp_cols = is_fp8 ? 32 : 64;
             const int grp_blks = grp_cols / 16;
             const float target = is_fp8 ? 64.0f : 20.0f;
             for (int g0 = 0; g0 < cols; g0 += grp_cols) {
@@ -729,10 +729,20 @@ bool test_prefill_moe_quant(const GpuContext& ctx, Rng& rng, const ExpertMatrix&
         } else {
             for (int c = 0; c < cols; ++c) {
                 const std::size_t i = row_idx * cols + c;
-                const double v = static_cast<double>(fp8_e4m3_to_f32(codes[i])) *
-                                 std::ldexp(1.0, static_cast<int>(scales[i / 32]) - 127);
+                const double sc = std::ldexp(1.0, static_cast<int>(scales[i / 32]) - 127);
+                const double v = static_cast<double>(fp8_e4m3_to_f32(codes[i])) * sc;
                 out_raw[c] = v;
-                out_q[c] = v;
+                if (is_fp8) {
+                    out_q[c] = v;
+                } else {
+                    const uint32_t b = codes[i];
+                    const uint32_t e = (b >> 3) & 0xFu;
+                    const uint32_t m = ((b & 7u) | 8u) << 3;
+                    const uint32_t sh = 15u - e;
+                    const int mag = static_cast<int>((m + ((1u << sh) >> 1)) >> sh);
+                    const int s8 = (b & 0x80u) ? -mag : mag;
+                    out_q[c] = static_cast<double>(s8) * 4.0 * sc;
+                }
             }
         }
     };
@@ -1889,6 +1899,9 @@ int main() {
         }
         for (int tokens : {9, 200, 600}) {
             ok &= test_prefill_moe_quant(ctx, rng, w13_nv, w2_nv, tokens, PrefillQuant::int8);
+        }
+        for (int tokens : {200, 600}) {
+            ok &= test_prefill_moe_quant(ctx, rng, w13_mx, w2_mx, tokens, PrefillQuant::int8);
         }
 
         {
