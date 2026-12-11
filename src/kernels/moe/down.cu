@@ -932,16 +932,13 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) {
+        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4 ||
+                      std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::mxfp8) {
             dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast_impl<kH, kI, kExperts, 0, std::decay_t<decltype(tree_c)>::value>(
-                    act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
-                    active_tree_mask, ws, policy, evict_first, enable_pdl, stream);
-            });
-        } else if constexpr (std::decay_t<decltype(fmt_tag)>::value ==
-                             ExpertFormat::mxfp8) {
-            dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast_impl<kH, kI, kExperts, 1, std::decay_t<decltype(tree_c)>::value>(
+                launch_down_fast_impl<
+                    kH, kI, kExperts,
+                    (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) ? 0 : 1,
+                    std::decay_t<decltype(tree_c)>::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, policy, evict_first, enable_pdl, stream);
             });

@@ -459,13 +459,11 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
     }
 #endif
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
-        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) {
-            launch_up_fast_impl<kH, kI, kExperts, 0, k_softcap>(
-                x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream,
-                delta_gu);
-        } else if constexpr (std::decay_t<decltype(fmt_tag)>::value ==
-                             ExpertFormat::mxfp8) {
-            launch_up_fast_impl<kH, kI, kExperts, 1, k_softcap>(
+        if constexpr (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4 ||
+                      std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::mxfp8) {
+            constexpr int k_fast_fmt =
+                (std::decay_t<decltype(fmt_tag)>::value == ExpertFormat::nvfp4) ? 0 : 1;
+            launch_up_fast_impl<kH, kI, kExperts, k_fast_fmt, k_softcap>(
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream,
                 delta_gu);
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&

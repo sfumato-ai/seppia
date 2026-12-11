@@ -21,17 +21,13 @@ void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     dispatch_tile_spec(shape, "moe::down_120a: unsupported MoE shape", [&](auto dims) {
         using D = decltype(dims);
         dispatch_bool(use_tree, [&](auto tree_c) {
-            if (is_nvfp4) {
-                launch_down_fast_impl<D::k_h, D::k_i, D::k_experts, 0,
+            dispatch_bool(is_nvfp4, [&](auto nvfp4_c) {
+                launch_down_fast_impl<D::k_h, D::k_i, D::k_experts,
+                                      std::decay_t<decltype(nvfp4_c)>::value ? 0 : 1,
                                       std::decay_t<decltype(tree_c)>::value>(
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     tree_mask, ws, policy, evict_first, enable_pdl, stream);
-            } else {
-                launch_down_fast_impl<D::k_h, D::k_i, D::k_experts, 1,
-                                      std::decay_t<decltype(tree_c)>::value>(
-                    act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
-                    tree_mask, ws, policy, evict_first, enable_pdl, stream);
-            }
+            });
         });
     });
 }
