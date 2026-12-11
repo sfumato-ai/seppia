@@ -29,9 +29,10 @@ LogitsSession::LogitsSession(const Options& options) {
     (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-    edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr);
     register_builtin_models();
-    const models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
+    models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
+    cfg.model = models::detect_model(cfg.model_path).config;
+    edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
     runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
         resolved, k_auto_fit_margin_bytes, "validate::LogitsSession", runtime_->config(),

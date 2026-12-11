@@ -100,12 +100,12 @@ class LiveEngine final : public Engine {
         (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-        edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr);
-
         register_builtin_models();
-        const models::RuntimeConfig cfg = make_runtime_config(
+        models::RuntimeConfig cfg = make_runtime_config(
             resolved, facts, resolved.options.use_pruned_unembed,
             resolved.profile.drafter != draft::Kind::none);
+        cfg.model = models::detect_model(cfg.model_path).config;
+        edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();

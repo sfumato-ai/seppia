@@ -75,7 +75,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
         (
             "3_core_engine_cli",
             (
-                f"{pfx}src/core/", f"{pfx}src/gpu/", f"{pfx}src/weights/", f"{pfx}src/tier/",
+                f"{pfx}src/core/", f"{pfx}src/edit/", f"{pfx}src/gpu/", f"{pfx}src/weights/", f"{pfx}src/tier/",
                 f"{pfx}src/image/", f"{pfx}src/engine/", f"{pfx}src/serve/", f"{pfx}src/cli/",
                 f"{pfx}include/",
             ),

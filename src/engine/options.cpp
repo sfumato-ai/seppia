@@ -132,6 +132,53 @@ std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view
     return *bytes;
 }
 
+edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
+                                              bool require_scale) {
+    const std::string_view part = parse::trim_ascii(raw);
+    if (part.empty()) parse::fail(key, raw, "empty control vector entry");
+    const std::size_t colon = part.rfind(':');
+    bool has_scale = false;
+    if (colon != std::string_view::npos) {
+        const bool is_drive =
+            colon == 1 && std::isalpha(static_cast<unsigned char>(part[0])) != 0;
+        const std::string_view tail = part.substr(colon + 1);
+        const bool has_sep = tail.find('/') != std::string_view::npos ||
+                             tail.find('\\') != std::string_view::npos;
+        has_scale = !is_drive && !has_sep;
+    }
+    if (has_scale) {
+        const std::string_view path_sv = parse::trim_ascii(part.substr(0, colon));
+        const std::string_view scale_sv = parse::trim_ascii(part.substr(colon + 1));
+        if (path_sv.empty()) parse::fail(key, raw, "empty control vector path");
+        const float scale = parse::number<float>(key, raw, scale_sv);
+        return edit::ControlVector{os::path_from_utf8(path_sv), scale};
+    }
+    if (require_scale) parse::fail(key, raw, "expected PATH:SCALE");
+    return edit::ControlVector{os::path_from_utf8(part), 1.0f};
+}
+
+void append_control_vectors(std::string_view key, std::string_view spec,
+                            std::vector<edit::ControlVector>& out, bool require_scale) {
+    for (const std::string_view item : parse::split(spec, ',')) {
+        out.push_back(parse_control_vector_item(key, item, require_scale));
+    }
+}
+
+std::pair<int, int> parse_control_layer_range(std::string_view key, std::string_view spec) {
+    const std::string_view trimmed = parse::trim_ascii(spec);
+    const std::size_t colon = trimmed.find(':');
+    if (colon == std::string_view::npos ||
+        trimmed.find(':', colon + 1) != std::string_view::npos) {
+        parse::fail(key, spec, "expected START:END (e.g. 1:39 or 10:25)");
+    }
+    const int start = parse::number<int>(key, spec, trimmed.substr(0, colon));
+    const int end = parse::number<int>(key, spec, trimmed.substr(colon + 1));
+    if (start > 0 && end > 0 && start > end) {
+        parse::fail(key, spec, "start layer must be <= end layer");
+    }
+    return {start, end};
+}
+
 std::size_t effective_vram_budget(std::size_t requested_bytes, std::size_t free_bytes) noexcept {
     if (free_bytes == 0) return requested_bytes;
     const std::size_t usable = free_bytes > k_vram_margin_bytes ? free_bytes - k_vram_margin_bytes : 0;
@@ -235,6 +282,14 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_STEER_SCALE"); !v.empty()) {
         base.edit.steer_scale = parse::number<float>("SEPPIA_STEER_SCALE", v, v);
     }
+    if (const std::string v = env::str("SEPPIA_CONTROL_VECTOR"); !v.empty()) {
+        append_control_vectors("SEPPIA_CONTROL_VECTOR", v, base.edit.control_vectors);
+    }
+    if (const std::string v = env::str("SEPPIA_CONTROL_VECTOR_LAYER_RANGE"); !v.empty()) {
+        const auto [lo, hi] = parse_control_layer_range("SEPPIA_CONTROL_VECTOR_LAYER_RANGE", v);
+        base.edit.control_layer_start = lo;
+        base.edit.control_layer_end = hi;
+    }
     if (const std::string v = env::str("SEPPIA_KV_HOST_BUDGET"); !v.empty()) {
         parse_host_budget(v, base.tier);
     }
@@ -305,6 +360,18 @@ void validate_options(const Options& options) {
     }
     if (!std::isfinite(options.edit.steer_scale)) {
         throw std::invalid_argument("edit.steer_scale must be finite");
+    }
+    for (const edit::ControlVector& cv : options.edit.control_vectors) {
+        if (cv.path.empty()) {
+            throw std::invalid_argument("edit.control_vectors: path must be non-empty");
+        }
+        if (!std::isfinite(cv.scale)) {
+            throw std::invalid_argument("edit.control_vectors: scale must be finite");
+        }
+    }
+    if (options.edit.control_layer_start > 0 && options.edit.control_layer_end > 0 &&
+        options.edit.control_layer_start > options.edit.control_layer_end) {
+        throw std::invalid_argument("edit.control_layer_start must be <= edit.control_layer_end");
     }
 }
 

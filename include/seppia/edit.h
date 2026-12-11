@@ -31,10 +31,18 @@ inline constexpr auto k_kind_names = std::to_array<std::pair<std::string_view, K
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
 
+struct ControlVector {
+    std::filesystem::path path;
+    float scale = 1.0f;
+};
+
 struct Settings {
     std::optional<std::filesystem::path> ablation_path;
     std::optional<std::filesystem::path> steer_path;
     float steer_scale = 1.0f;
+    std::vector<ControlVector> control_vectors;
+    int control_layer_start = -1;
+    int control_layer_end = -1;
 };
 
 struct Plan {

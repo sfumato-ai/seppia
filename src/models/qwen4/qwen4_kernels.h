@@ -35,7 +35,8 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                      const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
                      int hc_count, float eps, cudaStream_t stream,
-                     int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
+                     int32_t* q8_qs = nullptr, float* q8_ds = nullptr,
+                     const float* cvec_dir = nullptr);
 
 bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f32,
                                const int32_t* slot_idx, int top_k, int experts,
@@ -43,7 +44,8 @@ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f
                                const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                                const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
                                int hidden, int hc_count, float eps, cudaStream_t stream,
-                               int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
+                               int32_t* q8_qs = nullptr, float* q8_ds = nullptr,
+                               const float* cvec_dir = nullptr);
 
 void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,
                        int tokens, int q_heads, int head_dim, float eps, cudaStream_t stream);

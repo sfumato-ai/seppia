@@ -14,7 +14,6 @@
 #include "models/common/spec_helpers.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/dspark.h"
-#include "models/inkling2/edit.h"
 #include "models/inkling2/state.h"
 #include "models/inkling2/vision.h"
 #include "models/inkling2/weights.h"

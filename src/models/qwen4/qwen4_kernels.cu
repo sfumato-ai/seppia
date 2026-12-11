@@ -113,10 +113,11 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
     return smem[0];
 }
 
-template <bool HasShared, bool AccumSs>
+template <bool HasShared, bool AccumSs, bool HasCvec = false>
 __device__ __forceinline__ __nv_bfloat162 combine_pair(__nv_bfloat162 h_pair, float b0, float b1,
                                                        __nv_bfloat162 s_pair, float sh_g,
-                                                       float inj, float& ss) {
+                                                       float inj, float& ss, float c0 = 0.0f,
+                                                       float c1 = 0.0f) {
     float a0 = b0;
     float a1 = b1;
     if constexpr (HasShared) {
@@ -125,14 +126,42 @@ __device__ __forceinline__ __nv_bfloat162 combine_pair(__nv_bfloat162 h_pair, fl
         a0 = __low2float(sh_blk);
         a1 = __high2float(sh_blk);
     }
-    const __nv_bfloat162 h_new = __floats2bfloat162_rn(
-        fmaf(inj, a0, __low2float(h_pair)), fmaf(inj, a1, __high2float(h_pair)));
+    float r0 = fmaf(inj, a0, __low2float(h_pair));
+    float r1 = fmaf(inj, a1, __high2float(h_pair));
+    if constexpr (HasCvec) {
+        r0 += c0;
+        r1 += c1;
+    }
+    const __nv_bfloat162 h_new = __floats2bfloat162_rn(r0, r1);
     if constexpr (AccumSs) {
         const float v0 = __low2float(h_new);
         const float v1 = __high2float(h_new);
         ss = fmaf(v0, v0, ss);
         ss = fmaf(v1, v1, ss);
     }
+    return h_new;
+}
+
+template <bool HasShared, bool AccumSs, bool HasCvec>
+__device__ __forceinline__ Bf16x8 combine_vec8(Bf16x8 h_old, float4 b0, float4 b1, Bf16x8 s_val,
+                                               float sh_g, float inj,
+                                               const float4* __restrict__ cvec_dir, int tid,
+                                               float& ss) {
+    float4 cv0{}, cv1{};
+    if constexpr (HasCvec) {
+        const std::size_t cv4_off = static_cast<std::size_t>(tid) * 2;
+        cv0 = __ldg(cvec_dir + cv4_off);
+        cv1 = __ldg(cvec_dir + cv4_off + 1);
+    }
+    Bf16x8 h_new{};
+    h_new.p0 = combine_pair<HasShared, AccumSs, HasCvec>(h_old.p0, b0.x, b0.y, s_val.p0, sh_g, inj,
+                                                         ss, cv0.x, cv0.y);
+    h_new.p1 = combine_pair<HasShared, AccumSs, HasCvec>(h_old.p1, b0.z, b0.w, s_val.p1, sh_g, inj,
+                                                         ss, cv0.z, cv0.w);
+    h_new.p2 = combine_pair<HasShared, AccumSs, HasCvec>(h_old.p2, b1.x, b1.y, s_val.p2, sh_g, inj,
+                                                         ss, cv1.x, cv1.y);
+    h_new.p3 = combine_pair<HasShared, AccumSs, HasCvec>(h_old.p3, b1.z, b1.w, s_val.p3, sh_g, inj,
+                                                         ss, cv1.z, cv1.w);
     return h_new;
 }
 
@@ -387,7 +416,8 @@ __device__ __forceinline__ float block_reduce_sum_fast_256(float v, float* smem)
     return (smem[0] + smem[1]) + (smem[2] + smem[3]) + (smem[4] + smem[5]) + (smem[6] + smem[7]);
 }
 
-template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false>
+template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
+          bool HasCvec = false>
 __global__ void __launch_bounds__(k_threads)
 hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
                             const Bf16x8* __restrict__ block_bf16,
@@ -397,6 +427,7 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
                             const float4* __restrict__ next_norm_w,
                             Bf16x8* __restrict__ hc_norm_out, int hidden, int hc_count, float eps,
                             int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
+                            const float4* __restrict__ cvec_dir = nullptr,
                             const int32_t* __restrict__ slot_idx = nullptr, int top_k = 0,
                             int experts = 0) {
     const int tc = static_cast<int>(blockIdx.x);
@@ -430,9 +461,9 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
         if constexpr (HasShared) {
             s_val = shared_out[blk_vec_off];
         }
+        float4 b0{0.0f, 0.0f, 0.0f, 0.0f};
+        float4 b1{0.0f, 0.0f, 0.0f, 0.0f};
         if constexpr (FromSlots) {
-            float4 b0{0.0f, 0.0f, 0.0f, 0.0f};
-            float4 b1{0.0f, 0.0f, 0.0f, 0.0f};
             const int slot_base = t * top_k;
             const std::size_t row_f4 = static_cast<std::size_t>(n_vec) * 2;
             const std::size_t col_f4 = static_cast<std::size_t>(tid) * 2;
@@ -447,41 +478,19 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
                     b1.x += s1.x; b1.y += s1.y; b1.z += s1.z; b1.w += s1.w;
                 }
             }
-            h_new.p0 = combine_pair<HasShared, WithNorm>(h_old.p0, b0.x, b0.y, s_val.p0, sh_g, inj,
-                                                         ss);
-            h_new.p1 = combine_pair<HasShared, WithNorm>(h_old.p1, b0.z, b0.w, s_val.p1, sh_g, inj,
-                                                         ss);
-            h_new.p2 = combine_pair<HasShared, WithNorm>(h_old.p2, b1.x, b1.y, s_val.p2, sh_g, inj,
-                                                         ss);
-            h_new.p3 = combine_pair<HasShared, WithNorm>(h_old.p3, b1.z, b1.w, s_val.p3, sh_g, inj,
-                                                         ss);
         } else if constexpr (BlockIsF32) {
             const std::size_t f4_off = blk_vec_off * 2;
-            const float4 b0 = __ldg(block_f32 + f4_off);
-            const float4 b1 = __ldg(block_f32 + f4_off + 1);
-            h_new.p0 = combine_pair<HasShared, WithNorm>(h_old.p0, b0.x, b0.y, s_val.p0, sh_g, inj,
-                                                         ss);
-            h_new.p1 = combine_pair<HasShared, WithNorm>(h_old.p1, b0.z, b0.w, s_val.p1, sh_g, inj,
-                                                         ss);
-            h_new.p2 = combine_pair<HasShared, WithNorm>(h_old.p2, b1.x, b1.y, s_val.p2, sh_g, inj,
-                                                         ss);
-            h_new.p3 = combine_pair<HasShared, WithNorm>(h_old.p3, b1.z, b1.w, s_val.p3, sh_g, inj,
-                                                         ss);
+            b0 = __ldg(block_f32 + f4_off);
+            b1 = __ldg(block_f32 + f4_off + 1);
         } else {
             const Bf16x8 b = block_bf16[blk_vec_off];
-            h_new.p0 = combine_pair<HasShared, WithNorm>(h_old.p0, __low2float(b.p0),
-                                                         __high2float(b.p0), s_val.p0, sh_g, inj,
-                                                         ss);
-            h_new.p1 = combine_pair<HasShared, WithNorm>(h_old.p1, __low2float(b.p1),
-                                                         __high2float(b.p1), s_val.p1, sh_g, inj,
-                                                         ss);
-            h_new.p2 = combine_pair<HasShared, WithNorm>(h_old.p2, __low2float(b.p2),
-                                                         __high2float(b.p2), s_val.p2, sh_g, inj,
-                                                         ss);
-            h_new.p3 = combine_pair<HasShared, WithNorm>(h_old.p3, __low2float(b.p3),
-                                                         __high2float(b.p3), s_val.p3, sh_g, inj,
-                                                         ss);
+            b0 = make_float4(__low2float(b.p0), __high2float(b.p0),
+                             __low2float(b.p1), __high2float(b.p1));
+            b1 = make_float4(__low2float(b.p2), __high2float(b.p2),
+                             __low2float(b.p3), __high2float(b.p3));
         }
+        h_new = combine_vec8<HasShared, WithNorm, HasCvec>(h_old, b0, b1, s_val, sh_g, inj,
+                                                           cvec_dir, tid, ss);
         hc_state[hc_vec_off] = h_new;
     }
 
@@ -510,7 +519,8 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
     }
 }
 
-template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false>
+template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
+          bool HasCvec = false>
 __global__ void __launch_bounds__(k_threads)
 hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
                               const float* __restrict__ block_f32,
@@ -520,8 +530,9 @@ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
                               const float* __restrict__ inject_w,
                               const float* __restrict__ next_norm_w,
                               __nv_bfloat16* __restrict__ hc_norm_out, int hidden, int hc_count,
-                              float eps, const int32_t* __restrict__ slot_idx = nullptr,
-                              int top_k = 0, int experts = 0) {
+                              float eps, const float* __restrict__ cvec_dir = nullptr,
+                              const int32_t* __restrict__ slot_idx = nullptr, int top_k = 0,
+                              int experts = 0) {
     const int tc = static_cast<int>(blockIdx.x);
     const int t = tc / hc_count;
     const int c = tc - t * hc_count;
@@ -552,7 +563,11 @@ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
                 __float2bfloat16_rn(fmaf(sh_g, __bfloat162float(shared_out[blk_row + d]), blk)));
         }
         const float res = __bfloat162float(hc_state[hc_row + d]);
-        const __nv_bfloat16 h_new = __float2bfloat16_rn(fmaf(inj, blk, res));
+        float val = fmaf(inj, blk, res);
+        if constexpr (HasCvec) {
+            val += cvec_dir[d];
+        }
+        const __nv_bfloat16 h_new = __float2bfloat16_rn(val);
         hc_state[hc_row + d] = h_new;
         if constexpr (WithNorm) {
             const float v = __bfloat162float(h_new);
@@ -572,25 +587,27 @@ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
     }
 }
 
-template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false>
+template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
+          bool HasCvec = false>
 bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                             const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
                             const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                             const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
                             int hidden, int hc_count, float eps, cudaStream_t stream,
-                            int32_t* q8_qs, float* q8_ds, const int32_t* slot_idx = nullptr,
-                            int top_k = 0, int experts = 0) {
+                            int32_t* q8_qs, float* q8_ds, const float* cvec_dir = nullptr,
+                            const int32_t* slot_idx = nullptr, int top_k = 0, int experts = 0) {
     const unsigned grid = static_cast<unsigned>(tokens * hc_count);
     const bool aligned =
         is_aligned_16(hc_state) &&
         (!(BlockIsF32 || FromSlots) || is_aligned_16(block_f32)) &&
         ((BlockIsF32 || FromSlots) || is_aligned_16(block_bf16)) &&
         (!HasShared || is_aligned_16(shared_out)) &&
-        (!WithNorm || (is_aligned_16(next_norm_w) && is_aligned_16(hc_norm_out)));
+        (!WithNorm || (is_aligned_16(next_norm_w) && is_aligned_16(hc_norm_out))) &&
+        (!HasCvec || is_aligned_16(cvec_dir));
     if (hidden > 0 && hidden <= 8 * k_threads && (hidden & 7) == 0 && aligned) {
         const bool emit_q8 = WithNorm && (q8_qs != nullptr) && (q8_ds != nullptr) &&
                              ((hidden & 255) == 0);
-        hc_post_combine_vec8_kernel<HasShared, BlockIsF32, WithNorm, FromSlots>
+        hc_post_combine_vec8_kernel<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec>
             <<<grid, k_threads, 0, stream>>>(
                 reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const float4*>(block_f32),
                 reinterpret_cast<const Bf16x8*>(block_bf16),
@@ -598,16 +615,50 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                 reinterpret_cast<const float4*>(next_norm_w),
                 reinterpret_cast<Bf16x8*>(hc_norm_out), hidden, hc_count, eps,
                 emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr,
-                slot_idx, top_k, experts);
+                reinterpret_cast<const float4*>(cvec_dir), slot_idx, top_k, experts);
         CUDA_CHECK(cudaGetLastError());
         return emit_q8;
     }
-    hc_post_combine_scalar_kernel<HasShared, BlockIsF32, WithNorm, FromSlots>
+    hc_post_combine_scalar_kernel<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec>
         <<<grid, k_threads, 0, stream>>>(hc_state, block_f32, block_bf16, shared_out,
                                          shared_gate_logit, inject_w, next_norm_w, hc_norm_out,
-                                         hidden, hc_count, eps, slot_idx, top_k, experts);
+                                         hidden, hc_count, eps, cvec_dir, slot_idx, top_k,
+                                         experts);
     CUDA_CHECK(cudaGetLastError());
     return false;
+}
+
+template <bool HasShared, bool BlockIsF32, bool FromSlots = false>
+bool dispatch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
+                              const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
+                              const __nv_bfloat16* shared_gate_logit, const float* inject_w,
+                              const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
+                              int hidden, int hc_count, float eps, cudaStream_t stream,
+                              int32_t* q8_qs, float* q8_ds, const float* cvec_dir,
+                              bool with_norm, const int32_t* slot_idx = nullptr, int top_k = 0,
+                              int experts = 0) {
+    if (cvec_dir != nullptr) {
+        if (with_norm) {
+            return launch_hc_post_combine<HasShared, BlockIsF32, true, FromSlots, true>(
+                hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds,
+                cvec_dir, slot_idx, top_k, experts);
+        }
+        return launch_hc_post_combine<HasShared, BlockIsF32, false, FromSlots, true>(
+            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
+            hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, slot_idx,
+            top_k, experts);
+    }
+    if (with_norm) {
+        return launch_hc_post_combine<HasShared, BlockIsF32, true, FromSlots, false>(
+            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
+            hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, nullptr, slot_idx,
+            top_k, experts);
+    }
+    return launch_hc_post_combine<HasShared, BlockIsF32, false, FromSlots, false>(
+        hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
+        hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, nullptr, slot_idx, top_k,
+        experts);
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -1413,7 +1464,7 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                      const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens, int hidden,
                      int hc_count, float eps, cudaStream_t stream,
-                     int32_t* q8_qs, float* q8_ds) {
+                     int32_t* q8_qs, float* q8_ds, const float* cvec_dir) {
     if (tokens <= 0) return false;
     const bool has_shared = (shared_out != nullptr);
     const bool block_is_f32 = (block_f32 != nullptr);
@@ -1425,33 +1476,19 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
 
     if (has_shared) {
         if (block_is_f32) {
-            if (with_norm) {
-                return launch_hc_post_combine<true, true, true>(
-                    hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
-            }
-            return launch_hc_post_combine<true, true, false>(
+            return dispatch_hc_post_combine<true, true>(
                 hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
+                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds,
+                cvec_dir, with_norm);
         }
-        if (with_norm) {
-            return launch_hc_post_combine<true, false, true>(
-                hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
-        }
-        return launch_hc_post_combine<true, false, false>(
-            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-            next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
+        return dispatch_hc_post_combine<true, false>(
+            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
+            hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm);
     }
     SEPPIA_CHECK(!block_is_f32, "qwen4::hc_post_combine: unexpected f32 block without shared");
-    if (with_norm) {
-        return launch_hc_post_combine<false, false, true>(
-            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-            next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
-    }
-    return launch_hc_post_combine<false, false, false>(
-        hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
-        next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
+    return dispatch_hc_post_combine<false, false>(
+        hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
+        hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm);
 }
 
 bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f32,
@@ -1460,7 +1497,7 @@ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f
                                const __nv_bfloat16* shared_gate_logit, const float* inject_w,
                                const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
                                int hidden, int hc_count, float eps, cudaStream_t stream,
-                               int32_t* q8_qs, float* q8_ds) {
+                               int32_t* q8_qs, float* q8_ds, const float* cvec_dir) {
     if (tokens <= 0) return false;
     const bool has_shared = (shared_out != nullptr);
     const bool with_norm = (next_norm_w != nullptr && hc_norm_out != nullptr);
@@ -1469,26 +1506,15 @@ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f
     SEPPIA_CHECK(!has_shared || shared_gate_logit != nullptr,
                  "qwen4::hc_post_combine_moe_slots: missing shared_gate_logit");
     if (has_shared) {
-        if (with_norm) {
-            return launch_hc_post_combine<true, true, true, true>(
-                hc_state, moe_slots_f32, nullptr, shared_out, shared_gate_logit, inject_w,
-                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds,
-                slot_idx, top_k, experts);
-        }
-        return launch_hc_post_combine<true, true, false, true>(
+        return dispatch_hc_post_combine<true, true, true>(
             hc_state, moe_slots_f32, nullptr, shared_out, shared_gate_logit, inject_w, next_norm_w,
-            hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, slot_idx, top_k,
-            experts);
+            hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm,
+            slot_idx, top_k, experts);
     }
-    if (with_norm) {
-        return launch_hc_post_combine<false, true, true, true>(
-            hc_state, moe_slots_f32, nullptr, shared_out, shared_gate_logit, inject_w, next_norm_w,
-            hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, slot_idx, top_k,
-            experts);
-    }
-    return launch_hc_post_combine<false, true, false, true>(
+    return dispatch_hc_post_combine<false, true, true>(
         hc_state, moe_slots_f32, nullptr, shared_out, shared_gate_logit, inject_w, next_norm_w,
-        hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, slot_idx, top_k, experts);
+        hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm,
+        slot_idx, top_k, experts);
 }
 
 void q_extract_rmsnorm(const __nv_bfloat16* qg, const float* q_norm_w, __nv_bfloat16* q_out,

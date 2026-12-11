@@ -152,7 +152,25 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     if (edit_plan_.is_active()) {
-        throw std::invalid_argument("qwen4: --ablate and --steer are not supported on Qwen4 models");
+        if (edit_plan_.kind != edit::Kind::steer) {
+            throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
+        }
+        for (const edit::Visit& v : edit_plan_.attn) {
+            if (v.is_active()) {
+                throw std::invalid_argument(
+                    "qwen4: attention-branch steering is not supported on Qwen4 models");
+            }
+        }
+        for (const edit::Visit& v : edit_plan_.mlp) {
+            if (v.has_ablation()) {
+                throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
+            }
+            if (v.has_steer() && v.steer_alpha != 1.0f) {
+                throw std::invalid_argument(
+                    "qwen4: only pre-scaled GGUF control vectors are supported "
+                    "(use --control-vector or --steer <file.gguf>)");
+            }
+        }
     }
     if (cfg_.policy.quant_override_dir.has_value() && !cfg_.policy.quant_override_dir->empty()) {
         throw std::invalid_argument("qwen4: --quant-override-dir is not supported on Qwen4 models");

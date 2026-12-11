@@ -1003,6 +1003,106 @@ void test_cli_flag_fixes_and_subcommands() {
         std::invalid_argument);
 }
 
+void test_control_vector_cli_and_env() {
+    {
+        const auto a = parse_control_vector_item("--control-vector", "/tmp/v.gguf");
+        SEPPIA_TEST_EQ(a.path.string(), std::string("/tmp/v.gguf"));
+        SEPPIA_TEST_NEAR(a.scale, 1.0f, 1e-6f);
+
+        const auto b = parse_control_vector_item("--control-vector", "/tmp/v.gguf:-1.5");
+        SEPPIA_TEST_EQ(b.path.string(), std::string("/tmp/v.gguf"));
+        SEPPIA_TEST_NEAR(b.scale, -1.5f, 1e-6f);
+
+        const auto w1 = parse_control_vector_item("--control-vector", R"(C:\models\v.gguf)");
+        SEPPIA_TEST_EQ(w1.path.string(), std::string(R"(C:\models\v.gguf)"));
+        SEPPIA_TEST_NEAR(w1.scale, 1.0f, 1e-6f);
+
+        const auto w2 = parse_control_vector_item("--control-vector", R"(C:\models\v.gguf:0.75)");
+        SEPPIA_TEST_EQ(w2.path.string(), std::string(R"(C:\models\v.gguf)"));
+        SEPPIA_TEST_NEAR(w2.scale, 0.75f, 1e-6f);
+
+        const auto w3 = parse_control_vector_item("--control-vector", R"(C:\models\v.gguf:-2.25)");
+        SEPPIA_TEST_EQ(w3.path.string(), std::string(R"(C:\models\v.gguf)"));
+        SEPPIA_TEST_NEAR(w3.scale, -2.25f, 1e-6f);
+
+        const auto d1 = parse_control_vector_item("--control-vector", "/tmp/dir:v1/vec.gguf");
+        SEPPIA_TEST_EQ(d1.path.string(), std::string("/tmp/dir:v1/vec.gguf"));
+        SEPPIA_TEST_NEAR(d1.scale, 1.0f, 1e-6f);
+
+        const auto d2 = parse_control_vector_item("--control-vector", "/tmp/dir:v1/vec.gguf:0.5");
+        SEPPIA_TEST_EQ(d2.path.string(), std::string("/tmp/dir:v1/vec.gguf"));
+        SEPPIA_TEST_NEAR(d2.scale, 0.5f, 1e-6f);
+
+        SEPPIA_TEST_THROWS(parse_control_vector_item("--control-vector", "/tmp/v.gguf:abc"),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(parse_control_vector_item("--control-vector", ":1.0"),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(parse_control_vector_item("--control-vector", ""),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(parse_control_vector_item("--control-vector-scaled", "/tmp/v.gguf", true),
+                           std::invalid_argument);
+    }
+
+    {
+        const auto [s1, e1] = parse_control_layer_range("--control-vector-layer-range", "5:30");
+        SEPPIA_TEST_EQ(s1, 5);
+        SEPPIA_TEST_EQ(e1, 30);
+
+        const auto [s2, e2] = parse_control_layer_range("--control-vector-layer-range", "-1:-1");
+        SEPPIA_TEST_EQ(s2, -1);
+        SEPPIA_TEST_EQ(e2, -1);
+
+        SEPPIA_TEST_THROWS(parse_control_layer_range("--control-vector-layer-range", "20:10"),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(parse_control_layer_range("--control-vector-layer-range", "10"),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(parse_control_layer_range("--control-vector-layer-range", "1:2:3"),
+                           std::invalid_argument);
+    }
+
+    {
+        test::ScopedEnv e_cv("SEPPIA_CONTROL_VECTOR", R"(C:\a.gguf:0.5,/tmp/b.gguf:-1.0)");
+        test::ScopedEnv e_lr("SEPPIA_CONTROL_VECTOR_LAYER_RANGE", "10:25");
+        const Options opt = options_from_env();
+        SEPPIA_TEST_EQ(opt.edit.control_vectors.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(opt.edit.control_vectors[0].path.string(), std::string(R"(C:\a.gguf)"));
+        SEPPIA_TEST_NEAR(opt.edit.control_vectors[0].scale, 0.5f, 1e-6f);
+        SEPPIA_TEST_EQ(opt.edit.control_vectors[1].path.string(), std::string("/tmp/b.gguf"));
+        SEPPIA_TEST_NEAR(opt.edit.control_vectors[1].scale, -1.0f, 1e-6f);
+        SEPPIA_TEST_EQ(opt.edit.control_layer_start, 10);
+        SEPPIA_TEST_EQ(opt.edit.control_layer_end, 25);
+    }
+
+    {
+        cli::ArgParser ap("seppia serve", "test");
+        cli::ServeFlags f{};
+        cli::add_flags(ap, f);
+        std::vector<std::string> owned = {
+            "seppia",
+            "/tmp/qwen4.gguf",
+            "--control-vector",
+            "/tmp/a.gguf:1.5,/tmp/b.gguf",
+            "--control-vector-scaled",
+            R"(C:\vecs\c.gguf:-0.75)",
+            "--control-vector-layer-range",
+            "8:32",
+        };
+        std::vector<char*> argv;
+        for (std::string& s : owned) argv.push_back(s.data());
+        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        const Options opt = cli::build_engine_options(ap, f.engine);
+        SEPPIA_TEST_EQ(opt.edit.control_vectors.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(opt.edit.control_vectors[0].path.string(), std::string("/tmp/a.gguf"));
+        SEPPIA_TEST_NEAR(opt.edit.control_vectors[0].scale, 1.5f, 1e-6f);
+        SEPPIA_TEST_EQ(opt.edit.control_vectors[1].path.string(), std::string("/tmp/b.gguf"));
+        SEPPIA_TEST_NEAR(opt.edit.control_vectors[1].scale, 1.0f, 1e-6f);
+        SEPPIA_TEST_EQ(opt.edit.control_vectors[2].path.string(), std::string(R"(C:\vecs\c.gguf)"));
+        SEPPIA_TEST_NEAR(opt.edit.control_vectors[2].scale, -0.75f, 1e-6f);
+        SEPPIA_TEST_EQ(opt.edit.control_layer_start, 8);
+        SEPPIA_TEST_EQ(opt.edit.control_layer_end, 32);
+    }
+}
+
 int main() {
     return seppia::test::run("engine_options", [] {
         test_ctx_and_budget_parsers();
@@ -1014,5 +1114,6 @@ int main() {
         test_vram_budget_and_moe_host();
         test_doctor_build_info();
         test_cli_flag_fixes_and_subcommands();
+        test_control_vector_cli_and_env();
     });
 }

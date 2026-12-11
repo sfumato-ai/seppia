@@ -1,9 +1,7 @@
 #pragma once
 
-#include "models/inkling2/arch.h"
 #include "seppia/edit.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -31,11 +29,13 @@ struct VisitOffsets {
 struct ParsedPlan {
     Kind kind = Kind::none;
     uint64_t hash = 0;
-    std::array<VisitOffsets, seppia::models::inkling2::k_visits> attn{};
-    std::array<VisitOffsets, seppia::models::inkling2::k_visits> mlp{};
+    int hidden = 0;
+    std::vector<VisitOffsets> attn;
+    std::vector<VisitOffsets> mlp;
     std::vector<std::byte> blob;
 };
 
-ParsedPlan parse(const Settings& settings);
+ParsedPlan parse(const Settings& settings,
+                 const ModelConfig& cfg = ModelConfig::inkling2_mini());
 
-}  // namespace seppia::edit
+}

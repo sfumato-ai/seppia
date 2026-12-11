@@ -521,8 +521,15 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides",
                        &f.quant_override_dir);
     ap.advanced_option("--ablate", "PATH", "ablation safetensors path", &f.ablate);
-    ap.advanced_option("--steer", "PATH", "steering vector safetensors path", &f.steer);
+    ap.advanced_option("--steer", "PATH", "steering vector path (.safetensors or .gguf)", &f.steer);
     ap.advanced_option("--steer-scale", "F", "multiplier for steering alphas (default: 1.0)", &f.steer_scale);
+    ap.advanced_option("--control-vector", "PATH[:SCALE][,...]",
+                       "GGUF control vector(s) to add per layer (repeatable, default scale 1.0)",
+                       &f.control_vector);
+    ap.alias("--control-vector-scaled", "--control-vector");
+    ap.advanced_option("--control-vector-layer-range", "START:END",
+                       "inclusive layer range for control vectors (default: 1:n_layer-1)",
+                       &f.control_layer_range);
     ap.advanced_option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)",
                        &f.min_park_tokens);
     ap.advanced_option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
@@ -629,6 +636,18 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--ablate")) opt.edit.ablation_path = f.ablate;
     if (ap.given("--steer")) opt.edit.steer_path = f.steer;
     if (ap.given("--steer-scale")) opt.edit.steer_scale = static_cast<float>(f.steer_scale);
+    if (ap.given("--control-vector")) {
+        opt.edit.control_vectors.clear();
+        for (const std::string& raw : f.control_vector) {
+            append_control_vectors("--control-vector", raw, opt.edit.control_vectors);
+        }
+    }
+    if (ap.given("--control-vector-layer-range")) {
+        const auto [lo, hi] =
+            parse_control_layer_range("--control-vector-layer-range", f.control_layer_range);
+        opt.edit.control_layer_start = lo;
+        opt.edit.control_layer_end = hi;
+    }
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
     if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);
     if (ap.given("--moe-host-mb")) opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);

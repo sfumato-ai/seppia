@@ -1400,7 +1400,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                        nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
                                        const float* next_norm_w,
                                        nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
-                                       bool& next_hc_q8_ready, bool is_prefill) const {
+                                       bool& next_hc_q8_ready, bool is_prefill,
+                                       const float* cvec_dir) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
@@ -1550,13 +1551,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     hc_state.data, exl3_slots_f32, exec_idx, shape.top_k, shape.experts,
                     shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
                     tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
-                    emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr);
+                    emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr, cvec_dir);
             } else {
                 next_hc_q8_ready = kernels_q4::hc_post_combine(
                     hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data,
                     inject_w, next_norm_w, hc_norm_out.data, tokens, hidden, hc_count,
                     model_.rms_norm_eps, c.stream, emit_q8 ? q8.qs : nullptr,
-                    emit_q8 ? q8.ds : nullptr);
+                    emit_q8 ? q8.ds : nullptr, cvec_dir);
             }
         } else {
             run_shared();
@@ -1574,7 +1575,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
                                     shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
-                                    tokens, hidden, hc_count, model_.rms_norm_eps, c.stream);
+                                    tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
+                                    nullptr, nullptr, cvec_dir);
     }
 }
 
@@ -1649,9 +1651,11 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
                             nullptr, 0, -1, x_q8_ready);
         bool next_q8 = false;
+        const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
+        const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
-                            next_q8, is_prefill);
+                            next_q8, is_prefill, cvec_dir);
         hc_norm_valid = (next_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
     }
