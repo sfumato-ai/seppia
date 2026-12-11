@@ -110,7 +110,32 @@ class HostRam final : public Store {
         const std::size_t dst_bytes = validate_spans(dst, "HostRam", "restore");
         std::lock_guard lock(mu_);
         if (is_spill_id(id)) {
-            return spill_tier_ ? spill_tier_->restore(unwrap_spill_id(id), dst, stream) : false;
+            if (!spill_tier_) return false;
+            const uint64_t disk_id = unwrap_spill_id(id);
+            const auto disk_meta = spill_tier_->meta(disk_id);
+            if (!disk_meta) return false;
+            if (dst_bytes != disk_meta->payload_bytes) {
+                throw std::invalid_argument(
+                    "tier::HostRam::restore: dst bytes mismatch payload_bytes");
+            }
+            Entry promoted = disk_meta->entry;
+            std::vector<SlabEvicted> evicted;
+            auto alloc = slab_.alloc(promoted, dst_bytes, &evicted, 0);
+            drain_and_spill_locked(evicted, disk_id);
+            if (alloc) {
+                const std::span<std::byte> slot_buf(pinned_.data() + alloc->offset_bytes,
+                                                    dst_bytes);
+                if (!spill_tier_->restore_bytes(disk_id, slot_buf)) {
+                    (void)slab_.free(alloc->id);
+                    return false;
+                }
+                copy_spans_h2d(slot_buf.data(), dst, stream);
+                cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
+                ev.record(stream);
+                events_[alloc->id] = std::move(ev);
+                return true;
+            }
+            return spill_tier_->restore(disk_id, dst, stream);
         }
         const auto alloc = slab_.lookup(id);
         if (!alloc) return false;
