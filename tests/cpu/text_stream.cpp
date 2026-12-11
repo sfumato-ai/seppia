@@ -816,6 +816,55 @@ void test_channel_no_thinking_with_tools() {
     SEPPIA_TEST_CHECK(explicit_effort.prefill_ids.empty());
 }
 
+void test_tool_call_inside_thinking(const ChatFormat& qwen) {
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        const QwenRun run = run_qwen(
+            qwen,
+            special_ids(
+                qwen,
+                "plan first\n<tool_call>\n<function=read>\n"
+                "<parameter=filePath>\n/src/a.cpp\n</parameter>\n"
+                "</function>\n</tool_call><|im_end|>"),
+            true, std::move(opts));
+        SEPPIA_TEST_EQ(run.result.reasoning_content, "plan first");
+        SEPPIA_TEST_EQ(run.result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(run.result.tool_calls[0].name, "read");
+        SEPPIA_TEST_EQ(run.result.tool_calls[0].arguments, R"({"filePath":"/src/a.cpp"})");
+        SEPPIA_TEST_EQ(*run.result.finish_reason, "tool_calls");
+        SEPPIA_TEST_CHECK(run.result.reasoning_tokens > 0 && run.result.reasoning_tokens < 15);
+    }
+    {
+        StreamParser p = qwen.parser(qwen_prefill(qwen, true));
+        for (const int32_t id : special_ids(
+                 qwen,
+                 "plan\n<tool_call>\n<function=read>\n</function>\n</tool_call></think>done<|im_end|>")) {
+            (void)p.feed(id);
+        }
+        (void)p.finish();
+        const Completion r = p.result();
+        SEPPIA_TEST_CHECK(r.tool_calls.empty());
+        SEPPIA_TEST_EQ(r.content, "done");
+        SEPPIA_TEST_CHECK(r.reasoning_content.find("<tool_call>") != std::string::npos);
+    }
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        StreamParser p = qwen.parser(qwen_prefill(qwen, true), std::move(opts));
+        for (const int32_t id : special_ids(
+                 qwen,
+                 "plan <tool_call>                    <function=read>\n</function>\n</tool_call></think>ok<|im_end|>")) {
+            (void)p.feed(id);
+        }
+        (void)p.finish();
+        const Completion r = p.result();
+        SEPPIA_TEST_CHECK(r.tool_calls.empty());
+        SEPPIA_TEST_EQ(r.content, "ok");
+        SEPPIA_TEST_CHECK(r.reasoning_content.find("<tool_call>") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -837,6 +886,7 @@ int main() {
         test_qwen_render(qwen);
         test_python_literal_param_coercion(qwen);
         test_channel_no_thinking_with_tools();
+        test_tool_call_inside_thinking(qwen);
         test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
     });

@@ -74,6 +74,7 @@ namespace {
 
 constexpr std::string_view k_replacement = "\xEF\xBF\xBD";
 constexpr std::string_view k_function_open = "<function=";
+constexpr int k_think_tool_probe_tokens = 16;
 constexpr std::string_view k_function_close = "</function>";
 constexpr std::string_view k_param_open = "<parameter=";
 constexpr std::string_view k_param_close = "</parameter>";
@@ -902,6 +903,7 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     if (finished()) return;
     ++num_tokens_;
     const detail::FormatData& fmt = *fmt_;
+    if (think_tool_probe_ && probe_think_tool(tok, out)) return;
     if (fmt.stop_ids.contains(tok)) {
         end_body(out);
         saw_stop_token_ = true;
@@ -913,7 +915,14 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
                                       (kind_ == Kind::tool_xml && tok != fmt.tool_close_id && tok != fmt.tool_open_id);
             if (stay_literal) {
                 if (kind_ == Kind::thinking) ++reasoning_tokens_;
-                const std::string text = detok_push(tok);
+                std::string text = detok_push(tok);
+                if (kind_ == Kind::thinking && tok == fmt.tool_open_id && !tools_.empty()) {
+                    think_tool_tag_len_ = text.size();
+                    think_tool_hold_ = std::move(text);
+                    think_tool_tokens_ = 1;
+                    think_tool_probe_ = true;
+                    return;
+                }
                 if (!text.empty()) route(text, out);
                 return;
             }
@@ -956,8 +965,48 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     return out;
 }
 
+bool StreamParser::probe_think_tool(int32_t tok, std::vector<Delta>& out) {
+    const detail::FormatData& fmt = *fmt_;
+    if (fmt.tokenizer.is_special(tok) || fmt.stop_ids.contains(tok) || fmt.content_kind.contains(tok)) {
+        release_think_tool(out);
+        return false;
+    }
+    ++reasoning_tokens_;
+    ++think_tool_tokens_;
+    think_tool_hold_ += detok_push(tok);
+    const std::string_view after = py_lstrip(std::string_view(think_tool_hold_).substr(think_tool_tag_len_));
+    if (after.size() < k_function_open.size()) {
+        if (!k_function_open.starts_with(after) || think_tool_tokens_ > k_think_tool_probe_tokens) {
+            release_think_tool(out);
+        }
+        return true;
+    }
+    if (!after.starts_with(k_function_open)) {
+        release_think_tool(out);
+        return true;
+    }
+    const std::string body = think_tool_hold_.substr(think_tool_tag_len_);
+    reasoning_tokens_ -= think_tool_tokens_;
+    think_tool_hold_.clear();
+    think_tool_tokens_ = 0;
+    think_tool_probe_ = false;
+    end_body(out);
+    begin_body(Kind::tool_xml);
+    route(body, out);
+    return true;
+}
+
+void StreamParser::release_think_tool(std::vector<Delta>& out) {
+    const std::string held = std::move(think_tool_hold_);
+    think_tool_hold_.clear();
+    think_tool_tokens_ = 0;
+    think_tool_probe_ = false;
+    if (!held.empty()) route(held, out);
+}
+
 void StreamParser::finish(std::vector<Delta>& out) {
     if (finish_reason_) return;
+    if (think_tool_probe_) release_think_tool(out);
     if (!(saw_stop_token_ || stopped_by_string_ || stopped_by_tool_limit_)) end_body(out);
     if (stopped_by_string_) {
         finish_reason_ = "stop";

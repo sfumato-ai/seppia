@@ -201,6 +201,8 @@ class StreamParser {
     void end_body(std::vector<Delta>& out);
     void end_text(std::vector<Delta>& out);
     void route(std::string_view text, std::vector<Delta>& out);
+    bool probe_think_tool(int32_t tok, std::vector<Delta>& out);
+    void release_think_tool(std::vector<Delta>& out);
     void route_text(std::string_view text, std::vector<Delta>& out);
     void emit_reasoning(std::string_view text, std::vector<Delta>& out);
     void emit_content(std::string_view text, std::vector<Delta>& out);
@@ -239,6 +241,10 @@ class StreamParser {
     std::string hold_;
     std::string tag_buf_;
     std::string tool_tag_buf_;
+    std::string think_tool_hold_;
+    std::size_t think_tool_tag_len_ = 0;
+    int think_tool_tokens_ = 0;
+    bool think_tool_probe_ = false;
     std::optional<ToolState> tool_;
     XmlState xml_;
     Trim trim_reasoning_;

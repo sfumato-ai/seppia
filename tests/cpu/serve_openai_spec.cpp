@@ -1112,6 +1112,22 @@ void test_anthropic_branch_checkpoint_split() {
                                  cs.prompt_ids.begin()));
 }
 
+void test_context_length_exceeded_message() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "ctx-err";
+    cfg.max_ctx_tokens = 256;
+    TestServer ts(std::move(cfg), fmt);
+    Json body = {{"model", "ctx-err"},
+                 {"messages", Json::array({{{"role", "user"}, {"content", std::string(1200, 'a')}}})}};
+    const auto res = ts.cli.Post("/v1/chat/completions", body.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+    const Json err = Json::parse(res->body);
+    const std::string msg = err.at("error").at("message").get<std::string>();
+    SEPPIA_TEST_CHECK(msg.find("maximum context length") != std::string::npos);
+    SEPPIA_TEST_CHECK(msg.find("context_length_exceeded") != std::string::npos);
+}
+
 }
 
 int main() {
@@ -1124,5 +1140,6 @@ int main() {
         test_stop_length_errors_and_response_format();
         test_chat_completions_timings();
         test_anthropic_branch_checkpoint_split();
+        test_context_length_exceeded_message();
     });
 }
