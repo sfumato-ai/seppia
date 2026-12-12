@@ -366,16 +366,19 @@ curl -s http://127.0.0.1:8003/v1/models -H "x-api-key: s3cret"
 
 | Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---:|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | 18.3 GiB | 6.3 s | 210.7 tok/s | 210.7 tok/s | 206.3 tok/s | 211.0 tok/s |
-| `DSpark` (`--drafter hybrid`) | 18.7 GiB | 4.7 s | **252.2 tok/s** (1.87) | 304.7 tok/s (2.52) | 310.6 tok/s (2.47) | 352.9 tok/s (2.96) |
-| `DFlash2` (`--drafter dflash2`) | 19.0 GiB | 4.5 s | 247.5 tok/s (3.12) | **361.8 tok/s** (4.69) | **328.5 tok/s** (4.12) | **430.5 tok/s** (5.37) |
+| Plain (`--drafter none`) | 18.2 GiB | 4.0 s | 209.7 tok/s | 210.3 tok/s | 206.5 tok/s | 210.0 tok/s |
+| `DSpark` (`--drafter dspark`) | 18.7 GiB | 4.0 s | 262.7 tok/s (1.89) | 279.2 tok/s (2.16) | 324.5 tok/s (2.55) | 338.6 tok/s (2.88) |
+| `DFlash2` (`--drafter dflash2`) | 18.8 GiB | 4.0 s | **304.4 tok/s** (3.59) | **362.5 tok/s** (4.48) | **365.4 tok/s** (4.34) | **434.7 tok/s** (5.28) |
 
 #### RTX 3090 (24 GiB, 300 W)
 
 | Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 |---|---:|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | 18.6 GiB | 17.1 s | 162.7 tok/s | 161.1 tok/s | 159.2 tok/s | 159.5 tok/s |
-| `DSpark` (`--drafter hybrid`) | 18.7 GiB | 8.5 s | **201.3 tok/s** (1.90) | **239.0 tok/s** (2.48) | **241.0 tok/s** (2.50) | **274.0 tok/s** (3.01) |
+| Plain (`--drafter none`) | 18.8 GiB | 4.2 s | 160.2 tok/s | 159.2 tok/s | 154.7 tok/s | 157.3 tok/s |
+| `DSpark` (`--drafter dspark`) | 19.3 GiB | 4.5 s | 207.0 tok/s (1.92) | 219.3 tok/s (2.18) | 248.2 tok/s (2.52) | 260.7 tok/s (2.87) |
+| `DFlash2` (`--drafter dflash2`) | 19.4 GiB | 4.4 s | **219.9 tok/s** (3.51) | **266.9 tok/s** (4.43) | **265.2 tok/s** (4.26) | **315.5 tok/s** (5.18) |
+
+On RTX PRO 6000 Blackwell (`sm_120a`), `Inkling-2-Mini` decodes at `291.6 tok/s` plain, up to `526.9 tok/s` with `DFlash2` on code (4.96 tok/verify), and prefills at up to `20,659 tok/s` (4K `fp8` KV) / `19,718 tok/s` (`seal2`). On RTX 3090, `--drafter hybrid` wide suffix verification reaches `415–499 tok/s` on long code edits (`3.4x` plain).
 
 On RTX 4090, `seal2` with Hybrid `DSpark` and `int8` vision holds 1,048,576 tokens in `22.4 GiB` VRAM and decodes at `108.5 tok/s` at 802K depth. Plain `seal2` reaches 1,400,000 tokens in `23.4 GiB` VRAM; see [docs/sealkv.md](docs/sealkv.md) for full depth curves.
 
