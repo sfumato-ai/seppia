@@ -1,9 +1,12 @@
 #pragma once
 
+#include "core/math.h"
 #include "seppia/types.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -98,7 +101,32 @@ class MappedHost {
     void* data_ = nullptr;
     void* device_ptr_ = nullptr;
     std::size_t bytes_ = 0;
+    std::size_t reserved_bytes_ = 0;
 };
+
+namespace detail {
+
+inline std::string format_mib(std::size_t bytes) {
+    char buf[32];
+    const double mib = static_cast<double>(bytes) / static_cast<double>(std::size_t{1} << 20);
+    std::snprintf(buf, sizeof(buf), "%.1f", mib);
+    return buf;
+}
+
+constexpr std::optional<std::size_t> align_pin_bytes(std::size_t bytes,
+                                                     std::size_t page_bytes) noexcept {
+    if (bytes == 0 || page_bytes == 0) return std::nullopt;
+    if (bytes > std::numeric_limits<std::size_t>::max() - (page_bytes - 1)) return std::nullopt;
+    return math::align_up(bytes, page_bytes);
+}
+
+constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::size_t limit_bytes,
+                              std::size_t page_bytes) noexcept {
+    const auto span = align_pin_bytes(bytes, page_bytes);
+    return span.has_value() && *span <= limit_bytes && pinned_bytes <= limit_bytes - *span;
+}
+
+}  // namespace detail
 
 std::optional<PinnedHost> try_pin(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes,

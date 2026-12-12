@@ -30,15 +30,10 @@ constexpr uint64_t unwrap_spill_id(uint64_t id) noexcept { return id & ~k_spill_
 
 class HostRam final : public Store {
   public:
-    HostRam(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier)
-        : slab_(budget_bytes), spill_tier_(std::move(spill_tier)) {
-        auto pinned = cuda::try_pin(budget_bytes);
-        if (!pinned) {
-            throw std::runtime_error("tier::HostRam: failed to allocate " +
-                                     std::to_string(budget_bytes) + " bytes within RAM budget");
-        }
-        pinned_ = std::move(*pinned);
-    }
+    HostRam(cuda::PinnedHost pinned, std::unique_ptr<Store> spill_tier)
+        : pinned_(std::move(pinned)),
+          slab_(pinned_.bytes()),
+          spill_tier_(std::move(spill_tier)) {}
 
     ~HostRam() noexcept override {
         std::lock_guard lock(mu_);
@@ -263,8 +258,20 @@ class HostRam final : public Store {
 
 }  // namespace
 
-std::unique_ptr<Store> make_host_ram(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier) {
-    return std::make_unique<HostRam>(budget_bytes, std::move(spill_tier));
+cuda::PinnedHost pin_host(std::size_t budget_bytes) {
+    std::string pin_err;
+    auto pinned = cuda::try_pin(budget_bytes, cuda::k_default_pin_headroom_bytes, &pin_err);
+    if (!pinned) {
+        std::string msg = "tier::HostRam: failed to allocate " + std::to_string(budget_bytes) +
+                          " bytes within RAM budget";
+        if (!pin_err.empty()) msg += ": " + pin_err;
+        throw std::runtime_error(msg);
+    }
+    return std::move(*pinned);
+}
+
+std::unique_ptr<Store> open_host(cuda::PinnedHost pinned, std::unique_ptr<Store> spill_tier) {
+    return std::make_unique<HostRam>(std::move(pinned), std::move(spill_tier));
 }
 
 }  // namespace seppia::tier

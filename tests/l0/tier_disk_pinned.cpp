@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -42,6 +44,13 @@ std::size_t note_count(const char* key) {
     std::lock_guard lock(st.notes_mu);
     const auto it = st.notes.find(key);
     return it == st.notes.end() ? 0 : it->second.first;
+}
+
+std::string note_reason(const char* key) {
+    auto& st = seppia::perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.notes.find(key);
+    return it == st.notes.end() ? std::string{} : it->second.second;
 }
 
 }  // namespace
@@ -264,6 +273,34 @@ int main() {
             SEPPIA_TEST_CHECK(store->restore(*id, big_dst, stream.get()));
             SEPPIA_TEST_EQ(note_count("tier_disk_pageable_h2d"), std::size_t{1});
             set_env_var("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
+        }
+
+        {
+            test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "0");
+            tier::Settings fixed_cfg{};
+            fixed_cfg.host_mode = tier::HostMode::fixed_bytes;
+            fixed_cfg.host_budget_bytes = std::size_t{4} << 20;
+            bool threw_with_reason = false;
+            try {
+                (void)tier::make(fixed_cfg, fp, std::size_t{1} << 20);
+            } catch (const std::runtime_error& e) {
+                const std::string msg = e.what();
+                threw_with_reason = msg.find("exceeds host pin limit") != std::string::npos;
+            }
+            SEPPIA_TEST_CHECK(threw_with_reason);
+        }
+
+        {
+            test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "8");
+            test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "4");
+            perf::state().reset();
+            tier::Settings auto_cfg{};
+            auto_cfg.host_mode = tier::HostMode::auto_size;
+            auto store = tier::make(auto_cfg, fp, std::size_t{1} << 20);
+            SEPPIA_TEST_CHECK(store == nullptr);
+            SEPPIA_TEST_EQ(note_count("tier_host_disabled"), std::size_t{1});
+            SEPPIA_TEST_CHECK(note_reason("tier_host_disabled").find("exceeds available host RAM") !=
+                              std::string::npos);
         }
 
         fs::remove_all(dir, ec);

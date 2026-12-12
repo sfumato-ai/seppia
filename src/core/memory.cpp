@@ -9,9 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <cstring>
-#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -22,24 +20,17 @@ namespace {
 
 std::atomic<std::size_t> g_pinned_bytes{0};
 
-std::string format_mib(std::size_t bytes) {
-    char buf[32];
-    const double mib = static_cast<double>(bytes) / static_cast<double>(std::size_t{1} << 20);
-    std::snprintf(buf, sizeof(buf), "%.1f", mib);
-    return buf;
-}
-
 std::string format_pin_quota_error(std::size_t span, std::size_t cur, std::size_t limit) {
-    return "requested " + format_mib(span) + " MiB + currently pinned " + format_mib(cur) +
-           " MiB exceeds host pin limit " + format_mib(limit) +
+    return "requested " + detail::format_mib(span) + " MiB + currently pinned " +
+           detail::format_mib(cur) + " MiB exceeds host pin limit " + detail::format_mib(limit) +
            " MiB (override via SEPPIA_HOST_PIN_LIMIT_MB)";
 }
 
 std::size_t align_page_checked(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("cuda::PinnedHost: bytes must be nonzero");
-    const std::size_t pg = os::page_size_bytes();
-    if (bytes > std::numeric_limits<std::size_t>::max() - (pg - 1)) throw std::bad_alloc();
-    return math::align_up(bytes, pg);
+    const auto aligned = detail::align_pin_bytes(bytes, os::page_size_bytes());
+    if (!aligned) throw std::bad_alloc();
+    return *aligned;
 }
 
 bool check_ram_headroom(const os::HostMemInfo& mem, std::size_t bytes, std::size_t headroom_bytes,
@@ -52,9 +43,9 @@ bool check_ram_headroom(const os::HostMemInfo& mem, std::size_t bytes, std::size
     const std::size_t avail = mem.effective_available_bytes();
     if (bytes > avail || headroom_bytes > avail - bytes) {
         if (error_out) {
-            *error_out = "requested " + format_mib(bytes) + " MiB exceeds available host RAM " +
-                         format_mib(avail) + " MiB (headroom " + format_mib(headroom_bytes) +
-                         " MiB)";
+            *error_out = "requested " + detail::format_mib(bytes) +
+                         " MiB exceeds available host RAM " + detail::format_mib(avail) +
+                         " MiB (headroom " + detail::format_mib(headroom_bytes) + " MiB)";
         }
         return false;
     }
@@ -62,11 +53,22 @@ bool check_ram_headroom(const os::HostMemInfo& mem, std::size_t bytes, std::size
 }
 
 bool can_reserve_pin(std::size_t bytes, std::size_t headroom_bytes, std::string* error_out) {
-    if (!check_ram_headroom(os::host_mem_info(), bytes, headroom_bytes, error_out)) return false;
+    if (bytes == 0) {
+        if (error_out) *error_out = "requested 0 bytes";
+        return false;
+    }
+    const std::size_t pg = os::page_size_bytes();
+    const auto aligned = detail::align_pin_bytes(bytes, pg);
+    if (!aligned) {
+        if (error_out) *error_out = "requested size overflows page alignment";
+        return false;
+    }
+    const std::size_t span = *aligned;
+    if (!check_ram_headroom(os::host_mem_info(), span, headroom_bytes, error_out)) return false;
     const std::size_t limit = os::host_pin_limit_bytes();
     const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
-    if (bytes > limit || cur > limit - bytes) {
-        if (error_out) *error_out = format_pin_quota_error(bytes, cur, limit);
+    if (!detail::fits_pin_quota(span, cur, limit, pg)) {
+        if (error_out) *error_out = format_pin_quota_error(span, cur, limit);
         return false;
     }
     return true;
@@ -192,7 +194,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
         return false;
     }
     if (!reserve_pin_quota(span, error_out)) {
-        if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+        if (perf_key) perf::state().note(perf_key, "pin_quota");
         return false;
     }
 
@@ -215,7 +217,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
     g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
     (void)cudaGetLastError();
     if (error_out) {
-        *error_out = "cudaHostRegister(" + format_mib(span) + " MiB) failed: " +
+        *error_out = "cudaHostRegister(" + detail::format_mib(span) + " MiB) failed: " +
                      cudaGetErrorName(err) + " (" + cudaGetErrorString(err) + ")";
     }
     if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
@@ -288,14 +290,15 @@ void PinnedHost::reset() noexcept {
 
 MappedHost::MappedHost(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("cuda::MappedHost: bytes must be nonzero");
+    const std::size_t reserved_bytes = align_page_checked(bytes);
     std::string quota_err;
-    if (!reserve_pin_quota(bytes, &quota_err)) {
+    if (!reserve_pin_quota(reserved_bytes, &quota_err)) {
         throw std::runtime_error("cuda::MappedHost: " + quota_err);
     }
     void* ptr = nullptr;
     const cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
     if (err != cudaSuccess) {
-        g_pinned_bytes.fetch_sub(bytes, std::memory_order_acq_rel);
+        g_pinned_bytes.fetch_sub(reserved_bytes, std::memory_order_acq_rel);
         (void)cudaGetLastError();
         CUDA_CHECK(err);
     }
@@ -303,13 +306,14 @@ MappedHost::MappedHost(std::size_t bytes) {
     const cudaError_t dev_err = cudaHostGetDevicePointer(&dev, ptr, 0);
     if (dev_err != cudaSuccess) {
         (void)cudaFreeHost(ptr);
-        g_pinned_bytes.fetch_sub(bytes, std::memory_order_acq_rel);
+        g_pinned_bytes.fetch_sub(reserved_bytes, std::memory_order_acq_rel);
         CUDA_CHECK(dev_err);
     }
     std::memset(ptr, 0, bytes);
     data_ = ptr;
     device_ptr_ = dev;
     bytes_ = bytes;
+    reserved_bytes_ = reserved_bytes;
 }
 
 MappedHost::~MappedHost() noexcept { reset(); }
@@ -317,7 +321,8 @@ MappedHost::~MappedHost() noexcept { reset(); }
 MappedHost::MappedHost(MappedHost&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       device_ptr_(std::exchange(other.device_ptr_, nullptr)),
-      bytes_(std::exchange(other.bytes_, 0)) {}
+      bytes_(std::exchange(other.bytes_, 0)),
+      reserved_bytes_(std::exchange(other.reserved_bytes_, 0)) {}
 
 MappedHost& MappedHost::operator=(MappedHost&& other) noexcept {
     if (this != &other) {
@@ -325,6 +330,7 @@ MappedHost& MappedHost::operator=(MappedHost&& other) noexcept {
         data_ = std::exchange(other.data_, nullptr);
         device_ptr_ = std::exchange(other.device_ptr_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
+        reserved_bytes_ = std::exchange(other.reserved_bytes_, 0);
     }
     return *this;
 }
@@ -332,11 +338,12 @@ MappedHost& MappedHost::operator=(MappedHost&& other) noexcept {
 void MappedHost::reset() noexcept {
     if (data_ != nullptr) {
         (void)cudaFreeHost(data_);
-        g_pinned_bytes.fetch_sub(bytes_, std::memory_order_acq_rel);
+        g_pinned_bytes.fetch_sub(reserved_bytes_, std::memory_order_acq_rel);
         data_ = nullptr;
     }
     device_ptr_ = nullptr;
     bytes_ = 0;
+    reserved_bytes_ = 0;
 }
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
