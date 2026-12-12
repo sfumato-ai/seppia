@@ -260,6 +260,45 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
     return valid;
 }
 
+struct WideVerifyPolicy {
+    int max_decode_m = 8;
+    int min_wide_draft_tokens = 15;
+    int max_wide_draft_tokens = draft::k_suffix_wide_max_tokens;
+    bool allow_sampled = true;
+
+    constexpr int bucket_draft_tokens(int draft_tokens) const noexcept {
+        if (draft_tokens < min_wide_draft_tokens) return 0;
+        const int clamped = std::min(draft_tokens, max_wide_draft_tokens);
+        if (clamped >= 127) return 127;
+        if (clamped >= 63) return 63;
+        if (clamped >= 31) return 31;
+        return 15;
+    }
+
+    int plan(const draft::Drafter& drafter, std::span<int32_t> draft_out,
+             int wide_chunk_cap_tokens, int rem_ctx_tokens, int rem_gen_tokens,
+             float temperature, TokenConstraint* constraint, int& out_raw_tokens) const {
+        out_raw_tokens = 0;
+        if (!allow_sampled && temperature > 0.0f) return 0;
+        const int cap = std::min({max_wide_draft_tokens, static_cast<int>(draft_out.size()),
+                                  wide_chunk_cap_tokens - 1, rem_ctx_tokens - 1,
+                                  rem_gen_tokens - 1});
+        if (cap < max_decode_m) return 0;
+        int raw = drafter.wide_draft_tokens(draft_out.first(static_cast<std::size_t>(cap)),
+                                            allow_sampled ? 0.0f : temperature);
+        if (constraint != nullptr && constraint->is_active() && raw > 0) {
+            raw = clip_constrained_draft(
+                constraint,
+                std::span<const int32_t>(draft_out.data(), static_cast<std::size_t>(raw)));
+        }
+        out_raw_tokens = raw;
+        return bucket_draft_tokens(raw);
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<WideVerifyPolicy>);
+static_assert(!std::is_polymorphic_v<WideVerifyPolicy>);
+
 struct BitmaskBuf {
     uint32_t* host_words = nullptr;
     uint32_t* dev_words = nullptr;

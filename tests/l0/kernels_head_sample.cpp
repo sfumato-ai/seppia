@@ -1165,6 +1165,83 @@ bool test_topk_softcap(GpuContext& ctx) {
     return ok;
 }
 
+struct StubWideDrafter final : seppia::draft::Drafter {
+    int avail_tokens = 0;
+
+    seppia::draft::Kind kind() const noexcept override { return seppia::draft::Kind::suffix; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return 7; }
+    uint64_t fingerprint_hash() const noexcept override { return 1; }
+    seppia::draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    void reset(seppia::Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, seppia::Stream) override {}
+    seppia::draft::Proposal propose(int32_t, int, float, uint64_t, seppia::Stream) override {
+        return {};
+    }
+    seppia::draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                                    float, uint64_t, seppia::Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      seppia::Stream) override {}
+    int wide_draft_tokens(std::span<int32_t> out_tokens, float temp) const noexcept override {
+        if (temp > 0.0f) return 0;
+        const int n = std::min(avail_tokens, static_cast<int>(out_tokens.size()));
+        for (int i = 0; i < n; ++i) out_tokens[static_cast<std::size_t>(i)] = 1000 + i;
+        return n;
+    }
+    void save_checkpoint(seppia::Stream) override {}
+    void restore_checkpoint(seppia::Stream) override {}
+    std::vector<seppia::ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<seppia::DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, seppia::Stream) override { return true; }
+};
+
+bool test_wide_verify_policy() {
+    bool ok = true;
+    const models::WideVerifyPolicy pol{};
+    ok &= pol.bucket_draft_tokens(0) == 0;
+    ok &= pol.bucket_draft_tokens(14) == 0;
+    ok &= pol.bucket_draft_tokens(15) == 15;
+    ok &= pol.bucket_draft_tokens(30) == 15;
+    ok &= pol.bucket_draft_tokens(31) == 31;
+    ok &= pol.bucket_draft_tokens(62) == 31;
+    ok &= pol.bucket_draft_tokens(63) == 63;
+    ok &= pol.bucket_draft_tokens(126) == 63;
+    ok &= pol.bucket_draft_tokens(127) == 127;
+    ok &= pol.bucket_draft_tokens(200) == 127;
+
+    StubWideDrafter d{};
+    std::array<int32_t, 127> buf{};
+    int raw = -1;
+
+    d.avail_tokens = 12;
+    ok &= pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, raw) == 0;
+    ok &= raw == 12;
+
+    d.avail_tokens = 70;
+    ok &= pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, raw) == 63;
+    ok &= raw == 70 && buf[0] == 1000 && buf[62] == 1062;
+
+    ok &= pol.plan(d, buf, 32, 256, 256, 0.7f, nullptr, raw) == 31;
+    ok &= raw == 31;
+
+    ok &= pol.plan(d, buf, 128, 20, 256, 0.0f, nullptr, raw) == 15;
+    ok &= raw == 19;
+
+    ok &= pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr, raw) == 0;
+    ok &= raw == 9;
+
+    models::WideVerifyPolicy greedy_only = pol;
+    greedy_only.allow_sampled = false;
+    ok &= greedy_only.plan(d, buf, 128, 256, 256, 0.7f, nullptr, raw) == 0;
+    ok &= raw == 0;
+
+    std::printf("%s WideVerifyPolicy bucketing & bounds\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1181,6 +1258,7 @@ int main() {
         ok &= test_penalties_bias_and_counts(ctx, rng);
         ok &= test_min_p_sampling(ctx, rng);
         ok &= test_topk_softcap(ctx);
+        ok &= test_wide_verify_policy();
         SEPPIA_TEST_CHECK(ok);
     });
 }

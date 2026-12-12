@@ -21,13 +21,9 @@ namespace seppia::draft {
 
 class DeviceDrafter : public Drafter {
   public:
+    bool supports_device_overlap() const noexcept override { return true; }
     virtual const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept = 0;
-    virtual bool tree_enabled_at(int pos) const noexcept = 0;
-    virtual bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept = 0;
-    virtual void bind_round(const kernels::draft::RoundInputs& in, Stream stream) = 0;
-    virtual Proposal advance_device(int round_start_pos, Stream stream) = 0;
-    virtual void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
-                                   Stream stream) = 0;
+    const void* native_tree_proposal_dev() const noexcept override { return tree_proposal_dev(); }
 };
 
 class Dspark final : public DeviceDrafter {
@@ -75,11 +71,11 @@ class Dspark final : public DeviceDrafter {
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     const kernels::draft::TreeProposal* tree_proposal_dev() const noexcept override { return tree_prop_; }
-    bool tree_enabled_at(int pos) const noexcept override {
+    bool native_tree_enabled_at(int pos) const noexcept override {
         return max_tokens_ >= k_gamma && (tree_opt_in_ || pos >= k_tree_min_pos);
     }
-    bool has_round_binding(const kernels::draft::RoundInputs& in) const noexcept override;
-    void bind_round(const kernels::draft::RoundInputs& in, Stream stream) override;
+    bool has_round_binding(const RoundBinding& in) const noexcept override;
+    void bind_round(const RoundBinding& in, Stream stream) override;
     Proposal advance_device(int round_start_pos, Stream stream) override;
     void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) override;
 

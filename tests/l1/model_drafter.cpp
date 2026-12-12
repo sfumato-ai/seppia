@@ -98,9 +98,91 @@ int main() {
         std::unique_ptr<validate::LogitsSession> logits_session;
         verify_greedy_parity(plain_opt, prompt, spec1.tokens, plain1.tokens, logits_session);
         verify_greedy_parity(plain_opt, follow, spec2.tokens, plain2.tokens, logits_session);
+        logits_session.reset();
         std::printf(
             "PASS model_drafter: DSpark == plain greedy (%d rounds, %d accepted, %.2f/rnd, next-turn reuse=%s)\n",
             spec1.stats.spec_rounds, spec1.stats.spec_accepted_tokens, accept_rate,
             std::string(name_of(spec2.stats.reuse)).c_str());
+
+        std::vector<int32_t> rep_prompt = make_random_ids(601, 48);
+        const std::vector<int32_t> block = make_random_ids(602, 40);
+        for (int r = 0; r < 3; ++r) {
+            rep_prompt.insert(rep_prompt.end(), block.begin(), block.end());
+        }
+        rep_prompt.insert(rep_prompt.end(), block.begin(), block.begin() + 12);
+
+        for (kv::Format kv_fmt : {kv::Format::k8v4, kv::Format::seal2}) {
+            Options suf_opt = make_base_options(*model_path, 4096, true, false);
+            suf_opt.overrides.kv = kv_fmt;
+            suf_opt.overrides.drafter = draft::Kind::suffix;
+            auto suf_engine = open_engine(suf_opt);
+            const GenOut suf1 = run_generate(*suf_engine, rep_prompt, 48, greedy);
+            SEPPIA_TEST_EQ(suf1.tokens.size(), std::size_t{48});
+            SEPPIA_TEST_CHECK(suf1.stats.spec_rounds > 0);
+
+            std::vector<int32_t> rep_turn2 = rep_prompt;
+            rep_turn2.push_back(42);
+            const GenOut suf2 = run_generate(*suf_engine, rep_turn2, 16, greedy);
+            SEPPIA_TEST_EQ(suf2.tokens.size(), std::size_t{16});
+            SEPPIA_TEST_CHECK(suf2.stats.reuse == ReuseMode::checkpoint ||
+                              suf2.stats.reuse == ReuseMode::extend);
+
+            Sampling topk_sp{};
+            topk_sp.temperature = 0.7f;
+            topk_sp.top_k = 8;
+            topk_sp.seed = 42;
+            const GenOut suf_topk = run_generate(*suf_engine, rep_prompt, 32, topk_sp);
+            SEPPIA_TEST_EQ(suf_topk.tokens.size(), std::size_t{32});
+            SEPPIA_TEST_CHECK(suf_topk.stats.spec_rounds > 0);
+            suf_engine.reset();
+
+            Options kv_plain_opt = make_base_options(*model_path, 4096, true, false);
+            kv_plain_opt.overrides.kv = kv_fmt;
+            kv_plain_opt.overrides.drafter = draft::Kind::none;
+            GenOut kv_plain1, kv_plain2;
+            {
+                auto kv_plain_engine = open_engine(kv_plain_opt);
+                kv_plain1 = run_generate(*kv_plain_engine, rep_prompt, 48, greedy);
+                kv_plain2 = run_generate(*kv_plain_engine, rep_turn2, 16, greedy);
+            }
+            std::unique_ptr<validate::LogitsSession> kv_session;
+            verify_greedy_parity(kv_plain_opt, rep_prompt, suf1.tokens, kv_plain1.tokens,
+                                 kv_session);
+            verify_greedy_parity(kv_plain_opt, rep_turn2, suf2.tokens, kv_plain2.tokens,
+                                 kv_session);
+            kv_session.reset();
+            std::printf("PASS model_drafter: suffix wide+reuse+topk (%s, %d rounds, reuse=%s)\n",
+                        std::string(kv::name_of(kv_fmt)).c_str(), suf1.stats.spec_rounds,
+                        std::string(name_of(suf2.stats.reuse)).c_str());
+        }
+
+        const std::filesystem::path dflash_path =
+            model_path->parent_path() / (model_path->filename().string() + "-DFlash2");
+        if (std::filesystem::is_directory(dflash_path)) {
+            Options df_opt = make_base_options(*model_path, 4096, true, false);
+            df_opt.overrides.drafter = draft::Kind::dflash2;
+            df_opt.drafter.weights_path = dflash_path;
+            auto df_engine = open_engine(df_opt);
+            const GenOut df_greedy = run_generate(*df_engine, prompt, 32, greedy);
+            SEPPIA_TEST_EQ(df_greedy.tokens.size(), std::size_t{32});
+            SEPPIA_TEST_CHECK(df_greedy.stats.spec_rounds > 0);
+            SEPPIA_TEST_CHECK(df_greedy.stats.spec_accepted_tokens > 0);
+
+            Sampling topk_sp{};
+            topk_sp.temperature = 0.7f;
+            topk_sp.top_k = 8;
+            topk_sp.seed = 123;
+            const GenOut df_topk1 = run_generate(*df_engine, prompt, 32, topk_sp);
+            const GenOut df_topk2 = run_generate(*df_engine, prompt, 32, topk_sp);
+            SEPPIA_TEST_EQ(df_topk1.tokens.size(), std::size_t{32});
+            SEPPIA_TEST_CHECK(df_topk1.stats.spec_rounds > 0);
+            SEPPIA_TEST_CHECK(df_topk1.tokens == df_topk2.tokens);
+            df_engine.reset();
+            verify_greedy_parity(plain_opt, prompt, df_greedy.tokens, plain1.tokens,
+                                 logits_session);
+            logits_session.reset();
+            std::printf("PASS model_drafter: dflash2 tree greedy+topk (%d rounds, %d accepted)\n",
+                        df_greedy.stats.spec_rounds, df_greedy.stats.spec_accepted_tokens);
+        }
     });
 }

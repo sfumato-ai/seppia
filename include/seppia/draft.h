@@ -74,6 +74,18 @@ struct SharedWeights {
     bool embed_on_host = false;
 };
 
+inline constexpr int k_max_round_widths = 4;
+
+struct RoundBinding {
+    const uint16_t* taps_bf16[k_max_round_widths] = {};
+    int widths[k_max_round_widths] = {};
+    int num_widths = 0;
+    const int32_t* width_dev = nullptr;
+    const int32_t* accepted_dev = nullptr;
+    const int32_t* next_greedy_dev = nullptr;
+    const int32_t* next_sampled_dev = nullptr;
+};
+
 class Drafter {
   public:
     virtual ~Drafter() = default;
@@ -92,6 +104,14 @@ class Drafter {
                                int /*max_width*/) noexcept {}
     virtual void set_suffix_hint(int /*match_len*/,
                                  std::span<const int32_t> /*tokens*/) noexcept {}
+    virtual bool supports_device_overlap() const noexcept { return false; }
+    virtual const void* native_tree_proposal_dev() const noexcept { return nullptr; }
+    virtual bool native_tree_enabled_at(int /*pos*/) const noexcept { return false; }
+    virtual bool has_round_binding(const RoundBinding& /*in*/) const noexcept { return false; }
+    virtual void bind_round(const RoundBinding& /*in*/, Stream /*stream*/) {}
+    virtual Proposal advance_device(int /*round_start_pos*/, Stream /*stream*/) { return {}; }
+    virtual void finish_overlapped(std::span<const int32_t> /*tokens*/, int /*committed_rows*/,
+                                   Stream /*stream*/) {}
     virtual void reset(Stream stream) = 0;
 
     virtual void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,

@@ -980,7 +980,7 @@ void Dspark::run_draft(int bucket, bool tree_mode, Stream stream) {
 
 void Dspark::launch_draft(int pos, float temperature, Stream stream) {
     mark_global_written(pos, pos + k_block);
-    const bool tree_mode = (temperature <= 0.0f) && tree_enabled_at(pos);
+    const bool tree_mode = (temperature <= 0.0f) && native_tree_enabled_at(pos);
     const int idx = bucket_index_for(pos);
     if (idx >= 0) {
         const auto& bg = bucket_graphs_[static_cast<std::size_t>(idx)];
@@ -1000,7 +1000,7 @@ void Dspark::run_advance(int bucket, Stream stream) {
     run_layers(bucket, tree_opt_in_ || bucket > k_tree_min_pos, stream);
 }
 
-bool Dspark::has_round_binding(const kd::RoundInputs& in) const noexcept {
+bool Dspark::has_round_binding(const RoundBinding& in) const noexcept {
     if (!round_bound_ || round_.num_widths != in.num_widths || round_.width_dev != in.width_dev ||
         round_.accepted_dev != in.accepted_dev || round_.next_greedy_dev != in.next_greedy_dev ||
         round_.next_sampled_dev != in.next_sampled_dev) {
@@ -1014,11 +1014,21 @@ bool Dspark::has_round_binding(const kd::RoundInputs& in) const noexcept {
     return true;
 }
 
-void Dspark::bind_round(const kd::RoundInputs& in, Stream stream) {
+void Dspark::bind_round(const RoundBinding& in, Stream stream) {
+    static_assert(k_max_round_widths == kd::k_max_round_widths);
     SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= kd::k_max_round_widths,
                  "draft::dspark::bind_round: invalid width count");
     for (auto& bg : bucket_graphs_) bg.advance.reset();
-    round_ = in;
+    round_ = kd::RoundInputs{};
+    round_.num_widths = in.num_widths;
+    for (int i = 0; i < in.num_widths; ++i) {
+        round_.widths[i] = in.widths[i];
+        round_.taps_bf16[i] = in.taps_bf16[i];
+    }
+    round_.width_dev = in.width_dev;
+    round_.accepted_dev = in.accepted_dev;
+    round_.next_greedy_dev = in.next_greedy_dev;
+    round_.next_sampled_dev = in.next_sampled_dev;
     round_bound_ = true;
     if (!use_cuda_graphs_) return;
     for (auto& bg : bucket_graphs_) {
@@ -1494,13 +1504,13 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
     const kd::TreeProposal* tree_proposal_dev() const noexcept override {
         return inner_.tree_proposal_dev();
     }
-    bool tree_enabled_at(int pos) const noexcept override {
-        return last_grafted_ || inner_.tree_enabled_at(pos);
+    bool native_tree_enabled_at(int pos) const noexcept override {
+        return last_grafted_ || inner_.native_tree_enabled_at(pos);
     }
-    bool has_round_binding(const kd::RoundInputs& in) const noexcept override {
+    bool has_round_binding(const RoundBinding& in) const noexcept override {
         return inner_.has_round_binding(in);
     }
-    void bind_round(const kd::RoundInputs& in, Stream stream) override {
+    void bind_round(const RoundBinding& in, Stream stream) override {
         inner_.bind_round(in, stream);
     }
     Proposal advance_device(int round_start_pos, Stream stream) override {

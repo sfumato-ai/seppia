@@ -76,6 +76,93 @@ struct TopkGraphPayload {
     float* vals_dev = nullptr;
 };
 
+struct DFlashTreeGraphKey {
+    const void* tree_spec_dev = nullptr;
+    const void* pruned_ws = nullptr;
+    int top_k = 0;
+    int max_ctx_tokens = 0;
+    kv::Format kv_format = kv::Format::int8;
+    bool is_greedy = true;
+    bool record_taps = false;
+    bool operator==(const DFlashTreeGraphKey&) const noexcept = default;
+};
+
+struct DFlashTreeOut {
+    kernels::head::AcceptResult accept;
+    kernels::TreeCommit commit;
+    int32_t emitted[kernels::k_max_tree_nodes];
+};
+
+struct DFlashTreeRuntime {
+    cuda::DeviceBuffer dev_buf;
+    cuda::PinnedHost host_buf;
+    int32_t* argmax_dev = nullptr;
+    int32_t* topk_ids_dev = nullptr;
+    float* topk_vals_dev = nullptr;
+    DFlashTreeOut* out_dev = nullptr;
+    DFlashTreeOut* out_host = nullptr;
+    cuda::Event fork_event;
+    cuda::Event join_event;
+    model::GraphCache<DFlashTreeGraphKey, std::monostate, 8> graphs;
+    bool ready = false;
+    bool host_pinned = false;
+    bool warmed = false;
+    kv::Format warmed_kv = kv::Format::bf16;
+};
+
+struct WideVerifyRuntime {
+    cuda::DeviceBuffer dev_buf;
+    cuda::PinnedHost host_buf;
+    int max_tokens = 0;
+    bool initialized = false;
+    bool is_sealed = false;
+    BlockTables tables{};
+    const float** block_ptr_pool_dev = nullptr;
+    void* scratch_base = nullptr;
+    std::size_t scratch_bytes = 0;
+    uint16_t* xf_dev = nullptr;
+    uint16_t* taps_dev = nullptr;
+    uint16_t* hist_k_base = nullptr;
+    uint16_t* hist_v_base = nullptr;
+    uint16_t* hist_attn_base = nullptr;
+    uint16_t* hist_mlp_base = nullptr;
+    uint16_t* ring_k_base = nullptr;
+    uint16_t* ring_v_base = nullptr;
+    uint16_t* full_k_base = nullptr;
+    uint16_t* full_v_base = nullptr;
+    uint16_t* seal_win_k_base = nullptr;
+    uint16_t* seal_win_v_base = nullptr;
+    int32_t* argmax_dev = nullptr;
+    int32_t* topk_ids_dev = nullptr;
+    float* topk_vals_dev = nullptr;
+    int32_t* results_host = nullptr;
+
+    uint16_t* hist_k(int v) const noexcept {
+        return hist_k_base + static_cast<std::size_t>(v) * max_tokens * k_kv_dim;
+    }
+    uint16_t* hist_v(int v) const noexcept {
+        return hist_v_base + static_cast<std::size_t>(v) * max_tokens * k_kv_dim;
+    }
+    uint16_t* hist_attn(int v) const noexcept {
+        return hist_attn_base + static_cast<std::size_t>(v) * max_tokens * k_hidden;
+    }
+    uint16_t* hist_mlp(int v) const noexcept {
+        return hist_mlp_base + static_cast<std::size_t>(v) * max_tokens * k_hidden;
+    }
+    uint16_t* ring_k(int ri) const noexcept {
+        return ring_k_base + static_cast<std::size_t>(ri) * max_tokens * k_kv_dim;
+    }
+    uint16_t* ring_v(int ri) const noexcept {
+        return ring_v_base + static_cast<std::size_t>(ri) * max_tokens * k_kv_dim;
+    }
+    uint16_t* full_k(int fi) const noexcept {
+        return full_k_base + static_cast<std::size_t>(fi) * max_tokens * k_kv_dim;
+    }
+    uint16_t* full_v(int fi) const noexcept {
+        return full_v_base + static_cast<std::size_t>(fi) * max_tokens * k_kv_dim;
+    }
+};
+
 struct PrunedUnembed {
     cuda::DeviceBuffer index_buf;
     cuda::DeviceBuffer ws_buf;
@@ -263,10 +350,39 @@ class Inkling2Runtime final : public ModelRuntime {
     void emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
                                    int32_t* argmax_dst, bool is_forced,
                                    MappedControlBlock* dev_blk);
-    void prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec, bool forced,
-                             const kernels::control::Widths& widths,
+    void prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec, bool use_device_overlap,
+                             bool forced, const kernels::control::Widths& widths,
                              const draft::Proposal& fixed_prop, draft::Drafter& drafter,
-                             draft::DeviceDrafter* dspark, MappedControlBlock* dev_blk, Stream s);
+                             MappedControlBlock* dev_blk, Stream s);
+
+    void ensure_dflash_tree(Stream s);
+    void verify_dflash_tree_round(const kernels::TreeSpec* tree_spec_dev, bool is_greedy,
+                                  bool record_taps, const kernels::head::SamplingParams& sp,
+                                  kernels::head::SamplerRng& rng, Stream s, int& acc_out,
+                                  std::span<int32_t> round_tokens,
+                                  std::array<uint8_t, 8>& round_path);
+
+    bool ensure_wide_verify(Stream s);
+    std::size_t measure_wide_scratch(int max_t);
+    void wide_visit_attn(nn::Ctx& c, int v, int l, int p, int t_len, int pos0, int kpos_rows,
+                         const Layer& layer, const ResidualBlocks& rb, const BlockTables* bt,
+                         const float* part, const float* y2, float* hid, const float* base,
+                         const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
+                         bool record_taps, int& tap, uint16_t* taps, float* msgs_buf, float* y,
+                         const nn::Workspace& blas_ws, const gpu::Paths& paths,
+                         const gpu::Paths& no_pdl_paths);
+    void wide_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer, const BlockTables* bt,
+                        const float* hid, bool boundary, bool msgs, const float* msgs_buf,
+                        const float* y, float* part, float* y2, const nn::Workspace& blas_ws,
+                        const gpu::Paths& paths);
+    void wide_pass(nn::Ctx& c, int max_t, int t_len, int pos0, bool record_taps,
+                   std::span<const int32_t> batch_tokens);
+    void verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, bool record_taps,
+                           bool is_greedy, bool use_pruned_topk,
+                           const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
+                           const LogitModifier& modifier, TokenConstraint* constraint,
+                           draft::Drafter& drafter, Stream s, int& acc_out, int32_t& next_tok_out);
+    void commit_wide_state(int pos0, int t_len, int commit_len, Stream s);
 
     RuntimeConfig cfg_;
     weights::Policy resolved_policy_;
@@ -297,6 +413,8 @@ class Inkling2Runtime final : public ModelRuntime {
     std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};
     std::array<bool, k_decode_widths.size()> step_has_history_{false, true, true, true, true};
     std::vector<int> verify_widths_;
+    DFlashTreeRuntime dflash_tree_{};
+    WideVerifyRuntime wide_{};
 };
 
 }  // namespace seppia::models::inkling2
