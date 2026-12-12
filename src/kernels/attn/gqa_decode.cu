@@ -660,34 +660,6 @@ __device__ __forceinline__ void gqa_tc_accum_v(const uint16_t* s_v, uint32_t pb0
     }
 }
 
-template <int B>
-__device__ __forceinline__ void decode_seal_half_tab64(const char* __restrict__ blk_half, int slot,
-                                                       const uint32_t* __restrict__ tab64, int lane,
-                                                       const float (&mu)[4], float (&out)[4]) {
-    constexpr int k_nw_tok = 4 * B;
-    const auto* const words = reinterpret_cast<const uint32_t*>(blk_half + slot * B * 16);
-    const uint32_t w_lane = (lane < k_nw_tok) ? __ldg(words + lane) : 0u;
-    const int bit0 = B * 4 * lane;
-    const int wi0 = bit0 >> 5;
-    const int rel0 = bit0 & 31;
-    const int wi1 = (wi0 + 1 < k_nw_tok) ? (wi0 + 1) : 0;
-    const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, w_lane, wi0);
-    const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, w_lane, wi1);
-    uint32_t s2 = 0u;
-    if constexpr (B == 3) {
-        const int wi2 = (wi1 + 1 < k_nw_tok) ? (wi1 + 1) : 0;
-        s2 = __shfl_sync(0xFFFFFFFFu, w_lane, wi2);
-    }
-    const float a_sc =
-        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot));
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const uint32_t w10 = extract_w10<B>(s0, s1, s2, rel0 + B * e);
-        const uint16_t h16 = read_seal_tab64(tab64, w10, lane);
-        out[e] = fmaf(a_sc, __half2float(__ushort_as_half(h16)), mu[e]);
-    }
-}
-
 __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
     uint16_t* s_dst, const char* __restrict__ blk0, const char* __restrict__ blk1,
     const char* __restrict__ aux0, const char* __restrict__ aux1, int kv_slot, int slot0,
@@ -1457,7 +1429,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                   const void* __restrict__ k_win, const void* __restrict__ v_win, int q_heads,
                   int kv_heads, int m, int splits, int64_t pos0_val,
                   const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ selected_blocks,
-                  int top_blocks, int compress_ratio, int budget_tokens, float scale_log2e,
+                  int top_blocks, int compress_ratio, float scale_log2e,
                   const uint8_t* __restrict__ tree_attn_mask, float* __restrict__ partials,
                   uint16_t* __restrict__ out) {
     using S = GqaSmem<Tag::k_is_seal>;
@@ -1627,15 +1599,11 @@ __global__ void __launch_bounds__(128)
 gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __restrict__ gate,
                          int gate_head_stride, int gate_row_stride, int q_heads, int splits,
                          int m, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                         int top_blocks, int compress_ratio, int budget_tokens, bool has_sparse,
-                         bool is_tree, bool coop_mode, bool direct_enabled,
-                         uint16_t* __restrict__ out) {
+                         int top_blocks, int compress_ratio, bool has_sparse, bool is_tree,
+                         bool coop_mode, bool direct_enabled, uint16_t* __restrict__ out) {
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    if (direct_enabled) {
-        const int cache_len = static_cast<int>(p0 + m);
-        if (cache_len <= k_direct_short_cutoff && (!has_sparse || cache_len <= budget_tokens)) {
-            return;
-        }
+    if (direct_enabled && static_cast<int>(p0 + m) <= k_direct_short_cutoff) {
+        return;
     }
     const int item = static_cast<int>(blockIdx.x);
     const int mi = item / q_heads;
@@ -1902,8 +1870,8 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            args.budget_tokens, scale_log2e, args.tree_attn_mask,
-            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+            scale_log2e, args.tree_attn_mask, static_cast<float*>(args.scratch),
+            static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1915,9 +1883,8 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
         gqa_reduce_splits_kernel<Tag::k_is_seal><<<rgrid, 128, 0, stream>>>(
             static_cast<const float*>(args.scratch), static_cast<const uint16_t*>(args.gate),
             gate_hs, gate_rs, args.shape.q_heads, splits, args.m, args.pos0, args.pos_dev,
-            args.top_blocks, args.compress_ratio, args.budget_tokens, has_sparse,
-            args.tree_attn_mask != nullptr, use_tc_split, direct_enabled,
-            static_cast<uint16_t*>(args.out));
+            args.top_blocks, args.compress_ratio, has_sparse, args.tree_attn_mask != nullptr,
+            use_tc_split, direct_enabled, static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     }
 }

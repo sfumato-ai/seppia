@@ -42,7 +42,8 @@ std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, int row_
     const auto* base = static_cast<const uint8_t*>(w.data);
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         if ((row_off % 16) != 0 || (row_cnt % 16) != 0 || w.scales != nullptr ||
-            w.zeros != nullptr) {
+            w.zeros != nullptr ||
+            kernels::dense::s8tc_matrix_bytes(w.format, row_cnt, w.cols) == 0) {
             return std::nullopt;
         }
         const std::size_t off_bytes =
@@ -51,6 +52,7 @@ std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, int row_
         out.data = base + off_bytes;
         return out;
     }
+    if (w.layout != weights::DenseLayout::row_major || w.group_elems != 0) return std::nullopt;
     if (w.format == weights::DenseFormat::bf16) {
         if (w.scales != nullptr || w.zeros != nullptr) return std::nullopt;
         out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols) *

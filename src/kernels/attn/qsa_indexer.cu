@@ -753,17 +753,27 @@ __device__ __forceinline__ void radix_select_bin_256(const uint32_t* hist, uint3
     __syncthreads();
 }
 
-__device__ __forceinline__ void bitonic_sort_desc_512(uint64_t* items, int pad_k, int tid) {
+template <class T, bool Asc>
+__device__ __forceinline__ void bitonic_sort_512(T* items, int pad_k, int tid) {
+    constexpr T k_pad = Asc ? ~T{0} : T{0};
+    auto shfl_xor_val = [](T v, int stride) -> T {
+        if constexpr (sizeof(T) == 8) {
+            return shfl_xor_u64(v, stride);
+        } else {
+            return __shfl_xor_sync(0xFFFFFFFFu, v, stride);
+        }
+    };
+
     if (pad_k < 32) {
         for (int size = 2; size <= pad_k; size <<= 1) {
             for (int stride = size >> 1; stride > 0; stride >>= 1) {
                 if (tid < pad_k) {
                     const int j = tid ^ stride;
                     if (j > tid) {
-                        const uint64_t a = items[tid];
-                        const uint64_t b = items[j];
-                        const bool desc = ((tid & size) == 0);
-                        if ((desc && a < b) || (!desc && a > b)) {
+                        const T a = items[tid];
+                        const T b = items[j];
+                        const bool want_asc = Asc ? ((tid & size) == 0) : ((tid & size) != 0);
+                        if ((want_asc && a > b) || (!want_asc && a < b)) {
                             items[tid] = b;
                             items[j] = a;
                         }
@@ -775,29 +785,29 @@ __device__ __forceinline__ void bitonic_sort_desc_512(uint64_t* items, int pad_k
         return;
     }
 
-    uint64_t val = (tid < pad_k) ? items[tid] : 0ULL;
+    T val = (tid < pad_k) ? items[tid] : k_pad;
 #pragma unroll
     for (int size = 2; size <= 32; size <<= 1) {
-        const bool desc = ((tid & size) == 0);
+        const bool want_asc = Asc ? ((tid & size) == 0) : ((tid & size) != 0);
 #pragma unroll
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const uint64_t other = shfl_xor_u64(val, stride);
-            const bool want_max = desc ^ ((tid & stride) != 0);
-            val = want_max ? (val > other ? val : other) : (val < other ? val : other);
+            const T other = shfl_xor_val(val, stride);
+            const bool want_min = want_asc ^ ((tid & stride) != 0);
+            val = want_min ? (val < other ? val : other) : (val > other ? val : other);
         }
     }
     if (tid < pad_k) items[tid] = val;
     __syncthreads();
 
     for (int size = 64; size <= pad_k; size <<= 1) {
-        const bool desc = ((tid & size) == 0);
+        const bool want_asc = Asc ? ((tid & size) == 0) : ((tid & size) != 0);
         for (int stride = size >> 1; stride >= 32; stride >>= 1) {
             if (tid < pad_k) {
                 const int j = tid ^ stride;
                 if (j > tid) {
-                    const uint64_t a = items[tid];
-                    const uint64_t b = items[j];
-                    if ((desc && a < b) || (!desc && a > b)) {
+                    const T a = items[tid];
+                    const T b = items[j];
+                    if ((want_asc && a > b) || (!want_asc && a < b)) {
                         items[tid] = b;
                         items[j] = a;
                     }
@@ -805,28 +815,32 @@ __device__ __forceinline__ void bitonic_sort_desc_512(uint64_t* items, int pad_k
             }
             __syncthreads();
         }
-        val = (tid < pad_k) ? items[tid] : 0ULL;
+        val = (tid < pad_k) ? items[tid] : k_pad;
 #pragma unroll
         for (int stride = 16; stride > 0; stride >>= 1) {
-            const uint64_t other = shfl_xor_u64(val, stride);
-            const bool want_max = desc ^ ((tid & stride) != 0);
-            val = want_max ? (val > other ? val : other) : (val < other ? val : other);
+            const T other = shfl_xor_val(val, stride);
+            const bool want_min = want_asc ^ ((tid & stride) != 0);
+            val = want_min ? (val < other ? val : other) : (val > other ? val : other);
         }
         if (tid < pad_k) items[tid] = val;
         __syncthreads();
     }
 }
 
-__device__ __forceinline__ void find_hist2048_thresh_512(const uint32_t* hist, uint32_t* warp_buf,
-                                                         uint32_t* meta, int k, int tid, int warp,
-                                                         int lane) {
-    const int b4 = tid * 4;
-    const uint32_t h0 = hist[b4 + 0];
-    const uint32_t h1 = hist[b4 + 1];
-    const uint32_t h2 = hist[b4 + 2];
-    const uint32_t h3 = hist[b4 + 3];
-    const uint32_t g4 = h0 + h1 + h2 + h3;
-    const uint32_t wsuf = warp_suffix_sum_u32(g4, lane);
+template <int BinsPerThread>
+__device__ __forceinline__ void find_hist_thresh_512(const uint32_t* hist, uint32_t* warp_buf,
+                                                     uint32_t* meta, int k, int tid, int warp,
+                                                     int lane) {
+    static_assert(BinsPerThread == 1 || BinsPerThread == 4);
+    const int base = tid * BinsPerThread;
+    uint32_t hs[BinsPerThread];
+    uint32_t g = 0u;
+#pragma unroll
+    for (int e = 0; e < BinsPerThread; ++e) {
+        hs[e] = hist[base + e];
+        g += hs[e];
+    }
+    const uint32_t wsuf = warp_suffix_sum_u32(g, lane);
     if (lane == 0) warp_buf[warp] = wsuf;
     __syncthreads();
 
@@ -853,21 +867,22 @@ __device__ __forceinline__ void find_hist2048_thresh_512(const uint32_t* hist, u
 
     if (warp == static_cast<int>(meta[5])) {
         const uint32_t acc_w = meta[6];
-        const uint32_t s_above = wsuf - g4;
+        const uint32_t s_above = wsuf - g;
         if (acc_w + s_above < static_cast<uint32_t>(k) &&
             acc_w + wsuf >= static_cast<uint32_t>(k)) {
             uint32_t acc = acc_w + s_above;
-            const uint32_t hs[4] = {h0, h1, h2, h3};
-            uint32_t tb = static_cast<uint32_t>(b4);
-            uint32_t eq_cnt = h0;
+            uint32_t tb = static_cast<uint32_t>(base);
+            uint32_t eq_cnt = hs[0];
+            if constexpr (BinsPerThread > 1) {
 #pragma unroll
-            for (int e = 3; e >= 0; --e) {
-                if (acc + hs[e] >= static_cast<uint32_t>(k)) {
-                    tb = static_cast<uint32_t>(b4 + e);
-                    eq_cnt = hs[e];
-                    break;
+                for (int e = BinsPerThread - 1; e >= 0; --e) {
+                    if (acc + hs[e] >= static_cast<uint32_t>(k)) {
+                        tb = static_cast<uint32_t>(base + e);
+                        eq_cnt = hs[e];
+                        break;
+                    }
+                    acc += hs[e];
                 }
-                acc += hs[e];
             }
             meta[0] = tb;
             meta[1] = acc;
@@ -882,8 +897,7 @@ __device__ __forceinline__ void find_hist2048_thresh_512(const uint32_t* hist, u
 __device__ __forceinline__ void radix_select_slice_512(
     const float* __restrict__ score_row, int lo, int hi, int k, uint32_t* hist, uint64_t* top_items,
     uint32_t* warp_buf, uint32_t* meta, int tid, int warp, int lane) {
-    // Callers branch on meta[] values (e.g. meta[2] > k_topk_smem_eq_cap) right before calling;
-    // wait until every thread has read them before thread 0 overwrites meta[0..3].
+    // SMEM WAR barrier: drain caller meta[] reads before thread 0 overwrites meta[0..3].
     __syncthreads();
     if (tid == 0) {
         meta[0] = 0u;
@@ -950,8 +964,7 @@ template <bool k_global, bool k_narrow_bin>
 __device__ __forceinline__ void radix_select_u64_512(
     const uint64_t* items, uint32_t n_items, uint32_t tb, uint32_t n_gt, int k, uint32_t* hist,
     uint64_t* top_items, uint32_t* warp_buf, uint32_t* meta, int tid, int warp, int lane) {
-    // Same as radix_select_slice_512: callers read meta[] (branch condition, n_items, n_gt) just
-    // before this call, so all threads must be past those reads before thread 0 rewrites meta[].
+    // SMEM WAR barrier: drain caller meta[] reads before thread 0 overwrites meta[0..3].
     __syncthreads();
     if constexpr (k_narrow_bin) {
         if (n_gt >= static_cast<uint32_t>(k)) return;
@@ -1056,6 +1069,39 @@ __device__ __forceinline__ void radix_select_u64_512(
     __syncthreads();
 }
 
+__device__ __forceinline__ void finish_cand_eq_512(uint64_t* cand_eq, uint64_t* top_items,
+                                                   uint32_t* hist, uint32_t* warp_buf,
+                                                   uint32_t* meta, int k, int tid, int warp,
+                                                   int lane) {
+    const uint32_t n_gt = meta[3] < static_cast<uint32_t>(k) ? meta[3] : static_cast<uint32_t>(k);
+    const uint32_t n_eq = meta[4] < static_cast<uint32_t>(k_topk_smem_eq_cap)
+                              ? meta[4]
+                              : static_cast<uint32_t>(k_topk_smem_eq_cap);
+    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
+    if (need == 0u) return;
+    if (n_eq <= need) {
+        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_fused_topk_nt) {
+            top_items[n_gt + i] = cand_eq[i];
+        }
+        __syncthreads();
+        return;
+    }
+    if (n_eq <= static_cast<uint32_t>(k_fused_topk_nt)) {
+        int pad_eq = 1;
+        while (pad_eq < static_cast<int>(n_eq)) pad_eq <<= 1;
+        if (tid >= static_cast<int>(n_eq) && tid < pad_eq) cand_eq[tid] = 0ULL;
+        __syncthreads();
+        bitonic_sort_512<uint64_t, false>(cand_eq, pad_eq, tid);
+        if (static_cast<uint32_t>(tid) < need) {
+            top_items[n_gt + static_cast<uint32_t>(tid)] = cand_eq[tid];
+        }
+        __syncthreads();
+        return;
+    }
+    radix_select_u64_512<false, false>(cand_eq, n_eq, 0u, n_gt, k, hist, top_items, warp_buf, meta,
+                                       tid, warp, lane);
+}
+
 __device__ __forceinline__ void emit_bin_cand_512(bool valid, uint32_t bin, uint32_t tb,
                                                   uint64_t item, uint32_t* meta,
                                                   uint64_t* top_items, uint64_t* cand_eq, int k,
@@ -1156,7 +1202,7 @@ __device__ __forceinline__ void select_slice_unsorted_512(
     if (lane == 0 && zero_cnt != 0u) atomicAdd(&hist[0], zero_cnt);
     __syncthreads();
 
-    find_hist2048_thresh_512(hist, warp_buf, meta, k, tid, warp, lane);
+    find_hist_thresh_512<4>(hist, warp_buf, meta, k, tid, warp, lane);
     const uint32_t tb = meta[0];
     if (meta[2] > static_cast<uint32_t>(k_topk_smem_eq_cap)) {
         radix_select_slice_512(score_row, lo, hi, k, hist, top_items, warp_buf, meta, tid, warp,
@@ -1196,142 +1242,7 @@ __device__ __forceinline__ void select_slice_unsorted_512(
         }
     }
     __syncthreads();
-
-    const uint32_t n_gt = meta[3] < static_cast<uint32_t>(k) ? meta[3] : static_cast<uint32_t>(k);
-    const uint32_t n_eq = meta[4] < static_cast<uint32_t>(k_topk_smem_eq_cap)
-                              ? meta[4]
-                              : static_cast<uint32_t>(k_topk_smem_eq_cap);
-    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
-    if (need == 0u) return;
-    if (n_eq <= need) {
-        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_fused_topk_nt) {
-            top_items[n_gt + i] = cand_eq[i];
-        }
-        __syncthreads();
-        return;
-    }
-    if (n_eq <= static_cast<uint32_t>(k_fused_topk_nt)) {
-        int pad_eq = 1;
-        while (pad_eq < static_cast<int>(n_eq)) pad_eq <<= 1;
-        if (tid >= static_cast<int>(n_eq) && tid < pad_eq) cand_eq[tid] = 0ULL;
-        __syncthreads();
-        bitonic_sort_desc_512(cand_eq, pad_eq, tid);
-        if (static_cast<uint32_t>(tid) < need) {
-            top_items[n_gt + static_cast<uint32_t>(tid)] = cand_eq[tid];
-        }
-        __syncthreads();
-        return;
-    }
-    radix_select_u64_512<false, false>(cand_eq, n_eq, 0u, n_gt, k, hist, top_items, warp_buf, meta,
-                                       tid, warp, lane);
-}
-
-__device__ __forceinline__ void find_hist512_thresh_512(const uint32_t* hist, uint32_t* warp_buf,
-                                                        uint32_t* meta, int k, int tid, int warp,
-                                                        int lane) {
-    const uint32_t c = hist[tid];
-    const uint32_t wsuf = warp_suffix_sum_u32(c, lane);
-    if (lane == 0) warp_buf[warp] = wsuf;
-    __syncthreads();
-
-    if (tid == 0) {
-        meta[0] = 0u;
-        meta[1] = 0u;
-        meta[2] = 0u;
-        meta[3] = 0u;
-        meta[4] = 0u;
-        uint32_t acc = 0u;
-        uint32_t win_w = static_cast<uint32_t>(k_fused_topk_nw);
-        for (int w = k_fused_topk_nw - 1; w >= 0; --w) {
-            const uint32_t wc = warp_buf[w];
-            if (acc + wc >= static_cast<uint32_t>(k)) {
-                win_w = static_cast<uint32_t>(w);
-                break;
-            }
-            acc += wc;
-        }
-        meta[5] = win_w;
-        meta[6] = acc;
-    }
-    __syncthreads();
-
-    if (warp == static_cast<int>(meta[5])) {
-        const uint32_t acc_w = meta[6];
-        const uint32_t s_above = wsuf - c;
-        if (acc_w + s_above < static_cast<uint32_t>(k) &&
-            acc_w + wsuf >= static_cast<uint32_t>(k)) {
-            meta[0] = static_cast<uint32_t>(tid);
-            meta[1] = acc_w + s_above;
-            meta[2] = c;
-            meta[3] = 0u;
-            meta[4] = 0u;
-        }
-    }
-    __syncthreads();
-}
-
-__device__ __forceinline__ void bitonic_sort_asc_u32_512(uint32_t* items, int pad_k, int tid) {
-    if (pad_k < 32) {
-        for (int size = 2; size <= pad_k; size <<= 1) {
-            for (int stride = size >> 1; stride > 0; stride >>= 1) {
-                if (tid < pad_k) {
-                    const int j = tid ^ stride;
-                    if (j > tid) {
-                        const uint32_t a = items[tid];
-                        const uint32_t b = items[j];
-                        const bool asc = ((tid & size) == 0);
-                        if ((asc && a > b) || (!asc && a < b)) {
-                            items[tid] = b;
-                            items[j] = a;
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-        }
-        return;
-    }
-
-    uint32_t val = (tid < pad_k) ? items[tid] : 0xFFFFFFFFu;
-#pragma unroll
-    for (int size = 2; size <= 32; size <<= 1) {
-        const bool asc = ((tid & size) == 0);
-#pragma unroll
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, val, stride);
-            const bool want_min = asc ^ ((tid & stride) != 0);
-            val = want_min ? (val < other ? val : other) : (val > other ? val : other);
-        }
-    }
-    if (tid < pad_k) items[tid] = val;
-    __syncthreads();
-
-    for (int size = 64; size <= pad_k; size <<= 1) {
-        const bool asc = ((tid & size) == 0);
-        for (int stride = size >> 1; stride >= 32; stride >>= 1) {
-            if (tid < pad_k) {
-                const int j = tid ^ stride;
-                if (j > tid) {
-                    const uint32_t a = items[tid];
-                    const uint32_t b = items[j];
-                    if ((asc && a > b) || (!asc && a < b)) {
-                        items[tid] = b;
-                        items[j] = a;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-        val = (tid < pad_k) ? items[tid] : 0xFFFFFFFFu;
-#pragma unroll
-        for (int stride = 16; stride > 0; stride >>= 1) {
-            const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, val, stride);
-            const bool want_min = asc ^ ((tid & stride) != 0);
-            val = want_min ? (val < other ? val : other) : (val > other ? val : other);
-        }
-        if (tid < pad_k) items[tid] = val;
-        __syncthreads();
-    }
+    finish_cand_eq_512(cand_eq, top_items, hist, warp_buf, meta, k, tid, warp, lane);
 }
 
 __device__ __forceinline__ void finalize_topk_out_512(uint64_t* top_items, uint32_t* blk_scratch,
@@ -1342,7 +1253,7 @@ __device__ __forceinline__ void finalize_topk_out_512(uint64_t* top_items, uint3
     if (sort_output) {
         if (tid >= k && tid < pad_k) top_items[tid] = 0ULL;
         __syncthreads();
-        bitonic_sort_desc_512(top_items, pad_k, tid);
+        bitonic_sort_512<uint64_t, false>(top_items, pad_k, tid);
         if (tid < top_blocks) out_row[tid] = unpack_block(top_items[tid]);
         return;
     }
@@ -1351,7 +1262,7 @@ __device__ __forceinline__ void finalize_topk_out_512(uint64_t* top_items, uint3
             (tid < k) ? static_cast<uint32_t>(unpack_block(top_items[tid])) : 0xFFFFFFFFu;
     }
     __syncthreads();
-    bitonic_sort_asc_u32_512(blk_scratch, pad_k, tid);
+    bitonic_sort_512<uint32_t, true>(blk_scratch, pad_k, tid);
     if (tid < top_blocks) out_row[tid] = static_cast<int32_t>(blk_scratch[tid]);
 }
 
@@ -1435,7 +1346,7 @@ __device__ __forceinline__ bool select_small_512(const float* __restrict__ score
     if (lane == 0 && zero_cnt != 0u) atomicAdd(&hist[0], zero_cnt);
     __syncthreads();
 
-    find_hist512_thresh_512(hist, warp_buf, meta, k, tid, warp, lane);
+    find_hist_thresh_512<1>(hist, warp_buf, meta, k, tid, warp, lane);
     const uint32_t tb = meta[0];
 
     if (!sort_output && meta[2] <= static_cast<uint32_t>(k_fused_topk_nt)) {
@@ -1458,7 +1369,7 @@ __device__ __forceinline__ bool select_small_512(const float* __restrict__ score
             while (pad_eq < static_cast<int>(n_eq_tot)) pad_eq <<= 1;
             if (tid >= static_cast<int>(n_eq_tot) && tid < pad_eq) cand_eq[tid] = 0ULL;
             __syncthreads();
-            bitonic_sort_desc_512(cand_eq, pad_eq, tid);
+            bitonic_sort_512<uint64_t, false>(cand_eq, pad_eq, tid);
             thresh_item = cand_eq[need - 1u];
         }
 
@@ -1523,34 +1434,7 @@ __device__ __forceinline__ bool select_small_512(const float* __restrict__ score
                           lane);
     }
     __syncthreads();
-
-    const uint32_t n_gt = meta[3] < static_cast<uint32_t>(k) ? meta[3] : static_cast<uint32_t>(k);
-    const uint32_t n_eq = meta[4] < static_cast<uint32_t>(k_topk_smem_eq_cap)
-                              ? meta[4]
-                              : static_cast<uint32_t>(k_topk_smem_eq_cap);
-    const uint32_t need = static_cast<uint32_t>(k) - n_gt;
-    if (need == 0u) return false;
-    if (n_eq <= need) {
-        for (uint32_t i = static_cast<uint32_t>(tid); i < n_eq; i += k_fused_topk_nt) {
-            top_items[n_gt + i] = cand_eq[i];
-        }
-        __syncthreads();
-        return false;
-    }
-    if (n_eq <= static_cast<uint32_t>(k_fused_topk_nt)) {
-        int pad_eq = 1;
-        while (pad_eq < static_cast<int>(n_eq)) pad_eq <<= 1;
-        if (tid >= static_cast<int>(n_eq) && tid < pad_eq) cand_eq[tid] = 0ULL;
-        __syncthreads();
-        bitonic_sort_desc_512(cand_eq, pad_eq, tid);
-        if (static_cast<uint32_t>(tid) < need) {
-            top_items[n_gt + static_cast<uint32_t>(tid)] = cand_eq[tid];
-        }
-        __syncthreads();
-        return false;
-    }
-    radix_select_u64_512<false, false>(cand_eq, n_eq, 0u, n_gt, k, hist, top_items, warp_buf, meta,
-                                       tid, warp, lane);
+    finish_cand_eq_512(cand_eq, top_items, hist, warp_buf, meta, k, tid, warp, lane);
     return false;
 }
 
@@ -1610,7 +1494,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
                         : 0ULL;
             }
             __syncthreads();
-            bitonic_sort_desc_512(top_items, pad_k, tid);
+            bitonic_sort_512<uint64_t, false>(top_items, pad_k, tid);
             if (tid < top_blocks) out_row[tid] = (tid < k) ? unpack_block(top_items[tid]) : -1;
             return;
         }
@@ -1674,7 +1558,7 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
     }
     __syncthreads();
 
-    find_hist2048_thresh_512(hist, warp_buf, meta, k, tid, warp, lane);
+    find_hist_thresh_512<4>(hist, warp_buf, meta, k, tid, warp, lane);
     const uint32_t tb = meta[0];
     if (meta[2] > static_cast<uint32_t>(k_topk_smem_eq_cap)) {
         radix_select_u64_512<true, false>(row_parts, static_cast<uint32_t>(total_cands), 0u, 0u, k,

@@ -1551,6 +1551,7 @@ int main(int argc, char** argv) {
     struct DenseCase { kv::Format fmt; int ctx; int m; bool gate; bool interleaved; bool pos_dev; uint64_t seed; };
     constexpr DenseCase k_dense_cases[] = {
         {kv::Format::bf16, 192, 1, false, false, false, 101},
+        {kv::Format::bf16, 1050, 1, true, false, false, 111},
         {kv::Format::bf16, 517, 8, true, true, true, 102},
         {kv::Format::fp8, 517, 1, true, false, false, 103},
         {kv::Format::fp8, 517, 8, true, true, true, 104},
@@ -1598,6 +1599,7 @@ int main(int argc, char** argv) {
     test_qsa_fused_topk_exact(gpu, "radix_fallback_prefill_rows", 512, 20000, 512, 1, 264);
     test_qsa_fused_topk_exact(gpu, "cand_eq_ties_prefill_rows", 512, 20000, 512, 2, 265);
     test_qsa_fused_topk_exact(gpu, "all_zero_multi_cta", 8, 20000, 512, 3, 266);
+    test_qsa_fused_topk_exact(gpu, "small_300_unsorted", 4, 300, 512, 0, 275, false);
     test_qsa_fused_topk_exact(gpu, "small_594_sorted", 8, 594, 512, 0, 267, true);
     test_qsa_fused_topk_exact(gpu, "small_594_unsorted", 8, 594, 512, 0, 268, false);
     test_qsa_fused_topk_exact(gpu, "small_594_ties_sorted", 64, 594, 512, 1, 269, true);

@@ -52,12 +52,10 @@ __device__ __forceinline__ void decode_seal_half_aux(const char* __restrict__ au
     }
 }
 
-template <int B, int LutMode>
-__device__ __forceinline__ void decode_seal_half_with_aux(const char* __restrict__ blk_half,
-                                                          int slot,
-                                                          const uint16_t* __restrict__ lut,
-                                                          int lane, const float (&mu)[4],
-                                                          float (&out)[4]) {
+template <int B, class ReadFn>
+__device__ __forceinline__ void decode_seal_half_impl(const char* __restrict__ blk_half, int slot,
+                                                      ReadFn&& read_lut, int lane,
+                                                      const float (&mu)[4], float (&out)[4]) {
     constexpr int k_nw_tok = 4 * B;
     const auto* const words = reinterpret_cast<const uint32_t*>(blk_half + slot * B * 16);
     // Warp-shuffle circular word broadcast avoids local-memory array indexing spills.
@@ -79,9 +77,29 @@ __device__ __forceinline__ void decode_seal_half_with_aux(const char* __restrict
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint32_t w10 = extract_w10<B>(s0, s1, s2, rel0 + B * e);
-        const uint16_t h16 = read_seal_lut<LutMode>(lut, w10, lane);
+        const uint16_t h16 = read_lut(w10);
         out[e] = fmaf(a_sc, __half2float(__ushort_as_half(h16)), mu[e]);
     }
+}
+
+template <int B, int LutMode>
+__device__ __forceinline__ void decode_seal_half_with_aux(const char* __restrict__ blk_half,
+                                                          int slot,
+                                                          const uint16_t* __restrict__ lut,
+                                                          int lane, const float (&mu)[4],
+                                                          float (&out)[4]) {
+    decode_seal_half_impl<B>(
+        blk_half, slot, [&](uint32_t w10) { return read_seal_lut<LutMode>(lut, w10, lane); }, lane,
+        mu, out);
+}
+
+template <int B>
+__device__ __forceinline__ void decode_seal_half_tab64(const char* __restrict__ blk_half, int slot,
+                                                       const uint32_t* __restrict__ tab64, int lane,
+                                                       const float (&mu)[4], float (&out)[4]) {
+    decode_seal_half_impl<B>(
+        blk_half, slot, [&](uint32_t w10) { return read_seal_tab64(tab64, w10, lane); }, lane, mu,
+        out);
 }
 
 template <int B, int LutMode>
