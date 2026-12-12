@@ -1,3 +1,5 @@
+#include "core/memory.h"
+#include "tier/budget.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 #include "test_support.h"
@@ -6,12 +8,115 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
 
 seppia::tier::Entry make_entry(std::initializer_list<int32_t> toks) {
     return seppia::tier::Entry{std::vector<int32_t>(toks), {}};
+}
+
+void test_auto_host_budget_and_retry() {
+    using namespace seppia::tier::detail;
+
+    constexpr std::size_t k_page_bytes = 4096;
+    constexpr std::size_t k_win_total_bytes = std::size_t{8340749} * k_page_bytes;
+    constexpr std::size_t k_win_half_bytes = k_win_total_bytes / 2;
+    constexpr std::size_t k_pinned_bytes = std::size_t{2898176} * k_page_bytes;
+    constexpr std::size_t k_one_full_bytes = std::size_t{2850} << 20;
+
+    const std::size_t auto_budget_bytes = auto_host_bytes(AutoHostInputs{
+        .ram_total_bytes = k_win_total_bytes,
+        .ram_available_bytes = std::size_t{20} << 30,
+        .pin_limit_bytes = k_win_half_bytes,
+        .pinned_bytes = k_pinned_bytes,
+        .full_snapshot_bytes = k_one_full_bytes,
+        .page_bytes = k_page_bytes,
+    });
+    SEPPIA_TEST_EQ(auto_budget_bytes % k_page_bytes, std::size_t{0});
+    SEPPIA_TEST_CHECK(auto_budget_bytes < k_win_half_bytes - k_pinned_bytes);
+    SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(auto_budget_bytes, k_pinned_bytes,
+                                                           k_win_half_bytes, k_page_bytes));
+
+    {
+        constexpr std::size_t k_wddm_cap_bytes = std::size_t{4456} << 20;
+        std::vector<std::size_t> tried_bytes;
+        std::size_t chosen_bytes = 0;
+        std::string last_err;
+        auto chosen = retry_auto_host(
+            auto_budget_bytes, k_one_full_bytes, k_page_bytes,
+            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
+                tried_bytes.push_back(budget_bytes);
+                if (budget_bytes > k_wddm_cap_bytes) {
+                    throw std::runtime_error("cudaHostRegister failed: cudaErrorMemoryAllocation");
+                }
+                return budget_bytes;
+            },
+            &chosen_bytes, &last_err);
+        SEPPIA_TEST_CHECK(chosen.has_value());
+        SEPPIA_TEST_EQ(tried_bytes.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(tried_bytes[0], auto_budget_bytes);
+        SEPPIA_TEST_EQ(chosen_bytes, *chosen);
+        SEPPIA_TEST_CHECK(chosen_bytes >= k_one_full_bytes);
+        SEPPIA_TEST_CHECK(chosen_bytes <= k_wddm_cap_bytes);
+        SEPPIA_TEST_EQ(chosen_bytes % k_page_bytes, std::size_t{0});
+        SEPPIA_TEST_CHECK(last_err.find("cudaErrorMemoryAllocation") != std::string::npos);
+    }
+
+    {
+        constexpr std::size_t k_initial_bytes = std::size_t{4000} << 20;
+        constexpr std::size_t k_tight_cap_bytes = k_one_full_bytes + k_page_bytes;
+        std::vector<std::size_t> tried_bytes;
+        std::size_t chosen_bytes = 0;
+        auto chosen = retry_auto_host(
+            k_initial_bytes, k_one_full_bytes, k_page_bytes,
+            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
+                tried_bytes.push_back(budget_bytes);
+                if (budget_bytes > k_tight_cap_bytes) {
+                    throw std::runtime_error("cap exceeded");
+                }
+                return budget_bytes;
+            },
+            &chosen_bytes);
+        SEPPIA_TEST_CHECK(chosen.has_value());
+        SEPPIA_TEST_EQ(chosen_bytes, k_one_full_bytes);
+        SEPPIA_TEST_CHECK(tried_bytes.size() >= std::size_t{2});
+    }
+
+    {
+        std::vector<std::size_t> tried_bytes;
+        std::size_t chosen_bytes = 123;
+        std::string last_err;
+        auto chosen = retry_auto_host(
+            auto_budget_bytes, k_one_full_bytes, k_page_bytes,
+            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
+                tried_bytes.push_back(budget_bytes);
+                throw std::runtime_error("below one snapshot");
+            },
+            &chosen_bytes, &last_err);
+        SEPPIA_TEST_CHECK(!chosen.has_value());
+        SEPPIA_TEST_EQ(chosen_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(tried_bytes.back(), k_one_full_bytes);
+        SEPPIA_TEST_EQ(last_err, std::string("below one snapshot"));
+    }
+
+    {
+        constexpr std::size_t k_small_initial_bytes = std::size_t{1024} << 20;
+        std::vector<std::size_t> tried_bytes;
+        auto chosen = retry_auto_host(
+            k_small_initial_bytes, k_one_full_bytes, k_page_bytes,
+            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
+                tried_bytes.push_back(budget_bytes);
+                throw std::runtime_error("small initial failed");
+            });
+        SEPPIA_TEST_CHECK(!chosen.has_value());
+        SEPPIA_TEST_EQ(tried_bytes.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(tried_bytes[0], k_small_initial_bytes);
+    }
+
+    SEPPIA_TEST_EQ(step_auto_host_bytes(k_page_bytes, 0, k_page_bytes), std::size_t{0});
 }
 
 }  // namespace
@@ -158,6 +263,8 @@ int main() {
     SEPPIA_TEST_CHECK(!all_cleared.empty());
     SEPPIA_TEST_CHECK(slab.usage().slots_used == 0);
     SEPPIA_TEST_CHECK(slab.usage().used_bytes == 0);
+
+    test_auto_host_budget_and_retry();
 
     });
 }

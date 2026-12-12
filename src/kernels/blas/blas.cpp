@@ -289,24 +289,45 @@ CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_
     }
 
     check(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");
-    if (ws_bytes > 0) {
+    auto set_workspace = [&](std::size_t bytes) {
         check(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                   &ws_bytes, sizeof(ws_bytes)),
+                                                   &bytes, sizeof(bytes)),
               "PREF_WORKSPACE");
-    }
-    if (g.ab_type == CUDA_R_16BF) {
-        const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    };
+    auto set_reduction = [&](uint32_t mask) {
         check(cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
-                                                   &reduction, sizeof(reduction)),
+                                                   &mask, sizeof(mask)),
               "PREF_REDUCTION");
-    }
+    };
+    if (ws_bytes > 0) set_workspace(ws_bytes);
     const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
     const int req_count = scan_fp8 ? k_fp8_heuristic_candidates : 1;
     cublasLtMatmulHeuristicResult_t picks[k_fp8_heuristic_candidates]{};
     int found = 0;
-    const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(handle(), d.op, d.w, d.x, d.y, d.y,
-                                                             d.pref, req_count, picks, &found);
-    entry.found = (st == CUBLAS_STATUS_SUCCESS && found > 0);
+    auto query_heuristic = [&]() {
+        found = 0;
+        const cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(handle(), d.op, d.w, d.x, d.y, d.y,
+                                                                 d.pref, req_count, picks, &found);
+        return st == CUBLAS_STATUS_SUCCESS && found > 0;
+    };
+    if (g.ab_type == CUDA_R_16BF) {
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+    }
+    entry.found = query_heuristic();
+    if (!entry.found && g.ab_type == CUDA_R_16BF) {
+        set_workspace(0);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+        entry.found = query_heuristic();
+        if (!entry.found) {
+            set_workspace(ws_bytes);
+            set_reduction(CUBLASLT_REDUCTION_SCHEME_MASK);
+            entry.found = query_heuristic();
+            if (entry.found) {
+                perf::state().note("cublaslt_reduction_fallback",
+                                   "BF16 GEMM fell back to unrestricted cuBLASLt reduction scheme");
+            }
+        }
+    }
     if (entry.found) {
         if (scan_fp8 && pick_fp8_tile_candidate(picks, found, ws_bytes, entry.algo)) {
             entry.used_pinned = true;

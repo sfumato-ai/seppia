@@ -1,3 +1,4 @@
+#include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
 #include "test_support.h"
@@ -9,6 +10,7 @@
 #include <thread>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -517,6 +519,33 @@ void test_async_prefaulter_lifecycle() {
     SEPPIA_TEST_EQ(target.prefaulted_bytes(), std::size_t{0});
 }
 
+void test_pin_quota_page_alignment() {
+    constexpr std::size_t k_page_bytes = 4096;
+    SEPPIA_TEST_CHECK(!cuda::detail::align_pin_bytes(0, k_page_bytes).has_value());
+    SEPPIA_TEST_CHECK(!cuda::detail::align_pin_bytes(4096, 0).has_value());
+    SEPPIA_TEST_CHECK(
+        !cuda::detail::align_pin_bytes(std::numeric_limits<std::size_t>::max(), k_page_bytes)
+             .has_value());
+    SEPPIA_TEST_EQ(cuda::detail::align_pin_bytes(1, k_page_bytes).value_or(0), k_page_bytes);
+    SEPPIA_TEST_EQ(cuda::detail::align_pin_bytes(k_page_bytes, k_page_bytes).value_or(0),
+                   k_page_bytes);
+    SEPPIA_TEST_EQ(cuda::detail::align_pin_bytes(k_page_bytes + 2048, k_page_bytes).value_or(0),
+                   2 * k_page_bytes);
+
+    constexpr std::size_t k_win_total_bytes = std::size_t{8340749} * k_page_bytes;
+    constexpr std::size_t k_win_half_bytes = k_win_total_bytes / 2;
+    constexpr std::size_t k_pinned_bytes = std::size_t{2898176} * k_page_bytes;
+    const std::size_t rem_unaligned_bytes = k_win_half_bytes - k_pinned_bytes;
+    SEPPIA_TEST_EQ(rem_unaligned_bytes % k_page_bytes, std::size_t{2048});
+    SEPPIA_TEST_CHECK(!cuda::detail::fits_pin_quota(rem_unaligned_bytes, k_pinned_bytes,
+                                                    k_win_half_bytes, k_page_bytes));
+    const std::size_t rem_aligned_bytes = (rem_unaligned_bytes / k_page_bytes) * k_page_bytes;
+    SEPPIA_TEST_CHECK(cuda::detail::fits_pin_quota(rem_aligned_bytes, k_pinned_bytes,
+                                                   k_win_half_bytes, k_page_bytes));
+    SEPPIA_TEST_CHECK(!cuda::detail::fits_pin_quota(rem_aligned_bytes + 1, k_pinned_bytes,
+                                                    k_win_half_bytes, k_page_bytes));
+}
+
 }  // namespace
 
 int main() {
@@ -528,6 +557,7 @@ int main() {
         test_pagefile_drive();
         test_pagefile_growth();
         test_pin_limit_policy();
+        test_pin_quota_page_alignment();
         test_pageable_fallback_lifecycle();
         test_mapped_file_direct_and_cached();
         test_direct_writer_and_file_io();

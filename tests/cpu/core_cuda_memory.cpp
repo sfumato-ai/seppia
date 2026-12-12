@@ -1,13 +1,29 @@
 #include "core/memory.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "test_support.h"
 
 #include <cstddef>
+#include <mutex>
 #include <string>
 
 namespace {
 
 using namespace seppia;
+
+std::string note_reason(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.notes.find(key);
+    return it == st.notes.end() ? std::string{} : it->second.second;
+}
+
+std::size_t note_count(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.notes.find(key);
+    return it == st.notes.end() ? std::size_t{0} : it->second.first;
+}
 
 void test_try_pin_contract() {
     std::string err;
@@ -23,14 +39,36 @@ void test_try_pin_contract() {
 
         cuda::PinnedHost buf = cuda::PinnedHost::unpinned(4096);
         SEPPIA_TEST_CHECK(!buf.is_pinned());
+        perf::state().reset();
         err.clear();
         SEPPIA_TEST_CHECK(!buf.pin(0, 4096, 0, "host_pin_pageable", &err));
         SEPPIA_TEST_CHECK(!buf.is_pinned());
         SEPPIA_TEST_CHECK(err.find("exceeds host pin limit") != std::string::npos);
+        SEPPIA_TEST_EQ(note_count("host_pin_pageable"), std::size_t{1});
+        SEPPIA_TEST_EQ(note_reason("host_pin_pageable"), std::string("pin_quota"));
 
         err.clear();
         SEPPIA_TEST_CHECK(buf.device_ptr(&err) == nullptr);
         SEPPIA_TEST_CHECK(err.find("cudaHostGetDevicePointer failed") != std::string::npos);
+    }
+
+    {
+        test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "1");
+        const std::size_t page_bytes = os::page_size_bytes();
+        const std::size_t over_limit_bytes = (std::size_t{1} << 20) + 1;
+        perf::state().reset();
+        err.clear();
+        SEPPIA_TEST_CHECK(!cuda::try_pin(over_limit_bytes, 0, &err).has_value());
+        SEPPIA_TEST_CHECK(err.find("exceeds host pin limit") != std::string::npos);
+        SEPPIA_TEST_EQ(note_count("host_pin_pageable"), std::size_t{0});
+
+        const std::size_t before_pinned_bytes = cuda::PinnedHost::total_pinned_bytes();
+        if (auto mapped = cuda::try_map(128, 0)) {
+            SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(),
+                           before_pinned_bytes + page_bytes);
+            mapped.reset();
+            SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before_pinned_bytes);
+        }
     }
 
     {

@@ -1,5 +1,6 @@
 #include "core/arena.h"
 #include "core/memory.h"
+#include "kernels/blas/blas.h"
 #include "kernels/norm/norm.h"
 #include "l0_common.h"
 #include "models/common/graph.h"
@@ -512,6 +513,34 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu) {
     SEPPIA_TEST_CHECK(cache.entries.empty());
 }
 
+void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
+    constexpr int k_n = 64;
+    constexpr int k_k = 4608;
+    cuda::DeviceBuffer workspace(kernels::blas::k_default_workspace_bytes);
+    const auto w = rand_bf16(rng, std::size_t(k_n) * k_k, 0.15);
+    DeviceArray<__nv_bfloat16> d_w(w);
+
+    for (const int m : {23, 63}) {
+        const auto x = rand_bf16(rng, std::size_t(m) * k_k, 0.15);
+        DeviceArray<__nv_bfloat16> d_x(x);
+        DeviceArray<__nv_bfloat16> d_y(std::size_t(m) * k_n);
+        const auto ref = cpu_gemm_ref(x, w, m, k_n, k_k);
+
+        for (const bool with_workspace : {true, false}) {
+            void* const ws_ptr = with_workspace ? workspace.data() : nullptr;
+            const std::size_t ws_bytes = with_workspace ? workspace.bytes() : std::size_t{0};
+            kernels::blas::bf16_gemm(d_x.get(), k_k, d_w.get(), k_k, d_y.get(), k_n, false, m, k_n,
+                                     k_k, ws_ptr, ws_bytes, gpu.stream.get(),
+                                     gpu::PrefillGemmPath::heuristic, gpu.facts.sms);
+            gpu.sync();
+
+            const auto got = d_y.download();
+            SEPPIA_TEST_CHECK(rel_l2(got, ref) < 5e-3);
+            SEPPIA_TEST_CHECK(max_abs(got, ref) < 5e-2);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -522,6 +551,7 @@ int main() {
         test_rms_and_layer_norm(rng, gpu);
         test_add_inplace_and_activations(rng, gpu);
         test_linear(rng, gpu);
+        test_bf16_gemm_odd_m_shapes(rng, gpu);
         test_mlp(rng, gpu);
         test_embedding(rng, gpu);
         test_ctx_and_graph_cache(rng, gpu);
