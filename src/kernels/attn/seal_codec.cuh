@@ -91,6 +91,29 @@ __device__ __forceinline__ constexpr int seal_lut_bytes() {
     return LutMode == 1 ? (512 * 32 * 2 * 2) : (1024 * 2);
 }
 
+inline constexpr int k_seal_tab64_words = 32 * 32;
+inline constexpr int k_seal_tab64_bytes = k_seal_tab64_words * sizeof(uint32_t);
+
+__device__ __forceinline__ void fill_seal_tab64(uint32_t* tab, int tid, int nt) {
+    for (int i = tid; i < k_seal_tab64_words; i += nt) {
+        const int p = i >> 5;
+        tab[i] = static_cast<uint32_t>(k_cptc10_tab64_f16_c[2 * p]) |
+                 (static_cast<uint32_t>(k_cptc10_tab64_f16_c[2 * p + 1]) << 16);
+    }
+}
+
+__device__ __forceinline__ uint16_t read_seal_tab64(const uint32_t* tab, uint32_t w, int lane) {
+    const uint32_t x0 = ((0x39C0u * w) & 0xFFFFu) >> 10;
+    const uint32_t x1 = ((0x4E00u * w) & 0xFFFFu) >> 10;
+    const uint32_t h = x0 + x1;
+    const uint32_t neg = (h >= 64u) ? 0x8000u : 0u;
+    const uint32_t idx = (h < 64u) ? h : (126u - h);
+    // Bank (addr/4)%32 == lane across 32 replicated banks -> 0% SMEM bank conflicts.
+    const uint32_t pair = tab[((idx >> 1) << 5) | static_cast<uint32_t>(lane)];
+    const uint16_t mag = static_cast<uint16_t>((idx & 1u) ? (pair >> 16) : (pair & 0xFFFFu));
+    return static_cast<uint16_t>(mag | neg);
+}
+
 template <int LutMode>
 __device__ __forceinline__ void fill_seal_lut(uint16_t* lut, int tid, int nt) {
     if constexpr (LutMode == 1) {

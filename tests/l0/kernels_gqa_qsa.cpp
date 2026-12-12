@@ -1281,7 +1281,8 @@ void test_qsa_persistent_grid_stride(const GpuContext& gpu, int m, int n_blocks,
 }
 
 void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, int n_blocks,
-                               int top_blocks, int tie_mode, uint64_t seed) {
+                               int top_blocks, int tie_mode, uint64_t seed,
+                               bool sort_output = true) {
     Rng rng(seed);
     const int budget = top_blocks * k_qsa_r;
 
@@ -1355,6 +1356,7 @@ void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, in
     sel.scratch_bytes = ws_b;
     sel.selected_blocks = d_sel.get();
     sel.selected_counts = d_cnt.get();
+    sel.sort_output = sort_output;
     attn::qsa_index_select(sel, gpu.stream.get());
     gpu.sync();
 
@@ -1387,12 +1389,23 @@ void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, in
         });
 
         const int32_t* const got_row = got_sel.data() + static_cast<std::size_t>(mi) * top_blocks;
-        for (int i = 0; i < k_exp; ++i) {
-            SEPPIA_TEST_EQ(got_row[i], scored[static_cast<std::size_t>(i)].second);
+        if (sort_output) {
+            for (int i = 0; i < k_exp; ++i) {
+                SEPPIA_TEST_EQ(got_row[i], scored[static_cast<std::size_t>(i)].second);
+            }
+        } else {
+            std::vector<int32_t> exp_sorted(static_cast<std::size_t>(k_exp));
+            for (int i = 0; i < k_exp; ++i) {
+                exp_sorted[static_cast<std::size_t>(i)] = scored[static_cast<std::size_t>(i)].second;
+            }
+            std::sort(exp_sorted.begin(), exp_sorted.end());
+            for (int i = 0; i < k_exp; ++i) {
+                SEPPIA_TEST_EQ(got_row[i], exp_sorted[static_cast<std::size_t>(i)]);
+            }
         }
     }
-    std::printf("  qsa_fused_exact_%s blocks=%d m=%d top=%d: PASS (bit-exact)\n", tag, n_blocks, m,
-                top_blocks);
+    std::printf("  qsa_fused_exact_%s blocks=%d m=%d top=%d sort=%d: PASS (bit-exact)\n", tag,
+                n_blocks, m, top_blocks, sort_output ? 1 : 0);
 }
 
 void test_qsa_deferred_partial_accept(const GpuContext& gpu, int compress_ratio, int layers,
@@ -1585,6 +1598,14 @@ int main(int argc, char** argv) {
     test_qsa_fused_topk_exact(gpu, "radix_fallback_prefill_rows", 512, 20000, 512, 1, 264);
     test_qsa_fused_topk_exact(gpu, "cand_eq_ties_prefill_rows", 512, 20000, 512, 2, 265);
     test_qsa_fused_topk_exact(gpu, "all_zero_multi_cta", 8, 20000, 512, 3, 266);
+    test_qsa_fused_topk_exact(gpu, "small_594_sorted", 8, 594, 512, 0, 267, true);
+    test_qsa_fused_topk_exact(gpu, "small_594_unsorted", 8, 594, 512, 0, 268, false);
+    test_qsa_fused_topk_exact(gpu, "small_594_ties_sorted", 64, 594, 512, 1, 269, true);
+    test_qsa_fused_topk_exact(gpu, "small_594_ties_unsorted", 64, 594, 512, 2, 270, false);
+    test_qsa_fused_topk_exact(gpu, "small_2048_ties_unsorted", 16, 2048, 512, 2, 271, false);
+    test_qsa_fused_topk_exact(gpu, "small_594_all_zero", 8, 594, 512, 3, 272, false);
+    test_qsa_fused_topk_exact(gpu, "large_5000_asc_ids", 4, 5000, 512, 0, 273, false);
+    test_qsa_fused_topk_exact(gpu, "multi_20000_asc_ids", 4, 20000, 512, 0, 274, false);
 
     struct SparsePrefillCase { kv::Format fmt; int ctx; int pos0; int budget; bool gate; uint64_t seed; };
     constexpr SparsePrefillCase k_sparse_prefill_cases[] = {

@@ -31,6 +31,48 @@
 namespace seppia::models::qwen4 {
 namespace {
 
+std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, int row_off,
+                                               int row_cnt) noexcept {
+    if (w.data == nullptr || w.row_map != nullptr || w.strip_map != nullptr || row_off < 0 ||
+        row_cnt <= 0 || row_off + row_cnt > w.rows) {
+        return std::nullopt;
+    }
+    weights::Dense out = w;
+    out.rows = row_cnt;
+    const auto* base = static_cast<const uint8_t*>(w.data);
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        if ((row_off % 16) != 0 || (row_cnt % 16) != 0 || w.scales != nullptr ||
+            w.zeros != nullptr) {
+            return std::nullopt;
+        }
+        const std::size_t off_bytes =
+            kernels::dense::s8tc_matrix_bytes(w.format, row_off, w.cols);
+        if (off_bytes == 0 && row_off > 0) return std::nullopt;
+        out.data = base + off_bytes;
+        return out;
+    }
+    if (w.format == weights::DenseFormat::bf16) {
+        if (w.scales != nullptr || w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols) *
+                              sizeof(uint16_t);
+        return out;
+    }
+    if (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) {
+        if (w.scales == nullptr || w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
+        out.scales = static_cast<const float*>(w.scales) + row_off;
+        return out;
+    }
+    if (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && (w.cols % 32) == 0) {
+        if (w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
+        out.scales = static_cast<const uint16_t*>(w.scales) +
+                     static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols / 32);
+        return out;
+    }
+    return std::nullopt;
+}
+
 bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                       std::initializer_list<const weights::Dense*> ws) {
     if (c.is_measuring() || x.rows <= 0 || x.rows > kernels::dense::k_max_decode_m) return false;
@@ -1009,17 +1051,27 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     auto tmp = c.scope();
 
     const bool use_sparse =
-        top_blocks > 0 && ((is_prefill && pos_dev == nullptr) ? ((pos0 + tokens) > idx_budget)
-                                                              : sparse_qsa);
+        top_blocks > 0 && ((is_prefill && pos_dev == nullptr)
+                               ? (((pos0 + tokens) / idx_ratio) > top_blocks)
+                               : sparse_qsa);
     const bool need_idx_q = use_sparse || c.is_measuring();
+    const int idx_q_dim = idx_q_heads * idx_hd;
+    const int idx_k_dim = idx_kv_heads * idx_hd;
+    const bool merged_idx_qk = (lw.qsa.idx_qk.data != nullptr);
+    const auto idx_k_slice = (merged_idx_qk && !need_idx_q)
+                                 ? slice_dense_rows(lw.qsa.idx_qk, idx_q_dim, idx_k_dim)
+                                 : std::nullopt;
+    const bool run_merged_idx_qk = merged_idx_qk && !idx_k_slice.has_value();
+    const weights::Dense& idx_k_w = idx_k_slice.has_value() ? *idx_k_slice : lw.qsa.idx_k;
     const bool q8_x =
         x_q8_ready ||
         prepare_shared_x(c, x,
                          {lw.qsa.qkv.data ? &lw.qsa.qkv : &lw.qsa.q,
                           lw.qsa.qkv.data ? nullptr : &lw.qsa.k,
                           lw.qsa.qkv.data ? nullptr : &lw.qsa.v,
-                          lw.qsa.idx_qk.data ? &lw.qsa.idx_qk : (need_idx_q ? &lw.qsa.idx_q : nullptr),
-                          lw.qsa.idx_qk.data ? nullptr : &lw.qsa.idx_k});
+                          run_merged_idx_qk ? &lw.qsa.idx_qk
+                                            : (need_idx_q ? &lw.qsa.idx_q : nullptr),
+                          run_merged_idx_qk ? nullptr : &idx_k_w});
 
     const QuantAct qx_qsa =
         is_prefill
@@ -1027,30 +1079,27 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                                   {lw.qsa.qkv.data ? &lw.qsa.qkv : &lw.qsa.q,
                                    lw.qsa.qkv.data ? nullptr : &lw.qsa.k,
                                    lw.qsa.qkv.data ? nullptr : &lw.qsa.v,
-                                   lw.qsa.idx_qk.data ? &lw.qsa.idx_qk
-                                                      : (need_idx_q ? &lw.qsa.idx_q : nullptr),
-                                   lw.qsa.idx_qk.data ? nullptr : &lw.qsa.idx_k})
+                                   run_merged_idx_qk ? &lw.qsa.idx_qk
+                                                     : (need_idx_q ? &lw.qsa.idx_q : nullptr),
+                                   run_merged_idx_qk ? nullptr : &idx_k_w})
             : QuantAct{};
 
     const int qg_dim = q_heads * head_dim * 2;
     const int kv_dim = kv_heads * head_dim;
     const bool merged_qkv = (lw.qsa.qkv.data != nullptr);
     const bool stash_k_idx = (deferred != nullptr && deferred->qsa_k_idx != nullptr);
-    const int idx_q_dim = idx_q_heads * idx_hd;
-    const int idx_k_dim = idx_kv_heads * idx_hd;
-    const bool merged_idx_qk = (lw.qsa.idx_qk.data != nullptr);
     const bool fork_idx =
         !is_prefill && !c.is_measuring() && state_->aux_stream && merged_qkv &&
         (kernels::dense::supports_gemv(lw.qsa.qkv, tokens) ||
          kernels::dense::can_prepare_q8_1(lw.qsa.qkv, tokens)) &&
         lw.qsa.qkv.format != weights::DenseFormat::exl3 && lw.qsa.qkv.rows > 2048 &&
-        (merged_idx_qk
+        (run_merged_idx_qk
              ? (kernels::dense::supports_gemv(lw.qsa.idx_qk, tokens) &&
                 lw.qsa.idx_qk.format == weights::DenseFormat::bf16)
              : ((!need_idx_q || (kernels::dense::supports_gemv(lw.qsa.idx_q, tokens) &&
                                  lw.qsa.idx_q.format == weights::DenseFormat::bf16)) &&
-                kernels::dense::supports_gemv(lw.qsa.idx_k, tokens) &&
-                lw.qsa.idx_k.format == weights::DenseFormat::bf16));
+                kernels::dense::supports_gemv(idx_k_w, tokens) &&
+                idx_k_w.format == weights::DenseFormat::bf16));
     const cudaStream_t main_stream = c.stream;
     if (fork_idx) state_->fork_event.record(main_stream);
 
@@ -1095,7 +1144,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         state_->fork_event.wait(state_->aux_stream.get());
         c.stream = state_->aux_stream.get();
     }
-    if (merged_idx_qk) {
+    if (run_merged_idx_qk) {
         auto qk_idx = run_linear_bf16_prepared(c, lw.qsa.idx_qk, x, q8_x, &qx_qsa);
         idx_src_ptr = qk_idx.data;
         idx_src_stride = idx_q_dim + idx_k_dim;
@@ -1115,9 +1164,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         }
         if (stash_k_idx) {
             k_idx = {deferred->qsa_k_idx[full_idx], tokens, idx_k_dim};
-            run_linear_bf16_prepared(c, lw.qsa.idx_k, x, k_idx, q8_x, &qx_qsa);
+            run_linear_bf16_prepared(c, idx_k_w, x, k_idx, q8_x, &qx_qsa);
         } else {
-            k_idx = run_linear_bf16_prepared(c, lw.qsa.idx_k, x, q8_x, &qx_qsa);
+            k_idx = run_linear_bf16_prepared(c, idx_k_w, x, q8_x, &qx_qsa);
         }
     }
     if (fork_idx) {
@@ -1178,7 +1227,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         }
         if (fork_idx) state_->join_event.wait(main_stream);
 
-        const bool copy_k_idx = merged_idx_qk && (k_idx.data != idx_src_ptr + idx_q_dim);
+        const bool copy_k_idx = run_merged_idx_qk && (k_idx.data != idx_src_ptr + idx_q_dim);
         if (idx_hd <= 128) {
             if (use_sparse || copy_k_idx) {
                 kernels_q4::qsa_idx_prep_bf16(
@@ -1282,6 +1331,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                 sel.selected_blocks = sel_blocks.data;
                 sel.selected_counts = sel_counts.data;
                 sel.tree_mode = is_tree;
+                sel.sort_output = false;
                 kernels::attn::qsa_index_select(sel, c.stream);
             }
 
@@ -1362,6 +1412,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                     sel.selected_blocks =
                         sel_blocks.data + static_cast<std::size_t>(off) * top_blocks;
                     sel.selected_counts = nullptr;
+                    sel.sort_output = true;
                     kernels::attn::qsa_index_select(sel, c.stream);
                 }
             }
@@ -1748,8 +1799,15 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8);
-    if (head_mode == HeadMode::pruned_argmax &&
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1)) {
+    if (head_mode == HeadMode::pruned_argmax && state_->pruned_unembed.ready &&
+        m <= kernels::head::pruned::k_max_rows) {
+        if (!c.is_measuring()) {
+            kernels::head::pruned::argmax(
+                final_h.data, m, state_->pruned_unembed.weights, state_->pruned_unembed.index,
+                state_->dev_argmax, state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
+        }
+    } else if (head_mode == HeadMode::pruned_argmax &&
+               kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1)) {
         auto sc = c.scope();
         auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
             m, weights_->lm_head.cols, model_.vocab_size, 1));
@@ -1758,11 +1816,15 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
                                           state_->dev_argmax, nullptr, ws.data, ws.bytes,
                                           cfg_.facts, cfg_.profile.precision.paths, c.stream);
         }
-    } else if (head_mode == HeadMode::pruned_argmax && state_->pruned_unembed.ready) {
+    } else if (head_mode == HeadMode::pruned_topk && state_->pruned_unembed.ready &&
+               m <= kernels::head::pruned::k_max_rows && pruned_top_k >= 1 &&
+               pruned_top_k <= kernels::head::pruned::k_max_top_k) {
         if (!c.is_measuring()) {
-            kernels::head::pruned::argmax(
-                final_h.data, m, state_->pruned_unembed.weights, state_->pruned_unembed.index,
-                state_->dev_argmax, state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
+            kernels::head::pruned::topk(final_h.data, m, pruned_top_k,
+                                        state_->pruned_unembed.weights,
+                                        state_->pruned_unembed.index, state_->dev_topk_ids,
+                                        state_->dev_topk_vals, state_->pruned_unembed.ws, c.stream,
+                                        nullptr, false);
         }
     } else if (head_mode == HeadMode::pruned_topk &&
                kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, pruned_top_k)) {
@@ -1774,14 +1836,6 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
                                           pruned_top_k, state_->dev_topk_ids, state_->dev_topk_vals,
                                           ws.data, ws.bytes, cfg_.facts,
                                           cfg_.profile.precision.paths, c.stream);
-        }
-    } else if (head_mode == HeadMode::pruned_topk && state_->pruned_unembed.ready) {
-        if (!c.is_measuring()) {
-            kernels::head::pruned::topk(final_h.data, m, pruned_top_k,
-                                        state_->pruned_unembed.weights,
-                                        state_->pruned_unembed.index, state_->dev_topk_ids,
-                                        state_->dev_topk_vals, state_->pruned_unembed.ws, c.stream,
-                                        nullptr, false);
         }
     } else {
         make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
@@ -1819,7 +1873,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
     const int idx_ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const bool sparse_qsa = (state_->cur_pos + m) > idx_budget && (idx_budget / idx_ratio) > 0;
+    const int top_blocks = idx_budget / idx_ratio;
+    const bool sparse_qsa = top_blocks > 0 && ((state_->cur_pos + m) / idx_ratio) > top_blocks;
 
     if (use_graph) {
         const GraphKey key{m, record_snapshots, sparse_qsa, head_mode,

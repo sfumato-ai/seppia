@@ -502,6 +502,7 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
     constexpr int blocks_per_row = cols / 256;
     std::vector<kernels::BlockQ6_K> w_q6k(static_cast<std::size_t>(rows) * blocks_per_row);
     std::vector<float> w_f32(static_cast<std::size_t>(rows) * cols);
+    std::vector<float> w_s8_f32(static_cast<std::size_t>(rows) * cols);
 
     auto f32_to_f16_bits = [](float f) -> uint16_t {
         if (f == 0.0f) return 0u;
@@ -510,6 +511,14 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
         const uint32_t sign = (u >> 16) & 0x8000u;
         int exp = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
         uint32_t mant = (u >> 13) & 0x3FFu;
+        const uint32_t rem = u & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (mant & 1u) != 0u)) {
+            ++mant;
+            if (mant == 0x400u) {
+                mant = 0u;
+                ++exp;
+            }
+        }
         if (exp <= 0) return static_cast<uint16_t>(sign);
         if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
         return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
@@ -521,6 +530,8 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
                         blocks_per_row, w_q6k.data() + static_cast<std::size_t>(77) * blocks_per_row);
             std::copy_n(w_f32.data() + static_cast<std::size_t>(13) * cols, cols,
                         w_f32.data() + static_cast<std::size_t>(77) * cols);
+            std::copy_n(w_s8_f32.data() + static_cast<std::size_t>(13) * cols, cols,
+                        w_s8_f32.data() + static_cast<std::size_t>(77) * cols);
             continue;
         }
         for (int b = 0; b < blocks_per_row; ++b) {
@@ -553,7 +564,10 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
                         else ql1 |= static_cast<uint8_t>(lo4 << 4);
                         const int col = b * 256 + half * 128 + quad * 32 + l;
                         const float ds = d * static_cast<float>(blk.scales[half * 8 + is + 2 * quad]);
+                        const float ds_f16 = kernels::quant_f16_to_f32(f32_to_f16_bits(ds));
                         w_f32[static_cast<std::size_t>(r) * cols + col] = ds * static_cast<float>(qv);
+                        w_s8_f32[static_cast<std::size_t>(r) * cols + col] =
+                            ds_f16 * static_cast<float>(qv);
                     }
                     blk.ql[half * 64 + l] = ql0;
                     blk.ql[half * 64 + 32 + l] = ql1;
@@ -733,7 +747,7 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
                 for (int r = 0; r < rows; ++r) {
                     double acc = 0.0;
                     for (int c = 0; c < cols; ++c) {
-                        acc += static_cast<double>(w_f32[static_cast<std::size_t>(r) * cols + c]) *
+                        acc += static_cast<double>(w_s8_f32[static_cast<std::size_t>(r) * cols + c]) *
                                static_cast<double>(bf16_to_f32(
                                    x_bf16[static_cast<std::size_t>(mi) * cols + c]));
                     }
@@ -791,16 +805,27 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
                     const auto pids = got_topk_ids.download();
                     const auto pvals = got_topk_vals.download();
                     for (int row_i = 0; row_i < m; ++row_i) {
-                        SEPPIA_TEST_EQ(pids[static_cast<std::size_t>(row_i) * ptk],
-                                       ref_argmax[static_cast<std::size_t>(row_i)]);
-                        const float ref0 = ref_logits[static_cast<std::size_t>(row_i) * rows +
-                                                      ref_argmax[static_cast<std::size_t>(row_i)]];
-                        SEPPIA_TEST_CHECK(
-                            std::fabs(pvals[static_cast<std::size_t>(row_i) * ptk] - ref0) <=
-                            1e-4f * std::max(1.0f, std::fabs(ref0)));
-                        for (int k = 1; k < ptk; ++k) {
-                            SEPPIA_TEST_CHECK(pvals[static_cast<std::size_t>(row_i) * ptk + k - 1] >=
-                                              pvals[static_cast<std::size_t>(row_i) * ptk + k]);
+                        std::vector<std::pair<float, int32_t>> ref_row(static_cast<std::size_t>(rows));
+                        const float* rptr = ref_logits.data() + static_cast<std::size_t>(row_i) * rows;
+                        for (int v = 0; v < rows; ++v) {
+                            const float rv = (rptr[v] == 0.0f) ? 0.0f : rptr[v];
+                            ref_row[static_cast<std::size_t>(v)] = {rv, v};
+                        }
+                        auto cmp = [](const std::pair<float, int32_t>& a,
+                                      const std::pair<float, int32_t>& b) {
+                            if (a.first != b.first) return a.first > b.first;
+                            return a.second < b.second;
+                        };
+                        std::partial_sort(ref_row.begin(), ref_row.begin() + ptk, ref_row.end(), cmp);
+                        for (int k = 0; k < ptk; ++k) {
+                            const std::size_t off =
+                                static_cast<std::size_t>(row_i) * static_cast<std::size_t>(ptk) +
+                                static_cast<std::size_t>(k);
+                            SEPPIA_TEST_EQ(pids[off], ref_row[static_cast<std::size_t>(k)].second);
+                            const float rv_ref = ref_row[static_cast<std::size_t>(k)].first;
+                            const float rv_got = pvals[off];
+                            SEPPIA_TEST_CHECK(std::fabs(rv_got - rv_ref) <=
+                                              1e-4f * std::max(1.0f, std::fabs(rv_ref)));
                         }
                     }
                 }

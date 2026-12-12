@@ -13,7 +13,7 @@ namespace seppia::kernels::attn {
 inline constexpr int k_gqa_max_m = 8;
 inline constexpr int k_gqa_head_dim = 256;
 inline constexpr int k_gqa_seal_halves = 2;
-inline constexpr int k_gqa_max_splits = 32;
+inline constexpr int k_gqa_max_splits = 64;
 inline constexpr int k_qsa_head_dim = 128;
 inline constexpr int k_qsa_compress_ratio = 4;
 inline constexpr int k_qsa_max_top_blocks = 512;
@@ -168,6 +168,7 @@ struct QsaIndexSelect {
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
     bool tree_mode = false;
+    bool sort_output = true;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);

@@ -113,12 +113,12 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1) &&
         kernels::dense::s8tc_q6k_topk_scratch_bytes(m, weights_->lm_head.cols, model_.vocab_size,
                                                     1) <= state_->decode_scratch.capacity_bytes();
-    const bool use_q6k_greedy =
-        !use_s8tc_greedy && is_greedy && !modifier.is_active() && !constrain_active &&
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const bool use_pruned_greedy =
-        !use_s8tc_greedy && !use_q6k_greedy && is_greedy && state_->pruned_unembed.ready &&
-        !modifier.is_active() && !constrain_active;
+        !use_s8tc_greedy && is_greedy && state_->pruned_unembed.ready && !modifier.is_active() &&
+        !constrain_active;
+    const bool use_q6k_greedy =
+        !use_s8tc_greedy && !use_pruned_greedy && is_greedy && !modifier.is_active() &&
+        !constrain_active && kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const std::size_t s8tc_topk_need =
         (!is_greedy && sampler.params.top_k >= 1 &&
          kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, sampler.params.top_k))
@@ -130,14 +130,15 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
     const bool use_s8tc_topk =
         !is_greedy && !modifier.is_active() && !constrain_active && s8tc_topk_need > 0u &&
         s8tc_topk_need <= state_->decode_scratch.capacity_bytes();
-    const bool use_q6k_topk =
+    const bool use_pruned_topk =
         !use_s8tc_topk && !is_greedy && !modifier.is_active() && !constrain_active &&
         sampler.params.top_k >= 1 && sampler.params.top_k <= kernels::head::pruned::k_max_top_k &&
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k);
-    const bool use_pruned_topk =
-        !use_s8tc_topk && !use_q6k_topk && !is_greedy && !modifier.is_active() &&
+        state_->pruned_unembed.ready;
+    const bool use_q6k_topk =
+        !use_s8tc_topk && !use_pruned_topk && !is_greedy && !modifier.is_active() &&
         !constrain_active && sampler.params.top_k >= 1 &&
-        sampler.params.top_k <= kernels::head::pruned::k_max_top_k && state_->pruned_unembed.ready;
+        sampler.params.top_k <= kernels::head::pruned::k_max_top_k &&
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k);
     const uint64_t rng_start = rng.counter;
     const int c_mark = constrain_active ? constraint->checkpoint() : 0;
     const bool batch_fast_head = !constrain_active &&

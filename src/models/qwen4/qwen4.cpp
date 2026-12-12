@@ -1070,7 +1070,6 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
 bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
     if (!cfg_.use_pruned_unembed || weights_ == nullptr) return false;
     const weights::Dense& w = weights_->lm_head;
-    if (kernels::dense::supports_s8tc_q6k_topk(w, 1, 1)) return false;
     if (w.data == nullptr || w.row_map != nullptr ||
         !kernels::head::pruned::is_supported_cols(w.cols)) {
         return false;
