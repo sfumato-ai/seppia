@@ -686,6 +686,20 @@ bool test_mix(const GpuContext& ctx, Rng& rng, int m, const MixCase& c) {
     return ok;
 }
 
+void set_gate_weights(dense::Gates& g, const DenseMat& wd, const DenseMat& wf,
+                      const DenseMat& wg) {
+    const weights::Dense wd_d = wd.desc();
+    const weights::Dense wf_d = wf.desc();
+    const weights::Dense wg_d = wg.desc();
+    g.w_down = wd_d.data;
+    g.w_forget = wf_d.data;
+    g.w_gain = wg_d.data;
+    g.w_down_scales = static_cast<const float*>(wd_d.scales);
+    g.w_forget_scales = static_cast<const float*>(wf_d.scales);
+    g.w_gain_scales = static_cast<const float*>(wg_d.scales);
+    g.weight_format = wd_d.format;
+}
+
 bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared,
                 int sms_override = 0, weights::DenseFormat fmt = weights::DenseFormat::bf16,
                 bool force_coop = false) {
@@ -708,22 +722,13 @@ bool test_gates(const GpuContext& ctx, Rng& rng, int g_cnt, int m, bool h_shared
     DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
     CUDA_CHECK(cudaMemsetAsync(counters.get(), 0, counters.bytes(), ctx.stream.get()));
 
-    const weights::Dense wd_d = wd_m.desc();
-    const weights::Dense wf_d = wf_m.desc();
-    const weights::Dense wg_d = wg_m.desc();
     dense::Gates args{};
     args.h = dh.get();
     args.h_shared = h_shared;
     args.msg = dm.get();
     args.num_gates = g_cnt;
     args.m = m;
-    args.w_down = wd_d.data;
-    args.w_forget = wf_d.data;
-    args.w_gain = wg_d.data;
-    args.w_down_scales = static_cast<const float*>(wd_d.scales);
-    args.w_forget_scales = static_cast<const float*>(wf_d.scales);
-    args.w_gain_scales = static_cast<const float*>(wg_d.scales);
-    args.weight_format = fmt;
+    set_gate_weights(args, wd_m, wf_m, wg_m);
     args.norm_w = dnw.get();
     args.out_bf16 = dob.get();
     args.out_f32 = dof.get();
@@ -1064,21 +1069,12 @@ bool test_mix_gate_router_fused(const GpuContext& ctx, Rng& rng, int m, int nb,
     ma.out_f32 = mix_ref.get();
     ma.m = m;
 
-    const weights::Dense wd_d = wd_m.desc();
-    const weights::Dense wf_d = wf_m.desc();
-    const weights::Dense wg_d = wg_m.desc();
     dense::Gates ga{};
     ga.h = mix_ref.get();
     ga.msg = dmsg.get();
     ga.num_gates = 1;
     ga.m = m;
-    ga.w_down = wd_d.data;
-    ga.w_forget = wf_d.data;
-    ga.w_gain = wg_d.data;
-    ga.w_down_scales = static_cast<const float*>(wd_d.scales);
-    ga.w_forget_scales = static_cast<const float*>(wf_d.scales);
-    ga.w_gain_scales = static_cast<const float*>(wg_d.scales);
-    ga.weight_format = fmt;
+    set_gate_weights(ga, wd_m, wf_m, wg_m);
     ga.norm_w = dnw.get();
     ga.out_bf16 = xm_ref.get();
     ga.workspace = ws.view();
@@ -1153,22 +1149,13 @@ bool test_mix_pair_gates_fused(const GpuContext& ctx, Rng& rng, int m, int nb, i
     mb.out_f32 = msg_ref.get();
     mb.m = m;
 
-    const weights::Dense wd_d = wd_m.desc();
-    const weights::Dense wf_d = wf_m.desc();
-    const weights::Dense wg_d = wg_m.desc();
     dense::Gates ga{};
     ga.h = h_ref.get();
     ga.h_shared = (q_cnt == 1);
     ga.msg = msg_ref.get();
     ga.num_gates = 3;
     ga.m = m;
-    ga.w_down = wd_d.data;
-    ga.w_forget = wf_d.data;
-    ga.w_gain = wg_d.data;
-    ga.w_down_scales = static_cast<const float*>(wd_d.scales);
-    ga.w_forget_scales = static_cast<const float*>(wf_d.scales);
-    ga.w_gain_scales = static_cast<const float*>(wg_d.scales);
-    ga.weight_format = fmt;
+    set_gate_weights(ga, wd_m, wf_m, wg_m);
     ga.norm_w = dnw.get();
     ga.out_bf16 = out_ref.get();
     ga.workspace = ws.view();

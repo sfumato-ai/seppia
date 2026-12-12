@@ -52,6 +52,19 @@ Step1Head pick_step1_head(const weights::Dense& unembed, bool pruned_ready,
     return Step1Head::full;
 }
 
+void set_gate_weights(dense::Gates& g, const weights::Dense& down, const weights::Dense& forget,
+                      const weights::Dense& gain) {
+    SEPPIA_CHECK(down.format == forget.format && down.format == gain.format,
+                 "inkling2: gate weight format mismatch");
+    g.w_down = down.data;
+    g.w_forget = forget.data;
+    g.w_gain = gain.data;
+    g.w_down_scales = static_cast<const float*>(down.scales);
+    g.w_forget_scales = static_cast<const float*>(forget.scales);
+    g.w_gain_scales = static_cast<const float*>(gain.scales);
+    g.weight_format = down.format;
+}
+
 }  // namespace
 
 const float* Inkling2Runtime::run_step(int m) {
@@ -456,13 +469,7 @@ void Inkling2Runtime::decode_visit_attn(
             g.msg = msgs_buf;
             g.num_gates = 3;
             g.m = m;
-            g.w_down = layer.qkv_gate_down.data;
-            g.w_forget = layer.qkv_gate_forget.data;
-            g.w_gain = layer.qkv_gate_gain.data;
-            g.w_down_scales = static_cast<const float*>(layer.qkv_gate_down.scales);
-            g.w_forget_scales = static_cast<const float*>(layer.qkv_gate_forget.scales);
-            g.w_gain_scales = static_cast<const float*>(layer.qkv_gate_gain.scales);
-            g.weight_format = layer.qkv_gate_down.format;
+            set_gate_weights(g, layer.qkv_gate_down, layer.qkv_gate_forget, layer.qkv_gate_gain);
             g.norm_w = layer.attn_norm3;
             g.out_bf16 = xin.data;
             g.workspace = dense::Workspace{d_ws_buf.data, d_ws_buf.bytes, scratch_->dense_counters,
@@ -591,13 +598,8 @@ void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, con
                 g.msg = msgs_buf + 3 * slab;
                 g.num_gates = 1;
                 g.m = m;
-                g.w_down = layer.mlp1_gate_down.data;
-                g.w_forget = layer.mlp1_gate_forget.data;
-                g.w_gain = layer.mlp1_gate_gain.data;
-                g.w_down_scales = static_cast<const float*>(layer.mlp1_gate_down.scales);
-                g.w_forget_scales = static_cast<const float*>(layer.mlp1_gate_forget.scales);
-                g.w_gain_scales = static_cast<const float*>(layer.mlp1_gate_gain.scales);
-                g.weight_format = layer.mlp1_gate_down.format;
+                set_gate_weights(g, layer.mlp1_gate_down, layer.mlp1_gate_forget,
+                                 layer.mlp1_gate_gain);
                 g.norm_w = layer.mlp_norm;
                 g.out_bf16 = xm.data;
                 g.workspace = dws;

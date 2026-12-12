@@ -106,6 +106,31 @@ __device__ __forceinline__ uint4 ld_stream_256b(const void* ptr, uint64_t pol) {
 }
 
 template <Evict E>
+__device__ __forceinline__ uint2 ld_stream_u2_256b(const void* ptr, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 r;
+    if constexpr (k_hinted<E>) {
+        asm volatile(
+            "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(r.x), "=r"(r.y)
+            : "l"(ptr), "l"(pol));
+    } else if constexpr (k_cs_fallback<E>) {
+        asm volatile("ld.global.cs.L2::256B.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(r.x), "=r"(r.y)
+                     : "l"(ptr));
+    }
+    return r;
+#else
+    (void)pol;
+    return __ldg(static_cast<const uint2*>(ptr));
+#endif
+}
+
+template <Evict E>
 __device__ __forceinline__ uint2 ld_stream_u2(const void* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint2 r;

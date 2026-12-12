@@ -70,7 +70,11 @@ int choose_chunk_len(int chunk_pos0, int max_end, std::span<const PromptImage> i
     return end - chunk_pos0;
 }
 
-weights::Dense slice_gate_weight(const weights::Dense& w, int gate_idx, int rows) noexcept {
+weights::Dense slice_gate_weight(const weights::Dense& w, int gate_idx, int rows) {
+    SEPPIA_CHECK(w.format == weights::DenseFormat::bf16 ||
+                     w.format == weights::DenseFormat::int8 ||
+                     w.format == weights::DenseFormat::fp8,
+                 "inkling2: unsupported gate weight format");
     weights::Dense sub = w;
     sub.rows = rows;
     const std::size_t elem_bytes =

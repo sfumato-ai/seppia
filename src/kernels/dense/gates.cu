@@ -1,12 +1,10 @@
-#include "kernels/common/fp8x.cuh"
-#include "kernels/dense/reduce.cuh"
+#include "kernels/dense/gate_common.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <type_traits>
 
 namespace cg = cooperative_groups;
 
@@ -20,83 +18,13 @@ namespace {
 
 using namespace detail;
 
-struct GateKernelArgs {
-    const float* h;
-    bool h_shared;
-    const float* msg;
-    const void* w_down;
-    const void* w_forget;
-    const void* w_gain;
-    const float* w_down_scales;
-    const float* w_forget_scales;
-    const float* w_gain_scales;
-    const float* norm_w;
-    __nv_bfloat16* out_bf16;
-    float* out_f32;
-    float* ws_down;
-    float* ws_ss;
-    uint32_t zero_opaque;
-};
-
-template <weights::DenseFormat Fmt>
-struct GateFmtTraits {
-    static constexpr bool k_is_bf16 = (Fmt == weights::DenseFormat::bf16);
-    static constexpr int k_elem_bytes = k_is_bf16 ? 2 : 1;
-    using Vec8 = std::conditional_t<k_is_bf16, uint4, uint2>;
-
-    __device__ __forceinline__ static constexpr float scale_unit() noexcept {
-        return (Fmt == weights::DenseFormat::int8) ? k_int8_sm_unit : 1.0f;
-    }
-
-    template <l2::Evict Evict>
-    __device__ __forceinline__ static Vec8 load8(const void* base, std::size_t elem_off,
-                                                 uint64_t wpol) {
-        const auto* ptr =
-            static_cast<const uint8_t*>(base) + elem_off * static_cast<std::size_t>(k_elem_bytes);
-        if constexpr (k_is_bf16) return l2::ld_stream_256b<Evict>(ptr, wpol);
-        else return l2::ld_stream_u2<Evict>(ptr, wpol);
-    }
-
-    __device__ __forceinline__ static void unpack8(const Vec8& v, float (&out)[8]) {
-        if constexpr (k_is_bf16) {
-            unpack_bf16x8(v, out);
-        } else if constexpr (Fmt == weights::DenseFormat::int8) {
-            const uint32_t lo0 = i8_sm_lo_to_bf16x2(v.x);
-            const uint32_t hi0 = i8_sm_hi_to_bf16x2(v.x);
-            const uint32_t lo1 = i8_sm_lo_to_bf16x2(v.y);
-            const uint32_t hi1 = i8_sm_hi_to_bf16x2(v.y);
-            out[0] = bf16_lo_to_f32(lo0);
-            out[1] = bf16_hi_to_f32(lo0);
-            out[2] = bf16_lo_to_f32(hi0);
-            out[3] = bf16_hi_to_f32(hi0);
-            out[4] = bf16_lo_to_f32(lo1);
-            out[5] = bf16_hi_to_f32(lo1);
-            out[6] = bf16_lo_to_f32(hi1);
-            out[7] = bf16_hi_to_f32(hi1);
-        } else {
-            fp8x::unpack_e4m3x4(v.x, out + 0);
-            fp8x::unpack_e4m3x4(v.y, out + 4);
-        }
-    }
-
-    __device__ __forceinline__ static float load_scale(const float* scales, std::size_t row) {
-        if constexpr (k_is_bf16) {
-            (void)scales;
-            (void)row;
-            return 1.0f;
-        } else {
-            return __ldg(scales + row) * scale_unit();
-        }
-    }
-};
-
 template <int Cl, weights::DenseFormat Fmt>
 struct GateCfg {
     static constexpr int k_rpc = k_gate_rank / Cl;
     static constexpr int k_nw = 2 * k_rpc;
     static constexpr int k_nt = 32 * k_nw;
     static constexpr int k_cpc = k_h / Cl;
-    static constexpr int k_row = k_gate_rank * GateFmtTraits<Fmt>::k_elem_bytes;
+    static constexpr int k_row = k_gate_rank * gate::FmtTraits<Fmt>::k_elem_bytes;
     static constexpr int k_rs = k_row + 16;
     static constexpr int k_slice = k_cpc * k_rs;
     static constexpr int k_smem = 2 * k_slice;
@@ -106,9 +34,9 @@ struct GateCfg {
 
 template <int Cl, int M, bool UseCluster, l2::Evict Evict, weights::DenseFormat Fmt>
 __global__ void __launch_bounds__(GateCfg<Cl, Fmt>::k_nt, (M <= 2) ? 2 : 1)
-gates_fused_kernel(GateKernelArgs a) {
+gates_fused_kernel(gate::Args a) {
     using C = GateCfg<Cl, Fmt>;
-    using Traits = GateFmtTraits<Fmt>;
+    using Traits = gate::FmtTraits<Fmt>;
     using Vec8 = typename Traits::Vec8;
     constexpr int k_dch = k_h / (8 * 32);
     constexpr int k_xpt = k_h / C::k_nt;
@@ -385,7 +313,7 @@ gates_fused_kernel(GateKernelArgs a) {
 }
 
 template <int M, weights::DenseFormat Fmt>
-void launch_gates_m_fmt(int num_gates, const GateKernelArgs& a, gpu::GatesRouterPath mode,
+void launch_gates_m_fmt(int num_gates, const gate::Args& a, gpu::GatesRouterPath mode,
                         bool use_pdl, bool use_l2, Stream stream) {
     using C = GateCfg<k_cl, Fmt>;
     const dim3 grid(static_cast<unsigned>(num_gates * k_cl));
@@ -409,8 +337,6 @@ int pick_l2_blocks(int num_gates, int m, const Workspace& ws, const gpu::Facts& 
         return facts.sms >= num_gates * b &&
                ws.scratch_bytes >= gates_down_bytes(m) + ss_bytes;
     };
-    if (num_gates == 1 && fit(128)) return 128;
-    if (num_gates == 1 && fit(64)) return 64;
     if (fit(32)) return 32;
     if (fit(16)) return 16;
     return 0;
@@ -436,17 +362,8 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
     SEPPIA_CHECK(args.h && args.msg && args.w_down && args.w_forget && args.w_gain &&
                      args.norm_w && args.out_bf16,
                  "dense::gates: null argument");
-    const bool is_bf16 = (args.weight_format == weights::DenseFormat::bf16);
-    const bool is_8bit = (args.weight_format == weights::DenseFormat::int8 ||
-                          args.weight_format == weights::DenseFormat::fp8);
-    SEPPIA_CHECK(is_bf16 || is_8bit, "dense::gates: unsupported weight format");
-    if (is_8bit) {
-        SEPPIA_CHECK(args.w_down_scales && args.w_forget_scales && args.w_gain_scales,
-                     "dense::gates: quantized weights require scales");
-    }
 
     const gpu::GatesRouterPath mode = resolve_gates_router_mode(facts, paths);
-
     const int l2_b =
         (mode == gpu::GatesRouterPath::non_coop)
             ? pick_l2_blocks(args.num_gates, args.m, args.workspace, facts)
@@ -458,24 +375,7 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
                      "dense::gates: workspace.scratch too small");
     }
 
-    auto* base = static_cast<uint8_t*>(args.workspace.scratch);
-    GateKernelArgs a{};
-    a.h = args.h;
-    a.h_shared = args.h_shared;
-    a.msg = args.msg;
-    a.w_down = args.w_down;
-    a.w_forget = args.w_forget;
-    a.w_gain = args.w_gain;
-    a.w_down_scales = args.w_down_scales;
-    a.w_forget_scales = args.w_forget_scales;
-    a.w_gain_scales = args.w_gain_scales;
-    a.norm_w = args.norm_w;
-    a.out_bf16 = static_cast<__nv_bfloat16*>(args.out_bf16);
-    a.out_f32 = args.out_f32;
-    a.ws_down = reinterpret_cast<float*>(base);
-    a.ws_ss = reinterpret_cast<float*>(base + gates_down_bytes(args.m));
-    a.zero_opaque = 0u;
-
+    const gate::Args a = gate::make_args(args);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     if (l2_b > 0) {
@@ -483,17 +383,10 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
         return;
     }
     dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
-        constexpr int k_m = decltype(mc)::value;
-        if (args.weight_format == weights::DenseFormat::int8) {
-            launch_gates_m_fmt<k_m, weights::DenseFormat::int8>(args.num_gates, a, mode, use_pdl,
-                                                                use_l2, stream);
-        } else if (args.weight_format == weights::DenseFormat::fp8) {
-            launch_gates_m_fmt<k_m, weights::DenseFormat::fp8>(args.num_gates, a, mode, use_pdl,
-                                                               use_l2, stream);
-        } else {
-            launch_gates_m_fmt<k_m, weights::DenseFormat::bf16>(args.num_gates, a, mode, use_pdl,
-                                                                use_l2, stream);
-        }
+        gate::dispatch_fmt(args.weight_format, [&](auto fmt_c) {
+            launch_gates_m_fmt<decltype(mc)::value, decltype(fmt_c)::value>(
+                args.num_gates, a, mode, use_pdl, use_l2, stream);
+        });
     });
 }
 
