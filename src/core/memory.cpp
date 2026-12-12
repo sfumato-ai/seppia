@@ -347,12 +347,12 @@ void MappedHost::reset() noexcept {
 }
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
-                                  std::string* error_out) {
+                                  std::string* error_out, const char* perf_key) {
     if (error_out) error_out->clear();
     if (!can_reserve_pin(bytes, headroom_bytes, error_out)) return std::nullopt;
     try {
         PinnedHost buf = PinnedHost::unpinned(bytes);
-        if (!buf.pin(0, bytes, headroom_bytes, "host_pin_pageable", error_out)) {
+        if (!buf.pin(0, bytes, headroom_bytes, perf_key, error_out)) {
             return std::nullopt;
         }
         return buf;
