@@ -3786,7 +3786,6 @@ moe_down_q4k_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t* _
     const int sb = l16 >> 3;
     const int l8 = l16 & 7;
     const int sb_base = lane & ~7;
-    const uint32_t hmask = hw ? 0xFFFF0000u : 0x0000FFFFu;
     const std::size_t row_off = static_cast<std::size_t>(blockIdx.x) * k_rows + warp;
     const uint64_t pol = l2::policy<E>();
 
@@ -3804,12 +3803,12 @@ moe_down_q4k_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t* _
         const int slot = 2 * step + hw;
         const Sb256Raw8L<ExpertFormat::q4_k> cur = nxt;
         if (step + 1 < 4) nxt = load_slot(slot + 2);
-        const auto dec = decode_sb256_8l<ExpertFormat::q4_k>(cur, l8, sb_base, hmask);
+        const auto dec = decode_sb256_8l<ExpertFormat::q4_k>(cur, l8, sb_base, 0xFFFFFFFFu);
         float dot = dot_q4k_8l_bf16(dec, sb, l8, act + static_cast<std::size_t>(slot) * kI);
-        dot += __shfl_xor_sync(hmask, dot, 8);
-        dot += __shfl_xor_sync(hmask, dot, 4);
-        dot += __shfl_xor_sync(hmask, dot, 2);
-        dot += __shfl_xor_sync(hmask, dot, 1);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
         if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(load_ro_f32(wts + slot), round_bf16(dot)));
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
@@ -3918,7 +3917,6 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
     const int sb = l16 >> 3;
     const int l8 = l16 & 7;
     const int sb_base = lane & ~7;
-    const uint32_t hmask = hw ? 0xFFFF0000u : 0x0000FFFFu;
     const std::size_t row_off = static_cast<std::size_t>(blockIdx.x) * k_rows + warp;
     const uint64_t pol = l2::policy<E>();
 
@@ -3936,12 +3934,12 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
         const int slot = 2 * step + hw;
         const Sb256Raw8L<k_fmt> cur = nxt;
         if (step + 1 < 4) nxt = load_slot(slot + 2);
-        const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, hmask);
+        const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, 0xFFFFFFFFu);
         float dot = dot_kquant_8l_bf16<k_fmt>(dec, sb, l8, act + static_cast<std::size_t>(slot) * kI);
-        dot += __shfl_xor_sync(hmask, dot, 8);
-        dot += __shfl_xor_sync(hmask, dot, 4);
-        dot += __shfl_xor_sync(hmask, dot, 2);
-        dot += __shfl_xor_sync(hmask, dot, 1);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
         if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(load_ro_f32(wts + slot), round_bf16(dot)));
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
@@ -4079,7 +4077,6 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
     const uint64_t pol = l2::policy<E>();
 
     const std::size_t row_off = static_cast<std::size_t>(tile) * k_rows + warp;
-    const uint32_t hmask = hw ? 0xFFFF0000u : 0x0000FFFFu;
     Sb256Raw8L<k_fmt> pref[4];
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
@@ -4100,13 +4097,13 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
         const int slot = 2 * step + hw;
-        const Sb256Dec8L<k_fmt> dec = decode_sb256_8l<k_fmt>(pref[step], l8, sb_base, hmask);
+        const Sb256Dec8L<k_fmt> dec = decode_sb256_8l<k_fmt>(pref[step], l8, sb_base, 0xFFFFFFFFu);
         float dot = dot_sb256_8l_smem<k_fmt, k_blocks, k_need_sum>(
             dec, sb, l8, q_qs[slot], q_d[slot], q_sum.v[k_need_sum ? slot : 0]);
-        dot += __shfl_xor_sync(hmask, dot, 8);
-        dot += __shfl_xor_sync(hmask, dot, 4);
-        dot += __shfl_xor_sync(hmask, dot, 2);
-        dot += __shfl_xor_sync(hmask, dot, 1);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
         if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(s_wts[slot], round_bf16(dot)));
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));

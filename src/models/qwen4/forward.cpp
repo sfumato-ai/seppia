@@ -875,7 +875,31 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     float* const conv_s = state_->gdn_conv[static_cast<std::size_t>(gdn_idx)];
     float* const rec_s = state_->gdn_rec[static_cast<std::size_t>(gdn_idx)];
 
-    if (!c.is_measuring()) {
+    bool out_q8 = false;
+    bool norm_done = false;
+    bool fused_conv_done = false;
+    bool waited_ba = false;
+    if (!is_prefill && !use_deferred && !c.is_measuring() && tokens == 1 &&
+        shape.head_dim == 128 && shape.conv_k == 4 && state_->gdn_norm_counters != nullptr &&
+        kernels::dense::can_prepare_q8_1(lw.gdn.out, 1)) {
+        if (par_ba) {
+            state_->join_event.wait(gdn_main_stream);
+            waited_ba = true;
+        }
+        const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
+        const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
+        const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch();
+        if (kernels::gdn::recurrent_step_conv_norm_gated_q8(
+                shape, qkv_in, lw.gdn.conv_w, conv_s, a_ptr, b_ptr, lw.gdn.a_log, lw.gdn.dt_bias,
+                lw.gdn.a_is_neg_exp, rec_s, rec_s, z_in, lw.gdn.norm_w, core_out.data, q8.qs, q8.ds,
+                state_->gdn_norm_counters, c.stream)) {
+            out_q8 = true;
+            norm_done = true;
+            fused_conv_done = true;
+        }
+    }
+
+    if (!c.is_measuring() && !fused_conv_done) {
         if (use_deferred) {
             kernels::gdn::conv1d_silu_deferred(
                 qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, qkv_conv.data,
@@ -886,7 +910,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                               qkv_conv.data, tokens, qkv_dim, shape.conv_k,
                                               c.stream, nullptr, -1, 0);
         }
-        if (par_ba) {
+        if (par_ba && !waited_ba) {
             state_->join_event.wait(gdn_main_stream);
         }
     }
@@ -895,10 +919,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     const __nv_bfloat16* const k_ptr = qkv_conv.data ? (qkv_conv.data + key_dim) : nullptr;
     const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
 
-    bool out_q8 = false;
-    bool norm_done = false;
     if (!is_prefill) {
-        if (!c.is_measuring()) {
+        if (!c.is_measuring() && !fused_conv_done) {
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
             const int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;

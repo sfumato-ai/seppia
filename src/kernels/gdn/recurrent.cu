@@ -404,6 +404,146 @@ recurrent_step_norm_gated_128_q8_kernel(
     }
 }
 
+template <bool k_tiled_heads>
+__global__ void __launch_bounds__(k_threads, 6)
+recurrent_step_conv_norm_gated_128_q8_kernel(
+    const __nv_bfloat16* __restrict__ qkv_raw, const float* __restrict__ conv_w,
+    float* __restrict__ conv_state, const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b, const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias, bool a_is_neg_exp, const float* state_in, float* state_out,
+    const __nv_bfloat16* __restrict__ z, const float* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
+    int32_t* __restrict__ head_counters, int k_heads, int v_heads, int v_per_k, float eps) {
+    using V = VecTraits<128>;
+    using Vec = typename V::Vec;
+    constexpr int k_head_dim = 128;
+    constexpr int k_elems = V::k_elems;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
+
+    __shared__ int s_is_last;
+    __shared__ __align__(16) float s_q[k_head_dim];
+    __shared__ __align__(16) float s_k[k_head_dim];
+    __shared__ float s_v[k_cta_rows];
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int j_base = static_cast<int>(blockIdx.y) * k_cta_rows;
+    const int j0 = j_base + wid * k_rows_per_warp;
+    const int i0 = lane * k_elems;
+    const int key_dim = k_heads * k_head_dim;
+    const int channels = 2 * key_dim + v_heads * k_head_dim;
+    const std::size_t ch = static_cast<std::size_t>(channels);
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+    const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
+                             static_cast<std::size_t>(j0) * k_head_dim +
+                             static_cast<std::size_t>(i0);
+    const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
+
+    Vec s0 = state_in ? V::template load_state<float>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<float>(state_in + off1) : V::zero();
+
+    auto eval_conv = [&](int c) -> float {
+        const float4 wv =
+            __ldg(reinterpret_cast<const float4*>(conv_w + static_cast<std::size_t>(c) * 4));
+        const float h0 = conv_state[0u * ch + c];
+        const float h1 = conv_state[1u * ch + c];
+        const float h2 = conv_state[2u * ch + c];
+        const float xt = __bfloat162float(qkv_raw[c]);
+        return round_bf16(silu_f32(fmaf(wv.w, xt, fmaf(wv.z, h2, fmaf(wv.y, h1, wv.x * h0)))));
+    };
+
+    const int cq = hk * k_head_dim + tid;
+    const int ck = key_dim + cq;
+    s_q[tid] = eval_conv(cq);
+    s_k[tid] = eval_conv(ck);
+    if (tid < k_cta_rows) {
+        const int cv = 2 * key_dim + h * k_head_dim + j_base + tid;
+        const float4 wv =
+            __ldg(reinterpret_cast<const float4*>(conv_w + static_cast<std::size_t>(cv) * 4));
+        const float h0 = conv_state[0u * ch + cv];
+        const float h1 = conv_state[1u * ch + cv];
+        const float h2 = conv_state[2u * ch + cv];
+        const float xt = __bfloat162float(qkv_raw[cv]);
+        s_v[tid] = round_bf16(silu_f32(fmaf(wv.w, xt, fmaf(wv.z, h2, fmaf(wv.y, h1, wv.x * h0)))));
+        conv_state[0u * ch + cv] = h1;
+        conv_state[1u * ch + cv] = h2;
+        conv_state[2u * ch + cv] = xt;
+    }
+    __syncthreads();
+
+    Vec qv = reinterpret_cast<const float4*>(s_q)[lane];
+    Vec kv = reinterpret_cast<const float4*>(s_k)[lane];
+    const float qinv = rsqrtf(warp_reduce_sum(V::dot(qv, qv)) + eps) * inv_sqrt_d;
+    const float kinv = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
+    qv = V::scale(qv, qinv);
+    kv = V::scale(kv, kinv);
+
+    const float vf0 = s_v[wid * k_rows_per_warp + 0];
+    const float vf1 = s_v[wid * k_rows_per_warp + 1];
+
+    const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+    const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_bias[h]);
+    const float decay = expf(g_val);
+    const float beta_t = sigmoid_f32(__bfloat162float(b[h]));
+
+    s0 = V::scale(s0, decay);
+    s1 = V::scale(s1, decay);
+    const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+    const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+    const float delta0 = (vf0 - kv_mem0) * beta_t;
+    const float delta1 = (vf1 - kv_mem1) * beta_t;
+    s0 = V::fma(kv, delta0, s0);
+    s1 = V::fma(kv, delta1, s1);
+
+    const float o0 = warp_reduce_sum(V::dot(s0, qv));
+    const float o1 = warp_reduce_sum(V::dot(s1, qv));
+    const std::size_t row_base = static_cast<std::size_t>(h) * k_head_dim;
+    if (lane == 0) {
+        detail::store_out_pair<__nv_bfloat16>(out + row_base + j0, o0, o1);
+    }
+    if (state_out) {
+        V::template store_state<float>(state_out + off0, s0);
+        V::template store_state<float>(state_out + off1, s1);
+    }
+
+    // __threadfence + atomicAdd on head_counters[hk] orders all out stores and Q/K conv_state
+    // reads across every v_head sharing hk before last-CTA norm and in-place Q/K conv_state shift.
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int prev = atomicAdd(head_counters + hk, 1);
+        s_is_last = (prev == v_per_k * static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    if (tid == 0) head_counters[hk] = 0;
+    for (int vi = wid; vi < v_per_k; vi += k_warps) {
+        const int hv = k_tiled_heads ? (vi * k_heads + hk) : (hk * v_per_k + vi);
+        const std::size_t hv_base = static_cast<std::size_t>(hv) * k_head_dim;
+        detail::rms_norm_gated_128_warp<__nv_bfloat16, float, true, true>(
+            out + hv_base, z + hv_base, norm_w, hv, eps, out + hv_base, q8_qs, q8_ds, lane);
+    }
+
+    const float q1 = conv_state[1u * ch + cq];
+    const float q2 = conv_state[2u * ch + cq];
+    const float qx = __bfloat162float(qkv_raw[cq]);
+    conv_state[0u * ch + cq] = q1;
+    conv_state[1u * ch + cq] = q2;
+    conv_state[2u * ch + cq] = qx;
+    const float k1 = conv_state[1u * ch + ck];
+    const float k2 = conv_state[2u * ch + ck];
+    const float kx = __bfloat162float(qkv_raw[ck]);
+    conv_state[0u * ch + ck] = k1;
+    conv_state[1u * ch + ck] = k2;
+    conv_state[2u * ch + ck] = kx;
+}
+
 template <bool k_tiled_heads, bool k_is_tree, bool k_emit_q8>
 __global__ void __launch_bounds__(k_threads, 6)
 recurrent_step_deferred_norm_gated_128_kernel(
@@ -968,6 +1108,44 @@ bool recurrent_step_fused_norm_gated_q8(
     return rms_norm_gated_sigmoid_strided_q8(out, z, eff_z_stride, norm_w, tokens, shape.v_heads,
                                              shape.head_dim, shape.rms_eps, out, q8_qs, q8_ds,
                                              stream);
+}
+
+bool recurrent_step_conv_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, const float* conv_w, float* conv_state,
+    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+    bool a_is_neg_exp, const float* state_in, float* state_out, const __nv_bfloat16* z,
+    const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    cudaStream_t stream) {
+    SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
+                 "gdn::recurrent_step_conv_norm_gated_q8: invalid head counts");
+    SEPPIA_CHECK(qkv_raw && conv_w && conv_state && a && b && a_log && dt_bias && z && norm_w &&
+                     out,
+                 "gdn::recurrent_step_conv_norm_gated_q8: null pointer");
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(qkv_raw) & 7u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(conv_w) & 15u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(conv_state) & 15u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(norm_w) & 15u) == 0u);
+    if (shape.head_dim != 128 || shape.conv_k != 4 || !aligned || q8_qs == nullptr ||
+        q8_ds == nullptr || head_counters == nullptr) {
+        return false;
+    }
+    const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                    static_cast<unsigned>(shape.head_dim / k_cta_rows));
+    if (shape.head_map == HeadMap::tiled) {
+        recurrent_step_conv_norm_gated_128_q8_kernel<true><<<grid, k_threads, 0, stream>>>(
+            qkv_raw, conv_w, conv_state, a, b, a_log, dt_bias, a_is_neg_exp, state_in, state_out, z,
+            norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
+            shape.v_heads, shape.v_per_k(), shape.rms_eps);
+    } else {
+        recurrent_step_conv_norm_gated_128_q8_kernel<false><<<grid, k_threads, 0, stream>>>(
+            qkv_raw, conv_w, conv_state, a, b, a_log, dt_bias, a_is_neg_exp, state_in, state_out, z,
+            norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
+            shape.v_heads, shape.v_per_k(), shape.rms_eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 bool recurrent_step_deferred_norm_gated_q8(
