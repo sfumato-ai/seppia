@@ -1975,18 +1975,15 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
                 if (sms > 2 * n_qblk) split_s = 4;
                 else if (sms >= 2 * n_qblk) split_s = 2;
             }
-            auto launch_m1 = [&](auto sp_c) {
-                constexpr int k_sp = decltype(sp_c)::value;
-                const dim3 grid(static_cast<unsigned>(n_qblk), static_cast<unsigned>(k_sp));
-                CUDA_CHECK(pdl_launch(
-                    s8tc_gated_mix_m1_kernel<Fmt, k_sp, k_ev>, grid, dim3((4 / k_sp) * 128), 0,
-                    stream, pdl, w_bytes, q8_qs, q8_ds, xn, k_sp > 1 ? split_partial : nullptr,
-                    k_sp > 1 ? split_done : nullptr, out_bf16, tap, spec.tap_col_offset, qs_o, ds_o,
-                    spec.group_dim));
-            };
-            if (split_s == 4) launch_m1(std::integral_constant<int, 4>{});
-            else if (split_s == 2) launch_m1(std::integral_constant<int, 2>{});
-            else launch_m1(std::integral_constant<int, 1>{});
+            auto fn = s8tc_gated_mix_m1_kernel<Fmt, 1, k_ev>;
+            if (split_s == 4) fn = s8tc_gated_mix_m1_kernel<Fmt, 4, k_ev>;
+            else if (split_s == 2) fn = s8tc_gated_mix_m1_kernel<Fmt, 2, k_ev>;
+            const bool split = split_s > 1;
+            const dim3 grid(static_cast<unsigned>(n_qblk), static_cast<unsigned>(split_s));
+            CUDA_CHECK(pdl_launch(fn, grid, dim3((4 / split_s) * 128), 0, stream, pdl, w_bytes,
+                                  q8_qs, q8_ds, xn, split ? split_partial : nullptr,
+                                  split ? split_done : nullptr, out_bf16, tap, spec.tap_col_offset,
+                                  qs_o, ds_o, spec.group_dim));
         } else if (m <= 8) {
             const dim3 grid(static_cast<unsigned>(n_qblk), 1u);
             CUDA_CHECK(pdl_launch(s8tc_gated_mix_kernel<Fmt, 1, k_ev>, grid, dim3(256), 0, stream,
