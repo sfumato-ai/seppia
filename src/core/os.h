@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -184,6 +185,18 @@ CgroupMemCap read_cgroup_v1_mem(
     const std::filesystem::path& proc_cgroup_path, const std::filesystem::path& cgroup_root,
     std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept;
+
+inline constexpr std::size_t k_pagefile_reserve_bytes = std::size_t{4} << 30;
+
+struct Pagefile {
+    std::size_t size_bytes = 0;
+    std::size_t max_bytes = 0;
+    std::size_t drive_free_bytes = 0;
+    wchar_t drive = 0;
+};
+
+std::optional<wchar_t> pagefile_drive(std::wstring_view nt_path) noexcept;
+std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept;
 
 }  // namespace detail
 
