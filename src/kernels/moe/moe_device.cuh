@@ -1555,7 +1555,7 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
     const int hl = tid & 15;
     const int grid_x = static_cast<int>(gridDim.x);
     const uint64_t wpol = l2::policy<E>();
-    const uint32_t hmask = (tid & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    const uint32_t hmask = lane_group_mask<16>();
     const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(sc_sh[exp_slot]);
 
     pdl_wait();
@@ -4319,12 +4319,8 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                                           tree_mask);
 }
 
-inline bool resolve_evict_first(const LaunchPolicy& policy) noexcept {
-    return policy.l2_evict_first;
-}
-
 constexpr int pick_balanced_grid(int total, int sms) noexcept {
-    if (sms <= 0) return total;
+    if (total <= 0 || sms <= 0) return total;
     const int max_resident = sms * 8;
     const int min_grid = (total < sms * 2) ? total : (sms * 2);
     int best_d = (total < max_resident) ? total : max_resident;

@@ -383,8 +383,11 @@ __device__ __forceinline__ float dot_vec_weights(const float (&wf)[Epc], const _
 
 template <weights::DenseFormat Fmt, int K, int M, int Lanes, int k_ch, int k_batch, l2::Evict Evict>
 __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat16* x, int col_base,
-                                            uint64_t wpol, uint32_t zero_opaque, float (&acc)[M],
-                                            bool wait_pdl = true) {
+                                            uint64_t wpol, uint32_t zero_opaque, float (&acc)[M]) {
+    static_assert(k_ch % k_batch == 0);
+    auto load_w = [&](int s) {
+        return l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(s) * Lanes * 16, wpol);
+    };
     auto accum_one = [&](uint4 wv, int s) {
         constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
         const int col = col_base + s * Lanes * k_epc;
@@ -414,50 +417,34 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
             }
         }
     };
+    auto batch_step = [&](int base) {
+        uint4 wv[k_batch];
+#pragma unroll
+        for (int b = 0; b < k_batch; ++b) wv[b] = load_w(base + b);
+        if (base == 0) pdl_fence_and_launch(zero_opaque);
+#pragma unroll
+        for (int b = 0; b < k_batch; ++b) accum_one(wv[b], base + b);
+    };
     if constexpr (k_batch == k_ch) {
-        uint4 wv[k_ch];
-#pragma unroll
-        for (int b = 0; b < k_ch; ++b) {
-            wv[b] = l2::ld_stream_256b<Evict>(
-                wr + static_cast<std::size_t>(b) * Lanes * 16, wpol);
-        }
-        if (wait_pdl) pdl_fence_and_launch(zero_opaque);
-#pragma unroll
-        for (int b = 0; b < k_ch; ++b) accum_one(wv[b], b);
+        batch_step(0);
     } else if constexpr (M == 1) {
         uint4 ring[k_batch];
 #pragma unroll
-        for (int b = 0; b < k_batch; ++b) {
-            ring[b] = l2::ld_stream_256b<Evict>(
-                wr + static_cast<std::size_t>(b) * Lanes * 16, wpol);
-        }
-        if (wait_pdl) pdl_fence_and_launch(zero_opaque);
+        for (int b = 0; b < k_batch; ++b) ring[b] = load_w(b);
+        pdl_fence_and_launch(zero_opaque);
 #pragma unroll 1
         for (int base = 0; base < k_ch; base += k_batch) {
 #pragma unroll
             for (int b = 0; b < k_batch; ++b) {
                 const int s = base + b;
                 const uint4 wv = ring[b];
-                if (s + k_batch < k_ch) {
-                    ring[b] = l2::ld_stream_256b<Evict>(
-                        wr + static_cast<std::size_t>(s + k_batch) * Lanes * 16, wpol);
-                }
+                if (s + k_batch < k_ch) ring[b] = load_w(s + k_batch);
                 accum_one(wv, s);
             }
         }
     } else {
 #pragma unroll 1
-        for (int base = 0; base < k_ch; base += k_batch) {
-            uint4 wv[k_batch];
-#pragma unroll
-            for (int b = 0; b < k_batch; ++b) {
-                wv[b] = l2::ld_stream_256b<Evict>(
-                    wr + static_cast<std::size_t>(base + b) * Lanes * 16, wpol);
-            }
-            if (wait_pdl && base == 0) pdl_fence_and_launch(zero_opaque);
-#pragma unroll
-            for (int b = 0; b < k_batch; ++b) accum_one(wv[b], base + b);
-        }
+        for (int base = 0; base < k_ch; base += k_batch) batch_step(base);
     }
 }
 
@@ -846,7 +833,7 @@ gemv_wo_vec_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scal
         w + static_cast<std::size_t>(row) * k_row_bytes + static_cast<std::size_t>(lane) * 16;
     float acc[1] = {0.0f};
     vec_k_accum<Fmt, K, 1, k_lanes, k_ch, k_batch, Evict>(wr, x, lane * k_epc, wpol, zero_opaque,
-                                                          acc, true);
+                                                          acc);
     const float v =
         warp_reduce_sum(acc[0]) * native_row_scale<Fmt>(scales, static_cast<std::size_t>(row));
     if (lane == 0) {
@@ -2304,6 +2291,11 @@ void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use
     });
 }
 
+constexpr int wave_row_cost(int rows, int rows_per_cta, int sms) noexcept {
+    const int blocks = (rows + rows_per_cta - 1) / rows_per_cta;
+    return ((blocks + sms - 1) / sms) * rows_per_cta;
+}
+
 template <weights::DenseFormat k_f, int K, class E, l2::Evict k_evict>
 void launch_wo_vec(int rows, int sms, bool use_pdl, Stream stream, const uint8_t* wp,
                    const float* sc, E epi) {
@@ -2320,13 +2312,9 @@ void launch_wo_vec(int rows, int sms, bool use_pdl, Stream stream, const uint8_t
         return;
     }
     if (sms >= 144) {
-        auto cost = [&](int wpb) {
-            const int blocks = (rows + wpb - 1) / wpb;
-            return ((blocks + sms - 1) / sms) * wpb;
-        };
-        const int c192 = cost(6);
-        const int c128 = cost(4);
-        const int c64 = cost(2);
+        const int c192 = wave_row_cost(rows, 6, sms);
+        const int c128 = wave_row_cost(rows, 4, sms);
+        const int c64 = wave_row_cost(rows, 2, sms);
         if (c192 <= c128 && c192 <= c64) {
             launch(std::integral_constant<int, 192>{});
         } else if (c128 <= c64) {
@@ -2453,9 +2441,8 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
             bool use_128 = facts.cc() < 89;
             if constexpr (k_f == weights::DenseFormat::fp8) {
                 if (!use_128 && facts.sms >= 144) {
-                    const int c128 = ((((rows + 7) / 8) + facts.sms - 1) / facts.sms) * 8;
-                    const int c64 = ((((rows + 3) / 4) + facts.sms - 1) / facts.sms) * 4;
-                    use_128 = (c128 <= c64);
+                    use_128 =
+                        wave_row_cost(rows, 8, facts.sms) <= wave_row_cost(rows, 4, facts.sms);
                 }
             }
             if (use_128) {

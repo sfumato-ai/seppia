@@ -2084,19 +2084,18 @@ __device__ __forceinline__ void insert_topk_unique_smem(float* sm_vals, int32_t*
     common::insert_topk_smem(sm_vals, sm_ids, top_k, v, id);
 }
 
-__device__ __forceinline__ void bitonic_merge64_desc(float* sv, int32_t* si, int w_loc, int lane,
-                                                     bool mirror_b) {
+__device__ __forceinline__ void bitonic_merge64_load(const float* sv, const int32_t* si, int w_loc,
+                                                     int lane, bool mirror_b, float& v,
+                                                     int32_t& id) {
     const int idx_b = mirror_b ? (63 - lane) : (lane + 32);
     const float va = sv[lane];
     const int32_t ida = si[lane];
     const float vb = sv[idx_b];
     const int32_t idb = si[idx_b];
     const bool a_better = common::topk_better(va, ida, vb, idb);
-    float v = (w_loc == 0) ? (a_better ? va : vb) : (a_better ? vb : va);
-    int32_t id = (w_loc == 0) ? (a_better ? ida : idb) : (a_better ? idb : ida);
+    v = (w_loc == 0) ? (a_better ? va : vb) : (a_better ? vb : va);
+    id = (w_loc == 0) ? (a_better ? ida : idb) : (a_better ? idb : ida);
     common::warp_bitonic_merge32_desc(v, id, lane);
-    sv[w_loc * 32 + lane] = v;
-    si[w_loc * 32 + lane] = id;
 }
 
 template <int H, PrunedFmt Fmt>
@@ -2200,10 +2199,18 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
     }
     __syncthreads();
 
+    float mv = 0.0f;
+    int32_t mid = 0;
     if (warp < 4) {
         const bool hi_half = (warp >= 2);
-        bitonic_merge64_desc(hi_half ? sm_vals2 : sm_vals, hi_half ? sm_ids2 : sm_ids, warp & 1,
-                             lane, true);
+        bitonic_merge64_load(hi_half ? sm_vals2 : sm_vals, hi_half ? sm_ids2 : sm_ids, warp & 1,
+                             lane, true, mv, mid);
+    }
+    __syncthreads();
+    if (warp < 4) {
+        const bool hi_half = (warp >= 2);
+        (hi_half ? sm_vals2 : sm_vals)[(warp & 1) * 32 + lane] = mv;
+        (hi_half ? sm_ids2 : sm_ids)[(warp & 1) * 32 + lane] = mid;
     }
     __syncthreads();
 
@@ -2219,7 +2226,12 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
             sm_ids[i] = a_better ? ida : idb;
         }
         __syncthreads();
-        if (warp < 2) bitonic_merge64_desc(sm_vals, sm_ids, warp, lane, false);
+        if (warp < 2) bitonic_merge64_load(sm_vals, sm_ids, warp, lane, false, mv, mid);
+        __syncthreads();
+        if (warp < 2) {
+            sm_vals[warp * 32 + lane] = mv;
+            sm_ids[warp * 32 + lane] = mid;
+        }
         __syncthreads();
     }
 

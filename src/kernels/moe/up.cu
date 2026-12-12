@@ -445,7 +445,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
 
     const bool split = expert.gate_up == GateUpLayout::split;
     const bool enable_pdl = policy.pdl;
-    const bool evict_first = resolve_evict_first(policy);
+    const bool evict_first = policy.l2_evict_first;
     const int gy = policy.has_clusters ? m * k_topk : std::max(k_topk, m * k_topk / k_up_slot_div);
     const dim3 grid(2 * kI / k_tile, gy);
     const bool loop = gy < m * k_topk;

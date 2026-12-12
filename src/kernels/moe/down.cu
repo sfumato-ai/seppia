@@ -918,7 +918,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     }
 
     const bool enable_pdl = policy.pdl;
-    const bool evict_first = resolve_evict_first(policy);
+    const bool evict_first = policy.l2_evict_first;
     const bool use_tree = tree_mask != nullptr && m > 1;
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
 
