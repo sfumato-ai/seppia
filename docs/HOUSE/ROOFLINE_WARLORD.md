@@ -38,8 +38,10 @@ Violating any of these five laws is an immediate rejection.
 - Every modified `.cu` kernel MUST compile with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` and `0` SASS `STL`/`LDL` (`python3 scripts/check_spills.py <build-dir> --strict-hot`) across Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`).
 - Zero `-Wall -Wextra` warnings, zero `scripts/perf_lint.py --strict` violations (including `pdl-missing-wait` and `hot-event-sync`), and 100% CUDA Graph capture safety.
 
-### Law 5 — Target-Silicon Iron Law & Revert What Doesn't Win
-- **Target-Silicon Iron Law:** NEVER merge a blind `sm_86`/`sm_89`/`sm_120`/`sm_120a` kernel or scheduling change without empirical Before/After timings + `nsys` proof + `seppia validate --compare-logits` parity measured on the **actual target silicon** (e.g., Hopper/Blackwell PDL races and 188-SM grid tails do NOT appear on `sm_86`/`sm_89`).
+### Law 5 — Target-Silicon Iron Law, Amdahl Triage & No-Blind-Bundle
+- **Amdahl + `ncu` Pipe-Ceiling Triage FIRST:** Before editing a single kernel, compute its exact E2E wall-time share from `scripts/profile_nsys.sh` AND run `scripts/profile_ncu.sh` on the target GPU. Never chase a kernel whose bottleneck pipe (`DRAM%`, `TC%`, `FMA%`, or `XU%`) is already `>= 93%`, and never tune `< 2%` E2E wall-time kernels expecting meaningful E2E speedup.
+- **No-Blind-Bundle Law:** Measure each kernel change **individually** (targeted `test_kernels_*` + E2E) on the exact target GPU (`sm_86`, `sm_89`, `sm_120a`) before bundling into a multi-kernel PR. Drop any change with `< 1%` E2E ROI or any cross-arch regression within 2 minutes instead of bundling it blindly.
+- **Target-Silicon Iron Law:** NEVER merge a blind `sm_86`/`sm_89`/`sm_120`/`sm_120a` kernel or scheduling change without empirical Before/After timings + `nsys` proof + `seppia validate --compare-logits` parity measured on the **actual target silicon** (Hopper/Blackwell PDL races and 188-SM grid tails do NOT appear on `sm_86`/`sm_89`).
 - A micro-optimization earns merge rights only with three proofs on idle target silicon:
   1. Higher Cold-L2 CUDA Graph SOL (or lower DRAM bytes moved via fusion).
   2. Measurable end-to-end wall-time reduction (or zero regression when enabling a structural win) across all affected production workloads.
