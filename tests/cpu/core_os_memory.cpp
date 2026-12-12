@@ -9,8 +9,10 @@
 #include <thread>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -312,6 +314,52 @@ void test_atomic_replace() {
     SEPPIA_TEST_EQ(os::read_text(dst), std::string("second-payload-replaced"));
 }
 
+void test_pagefile_drive() {
+    using os::detail::pagefile_drive;
+    SEPPIA_TEST_CHECK(pagefile_drive(L"\\??\\C:\\pagefile.sys") == L'C');
+    SEPPIA_TEST_CHECK(pagefile_drive(L"\\??\\d:\\pagefile.sys") == L'D');
+    SEPPIA_TEST_CHECK(pagefile_drive(L"C:\\pagefile.sys") == L'C');
+    SEPPIA_TEST_CHECK(!pagefile_drive(L"\\Device\\HarddiskVolume3\\pagefile.sys").has_value());
+    SEPPIA_TEST_CHECK(!pagefile_drive(L"\\??\\Volume{1234}\\pagefile.sys").has_value());
+    SEPPIA_TEST_CHECK(!pagefile_drive(std::wstring_view(L"C:\\pagefile.sys").substr(1)).has_value());
+    SEPPIA_TEST_CHECK(!pagefile_drive(L"\\??\\AB:\\pagefile.sys").has_value());
+    SEPPIA_TEST_CHECK(!pagefile_drive(L"\\??\\1:\\pagefile.sys").has_value());
+    SEPPIA_TEST_CHECK(!pagefile_drive(L"").has_value());
+}
+
+void test_pagefile_growth() {
+    using os::detail::Pagefile;
+    using os::detail::pagefile_growth_bytes;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_reserve = os::detail::k_pagefile_reserve_bytes;
+
+    SEPPIA_TEST_EQ(pagefile_growth_bytes({}), std::size_t{0});
+
+    const Pagefile fixed[] = {{4 * k_gib, 4 * k_gib, 500 * k_gib, L'C'}};
+    SEPPIA_TEST_EQ(pagefile_growth_bytes(fixed), std::size_t{0});
+
+    const Pagefile max_lowered[] = {{8 * k_gib, 4 * k_gib, 500 * k_gib, L'C'}};
+    SEPPIA_TEST_EQ(pagefile_growth_bytes(max_lowered), std::size_t{0});
+
+    const Pagefile managed[] = {{5 * k_gib, 96 * k_gib, 500 * k_gib, L'C'}};
+    SEPPIA_TEST_EQ(pagefile_growth_bytes(managed), 91 * k_gib);
+
+    const Pagefile disk_low[] = {{5 * k_gib, 96 * k_gib, 10 * k_gib + k_reserve, L'C'}};
+    SEPPIA_TEST_EQ(pagefile_growth_bytes(disk_low), 10 * k_gib);
+
+    const Pagefile disk_at_reserve[] = {{5 * k_gib, 96 * k_gib, k_reserve, L'C'}};
+    SEPPIA_TEST_EQ(pagefile_growth_bytes(disk_at_reserve), std::size_t{0});
+
+    const Pagefile same_drive[] = {{4 * k_gib, 32 * k_gib, 40 * k_gib + k_reserve, L'C'},
+                                   {4 * k_gib, 32 * k_gib, 40 * k_gib + k_reserve, L'C'}};
+    SEPPIA_TEST_EQ(pagefile_growth_bytes(same_drive), 40 * k_gib);
+
+    const Pagefile two_drives[] = {{4 * k_gib, 32 * k_gib, 100 * k_gib, L'C'},
+                                   {2 * k_gib, 8 * k_gib, 3 * k_gib + k_reserve, L'D'},
+                                   {1 * k_gib, 2 * k_gib, 100 * k_gib, L'C'}};
+    SEPPIA_TEST_EQ(pagefile_growth_bytes(two_drives), 32 * k_gib);
+}
+
 void test_page_size_and_ram_budget() {
     const std::size_t pg = os::page_size_bytes();
     SEPPIA_TEST_CHECK(pg >= 4096 && (pg & (pg - 1)) == 0);
@@ -477,6 +525,8 @@ int main() {
         test_host_alloc_and_reserve();
         test_copy_stream();
         test_page_size_and_ram_budget();
+        test_pagefile_drive();
+        test_pagefile_growth();
         test_pin_limit_policy();
         test_pageable_fallback_lifecycle();
         test_mapped_file_direct_and_cached();
