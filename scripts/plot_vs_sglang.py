@@ -20,56 +20,53 @@ from _plot_style import (
     style_axes,
 )
 
+C_6000 = "#0f2c59"
+
 DEFAULT_DATA = {
     "inkling_2_mini": {
-        "seppia_label": "seppia — 1× RTX 4090 (24 GiB, $1.6k, 1.0 TB/s, kv=seal2, dense=int8)",
-        "sglang_label": "SGLang — 1× H200 (141 GB, $30k, 4.8 TB/s, incoai/Inkling-2-Mini-DFlash2 card)",
+        "p6000_label": "seppia — 1× RTX PRO 6000 Blackwell (96 GiB, kv=seal2, dense=int8)",
+        "r4090_label": "seppia — 1× RTX 4090 (24 GiB, $1.6k, kv=seal2, dense=int8)",
+        "sglang_label": "SGLang — 1× H200 (141 GB, $30k, incoai/Inkling-2-Mini-DFlash2 card)",
         "groups": [
             {
                 "name": "Plain (AR)",
                 "items": [
-                    {"task": "MT-Bench", "seppia": 210.7, "sglang": 190.7},
-                    {"task": "Code / HE", "seppia": 206.3, "sglang": 190.2},
-                    {"task": "Math / M500", "seppia": 211.0, "sglang": 190.5},
+                    {"task": "MT-Bench", "p6000": 287.6, "r4090": 208.9, "sglang": 190.7},
+                    {"task": "Code / HE", "p6000": 288.5, "r4090": 207.8, "sglang": 190.2},
+                    {"task": "Math / M500", "p6000": 291.4, "r4090": 209.1, "sglang": 190.5},
                 ],
             },
             {
                 "name": "DSpark",
                 "items": [
-                    {"task": "MT-Bench", "seppia": 252.2, "sglang": 297.6},
-                    {"task": "Code / HE", "seppia": 310.6, "sglang": 374.7},
-                    {"task": "Math / M500", "seppia": 352.9, "sglang": 375.7},
+                    {"task": "MT-Bench", "p6000": 354.3, "r4090": 260.9, "sglang": 297.6},
+                    {"task": "Code / HE", "p6000": 448.1, "r4090": 319.4, "sglang": 374.7},
+                    {"task": "Math / M500", "p6000": 479.2, "r4090": 338.2, "sglang": 375.7},
                 ],
             },
             {
                 "name": "DFlash2",
                 "items": [
-                    {"task": "MT-Bench", "seppia": 247.5, "sglang": 387.3},
-                    {"task": "Code / HE", "seppia": 328.5, "sglang": 475.9},
-                    {"task": "Math / M500", "seppia": 430.5, "sglang": 525.8},
+                    {"task": "MT-Bench", "p6000": 410.2, "r4090": 300.3, "sglang": 387.3},
+                    {"task": "Code / HE", "p6000": 496.6, "r4090": 368.8, "sglang": 475.9},
+                    {"task": "Math / M500", "p6000": 597.9, "r4090": 436.5, "sglang": 525.8},
                 ],
             },
         ],
     },
     "qwen4_35b_a3b": {
-        "rtx4090_label": "seppia — 1× RTX 4090 (24 GiB)",
-        "rtx3090_label": "seppia — 1× RTX 3090 (24 GiB, 300 W)",
+        "p6000_label": "seppia — 1× RTX PRO 6000 Blackwell (96 GiB)",
+        "r4090_label": "seppia — 1× RTX 4090 (24 GiB)",
+        "r3090_label": "seppia — 1× RTX 3090 (24 GiB, 300 W)",
         "categories": [
-            {"label": "Plain\nCode", "rtx4090": 245.1, "rtx3090": 156.6},
-            {"label": "Native MTP\nCode", "rtx4090": 786.8, "rtx3090": 506.6},
-            {"label": "DFlash2\nAll Tasks", "rtx4090": 545.3, "rtx3090": 362.0},
-            {"label": "DFlash2\nCode", "rtx4090": 894.6, "rtx3090": 606.4},
-            {"label": "512K Ctx\nDecode", "rtx4090": 476.7, "rtx3090": 326.2},
+            {"label": "Plain\nCode", "p6000": 320.1, "r4090": 256.7, "r3090": 210.4},
+            {"label": "Native MTP\nCode", "p6000": 951.6, "r4090": 858.9, "r3090": 574.4},
+            {"label": "DFlash2\nAll Tasks", "p6000": 698.0, "r4090": 588.2, "r3090": 419.2},
+            {"label": "DFlash2\nCode", "p6000": 1099.0, "r4090": 929.1, "r3090": 657.1},
+            {"label": "224K Ctx\nDecode", "p6000": 630.8, "r4090": 547.1, "r3090": 361.3},
         ],
-        "sglang_note": (
-            "SGLang (RadixArk/Qwen4-35B-A3B-Dflash2):\n"
-            "• Card reports GB300 (cc=64) accept len 4.93–5.80 only\n"
-            "• Needs ≥32 GB VRAM at 40K ctx (RTX 5090 / PRO 6000 / GB300)\n"
-            "• seppia fits 1M ctx + DFlash2 + Vision on ONE 24 GiB GPU"
-        ),
     },
 }
-
 
 
 def merge_dict(base: dict, override: dict) -> dict:
@@ -87,20 +84,21 @@ def render_chart(data: dict, out_path: Path, dpi: int) -> None:
 
     fig, (ax1, ax2) = plt.subplots(
         1, 2,
-        figsize=(16.2, 6.0),
-        gridspec_kw={"width_ratios": [1.65, 1.0], "wspace": 0.21},
+        figsize=(17.2, 6.2),
+        gridspec_kw={"width_ratios": [1.55, 1.05], "wspace": 0.18},
     )
 
     p1 = data["inkling_2_mini"]
-    x_pos, tick_labels, vals_sep, vals_sgl, group_centers = [], [], [], [], []
-    cur_x, bar_step, group_gap = 0.0, 1.15, 0.75
+    x_pos, tick_labels, vals_6000, vals_4090, vals_sgl, group_centers = [], [], [], [], [], []
+    cur_x, bar_step, group_gap = 0.0, 1.32, 0.72
 
     for g_idx, grp in enumerate(p1["groups"]):
         start_x = cur_x
         for item in grp["items"]:
             x_pos.append(cur_x)
             tick_labels.append(item["task"])
-            vals_sep.append(float(item["seppia"]))
+            vals_6000.append(float(item["p6000"]))
+            vals_4090.append(float(item["r4090"]))
             vals_sgl.append(float(item["sglang"]))
             cur_x += bar_step
         end_x = cur_x - bar_step
@@ -110,46 +108,47 @@ def render_chart(data: dict, out_path: Path, dpi: int) -> None:
         cur_x += group_gap
 
     x_arr = np.array(x_pos)
-    w1, pair_gap = 0.39, 0.04
-    bars_sep = ax1.bar(
-        x_arr - (w1 / 2 + pair_gap / 2), vals_sep, width=w1, color=C_4090,
-        edgecolor="#155a8a", linewidth=0.5, zorder=3, label=p1["seppia_label"],
+    w1 = 0.34
+    bars_6000 = ax1.bar(
+        x_arr - w1, vals_6000, width=w1 * 0.94, color=C_6000,
+        edgecolor="#091b38", linewidth=0.5, zorder=3, label=p1["p6000_label"],
+    )
+    bars_4090 = ax1.bar(
+        x_arr, vals_4090, width=w1 * 0.94, color=C_4090,
+        edgecolor="#155a8a", linewidth=0.5, zorder=3, label=p1["r4090_label"],
     )
     bars_sgl = ax1.bar(
-        x_arr + (w1 / 2 + pair_gap / 2), vals_sgl, width=w1, color=C_SGLANG,
+        x_arr + w1, vals_sgl, width=w1 * 0.94, color=C_SGLANG,
         edgecolor="#666666", linewidth=0.5, zorder=3, label=p1["sglang_label"],
     )
 
-    p1_max = max(max(vals_sep), max(vals_sgl))
-    p1_ylim = max(615.0, float(np.ceil((p1_max * 1.17) / 50.0) * 50.0))
+    p1_max = max(max(vals_6000), max(vals_4090), max(vals_sgl))
+    p1_ylim = float(np.ceil((p1_max * 1.18) / 50.0) * 50.0)
 
-    for rect in bars_sep:
-        h = rect.get_height()
-        ax1.text(rect.get_x() + rect.get_width() / 2 - 0.02, h + p1_ylim * 0.011, f"{h:.1f}",
-                 ha="center", va="bottom", fontsize=7.2, color="#111111")
-    for rect in bars_sgl:
-        h = rect.get_height()
-        ax1.text(rect.get_x() + rect.get_width() / 2 + 0.02, h + p1_ylim * 0.011, f"{h:.1f}",
-                 ha="center", va="bottom", fontsize=7.2, color="#444444")
+    for bars, col in ((bars_6000, "#0f2c59"), (bars_4090, "#111111"), (bars_sgl, "#555555")):
+        for rect in bars:
+            h = rect.get_height()
+            ax1.text(
+                rect.get_x() + rect.get_width() / 2,
+                h + p1_ylim * 0.012,
+                f"{h:.0f}",
+                ha="center", va="bottom", fontsize=7.0, color=col, fontweight="bold" if col == "#0f2c59" else "normal",
+            )
 
     ax1.set_xticks(x_arr)
-    ax1.set_xticklabels(tick_labels, fontsize=8.4, rotation=18, ha="right")
-    ax1.set_xlim(x_arr[0] - 0.7, x_arr[-1] + 0.7)
+    ax1.set_xticklabels(tick_labels, fontsize=8.4, rotation=16, ha="right")
+    ax1.set_xlim(x_arr[0] - 0.75, x_arr[-1] + 0.75)
     ax1.set_ylim(0, p1_ylim)
-    ax1.set_ylabel("Decode throughput (tok/s, cc=1)", fontsize=9.5)
+    ax1.set_ylabel("Decode throughput (tok/s)", fontsize=9.5)
     style_axes(ax1, grid_color="#cccccc", grid_linewidth=0.6, grid_alpha=0.55, grid_zorder=1)
 
     for g_name, gx in group_centers:
-        ax1.text(gx, p1_ylim * 0.951, g_name, ha="center", va="top",
+        ax1.text(gx, p1_ylim * 0.96, g_name, ha="center", va="top",
                  fontsize=9.5, fontweight="bold", color="#222222")
 
-    plain_avg = np.mean([float(it["seppia"]) for it in p1["groups"][0]["items"]])
-    ax1.text(group_centers[0][1], p1_ylim * 0.894, f"seppia Plain avg: {plain_avg:.1f} tok/s",
-             ha="center", va="top", fontsize=7.8, color=C_4090)
-
     ax1.set_title(
-        "Inkling-2-Mini (cc=1 Decode tok/s)\nseppia (1× RTX 4090, 24 GB) vs SGLang (1× H200, 141 GB)",
-        fontsize=10.5, fontweight="bold", pad=10, loc="left",
+        "Inkling-2-Mini — RTX PRO 6000 & RTX 4090 vs H200 SGLang",
+        fontsize=10.8, fontweight="bold", pad=10, loc="left",
     )
     ax1.legend(
         loc="upper left", bbox_to_anchor=(0.0, -0.17), frameon=True,
@@ -158,76 +157,52 @@ def render_chart(data: dict, out_path: Path, dpi: int) -> None:
 
     p2 = data["qwen4_35b_a3b"]
     cats = p2["categories"]
-    x2 = np.arange(len(cats)) * 1.15
-    w2, pair_gap2 = 0.38, 0.06
-    p2_vals = [float(c["rtx4090"]) for c in cats if c.get("rtx4090") is not None] + [
-        float(c["rtx3090"]) for c in cats if c.get("rtx3090") is not None
-    ]
-    p2_ylim = max(480.0, float(np.ceil((max(p2_vals) * 1.40) / 40.0) * 40.0))
+    x2 = np.arange(len(cats)) * 1.32
+    w2 = 0.34
+    p2_vals = [float(c[k]) for c in cats for k in ("p6000", "r4090", "r3090")]
+    p2_ylim = float(np.ceil((max(p2_vals) * 1.18) / 100.0) * 100.0)
 
-    for i, cat in enumerate(cats):
-        x_left = x2[i] - (w2 / 2 + pair_gap2 / 2)
-        x_right = x2[i] + (w2 / 2 + pair_gap2 / 2)
+    b6 = ax2.bar(x2 - w2, [c["p6000"] for c in cats], width=w2 * 0.94, color=C_6000, edgecolor="#091b38", linewidth=0.5, zorder=3)
+    b4 = ax2.bar(x2, [c["r4090"] for c in cats], width=w2 * 0.94, color=C_4090, edgecolor="#155a8a", linewidth=0.5, zorder=3)
+    b3 = ax2.bar(x2 + w2, [c["r3090"] for c in cats], width=w2 * 0.94, color=C_3090, edgecolor="#6f8fb0", linewidth=0.5, zorder=3)
 
-        if cat.get("rtx4090") is not None:
-            v4 = float(cat["rtx4090"])
-            r4 = ax2.bar(x_left, v4, width=w2, color=C_4090, edgecolor="#155a8a", linewidth=0.5, zorder=3)[0]
-            ax2.text(r4.get_x() + r4.get_width() / 2, v4 + p2_ylim * 0.012, f"{v4:.1f}",
-                     ha="center", va="bottom", fontsize=7.8, color="#111111")
-            if cat.get("rtx4090_note"):
-                ax2.text(r4.get_x() + r4.get_width() / 2, v4 * 0.52, cat["rtx4090_note"],
-                         ha="center", va="center", fontsize=7.2, color="#ffffff", fontweight="bold")
-        else:
-            ax2.text(x_left, p2_ylim * 0.016, "n/m", ha="center", va="bottom", fontsize=7.5, color="#777777")
-
-        if cat.get("rtx3090") is not None:
-            v3 = float(cat["rtx3090"])
-            r3 = ax2.bar(x_right, v3, width=w2, color=C_3090, edgecolor="#6f8fb0", linewidth=0.5, zorder=3)[0]
-            ax2.text(r3.get_x() + r3.get_width() / 2, v3 + p2_ylim * 0.012, f"{v3:.1f}",
-                     ha="center", va="bottom", fontsize=7.8, color="#333333")
-            if cat.get("rtx3090_note"):
-                ax2.text(r3.get_x() + r3.get_width() / 2, v3 * 0.52, cat["rtx3090_note"],
-                         ha="center", va="center", fontsize=7.2, color="#1a2f45", fontweight="bold")
-        else:
-            ax2.text(x_right, p2_ylim * 0.016, "n/m", ha="center", va="bottom", fontsize=7.5, color="#777777")
+    for bars, col in ((b6, "#0f2c59"), (b4, "#111111"), (b3, "#333333")):
+        for rect in bars:
+            h = rect.get_height()
+            ax2.text(
+                rect.get_x() + rect.get_width() / 2,
+                h + p2_ylim * 0.012,
+                f"{h:.0f}",
+                ha="center", va="bottom", fontsize=7.3, color=col, fontweight="bold" if col == "#0f2c59" else "normal",
+            )
 
     ax2.set_xticks(x2)
     ax2.set_xticklabels([c["label"] for c in cats], fontsize=8.5)
-    ax2.set_xlim(x2[0] - 0.65, x2[-1] + 0.65)
+    ax2.set_xlim(x2[0] - 0.72, x2[-1] + 0.72)
     ax2.set_ylim(0, p2_ylim)
-    ax2.set_ylabel("Decode throughput (tok/s, cc=1)", fontsize=9.5)
+    ax2.set_ylabel("Decode throughput (tok/s)", fontsize=9.5)
     style_axes(ax2, grid_color="#cccccc", grid_linewidth=0.6, grid_alpha=0.55, grid_zorder=1)
 
-    ax2.text(
-        0.02, 0.97, p2["sglang_note"], transform=ax2.transAxes,
-        ha="left", va="top", fontsize=7.4, color="#333333",
-        bbox=dict(boxstyle="square,pad=0.45", facecolor="#f8f8f8", edgecolor="#cccccc", linewidth=0.8),
-    )
     ax2.set_title(
-        "Qwen4-35B-A3B (cc=1 Decode & 1M Native Context)\nseppia on Single 24 GB GPUs (RTX 4090 / RTX 3090)",
-        fontsize=10.5, fontweight="bold", pad=10, loc="left",
+        "Qwen4-35B-A3B — RTX PRO 6000, RTX 4090 & RTX 3090",
+        fontsize=10.8, fontweight="bold", pad=10, loc="left",
     )
     ax2.legend(
         handles=[
-            Patch(facecolor=C_4090, edgecolor="#155a8a", linewidth=0.5, label=p2["rtx4090_label"]),
-            Patch(facecolor=C_3090, edgecolor="#6f8fb0", linewidth=0.5, label=p2["rtx3090_label"]),
+            Patch(facecolor=C_6000, edgecolor="#091b38", linewidth=0.5, label=p2["p6000_label"]),
+            Patch(facecolor=C_4090, edgecolor="#155a8a", linewidth=0.5, label=p2["r4090_label"]),
+            Patch(facecolor=C_3090, edgecolor="#6f8fb0", linewidth=0.5, label=p2["r3090_label"]),
         ],
         loc="upper left", bbox_to_anchor=(0.0, -0.17),
         frameon=True, facecolor="#ffffff", edgecolor="#d0d0d0", fontsize=8.0, ncol=1,
     )
 
-    fig.text(
-        0.01, 0.012,
-        "Note: HE = HumanEval (SGLang) / Code (seppia); M500 = MATH-500 (SGLang) / Math (seppia); Zero unmeasured bars.",
-        fontsize=7.6, color="#555555",
-    )
-    plt.subplots_adjust(left=0.052, right=0.985, top=0.86, bottom=0.255, wspace=0.21)
-
+    plt.subplots_adjust(left=0.048, right=0.985, top=0.89, bottom=0.255, wspace=0.18)
     save_figure(fig, out_path, dpi)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Plot seppia vs SGLang comparison chart.")
+    parser = argparse.ArgumentParser(description="Plot seppia 3-GPU vs SGLang comparison chart.")
     parser.add_argument("--json", type=Path, default=None, help="Optional JSON override matching DEFAULT_DATA.")
     parser.add_argument("--out", type=Path, default=Path("docs/assets/fig_seppia_vs_sglang.png"))
     parser.add_argument("--dpi", type=int, default=220)

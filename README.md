@@ -40,11 +40,11 @@ Prebuilt Linux and Windows releases target RTX 3090 `sm_86`, RTX 4090 `sm_89`, a
 > **[Book a 15-min licensing call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [Enterprise Licensing](ENTERPRISE.md) · [BUSL-1.1](LICENSE)
 
 <p align="center">
-  <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS with 1M context, DFlash2, and live telemetry HUD at 803.5 tok/s in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-803tps.gif" width="100%">
+  <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS with 1M context, DFlash2, and live telemetry HUD at 802.9 tok/s in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-803tps.gif" width="100%">
 </p>
 
 <p align="center">
-  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + 1M native context (`--kv-grow`) + CUDA W4A8 Vision loaded in 19.9 GiB VRAM (8,830 tokens in 11.04 s, 803.5 tok/s live interactive chat, TTFT 50 ms; up to 906.6 tok/s HumanEval and 786.8 tok/s Native MTP on RTX 4090, 684.9 tok/s HumanEval and 506.6 tok/s Native MTP on RTX 3090, and 476.7 tok/s at 512K depth). <a href="docs/assets/seppia-demo-qwen4-1m-804tps.mp4">Full MP4</a>.</sub>
+  <sub>1x real-time capture on one 24 GiB RTX 4090: Qwen4-35B-A3B UD-IQ4_XS + DFlash2 + 1M context + W4A8 Vision in 20.5 GiB VRAM — 8,115 tokens in 10.16 s at 802.9 tok/s live chat, 55 ms TTFT. <a href="docs/assets/seppia-demo-qwen4-1m-804tps.mp4">Full MP4</a>.</sub>
 </p>
 
 ---
@@ -88,21 +88,21 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-IQ4_XS*" --local-dir ./Qwe
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B/DFlash2
 ```
 
-### 3. Serve 1M (`1,048,576`) context on one 24 GiB GPU
+### 3. Serve 1M context on one 24 GiB GPU
 
-All three commands use 2-bit [SealKV](https://arxiv.org/abs/2612.02036) (`--quant kv=seal2`) with elastic VMM `--kv-grow` (on by default) so the full 1M context fits in 24 GiB VRAM.
+All three commands use 2-bit [SealKV](https://arxiv.org/abs/2612.02036) (`--quant kv=seal2`) with elastic VMM `--kv-grow` on by default.
 
 ```bash
-# 1M context + DFlash2 speculative decoding (up to 906 tok/s code, 804 tok/s live chat)
+# 1M context + DFlash2 speculative decoding
 seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
   --quant kv=seal2 --embed-host --ctx 1048576 --port 8003
 
-# 1M context + Native MTP (zero extra download, adaptive tau=0.65 / max=6 default, up to 787 tok/s code)
+# 1M context + Native MTP (zero extra download)
 seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --drafter mtp --quant kv=seal2 --embed-host --ctx 1048576 --port 8003
 
-# 1M context, plain decode (no drafter)
+# 1M context, plain decode
 seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --drafter none --quant kv=seal2 --embed-host --ctx 1048576 --port 8003
 ```
@@ -150,85 +150,84 @@ Uncompressed KV caches overflow a 24 GiB card well before 1M tokens. `seppia` im
 
 ## Benchmarks
 
-All prompts come from [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) `v3.3`. Direct engine numbers below run in-process via `seppia bench` ([`src/cli/bench.cpp`](src/cli/bench.cpp), [`src/cli/bench_suite.cpp`](src/cli/bench_suite.cpp)), while the multi-engine comparison section measures every server over OpenAI HTTP SSE via [`benchmark/bench.py`](benchmark/bench.py). Reproduce direct runs with `./build/sm89/seppia bench MODEL --suite short` or `--suite code`.
+All benchmarks use [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench) `v3.3` at `temperature=0.0` with vision off and CUDA Graphs on. Qwen4-35B-A3B tables run over HTTP SSE via [`benchmark/bench.py`](benchmark/bench.py) and live in [`benchmark/metrics.json`](benchmark/metrics.json). Inkling-2-Mini runs in-process via `seppia bench`. All numbers are **tok/s** (higher is better).
 
 <p align="center">
-  <img src="docs/assets/fig_seppia_vs_sglang.png" alt="seppia on 1x RTX 4090 vs SGLang on 1x H200 and Qwen4 1M Native Context" width="100%">
+  <img src="docs/assets/fig_seppia_vs_sglang.png" alt="seppia on RTX PRO 6000 Blackwell, RTX 4090, and RTX 3090 vs H200 SGLang" width="100%">
 </p>
 
-All Qwen4-35B-A3B tables below come from the same canonical [`benchmark/metrics.json`](benchmark/metrics.json) runs on idle local RTX 4090 (`sm_89`) and RTX 3090 (`sm_86`, 300 W) GPUs (`temperature=0.0`, `vision=off`, CUDA Graphs on, `0.00 GiB` PLE n-gram VRAM). Higher **tok/s** is better.
+### Qwen4-35B-A3B (`UD-IQ4_XS`)
 
-### Qwen4-35B-A3B (`UD-IQ4_XS`, `0.00 GiB` N-Gram VRAM)
+#### Decode Throughput (`tok/s`)
 
-#### Per-Task Decode Breakdown (`benchmark/bench.py`, `llm-serving-bench v3.3`)
+| GPU | Mode | KV | All Short+Code | MT-Bench | Translation | Math | Code | Agent | 224K | 512K |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 | Plain | `seal2` | 315.7 | 311.2 | 315.7 | 320.1 | 320.1 | 299.3 | 261.9 | — |
+| RTX PRO 6000 | Native MTP | `seal2` | 555.4 | 454.7 | 530.6 | 674.0 | 951.6 | 501.1 | 488.0 | 514.1 |
+| RTX PRO 6000 | `DFlash2` | `seal2` | **698.0** | **559.9** | **740.5** | **1,058.1** | **1,099.0** | **559.7** | **630.8** | **597.7** |
+| RTX 4090 | Plain | `int8` | 254.1 | 253.0 | 254.8 | 256.5 | 256.7 | 245.4 | 205.9 | — |
+| RTX 4090 | Plain | `seal2` | 251.5 | 250.7 | 253.1 | 254.3 | 254.5 | 242.6 | 223.2 | 210.3 |
+| RTX 4090 | Native MTP | `int8` | 488.9 | 399.1 | 469.4 | 580.5 | 855.5 | 450.7 | 388.8 | — |
+| RTX 4090 | Native MTP | `seal2` | 483.2 | 404.7 | 444.2 | 563.8 | 858.9 | 443.9 | 427.5 | 422.3 |
+| RTX 4090 | `DFlash2` | `int8` | **588.2** | **472.0** | 620.1 | **859.0** | 927.0 | **523.8** | **547.1** | — |
+| RTX 4090 | `DFlash2` | `seal2` | 583.2 | 457.0 | **632.7** | 833.1 | **929.1** | 481.8 | 448.0 | **544.9** |
+| RTX 3090 | Plain | `int8` | 209.2 | 210.4 | 211.3 | 210.8 | 210.4 | 198.4 | 168.1 | — |
+| RTX 3090 | Plain | `seal2` | 205.5 | 207.6 | 208.2 | 207.3 | 206.8 | 194.5 | 176.7 | — |
+| RTX 3090 | Native MTP | `int8` | 338.1 | 292.8 | 311.8 | 387.3 | 574.4 | 308.3 | 247.3 | — |
+| RTX 3090 | Native MTP | `seal2` | 335.1 | 291.5 | 308.6 | 392.5 | 536.7 | 329.6 | 288.7 | — |
+| RTX 3090 | `DFlash2` | `int8` | **419.2** | **332.1** | 442.1 | **614.4** | **657.1** | 333.9 | 309.6 | — |
+| RTX 3090 | `DFlash2` | `seal2` | 411.1 | 319.7 | **448.0** | 608.1 | 632.3 | **365.1** | **361.3** | — |
 
-| GPU | Mode | KV / Ctx | All Short+Code | `mt_bench` | `translation` | `math` | `code` (HE) | Agent (24t) |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| RTX 4090 | Plain (`--drafter none`) | `int8` / `262K` | 244.4 | 244.4 | 246.1 | 244.3 | 245.1 | 232.2 |
-| RTX 4090 | Native MTP (`--drafter mtp`, zero download) | `int8` / `262K` | 474.1 | 385.9 | 491.8 | 533.2 | 786.8 | **444.6** |
-| RTX 4090 | Native MTP (`--drafter mtp`, zero download) | `seal2` / `512K` | 466.3 | 383.5 | 479.9 | 539.8 | 771.5 | 408.9 |
-| RTX 4090 | `DFlash2` (`--drafter dflash2`) | `seal2` / `512K` | **545.3** | **426.7** | **604.1** | **823.3** | 878.9 | 411.7 |
-| RTX 4090 | `DFlash2` (`--drafter dflash2`) | `int8` / `262K` | 542.0 | 423.3 | 547.7 | 783.6 | **894.6** | 413.3 |
-| RTX 3090 | Plain (`--drafter none`) | `int8` / `262K` | 156.8 | 158.2 | 157.8 | 156.4 | 156.6 | 151.7 |
-| RTX 3090 | Native MTP (`--drafter mtp`, zero download) | `int8` / `262K` | 301.6 | 252.9 | 314.6 | 366.4 | 506.6 | 265.9 |
-| RTX 3090 | Native MTP (`--drafter mtp`, zero download) | `seal2` / `512K` | 304.3 | 252.3 | 314.7 | 357.6 | 510.8 | 269.7 |
-| RTX 3090 | `DFlash2` (`--drafter dflash2`) | `seal2` / `512K` | **362.0** | 280.8 | 389.3 | **541.7** | **606.4** | 273.4 |
-| RTX 3090 | `DFlash2` (`--drafter dflash2`) | `int8` / `262K` | 359.2 | **285.7** | **393.4** | 529.7 | 571.1 | **292.3** |
+<p align="center">
+  <img src="docs/assets/fig_qwen4_6000pro.png" alt="Qwen4-35B-A3B RTX PRO 6000 Blackwell decode and cold prefill benchmark" width="100%">
+</p>
 
-Warm boot takes `3.7 s` on RTX 4090 (`4.1 s` on RTX 3090). At `--ctx 524288` with `kv=seal2`, RTX 4090 decodes up to `476.7 tok/s` at 512K depth (`326.2 tok/s` on RTX 3090, both `B ok`). At `--ctx 1048576` with `kv=seal2`, RTX 4090 fits `DFlash2` + CUDA W4A8 Vision in `19.8 GiB` VRAM (`--kv-grow`) and passes `2/2` needle recall at 1,009,499 tokens (25% depth) and 1,009,494 tokens (75% depth).
+#### Cold Prefill (`tok/s`, Empty KV Cache)
 
-#### Cold Prefill Across Context Lengths (`0%` prefix cache, LongBench-v2)
-
-Every run starts from an empty KV cache (`reuse=none`). `int8` delivers peak short- and mid-window prefill, while `seal2` extends the same 24 GiB GPU to 512K–1M tokens with vectorized Viterbi packing, Tensor-Core sparse attention, and fused QSA top-K selection.
-
-| GPU | KV Cache | 4K (`2,055 tok`) | 8K (`6,168 tok`) | 16K (`13,520 tok`) | 32K (`29,380 tok`) | 224K (`242,523 tok`) | 512K (`516K–521K tok`) |
+| GPU | KV | 4K | 8K | 16K | 32K | 224K | 512K |
 |---|---|---:|---:|---:|---:|---:|---:|
-| RTX 4090 | `int8` (`ctx=262K`) | **18,463 tok/s** | **17,640 tok/s** | **17,837 tok/s** | **17,436 tok/s** | **16,587 tok/s** (`436.7` DFlash2 dec) | — |
-| RTX 4090 | `seal2` (`ctx=512K`) | 17,923 tok/s | 17,229 tok/s | 17,430 tok/s | 16,811 tok/s | 15,303 tok/s (`414.1` DFlash2 dec) | **12,733 tok/s** (`394.6–476.7` dec, `B ok`) |
-| RTX 3090 | `int8` (`ctx=262K`) | **7,976 tok/s** | **7,308 tok/s** | **7,254 tok/s** | **7,139 tok/s** | **6,660 tok/s** (`287.1` DFlash2 dec) | — |
-| RTX 3090 | `seal2` (`ctx=512K`) | 7,668 tok/s | 7,172 tok/s | 7,146 tok/s | 6,894 tok/s | 6,144 tok/s (`332.9` DFlash2 dec, `B ok`) | **5,304 tok/s** (`270.7–326.2` dec, `B ok`) |
+| RTX PRO 6000 | `seal2` | **20,147** | **20,768** | **21,529** | **20,719** | **18,690** | **15,953** |
+| RTX 4090 | `int8` | **17,269** | **16,876** | **17,223** | **16,963** | **16,004** | — |
+| RTX 4090 | `seal2` | 16,118 | 16,210 | 16,599 | 16,125 | 14,770 | **13,016** |
+| RTX 3090 | `int8` | **7,799** | **7,300** | **7,195** | **7,157** | **6,686** | — |
+| RTX 3090 | `seal2` | 7,313 | 7,122 | 7,099 | 6,878 | 6,125 | — |
 
-#### Single-GPU Engine Comparison (`Qwen4-35B-A3B UD-IQ4_XS`, Same `benchmark/bench.py`, `vision=off`)
+#### Single-GPU Engine Comparison
 
-All engines below were measured locally with [`benchmark/bench.py`](benchmark/bench.py) (`Francesco/llm-serving-bench` `v3.3`, `temperature=0.0`, identical untimed warmup, `0%` prefix-cache reuse on cold prefill, **vision tower OFF** on every engine) on the exact same `UD-IQ4_XS` GGUF shards. Full raw numbers, hardware logs, and exact versions live in [`benchmark/metrics.json`](benchmark/metrics.json); regenerate all figures with `python3 scripts/plot_qwen4_competitors.py`.
+Measured locally with [`benchmark/bench.py`](benchmark/bench.py) on identical `UD-IQ4_XS` shards (`vision=off`, `temperature=0.0`, matched 8-bit KV at 262K). Regenerate all figures with `python3 scripts/plot_qwen4_competitors.py`.
 
-- **Exact versions tested:** `seppia` (`main@5ff8570`, reading Qwen4's official `1207` MTP directly from the GGUF), [Strata](https://github.com/Niko1221/Strata) `0.1.76` (RTX 3090) / `0.1.75.1` (RTX 4090; both re-run on the same `UD-IQ4_XS` folder — Strata downloads its own pre-`1207` `mtp-rt`), [llama.cpp](https://github.com/ggml-org/llama.cpp) `1.1.1-dev` (`build 12977`, `commit 1579b0254`, `server-cuda`), [vLLM](https://github.com/vllm-project/vllm) `0.34.0`, and [SGLang](https://github.com/sgl-project/sglang) `1.0.0`.
-- **KV cache parity:** `llama.cpp` (`q8_0`, `-fit on`), `Strata` (`int8`), and `seppia` (`kv=int8`) are matched at **8-bit KV, `262K` context**; `seppia` is also shown with `kv=seal2` (`512K`, scaling to `1,048,576` tokens on 24 GiB).
-- **`vLLM 0.34.0` & `SGLang 1.0.0` on 24 GiB `Qwen4-35B-A3B`:** `N/A` — `vLLM` rejects the 2-shard Qwen4 GGUF (`ValueError`) and both require ≥32 GB VRAM for Safetensors (no 0-GiB host-RAM PLE n-gram offload).
+- **Versions:** `seppia` `main@b4a6fc9`, [Strata](https://github.com/Niko1221/Strata) `0.1.76` / `0.1.75.1`, [llama.cpp](https://github.com/ggml-org/llama.cpp) `b12977`, [vLLM](https://github.com/vllm-project/vllm) `0.34.0`, [SGLang](https://github.com/sgl-project/sglang) `1.0.0`.
+- **24 GiB OOM:** `vLLM` and `SGLang` cannot run `Qwen4-35B-A3B` on a 24 GiB GPU.
 
 <p align="center">
-  <img src="docs/assets/fig_qwen4_3090_competitors.png" alt="Qwen4-35B-A3B RTX 3090 apples-to-apples decode and cold prefill comparison across seppia, Strata 0.1.76, and llama.cpp b12977" width="100%">
+  <img src="docs/assets/fig_qwen4_3090_competitors.png" alt="Qwen4-35B-A3B RTX 3090 engine comparison" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/fig_qwen4_3090_drafters.png" alt="Qwen4-35B-A3B RTX 3090 drafter-tier comparison: Plain, Native MTP, and DFlash2" width="100%">
+  <img src="docs/assets/fig_qwen4_3090_drafters.png" alt="Qwen4-35B-A3B RTX 3090 drafter comparison" width="100%">
 </p>
 
-| Engine (RTX 3090 24 GiB, `vision=off`) | Mode | KV / Max Ctx | All Short+Code | `code` (HE) | `math` | `4K` Prefill | `224K` Prefill / Dec |
-|---|---|---|---:|---:|---:|---:|---:|
-| **`llama.cpp`** | Plain (`-fit on`) | `q8_0` / `262K` | 101.8 | 88.2 | 114.7 | 2,525 | 2,716 / 36.4 |
-| **`seppia`** | Plain | `int8` / `262K` | **156.8** | **156.6** | **156.4** | **7,976** | **6,660 / 141.7** |
-| **`Strata 0.1.76`** | Native MTP | `int8` / `262K` | 231.0 | 302.8 | 239.4 | 3,370 | 4,274 / 182.3 |
-| **`seppia`** | Native MTP | `int8` / `262K` | **301.6** | **506.6** | **366.4** | **7,735** | **6,684 / 149.8** |
-| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **362.0** | **606.4** | **541.7** | 7,583 | 6,097 / **332.9** |
-| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **359.2** | **571.1** | **529.7** | **7,834** | **6,602 / 287.1** |
-| **`vLLM` / `SGLang`** | — | OOM on 24 GiB | N/A | N/A | N/A | N/A | N/A |
-
-*`Strata --mtp off` retained suffix/n-gram speculation (`199.0` all / `268.4` code, above RTX 3090's ~160 tok/s single-token HBM floor), so true no-drafter Plain is marked `N/A` for Strata.*
+| Engine (RTX 3090) | Mode | KV / Ctx | All Short+Code | Code | Math | 4K Prefill | 224K Prefill | 224K Decode |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `llama.cpp` | Plain | `q8_0` / 262K | 101.8 | 88.2 | 114.7 | 2,525 | 2,716 | 36.4 |
+| `seppia` | Plain | `int8` / 262K | **209.2** | **210.4** | **210.8** | **7,799** | **6,686** | **168.1** |
+| `Strata 0.1.76` | Native MTP | `int8` / 262K | 231.0 | 302.8 | 239.4 | 3,370 | 4,274 | 182.3 |
+| `seppia` | Native MTP | `int8` / 262K | **338.1** | **574.4** | **387.3** | **7,432** | **6,584** | **247.3** |
+| `seppia` | `DFlash2` | `seal2` / 1M | **411.1** | **632.3** | **608.1** | 7,313 | 6,100 | **361.3** |
+| `seppia` | `DFlash2` | `int8` / 262K | **419.2** | **657.1** | **614.4** | **7,654** | **6,624** | 309.6 |
+| `vLLM` / `SGLang` | — | OOM | N/A | N/A | N/A | N/A | N/A | N/A |
 
 <p align="center">
-  <img src="docs/assets/fig_qwen4_4090_competitors.png" alt="Qwen4-35B-A3B RTX 4090 apples-to-apples decode and cold prefill comparison across seppia and Strata 0.1.75.1 via benchmark/bench.py" width="100%">
+  <img src="docs/assets/fig_qwen4_4090_competitors.png" alt="Qwen4-35B-A3B RTX 4090 engine comparison" width="100%">
 </p>
 
-| Engine (RTX 4090 24 GiB, `UD-IQ4_XS`, `vision=off`) | Mode | KV / Max Ctx | All Short+Code | `code` (HE) | `math` | `4K` Prefill | `224K` Prefill / Dec |
-|---|---|---|---:|---:|---:|---:|---:|
-| **`seppia`** | Plain | `int8` / `262K` | **244.4** | **245.1** | **244.3** | **18,463** | **16,587 / 214.0** |
-| **`Strata 0.1.75.1`** | Native MTP (`--spec 3`) | `int8` / `262K` | 313.6 | 429.1 | 331.0 | 4,858 | 8,448 / 233.4 |
-| **`seppia`** | Native MTP | `int8` / `262K` | **474.1** | **786.8** | **533.2** | **17,925** | **16,573 / 229.6** |
-| **`seppia`** | **`DFlash2`** | **`seal2` / `1M`** | **545.3** | **878.9** | **823.3** | 17,716 | 15,118 / 414.1 |
-| **`seppia`** | **`DFlash2`** | **`int8` / `262K`** | **542.0** | **894.6** | **783.6** | **18,080** | **16,423 / 436.7** |
-
-*At `T=1.0, p=0.95, k=20` on RTX 4090 `UD-IQ4_XS` (`262K int8`), `seppia` reaches **510.5 tok/s** (`906.6 tok/s` code, `785.4 tok/s` math) with `DFlash2` and **373.9 tok/s** (`591.3 tok/s` code) with Native MTP vs **296.0 tok/s** for `Strata 0.1.75.1`. On `224K` follow-up turns, `seppia` hits `0.024 s` median TTFT vs `1.791 s` for Strata (`74.6×` faster).*
+| Engine (RTX 4090) | Mode | KV / Ctx | All Short+Code | Code | Math | 4K Prefill | 224K Prefill | 224K Decode |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `seppia` | Plain | `int8` / 262K | **254.1** | **256.7** | **256.5** | **17,269** | **16,004** | 205.9 |
+| `Strata 0.1.75.1` | Native MTP | `int8` / 262K | 313.6 | 429.1 | 331.0 | 4,858 | 8,448 | 233.4 |
+| `seppia` | Native MTP | `int8` / 262K | **488.9** | **855.5** | **580.5** | **16,707** | **15,687** | **388.8** |
+| `seppia` | `DFlash2` | `seal2` / 1M | **583.2** | **929.1** | **833.1** | 15,869 | 14,601 | 448.0 |
+| `seppia` | `DFlash2` | `int8` / 262K | **588.2** | **927.0** | **859.0** | **16,914** | **15,828** | **547.1** |
 
 #### 12 GiB & 16 GiB Low-VRAM Support (`--vram-budget`)
 
@@ -236,17 +235,15 @@ All engines below were measured locally with [`benchmark/bench.py`](benchmark/be
   <img src="docs/assets/fig_vram_lru_scaling.png" alt="seppia GPU Per-Expert LRU Cache scaling across 12 GiB, 16 GiB, and 24 GiB VRAM" width="100%">
 </p>
 
-`seppia` runs `Qwen4-35B-A3B UD-IQ4_XS` with **128K context** on 12 GiB and 16 GiB GPUs via an **on-device per-expert GPU LRU slot cache** (`src/kernels/moe/cache.cu`). All 256 experts per layer live in 2 MiB hugepage-backed pinned RAM (`5.4 s` load), while hot experts stay resident in a per-layer VRAM slot pool. LRU admission, eviction, slot remapping, and miss fills run 100% on the GPU inside the captured CUDA graph with zero CPU syncs, zero overhead on 24 GiB cards, and bit-exact logits (`18/18` top-1, `KL = 0.000e+00`, `cos = 1.000000`). Verified on RTX 3090 under real hardware VRAM caps via [`tools/vram_balloon.cu`](tools/vram_balloon.cu) (`ctx=131,072`, `kv=seal2`, `code`):
+`seppia` runs `Qwen4-35B-A3B UD-IQ4_XS` with 128K context on 12 GiB and 16 GiB GPUs using an on-device per-expert GPU LRU slot cache ([`src/kernels/moe/cache.cu`](src/kernels/moe/cache.cu)) inside the captured CUDA graph, with zero overhead on 24 GiB cards and bit-exact logits. Measured on RTX 3090 under real VRAM caps via [`tools/vram_balloon.cu`](tools/vram_balloon.cu) at `ctx=131K`, `kv=seal2`:
 
-| Simulated VRAM (`vram_balloon`, RTX 3090) | Cached Slots / Layer | Cache Hit Rate | Peak VRAM | Plain Decode | Native MTP | `DFlash2` Decode |
+| VRAM Budget | Cached Slots | Hit Rate | Peak VRAM | Plain | Native MTP | `DFlash2` |
 |---|---:|---:|---:|---:|---:|---:|
-| **16 GiB** (`--leave-mib 16384`) | 183–192 / 256 | 95.3%–97.6% | 15.2 GiB | 149.0 tok/s | — | **470.9 tok/s** |
-| **12 GiB** (`--leave-mib 12288`) | 120–129 / 256 | 83.4%–90.5% | 11.2 GiB | 125.3 tok/s | **162.1 tok/s** | **280.9 tok/s** |
-
-At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok/s** cold prefill and **224.2 tok/s** `DFlash2` decode in `11.3 GiB` VRAM. Because `seal2` uses only ~1.95 GiB for 1M tokens on Qwen4-35B-A3B, `--ctx` scales above 128K up to 512K–1M on 12–16 GiB GPUs (trading ~15 cached MoE slots/layer per extra GiB of KV).
+| **16 GiB** | 183–192 / 256 | 95.3%–97.6% | 15.2 GiB | 149.0 | — | **470.9** |
+| **12 GiB** | 120–129 / 256 | 83.4%–90.5% | 11.2 GiB | 125.3 | **162.1** | **280.9** |
 
 ```bash
-# Auto-fits 12 GiB or 16 GiB GPUs with 128K context (or pass an explicit cap like --vram-budget 12gb)
+# Auto-fits 12 GiB or 16 GiB GPUs with 128K context
 ./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
   --quant kv=seal2 --embed-host --vram-budget auto --ctx 131072 --port 8003
@@ -254,29 +251,23 @@ At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok
 
 #### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU (`--kv-grow`)
 
-For coding and long-horizon reasoning where extra quant precision matters, [`Qwen4-35B-A3B UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) takes 33.8 GiB across two shards (`Q4_K`, `Q5_K`, and `Q6_K` experts plus `Q8_0` attention and shared weights) and auto-fits on a single 24 GiB GPU with no `--vram-budget` flag.
+[`Qwen4-35B-A3B UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) takes 33.8 GiB across two shards and auto-fits on one 24 GiB GPU with elastic CUDA VMM KV growth (`--kv-grow on`, default). Even with 262K lossless `bf16` KV context, only 16K tokens are backed physically at boot while 241–248 of 256 experts stay resident in VRAM.
 
-`seppia` ships **elastic CUDA VMM KV growth (`--kv-grow on`, default)** plus native `Q5_K`/`Q6_K` DP4A and Tensor-Core MoE kernels. Even when serving `262K` lossless `bf16` KV context, only `16K` tokens are backed physically at boot and the remaining VRAM stays dedicated to the GPU expert cache (`241–248 / 256` experts resident per layer, `99.8%–99.9%` hit rate). As prompts grow, KV expands in `8K`-token slabs without moving virtual pointers or recapturing CUDA graphs, trimming and regrowing `moe-cache` slots automatically on reset.
+Measured on RTX 4090 at `ctx=262K`, lossless `kv=bf16`, `vision=off` (21-prompt `bench_eval`, **tok/s**):
 
-Apples-to-apples on RTX 4090 (`ctx=262,144`, lossless `kv=bf16`, `--embed-host`, `vision=off`, 21-prompt `bench_eval`, warm page cache):
-
-| Engine / Mode (`UD-Q4_K_XL`, `256K bf16`) | Sampling | VRAM Experts / Layer | All (21 prompts) | `mt_bench` | `code` | `math` | `4K` Prefill / Dec |
+| Engine / Mode | Sampling | Resident Experts | Hit Rate | All | MT-Bench | Code | Math |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=1.0`, `p=0.95`, `k=20` | ~230 / 256 (95.7% hit) | 272.3 | 246.0 | 336.0 | 294.3 | — |
-| **`seppia`** Native MTP (`--drafter mtp`) | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.8% hit) | **325.9** | **289.9** | **495.2** | **337.9** | — |
-| **`seppia`** **`DFlash2`** | `T=1.0`, `p=0.95`, `k=20` | 241 / 256 (99.7% hit) | **453.3** | **406.5** | **715.2** | **644.4** | — |
-| **`Strata 0.1.75.1`** MTP (`--spec 3`) | `T=0.0` (greedy) | ~230 / 256 | 282.3 | 266.4 | 334.6 | 304.3 | 2,395 / 259.4 |
-| **`seppia`** Plain (`--drafter none`) | `T=0.0` (greedy) | 248 / 256 (99.9% hit) | **216.3** | 215.2 | 215.4 | 217.5 | — |
-| **`seppia`** Native MTP (`--drafter mtp`) | `T=0.0` (greedy) | 241 / 256 (99.8% hit) | **348.3** | **311.9** | **511.1** | **340.4** | — |
-| **`seppia`** **`DFlash2`** | `T=0.0` (greedy) | 241 / 256 (99.7% hit) | **462.4** | **393.5** | **727.4** | **757.7** | **14,127 / 382.4** |
-
-*`T=1.0` uses exact lossless sparse Leviathan/Chen rejection sampling inside `DFlash2` CUDA graphs (`510.5 tok/s` all and `906.6 tok/s` code on `UD-IQ4_XS`). Background `MADV_WILLNEED` / `PrefetchVirtualMemory` PLE prefaulting keeps cold first-pass throughput at `449.2 tok/s` (`97.1%` of warm). Pass `--no-kv-grow` to preallocate the full KV window upfront.*
+| `Strata 0.1.75.1` MTP | `T=1.0` | ~230 / 256 | 95.7% | 272.3 | 246.0 | 336.0 | 294.3 |
+| `seppia` Native MTP | `T=1.0` | 241 / 256 | 99.8% | **325.9** | **289.9** | **495.2** | **337.9** |
+| `seppia` `DFlash2` | `T=1.0` | 241 / 256 | 99.7% | **453.3** | **406.5** | **715.2** | **644.4** |
+| `Strata 0.1.75.1` MTP | `T=0.0` | ~230 / 256 | — | 282.3 | 266.4 | 334.6 | 304.3 |
+| `seppia` Plain | `T=0.0` | 248 / 256 | 99.9% | **216.3** | 215.2 | 215.4 | 217.5 |
+| `seppia` Native MTP | `T=0.0` | 241 / 256 | 99.8% | **348.3** | **311.9** | **511.1** | **340.4** |
+| `seppia` `DFlash2` | `T=0.0` | 241 / 256 | 99.7% | **462.4** | **393.5** | **727.4** | **757.7** |
 
 ```bash
-# Download UD-Q4_K_XL (34 GiB, 2 shards)
 hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-Q4_K_XL*" --local-dir ./Qwen4-35B-A3B/UD-Q4_K_XL
 
-# Serve 262K lossless bf16 KV + DFlash2 on one 24 GiB GPU (--kv-grow is on by default, 241/256 cached experts)
 ./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
   --quant kv=bf16 --embed-host --ctx 262144 --port 8003
@@ -360,27 +351,23 @@ curl -s http://127.0.0.1:8003/v1/models -H "x-api-key: s3cret"
   --from opencode --from claude --since 90d -o ~/.cache/seppia/agent.suffix.bin --stats
 ```
 
-### Inkling-2-Mini (`NVFP4 + MXFP8`, `kv=seal2,dense=int8`, `ctx=262,144`)
+### Inkling-2-Mini (`NVFP4 + MXFP8`, `kv=seal2,dense=int8`, `ctx=262K`)
 
-#### RTX 4090 (24 GiB)
+All numbers are **tok/s**.
 
-| Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
-|---|---:|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | 18.2 GiB | 4.0 s | 209.7 tok/s | 210.3 tok/s | 206.5 tok/s | 210.0 tok/s |
-| `DSpark` (`--drafter dspark`) | 18.7 GiB | 4.0 s | 262.7 tok/s (1.89) | 279.2 tok/s (2.16) | 324.5 tok/s (2.55) | 338.6 tok/s (2.88) |
-| `DFlash2` (`--drafter dflash2`) | 18.8 GiB | 4.0 s | **304.4 tok/s** (3.59) | **362.5 tok/s** (4.48) | **365.4 tok/s** (4.34) | **434.7 tok/s** (5.28) |
+| GPU | Mode | All Short | MT-Bench | Code | Math | 4K Prefill | 4K Decode |
+|---|---|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 | Plain | 283.6 | 287.6 | 288.5 | 291.4 | 19,906 | 270.8 |
+| RTX PRO 6000 | `DSpark` | 402.4 | 354.3 | 448.1 | 479.2 | — | — |
+| RTX PRO 6000 | `DFlash2` | **472.6** | **410.2** | **496.6** | **597.9** | — | — |
+| RTX 4090 | Plain | 205.6 | 208.9 | 207.8 | 209.1 | 14,202 | 199.4 |
+| RTX 4090 | `DSpark` | 290.3 | 260.9 | 319.4 | 338.2 | — | — |
+| RTX 4090 | `DFlash2` | **335.0** | **300.3** | **368.8** | **436.5** | — | — |
+| RTX 3090 | Plain | 156.2 | 161.1 | 158.3 | 158.2 | 6,460 | 151.0 |
+| RTX 3090 | `DSpark` | 223.3 | 206.4 | 245.9 | 261.9 | — | — |
+| RTX 3090 | `DFlash2` | **246.0** | **220.9** | **265.2** | **314.7** | — | — |
 
-#### RTX 3090 (24 GiB, 300 W)
-
-| Mode | VRAM | Boot | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
-|---|---:|---:|---:|---:|---:|---:|
-| Plain (`--drafter none`) | 18.8 GiB | 4.2 s | 160.2 tok/s | 159.2 tok/s | 154.7 tok/s | 157.3 tok/s |
-| `DSpark` (`--drafter dspark`) | 19.3 GiB | 4.5 s | 207.0 tok/s (1.92) | 219.3 tok/s (2.18) | 248.2 tok/s (2.52) | 260.7 tok/s (2.87) |
-| `DFlash2` (`--drafter dflash2`) | 19.4 GiB | 4.4 s | **219.9 tok/s** (3.51) | **266.9 tok/s** (4.43) | **265.2 tok/s** (4.26) | **315.5 tok/s** (5.18) |
-
-On RTX PRO 6000 Blackwell (`sm_120a`), `Inkling-2-Mini` decodes at `291.6 tok/s` plain, up to `526.9 tok/s` with `DFlash2` on code (4.96 tok/verify), and prefills at up to `20,659 tok/s` (4K `fp8` KV) / `19,718 tok/s` (`seal2`). On RTX 3090, `--drafter hybrid` wide suffix verification reaches `415–499 tok/s` on long code edits (`3.4x` plain).
-
-On RTX 4090, `seal2` with Hybrid `DSpark` and `int8` vision holds 1,048,576 tokens in `22.4 GiB` VRAM and decodes at `108.5 tok/s` at 802K depth. Plain `seal2` reaches 1,400,000 tokens in `23.4 GiB` VRAM; see [docs/sealkv.md](docs/sealkv.md) for full depth curves.
+`kv=seal2` runs at 98.2%–98.3% of `kv=k8v4` decode speed across all three GPUs while saving 3.3–3.6 GiB VRAM at 512K context. On RTX 4090, `seal2` fits 1M context in 22.4 GiB with Hybrid `DSpark` and up to 1.4M plain; see [docs/sealkv.md](docs/sealkv.md).
 
 ---
 

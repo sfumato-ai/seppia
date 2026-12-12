@@ -43,6 +43,7 @@ def plot_gpu_two_panel(
     footer: str,
     out_path: Path,
     dpi: int,
+    prefill_title: str = "B. Cold Prefill Speed vs. Context Length (8-bit KV Parity)",
 ) -> None:
     plt.style.use("default")
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.5, 6.2), gridspec_kw={"width_ratios": [1.35, 1.0], "wspace": 0.18})
@@ -92,7 +93,7 @@ def plot_gpu_two_panel(
         bars = ax2.bar(x2 + offset, vals, width=w2 * 0.94, label=label)
         pre_bars.append(bars)
 
-    ax2.set_ylim(0, max_pre * 1.24 if max_pre > 0 else 1000)
+    ax2.set_ylim(0, max_pre * 1.32 if max_pre > 0 else 1000)
     for bars in pre_bars:
         annotate_bars(ax2, bars, fmt="{:,.0f}", fontsize=7.6 if n2 <= 3 else 7.0, y_pad=0.015)
 
@@ -100,7 +101,7 @@ def plot_gpu_two_panel(
     ax2.set_xticklabels(wins, fontsize=9.5)
     ax2.set_xlabel("Cold Prompt Length (0% Prefix Cache Reuse)", fontsize=9.5)
     ax2.set_ylabel("Cold Prefill Throughput (tok/s, higher is better)", fontsize=10)
-    ax2.set_title("B. Cold Prefill Speed vs. Context Length (8-bit KV Parity)", fontsize=11, fontweight="bold")
+    ax2.set_title(prefill_title, fontsize=11, fontweight="bold")
     style_axes(ax2, grid_color=None, grid_alpha=0.35, hide_top_right=False)
     ax2.legend(loc="upper right", fontsize=8.0, frameon=True)
 
@@ -249,6 +250,29 @@ def main() -> None:
         args.out_dir / "fig_qwen4_4090_competitors.png",
         args.dpi,
     )
+
+    r6000 = data["runs"].get("rtx_pro_6000")
+    if r6000:
+        dec_6000 = [
+            ("seppia-dflash2-6000pro", "seppia DFlash2 (kv=seal2, 589K)"),
+            ("seppia-mtp-6000pro", "seppia MTP (kv=seal2, 589K)"),
+            ("seppia-plain-6000pro", "seppia Plain (kv=seal2, 512K)"),
+        ]
+        pre_6000 = [
+            ("seppia-dflash2-6000pro", "seppia DFlash2 (kv=seal2, 589K)"),
+            ("seppia-mtp-6000pro", "seppia MTP (kv=seal2, 589K)"),
+            ("seppia-plain-6000pro", "seppia Plain (kv=seal2, 512K)"),
+        ]
+        plot_gpu_two_panel(
+            "Qwen4-35B-A3B (UD-IQ4_XS) — RTX PRO 6000 Blackwell (96 GiB) Decode & Cold Prefill",
+            r6000,
+            [(k, l) for k, l in dec_6000 if k in r6000],
+            [(k, l) for k, l in pre_6000 if k in r6000],
+            "Harness: benchmark/bench.py (llm-serving-bench v3.3) · vision=off · temp=0.0 · identical warmup · sm_120a CUDA 12.8",
+            args.out_dir / "fig_qwen4_6000pro.png",
+            args.dpi,
+            prefill_title="B. Cold Prefill Speed vs. Context Length (SealKV 2-bit)",
+        )
 
 
 if __name__ == "__main__":

@@ -20,12 +20,12 @@ Before judging a single line of any PR:
 Verify from first principles (code, silicon roofline, memory math, real benchmarks, and actual user pain):
 - **Bug PRs:** Is the bug genuinely reproducible in `main`, and does the PR fix the *true root cause* rather than papering over a symptom?
 - **Perf / Feature PRs:** Does this actually matter on real workloads, or is it micro-optimizing a 0.3% stage / adding a format nobody can run / sacrificing unacceptable quality for negligible speed?
-- **Evidence check:** Are all claimed numbers (speedups, VRAM savings, PSNR/SSIM/LPIPS, `0` warnings, `0` spills, `0` `perf_lint` violations, real hardware test runs) actually measured and apples-to-apples, or unverified / missing / mixed workloads?
+- **Evidence check & Target-Silicon Iron Law:** Are all claimed numbers (speedups, VRAM savings, `validate --compare-logits` top-1/KL/cos parity, `0` warnings, `0` spills across `sm_86`/`sm_89`/`sm_120a`, `0` `perf_lint` violations, real target-hardware Before/After runs) actually measured and apples-to-apples, or unverified / missing / mixed workloads? Open perf/arch PRs as `--draft` until real target-GPU proofs are attached.
 - Verdict for Gate 1: **`REAL`**, **`PARTIALLY REAL / OVERCLAIMED`**, or **`NOT REAL / NOT WORTH IT`**.
 
 ### Gate 2 — Zero New Code Debt, Zero `if/else` Sprawl, Zero Style Decay
 Audit **every changed file** against `docs/CODING_STYLE.md` and `AGENTS.md`:
-- **Branching & flag rot:** Hunt cascading `if/else` chains, new env-var or CLI flag matrices (`--opt-in-foo` that doubles test/maintenance surface), duplicated dispatch switches, and parallel code paths that rot out of sync with the main path.
+- **Branching, flag rot & shared-layer leaks:** Hunt cascading `if/else` chains, new env-var or CLI flag matrices (`--opt-in-foo` that doubles test/maintenance surface), family/GPU-specific `if` hacks leaked into shared layers (`src/core/`, `src/kernels/`, `src/nn/`, `src/models/common/`), duplicated dispatch switches, and parallel code paths that rot out of sync with the main path.
 - **Comments & naming:** Flag EVERY prose/narration comment, section banner, stale comment, vague name, or stuttering name (`namespace = noun`, `function = 1–2 word verb`, units-last `_bytes`/`_ms`/`_rows`, `k_...` constants). Only rare 1–2 line hardware/PTX/MMA/SMEM invariants and irreducible `// perf-lint-ok:` fences are allowed.
 - **Deduplication & LOC discipline:** Flag copy-pasted GPU/cuBLAS/buffer/loader/test boilerplate, host test oracles leaked into `src/`, and functions exceeding ~60 LOC that mix validation, planning, and launch.
 - **Silicon & correctness hazards:** Check for silent quality/accuracy regressions, dropped scales/masks, unchecked CUDA errors, register-spill risk (`ptxas -v`), `perf_lint.py --strict` violations, and cross-arch (`sm_86`/`sm_89`/`sm_120`/`sm_121`) or OS (Linux/Windows) breakage.

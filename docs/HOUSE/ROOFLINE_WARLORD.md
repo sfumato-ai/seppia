@@ -23,7 +23,7 @@ Violating any of these five laws is an immediate rejection.
   - `float4` Read-Only (`512 MiB`, streaming read) → `HBM_READ_SOL_GBPS`.
   - `float4` Copy (`256 MiB` src → `256 MiB` dst, `512 MiB` moved) → `HBM_COPY_SOL_GBPS`.
   - `cudaMemcpyAsync(..., D2D, 256 MiB)` (20 warmup, 30 timed) → `HBM_D2D_SOL_GBPS`.
-  - `cuBLASLt` best of top-16 heuristics (`64 MiB` workspace) at production DiT shapes (`16384×5376×5376`, `16384×14336×5376`) for `INT8` (`INT32` acc), `FP16` (`FP16` acc), `FP16` (`FP32` acc), `BF16` (`FP32` acc), and `TF32`.
+  - `cuBLASLt` best of top-16 heuristics (`64 MiB` workspace) at production LLM prefill shapes (`Qwen4` / `Inkling-2-Mini` QKV/FFN/MoE GEMMs) for `INT8` (`INT32` acc), `FP8`, and `BF16` (`FP32` acc).
 
 ### Law 2 — ≥95% HBM SOL Floor (Cold-L2 CUDA Graph)
 - Every kernel MUST be benchmarked with a rotating buffer pool exceeding `max(64 MiB, 2 × L2)` captured into a single `cudaGraph_t`. That kills both L2 cache cheating and host launch overhead.
@@ -38,9 +38,10 @@ Violating any of these five laws is an immediate rejection.
 - Every modified `.cu` kernel MUST compile with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` and `0` SASS `STL`/`LDL` (`python3 scripts/check_spills.py <build-dir> --strict-hot`) across Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`).
 - Zero `-Wall -Wextra` warnings, zero `scripts/perf_lint.py --strict` violations (including `pdl-missing-wait` and `hot-event-sync`), and 100% CUDA Graph capture safety.
 
-### Law 5 — Revert What Doesn't Win
-- A micro-optimization earns merge rights only with three proofs on idle silicon:
+### Law 5 — Target-Silicon Iron Law & Revert What Doesn't Win
+- **Target-Silicon Iron Law:** NEVER merge a blind `sm_86`/`sm_89`/`sm_120`/`sm_120a` kernel or scheduling change without empirical Before/After timings + `nsys` proof + `seppia validate --compare-logits` parity measured on the **actual target silicon** (e.g., Hopper/Blackwell PDL races and 188-SM grid tails do NOT appear on `sm_86`/`sm_89`).
+- A micro-optimization earns merge rights only with three proofs on idle target silicon:
   1. Higher Cold-L2 CUDA Graph SOL (or lower DRAM bytes moved via fusion).
-  2. Measurable end-to-end wall-time reduction (or zero regression when enabling a structural win) across the affected production workloads.
-  3. Verified numerical parity (bit-exact where algebraic, or strict rel-L2 / PSNR / SSIM parity vs `main` baseline).
+  2. Measurable end-to-end wall-time reduction (or zero regression when enabling a structural win) across all affected production workloads.
+  3. Verified numerical parity via `seppia validate --compare-logits` (`top1 = 1.0`, `KL = 0` where algebraic, or strict KL/cos parity vs `main` BF16 baseline).
 - Never keep clever PTX, extra template instantiations, or complex launch heuristics that fail to beat baseline empirically. Revert immediately.
