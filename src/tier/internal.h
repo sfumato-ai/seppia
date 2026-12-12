@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda_check.h"
+#include "core/memory.h"
 #include "seppia/tier.h"
 
 #include <cuda_runtime.h>
@@ -14,7 +15,8 @@
 
 namespace seppia::tier {
 
-std::unique_ptr<Store> make_host_ram(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier);
+cuda::PinnedHost pin_host(std::size_t budget_bytes);
+std::unique_ptr<Store> open_host(cuda::PinnedHost pinned, std::unique_ptr<Store> spill_tier);
 
 template <class SpanT>
 std::size_t validate_spans(std::span<const SpanT> spans, const char* owner, const char* op) {

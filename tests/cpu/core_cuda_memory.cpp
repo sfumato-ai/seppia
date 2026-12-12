@@ -67,8 +67,8 @@ void test_try_pin_contract() {
             SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(),
                            before_pinned_bytes + page_bytes);
             mapped.reset();
-            SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before_pinned_bytes);
         }
+        SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before_pinned_bytes);
     }
 
     {

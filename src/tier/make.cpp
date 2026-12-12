@@ -201,7 +201,8 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
 
     if (settings.host_mode == HostMode::fixed_bytes) {
         if (settings.host_budget_bytes == 0) return make_disk_tier();
-        return make_host_ram(settings.host_budget_bytes, make_disk_tier());
+        auto pinned = pin_host(settings.host_budget_bytes);
+        return open_host(std::move(pinned), make_disk_tier());
     }
     if (settings.host_mode != HostMode::auto_size) return make_disk_tier();
 
@@ -218,11 +219,11 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
 
     std::size_t chosen_budget_bytes = 0;
     std::string last_error;
-    auto store = detail::retry_auto_host(
+    auto pinned = detail::retry_auto_host(
         initial_budget_bytes, full_snapshot_bytes, page_bytes,
-        [&](std::size_t budget_bytes) { return make_host_ram(budget_bytes, make_disk_tier()); },
-        &chosen_budget_bytes, &last_error);
-    if (store) {
+        [&](std::size_t budget_bytes) { return pin_host(budget_bytes); }, &chosen_budget_bytes,
+        &last_error);
+    if (pinned) {
         if (chosen_budget_bytes < initial_budget_bytes) {
             std::string msg = "auto host KV parking reduced from " +
                               cuda::detail::format_mib(initial_budget_bytes) + " MiB to " +
@@ -230,7 +231,7 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
             if (!last_error.empty()) msg += " (" + last_error + ")";
             log::warn(msg);
         }
-        return store;
+        return open_host(std::move(pinned), make_disk_tier());
     }
 
     const std::string reason =

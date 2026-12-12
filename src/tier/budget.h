@@ -73,6 +73,7 @@ auto retry_auto_host(std::size_t initial_budget_bytes, std::size_t full_snapshot
                      std::size_t* chosen_budget_bytes = nullptr,
                      std::string* last_error = nullptr)
     -> decltype(try_alloc(initial_budget_bytes)) {
+    if (last_error) last_error->clear();
     std::size_t budget_bytes = align_down_pages(initial_budget_bytes, page_bytes);
     while (budget_bytes > 0) {
         try {
