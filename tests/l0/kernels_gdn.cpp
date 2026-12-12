@@ -731,6 +731,49 @@ bool test_strided_and_fused_norm_gated(GpuContext& ctx, Rng& rng) {
                             hm == gdn::HeadMap::tiled ? "tiled" : "grouped", tok, iter, exact);
                 ok &= exact;
             }
+            if (tok == 1) {
+                const std::vector<float> conv_w = randn(rng, static_cast<std::size_t>(ch) * s.conv_k, 0.4);
+                const std::vector<float> conv_s0 =
+                    randn(rng, static_cast<std::size_t>(s.conv_k - 1) * ch, 0.3);
+                DeviceArray<float> d_cw(conv_w);
+                DeviceArray<float> d_cs_ref(conv_s0);
+                DeviceArray<float> d_cs_fus(conv_s0);
+                DeviceArray<uint16_t> d_qkv_conv(ch);
+                DeviceArray<float> d_sr_ref(state0);
+                DeviceArray<float> d_sr_fus(state0);
+                const auto* q_conv = reinterpret_cast<const __nv_bfloat16*>(d_qkv_conv.get());
+                const auto* k_conv = q_conv + s.key_dim();
+                const auto* v_conv = q_conv + 2 * s.key_dim();
+                for (int iter = 0; iter < 2; ++iter) {
+                    gdn::conv1d_silu_strided(
+                        q_ptr, ch, d_cw.get(), d_cs_ref.get(), d_cs_ref.get(),
+                        reinterpret_cast<__nv_bfloat16*>(d_qkv_conv.get()), 1, ch, s.conv_k,
+                        ctx.stream.get(), nullptr, -1, 0);
+                    const bool ref_ok = gdn::recurrent_step_fused_norm_gated_q8(
+                        s, q_conv, k_conv, v_conv, ch, ch, ch, a_ptr, b_ptr, d_a_log.get(),
+                        d_dt.get(), true, d_sr_ref.get(), d_sr_ref.get(), z_ptr, qkvz_stride,
+                        d_nw.get(), reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()),
+                        d_qs_ref.get(), d_ds_ref.get(), d_cnt.get(), 1, ctx.stream.get(), nullptr,
+                        -1, 0, 2 * s.v_heads);
+                    const bool conv_ok = gdn::recurrent_step_conv_norm_gated_q8(
+                        s, q_ptr, d_cw.get(), d_cs_fus.get(), a_ptr, b_ptr, d_a_log.get(),
+                        d_dt.get(), true, d_sr_fus.get(), d_sr_fus.get(), z_ptr, d_nw.get(),
+                        reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), d_qs_fus.get(),
+                        d_ds_fus.get(), d_cnt.get(), ctx.stream.get());
+                    ctx.sync();
+                    const bool exact =
+                        ref_ok && conv_ok && (d_out_ref.download() == d_out_fus.download()) &&
+                        (d_qs_ref.download() == d_qs_fus.download()) &&
+                        (d_ds_ref.download() == d_ds_fus.download()) &&
+                        (d_sr_ref.download() == d_sr_fus.download()) &&
+                        (d_cs_ref.download() == d_cs_fus.download()) &&
+                        (d_cnt.download() == zeros);
+                    std::printf("%s recurrent_step_conv_norm_gated_q8 %s iter=%d bit-exact=%d\n",
+                                exact ? "PASS" : "FAIL",
+                                hm == gdn::HeadMap::tiled ? "tiled" : "grouped", iter, exact);
+                    ok &= exact;
+                }
+            }
         }
     }
     return ok;

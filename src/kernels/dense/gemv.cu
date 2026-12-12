@@ -3872,7 +3872,7 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
     if (w.layout == weights::DenseLayout::s8tc_16x32 && spec.groups == 4) {
         detail::s8tc_gated_mix_q8(w, m, q8_in.qs, q8_in.ds, xn, out_u16, q8_out.qs, q8_out.ds, spec,
-                                  use_l2, stream);
+                                  facts.sms, use_l2, stream);
         return;
     }
     dispatch_m(m, "dense::gemv_gated_mix: m must be in 1..8", [&](auto mc) {

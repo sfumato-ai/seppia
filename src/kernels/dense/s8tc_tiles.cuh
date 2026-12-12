@@ -208,7 +208,8 @@ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const fl
 
 void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                        const __nv_bfloat16* xn, uint16_t* out_bf16, int32_t* q8_qs_out,
-                       float2* q8_ds_out, const GatedMixSpec& spec, bool use_l2, Stream stream);
+                       float2* q8_ds_out, const GatedMixSpec& spec, int sms, bool use_l2,
+                       Stream stream);
 
 void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                         float* split_partial, uint32_t* split_done, uint16_t* silu_bf16_out,

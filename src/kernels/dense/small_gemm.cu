@@ -272,7 +272,7 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
     mix_spec.tap_row_elems = tap_row_elems;
     mix_spec.tap_col_offset = tap_col_offset;
     detail::s8tc_gated_mix_q8(up_w, m, lo_qs, lo_ds, xn_ptr, static_cast<uint16_t*>(out_bf16),
-                              nullptr, nullptr, mix_spec, use_l2, stream);
+                              nullptr, nullptr, mix_spec, facts.sms, use_l2, stream);
 }
 
 bool supports_bf16_row1_dot(const weights::Dense& w) noexcept {

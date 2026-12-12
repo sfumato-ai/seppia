@@ -14,8 +14,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,25 +21,6 @@
 
 namespace seppia::kernels::dense {
 namespace {
-
-int cached_device_sms() {
-    static std::array<std::atomic<int>, 16> sms_cache{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 82;
-    const auto d = static_cast<std::size_t>(dev);
-    int val = sms_cache[d].load(std::memory_order_relaxed);
-    if (val <= 0) {
-        int attr = 82;
-        if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-            attr > 0) {
-            val = attr;
-        } else {
-            val = 82;
-        }
-        sms_cache[d].store(val, std::memory_order_relaxed);
-    }
-    return val;
-}
 
 template <l2::Evict E>
 __device__ __forceinline__ uint4 ld_s8tc_u4(const void* ptr, uint64_t pol) {
@@ -295,40 +274,44 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
 #pragma unroll
     for (int bt = 0; bt < BT; ++bt) {
         const int m_base = bt * 8;
-        const int mg = m_base + gid;
         uint32_t b0 = 0u;
         uint32_t b1 = 0u;
+        float2 ds0 = make_float2(0.0f, 0.0f);
+        float2 ds1 = make_float2(0.0f, 0.0f);
         if constexpr (IsM1) {
+            (void)nblocks;
+            (void)loc_m;
+            (void)m_base;
+            (void)ds1;
             if (gid == 0) {
                 const std::size_t qoff = static_cast<std::size_t>(blk) * 8u;
                 b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff + static_cast<std::size_t>(gth)));
                 b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + static_cast<std::size_t>(gth + 4)));
             }
-        } else if (mg < loc_m) {
-            const std::size_t qoff =
-                (static_cast<std::size_t>(mg) * static_cast<std::size_t>(nblocks) +
-                 static_cast<std::size_t>(blk)) *
-                8u;
-            b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff + static_cast<std::size_t>(gth)));
-            b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + static_cast<std::size_t>(gth + 4)));
+            if (gth == 0) ds0 = __ldg(q8_ds + static_cast<std::size_t>(blk));
+        } else {
+            const int mg = m_base + gid;
+            if (mg < loc_m) {
+                const std::size_t qoff =
+                    (static_cast<std::size_t>(mg) * static_cast<std::size_t>(nblocks) +
+                     static_cast<std::size_t>(blk)) *
+                    8u;
+                b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff + static_cast<std::size_t>(gth)));
+                b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + static_cast<std::size_t>(gth + 4)));
+            }
+            const int m0 = m_base + 2 * gth;
+            const int m1 = m0 + 1;
+            if (m0 < loc_m) {
+                ds0 = __ldg(q8_ds +
+                            static_cast<std::size_t>(m0) * static_cast<std::size_t>(nblocks) +
+                            static_cast<std::size_t>(blk));
+            }
+            if (m1 < loc_m) {
+                ds1 = __ldg(q8_ds +
+                            static_cast<std::size_t>(m1) * static_cast<std::size_t>(nblocks) +
+                            static_cast<std::size_t>(blk));
+            }
         }
-        const int m0 = m_base + 2 * gth;
-        const int m1 = m0 + 1;
-        const float2 ds0 =
-            IsM1 ? ((gth == 0) ? __ldg(q8_ds + static_cast<std::size_t>(blk))
-                               : make_float2(0.0f, 0.0f))
-                 : ((m0 < loc_m)
-                        ? __ldg(q8_ds +
-                                static_cast<std::size_t>(m0) * static_cast<std::size_t>(nblocks) +
-                                static_cast<std::size_t>(blk))
-                        : make_float2(0.0f, 0.0f));
-        const float2 ds1 =
-            IsM1 ? make_float2(0.0f, 0.0f)
-                 : ((m1 < loc_m)
-                        ? __ldg(q8_ds +
-                                static_cast<std::size_t>(m1) * static_cast<std::size_t>(nblocks) +
-                                static_cast<std::size_t>(blk))
-                        : make_float2(0.0f, 0.0f));
 
         if constexpr (Fmt == weights::DenseFormat::q6_k) {
             int32_t s[4] = {0, 0, 0, 0};
@@ -393,6 +376,50 @@ __device__ __forceinline__ void emit_q8_warp32(uint16_t bf_bits, int32_t* q8_qs_
     if (lane == 0) {
         q8_ds_out[blk] = make_float2(d, d * static_cast<float>(sum_q));
     }
+}
+
+__device__ __forceinline__ uint32_t splitk_arrive_last(uint32_t* split_done, int tile_idx,
+                                                       int split_k) {
+    uint32_t ticket = 0u;
+    // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                 : "=r"(ticket)
+                 : "l"(split_done + tile_idx)
+                 : "memory");
+    const uint32_t is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
+    if (is_last != 0u) split_done[tile_idx] = 0u;
+    return is_last;
+}
+
+__device__ __forceinline__ float sum_splitk_partials_cg(const float* base, int split_k,
+                                                        std::size_t stride) {
+    if (split_k == 2) {
+        return __ldcg(base) + __ldcg(base + stride);
+    }
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int k = 0;
+    for (; k + 3 < split_k; k += 4) {
+        s0 += __ldcg(base + static_cast<std::size_t>(k) * stride);
+        s1 += __ldcg(base + static_cast<std::size_t>(k + 1) * stride);
+        s2 += __ldcg(base + static_cast<std::size_t>(k + 2) * stride);
+        s3 += __ldcg(base + static_cast<std::size_t>(k + 3) * stride);
+    }
+    float total = (s0 + s1) + (s2 + s3);
+    for (; k < split_k; ++k) {
+        total += __ldcg(base + static_cast<std::size_t>(k) * stride);
+    }
+    return total;
+}
+
+__device__ __forceinline__ void emit_swiglu_bf16_q8(float g_sum, float u_sum, uint16_t* out_bf16,
+                                                    std::size_t out_off, int32_t* q8_qs_out,
+                                                    float2* q8_ds_out, std::size_t out_blk,
+                                                    int lane) {
+    const float gf = round_bf16(g_sum);
+    const float uf = round_bf16(u_sum);
+    const uint16_t bf_bits = f32_to_bf16_bits((gf / (1.0f + expf(-gf))) * uf);
+    if (out_bf16 != nullptr) out_bf16[out_off] = bf_bits;
+    if (q8_qs_out != nullptr) emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, out_blk, lane);
 }
 
 template <weights::DenseFormat Fmt>
@@ -991,17 +1018,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
             __stcg(split_partial + dst_idx, s);
         }
         __syncwarp();
-        uint32_t is_last = 0u;
-        if (lane == 0) {
-            uint32_t ticket = 0u;
-            // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                         : "=r"(ticket)
-                         : "l"(split_done + tile_idx)
-                         : "memory");
-            is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-            if (is_last != 0u) split_done[tile_idx] = 0u;
-        }
+        uint32_t is_last = (lane == 0) ? splitk_arrive_last(split_done, tile_idx, split_k) : 0u;
         is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
         if (is_last == 0u || lane >= 16) return;
 
@@ -1010,23 +1027,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
             const std::size_t p_base =
                 static_cast<std::size_t>(tile_idx * split_k) * 16u +
                 static_cast<std::size_t>(lane);
-            float total = 0.0f;
-            if (split_k == 2) {
-                total = __ldcg(split_partial + p_base) + __ldcg(split_partial + p_base + 16u);
-            } else {
-                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-                int k = 0;
-                for (; k + 3 < split_k; k += 4) {
-                    s0 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * 16u);
-                    s1 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 1) * 16u);
-                    s2 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 2) * 16u);
-                    s3 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 3) * 16u);
-                }
-                total = (s0 + s1) + (s2 + s3);
-                for (; k < split_k; ++k) {
-                    total += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * 16u);
-                }
-            }
+            const float total = sum_splitk_partials_cg(split_partial + p_base, split_k, 16u);
             if constexpr (OutF32) {
                 static_cast<float*>(out)[gr] = round_bf16(total);
             } else {
@@ -1054,17 +1055,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
     }
     __syncthreads();
 
-    if (tid == 0) {
-        uint32_t ticket = 0u;
-        // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(split_done + tile_idx)
-                     : "memory");
-        const uint32_t is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-        s_last = is_last;
-        if (is_last != 0u) split_done[tile_idx] = 0u;
-    }
+    if (tid == 0) s_last = splitk_arrive_last(split_done, tile_idx, split_k);
     __syncthreads();
     if (s_last == 0u) return;
 
@@ -1072,23 +1063,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
     if (gr < rows && tm < active_m) {
         const std::size_t p_base =
             static_cast<std::size_t>(tile_idx * split_k) * 128u + static_cast<std::size_t>(tid);
-        float total = 0.0f;
-        if (split_k == 2) {
-            total = __ldcg(split_partial + p_base) + __ldcg(split_partial + p_base + 128u);
-        } else {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            int k = 0;
-            for (; k + 3 < split_k; k += 4) {
-                s0 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * 128u);
-                s1 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 1) * 128u);
-                s2 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 2) * 128u);
-                s3 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 3) * 128u);
-            }
-            total = (s0 + s1) + (s2 + s3);
-            for (; k < split_k; ++k) {
-                total += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * 128u);
-            }
-        }
+        const float total = sum_splitk_partials_cg(split_partial + p_base, split_k, 128u);
         const std::size_t idx =
             static_cast<std::size_t>(tm) * static_cast<std::size_t>(rows) +
             static_cast<std::size_t>(gr);
@@ -1328,24 +1303,26 @@ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __rest
     }
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict>
-__global__ void __launch_bounds__(512)
-s8tc_gated_mix_m1_16w_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
-                             const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
-                             uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ tap_out,
-                             std::size_t tap_col_offset, int32_t* __restrict__ q8_qs_out,
-                             float2* __restrict__ q8_ds_out, int group_dim) {
-    const int qblk = static_cast<int>(blockIdx.x);
+template <weights::DenseFormat Fmt, int OutCols, l2::Evict Evict>
+__global__ void __launch_bounds__(OutCols * 16)
+s8tc_gated_mix_m1_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
+                         const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
+                         uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ tap_out,
+                         std::size_t tap_col_offset, int32_t* __restrict__ q8_qs_out,
+                         float2* __restrict__ q8_ds_out, int group_dim) {
+    static_assert(OutCols == 16 || OutCols == 32);
+    const int blk_idx = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int gth = lane & 3;
     const int wid_k = wid & 1;
-    const int wid_dt = (wid >> 1) & 1;
-    const int wid_s = wid >> 2;
+    const int wid_dt = (OutCols == 32) ? ((wid >> 1) & 1) : 0;
+    const int wid_s = (OutCols == 32) ? (wid >> 2) : (wid >> 1);
     const int tiles_per_group = group_dim >> 4;
-    const int tile_idx = wid_s * tiles_per_group + qblk * 2 + wid_dt;
+    const int tile_idx =
+        wid_s * tiles_per_group + ((OutCols == 32) ? (blk_idx * 2 + wid_dt) : blk_idx);
 
     constexpr std::size_t k_tb = detail::s8tc_tile_bytes_ct<Fmt>();
     const int blk0 = wid_k * 4;
@@ -1364,91 +1341,35 @@ s8tc_gated_mix_m1_16w_kernel(const uint8_t* __restrict__ w_tiles, const int32_t*
     mma_raw_tile_step<Fmt, 1, true>(r2, q8_qs, q8_ds, 8, blk0 + 2, 1, gid, gth, acc);
     mma_raw_tile_step<Fmt, 1, true>(r3, q8_qs, q8_ds, 8, blk0 + 3, 1, gid, gth, acc);
 
-    __shared__ float s_k[4][2][32];
+    __shared__ float s_k[4][2][OutCols];
     if (gth == 0) {
         const int lr0 = wid_dt * 16 + gid;
         s_k[wid_s][wid_k][lr0] = acc[0][0];
         s_k[wid_s][wid_k][lr0 + 8] = acc[0][2];
     }
     __syncthreads();
-    const int d = qblk * 32 + lane;
+    const int d = blk_idx * OutCols + lane;
     const std::size_t gd = static_cast<std::size_t>(group_dim);
-    if (wid < 4) {
+    if (wid < 4 && (OutCols == 32 || lane < 16)) {
         const float raw = s_k[wid][0][lane] + s_k[wid][1][lane];
         const float sig = 1.0f / (1.0f + expf(-round_bf16(raw)));
         s_k[wid][0][lane] = sig * __bfloat162float(__ldg(xn + static_cast<std::size_t>(wid) * gd + d));
     }
     __syncthreads();
-    if (wid != 0) return;
+    if (tid >= OutCols) return;
 
     const float mix =
         (s_k[0][0][lane] + s_k[1][0][lane]) + (s_k[2][0][lane] + s_k[3][0][lane]);
     const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
     out_bf16[d] = bf_bits;
-    if (tap_out != nullptr) {
-        tap_out[tap_col_offset + d] = bf_bits;
-    }
-    if (q8_qs_out != nullptr) {
-        emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, static_cast<std::size_t>(qblk), lane);
-    }
-}
-
-template <weights::DenseFormat Fmt, l2::Evict Evict>
-__global__ void __launch_bounds__(256)
-s8tc_gated_mix_m1_16c_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
-                             const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
-                             uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ tap_out,
-                             std::size_t tap_col_offset, int group_dim) {
-    const int hblk = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int gid = lane >> 2;
-    const int gth = lane & 3;
-    const int wid_k = wid & 1;
-    const int wid_s = wid >> 1;
-    const int tiles_per_group = group_dim >> 4;
-    const int tile_idx = wid_s * tiles_per_group + hblk;
-
-    constexpr std::size_t k_tb = detail::s8tc_tile_bytes_ct<Fmt>();
-    const int blk0 = wid_k * 4;
-    const uint8_t* tp =
-        w_tiles + (static_cast<std::size_t>(tile_idx) * 8u + static_cast<std::size_t>(blk0)) * k_tb;
-    const uint64_t wpol = l2::policy<Evict>();
-
-    const RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
-    const RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(tp + 1u * k_tb, lane, gid, wpol);
-    const RawTile<Fmt> r2 = fetch_raw_tile<Fmt, Evict>(tp + 2u * k_tb, lane, gid, wpol);
-    const RawTile<Fmt> r3 = fetch_raw_tile<Fmt, Evict>(tp + 3u * k_tb, lane, gid, wpol);
-
-    float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    mma_raw_tile_step<Fmt, 1, true>(r0, q8_qs, q8_ds, 8, blk0 + 0, 1, gid, gth, acc);
-    mma_raw_tile_step<Fmt, 1, true>(r1, q8_qs, q8_ds, 8, blk0 + 1, 1, gid, gth, acc);
-    mma_raw_tile_step<Fmt, 1, true>(r2, q8_qs, q8_ds, 8, blk0 + 2, 1, gid, gth, acc);
-    mma_raw_tile_step<Fmt, 1, true>(r3, q8_qs, q8_ds, 8, blk0 + 3, 1, gid, gth, acc);
-
-    __shared__ float s_k[4][2][16];
-    if (gth == 0) {
-        s_k[wid_s][wid_k][gid] = acc[0][0];
-        s_k[wid_s][wid_k][gid + 8] = acc[0][2];
-    }
-    __syncthreads();
-    const int d = hblk * 16 + lane;
-    const std::size_t gd = static_cast<std::size_t>(group_dim);
-    if (wid < 4 && lane < 16) {
-        const float raw = s_k[wid][0][lane] + s_k[wid][1][lane];
-        const float sig = 1.0f / (1.0f + expf(-round_bf16(raw)));
-        s_k[wid][0][lane] = sig * __bfloat162float(__ldg(xn + static_cast<std::size_t>(wid) * gd + d));
-    }
-    __syncthreads();
-    if (tid >= 16) return;
-
-    const float mix =
-        (s_k[0][0][lane] + s_k[1][0][lane]) + (s_k[2][0][lane] + s_k[3][0][lane]);
-    const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
-    out_bf16[d] = bf_bits;
-    if (tap_out != nullptr) {
-        tap_out[tap_col_offset + d] = bf_bits;
+    if (tap_out != nullptr) tap_out[tap_col_offset + d] = bf_bits;
+    if constexpr (OutCols == 32) {
+        if (q8_qs_out != nullptr) {
+            emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, static_cast<std::size_t>(blk_idx), lane);
+        }
+    } else {
+        (void)q8_qs_out;
+        (void)q8_ds_out;
     }
 }
 
@@ -1530,17 +1451,7 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
         __stcg(split_partial + dst_idx, s);
         __syncwarp();
 
-        uint32_t is_last = 0u;
-        if (lane == 0) {
-            uint32_t ticket = 0u;
-            // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                         : "=r"(ticket)
-                         : "l"(split_done + bx)
-                         : "memory");
-            is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-            if (is_last != 0u) split_done[bx] = 0u;
-        }
+        uint32_t is_last = (lane == 0) ? splitk_arrive_last(split_done, bx, split_k) : 0u;
         is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
         if (is_last == 0u) return;
 
@@ -1548,30 +1459,15 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
         const int row = r_base + lane;
         const std::size_t p_base =
             static_cast<std::size_t>(bx * split_k) * 32u + static_cast<std::size_t>(lane);
-        auto sum_partials = [&]() {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            int k = 0;
-            for (; k + 3 < split_k; k += 4) {
-                s0 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * 32u);
-                s1 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 1) * 32u);
-                s2 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 2) * 32u);
-                s3 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 3) * 32u);
-            }
-            float tot = (s0 + s1) + (s2 + s3);
-            for (; k < split_k; ++k) {
-                tot += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * 32u);
-            }
-            return tot;
-        };
         if (r_base < silu_rows) {
-            const float total = sum_partials();
+            const float total = sum_splitk_partials_cg(split_partial + p_base, split_k, 32u);
             const float scaled = round_bf16(total) * pre_scale;
             const float sv = scaled / (1.0f + expf(-scaled));
             const uint16_t bf_bits = f32_to_bf16_bits(sv);
             if (silu_bf16_out != nullptr) silu_bf16_out[row] = bf_bits;
             emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, static_cast<std::size_t>(bx), lane);
         } else if (tail_out != nullptr && lane < tail_rows) {
-            const float total = sum_partials();
+            const float total = sum_splitk_partials_cg(split_partial + p_base, split_k, 32u);
             const float scaled = round_bf16(total) * pre_scale;
             tail_out[lane] = tail_scale / (1.0f + expf(-scaled));
         }
@@ -1602,17 +1498,7 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
     }
     __syncthreads();
 
-    if (tid == 0) {
-        uint32_t ticket = 0u;
-        // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(split_done + bx)
-                     : "memory");
-        const uint32_t is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-        s_last = is_last;
-        if (is_last != 0u) split_done[bx] = 0u;
-    }
+    if (tid == 0) s_last = splitk_arrive_last(split_done, bx, split_k);
     __syncthreads();
     if (s_last == 0u) return;
 
@@ -1620,29 +1506,11 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
         const int r_base = bx * 32;
         const int row = r_base + lane;
         const std::size_t step_stride = static_cast<std::size_t>(active_m) * 32u;
-        auto sum_partials = [&](std::size_t p_base) {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            int k = 0;
-            for (; k + 3 < split_k; k += 4) {
-                s0 += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * step_stride);
-                s1 +=
-                    __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 1) * step_stride);
-                s2 +=
-                    __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 2) * step_stride);
-                s3 +=
-                    __ldcg(split_partial + p_base + static_cast<std::size_t>(k + 3) * step_stride);
-            }
-            float tot = (s0 + s1) + (s2 + s3);
-            for (; k < split_k; ++k) {
-                tot += __ldcg(split_partial + p_base + static_cast<std::size_t>(k) * step_stride);
-            }
-            return tot;
-        };
+        const std::size_t p_base = static_cast<std::size_t>(bx * split_k) * step_stride +
+                                   static_cast<std::size_t>(wid) * 32u +
+                                   static_cast<std::size_t>(lane);
         if (r_base < silu_rows) {
-            const std::size_t p_base = static_cast<std::size_t>(bx * split_k) * step_stride +
-                                       static_cast<std::size_t>(wid) * 32u +
-                                       static_cast<std::size_t>(lane);
-            const float total = sum_partials(p_base);
+            const float total = sum_splitk_partials_cg(split_partial + p_base, split_k, step_stride);
             const float scaled = round_bf16(total) * pre_scale;
             const float sv = scaled / (1.0f + expf(-scaled));
             const uint16_t bf_bits = f32_to_bf16_bits(sv);
@@ -1655,10 +1523,7 @@ s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
                 static_cast<std::size_t>(bx);
             emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, out_blk, lane);
         } else if (tail_out != nullptr && lane < tail_rows) {
-            const std::size_t p_base = static_cast<std::size_t>(bx * split_k) * step_stride +
-                                       static_cast<std::size_t>(wid) * 32u +
-                                       static_cast<std::size_t>(lane);
-            const float total = sum_partials(p_base);
+            const float total = sum_splitk_partials_cg(split_partial + p_base, split_k, step_stride);
             const float scaled = round_bf16(total) * pre_scale;
             tail_out[static_cast<std::size_t>(wid) * static_cast<std::size_t>(tail_rows) +
                      static_cast<std::size_t>(lane)] = tail_scale / (1.0f + expf(-scaled));
@@ -1723,6 +1588,7 @@ s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
     }
 
     if constexpr (IsM1) {
+        (void)rows;
         __shared__ float sm_g1[2][4][16];
         __shared__ float sm_u1[2][4][16];
         if (gth == 0) {
@@ -1736,57 +1602,34 @@ s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
 
         const int ht = lane >> 4;
         const int r16 = lane & 15;
-        const float gs =
+        float g_sum =
             (sm_g1[ht][0][r16] + sm_g1[ht][1][r16]) + (sm_g1[ht][2][r16] + sm_g1[ht][3][r16]);
-        const float us =
+        float u_sum =
             (sm_u1[ht][0][r16] + sm_u1[ht][1][r16]) + (sm_u1[ht][2][r16] + sm_u1[ht][3][r16]);
-        if (split_k == 1) {
-            const float gf = round_bf16(gs);
-            const float uf = round_bf16(us);
-            const uint16_t bf_bits = f32_to_bf16_bits((gf / (1.0f + expf(-gf))) * uf);
-            if (out_bf16 != nullptr) out_bf16[bx * 32 + lane] = bf_bits;
-            if (q8_qs_out != nullptr) {
-                emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, static_cast<std::size_t>(bx), lane);
+        if (split_k > 1) {
+            const std::size_t base =
+                static_cast<std::size_t>(bx * (2 * split_k) + sk) * 32u +
+                static_cast<std::size_t>(lane);
+            __stcg(split_partial + base, g_sum);
+            __stcg(split_partial + base + static_cast<std::size_t>(split_k) * 32u, u_sum);
+            __syncwarp();
+
+            uint32_t is_last = (lane == 0) ? splitk_arrive_last(split_done, bx, split_k) : 0u;
+            is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
+            if (is_last == 0u) return;
+
+            g_sum = 0.0f;
+            u_sum = 0.0f;
+            const std::size_t g_base =
+                static_cast<std::size_t>(bx * (2 * split_k)) * 32u + static_cast<std::size_t>(lane);
+            const std::size_t u_base = g_base + static_cast<std::size_t>(split_k) * 32u;
+            for (int k = 0; k < split_k; ++k) {
+                g_sum += __ldcg(split_partial + g_base + static_cast<std::size_t>(k) * 32u);
+                u_sum += __ldcg(split_partial + u_base + static_cast<std::size_t>(k) * 32u);
             }
-            return;
         }
-
-        const std::size_t base =
-            static_cast<std::size_t>(bx * (2 * split_k) + sk) * 32u + static_cast<std::size_t>(lane);
-        __stcg(split_partial + base, gs);
-        __stcg(split_partial + base + static_cast<std::size_t>(split_k) * 32u, us);
-        __syncwarp();
-
-        uint32_t is_last = 0u;
-        if (lane == 0) {
-            uint32_t ticket = 0u;
-            // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                         : "=r"(ticket)
-                         : "l"(split_done + bx)
-                         : "memory");
-            is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-            if (is_last != 0u) split_done[bx] = 0u;
-        }
-        is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
-        if (is_last == 0u) return;
-
-        float g_sum = 0.0f;
-        float u_sum = 0.0f;
-        const std::size_t g_base =
-            static_cast<std::size_t>(bx * (2 * split_k)) * 32u + static_cast<std::size_t>(lane);
-        const std::size_t u_base = g_base + static_cast<std::size_t>(split_k) * 32u;
-        for (int k = 0; k < split_k; ++k) {
-            g_sum += __ldcg(split_partial + g_base + static_cast<std::size_t>(k) * 32u);
-            u_sum += __ldcg(split_partial + u_base + static_cast<std::size_t>(k) * 32u);
-        }
-        const float gf = round_bf16(g_sum);
-        const float uf = round_bf16(u_sum);
-        const uint16_t bf_bits = f32_to_bf16_bits((gf / (1.0f + expf(-gf))) * uf);
-        if (out_bf16 != nullptr) out_bf16[bx * 32 + lane] = bf_bits;
-        if (q8_qs_out != nullptr) {
-            emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, static_cast<std::size_t>(bx), lane);
-        }
+        emit_swiglu_bf16_q8(g_sum, u_sum, out_bf16, static_cast<std::size_t>(bx * 32 + lane),
+                            q8_qs_out, q8_ds_out, static_cast<std::size_t>(bx), lane);
         return;
     }
 
@@ -1811,20 +1654,14 @@ s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
                                 (sm_g[ht][2][r16][wid] + sm_g[ht][3][r16][wid]);
             const float u_sum = (sm_u[ht][0][r16][wid] + sm_u[ht][1][r16][wid]) +
                                 (sm_u[ht][2][r16][wid] + sm_u[ht][3][r16][wid]);
-            const float gf = round_bf16(g_sum);
-            const float uf = round_bf16(u_sum);
-            const float y = (gf / (1.0f + expf(-gf))) * uf;
-            const uint16_t bf_bits = f32_to_bf16_bits(y);
-            if (out_bf16 != nullptr) {
-                out_bf16[static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows) +
-                         static_cast<std::size_t>(bx * 32 + lane)] = bf_bits;
-            }
-            if (q8_qs_out != nullptr) {
-                const std::size_t out_blk =
-                    static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows >> 5) +
-                    static_cast<std::size_t>(bx);
-                emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, out_blk, lane);
-            }
+            const std::size_t out_off =
+                static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows) +
+                static_cast<std::size_t>(bx * 32 + lane);
+            const std::size_t out_blk =
+                static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows >> 5) +
+                static_cast<std::size_t>(bx);
+            emit_swiglu_bf16_q8(g_sum, u_sum, out_bf16, out_off, q8_qs_out, q8_ds_out, out_blk,
+                                lane);
         }
         return;
     }
@@ -1847,17 +1684,7 @@ s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
     }
     __syncthreads();
 
-    if (tid == 0) {
-        uint32_t ticket = 0u;
-        // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(split_done + bx)
-                     : "memory");
-        const uint32_t is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-        s_last = is_last;
-        if (is_last != 0u) split_done[bx] = 0u;
-    }
+    if (tid == 0) s_last = splitk_arrive_last(split_done, bx, split_k);
     __syncthreads();
     if (s_last == 0u) return;
 
@@ -1872,20 +1699,13 @@ s8tc_swiglu_q8_kernel(const uint8_t* __restrict__ w_gate_tiles,
             g_sum += __ldcg(split_partial + g_base + static_cast<std::size_t>(k) * slice_stride);
             u_sum += __ldcg(split_partial + u_base + static_cast<std::size_t>(k) * slice_stride);
         }
-        const float gf = round_bf16(g_sum);
-        const float uf = round_bf16(u_sum);
-        const float y = (gf / (1.0f + expf(-gf))) * uf;
-        const uint16_t bf_bits = f32_to_bf16_bits(y);
-        if (out_bf16 != nullptr) {
-            out_bf16[static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows) +
-                     static_cast<std::size_t>(bx * 32 + lane)] = bf_bits;
-        }
-        if (q8_qs_out != nullptr) {
-            const std::size_t out_blk =
-                static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows >> 5) +
-                static_cast<std::size_t>(bx);
-            emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, out_blk, lane);
-        }
+        const std::size_t out_off =
+            static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows) +
+            static_cast<std::size_t>(bx * 32 + lane);
+        const std::size_t out_blk =
+            static_cast<std::size_t>(wid) * static_cast<std::size_t>(rows >> 5) +
+            static_cast<std::size_t>(bx);
+        emit_swiglu_bf16_q8(g_sum, u_sum, out_bf16, out_off, q8_qs_out, q8_ds_out, out_blk, lane);
     }
 }
 
@@ -1962,26 +1782,18 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
         if (split_k > 1) {
             const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(split_k));
             const auto* w_bytes = static_cast<const uint8_t*>(w.data);
-            if (out_f32 != nullptr) {
-                if (m == 1) {
-                    s8tc_gemv_16r_splitk_fused_kernel<Fmt, true, true, Evict>
-                        <<<grid, 128, 0, stream>>>(w_bytes, q8_qs, q8_ds, split_partial, split_done,
-                                                   out, w.rows, w.cols, m);
-                } else {
-                    s8tc_gemv_16r_splitk_fused_kernel<Fmt, true, false, Evict>
-                        <<<grid, 128, 0, stream>>>(w_bytes, q8_qs, q8_ds, split_partial, split_done,
-                                                   out, w.rows, w.cols, m);
-                }
-            } else {
-                if (m == 1) {
-                    s8tc_gemv_16r_splitk_fused_kernel<Fmt, false, true, Evict>
-                        <<<grid, 128, 0, stream>>>(w_bytes, q8_qs, q8_ds, split_partial, split_done,
-                                                   out, w.rows, w.cols, m);
-                } else {
-                    s8tc_gemv_16r_splitk_fused_kernel<Fmt, false, false, Evict>
-                        <<<grid, 128, 0, stream>>>(w_bytes, q8_qs, q8_ds, split_partial, split_done,
-                                                   out, w.rows, w.cols, m);
-                }
+            const int mode = (out_f32 != nullptr ? 2 : 0) | (m == 1 ? 1 : 0);
+            auto launch = [&](auto out_c, auto m1_c) {
+                s8tc_gemv_16r_splitk_fused_kernel<Fmt, decltype(out_c)::value,
+                                                  decltype(m1_c)::value, Evict>
+                    <<<grid, 128, 0, stream>>>(w_bytes, q8_qs, q8_ds, split_partial, split_done,
+                                               out, w.rows, w.cols, m);
+            };
+            switch (mode) {
+                case 3: launch(std::true_type{}, std::true_type{}); break;
+                case 2: launch(std::true_type{}, std::false_type{}); break;
+                case 1: launch(std::false_type{}, std::true_type{}); break;
+                default: launch(std::false_type{}, std::false_type{}); break;
             }
             CUDA_CHECK(cudaGetLastError());
             return;
@@ -2038,20 +1850,20 @@ void launch_s8tc_gemv_evict(const weights::Dense& w, int m, const int32_t* q8_qs
 template <weights::DenseFormat Fmt>
 void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8_qs,
                                const float2* q8_ds, const __nv_bfloat16* xn, uint16_t* out_bf16,
-                               int32_t* qs_o, float2* ds_o, const GatedMixSpec& spec, bool use_l2,
-                               cudaStream_t stream) {
+                               int32_t* qs_o, float2* ds_o, const GatedMixSpec& spec, int sms,
+                               bool use_l2, cudaStream_t stream) {
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     auto* tap = static_cast<uint16_t*>(spec.tap_out);
     const int n_blks = w.cols >> 5;
     const int n_qblk = spec.group_dim >> 5;
-    const int sms = (m == 1 && n_blks == 8) ? cached_device_sms() : 0;
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
         if (m == 1 && n_blks == 8) {
             if (qs_o == nullptr || sms >= n_qblk * 2) {
                 const dim3 grid16(static_cast<unsigned>(spec.group_dim >> 4), 1u);
-                s8tc_gated_mix_m1_16c_kernel<Fmt, k_ev><<<grid16, 256, 0, stream>>>(
-                    w_bytes, q8_qs, q8_ds, xn, out_bf16, tap, spec.tap_col_offset, spec.group_dim);
+                s8tc_gated_mix_m1_kernel<Fmt, 16, k_ev><<<grid16, 256, 0, stream>>>(
+                    w_bytes, q8_qs, q8_ds, xn, out_bf16, tap, spec.tap_col_offset, nullptr, nullptr,
+                    spec.group_dim);
                 if (qs_o != nullptr) {
                     const unsigned qgrid = static_cast<unsigned>((n_qblk + 3) / 4);
                     quantize_bf16_q8_1_m1_kernel<<<qgrid, 128, 0, stream>>>(out_bf16, qs_o, ds_o,
@@ -2059,7 +1871,7 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
                 }
             } else {
                 const dim3 grid(static_cast<unsigned>(n_qblk), 1u);
-                s8tc_gated_mix_m1_16w_kernel<Fmt, k_ev><<<grid, 512, 0, stream>>>(
+                s8tc_gated_mix_m1_kernel<Fmt, 32, k_ev><<<grid, 512, 0, stream>>>(
                     w_bytes, q8_qs, q8_ds, xn, out_bf16, tap, spec.tap_col_offset, qs_o, ds_o,
                     spec.group_dim);
             }
@@ -2083,32 +1895,18 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
     });
 }
 
-template <weights::DenseFormat Fmt>
-void launch_s8tc_silu_q8_fmt(const uint8_t* w_bytes, int rows, int cols, int m, dim3 grid,
-                             bool wide_warps, const int32_t* q8_qs, const float2* q8_ds,
-                             float* split_partial, uint32_t* split_done, uint16_t* silu_bf16_out,
-                             float* tail_out, int32_t* q8_qs_out, float2* q8_ds_out,
-                             const SiluQ8Spec& spec, bool use_l2, cudaStream_t stream) {
+template <weights::DenseFormat Fmt, bool IsM1, int Wpt>
+void launch_s8tc_silu_q8_cfg(const uint8_t* w_bytes, int rows, int cols, int m, dim3 grid,
+                             const int32_t* q8_qs, const float2* q8_ds, float* split_partial,
+                             uint32_t* split_done, uint16_t* silu_bf16_out, float* tail_out,
+                             int32_t* q8_qs_out, float2* q8_ds_out, const SiluQ8Spec& spec,
+                             bool use_l2, cudaStream_t stream) {
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
-        constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
-        if (m == 1) {
-            if (wide_warps) {
-                s8tc_silu_q8_fused_kernel<Fmt, true, 8, k_ev><<<grid, 512, 0, stream>>>(
-                    w_bytes, q8_qs, q8_ds, split_partial, split_done, silu_bf16_out, tail_out,
-                    q8_qs_out, q8_ds_out, rows, cols, m, spec.silu_rows, spec.tail_rows,
-                    spec.pre_scale, spec.tail_scale);
-            } else {
-                s8tc_silu_q8_fused_kernel<Fmt, true, 4, k_ev><<<grid, 256, 0, stream>>>(
-                    w_bytes, q8_qs, q8_ds, split_partial, split_done, silu_bf16_out, tail_out,
-                    q8_qs_out, q8_ds_out, rows, cols, m, spec.silu_rows, spec.tail_rows,
-                    spec.pre_scale, spec.tail_scale);
-            }
-        } else {
-            s8tc_silu_q8_fused_kernel<Fmt, false, 4, k_ev><<<grid, 256, 0, stream>>>(
-                w_bytes, q8_qs, q8_ds, split_partial, split_done, silu_bf16_out, tail_out,
-                q8_qs_out, q8_ds_out, rows, cols, m, spec.silu_rows, spec.tail_rows, spec.pre_scale,
-                spec.tail_scale);
-        }
+        s8tc_silu_q8_fused_kernel<Fmt, IsM1, Wpt, std::decay_t<decltype(ev_c)>::value>
+            <<<grid, Wpt * 64, 0, stream>>>(w_bytes, q8_qs, q8_ds, split_partial, split_done,
+                                            silu_bf16_out, tail_out, q8_qs_out, q8_ds_out, rows,
+                                            cols, m, spec.silu_rows, spec.tail_rows, spec.pre_scale,
+                                            spec.tail_scale);
     });
 }
 
@@ -2217,7 +2015,8 @@ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const fl
 
 void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                        const __nv_bfloat16* xn, uint16_t* out_bf16, int32_t* q8_qs_out,
-                       float2* q8_ds_out, const GatedMixSpec& spec, bool use_l2, Stream stream) {
+                       float2* q8_ds_out, const GatedMixSpec& spec, int sms, bool use_l2,
+                       Stream stream) {
     SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && spec.groups == 4 &&
                      (spec.group_dim % 32) == 0 && w.rows == spec.groups * spec.group_dim &&
                      s8tc_supports_format(w.format),
@@ -2226,7 +2025,7 @@ void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, con
     float2* ds_o = spec.emit_q8 ? q8_ds_out : nullptr;
     dispatch_s8tc_fmt(w.format, "dense::s8tc_gated_mix_q8: unsupported format", [&](auto fmt_c) {
         launch_s8tc_gated_mix_fmt<std::decay_t<decltype(fmt_c)>::value>(
-            w, m, q8_qs, q8_ds, xn, out_bf16, qs_o, ds_o, spec, use_l2, stream);
+            w, m, q8_qs, q8_ds, xn, out_bf16, qs_o, ds_o, spec, sms, use_l2, stream);
     });
     CUDA_CHECK(cudaGetLastError());
 }
@@ -2241,7 +2040,7 @@ void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, co
                  "dense::s8tc_silu_q8_fused: invalid descriptor");
     const int row_pairs = (w.rows + 31) >> 5;
     const int n_blks = w.cols >> 5;
-    const int eff_sms = (sms > 0) ? sms : 82;
+    const int eff_sms = std::max(1, sms);
     const int max_partial_tiles = (m == 1) ? 1024 : 512;
     const bool wide_warps = (m == 1) && (n_blks >= 64) && (eff_sms >= row_pairs * 4);
     const int min_blks_per_cta = wide_warps ? 8 : 4;
@@ -2255,9 +2054,23 @@ void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, co
     const dim3 grid(static_cast<unsigned>(row_pairs), static_cast<unsigned>(split_k));
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     dispatch_s8tc_fmt(w.format, "dense::s8tc_silu_q8_fused: unsupported format", [&](auto fmt_c) {
-        launch_s8tc_silu_q8_fmt<std::decay_t<decltype(fmt_c)>::value>(
-            w_bytes, w.rows, w.cols, m, grid, wide_warps, q8_qs, q8_ds, split_partial, split_done,
-            silu_bf16_out, tail_out, q8_qs_out, q8_ds_out, spec, use_l2, stream);
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+        if (m == 1 && wide_warps) {
+            launch_s8tc_silu_q8_cfg<k_fmt, true, 8>(w_bytes, w.rows, w.cols, m, grid, q8_qs, q8_ds,
+                                                    split_partial, split_done, silu_bf16_out,
+                                                    tail_out, q8_qs_out, q8_ds_out, spec, use_l2,
+                                                    stream);
+        } else if (m == 1) {
+            launch_s8tc_silu_q8_cfg<k_fmt, true, 4>(w_bytes, w.rows, w.cols, m, grid, q8_qs, q8_ds,
+                                                    split_partial, split_done, silu_bf16_out,
+                                                    tail_out, q8_qs_out, q8_ds_out, spec, use_l2,
+                                                    stream);
+        } else {
+            launch_s8tc_silu_q8_cfg<k_fmt, false, 4>(w_bytes, w.rows, w.cols, m, grid, q8_qs, q8_ds,
+                                                     split_partial, split_done, silu_bf16_out,
+                                                     tail_out, q8_qs_out, q8_ds_out, spec, use_l2,
+                                                     stream);
+        }
     });
     CUDA_CHECK(cudaGetLastError());
 }
@@ -2273,7 +2086,7 @@ void s8tc_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up, in
                  "dense::s8tc_swiglu_q8: invalid descriptor");
     const int row_pairs = w_gate.rows >> 5;
     const int n_blks = w_gate.cols >> 5;
-    const int eff_sms = (sms > 0) ? sms : 82;
+    const int eff_sms = std::max(1, sms);
     const int max_partial_tiles = (m == 1) ? 1024 : 512;
     int split_k = 1;
     if (row_pairs <= 64) {

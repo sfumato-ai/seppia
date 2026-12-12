@@ -447,32 +447,27 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
     Vec s0 = state_in ? V::template load_state<float>(state_in + off0) : V::zero();
     Vec s1 = state_in ? V::template load_state<float>(state_in + off1) : V::zero();
 
-    auto eval_conv = [&](int c) -> float {
+    auto eval_conv = [&](int c, bool shift) -> float {
         const float4 wv =
             __ldg(reinterpret_cast<const float4*>(conv_w + static_cast<std::size_t>(c) * 4));
         const float h0 = conv_state[0u * ch + c];
         const float h1 = conv_state[1u * ch + c];
         const float h2 = conv_state[2u * ch + c];
         const float xt = __bfloat162float(qkv_raw[c]);
+        if (shift) {
+            conv_state[0u * ch + c] = h1;
+            conv_state[1u * ch + c] = h2;
+            conv_state[2u * ch + c] = xt;
+        }
         return round_bf16(silu_f32(fmaf(wv.w, xt, fmaf(wv.z, h2, fmaf(wv.y, h1, wv.x * h0)))));
     };
 
     const int cq = hk * k_head_dim + tid;
     const int ck = key_dim + cq;
-    s_q[tid] = eval_conv(cq);
-    s_k[tid] = eval_conv(ck);
+    s_q[tid] = eval_conv(cq, false);
+    s_k[tid] = eval_conv(ck, false);
     if (tid < k_cta_rows) {
-        const int cv = 2 * key_dim + h * k_head_dim + j_base + tid;
-        const float4 wv =
-            __ldg(reinterpret_cast<const float4*>(conv_w + static_cast<std::size_t>(cv) * 4));
-        const float h0 = conv_state[0u * ch + cv];
-        const float h1 = conv_state[1u * ch + cv];
-        const float h2 = conv_state[2u * ch + cv];
-        const float xt = __bfloat162float(qkv_raw[cv]);
-        s_v[tid] = round_bf16(silu_f32(fmaf(wv.w, xt, fmaf(wv.z, h2, fmaf(wv.y, h1, wv.x * h0)))));
-        conv_state[0u * ch + cv] = h1;
-        conv_state[1u * ch + cv] = h2;
-        conv_state[2u * ch + cv] = xt;
+        s_v[tid] = eval_conv(2 * key_dim + h * k_head_dim + j_base + tid, true);
     }
     __syncthreads();
 
@@ -511,18 +506,22 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
         V::template store_state<float>(state_out + off1, s1);
     }
 
-    // __threadfence + atomicAdd on head_counters[hk] orders all out stores and Q/K conv_state
-    // reads across every v_head sharing hk before last-CTA norm and in-place Q/K conv_state shift.
+    // Release+acquire __threadfence around atomicAdd on head_counters[hk] orders all out stores
+    // and Q/K conv_state reads across every v_head sharing hk before last-CTA norm and Q/K shift.
     __syncthreads();
     if (tid == 0) {
         __threadfence();
         const int prev = atomicAdd(head_counters + hk, 1);
-        s_is_last = (prev == v_per_k * static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+        const int is_last = (prev == v_per_k * static_cast<int>(gridDim.y) - 1) ? 1 : 0;
+        s_is_last = is_last;
+        if (is_last) {
+            __threadfence();
+            head_counters[hk] = 0;
+        }
     }
     __syncthreads();
     if (!s_is_last) return;
 
-    if (tid == 0) head_counters[hk] = 0;
     for (int vi = wid; vi < v_per_k; vi += k_warps) {
         const int hv = k_tiled_heads ? (vi * k_heads + hk) : (hk * v_per_k + vi);
         const std::size_t hv_base = static_cast<std::size_t>(hv) * k_head_dim;
@@ -530,18 +529,16 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
             out + hv_base, z + hv_base, norm_w, hv, eps, out + hv_base, q8_qs, q8_ds, lane);
     }
 
-    const float q1 = conv_state[1u * ch + cq];
-    const float q2 = conv_state[2u * ch + cq];
-    const float qx = __bfloat162float(qkv_raw[cq]);
-    conv_state[0u * ch + cq] = q1;
-    conv_state[1u * ch + cq] = q2;
-    conv_state[2u * ch + cq] = qx;
-    const float k1 = conv_state[1u * ch + ck];
-    const float k2 = conv_state[2u * ch + ck];
-    const float kx = __bfloat162float(qkv_raw[ck]);
-    conv_state[0u * ch + ck] = k1;
-    conv_state[1u * ch + ck] = k2;
-    conv_state[2u * ch + ck] = kx;
+    auto shift_conv = [&](int c) {
+        const float h1 = conv_state[1u * ch + c];
+        const float h2 = conv_state[2u * ch + c];
+        const float xt = __bfloat162float(qkv_raw[c]);
+        conv_state[0u * ch + c] = h1;
+        conv_state[1u * ch + c] = h2;
+        conv_state[2u * ch + c] = xt;
+    };
+    shift_conv(cq);
+    shift_conv(ck);
 }
 
 template <bool k_tiled_heads, bool k_is_tree, bool k_emit_q8>
@@ -1121,29 +1118,28 @@ bool recurrent_step_conv_norm_gated_q8(
     SEPPIA_CHECK(qkv_raw && conv_w && conv_state && a && b && a_log && dt_bias && z && norm_w &&
                      out,
                  "gdn::recurrent_step_conv_norm_gated_q8: null pointer");
-    const bool aligned = ((reinterpret_cast<std::uintptr_t>(qkv_raw) & 7u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(conv_w) & 15u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(conv_state) & 15u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(norm_w) & 15u) == 0u);
+    const bool aligned =
+        ((reinterpret_cast<std::uintptr_t>(qkv_raw) & 7u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(conv_w) & 15u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(conv_state) & 15u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(out) & 7u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(norm_w) & 15u) == 0u) &&
+        (state_in == nullptr || (reinterpret_cast<std::uintptr_t>(state_in) & 15u) == 0u) &&
+        (state_out == nullptr || (reinterpret_cast<std::uintptr_t>(state_out) & 15u) == 0u);
     if (shape.head_dim != 128 || shape.conv_k != 4 || !aligned || q8_qs == nullptr ||
         q8_ds == nullptr || head_counters == nullptr) {
         return false;
     }
     const dim3 grid(static_cast<unsigned>(shape.v_heads),
                     static_cast<unsigned>(shape.head_dim / k_cta_rows));
-    if (shape.head_map == HeadMap::tiled) {
-        recurrent_step_conv_norm_gated_128_q8_kernel<true><<<grid, k_threads, 0, stream>>>(
-            qkv_raw, conv_w, conv_state, a, b, a_log, dt_bias, a_is_neg_exp, state_in, state_out, z,
-            norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-            shape.v_heads, shape.v_per_k(), shape.rms_eps);
-    } else {
-        recurrent_step_conv_norm_gated_128_q8_kernel<false><<<grid, k_threads, 0, stream>>>(
-            qkv_raw, conv_w, conv_state, a, b, a_log, dt_bias, a_is_neg_exp, state_in, state_out, z,
-            norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-            shape.v_heads, shape.v_per_k(), shape.rms_eps);
-    }
+    dispatch_bool(shape.head_map == HeadMap::tiled, [&](auto tiled_c) {
+        recurrent_step_conv_norm_gated_128_q8_kernel<decltype(tiled_c)::value>
+            <<<grid, k_threads, 0, stream>>>(
+                qkv_raw, conv_w, conv_state, a, b, a_log, dt_bias, a_is_neg_exp, state_in,
+                state_out, z, norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters,
+                shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps);
+    });
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
