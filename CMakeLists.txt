@@ -610,6 +610,7 @@ if(SEPPIA_BUILD_TESTS)
     endif()
 
     seppia_add_test(cpu core_cuda_memory tests/cpu/core_cuda_memory.cpp seppia_core_cuda)
+    seppia_add_test(cpu tier_auto_pin_note tests/cpu/tier_auto_pin_note.cpp seppia_tier_cuda)
     seppia_add_test(cpu nn_ctx tests/cpu/nn_ctx.cpp seppia_nn)
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)

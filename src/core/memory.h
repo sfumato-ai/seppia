@@ -130,7 +130,8 @@ constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::
 
 std::optional<PinnedHost> try_pin(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes,
-                                  std::string* error_out = nullptr);
+                                  std::string* error_out = nullptr,
+                                  const char* perf_key = "host_pin_pageable");
 std::optional<MappedHost> try_map(std::size_t bytes,
                                   std::size_t headroom_bytes = k_default_pin_headroom_bytes);
 

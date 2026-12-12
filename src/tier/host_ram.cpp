@@ -260,7 +260,8 @@ class HostRam final : public Store {
 
 cuda::PinnedHost pin_host(std::size_t budget_bytes) {
     std::string pin_err;
-    auto pinned = cuda::try_pin(budget_bytes, cuda::k_default_pin_headroom_bytes, &pin_err);
+    auto pinned =
+        cuda::try_pin(budget_bytes, cuda::k_default_pin_headroom_bytes, &pin_err, nullptr);
     if (!pinned) {
         std::string msg = "tier::HostRam: failed to allocate " + std::to_string(budget_bytes) +
                           " bytes within RAM budget";
