@@ -280,6 +280,7 @@ class Inkling2Runtime final : public ModelRuntime {
                         kernels::head::SamplerRng& rng);
     void sample_one_row(const float* logits_dev, const kernels::head::SamplingParams& params,
                         kernels::head::SamplerRng& rng, int32_t* out_dev, Stream s);
+    void argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, Stream s);
     int32_t sample_host_token(const float* logits_dev, const kernels::head::SamplingParams& sp,
                               kernels::head::SamplerRng& rng, MappedControlBlock* host_blk,
                               MappedControlBlock* dev_blk, cuda::Event& done, Stream s);
@@ -303,11 +304,15 @@ class Inkling2Runtime final : public ModelRuntime {
                             const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
                             bool record_taps, int& tap, uint16_t* taps, float* msgs_buf,
                             float* y, const nn::Workspace& blas_ws, const gpu::Paths& paths,
-                            const gpu::Paths& no_pdl_paths);
+                            const gpu::Paths& no_pdl_paths, const WideVerifyRuntime* wide);
     void prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer, const BlockTables* bt,
                            const float* hid, bool boundary, bool msgs, const float* msgs_buf,
                            const float* y, float* part, float* y2, const nn::Workspace& blas_ws,
-                           const gpu::Paths& paths);
+                           const gpu::Paths& paths, const WideVerifyRuntime* wide);
+    void run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
+                        const std::vector<ChunkImageSpan>& chunk_imgs,
+                        std::span<const int32_t> chunk_tokens, const BlockTables* bt,
+                        const WideVerifyRuntime* wide, uint16_t*& taps_io, uint16_t*& xf_io);
     void prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
                        const std::vector<ChunkImageSpan>& chunk_imgs,
                        std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
@@ -364,25 +369,32 @@ class Inkling2Runtime final : public ModelRuntime {
 
     bool ensure_wide_verify(Stream s);
     std::size_t measure_wide_scratch(int max_t);
-    void wide_visit_attn(nn::Ctx& c, int v, int l, int p, int t_len, int pos0, int kpos_rows,
-                         const Layer& layer, const ResidualBlocks& rb, const BlockTables* bt,
-                         const float* part, const float* y2, float* hid, const float* base,
-                         const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
-                         bool record_taps, int& tap, uint16_t* taps, float* msgs_buf, float* y,
-                         const nn::Workspace& blas_ws, const gpu::Paths& paths,
-                         const gpu::Paths& no_pdl_paths);
-    void wide_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer, const BlockTables* bt,
-                        const float* hid, bool boundary, bool msgs, const float* msgs_buf,
-                        const float* y, float* part, float* y2, const nn::Workspace& blas_ws,
-                        const gpu::Paths& paths);
-    void wide_pass(nn::Ctx& c, int max_t, int t_len, int pos0, bool record_taps,
-                   std::span<const int32_t> batch_tokens);
     void verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, bool record_taps,
                            bool is_greedy, bool use_pruned_topk,
                            const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
                            const LogitModifier& modifier, TokenConstraint* constraint,
                            draft::Drafter& drafter, Stream s, int& acc_out, int32_t& next_tok_out);
     void commit_wide_state(int pos0, int t_len, int commit_len, Stream s);
+    int finish_linear_verify(int m, MappedControlBlock* host_blk, MappedControlBlock* dev_blk,
+                             std::span<int32_t> round_tokens, Stream s);
+    void verify_constrained_round(int32_t anchor, int pos, int rem_ctx, const draft::Proposal& prop,
+                                  const kernels::head::SamplingParams& sp,
+                                  kernels::head::SamplerRng& rng, const LogitModifier& modifier,
+                                  TokenConstraint* constraint, MappedControlBlock* host_blk,
+                                  MappedControlBlock* dev_blk, Stream s, int& m_out, int& acc_out,
+                                  std::span<int32_t> round_tokens);
+    void verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool forced,
+                             bool has_modifiers, bool use_pruned_topk, int generated_tokens,
+                             const Sampling& sampling, const kernels::control::Widths& widths,
+                             const draft::Proposal& prop, const kernels::head::SamplingParams& sp,
+                             const kernels::head::SamplingParams& sp_topk,
+                             kernels::head::SamplerRng& rng, const LogitModifier& modifier,
+                             MappedControlBlock* host_blk, MappedControlBlock* dev_blk, Stream s,
+                             int& m_out, int& acc_out, std::span<int32_t> round_tokens);
+    void commit_round_state(int pos, int m, int acc, int commit_len, bool is_wide,
+                            bool round_is_tree, bool round_is_dflash_tree, bool allow_async_tree,
+                            uint16_t* taps_m, const std::array<uint8_t, 8>& round_path,
+                            bool& tree_commit_pending, Stream s);
 
     RuntimeConfig cfg_;
     weights::Policy resolved_policy_;

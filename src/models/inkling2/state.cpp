@@ -93,6 +93,56 @@ std::vector<SpanT> build_park_spans(const State& st, CkptPtr ckpt_dev, int token
     return spans;
 }
 
+DecodeOut layout_decode_out(Bump& b, int m, bool has_history) {
+    DecodeOut out{};
+    out.m = m;
+    out.has_history = has_history;
+    const std::size_t mh = static_cast<std::size_t>(m) * k_hidden;
+    out.xf = b.alloc<uint16_t>(mh);
+    out.logits = b.alloc<float>(static_cast<std::size_t>(m) * k_logits_stride);
+    out.taps = b.alloc<uint16_t>(static_cast<std::size_t>(m) * k_num_taps * k_hidden);
+    if (has_history) {
+        out.hist_attn = b.alloc<float>(static_cast<std::size_t>(k_visits) * mh);
+        out.hist_mlp = b.alloc<float>(static_cast<std::size_t>(k_visits) * mh);
+        out.hist_k = b.alloc<float>(static_cast<std::size_t>(k_visits) * m * k_kv_dim);
+        out.hist_v = b.alloc<float>(static_cast<std::size_t>(k_visits) * m * k_kv_dim);
+    }
+    return out;
+}
+
+std::size_t measure_decode_out(int m, bool has_history) {
+    Bump b = Bump::measure();
+    (void)layout_decode_out(b, m, has_history);
+    return b.used_bytes(ScratchArena::k_align_bytes);
+}
+
+std::size_t undo_bytes() noexcept {
+    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
+    return math::align_up(static_cast<std::size_t>(k_visits) * kernels::control::k_conv_row_floats *
+                              sizeof(float),
+                          k_align_bytes) +
+           2 * math::align_up(static_cast<std::size_t>(k_sliding_visits) * k_kv_dim *
+                                  sizeof(uint16_t),
+                              k_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_sliding_visits) * sizeof(int64_t),
+                          k_align_bytes);
+}
+
+std::size_t backup_bytes() noexcept {
+    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
+    return 2 * math::align_up(static_cast<std::size_t>(k_visits) * 3 * k_kv_dim * sizeof(float),
+                              k_align_bytes) +
+           2 * math::align_up(static_cast<std::size_t>(k_visits) * 3 * k_hidden * sizeof(float),
+                              k_align_bytes) +
+           2 * math::align_up(static_cast<std::size_t>(k_sliding_visits) * 8 * k_kv_dim *
+                                  sizeof(uint16_t),
+                              k_align_bytes) +
+           math::align_up(static_cast<std::size_t>(k_sliding_visits) * 8 * sizeof(int64_t),
+                          k_align_bytes);
+}
+
+}
+
 std::size_t count_block_ptrs_per_set() noexcept {
     std::size_t total = 0;
     for (int v = 0; v < k_visits; ++v) {
@@ -163,56 +213,6 @@ void fill_block_tables(std::vector<const float*>& host_pool, const float** dev_p
             push({rb.b2[static_cast<std::size_t>(p)]});
     }
     out.final_blocks_dev = push({rb.b0, rb.b1, rb.b2[2], rb.e[2]});
-}
-
-DecodeOut layout_decode_out(Bump& b, int m, bool has_history) {
-    DecodeOut out{};
-    out.m = m;
-    out.has_history = has_history;
-    const std::size_t mh = static_cast<std::size_t>(m) * k_hidden;
-    out.xf = b.alloc<uint16_t>(mh);
-    out.logits = b.alloc<float>(static_cast<std::size_t>(m) * k_logits_stride);
-    out.taps = b.alloc<uint16_t>(static_cast<std::size_t>(m) * k_num_taps * k_hidden);
-    if (has_history) {
-        out.hist_attn = b.alloc<float>(static_cast<std::size_t>(k_visits) * mh);
-        out.hist_mlp = b.alloc<float>(static_cast<std::size_t>(k_visits) * mh);
-        out.hist_k = b.alloc<float>(static_cast<std::size_t>(k_visits) * m * k_kv_dim);
-        out.hist_v = b.alloc<float>(static_cast<std::size_t>(k_visits) * m * k_kv_dim);
-    }
-    return out;
-}
-
-std::size_t measure_decode_out(int m, bool has_history) {
-    Bump b = Bump::measure();
-    (void)layout_decode_out(b, m, has_history);
-    return b.used_bytes(ScratchArena::k_align_bytes);
-}
-
-std::size_t undo_bytes() noexcept {
-    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
-    return math::align_up(static_cast<std::size_t>(k_visits) * kernels::control::k_conv_row_floats *
-                              sizeof(float),
-                          k_align_bytes) +
-           2 * math::align_up(static_cast<std::size_t>(k_sliding_visits) * k_kv_dim *
-                                  sizeof(uint16_t),
-                              k_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_sliding_visits) * sizeof(int64_t),
-                          k_align_bytes);
-}
-
-std::size_t backup_bytes() noexcept {
-    constexpr std::size_t k_align_bytes = ScratchArena::k_align_bytes;
-    return 2 * math::align_up(static_cast<std::size_t>(k_visits) * 3 * k_kv_dim * sizeof(float),
-                              k_align_bytes) +
-           2 * math::align_up(static_cast<std::size_t>(k_visits) * 3 * k_hidden * sizeof(float),
-                              k_align_bytes) +
-           2 * math::align_up(static_cast<std::size_t>(k_sliding_visits) * 8 * k_kv_dim *
-                                  sizeof(uint16_t),
-                              k_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_sliding_visits) * 8 * sizeof(int64_t),
-                          k_align_bytes);
-}
-
 }
 
 kernels::control::StatePtrs State::control_ptrs() const noexcept {
@@ -361,9 +361,9 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
     kernels::attn::compact_conv(conv_args, stream);
 }
 
-std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stream stream) {
+std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, Stream stream) {
     if (cap_ctx_tokens < 16 || cap_ctx_tokens > (1 << 30)) {
-        throw std::invalid_argument("make_state: cap_ctx_tokens must be in 16..2^30");
+        throw std::invalid_argument("State::create: cap_ctx_tokens must be in 16..2^30");
     }
 #ifdef NDEBUG
     CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 0));
@@ -399,7 +399,7 @@ std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stre
 
     CUDA_CHECK(cudaMemsetAsync(st->k_ring, 0, k_ring_bytes, stream));
     CUDA_CHECK(cudaMemsetAsync(st->v_ring, 0, k_ring_bytes, stream));
-    reset_state(*st, stream);
+    st->reset(stream);
 
     const std::size_t k_cap_bytes = kv::k_bytes(kv_format, cap_ctx_tokens);
     const std::size_t v_cap_bytes = kv::v_bytes(kv_format, cap_ctx_tokens);
@@ -418,19 +418,19 @@ std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stre
     return st;
 }
 
-void reset_state(State& state, Stream stream) {
-    CUDA_CHECK(cudaMemsetAsync(state.ring_pos, 0xFF, k_pos_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(state.conv_k, 0, k_conv_kv_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(state.conv_v, 0, k_conv_kv_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(state.conv_attn, 0, k_conv_h_bytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(state.conv_mlp, 0, k_conv_h_bytes, stream));
-    if (state.k_sink_full != nullptr) {
-        CUDA_CHECK(cudaMemsetAsync(state.k_sink_full, 0, k_seal_sink_bytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(state.v_sink_full, 0, k_seal_sink_bytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(state.k_win_full, 0, k_seal_win_bytes, stream));
-        CUDA_CHECK(cudaMemsetAsync(state.v_win_full, 0, k_seal_win_bytes, stream));
+void State::reset(Stream stream) {
+    CUDA_CHECK(cudaMemsetAsync(ring_pos, 0xFF, k_pos_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_k, 0, k_conv_kv_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_v, 0, k_conv_kv_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_attn, 0, k_conv_h_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(conv_mlp, 0, k_conv_h_bytes, stream));
+    if (k_sink_full != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(k_sink_full, 0, k_seal_sink_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(v_sink_full, 0, k_seal_sink_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(k_win_full, 0, k_seal_win_bytes, stream));
+        CUDA_CHECK(cudaMemsetAsync(v_win_full, 0, k_seal_win_bytes, stream));
     }
-    state.length = 0;
+    length = 0;
 }
 
 std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,

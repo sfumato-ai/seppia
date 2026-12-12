@@ -277,13 +277,15 @@ struct WideVerifyPolicy {
 
     int plan(const draft::Drafter& drafter, std::span<int32_t> draft_out,
              int wide_chunk_cap_tokens, int rem_ctx_tokens, int rem_gen_tokens,
-             float temperature, TokenConstraint* constraint, int& out_raw_tokens) const {
-        out_raw_tokens = 0;
+             float temperature, TokenConstraint* constraint,
+             int* out_raw_tokens = nullptr) const {
+        if (out_raw_tokens != nullptr) *out_raw_tokens = 0;
         if (!allow_sampled && temperature > 0.0f) return 0;
         const int cap = std::min({max_wide_draft_tokens, static_cast<int>(draft_out.size()),
                                   wide_chunk_cap_tokens - 1, rem_ctx_tokens - 1,
                                   rem_gen_tokens - 1});
-        if (cap < max_decode_m) return 0;
+        const int min_cap = out_raw_tokens != nullptr ? max_decode_m : min_wide_draft_tokens;
+        if (cap < min_cap) return 0;
         int raw = drafter.wide_draft_tokens(draft_out.first(static_cast<std::size_t>(cap)),
                                             allow_sampled ? 0.0f : temperature);
         if (constraint != nullptr && constraint->is_active() && raw > 0) {
@@ -291,13 +293,40 @@ struct WideVerifyPolicy {
                 constraint,
                 std::span<const int32_t>(draft_out.data(), static_cast<std::size_t>(raw)));
         }
-        out_raw_tokens = raw;
+        if (out_raw_tokens != nullptr) *out_raw_tokens = raw;
         return bucket_draft_tokens(raw);
     }
 };
 
 static_assert(std::is_trivially_copyable_v<WideVerifyPolicy>);
 static_assert(!std::is_polymorphic_v<WideVerifyPolicy>);
+
+inline bool match_wide_slice(std::span<const int32_t> target_tokens,
+                             std::span<const int32_t> batch_tokens, int off, int& acc_out,
+                             int32_t& next_tok_out) noexcept {
+    const int k_draft = static_cast<int>(batch_tokens.size()) - 1;
+    const int slice_m = static_cast<int>(target_tokens.size());
+    for (int j = 0; j < slice_m; ++j) {
+        const int r = off + j;
+        const int32_t tok = target_tokens[static_cast<std::size_t>(j)];
+        if (r < k_draft) {
+            if (tok == batch_tokens[static_cast<std::size_t>(r + 1)]) {
+                acc_out = r + 1;
+            } else {
+                next_tok_out = tok;
+                return true;
+            }
+        } else {
+            next_tok_out = tok;
+        }
+    }
+    return false;
+}
+
+struct TreeModeGuard {
+    draft::Drafter& drafter;
+    ~TreeModeGuard() noexcept { drafter.set_tree_mode(false, 0.0f, 0.95f, 4); }
+};
 
 struct BitmaskBuf {
     uint32_t* host_words = nullptr;

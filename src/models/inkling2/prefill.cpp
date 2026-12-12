@@ -351,7 +351,8 @@ void Inkling2Runtime::prefill_visit_attn(
     const ResidualBlocks& rb, const BlockTables* bt, const float* part, const float* y2, float* hid,
     const float* base, const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
     bool record_taps, int& tap, uint16_t* taps, float* msgs_buf, float* y,
-    const nn::Workspace& blas_ws, const gpu::Paths& paths, const gpu::Paths& no_pdl_paths) {
+    const nn::Workspace& blas_ws, const gpu::Paths& paths, const gpu::Paths& no_pdl_paths,
+    const WideVerifyRuntime* wide) {
     auto attn_scope = c.scope();
     const auto vu = static_cast<std::size_t>(v);
     const std::size_t slab = static_cast<std::size_t>(t_len) * k_hidden;
@@ -438,6 +439,21 @@ void Inkling2Runtime::prefill_visit_attn(
                           : nn::Workspace{};
 
         if (!c.is_measuring()) {
+            if (wide != nullptr) {
+                const std::size_t kv_row_bytes = static_cast<std::size_t>(k_kv_dim) * sizeof(uint16_t);
+                const std::size_t proj_pitch_bytes =
+                    static_cast<std::size_t>(r_rows) * sizeof(uint16_t);
+                CUDA_CHECK(cudaMemcpy2DAsync(wide->hist_k(v), kv_row_bytes,
+                                             proj.data + k_seg_begin[seg_index(Seg::k)],
+                                             proj_pitch_bytes, kv_row_bytes,
+                                             static_cast<std::size_t>(t_len),
+                                             cudaMemcpyDeviceToDevice, c.stream));
+                CUDA_CHECK(cudaMemcpy2DAsync(wide->hist_v(v), kv_row_bytes,
+                                             proj.data + k_seg_begin[seg_index(Seg::v)],
+                                             proj_pitch_bytes, kv_row_bytes,
+                                             static_cast<std::size_t>(t_len),
+                                             cudaMemcpyDeviceToDevice, c.stream));
+            }
             if (!layer.full) {
                 const int tail_rows = kpos_rows - (k_window + t_len);
                 if (tail_rows > 0) {
@@ -480,9 +496,17 @@ void Inkling2Runtime::prefill_visit_attn(
                 ap.v_out = vrows.data;
                 ap.out_fp8 = false;
                 attn::prep(ap, c.stream);
+                if (wide != nullptr && kv::is_sealed(state_->kv_format)) {
+                    const std::size_t full_bytes =
+                        static_cast<std::size_t>(t_len) * k_kv_dim * sizeof(uint16_t);
+                    CUDA_CHECK(cudaMemcpyAsync(wide->full_k(fi), krows.data, full_bytes,
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                    CUDA_CHECK(cudaMemcpyAsync(wide->full_v(fi), vrows.data, full_bytes,
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                }
                 attn::pack_kv(state_->kv_cache_view(), fi, krows.data, vrows.data, t_len, pos0,
                               c.stream);
-                if (kv::is_sealed(state_->kv_format) && pos0 == 0) {
+                if (wide == nullptr && kv::is_sealed(state_->kv_format) && pos0 == 0) {
                     at.k = krows.data;
                     at.v = vrows.data;
                     at.aux = nullptr;
@@ -523,12 +547,23 @@ void Inkling2Runtime::prefill_visit_attn(
                 int64_t* rpos = state_->ring_pos_at(ri);
                 attn::ring_gather(k_ring, v_ring, rpos, pos0, t_len, krows.data, vrows.data,
                                   kpos.data, kpos_rows, c.stream);
-                ap.k_out = krows.data + static_cast<std::size_t>(k_window) * k_kv_dim;
-                ap.v_out = vrows.data + static_cast<std::size_t>(k_window) * k_kv_dim;
+                uint16_t* const new_k = krows.data + static_cast<std::size_t>(k_window) * k_kv_dim;
+                uint16_t* const new_v = vrows.data + static_cast<std::size_t>(k_window) * k_kv_dim;
+                ap.k_out = new_k;
+                ap.v_out = new_v;
                 ap.out_fp8 = false;
                 attn::prep(ap, c.stream);
-                attn::ring_update(krows.data, vrows.data, pos0, t_len, k_ring, v_ring, rpos,
-                                  c.stream);
+                if (wide != nullptr) {
+                    const std::size_t ring_bytes =
+                        static_cast<std::size_t>(t_len) * k_kv_dim * sizeof(uint16_t);
+                    CUDA_CHECK(cudaMemcpyAsync(wide->ring_k(ri), new_k, ring_bytes,
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                    CUDA_CHECK(cudaMemcpyAsync(wide->ring_v(ri), new_v, ring_bytes,
+                                               cudaMemcpyDeviceToDevice, c.stream));
+                } else {
+                    attn::ring_update(krows.data, vrows.data, pos0, t_len, k_ring, v_ring, rpos,
+                                      c.stream);
+                }
                 attn::key_tile_bounds(kpos.data, k_window + t_len, bounds.data, c.stream);
                 at.k = krows.data;
                 at.v = vrows.data;
@@ -539,10 +574,14 @@ void Inkling2Runtime::prefill_visit_attn(
                 at.window = k_window;
             }
 
-            dense::conv_state_update(state_->conv_k_at(v), proj.data + k_seg_begin[seg_index(Seg::k)], r_rows,
-                                     t_len, k_kv_dim, c.stream);
-            dense::conv_state_update(state_->conv_v_at(v), proj.data + k_seg_begin[seg_index(Seg::v)], r_rows,
-                                     t_len, k_kv_dim, c.stream);
+            if (wide == nullptr) {
+                dense::conv_state_update(state_->conv_k_at(v),
+                                         proj.data + k_seg_begin[seg_index(Seg::k)], r_rows, t_len,
+                                         k_kv_dim, c.stream);
+                dense::conv_state_update(state_->conv_v_at(v),
+                                         proj.data + k_seg_begin[seg_index(Seg::v)], r_rows, t_len,
+                                         k_kv_dim, c.stream);
+            }
 
             at.rel = rel16.data;
             at.rel_proj = layer.rel_proj;
@@ -559,8 +598,14 @@ void Inkling2Runtime::prefill_visit_attn(
     if (!c.is_measuring()) {
         dense::static_conv(wo_out.data, k_hidden, t_len, k_hidden, layer.attn_conv,
                            state_->conv_attn_at(v), y, c.stream);
-        dense::conv_state_update(state_->conv_attn_at(v), wo_out.data, k_hidden, t_len, k_hidden,
-                                 c.stream);
+        if (wide != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(wide->hist_attn(v), wo_out.data,
+                                       static_cast<std::size_t>(t_len) * k_hidden * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToDevice, c.stream));
+        } else {
+            dense::conv_state_update(state_->conv_attn_at(v), wo_out.data, k_hidden, t_len, k_hidden,
+                                     c.stream);
+        }
     }
 }
 
@@ -568,7 +613,7 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
                                         const BlockTables* bt, const float* hid, bool boundary,
                                         bool msgs, const float* msgs_buf, const float* y,
                                         float* part, float* y2, const nn::Workspace& blas_ws,
-                                        const gpu::Paths& paths) {
+                                        const gpu::Paths& paths, const WideVerifyRuntime* wide) {
     auto mlp_scope = c.scope();
     const auto vu = static_cast<std::size_t>(v);
     const std::size_t slab = static_cast<std::size_t>(t_len) * k_hidden;
@@ -613,22 +658,30 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
     if (!c.is_measuring()) {
         dense::static_conv(reinterpret_cast<const uint16_t*>(moe_sum.data), k_hidden, t_len,
                            k_hidden, layer.mlp_conv, state_->conv_mlp_at(v), y2, c.stream);
-        dense::conv_state_update(state_->conv_mlp_at(v),
-                                 reinterpret_cast<const uint16_t*>(moe_sum.data), k_hidden, t_len,
-                                 k_hidden, c.stream);
+        if (wide != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(wide->hist_mlp(v), moe_sum.data,
+                                       static_cast<std::size_t>(t_len) * k_hidden * sizeof(uint16_t),
+                                       cudaMemcpyDeviceToDevice, c.stream));
+        } else {
+            dense::conv_state_update(state_->conv_mlp_at(v),
+                                     reinterpret_cast<const uint16_t*>(moe_sum.data), k_hidden,
+                                     t_len, k_hidden, c.stream);
+        }
     }
 }
 
-void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
-                                    bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
-                                    std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
-                                    bool emit_last_logits) {
+void Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
+                                     bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
+                                     std::span<const int32_t> chunk_tokens, const BlockTables* bt,
+                                     const WideVerifyRuntime* wide, uint16_t*& taps_io,
+                                     uint16_t*& xf_io) {
     const ResidualBlocks rb = alloc_residual_blocks(c, max_chunk);
     auto part = c.alloc<float>(t_len, k_hidden);
     auto y = c.alloc<float>(t_len, k_hidden);
     auto y2 = c.alloc<float>(t_len, k_hidden);
-    auto taps =
-        record_taps ? c.alloc<uint16_t>(t_len, k_num_taps * k_hidden) : nn::Tensor<uint16_t>{};
+    if (wide == nullptr && record_taps) {
+        taps_io = c.alloc<uint16_t>(t_len, k_num_taps * k_hidden).data;
+    }
     auto blas_ws = c.alloc_ws(blas::k_default_workspace_bytes);
 
     const gpu::Paths& paths = cfg_.profile.precision.paths;
@@ -637,10 +690,18 @@ void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
 
     prefill_embed_chunk(c, t_len, rb, chunk_imgs, chunk_tokens, no_pdl_paths);
 
-    const BlockTables* bt = c.is_measuring() ? nullptr : &scratch_->prefill_tables;
     const int kpos_rows = math::align_up(k_window + t_len, attn::k_prefill_key_tile);
     SEPPIA_CHECK(kpos_rows / attn::k_prefill_key_tile <= attn::k_prefill_max_tiles,
-                 "inkling2: prefill_chunk_tokens exceeds attention key-tile limit");
+                 "inkling2: chunk length exceeds attention key-tile limit");
+
+    if (!c.is_measuring() && wide != nullptr && wide->is_sealed) {
+        const std::size_t win_bytes =
+            static_cast<std::size_t>(k_full_visits) * kv::seal_win_visit_bytes();
+        CUDA_CHECK(cudaMemcpyAsync(wide->seal_win_k_base, state_->k_win_full, win_bytes,
+                                   cudaMemcpyDeviceToDevice, c.stream));
+        CUDA_CHECK(cudaMemcpyAsync(wide->seal_win_v_base, state_->v_win_full, win_bytes,
+                                   cudaMemcpyDeviceToDevice, c.stream));
+    }
 
     int prev_v = -1;
     int tap = 0;
@@ -659,29 +720,43 @@ void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
         auto msgs_buf = msgs ? c.alloc<float>(4 * t_len, k_hidden) : nn::Tensor<float>{};
 
         prefill_visit_attn(c, v, l, p, t_len, pos0, kpos_rows, layer, rb, bt, part.data, y2.data,
-                           hid, base, write, prev_mlp_edit, msgs, record_taps, tap, taps.data,
-                           msgs_buf.data, y.data, blas_ws, paths, no_pdl_paths);
+                           hid, base, write, prev_mlp_edit, msgs, record_taps, tap, taps_io,
+                           msgs_buf.data, y.data, blas_ws, paths, no_pdl_paths, wide);
         prefill_visit_moe(c, v, t_len, layer, bt, hid, boundary, msgs, msgs_buf.data, y.data,
-                          part.data, y2.data, blas_ws, paths);
+                          part.data, y2.data, blas_ws, paths, wide);
         prev_v = v;
     }
 
-    auto xf = c.alloc<uint16_t>(t_len, k_hidden);
+    if (wide == nullptr) {
+        xf_io = c.alloc<uint16_t>(t_len, k_hidden).data;
+    }
     if (c.is_measuring()) return;
 
     dense::Mix fp = make_mix_args(t_len, bt->final_blocks_dev, 4, part.data, y2.data,
                                   edit_.mlp_at(prev_v), nullptr, weights_->final_query, 1,
-                                  weights_->final_norm, xf.data, nullptr);
+                                  weights_->final_norm, xf_io, nullptr);
     dense::block_residual_prefill(fp, c.stream);
 
     if (record_taps) {
         CUDA_CHECK(cudaMemcpy2DAsync(
-            taps.data + static_cast<std::size_t>(k_num_taps - 1) * k_hidden,
-            static_cast<std::size_t>(k_num_taps) * k_hidden * sizeof(uint16_t), xf.data,
+            taps_io + static_cast<std::size_t>(k_num_taps - 1) * k_hidden,
+            static_cast<std::size_t>(k_num_taps) * k_hidden * sizeof(uint16_t), xf_io,
             static_cast<std::size_t>(k_hidden) * sizeof(uint16_t),
             static_cast<std::size_t>(k_hidden) * sizeof(uint16_t), static_cast<std::size_t>(t_len),
             cudaMemcpyDeviceToDevice, c.stream));
     }
+}
+
+void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
+                                    bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
+                                    std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
+                                    bool emit_last_logits) {
+    const BlockTables* bt = c.is_measuring() ? nullptr : &scratch_->prefill_tables;
+    uint16_t* taps_ptr = nullptr;
+    uint16_t* xf_ptr = nullptr;
+    run_chunk_pass(c, max_chunk, t_len, pos0, record_taps, chunk_imgs, chunk_tokens, bt, nullptr,
+                   taps_ptr, xf_ptr);
+    if (c.is_measuring()) return;
 
     if (drafter != nullptr) {
         std::span<const int32_t> draft_toks = chunk_tokens;
@@ -690,11 +765,13 @@ void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
             draft::sanitize_tokens(chunk_tokens, sanitized, k_image_placeholder_token_id);
             draft_toks = sanitized;
         }
-        drafter->note_prompt(draft_toks, record_taps ? taps.data : nullptr, pos0, c.stream);
+        drafter->note_prompt(draft_toks, record_taps ? taps_ptr : nullptr, pos0, c.stream);
     }
 
     if (emit_last_logits) {
-        dense::head(xf.data + static_cast<std::size_t>(t_len - 1) * k_hidden, 1, weights_->unembed,
+        gpu::Paths no_pdl_paths = cfg_.profile.precision.paths;
+        no_pdl_paths.pdl = gpu::PdlMode::off;
+        dense::head(xf_ptr + static_cast<std::size_t>(t_len - 1) * k_hidden, 1, weights_->unembed,
                     scratch_->checkpoint_logits_dev, cfg_.facts, no_pdl_paths, c.stream);
     }
 }

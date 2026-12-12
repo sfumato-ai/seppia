@@ -1217,26 +1217,40 @@ bool test_wide_verify_policy() {
     int raw = -1;
 
     d.avail_tokens = 12;
-    ok &= pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, raw) == 0;
+    ok &= pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, &raw) == 0;
     ok &= raw == 12;
 
     d.avail_tokens = 70;
-    ok &= pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, raw) == 63;
+    ok &= pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr, &raw) == 63;
     ok &= raw == 70 && buf[0] == 1000 && buf[62] == 1062;
+    ok &= pol.plan(d, buf, 128, 256, 256, 0.0f, nullptr) == 63;
 
-    ok &= pol.plan(d, buf, 32, 256, 256, 0.7f, nullptr, raw) == 31;
+    ok &= pol.plan(d, buf, 32, 256, 256, 0.7f, nullptr, &raw) == 31;
     ok &= raw == 31;
 
-    ok &= pol.plan(d, buf, 128, 20, 256, 0.0f, nullptr, raw) == 15;
+    ok &= pol.plan(d, buf, 128, 20, 256, 0.0f, nullptr, &raw) == 15;
     ok &= raw == 19;
 
-    ok &= pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr, raw) == 0;
+    ok &= pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr, &raw) == 0;
     ok &= raw == 9;
+    ok &= pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr) == 0;
 
     models::WideVerifyPolicy greedy_only = pol;
     greedy_only.allow_sampled = false;
-    ok &= greedy_only.plan(d, buf, 128, 256, 256, 0.7f, nullptr, raw) == 0;
+    ok &= greedy_only.plan(d, buf, 128, 256, 256, 0.7f, nullptr, &raw) == 0;
     ok &= raw == 0;
+
+    const std::array<int32_t, 5> batch = {99, 10, 20, 30, 40};
+    const std::array<int32_t, 5> hit_mismatch = {10, 20, 77, 40, 50};
+    int acc = 0;
+    int32_t next_tok = -1;
+    ok &= models::match_wide_slice(hit_mismatch, batch, 0, acc, next_tok);
+    ok &= acc == 2 && next_tok == 77;
+    const std::array<int32_t, 5> hit_all = {10, 20, 30, 40, 88};
+    acc = 0;
+    next_tok = -1;
+    ok &= !models::match_wide_slice(hit_all, batch, 0, acc, next_tok);
+    ok &= acc == 4 && next_tok == 88;
 
     std::printf("%s WideVerifyPolicy bucketing & bounds\n", ok ? "PASS" : "FAIL");
     return ok;

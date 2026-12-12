@@ -167,6 +167,8 @@ struct State {
     void compact_tree(int pos0, int m, const uint8_t* path, int path_len,
                       const kernels::control::VerifyBackup& backup,
                       const float* const hist[4], Stream stream);
+    static std::unique_ptr<State> create(int cap_ctx_tokens, kv::Format kv_format, Stream stream);
+    void reset(Stream stream);
 };
 
 struct ScratchArena {
@@ -240,7 +242,8 @@ struct ScratchArena {
     const BlockTables& tables(int m) const;
 };
 
-std::unique_ptr<State> make_state(int cap_ctx_tokens, kv::Format kv_format, Stream stream);
-void reset_state(State& state, Stream stream);
+std::size_t count_block_ptrs_per_set() noexcept;
+void fill_block_tables(std::vector<const float*>& host_pool, const float** dev_pool_base,
+                       const ResidualBlocks& rb, BlockTables& out);
 
 }

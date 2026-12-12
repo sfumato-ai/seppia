@@ -69,7 +69,7 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
     }
 
-    state_ = make_state(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get());
+    state_ = State::create(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get());
 
     init_segments();
     const int max_chunk = std::max(1, cfg_.profile.prefill_chunk_tokens);
@@ -109,9 +109,11 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
 Inkling2Runtime::~Inkling2Runtime() {
     cuda::drain_teardown(stream_.get());
+    cuda::drain_teardown(capture_stream_.get());
     verify_switch_graph_.reset();
     greedy_step1_graph_.reset();
     topk_step1_graphs_.clear();
+    dflash_tree_.graphs.clear();
     for (cuda::Graph& g : step_graphs_) g.reset();
     tree_spec_.reset_graphs();
     if (scratch_ != nullptr) scratch_->greedy_accept_graph.reset();
@@ -177,7 +179,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     }
     state_->map_ctx(fitted_ctx_tokens, stream_.get());
     scratch_->reset_counters(stream_.get());
-    inkling2::reset_state(*state_, stream_.get());
+    state_->reset(stream_.get());
 
     if (can_use_pruned_unembed() && !pruned_unembed_.ready) {
         const int rows = std::min(weights_->unembed.rows, k_vocab_unpadded);
@@ -210,6 +212,8 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     has_verify_switch_ = false;
     greedy_step1_graph_.reset();
     topk_step1_graphs_.clear();
+    dflash_tree_.graphs.clear();
+    dflash_tree_.warmed = false;
     scratch_->greedy_accept_graph.reset();
     scratch_->has_greedy_accept_graph = false;
     tree_spec_.reset_graphs();
@@ -267,7 +271,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
             greedy_step1_graph_.instantiate(stream_.get());
         }
 
-        inkling2::reset_state(*state_, stream_.get());
+        state_->reset(stream_.get());
         scratch_->reset_counters(stream_.get());
         cuda::sync_setup(stream_.get());
     }
@@ -305,10 +309,10 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
                 has_verify_switch_ = true;
                 perf::state().spec_graph.hit(true);
 
-                if (auto* dspark = dynamic_cast<draft::DeviceDrafter*>(drafter_);
-                    dspark != nullptr && has_width(2) && has_width(4) && has_width(8) &&
-                    tree_spec_.record_host.data() != nullptr) {
-                    const auto* tprop = dspark->tree_proposal_dev();
+                if (drafter_->supports_device_overlap() && has_width(2) && has_width(4) &&
+                    has_width(8) && tree_spec_.record_host.data() != nullptr) {
+                    const auto* tprop = static_cast<const kernels::draft::TreeProposal*>(
+                        drafter_->native_tree_proposal_dev());
                     if (tprop != nullptr) {
                         for (int wm : {4, 8}) {
                             ctrl::set_step_inputs(zero_toks.data(), wm, 0, scratch_->token_dev,
@@ -316,7 +320,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
                             run_decode(wm, scratch_->pos_dev, true, record_taps, stream_.get(),
                                        tprop->mask, tprop->pos_delta);
                         }
-                        inkling2::reset_state(*state_, stream_.get());
+                        state_->reset(stream_.get());
                         scratch_->reset_counters(stream_.get());
                         cuda::sync_setup(stream_.get());
 
@@ -354,13 +358,13 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
 #endif
     }
 
-    inkling2::reset_state(*state_, stream_.get());
+    state_->reset(stream_.get());
     scratch_->reset_counters(stream_.get());
     cuda::sync_setup(stream_.get());
 }
 
 void Inkling2Runtime::reset_state() {
-    inkling2::reset_state(*state_, stream_.get());
+    state_->reset(stream_.get());
     scratch_->reset_counters(stream_.get());
 }
 
@@ -459,6 +463,15 @@ void Inkling2Runtime::sample_one_row(const float* logits_dev, const head::Sampli
     } else {
         sampler.sample(c, {logits_dev, 1, k_vocab_unpadded}, rng, out_dev, k_logits_stride, hws);
     }
+}
+
+void Inkling2Runtime::argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, Stream s) {
+    nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+    nn::Sampler sampler{};
+    head::Workspace hws{};
+    hws.counters = scratch_->head_counters;
+    hws.counter_bytes = scratch_->head_counter_bytes;
+    sampler.argmax(c, {logits_dev, rows, k_vocab_unpadded}, out_dev, k_logits_stride, hws);
 }
 
 int32_t Inkling2Runtime::sample_host_token(const float* logits_dev, const head::SamplingParams& sp,
