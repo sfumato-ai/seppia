@@ -729,15 +729,16 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('param-temp').value = hasTemp ? String(cfg.temperature) : '0.7';
     txt('param-temp-val', hasTemp ? Number(cfg.temperature).toFixed(2) : 'default');
     $('param-temp-clear').classList.toggle('hidden', !hasTemp);
-    $('param-max').value = cfg.maxTokens ?? '';
-    $('param-top-p').value = cfg.topP ?? '';
-    $('param-top-k').value = cfg.topK ?? '';
-    $('param-min-p').value = cfg.minP ?? '';
-    $('param-pres-pen').value = cfg.presencePenalty ?? '';
-    $('param-freq-pen').value = cfg.frequencyPenalty ?? '';
-    $('param-rep-pen').value = cfg.repeatPenalty ?? '';
-    $('param-seed').value = cfg.seed ?? '';
-    $('param-system').value = cfg.systemPrompt || '';
+    const setField = (id, v) => { const el = $(id); if (document.activeElement !== el) el.value = v; };
+    setField('param-max', cfg.maxTokens ?? '');
+    setField('param-top-p', cfg.topP ?? '');
+    setField('param-top-k', cfg.topK ?? '');
+    setField('param-min-p', cfg.minP ?? '');
+    setField('param-pres-pen', cfg.presencePenalty ?? '');
+    setField('param-freq-pen', cfg.frequencyPenalty ?? '');
+    setField('param-rep-pen', cfg.repeatPenalty ?? '');
+    setField('param-seed', cfg.seed ?? '');
+    setField('param-system', cfg.systemPrompt || '');
     $('params-dot').classList.toggle('hidden', !(hasTemp || cfg.topP != null || cfg.topK != null || cfg.minP != null || cfg.presencePenalty != null || cfg.frequencyPenalty != null || cfg.repeatPenalty != null || cfg.seed != null || cfg.maxTokens != null || cfg.systemPrompt?.trim()));
   }
 
@@ -1286,6 +1287,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   on('param-freq-pen', 'input', () => { const raw = $('param-freq-pen').value.trim(); const v = parseFloat(raw); cfg.frequencyPenalty = raw !== '' && v >= -2 && v <= 2 ? v : null; saveCfg(); });
   on('param-rep-pen', 'input', () => { const raw = $('param-rep-pen').value.trim(); const v = parseFloat(raw); cfg.repeatPenalty = raw !== '' && v > 0 ? v : null; saveCfg(); });
   on('param-seed', 'input', () => { const raw = $('param-seed').value.trim(); const v = parseInt(raw, 10); cfg.seed = raw !== '' && Number.isInteger(v) ? v : null; saveCfg(); });
+  ['param-max', 'param-top-p', 'param-top-k', 'param-min-p', 'param-pres-pen', 'param-freq-pen', 'param-rep-pen', 'param-seed'].forEach((id) => on(id, 'blur', syncSettings));
   on('param-system', 'input', () => { cfg.systemPrompt = $('param-system').value; saveCfg(); });
   on('effort-select', 'change', () => { cfg.effort = $('effort-select').value; saveCfg(); });
   on('image-input', 'change', () => { addImages($('image-input').files); $('image-input').value = ''; });
