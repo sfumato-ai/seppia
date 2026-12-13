@@ -40,8 +40,30 @@ namespace {
 constexpr double k_mib_bytes = 1048576.0;
 constexpr double k_gib_bytes = 1073741824.0;
 
-bool is_float_storage(weights::Storage s) noexcept {
+constexpr bool is_float_storage(weights::Storage s) noexcept {
     return s == weights::Storage::bf16 || s == weights::Storage::f16 || s == weights::Storage::f32;
+}
+
+constexpr weights::ExpertFormat choose_mixed_gate_up_format(weights::Storage sg,
+                                                            weights::Storage su) noexcept {
+    if (is_float_storage(sg) || is_float_storage(su)) return weights::ExpertFormat::bf16;
+    return weights::ExpertFormat::q8_0;
+}
+
+constexpr weights::Storage mixed_gate_up_storage(weights::ExpertFormat fmt) noexcept {
+    return fmt == weights::ExpertFormat::bf16 ? weights::Storage::bf16 : weights::Storage::q8_0;
+}
+
+constexpr std::size_t mixed_gate_up_row_bytes(weights::ExpertFormat fmt, int hidden) noexcept {
+    return fmt == weights::ExpertFormat::bf16
+               ? static_cast<std::size_t>(hidden) * sizeof(uint16_t)
+               : static_cast<std::size_t>(hidden / 32) * std::size_t{34};
+}
+
+bool is_uniform_separate_gate_up(const checkpoint::TensorInfo& wg,
+                                 const checkpoint::TensorInfo& wu) noexcept {
+    return wg.storage == wu.storage && wg.bytes == wu.bytes &&
+           model::storage_to_expert(wg.storage).has_value();
 }
 
 bool has_exl3_module(const checkpoint::Bundle& bundle, std::string_view stem) {
@@ -433,7 +455,8 @@ class Loader {
 
     ~Loader() noexcept {
         if (quant_stage_ || q8_stage_ || exl3_stage_ || exl3_f32_stage_ || exl3_bad_cnt_ ||
-            lora_wbf_stage_ || lora_raw_stage_ || lora_factor_stage_ || lora_fold_scratch_) {
+            lora_wbf_stage_ || lora_raw_stage_ || lora_factor_stage_ || lora_fold_scratch_ ||
+            mixed_stage_) {
             cuda::drain_teardown(stream_);
         }
     }
@@ -450,11 +473,15 @@ class Loader {
         lora_raw_stage_.reset();
         lora_factor_stage_.reset();
         lora_fold_scratch_.reset();
+        mixed_stage_.reset();
         nvfp4_raw_.clear();
         nvfp4_raw_.shrink_to_fit();
         exl3_suh_buf_.clear();
         exl3_suh_buf_.shrink_to_fit();
     }
+
+    int mixed_gate_up_layers() const noexcept { return mixed_gate_up_layers_; }
+    std::size_t mixed_gate_up_bytes() const noexcept { return mixed_gate_up_bytes_; }
 
     int exl3_dense_count() const noexcept { return exl3_dense_count_; }
     int exl3_transcoded_count() const noexcept { return exl3_transcoded_count_; }
@@ -1613,34 +1640,63 @@ class Loader {
         } else {
             const checkpoint::TensorInfo& wg = bundle_.require(pfx + "ffn_gate_exps.weight");
             const checkpoint::TensorInfo& wu = bundle_.require(pfx + "ffn_up_exps.weight");
-            SEPPIA_CHECK(wg.storage == wu.storage && wg.bytes == wu.bytes,
-                         "qwen4 load: mismatched separate gate/up expert tensors");
-            const auto fmt = model::storage_to_expert(wg.storage);
-            SEPPIA_CHECK(fmt.has_value(), "qwen4 load: unsupported separate expert format");
-            SEPPIA_CHECK((wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
-                         "qwen4 load: expert byte alignment mismatch");
-            const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
-            if (on_host) {
-                cuda::PinnedHost& m = alloc_host(wg.bytes + wu.bytes, wg.name + "+" + wu.name);
-                std::byte* dst = m.data();
-                for (int e = 0; e < num_experts; ++e) {
-                    const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
-                    const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
-                    queue_host_slice(wg, dst + dst_off, src_off, exp_bytes);
-                    queue_host_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+            if (is_uniform_separate_gate_up(wg, wu)) {
+                const auto fmt = model::storage_to_expert(wg.storage);
+                SEPPIA_CHECK(fmt.has_value(), "qwen4 load: unsupported separate expert format");
+                SEPPIA_CHECK((wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
+                             "qwen4 load: expert byte alignment mismatch");
+                const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
+                if (on_host) {
+                    cuda::PinnedHost& m = alloc_host(wg.bytes + wu.bytes, wg.name + "+" + wu.name);
+                    std::byte* dst = m.data();
+                    for (int e = 0; e < num_experts; ++e) {
+                        const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
+                        const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
+                        queue_host_slice(wg, dst + dst_off, src_off, exp_bytes);
+                        queue_host_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                    }
+                    ex.w13 = m.device_ptr();
+                } else {
+                    auto* dst = static_cast<std::byte*>(heap_.alloc(wg.bytes + wu.bytes, 256));
+                    for (int e = 0; e < num_experts; ++e) {
+                        const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
+                        const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
+                        queue_slice(wg, dst + dst_off, src_off, exp_bytes);
+                        queue_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                    }
+                    ex.w13 = dst;
                 }
-                ex.w13 = m.device_ptr();
+                ex.w13_format = *fmt;
             } else {
-                auto* dst = static_cast<std::byte*>(heap_.alloc(wg.bytes + wu.bytes, 256));
-                for (int e = 0; e < num_experts; ++e) {
-                    const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
-                    const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * exp_bytes;
-                    queue_slice(wg, dst + dst_off, src_off, exp_bytes);
-                    queue_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                SEPPIA_CHECK(wg.shape.size() == 3 && wu.shape.size() == 3 && wg.shape == wu.shape &&
+                                 wg.shape[0] == hidden && wg.shape[1] == inter &&
+                                 wg.shape[2] == num_experts,
+                             "qwen4 load: mismatched separate gate/up expert shapes");
+                SEPPIA_CHECK(hidden > 0 && inter > 0 && num_experts > 0 && (hidden % 32) == 0,
+                             "qwen4 load: invalid separate gate/up expert dimensions");
+                const weights::ExpertFormat target_fmt =
+                    choose_mixed_gate_up_format(wg.storage, wu.storage);
+                const std::size_t dst_half_bytes =
+                    static_cast<std::size_t>(inter) * mixed_gate_up_row_bytes(target_fmt, hidden);
+                const std::size_t dst_total_bytes =
+                    static_cast<std::size_t>(num_experts) * 2u * dst_half_bytes;
+                std::byte* dst_host = nullptr;
+                std::byte* dst_dev = nullptr;
+                if (on_host) {
+                    cuda::PinnedHost& m =
+                        alloc_host(dst_total_bytes, wg.name + "+" + wu.name);
+                    dst_host = m.data();
+                    ex.w13 = m.device_ptr();
+                } else {
+                    dst_dev = static_cast<std::byte*>(heap_.alloc(dst_total_bytes, 256));
+                    ex.w13 = dst_dev;
                 }
-                ex.w13 = dst;
+                load_mixed_separate_gate_up(wg, wu, num_experts, inter, hidden, dst_host, dst_dev,
+                                            target_fmt);
+                ex.w13_format = target_fmt;
+                ++mixed_gate_up_layers_;
+                mixed_gate_up_bytes_ += math::align_up(dst_total_bytes, std::size_t{256});
             }
-            ex.w13_format = *fmt;
         }
 
         const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "ffn_down_exps.weight");
@@ -1649,6 +1705,192 @@ class Loader {
     }
 
   private:
+    void load_mixed_half_float(const checkpoint::TensorInfo& t, std::size_t half_idx,
+                               int num_experts, int inter, int hidden, std::byte* dst_host,
+                               std::byte* dst_dev) {
+        const std::size_t exp_elems = static_cast<std::size_t>(inter) * static_cast<std::size_t>(hidden);
+        const std::size_t dst_half_bytes = exp_elems * sizeof(uint16_t);
+        const std::size_t src_exp_bytes =
+            exp_elems * (t.storage == weights::Storage::f32 ? sizeof(float) : sizeof(uint16_t));
+        const int chunk = std::max(
+            1, std::min(num_experts,
+                        static_cast<int>((std::size_t{16} << 20) /
+                                         std::max<std::size_t>(dst_half_bytes, 1))));
+        std::vector<std::byte> raw_buf(static_cast<std::size_t>(chunk) * src_exp_bytes);
+        std::vector<uint16_t> bf_buf(static_cast<std::size_t>(chunk) * exp_elems);
+        for (int e0 = 0; e0 < num_experts; e0 += chunk) {
+            const int cnt = std::min(chunk, num_experts - e0);
+            const std::size_t src_off = static_cast<std::size_t>(e0) * src_exp_bytes;
+            const std::size_t src_len = static_cast<std::size_t>(cnt) * src_exp_bytes;
+            uploader_.read_host(raw_buf.data(), t.mapped, t.file_offset + src_off, src_len,
+                                t.mapped ? nullptr : (t.data + src_off));
+            const std::size_t n = static_cast<std::size_t>(cnt) * exp_elems;
+            if (t.storage == weights::Storage::f32) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    float v = 0.0f;
+                    std::memcpy(&v, raw_buf.data() + i * sizeof(float), sizeof(float));
+                    bf_buf[i] = f32_to_bf16(v);
+                }
+            } else {
+                for (std::size_t i = 0; i < n; ++i) {
+                    uint16_t h = 0;
+                    std::memcpy(&h, raw_buf.data() + i * sizeof(uint16_t), sizeof(uint16_t));
+                    bf_buf[i] = f32_to_bf16(f16_to_f32(h));
+                }
+            }
+            if (dst_host != nullptr) {
+                for (int k = 0; k < cnt; ++k) {
+                    const std::size_t dst_off =
+                        (static_cast<std::size_t>(e0 + k) * 2u + half_idx) * dst_half_bytes;
+                    std::memcpy(dst_host + dst_off,
+                                bf_buf.data() + static_cast<std::size_t>(k) * exp_elems,
+                                dst_half_bytes);
+                }
+            } else {
+                std::vector<cuda::UploadSlice> slices;
+                slices.reserve(static_cast<std::size_t>(cnt));
+                for (int k = 0; k < cnt; ++k) {
+                    const std::size_t dst_off =
+                        (static_cast<std::size_t>(e0 + k) * 2u + half_idx) * dst_half_bytes;
+                    slices.push_back(cuda::UploadSlice{
+                        nullptr,
+                        0,
+                        dst_half_bytes,
+                        dst_dev + dst_off,
+                        reinterpret_cast<const std::byte*>(
+                            bf_buf.data() + static_cast<std::size_t>(k) * exp_elems),
+                    });
+                }
+                uploader_.upload(slices, stream_);
+            }
+        }
+    }
+
+    void load_mixed_half_quant(const checkpoint::TensorInfo& t, std::size_t half_idx,
+                               int num_experts, int inter, int hidden, std::byte* dst_host,
+                               std::byte* dst_dev, weights::ExpertFormat target_fmt) {
+        const auto src_fmt = model::storage_to_dense(t.storage);
+        SEPPIA_CHECK(src_fmt.has_value(),
+                     "qwen4 load: unsupported separate expert format for " + t.name);
+        const bool on_host = dst_host != nullptr;
+        const bool need_pack = (target_fmt == weights::ExpertFormat::q8_0);
+        const std::size_t src_exp_bytes = t.bytes / static_cast<std::size_t>(num_experts);
+        const std::size_t bf16_half_bytes =
+            static_cast<std::size_t>(inter) * static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+        const std::size_t dst_half_bytes =
+            static_cast<std::size_t>(inter) * mixed_gate_up_row_bytes(target_fmt, hidden);
+        const std::size_t per_exp_stage =
+            src_exp_bytes + bf16_half_bytes + (need_pack ? dst_half_bytes : 0);
+        constexpr std::size_t k_mixed_chunk_budget = std::size_t{32} << 20;
+        const int chunk = std::max(
+            1, std::min(num_experts,
+                        static_cast<int>(k_mixed_chunk_budget /
+                                         std::max<std::size_t>(per_exp_stage, 1))));
+        const std::size_t raw_a =
+            math::align_up(static_cast<std::size_t>(chunk) * src_exp_bytes, std::size_t{256});
+        const std::size_t bf_a =
+            math::align_up(static_cast<std::size_t>(chunk) * bf16_half_bytes, std::size_t{256});
+        const std::size_t out_a =
+            need_pack
+                ? math::align_up(static_cast<std::size_t>(chunk) * dst_half_bytes, std::size_t{256})
+                : 0;
+        cuda::DeviceBuffer temp_stage;
+        auto* stage = static_cast<std::byte*>(
+            acquire_stage(mixed_stage_, raw_a + bf_a + out_a, k_quant_stage_retain_bytes,
+                          temp_stage));
+        std::byte* raw_dev = stage;
+        std::byte* bf_dev = stage + raw_a;
+        std::byte* out_dev = need_pack ? (bf_dev + bf_a) : bf_dev;
+        std::byte* dst_base = on_host ? dst_host : dst_dev;
+        const cudaMemcpyKind copy_kind =
+            on_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+
+        for (int e0 = 0; e0 < num_experts; e0 += chunk) {
+            const int cnt = std::min(chunk, num_experts - e0);
+            const std::size_t src_off = static_cast<std::size_t>(e0) * src_exp_bytes;
+            const std::size_t src_len = static_cast<std::size_t>(cnt) * src_exp_bytes;
+            const cuda::UploadSlice sl{t.mapped, t.file_offset + src_off, src_len, raw_dev,
+                                       t.mapped ? nullptr : (t.data + src_off)};
+            uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+            const weights::Dense src{raw_dev, nullptr, nullptr, nullptr, cnt * inter, hidden, 0,
+                                     *src_fmt};
+            kernels::dense::dequant_rows(src, bf_dev, stream_);
+            if (need_pack) {
+                kernels::dense::pack_bf16_to_q8_0(bf_dev, cnt * inter, hidden, out_dev, stream_);
+            }
+            std::byte* dst_ptr =
+                dst_base + (static_cast<std::size_t>(e0) * 2u + half_idx) * dst_half_bytes;
+            CUDA_CHECK(cudaMemcpy2DAsync(dst_ptr, 2u * dst_half_bytes, out_dev, dst_half_bytes,
+                                         dst_half_bytes, static_cast<std::size_t>(cnt), copy_kind,
+                                         stream_));
+        }
+        if (temp_stage) cuda::sync_setup(stream_);
+    }
+
+    void load_mixed_separate_gate_up(const checkpoint::TensorInfo& wg,
+                                     const checkpoint::TensorInfo& wu, int num_experts, int inter,
+                                     int hidden, std::byte* dst_host, std::byte* dst_dev,
+                                     weights::ExpertFormat target_fmt) {
+        const weights::Storage target_storage = mixed_gate_up_storage(target_fmt);
+        const std::size_t dst_half_bytes =
+            static_cast<std::size_t>(inter) * mixed_gate_up_row_bytes(target_fmt, hidden);
+        const std::size_t total_rows =
+            static_cast<std::size_t>(inter) * static_cast<std::size_t>(num_experts);
+        const std::array<const checkpoint::TensorInfo*, 2> halves{&wg, &wu};
+        for (const checkpoint::TensorInfo* tp : halves) {
+            SEPPIA_CHECK(is_float_storage(tp->storage) ||
+                             model::storage_to_dense(tp->storage).has_value(),
+                         "qwen4 load: unsupported separate expert format for " + tp->name);
+            const auto expect_b = weights::storage_bytes(
+                tp->storage, static_cast<std::size_t>(hidden), total_rows);
+            SEPPIA_CHECK(expect_b.has_value() && tp->bytes == *expect_b,
+                         "qwen4 load: separate expert byte size mismatch for " + tp->name);
+        }
+
+        auto load_direct = [&](const checkpoint::TensorInfo& t, std::size_t half_idx) {
+            if (dst_host != nullptr) {
+                std::vector<cuda::HostReadSlice> reads;
+                reads.reserve(static_cast<std::size_t>(num_experts));
+                for (int e = 0; e < num_experts; ++e) {
+                    const std::size_t src_off = static_cast<std::size_t>(e) * dst_half_bytes;
+                    const std::size_t dst_off =
+                        (static_cast<std::size_t>(e) * 2u + half_idx) * dst_half_bytes;
+                    reads.push_back(cuda::HostReadSlice{
+                        t.mapped,
+                        t.file_offset + src_off,
+                        dst_half_bytes,
+                        dst_host + dst_off,
+                        t.mapped ? nullptr : (t.data + src_off),
+                    });
+                }
+                uploader_.read_host_batch(reads);
+            } else {
+                for (int e = 0; e < num_experts; ++e) {
+                    const std::size_t src_off = static_cast<std::size_t>(e) * dst_half_bytes;
+                    const std::size_t dst_off =
+                        (static_cast<std::size_t>(e) * 2u + half_idx) * dst_half_bytes;
+                    queue_slice(t, dst_dev + dst_off, src_off, dst_half_bytes);
+                }
+            }
+        };
+
+        for (std::size_t h = 0; h < 2; ++h) {
+            const checkpoint::TensorInfo& t = *halves[h];
+            if (t.storage == target_storage) {
+                load_direct(t, h);
+            } else if (is_float_storage(t.storage)) {
+                load_mixed_half_float(t, h, num_experts, inter, hidden, dst_host, dst_dev);
+            }
+        }
+        for (std::size_t h = 0; h < 2; ++h) {
+            const checkpoint::TensorInfo& t = *halves[h];
+            if (t.storage != target_storage && !is_float_storage(t.storage)) {
+                load_mixed_half_quant(t, h, num_experts, inter, hidden, dst_host, dst_dev,
+                                      target_fmt);
+            }
+        }
+    }
+
     const checkpoint::Bundle& bundle_;
     cuda::Uploader& uploader_;
     cuda::Heap& heap_;
@@ -1720,9 +1962,12 @@ class Loader {
     cuda::DeviceBuffer lora_raw_stage_;
     cuda::DeviceBuffer lora_factor_stage_;
     cuda::DeviceBuffer lora_fold_scratch_;
+    cuda::DeviceBuffer mixed_stage_;
     std::vector<std::byte> nvfp4_raw_;
     std::vector<std::byte> exl3_suh_buf_;
     bool exl3_mcg_verified_ = false;
+    int mixed_gate_up_layers_ = 0;
+    std::size_t mixed_gate_up_bytes_ = 0;
     int exl3_dense_count_ = 0;
     int exl3_transcoded_count_ = 0;
     int exl3_stacked_hc_di_ = 0;
@@ -1821,7 +2066,19 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
             } else {
                 const auto* wg = bundle.find(pfx + "ffn_gate_exps.weight");
                 const auto* wu = bundle.find(pfx + "ffn_up_exps.weight");
-                if (wg && wu) b += math::align_up(wg->bytes + wu->bytes, std::size_t{256});
+                if (wg && wu) {
+                    if (is_uniform_separate_gate_up(*wg, *wu)) {
+                        b += math::align_up(wg->bytes + wu->bytes, std::size_t{256});
+                    } else {
+                        const weights::ExpertFormat target_fmt =
+                            choose_mixed_gate_up_format(wg->storage, wu->storage);
+                        const std::size_t w13_bytes =
+                            static_cast<std::size_t>(experts) *
+                            static_cast<std::size_t>(2 * inter) *
+                            mixed_gate_up_row_bytes(target_fmt, hidden);
+                        b += math::align_up(w13_bytes, std::size_t{256});
+                    }
+                }
             }
             if (const auto* w2 = bundle.find(pfx + "ffn_down_exps.weight")) {
                 b += expert_tensor_bytes(*w2, experts, hidden, inter);
@@ -2568,6 +2825,14 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                       static_cast<int>(hc_dn_s.size()), hc_dn_s.data(),
                       static_cast<int>(hc_up_s.size()), hc_up_s.data(),
                       static_cast<int>(head_s.size()), head_s.data());
+        log::info(msg);
+    }
+    if (ld.mixed_gate_up_layers() > 0) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+                      "qwen4: transcoded %d mixed gate/up MoE layer(s) (%.3f GiB)",
+                      ld.mixed_gate_up_layers(),
+                      static_cast<double>(ld.mixed_gate_up_bytes()) / k_gib_bytes);
         log::info(msg);
     }
     build_caches(*w, residency, experts, stream);

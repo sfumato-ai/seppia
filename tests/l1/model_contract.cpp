@@ -2,6 +2,7 @@
 
 #include "core/perf.h"
 #include "gguf_writer.h"
+#include "kernels/common/quant_blocks.cuh"
 #include "models/common/registry.h"
 
 #include <algorithm>
@@ -46,7 +47,84 @@ constexpr int k_inter = 128;
 constexpr int k_shared_inter = 128;
 constexpr int k_vocab = 256;
 
-void write_tiny_qwen4_gguf(const std::filesystem::path& path) {
+enum class ExpertLayoutMode : uint8_t {
+    merged_bf16 = 0,
+    mixed_quant = 1,
+    mixed_float_quant = 2,
+};
+
+std::vector<std::byte> make_det_q4k(int rows, int cols, uint64_t& seed) {
+    const std::size_t blocks =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 256);
+    std::vector<std::byte> out(blocks * sizeof(kernels::BlockQ4_K));
+    for (std::size_t b = 0; b < blocks; ++b) {
+        kernels::BlockQ4_K blk{};
+        blk.d = f32_to_f16(0.006f + 0.003f * std::abs(test::GgufWriter::det_unit_f32(seed)));
+        blk.dmin = f32_to_f16(0.004f + 0.002f * std::abs(test::GgufWriter::det_unit_f32(seed)));
+        for (uint8_t& s : blk.scales) {
+            seed = math::splitmix64(seed);
+            s = static_cast<uint8_t>((seed & 0x3Fu) | ((seed >> 8) & 0xC0u));
+        }
+        for (uint8_t& q : blk.qs) {
+            seed = math::splitmix64(seed);
+            q = static_cast<uint8_t>(seed & 0xFFu);
+        }
+        std::memcpy(out.data() + b * sizeof(blk), &blk, sizeof(blk));
+    }
+    return out;
+}
+
+std::vector<std::byte> make_det_q6k(int rows, int cols, uint64_t& seed) {
+    const std::size_t blocks =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 256);
+    std::vector<std::byte> out(blocks * sizeof(kernels::BlockQ6_K));
+    for (std::size_t b = 0; b < blocks; ++b) {
+        kernels::BlockQ6_K blk{};
+        blk.d = f32_to_f16(0.002f + 0.001f * std::abs(test::GgufWriter::det_unit_f32(seed)));
+        for (uint8_t& q : blk.ql) {
+            seed = math::splitmix64(seed);
+            q = static_cast<uint8_t>(seed & 0xFFu);
+        }
+        for (uint8_t& q : blk.qh) {
+            seed = math::splitmix64(seed);
+            q = static_cast<uint8_t>(seed & 0xFFu);
+        }
+        for (int8_t& s : blk.scales) {
+            seed = math::splitmix64(seed);
+            s = static_cast<int8_t>(static_cast<int>(seed % 31u) - 15);
+        }
+        std::memcpy(out.data() + b * sizeof(blk), &blk, sizeof(blk));
+    }
+    return out;
+}
+
+std::vector<std::byte> make_det_q8_0(int rows, int cols, uint64_t& seed) {
+    const std::size_t blocks =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
+    std::vector<std::byte> out(blocks * sizeof(kernels::BlockQ8_0));
+    for (std::size_t b = 0; b < blocks; ++b) {
+        kernels::BlockQ8_0 blk{};
+        blk.d = f32_to_f16(0.0005f + 0.0003f * std::abs(test::GgufWriter::det_unit_f32(seed)));
+        for (int8_t& q : blk.qs) {
+            seed = math::splitmix64(seed);
+            q = static_cast<int8_t>(static_cast<int>(seed % 255u) - 127);
+        }
+        std::memcpy(out.data() + b * sizeof(blk), &blk, sizeof(blk));
+    }
+    return out;
+}
+
+std::vector<std::byte> make_det_f16(int rows, int cols, uint64_t& seed) {
+    const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    std::vector<uint16_t> vals(elems);
+    for (uint16_t& v : vals) v = f32_to_f16(test::GgufWriter::det_unit_f32(seed) * 0.05f);
+    std::vector<std::byte> out(elems * sizeof(uint16_t));
+    std::memcpy(out.data(), vals.data(), out.size());
+    return out;
+}
+
+void write_tiny_qwen4_gguf(const std::filesystem::path& path,
+                           ExpertLayoutMode mode = ExpertLayoutMode::merged_bf16) {
     test::GgufWriter w;
     w.header(0, 25);
     w.kv_str("general.architecture", "qwen4exp");
@@ -121,7 +199,36 @@ void write_tiny_qwen4_gguf(const std::filesystem::path& path) {
         }
 
         w.add_det_bf16_tensor(gp + "ffn_gate_inp.weight", {k_hidden, k_experts}, seed, 0.05f);
-        w.add_det_bf16_tensor(gp + "ffn_gate_up_exps.weight", {k_hidden, 2 * k_inter, k_experts}, seed, 0.05f);
+        if (mode == ExpertLayoutMode::merged_bf16) {
+            w.add_det_bf16_tensor(gp + "ffn_gate_up_exps.weight", {k_hidden, 2 * k_inter, k_experts},
+                                  seed, 0.05f);
+        } else if (mode == ExpertLayoutMode::mixed_quant) {
+            const std::array<uint64_t, 3> exp_ne{k_hidden, k_inter, k_experts};
+            const int total_rows = k_inter * k_experts;
+            const auto gate_q4k = make_det_q4k(total_rows, k_hidden, seed);
+            w.add_tensor(gp + "ffn_gate_exps.weight", exp_ne, 12u, gate_q4k);
+            if (il == 0) {
+                const auto up_q6k = make_det_q6k(total_rows, k_hidden, seed);
+                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 14u, up_q6k);
+            } else {
+                const auto up_q8 = make_det_q8_0(total_rows, k_hidden, seed);
+                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 8u, up_q8);
+            }
+        } else {
+            const std::array<uint64_t, 3> exp_ne{k_hidden, k_inter, k_experts};
+            const int total_rows = k_inter * k_experts;
+            if (il == 0) {
+                const auto gate_f16 = make_det_f16(total_rows, k_hidden, seed);
+                const auto up_q8 = make_det_q8_0(total_rows, k_hidden, seed);
+                w.add_tensor(gp + "ffn_gate_exps.weight", exp_ne, 1u, gate_f16);
+                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 8u, up_q8);
+            } else {
+                w.add_det_bf16_tensor(gp + "ffn_gate_exps.weight", {k_hidden, k_inter, k_experts},
+                                      seed, 0.05f);
+                const auto up_q6k = make_det_q6k(total_rows, k_hidden, seed);
+                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 14u, up_q6k);
+            }
+        }
         w.add_det_bf16_tensor(gp + "ffn_down_exps.weight", {k_inter, k_hidden, k_experts}, seed, 0.05f);
         w.add_det_bf16_tensor(gp + "ffn_gate_shexp.weight", {k_hidden, k_shared_inter}, seed, 0.05f);
         w.add_det_bf16_tensor(gp + "ffn_up_shexp.weight", {k_hidden, k_shared_inter}, seed, 0.05f);
@@ -304,6 +411,31 @@ void verify_suffix_and_constraint_parity(const std::filesystem::path& model_path
     SEPPIA_TEST_CHECK(suf2.tokens == plain2.tokens);
 }
 
+void verify_mixed_gate_up_experts(const std::filesystem::path& model_path) {
+    verify_graph_and_perf_contract(model_path);
+
+    const std::vector<int32_t> prompt = make_small_ids(1401, 48);
+    const Sampling greedy = greedy_sampling();
+
+    GenOut gpu_out;
+    {
+        auto engine = open_engine(make_tiny_options(model_path, true));
+        gpu_out = run_generate(*engine, prompt, 24, greedy);
+    }
+
+    GenOut host_out;
+    {
+        Options host_opt = make_tiny_options(model_path, true);
+        host_opt.moe_host_bytes = std::size_t{64} << 20;
+        auto engine = open_engine(host_opt);
+        host_out = run_generate(*engine, prompt, 24, greedy);
+    }
+
+    SEPPIA_TEST_EQ(gpu_out.tokens.size(), std::size_t{24});
+    SEPPIA_TEST_EQ(host_out.tokens.size(), std::size_t{24});
+    SEPPIA_TEST_CHECK(host_out.tokens == gpu_out.tokens);
+}
+
 }  // namespace
 
 int main() {
@@ -323,6 +455,16 @@ int main() {
         verify_reuse_invariance(gguf_path);
         verify_suffix_and_constraint_parity(gguf_path);
 
-        std::printf("PASS model_contract: qwen4 synthetic 2L (graph+spec_graph+reuse+park+suffix+constraint)\n");
+        const std::filesystem::path mixed_quant_path = tmp.child("tiny_qwen4_mixed_quant.gguf");
+        write_tiny_qwen4_gguf(mixed_quant_path, ExpertLayoutMode::mixed_quant);
+        verify_mixed_gate_up_experts(mixed_quant_path);
+
+        const std::filesystem::path mixed_float_path = tmp.child("tiny_qwen4_mixed_float.gguf");
+        write_tiny_qwen4_gguf(mixed_float_path, ExpertLayoutMode::mixed_float_quant);
+        verify_mixed_gate_up_experts(mixed_float_path);
+
+        std::printf(
+            "PASS model_contract: qwen4 synthetic 2L "
+            "(graph+spec_graph+reuse+park+suffix+constraint+mixed_gate_up)\n");
     });
 }

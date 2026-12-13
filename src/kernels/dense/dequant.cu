@@ -114,6 +114,30 @@ __global__ void __launch_bounds__(256) split_q8_0_kernel(const uint8_t* __restri
     }
 }
 
+__global__ void __launch_bounds__(256) pack_bf16_to_q8_0_kernel(const __nv_bfloat16* __restrict__ src,
+                                                                int64_t num_blocks,
+                                                                uint8_t* __restrict__ dst_raw) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int64_t blk = static_cast<int64_t>(blockIdx.x) * 8 + (tid >> 5);
+    const int lane = tid & 31;
+    if (blk >= num_blocks) return;
+
+    const float x = __bfloat162float(src[blk * 32 + lane]);
+    const float amax = warp_reduce_max(fabsf(x));
+    const __half dh = __float2half_rn(fminf(amax * (1.0f / 127.0f), 65504.0f));
+    const float d = __half2float(dh);
+    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    const int q = min(127, max(-127, __float2int_rn(x * inv_d)));
+
+    uint8_t* blk_dst = dst_raw + blk * 34;
+    if (lane == 0) {
+        const uint16_t d_bits = __half_as_ushort(dh);
+        blk_dst[0] = static_cast<uint8_t>(d_bits & 0xFFu);
+        blk_dst[1] = static_cast<uint8_t>(d_bits >> 8);
+    }
+    blk_dst[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
+}
+
 template <bool IsFp8>
 __global__ void __launch_bounds__(256) dequant_8bit_rows_kernel(const uint4* __restrict__ q,
                                                                 const float* __restrict__ scales,
@@ -365,6 +389,18 @@ void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void*
     split_q8_0_kernel<<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(src_raw), n,
                                                 static_cast<uint8_t*>(dst_qs),
                                                 static_cast<uint16_t*>(dst_ds));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void pack_bf16_to_q8_0(const void* src_bf16, int rows, int cols, void* dst_raw, Stream stream) {
+    SEPPIA_CHECK(rows >= 0 && cols > 0 && (cols % 32) == 0,
+                 "dense::pack_bf16_to_q8_0: invalid shape");
+    if (rows == 0) return;
+    SEPPIA_CHECK(src_bf16 != nullptr && dst_raw != nullptr,
+                 "dense::pack_bf16_to_q8_0: null pointer");
+    const int64_t num_blocks = static_cast<int64_t>(rows) * (cols / 32);
+    pack_bf16_to_q8_0_kernel<<<static_cast<unsigned>((num_blocks + 7) / 8), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16), num_blocks, static_cast<uint8_t*>(dst_raw));
     CUDA_CHECK(cudaGetLastError());
 }
 
