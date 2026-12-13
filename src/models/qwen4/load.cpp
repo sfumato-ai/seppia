@@ -2112,10 +2112,13 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
     log::info(msg);
 }
 
-}  // namespace
+struct CheckpointLoad {
+    std::unique_ptr<Weights> weights;
+    bool has_exl3 = false;
+};
 
-std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                      Stream stream) {
+CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
+                                       Stream stream) {
     std::vector<std::filesystem::path> extra;
     if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) {
         extra.push_back(*cfg.ple_path);
@@ -2539,7 +2542,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       ld.lora_tensors(), static_cast<double>(ld.lora_bytes()) / k_gib_bytes);
         log::info(msg);
     }
-    if (ld.exl3_dense_count() > 0 || ld.exl3_transcoded_count() > 0 || ld.exl3_moe_layers() > 0) {
+    const bool has_exl3 = ld.exl3_dense_count() > 0 || ld.exl3_transcoded_count() > 0 ||
+                          ld.exl3_moe_layers() > 0;
+    if (has_exl3) {
         const uint32_t bad_cnt = ld.read_exl3_bad_count();
         SEPPIA_CHECK(bad_cnt == 0u,
                      "qwen4 load: nonfinite or FP16-overflow weight during EXL3 dense transcode");
@@ -2572,10 +2577,44 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
         w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle, false);
+    }
+
+    if (ld.is_gguf()) {
+        const std::string mtp_pfx = "blk." + std::to_string(model.num_layers) + ".";
+        w->has_mtp_tensors = bundle.contains(mtp_pfx + "nextn.eh_proj.weight") &&
+                             bundle.contains(mtp_pfx + "nextn.enorm.weight") &&
+                             bundle.contains(mtp_pfx + "nextn.hnorm.weight");
+    } else {
+        w->has_mtp_tensors = bundle.contains("mtp.fc_embedding.weight") &&
+                             bundle.contains("mtp.fc_hidden.weight") &&
+                             bundle.contains("mtp.layers.0.self_attn.q_proj.weight");
+        if (!w->has_mtp_tensors && ld.exl3_moe_layers() > 0) {
+            for (const std::string_view n : bundle.names()) {
+                if ((n.starts_with("mtp.") || n.starts_with("model.mtp.")) &&
+                    n.ends_with(".trellis")) {
+                    w->exl3_mtp_disabled = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    return CheckpointLoad{std::move(w), has_exl3};
+}
+
+}  // namespace
+
+std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
+                                      Stream stream) {
+    CheckpointLoad loaded = load_checkpoint_weights(cfg, model, stream);
+    std::unique_ptr<Weights> w = std::move(loaded.weights);
+
+    if (model.ple_layer_idx >= 0) {
         if (!w->has_ple_table) {
             log::warn("qwen4: PLE n-gram table not found in checkpoint; "
                       "running with PLE disabled (pass --ple-path to load external table)");
         } else {
+            os::trim_working_set();
             const bool can_uva = w->ple_table.is_single_shard() &&
                                  w->ple_table.storage() == weights::Storage::iq4_nl &&
                                  (w->ple_table.params().head_dim % 32) == 0;
@@ -2641,8 +2680,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     }
                 }
                 if (!uva_ok && !pin_err.empty()) {
-                    perf::state().note("ple_uva_fallback",
-                                       "qwen4: PLE UVA pin unavailable, using host staging");
+                    perf::state().note("ple_uva_fallback", pin_err.c_str());
                     log::info("qwen4: PLE UVA pin skipped (" + pin_err + "); using host staging");
                 }
             }
@@ -2671,32 +2709,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
 
-    if (ld.is_gguf()) {
-        const std::string mtp_pfx = "blk." + std::to_string(model.num_layers) + ".";
-        w->has_mtp_tensors = bundle.contains(mtp_pfx + "nextn.eh_proj.weight") &&
-                             bundle.contains(mtp_pfx + "nextn.enorm.weight") &&
-                             bundle.contains(mtp_pfx + "nextn.hnorm.weight");
-    } else {
-        w->has_mtp_tensors = bundle.contains("mtp.fc_embedding.weight") &&
-                             bundle.contains("mtp.fc_hidden.weight") &&
-                             bundle.contains("mtp.layers.0.self_attn.q_proj.weight");
-        if (!w->has_mtp_tensors && ld.exl3_moe_layers() > 0) {
-            for (const std::string_view n : bundle.names()) {
-                if ((n.starts_with("mtp.") || n.starts_with("model.mtp.")) &&
-                    n.ends_with(".trellis")) {
-                    w->exl3_mtp_disabled = true;
-                    break;
-                }
-            }
-        }
-    }
-
     uint64_t h = 14695981039346656037ULL;
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
     h = lora::hash_files(h, cfg.loras);
-    if (ld.exl3_dense_count() > 0 || ld.exl3_transcoded_count() > 0 || ld.exl3_moe_layers() > 0) {
+    if (loaded.has_exl3) {
         h = math::hash_combine(h, static_cast<uint64_t>(cfg.profile.precision.exl3_dense));
         h = math::hash_combine(h, static_cast<uint64_t>(w->hc_head.down.format));
         h = math::hash_combine(h, static_cast<uint64_t>(w->hc_head.up.format));

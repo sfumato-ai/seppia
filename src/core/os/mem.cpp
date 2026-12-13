@@ -232,13 +232,22 @@ bool cgroup_controllers_has_memory(std::string_view controllers) noexcept {
     return false;
 }
 
-std::size_t ram_override_bytes() noexcept {
-    const std::string raw = env_var("SEPPIA_HOST_RAM_MB");
-    if (raw.empty()) return 0;
+std::optional<std::size_t> parse_env_mib(const char* name) noexcept {
+    const std::string raw = env_var(name);
+    if (raw.empty()) return std::nullopt;
     char* end = nullptr;
     const long long mb = std::strtoll(raw.c_str(), &end, 10);
-    if (end == raw.c_str() || *end != 0 || mb <= 0) return 0;
+    if (end == raw.c_str() || *end != 0) return std::nullopt;
+    if (mb <= 0) return std::size_t{0};
+    constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
+    if (static_cast<std::size_t>(mb) >= k_max_mb) {
+        return std::numeric_limits<std::size_t>::max();
+    }
     return static_cast<std::size_t>(mb) << 20;
+}
+
+std::size_t ram_override_bytes() noexcept {
+    return parse_env_mib("SEPPIA_HOST_RAM_MB").value_or(0);
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -901,18 +910,7 @@ std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept {
 }  // namespace detail
 
 std::size_t host_pin_limit_bytes() noexcept {
-    if (const std::string raw = env_var("SEPPIA_HOST_PIN_LIMIT_MB"); !raw.empty()) {
-        char* end = nullptr;
-        const long long mb = std::strtoll(raw.c_str(), &end, 10);
-        if (end != raw.c_str() && *end == 0) {
-            if (mb <= 0) return 0;
-            constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
-            if (static_cast<std::size_t>(mb) >= k_max_mb) {
-                return std::numeric_limits<std::size_t>::max();
-            }
-            return static_cast<std::size_t>(mb) << 20;
-        }
-    }
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
     const std::size_t total = ram_total_bytes();
     if (total == 0) return std::numeric_limits<std::size_t>::max();
     constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
@@ -926,6 +924,7 @@ std::size_t host_pin_limit_bytes() noexcept {
 }
 
 std::size_t host_pin_headroom_bytes() noexcept {
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB")) return *bytes;
     const std::size_t total = ram_total_bytes();
     if (total == 0) return 0;
     constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;

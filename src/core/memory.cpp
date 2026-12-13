@@ -20,12 +20,6 @@ namespace {
 
 std::atomic<std::size_t> g_pinned_bytes{0};
 
-std::string format_pin_quota_error(std::size_t span, std::size_t cur, std::size_t limit) {
-    return "requested " + detail::format_mib(span) + " MiB + currently pinned " +
-           detail::format_mib(cur) + " MiB exceeds host pin limit " + detail::format_mib(limit) +
-           " MiB (override via SEPPIA_HOST_PIN_LIMIT_MB)";
-}
-
 std::size_t align_page_checked(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("cuda::PinnedHost: bytes must be nonzero");
     const auto aligned = detail::align_pin_bytes(bytes, os::page_size_bytes());
@@ -33,23 +27,26 @@ std::size_t align_page_checked(std::size_t bytes) {
     return *aligned;
 }
 
-bool check_ram_headroom(const os::HostMemInfo& mem, std::size_t bytes, std::size_t headroom_bytes,
-                        std::string* error_out) {
-    if (bytes == 0) {
-        if (error_out) *error_out = "requested 0 bytes";
-        return false;
-    }
-    if (mem.total_bytes == 0) return true;
-    const std::size_t avail = mem.effective_available_bytes();
-    if (bytes > avail || headroom_bytes > avail - bytes) {
-        if (error_out) {
-            *error_out = "requested " + detail::format_mib(bytes) +
-                         " MiB exceeds available host RAM " + detail::format_mib(avail) +
-                         " MiB (headroom " + detail::format_mib(headroom_bytes) + " MiB)";
-        }
-        return false;
-    }
-    return true;
+std::size_t effective_pin_headroom_bytes(std::size_t headroom_bytes) noexcept {
+    return headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
+}
+
+detail::PinCheckResult check_pin_headroom(std::size_t span_bytes, std::size_t eff_headroom_bytes,
+                                          os::HostMemInfo* mem_out, std::string* error_out) {
+    const std::size_t pg = os::page_size_bytes();
+    const std::size_t limit = os::host_pin_limit_bytes();
+    const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
+    os::HostMemInfo mem{};
+    auto measure = [&]() noexcept -> std::optional<std::size_t> {
+        mem = os::host_mem_info();
+        if (mem.total_bytes == 0) return std::nullopt;
+        return mem.effective_available_bytes();
+    };
+    const detail::PinCheckResult res = detail::check_pin_headroom_with_trim(
+        span_bytes, eff_headroom_bytes, cur, limit, pg, measure,
+        []() noexcept { os::trim_working_set(0); }, error_out);
+    if (mem_out) *mem_out = mem;
+    return res;
 }
 
 bool can_reserve_pin(std::size_t bytes, std::size_t headroom_bytes, std::string* error_out) {
@@ -57,21 +54,14 @@ bool can_reserve_pin(std::size_t bytes, std::size_t headroom_bytes, std::string*
         if (error_out) *error_out = "requested 0 bytes";
         return false;
     }
-    const std::size_t pg = os::page_size_bytes();
-    const auto aligned = detail::align_pin_bytes(bytes, pg);
+    const auto aligned = detail::align_pin_bytes(bytes, os::page_size_bytes());
     if (!aligned) {
         if (error_out) *error_out = "requested size overflows page alignment";
         return false;
     }
-    const std::size_t span = *aligned;
-    if (!check_ram_headroom(os::host_mem_info(), span, headroom_bytes, error_out)) return false;
-    const std::size_t limit = os::host_pin_limit_bytes();
-    const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
-    if (!detail::fits_pin_quota(span, cur, limit, pg)) {
-        if (error_out) *error_out = format_pin_quota_error(span, cur, limit);
-        return false;
-    }
-    return true;
+    const std::size_t eff_headroom = effective_pin_headroom_bytes(headroom_bytes);
+    return check_pin_headroom(*aligned, eff_headroom, nullptr, error_out) ==
+           detail::PinCheckResult::ok;
 }
 
 bool reserve_pin_quota(std::size_t span, std::string* error_out) {
@@ -79,7 +69,7 @@ bool reserve_pin_quota(std::size_t span, std::string* error_out) {
     std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
     for (;;) {
         if (span > limit || cur > limit - span) {
-            if (error_out) *error_out = format_pin_quota_error(span, cur, limit);
+            if (error_out) *error_out = detail::format_pin_quota_error(span, cur, limit);
             return false;
         }
         if (g_pinned_bytes.compare_exchange_weak(cur, cur + span, std::memory_order_acq_rel,
@@ -186,11 +176,15 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
     if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
 
     unpin();
-    const os::HostMemInfo mem = os::host_mem_info();
-    const std::size_t eff_headroom =
-        headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
-    if (!check_ram_headroom(mem, span, eff_headroom, error_out)) {
-        if (perf_key) perf::state().note(perf_key, "low_host_ram");
+    const std::size_t eff_headroom = effective_pin_headroom_bytes(headroom_bytes);
+    os::HostMemInfo mem{};
+    const detail::PinCheckResult check = check_pin_headroom(span, eff_headroom, &mem, error_out);
+    if (check != detail::PinCheckResult::ok) {
+        if (perf_key) {
+            perf::state().note(perf_key, check == detail::PinCheckResult::pin_quota
+                                             ? "pin_quota"
+                                             : "low_host_ram");
+        }
         return false;
     }
     if (!reserve_pin_quota(span, error_out)) {

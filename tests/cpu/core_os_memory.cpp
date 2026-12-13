@@ -136,6 +136,33 @@ void test_pin_limit_policy() {
     }
 }
 
+void test_pin_headroom_policy() {
+    {
+        test::ScopedEnv env("SEPPIA_HOST_PIN_HEADROOM_MB", nullptr);
+        SEPPIA_TEST_CHECK(os::host_pin_headroom_bytes() > 0);
+    }
+    {
+        test::ScopedEnv env("SEPPIA_HOST_PIN_HEADROOM_MB", "0");
+        SEPPIA_TEST_EQ(os::host_pin_headroom_bytes(), std::size_t{0});
+    }
+    {
+        test::ScopedEnv env("SEPPIA_HOST_PIN_HEADROOM_MB", "-5");
+        SEPPIA_TEST_EQ(os::host_pin_headroom_bytes(), std::size_t{0});
+    }
+    {
+        test::ScopedEnv env("SEPPIA_HOST_PIN_HEADROOM_MB", "777");
+        SEPPIA_TEST_EQ(os::host_pin_headroom_bytes(), std::size_t{777} << 20);
+    }
+    {
+        test::ScopedEnv env("SEPPIA_HOST_PIN_HEADROOM_MB", "not-a-number");
+        SEPPIA_TEST_CHECK(os::host_pin_headroom_bytes() > 0);
+    }
+    os::trim_working_set(0);
+    const std::size_t total = os::ram_total_bytes();
+    SEPPIA_TEST_CHECK(total > 0);
+    SEPPIA_TEST_EQ(os::host_mem_info().total_bytes, total);
+}
+
 void test_mapped_file_direct_and_cached() {
     test::TempDir tmp("os_mmap");
     const auto p = tmp.child("sample.bin");
@@ -702,6 +729,7 @@ int main() {
         test_pagefile_drive();
         test_pagefile_growth();
         test_pin_limit_policy();
+        test_pin_headroom_policy();
         test_pin_quota_page_alignment();
         test_cgroup_mem_parsers_and_clamp();
         test_mapped_file_direct_and_cached();

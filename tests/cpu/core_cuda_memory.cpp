@@ -82,6 +82,122 @@ void test_try_pin_contract() {
         SEPPIA_TEST_CHECK(!buf.pin(0, 4096, std::size_t{8} << 20, "host_pin_pageable", &err));
         SEPPIA_TEST_CHECK(!buf.is_pinned());
         SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
+
+        test::ScopedEnv headroom_env("SEPPIA_HOST_PIN_HEADROOM_MB", "8");
+        perf::state().reset();
+        err.clear();
+        SEPPIA_TEST_CHECK(!cuda::try_pin(4096, 0, &err).has_value());
+        SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
+        SEPPIA_TEST_CHECK(err.find("headroom") != std::string::npos);
+        SEPPIA_TEST_EQ(test::perf_note_count("host_pin_pageable"), std::size_t{0});
+    }
+}
+
+void test_pin_headroom_trim_retry() {
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_page_bytes = 4096;
+
+    {
+        int measures = 0;
+        int trims = 0;
+        std::string err = "stale";
+        const auto res = cuda::detail::check_pin_headroom_with_trim(
+            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
+            [&]() -> std::optional<std::size_t> {
+                ++measures;
+                return 16 * k_gib;
+            },
+            [&] { ++trims; }, &err);
+        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::ok);
+        SEPPIA_TEST_EQ(measures, 1);
+        SEPPIA_TEST_EQ(trims, 0);
+        SEPPIA_TEST_CHECK(err.empty());
+    }
+
+    {
+        int measures = 0;
+        int trims = 0;
+        std::string err;
+        const auto res = cuda::detail::check_pin_headroom_with_trim(
+            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
+            [&]() -> std::optional<std::size_t> {
+                ++measures;
+                return std::nullopt;
+            },
+            [&] { ++trims; }, &err);
+        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::ok);
+        SEPPIA_TEST_EQ(measures, 1);
+        SEPPIA_TEST_EQ(trims, 0);
+        SEPPIA_TEST_CHECK(err.empty());
+    }
+
+    {
+        int measures = 0;
+        int trims = 0;
+        std::string err = "stale";
+        const auto res = cuda::detail::check_pin_headroom_with_trim(
+            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
+            [&]() -> std::optional<std::size_t> {
+                ++measures;
+                return trims == 0 ? 3 * k_gib : 10 * k_gib;
+            },
+            [&] { ++trims; }, &err);
+        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::ok);
+        SEPPIA_TEST_EQ(measures, 2);
+        SEPPIA_TEST_EQ(trims, 1);
+        SEPPIA_TEST_CHECK(err.empty());
+    }
+
+    {
+        int measures = 0;
+        int trims = 0;
+        std::string err;
+        const auto res = cuda::detail::check_pin_headroom_with_trim(
+            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
+            [&]() -> std::optional<std::size_t> {
+                ++measures;
+                return trims == 0 ? 3 * k_gib : 5 * k_gib;
+            },
+            [&] { ++trims; }, &err);
+        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::low_host_ram);
+        SEPPIA_TEST_EQ(measures, 2);
+        SEPPIA_TEST_EQ(trims, 1);
+        SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
+        SEPPIA_TEST_CHECK(err.find("5120.0") != std::string::npos);
+    }
+
+    {
+        int measures = 0;
+        int trims = 0;
+        std::string err;
+        const auto res = cuda::detail::check_pin_headroom_with_trim(
+            4 * k_gib, 2 * k_gib, 14 * k_gib, 16 * k_gib, k_page_bytes,
+            [&]() -> std::optional<std::size_t> {
+                ++measures;
+                return 16 * k_gib;
+            },
+            [&] { ++trims; }, &err);
+        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::pin_quota);
+        SEPPIA_TEST_EQ(measures, 1);
+        SEPPIA_TEST_EQ(trims, 0);
+        SEPPIA_TEST_CHECK(err.find("exceeds host pin limit") != std::string::npos);
+    }
+
+    {
+        int measures = 0;
+        int trims = 0;
+        std::string err;
+        const auto res = cuda::detail::check_pin_headroom_with_trim(
+            4 * k_gib, 2 * k_gib, 14 * k_gib, 16 * k_gib, k_page_bytes,
+            [&]() -> std::optional<std::size_t> {
+                ++measures;
+                return 3 * k_gib;
+            },
+            [&] { ++trims; }, &err);
+        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::low_host_ram);
+        SEPPIA_TEST_EQ(measures, 1);
+        SEPPIA_TEST_EQ(trims, 0);
+        SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
     }
 }
 
@@ -309,6 +425,7 @@ void test_heap_vmm_lifecycle() {
 int main() {
     return seppia::test::run("core_cuda_memory", [] {
         test_try_pin_contract();
+        test_pin_headroom_trim_retry();
         test_heap_reserve_policy();
         test_vmm_supported_probe();
         test_heap_fallback_slab_alloc();

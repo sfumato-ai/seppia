@@ -126,6 +126,68 @@ constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::
     return span.has_value() && *span <= limit_bytes && pinned_bytes <= limit_bytes - *span;
 }
 
+inline std::string format_pin_quota_error(std::size_t span_bytes, std::size_t pinned_bytes,
+                                          std::size_t limit_bytes) {
+    return "requested " + format_mib(span_bytes) + " MiB + currently pinned " +
+           format_mib(pinned_bytes) + " MiB exceeds host pin limit " + format_mib(limit_bytes) +
+           " MiB (override via SEPPIA_HOST_PIN_LIMIT_MB)";
+}
+
+inline bool fits_ram_headroom(std::optional<std::size_t> avail_bytes, std::size_t span_bytes,
+                              std::size_t headroom_bytes, std::string* error_out) {
+    if (span_bytes == 0) {
+        if (error_out) *error_out = "requested 0 bytes";
+        return false;
+    }
+    if (!avail_bytes.has_value()) return true;
+    const std::size_t avail = *avail_bytes;
+    if (span_bytes > avail || headroom_bytes > avail - span_bytes) {
+        if (error_out) {
+            *error_out = "requested " + format_mib(span_bytes) +
+                         " MiB exceeds available host RAM " + format_mib(avail) +
+                         " MiB (headroom " + format_mib(headroom_bytes) + " MiB)";
+        }
+        return false;
+    }
+    return true;
+}
+
+enum class PinCheckResult : uint8_t {
+    ok,
+    low_host_ram,
+    pin_quota,
+};
+
+template <typename MeasureAvailFn, typename TrimFn>
+PinCheckResult check_pin_headroom_with_trim(std::size_t span_bytes, std::size_t headroom_bytes,
+                                            std::size_t pinned_bytes, std::size_t pin_limit_bytes,
+                                            std::size_t page_bytes,
+                                            MeasureAvailFn&& measure_avail_bytes, TrimFn&& trim_fn,
+                                            std::string* error_out = nullptr) {
+    if (error_out) error_out->clear();
+    if (span_bytes == 0) {
+        if (error_out) *error_out = "requested 0 bytes";
+        return PinCheckResult::low_host_ram;
+    }
+    const bool quota_ok = fits_pin_quota(span_bytes, pinned_bytes, pin_limit_bytes, page_bytes);
+    if (fits_ram_headroom(measure_avail_bytes(), span_bytes, headroom_bytes, error_out)) {
+        if (!quota_ok) {
+            if (error_out) {
+                *error_out = format_pin_quota_error(span_bytes, pinned_bytes, pin_limit_bytes);
+            }
+            return PinCheckResult::pin_quota;
+        }
+        return PinCheckResult::ok;
+    }
+    if (!quota_ok) return PinCheckResult::low_host_ram;
+    trim_fn();
+    if (fits_ram_headroom(measure_avail_bytes(), span_bytes, headroom_bytes, error_out)) {
+        if (error_out) error_out->clear();
+        return PinCheckResult::ok;
+    }
+    return PinCheckResult::low_host_ram;
+}
+
 }  // namespace detail
 
 std::optional<PinnedHost> try_pin(std::size_t bytes,
