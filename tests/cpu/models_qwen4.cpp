@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -352,12 +353,18 @@ void test_ple_direct_io_parity() {
     const test::TempDir tmp("seppia_ple_direct", pick_direct_test_root());
     const std::filesystem::path& root = tmp.path();
 
-    {
-        const std::filesystem::path gguf_path = root / "ple_iq4nl.gguf";
+    SEPPIA_TEST_EQ(q4::storage_row_bytes(weights::Storage::q4_1, 128), std::size_t{80});
+    SEPPIA_TEST_THROWS(q4::storage_row_bytes(weights::Storage::q4_1, 48), std::exception);
+
+    for (const auto& [filename, st, ggml_type, want_rb] : {
+             std::tuple{"ple_iq4nl.gguf", weights::Storage::iq4_nl, uint32_t{20}, std::size_t{72}},
+             std::tuple{"ple_q4_1.gguf", weights::Storage::q4_1, uint32_t{3}, std::size_t{80}},
+         }) {
+        const std::filesystem::path gguf_path = root / filename;
         constexpr int k_rows = 300;
         constexpr int k_cols = 128;
-        const std::size_t rb = q4::storage_row_bytes(weights::Storage::iq4_nl, k_cols);
-        SEPPIA_TEST_EQ(rb, std::size_t{72});
+        const std::size_t rb = q4::storage_row_bytes(st, k_cols);
+        SEPPIA_TEST_EQ(rb, want_rb);
 
         test::GgufWriter w;
         w.header(1, 1);
@@ -366,7 +373,7 @@ void test_ple_direct_io_parity() {
         w.pod<uint32_t>(2);
         w.pod<uint64_t>(static_cast<uint64_t>(k_cols));
         w.pod<uint64_t>(static_cast<uint64_t>(k_rows));
-        w.pod<uint32_t>(20u);
+        w.pod<uint32_t>(ggml_type);
         w.pod<uint64_t>(0u);
         w.pad_to(32);
 

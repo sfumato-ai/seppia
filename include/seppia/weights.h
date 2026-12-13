@@ -30,6 +30,7 @@ enum class Storage : uint8_t {
     i32,
     i64,
     q4_0,
+    q4_1,
     q5_0,
     q8_0,
     q4_k,
@@ -172,6 +173,7 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         case Storage::i32:        qk = 1;   block_bytes = 4;   break;
         case Storage::i64:        qk = 1;   block_bytes = 8;   break;
         case Storage::q4_0:       qk = 32;  block_bytes = 18;  break;
+        case Storage::q4_1:       qk = 32;  block_bytes = 20;  break;
         case Storage::q5_0:       qk = 32;  block_bytes = 22;  break;
         case Storage::q8_0:       qk = 32;  block_bytes = 34;  break;
         case Storage::q4_k:       qk = 256; block_bytes = 144; break;

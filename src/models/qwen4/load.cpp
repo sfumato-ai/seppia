@@ -2577,7 +2577,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       "running with PLE disabled (pass --ple-path to load external table)");
         } else {
             const bool can_uva = w->ple_table.is_single_shard() &&
-                                 w->ple_table.storage() == weights::Storage::iq4_nl &&
+                                 (w->ple_table.storage() == weights::Storage::iq4_nl ||
+                                  w->ple_table.storage() == weights::Storage::q4_1) &&
                                  (w->ple_table.params().head_dim % 32) == 0;
             bool uva_ok = false;
             if (can_uva) {

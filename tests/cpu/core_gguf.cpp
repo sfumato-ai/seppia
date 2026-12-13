@@ -24,7 +24,7 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     test::GgufWriter w;
     w.raw("GGUF", 4);
     w.pod<uint32_t>(3);
-    w.pod<uint64_t>(4);
+    w.pod<uint64_t>(5);
     w.pod<uint64_t>(14);
 
     w.kv_header("general.alignment", gguf::ValueType::uint32);
@@ -99,6 +99,12 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     w.pod<uint32_t>(12);
     w.pod<uint64_t>(256);
 
+    w.str("t.q4_1");
+    w.pod<uint32_t>(1);
+    w.pod<uint64_t>(64);
+    w.pod<uint32_t>(3);
+    w.pod<uint64_t>(576);
+
     w.pad_to(64);
     const std::size_t data_start = w.buf.size();
 
@@ -117,6 +123,10 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
 
     std::vector<uint8_t> q4k_data(2 * 144, 0x3Cu);
     w.raw(q4k_data.data(), q4k_data.size());
+    w.buf.resize(data_start + 576, std::byte{0});
+
+    std::vector<uint8_t> q4_1_data(2 * 20, 0x2Au);
+    w.raw(q4_1_data.data(), q4_1_data.size());
 
     w.write_to(path);
 
@@ -149,6 +159,10 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     SEPPIA_TEST_EQ(static_cast<int>(t_q4k.storage), static_cast<int>(weights::Storage::q4_k));
     SEPPIA_TEST_EQ(t_q4k.bytes, std::size_t{288});
 
+    const gguf::TensorInfo& t_q4_1 = gf.require("t.q4_1");
+    SEPPIA_TEST_EQ(static_cast<int>(t_q4_1.storage), static_cast<int>(weights::Storage::q4_1));
+    SEPPIA_TEST_EQ(t_q4_1.bytes, std::size_t{40});
+
     const auto f32_out = gf.read_f32("t.f32");
     SEPPIA_TEST_EQ(f32_out.size(), std::size_t{4});
     SEPPIA_TEST_EQ(f32_out[3], 4.0f);
@@ -162,7 +176,7 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     SEPPIA_TEST_EQ(static_cast<int>(ckpt.container()), static_cast<int>(weights::Container::gguf));
     SEPPIA_TEST_CHECK(ckpt.gguf() != nullptr);
     SEPPIA_TEST_CHECK(ckpt.safetensors() == nullptr);
-    SEPPIA_TEST_EQ(ckpt.size(), std::size_t{4});
+    SEPPIA_TEST_EQ(ckpt.size(), std::size_t{5});
     SEPPIA_TEST_EQ(ckpt.require("t.nvfp4").bytes, std::size_t{108});
     SEPPIA_TEST_EQ(ckpt.read_f32("t.f32")[2], 3.0f);
 }

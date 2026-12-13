@@ -107,6 +107,8 @@ int main() {
         static_assert(storage_bytes(Storage::q4_k, 256, 0) == 0);
         static_assert(!storage_bytes(Storage::f32, std::numeric_limits<std::size_t>::max() / 2, 2).has_value());
         static_assert(!storage_bytes(static_cast<Storage>(255), 64, 1).has_value());
+        static_assert(storage_bytes(Storage::q4_1, 32, 1) == 20);
+        static_assert(!storage_bytes(Storage::q4_1, 48, 1).has_value());
         static_assert(storage_bytes(Storage::q5_0, ModelConfig::inkling2_mini().inter_size, 1).has_value());
         static_assert(storage_bytes(Storage::q8_0, ModelConfig::inkling2_mini().inter_size, 1).has_value());
 

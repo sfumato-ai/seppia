@@ -54,6 +54,22 @@ void dequant_q4_0(const uint8_t* src, int cols, float* out) {
     }
 }
 
+void dequant_q4_1(const uint8_t* src, int cols, float* out) {
+    require_divisible(cols, 32, "dequant_q4_1");
+    const int nb = cols / 32;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = src + std::size_t(i) * 20;
+        const float d = f16_to_f32(load_u16_le(blk));
+        const float m = f16_to_f32(load_u16_le(blk + 2));
+        const uint8_t* qs = blk + 4;
+        float* y = out + std::size_t(i) * 32;
+        for (int j = 0; j < 16; ++j) {
+            y[j] = static_cast<float>(qs[j] & 0x0Fu) * d + m;
+            y[j + 16] = static_cast<float>(qs[j] >> 4) * d + m;
+        }
+    }
+}
+
 void dequant_q5_0(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 32, "dequant_q5_0");
     const int nb = cols / 32;
@@ -437,6 +453,7 @@ void dequant_row_f32(weights::Storage type, const void* src, int cols, float* ou
     const auto* bytes = static_cast<const uint8_t*>(src);
     switch (type) {
         case weights::Storage::q4_0:       dequant_q4_0(bytes, cols, out); return;
+        case weights::Storage::q4_1:       dequant_q4_1(bytes, cols, out); return;
         case weights::Storage::q5_0:       dequant_q5_0(bytes, cols, out); return;
         case weights::Storage::q8_0:       dequant_q8_0(bytes, cols, out); return;
         case weights::Storage::q4_k:       dequant_q4_k(bytes, cols, out); return;

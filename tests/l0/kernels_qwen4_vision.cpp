@@ -1,7 +1,11 @@
 #include "l0_common.h"
 
+#include "core/convert.h"
+#include "core/memory.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/qwen4/kernels/vision/vision.h"
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/ple.h"
 #include "models/qwen4/vision.h"
 #include <cstdlib>
 
@@ -10,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 using namespace seppia;
@@ -663,6 +668,197 @@ bool test_hc_post_combine(const GpuContext& ctx, Rng& rng, int tokens, bool has_
     return ok;
 }
 
+bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Storage storage,
+                                 int head_dim, int tokens) {
+    namespace q4 = seppia::models::qwen4;
+    constexpr int k_ngram = 3;
+    constexpr int k_per_ngram = 4;
+    constexpr int k_heads = (k_ngram - 1) * k_per_ngram;
+    constexpr std::array<uint32_t, k_heads> k_vocabs{7, 11, 13, 17, 19, 23, 29, 31};
+
+    q4::PleParams pp{};
+    pp.ngram_size = k_ngram;
+    pp.heads_per_ngram = k_per_ngram;
+    pp.n_heads = k_heads;
+    pp.head_dim = head_dim;
+    pp.embed_dim = k_heads * head_dim;
+    pp.eos_token_id = 2;
+    pp.image_token_id = 3;
+    uint64_t off = 0;
+    for (int i = 0; i < k_ngram; ++i) {
+        pp.multipliers[static_cast<std::size_t>(i)] = 1000003ULL + static_cast<uint64_t>(i) * 97ULL;
+    }
+    for (int h = 0; h < k_heads; ++h) {
+        pp.head_vocab_sizes[static_cast<std::size_t>(h)] = k_vocabs[static_cast<std::size_t>(h)];
+        pp.head_offsets[static_cast<std::size_t>(h)] = static_cast<uint32_t>(off);
+        off += k_vocabs[static_cast<std::size_t>(h)];
+    }
+    pp.total_rows = off;
+
+    const std::size_t row_bytes = q4::storage_row_bytes(storage, head_dim);
+    const std::size_t blk_bytes = storage == weights::Storage::q4_1 ? 20u : 18u;
+    const int n_blocks = head_dim / 32;
+    std::vector<uint8_t> table(static_cast<std::size_t>(pp.total_rows) * row_bytes);
+    for (uint64_t r = 0; r < pp.total_rows; ++r) {
+        for (int b = 0; b < n_blocks; ++b) {
+            uint8_t* bp = table.data() + static_cast<std::size_t>(r) * row_bytes +
+                          static_cast<std::size_t>(b) * blk_bytes;
+            const uint16_t d_f16 = static_cast<uint16_t>(0x3400u + (rng.next() & 0x07FFu));
+            bp[0] = static_cast<uint8_t>(d_f16 & 0xFFu);
+            bp[1] = static_cast<uint8_t>(d_f16 >> 8);
+            std::size_t qs_off = 2;
+            if (storage == weights::Storage::q4_1) {
+                const uint16_t m_f16 =
+                    static_cast<uint16_t>(((rng.next() & 1u) ? 0xB400u : 0x3400u) +
+                                          (rng.next() & 0x03FFu));
+                bp[2] = static_cast<uint8_t>(m_f16 & 0xFFu);
+                bp[3] = static_cast<uint8_t>(m_f16 >> 8);
+                qs_off = 4;
+            }
+            for (int q = 0; q < 16; ++q) {
+                bp[qs_off + static_cast<std::size_t>(q)] = static_cast<uint8_t>(rng.next() & 0xFFu);
+            }
+        }
+    }
+
+    q4k::PleDeviceParams dp{};
+    for (int i = 0; i < k_ngram; ++i) dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+    for (int h = 0; h < k_heads; ++h) {
+        dp.head_vocab_sizes[h] = pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+        dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+    }
+    dp.total_rows = pp.total_rows;
+    dp.ngram_size = pp.ngram_size;
+    dp.heads_per_ngram = pp.heads_per_ngram;
+    dp.n_heads = pp.n_heads;
+    dp.head_dim = pp.head_dim;
+    dp.eos_token_id = pp.eos_token_id;
+    dp.fallback_token_id = pp.image_token_id;
+
+    std::vector<int32_t> prev_h{10, 21};
+    std::vector<int32_t> tok_h(static_cast<std::size_t>(tokens));
+    for (int t = 0; t < tokens; ++t) {
+        tok_h[static_cast<std::size_t>(t)] = (t == 3) ? -1 : static_cast<int32_t>(100 + t * 17);
+    }
+
+    std::vector<int32_t> row_ids(static_cast<std::size_t>(tokens) * k_heads);
+    q4::hash_tokens(pp, tok_h, prev_h, row_ids);
+
+    const std::size_t out_elems = static_cast<std::size_t>(tokens) * pp.embed_dim;
+    std::vector<double> ref(out_elems);
+    std::vector<float> row_f32(static_cast<std::size_t>(head_dim));
+    std::vector<uint8_t> staged_raw(static_cast<std::size_t>(tokens) * k_heads * row_bytes);
+    for (std::size_t i = 0; i < row_ids.size(); ++i) {
+        const uint8_t* src_row = table.data() + static_cast<std::size_t>(row_ids[i]) * row_bytes;
+        std::memcpy(staged_raw.data() + i * row_bytes, src_row, row_bytes);
+        model::dequant_row_f32(storage, src_row, head_dim, row_f32.data());
+        for (int d = 0; d < head_dim; ++d) {
+            ref[i * static_cast<std::size_t>(head_dim) + static_cast<std::size_t>(d)] =
+                static_cast<double>(bf16_to_f32(f32_to_bf16(row_f32[static_cast<std::size_t>(d)])));
+        }
+    }
+
+    DeviceArray<uint8_t> d_table(table);
+    DeviceArray<int32_t> d_tok(tok_h);
+    DeviceArray<int32_t> d_prev(prev_h);
+    DeviceArray<uint16_t> d_out(out_elems);
+    q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(), nullptr,
+                                tokens, reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                                ctx.stream.get());
+    ctx.sync();
+
+    bool ok = OracleCheck{"ple_uva_gather_dequant", 2e-2, 1e-2, 0.0}(bf16_download(d_out), ref);
+    if (storage == weights::Storage::q4_1) {
+        DeviceArray<uint8_t> d_staged(staged_raw);
+        DeviceArray<uint16_t> d_scalar_out(out_elems);
+        q4k::dequant_ple_scalar(d_staged.get(), storage, 1.0f, static_cast<int>(out_elems),
+                                reinterpret_cast<__nv_bfloat16*>(d_scalar_out.get()),
+                                ctx.stream.get());
+        ctx.sync();
+        ok &= OracleCheck{"dequant_ple_scalar_q4_1", 2e-2, 1e-2, 0.0}(bf16_download(d_scalar_out),
+                                                                      ref);
+    }
+
+    if (storage == weights::Storage::q4_1 && head_dim == 128 && tokens == 8) {
+        std::string pin_err;
+        if (auto uva_pin = cuda::try_pin(table.size() + 2, 0, &pin_err); uva_pin.has_value()) {
+            if (void* uva_dev = uva_pin->device_ptr(&pin_err); uva_dev != nullptr) {
+                std::memcpy(uva_pin->data(), table.data(), table.size());
+                DeviceArray<uint16_t> d_uva_out(out_elems);
+                q4k::ple_uva_gather_dequant(storage, uva_dev, dp, d_tok.get(), d_prev.get(), nullptr,
+                                            tokens, reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
+                                            ctx.stream.get());
+                ctx.sync();
+                ok &= OracleCheck{"ple_uva_pinned_q4_1", 2e-2, 1e-2, 0.0}(bf16_download(d_uva_out),
+                                                                          ref);
+
+                std::memcpy(uva_pin->data() + 2, table.data(), table.size());
+                q4k::ple_uva_gather_dequant(storage, static_cast<const uint8_t*>(uva_dev) + 2, dp,
+                                            d_tok.get(), d_prev.get(), nullptr, tokens,
+                                            reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
+                                            ctx.stream.get());
+                ctx.sync();
+                ok &= OracleCheck{"ple_uva_pinned_unaligned_q4_1", 2e-2, 1e-2, 0.0}(
+                    bf16_download(d_uva_out), ref);
+            }
+        }
+
+        const std::vector<int8_t> tree_parent{-1, 0, 0, 1, 1, 2, 3, 4};
+        std::vector<double> tree_ref(out_elems);
+        for (int t = 0; t < tokens; ++t) {
+            for (int h = 0; h < k_heads; ++h) {
+                const int target_n = (h / k_per_ngram) + 2;
+                const int32_t cur = tok_h[static_cast<std::size_t>(t)];
+                const uint64_t c0 = static_cast<uint64_t>(
+                    cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(pp.image_token_id));
+                uint64_t mixed = c0 * pp.multipliers[0];
+                bool cut = false;
+                int node = t;
+                int prev_back = 0;
+                for (int s = 1; s < target_n; ++s) {
+                    int32_t tk = -1;
+                    if (!cut) {
+                        if (node >= 0) node = static_cast<int>(tree_parent[static_cast<std::size_t>(node)]);
+                        if (node >= 0) {
+                            tk = tok_h[static_cast<std::size_t>(node)];
+                        } else {
+                            ++prev_back;
+                            const int pi = (k_ngram - 1) - prev_back;
+                            if (pi >= 0) tk = prev_h[static_cast<std::size_t>(pi)];
+                        }
+                    }
+                    int64_t cs = pp.eos_token_id;
+                    if (cut || tk < 0 || tk == pp.eos_token_id) {
+                        cut = true;
+                        cs = pp.eos_token_id;
+                    } else {
+                        cs = static_cast<int64_t>(tk);
+                    }
+                    mixed ^= static_cast<uint64_t>(cs) * pp.multipliers[static_cast<std::size_t>(s)];
+                }
+                const uint64_t rid = (mixed % k_vocabs[static_cast<std::size_t>(h)]) +
+                                     pp.head_offsets[static_cast<std::size_t>(h)];
+                const uint8_t* src_row = table.data() + static_cast<std::size_t>(rid) * row_bytes;
+                model::dequant_row_f32(storage, src_row, head_dim, row_f32.data());
+                const std::size_t out_row = static_cast<std::size_t>(t * k_heads + h);
+                for (int d = 0; d < head_dim; ++d) {
+                    tree_ref[out_row * static_cast<std::size_t>(head_dim) + static_cast<std::size_t>(d)] =
+                        static_cast<double>(bf16_to_f32(f32_to_bf16(row_f32[static_cast<std::size_t>(d)])));
+                }
+            }
+        }
+        DeviceArray<int8_t> d_parent(tree_parent);
+        DeviceArray<uint16_t> d_tree_out(out_elems);
+        q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(),
+                                    d_parent.get(), tokens,
+                                    reinterpret_cast<__nv_bfloat16*>(d_tree_out.get()),
+                                    ctx.stream.get());
+        ctx.sync();
+        ok &= OracleCheck{"ple_uva_tree_q4_1", 2e-2, 1e-2, 0.0}(bf16_download(d_tree_out), tree_ref);
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -750,6 +946,13 @@ int main() {
             ok &= test_hc_post_combine(ctx, rng, m, false, false, false, false);
             ok &= test_hc_post_combine(ctx, rng, m, true, true, true, true);
             ok &= test_hc_post_combine(ctx, rng, m, true, false, true, false);
+        }
+        for (weights::Storage st : {weights::Storage::iq4_nl, weights::Storage::q4_1}) {
+            for (int hd : {128, 64}) {
+                for (int m : {1, 8}) {
+                    ok &= test_ple_uva_gather_dequant(ctx, rng, st, hd, m);
+                }
+            }
         }
         SEPPIA_TEST_CHECK(ok);
     });

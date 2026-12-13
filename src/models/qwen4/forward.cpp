@@ -769,9 +769,10 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
                 (deferred != nullptr && deferred->tree_spec != nullptr)
                     ? deferred->tree_spec->parent
                     : nullptr;
-            kernels_q4::ple_uva_gather_dequant_iq4_nl(
-                weights_->ple_uva_dev_ptr, weights_->ple_dev_params, ple_tokens_dev,
-                state_->dev_ple_prev, tree_parent, tokens, ple_emb.data, c.stream);
+            kernels_q4::ple_uva_gather_dequant(
+                weights_->ple_table.storage(), weights_->ple_uva_dev_ptr,
+                weights_->ple_dev_params, ple_tokens_dev, state_->dev_ple_prev, tree_parent,
+                tokens, ple_emb.data, c.stream);
         } else {
             const weights::Storage st = weights_->ple_table.storage();
             if (const auto dfmt = model::storage_to_dense(st); dfmt.has_value()) {

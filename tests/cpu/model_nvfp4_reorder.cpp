@@ -165,6 +165,22 @@ void test_dequant_q4_0() {
     }
 }
 
+void test_dequant_q4_1() {
+    uint8_t blk[20]{};
+    constexpr uint16_t k_f16_neg_1_5 = 0xBE00u;
+    store_u16_le(blk, k_f16_0_5);
+    store_u16_le(blk + 2, k_f16_neg_1_5);
+    for (int j = 0; j < 16; ++j) {
+        blk[4 + j] = static_cast<uint8_t>(j | ((15 - j) << 4));
+    }
+    float out[32]{};
+    dequant_row_f32(weights::Storage::q4_1, blk, 32, out);
+    for (int j = 0; j < 16; ++j) {
+        SEPPIA_TEST_NEAR(out[j], static_cast<float>(j) * 0.5f - 1.5f, 0.0f);
+        SEPPIA_TEST_NEAR(out[j + 16], static_cast<float>(15 - j) * 0.5f - 1.5f, 0.0f);
+    }
+}
+
 void test_dequant_q5_0() {
     uint8_t blk[22]{};
     store_u16_le(blk, k_f16_0_25);
@@ -346,6 +362,7 @@ void test_error_paths() {
     float out[64]{};
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_0, nullptr, 32, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_0, buf, 30, out);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_1, buf, 30, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_k, buf, 128, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::bf16, buf, 32, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(reorder_nvfp4_row(buf, 32, buf, buf);, std::invalid_argument);
@@ -362,6 +379,7 @@ int main() {
     test_nvfp4_row_bit_exact();
     test_nvfp4_gate_up_interleave_and_down();
     test_dequant_q4_0();
+    test_dequant_q4_1();
     test_dequant_q5_0();
     test_dequant_q8_0();
     test_dequant_q4_k();
