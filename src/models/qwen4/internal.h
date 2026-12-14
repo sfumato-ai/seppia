@@ -417,11 +417,15 @@ class Qwen4Runtime final : public ModelRuntime {
     const float* decode_logits(int32_t token, int position) override;
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
+    bool supports_logprobs() const noexcept override { return true; }
+
     SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                const Sampling& sampling, std::span<const int32_t> stop_ids,
                                const std::function<bool(std::span<const int32_t>)>& on_tokens,
                                CancelToken cancel,
-                               std::span<const int32_t> prompt_ids = {}) override;
+                               std::span<const int32_t> prompt_ids = {},
+                               const std::function<void(std::span<const TokenLogprob>)>&
+                                   on_token_logprobs = {}) override;
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,

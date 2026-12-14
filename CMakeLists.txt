@@ -221,6 +221,7 @@ target_link_libraries(seppia_model_qwen4_host PRIVATE nlohmann_json::nlohmann_js
 
 seppia_static_library(seppia_models_common_host
   src/models/common/dflash2_config.cpp
+  src/models/common/logprob_math.cpp
   src/models/common/nvfp4_reorder.cpp
   src/models/common/qcache.cpp
   src/models/common/registry.cpp
@@ -393,6 +394,7 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_models_common
     src/models/common/dflash2.cpp
     src/models/common/dflash2_kernels.cu
+    src/models/common/logprob_capture.cpp
     src/models/common/vision.cpp
   )
   target_compile_definitions(seppia_models_common PUBLIC SEPPIA_HAS_CUDA=1)
@@ -567,6 +569,10 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_registry tests/cpu/models_registry.cpp seppia_models_common_host)
   seppia_add_test(cpu models_lora tests/cpu/models_lora.cpp seppia_lora_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
+  seppia_add_test(cpu models_logprob_capture tests/cpu/models_logprob_capture.cpp seppia_models_common_host)
+  if(SEPPIA_ENABLE_CUDA)
+    seppia_add_test(l0 models_logprob_capture_gpu tests/l0/models_logprob_capture_gpu.cpp seppia_models_common seppia_gpu_cuda)
+  endif()
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
   else()

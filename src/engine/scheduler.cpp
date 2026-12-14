@@ -6,7 +6,9 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <random>
+#include <iterator>
 #include <span>
 #include <string>
 #include <utility>
@@ -53,10 +55,14 @@ GenerateStats Job::wait_stats() const {
 
 JobBatch Job::take(Clock::duration timeout) {
     std::unique_lock lock(mu_);
-    cv_.wait_for(lock, timeout, [&] { return !tokens_.empty() || failure_.has_value() || end_; });
+    cv_.wait_for(lock, timeout,
+                 [&] { return !tokens_.empty() || !logprobs_.empty() || failure_.has_value() || end_; });
     JobBatch batch;
     batch.tokens.assign(tokens_.begin(), tokens_.end());
     tokens_.clear();
+    batch.logprobs.assign(std::make_move_iterator(logprobs_.begin()),
+                          std::make_move_iterator(logprobs_.end()));
+    logprobs_.clear();
     batch.failure = std::exchange(failure_, std::nullopt);
     batch.end = std::exchange(end_, false);
     return batch;
@@ -74,11 +80,16 @@ void Job::record_stats(const GenerateStats& stats) {
                          std::memory_order_release);
 }
 
-void Job::push(const std::vector<int32_t>& tokens) {
-    if (tokens.empty()) return;
+void Job::push(std::vector<int32_t> tokens, std::vector<TokenLogprob> logprobs) {
+    if (tokens.empty() && logprobs.empty()) return;
     {
         std::lock_guard lock(mu_);
-        tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+        tokens_.insert(tokens_.end(),
+                       std::make_move_iterator(tokens.begin()),
+                       std::make_move_iterator(tokens.end()));
+        logprobs_.insert(logprobs_.end(),
+                         std::make_move_iterator(logprobs.begin()),
+                         std::make_move_iterator(logprobs.end()));
     }
     cv_.notify_all();
 }
@@ -195,9 +206,20 @@ void Scheduler::run_job(Job& job) {
 
     int emitted = 0;
     std::vector<int32_t> batch;
+    std::vector<TokenLogprob> lp_batch;
+    std::vector<TokenLogprob> pending_lp;
+    std::size_t lp_idx = 0;
     auto last_report = std::chrono::steady_clock::now();
+    const bool want_lp = job.sampling.logprobs;
+    std::function<void(std::span<const TokenLogprob>)> on_token_logprobs;
+    if (want_lp) {
+        on_token_logprobs = [&](std::span<const TokenLogprob> rows) {
+            pending_lp.insert(pending_lp.end(), rows.begin(), rows.end());
+        };
+    }
     const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
         batch.clear();
+        lp_batch.clear();
         bool keep_going = true;
         for (int32_t tok : tokens) {
             if (job.is_cancelled()) {
@@ -206,6 +228,18 @@ void Scheduler::run_job(Job& job) {
             }
             batch.push_back(tok);
             ++emitted;
+            const bool is_stop = stop_set_.contains(tok);
+            const bool have_lp =
+                want_lp && lp_idx < pending_lp.size() && pending_lp[lp_idx].token_id == tok;
+            if (is_stop) {
+                if (have_lp) ++lp_idx;
+                keep_going = false;
+                break;
+            }
+            if (have_lp) {
+                lp_batch.push_back(std::move(pending_lp[lp_idx]));
+                ++lp_idx;
+            }
             const auto now = std::chrono::steady_clock::now();
             if (now - last_report >= std::chrono::milliseconds(200)) {
                 last_report = now;
@@ -214,12 +248,21 @@ void Scheduler::run_job(Job& job) {
                               emitted);
                 log::progress("decode", progress);
             }
-            if (stop_set_.contains(tok) || emitted >= job.max_new_tokens || job.is_cancelled()) {
+            if (emitted >= job.max_new_tokens || job.is_cancelled()) {
                 keep_going = false;
                 break;
             }
         }
-        job.push(batch);
+        if (want_lp) {
+            if (keep_going) {
+                pending_lp.erase(pending_lp.begin(),
+                                 pending_lp.begin() + static_cast<std::ptrdiff_t>(lp_idx));
+                lp_idx = 0;
+            } else {
+                pending_lp.clear();
+            }
+        }
+        job.push(std::move(batch), std::move(lp_batch));
         return keep_going;
     };
 
@@ -233,7 +276,7 @@ void Scheduler::run_job(Job& job) {
         };
         const GenerateStats st = engine_.generate(
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
-            on_prefill);
+            on_prefill, on_token_logprobs);
         job.record_stats(st);
         char fields[256];
         std::snprintf(fields, sizeof(fields),

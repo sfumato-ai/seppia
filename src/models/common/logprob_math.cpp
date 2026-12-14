@@ -1,0 +1,75 @@
+#include "models/common/logprob_math.h"
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <queue>
+#include <utility>
+#include <vector>
+
+namespace seppia::models {
+
+TokenLogprob compute_token_logprob(const float* row, int vocab, std::span<const int32_t> tokens,
+                                   int k) {
+    TokenLogprob out;
+    if (row == nullptr || vocab <= 0 || tokens.empty()) return out;
+
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    float m = neg_inf;
+    for (int i = 0; i < vocab; ++i) {
+        const float v = row[i];
+        if (std::isfinite(v) && v > m) m = v;
+    }
+    if (!std::isfinite(m)) return out;
+    double sum = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        const float v = row[i];
+        if (std::isfinite(v)) sum += std::exp(static_cast<double>(v) - static_cast<double>(m));
+    }
+    const float lse = m + static_cast<float>(std::log(sum));
+
+    if (k > 0) {
+        using Item = std::pair<float, int>;
+        struct WorstFirst {
+            bool operator()(const Item& a, const Item& b) const noexcept {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            }
+        };
+        std::priority_queue<Item, std::vector<Item>, WorstFirst> heap;
+        for (int i = 0; i < vocab; ++i) {
+            const float v = row[i];
+            if (!std::isfinite(v)) continue;
+            if (static_cast<int>(heap.size()) < k) {
+                heap.emplace(v, i);
+            } else if (v > heap.top().first) {
+                heap.pop();
+                heap.emplace(v, i);
+            }
+        }
+        std::vector<Item> top;
+        top.reserve(heap.size());
+        while (!heap.empty()) {
+            top.push_back(heap.top());
+            heap.pop();
+        }
+        std::sort(top.begin(), top.end(), [](const Item& a, const Item& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        out.top.reserve(top.size());
+        for (const Item& it : top) {
+            out.top.push_back(TokenLogprob::Alt{it.second, it.first - lse});
+        }
+    }
+
+    const int32_t chosen = tokens.front();
+    if (chosen >= 0 && chosen < vocab && std::isfinite(row[chosen])) {
+        out.token_id = chosen;
+        out.logprob = row[chosen] - lse;
+    }
+    return out;
+}
+
+}  // namespace seppia::models

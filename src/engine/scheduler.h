@@ -21,10 +21,13 @@ using Clock = std::chrono::steady_clock;
 
 struct JobBatch {
     std::vector<int32_t> tokens;
+    std::vector<TokenLogprob> logprobs;
     std::optional<std::string> failure;
     bool end = false;
 
-    bool empty() const noexcept { return tokens.empty() && !failure.has_value() && !end; }
+    bool empty() const noexcept {
+        return tokens.empty() && logprobs.empty() && !failure.has_value() && !end;
+    }
 };
 
 class Job {
@@ -60,7 +63,7 @@ class Job {
         reused_tokens_.store(reused > 0 ? reused : 0, std::memory_order_release);
     }
     void record_stats(const GenerateStats& stats);
-    void push(const std::vector<int32_t>& tokens);
+    void push(std::vector<int32_t> tokens, std::vector<TokenLogprob> logprobs = {});
     void fail(std::string message);
     void finish();
 
@@ -69,6 +72,7 @@ class Job {
     mutable std::mutex mu_;
     mutable std::condition_variable cv_;
     std::deque<int32_t> tokens_;
+    std::deque<TokenLogprob> logprobs_;
     std::optional<std::string> failure_;
     std::optional<Clock::time_point> started_at_;
     std::optional<GenerateStats> stats_;

@@ -253,7 +253,9 @@ class Inkling2Runtime final : public ModelRuntime {
                                const Sampling& sampling, std::span<const int32_t> stop_ids,
                                const std::function<bool(std::span<const int32_t>)>& on_tokens,
                                CancelToken cancel,
-                               std::span<const int32_t> prompt_ids = {}) override;
+                               std::span<const int32_t> prompt_ids = {},
+                               const std::function<void(std::span<const TokenLogprob>)>&
+                                   on_token_logprobs = {}) override;
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,

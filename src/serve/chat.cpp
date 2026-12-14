@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -107,6 +108,8 @@ struct Exchange {
     text::StreamParser parser;
     bool stream = false;
     bool include_usage = false;
+    bool want_logprobs = false;
+    std::vector<TokenLogprob> lp_rows;
     ApiProtocol protocol = ApiProtocol::chat_completions;
     int64_t created = 0;
     std::optional<Clock::time_point> first_token_at;
@@ -134,11 +137,22 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
         }
         if (batch.empty()) continue;
 
+        std::size_t lp_idx = 0;
         deltas.clear();
         for (const int32_t tok : batch.tokens) {
-            if (x.parser.finished()) continue;
+            const bool have_lp =
+                lp_idx < batch.logprobs.size() && batch.logprobs[lp_idx].token_id == tok;
+            if (x.parser.finished()) {
+                if (have_lp) ++lp_idx;
+                continue;
+            }
             if (!x.first_token_at.has_value()) x.first_token_at = Clock::now();
+            const int before = x.parser.num_tokens();
             x.parser.feed(tok, deltas);
+            if (have_lp && x.parser.num_tokens() > before) {
+                x.lp_rows.push_back(std::move(batch.logprobs[lp_idx]));
+            }
+            if (have_lp) ++lp_idx;
             if (x.parser.finished()) x.job->cancel();
         }
         if (batch.failure.has_value()) x.failure = std::move(batch.failure);
@@ -330,6 +344,11 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     stream_opts.tools = std::move(request.tools);
     text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
 
+    if (request.want_logprobs && !engine_.supports_logprobs()) {
+        send_protocol_error(res, protocol, 400, "'logprobs' is not supported by this model",
+                            "logprobs");
+        return;
+    }
     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
                                      request.sampling, std::move(request.images),
                                      request.checkpoint_split);
@@ -340,6 +359,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     }
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream,
                                         request.include_usage, protocol);
+    x->want_logprobs = request.want_logprobs;
 
     if (!x->stream) {
         try {
@@ -363,7 +383,8 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
         send_json(res, 200,
                   protocol_completion_json(x->protocol, x->job->id, x->created, model_id_, result,
                                            input_tokens, output_tokens, stats.reused_tokens,
-                                           stats));
+                                           stats, x->want_logprobs ? &x->lp_rows : nullptr,
+                                           &fmt_.tokenizer()));
         return;
     }
 
@@ -383,10 +404,15 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 std::unique_ptr<SseWriter> writer;
                 try {
                     writer = make_sse_writer(ex.protocol, transport, ex.job->id, ex.created,
-                                             model_id_, input_tokens, ex.include_usage);
+                                             model_id_, input_tokens, ex.include_usage,
+                                             ex.want_logprobs ? &fmt_.tokenizer() : nullptr);
                     pump(
                         ex, [&transport] { return transport.poll(); },
                         [&writer, &ex](std::vector<text::Delta>& deltas) {
+                            if (!ex.lp_rows.empty()) {
+                                writer->push_logprobs(ex.lp_rows);
+                                ex.lp_rows.clear();
+                            }
                             const int n = ex.parser.num_tokens();
                             for (const text::Delta& delta : text::merge_deltas(deltas)) writer->write_delta(delta, n);
                         });
@@ -400,6 +426,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                     if (ex.failure.has_value()) {
                         writer->fail(*ex.failure, ex.parser.num_tokens());
                     } else {
+                        if (!ex.lp_rows.empty()) writer->push_logprobs(ex.lp_rows);
                         const GenerateStats stats = ex.job->wait_stats();
                         writer->finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
                                        ex.parser.num_tokens(), stats.reused_tokens,

@@ -20,6 +20,7 @@ struct FakeConfig {
     int chunk_tokens = 1;
     std::vector<int32_t> default_tokens = {101, 102, 103, 104};
     std::function<std::vector<int32_t>(const Prompt&)> responder;
+    std::function<TokenLogprob(int32_t token, int top_k)> logprob_fn;
     std::function<void()> on_start;
     LiveStats initial_stats{};
 };
@@ -44,6 +45,7 @@ class FakeEngine final : public Engine {
     std::string_view model_id() const noexcept override { return config_.model_id; }
     int max_ctx_tokens() const noexcept override { return config_.max_ctx_tokens; }
     bool has_vision() const noexcept override { return config_.has_vision; }
+    bool supports_logprobs() const noexcept override { return supports_logprobs_; }
     LiveStats live_stats() const override;
 
     GenerateStats generate(
@@ -51,7 +53,11 @@ class FakeEngine final : public Engine {
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
         CancelToken cancel = {},
-        const std::function<void(int)>& on_prefill = {}) override;
+        const std::function<void(int)>& on_prefill = {},
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs =
+            {}) override;
+
+    void set_supports_logprobs(bool v) noexcept { supports_logprobs_ = v; }
 
     std::vector<Call> calls() const;
 
@@ -60,6 +66,7 @@ class FakeEngine final : public Engine {
     static int image_tile_tokens(const PromptImage& img) noexcept;
 
     FakeConfig config_;
+    bool supports_logprobs_ = true;
     mutable std::mutex mu_;
     LiveStats stats_;
     std::vector<int32_t> last_seq_;

@@ -57,6 +57,10 @@ struct Sampling {
     int repeat_last_n = 0;
     std::vector<std::pair<int32_t, float>> logit_bias;
     std::optional<uint64_t> seed;
+    // Per-token log-probabilities; `top` holds at most logprobs_top_k
+    // alternatives sorted by descending log-probability (empty when 0).
+    bool logprobs = false;
+    int logprobs_top_k = 0;
     std::span<const int32_t> forced;
     std::shared_ptr<TokenConstraint> constraint;
 
@@ -125,6 +129,18 @@ struct GenerateStats {
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
     FinishReason finish = FinishReason::stop;
+};
+
+// Per-token log-probability captured during decode; `top` is empty when
+// logprobs_top_k is 0 and otherwise sorted by descending log-probability.
+struct TokenLogprob {
+    struct Alt {
+        int32_t token_id = 0;
+        float logprob = 0.0f;
+    };
+    int32_t token_id = 0;
+    float logprob = 0.0f;
+    std::vector<Alt> top;
 };
 
 struct WarmStats {
@@ -208,6 +224,7 @@ class Engine {
     virtual std::string_view model_id() const noexcept = 0;
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual bool has_vision() const noexcept = 0;
+    virtual bool supports_logprobs() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return 40; }
     virtual LiveStats live_stats() const = 0;
 
@@ -216,7 +233,8 @@ class Engine {
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
         CancelToken cancel = {},
-        const std::function<void(int)>& on_prefill = {}) = 0;
+        const std::function<void(int)>& on_prefill = {},
+        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {}) = 0;
 
     virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
         const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, {});

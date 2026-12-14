@@ -65,7 +65,8 @@ class StubRuntime final : public models::ModelRuntime {
     models::SpecStats run_plain_decode(const float*, int, int, const Sampling&,
                                        std::span<const int32_t>,
                                        const std::function<bool(std::span<const int32_t>)>&,
-                                       CancelToken, std::span<const int32_t>) override {
+                                       CancelToken, std::span<const int32_t>,
+                                       const std::function<void(std::span<const TokenLogprob>)>&) override {
         return {};
     }
 

@@ -2,14 +2,18 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/perf.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/kernels.h"
+#include "models/common/logprob_capture.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -19,10 +23,15 @@ BitmaskBuf bitmask_buf(const State& st) noexcept {
     return {st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words, st.bitmask_stride_words};
 }
 
-int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sampler& sampler,
-                          kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
-                          const float* logits_dev, const LogitModifier& modifier,
-                          TokenConstraint* constraint) {
+struct SampledToken {
+    int32_t token = 0;
+    const float* logits = nullptr;
+};
+
+SampledToken sample_token_host(State& st, int vocab_size, Stream stream,
+                               const nn::Sampler& sampler, kernels::head::SamplerRng& rng,
+                               const kernels::head::Workspace& hws, const float* logits_dev,
+                               const LogitModifier& modifier, TokenConstraint* constraint) {
     const float* modified =
         modifier.apply(logits_dev, st.dev_logits, nullptr, 1, vocab_size, stream);
     const float* masked = apply_single_bitmask(bitmask_buf(st), modified, st.dev_logits,
@@ -36,7 +45,7 @@ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sa
     CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
                                cudaMemcpyDeviceToHost, stream));
     cuda::sync_download(stream);
-    return *st.host_out_token_pinned;
+    return SampledToken{*st.host_out_token_pinned, masked};
 }
 
 }
@@ -286,9 +295,16 @@ SpecStats Qwen4Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids) {
+    std::span<const int32_t> prompt_ids,
+    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs) {
     sync_pending_draft_prompt();
     SpecStats stats{};
+    LogprobCapture capture;
+    const bool want_lp = on_token_logprobs && sampling.logprobs;
+    std::string lp_err;
+    if (want_lp && !capture.init(model_.vocab_size, sampling.logprobs_top_k, 1, 0, &lp_err)) {
+        throw std::runtime_error("logprobs capture init failed: " + lp_err);
+    }
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
         return stats;
@@ -302,23 +318,38 @@ SpecStats Qwen4Runtime::run_plain_decode(
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
 
     TokenConstraint* constraint = sampling.constraint.get();
-    auto select_token = [&](const float* logits_dev, int gen_idx) -> int32_t {
+    auto select_token = [&](const float* logits_dev, int gen_idx) -> SampledToken {
         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
-            return sampling.forced[static_cast<std::size_t>(gen_idx)];
+            const int32_t forced_tok = sampling.forced[static_cast<std::size_t>(gen_idx)];
+            if (!want_lp) return SampledToken{forced_tok, nullptr};
+            const float* modified =
+                modifier.apply(logits_dev, state_->dev_logits, nullptr, 1, model_.vocab_size,
+                               stream_.get());
+            const float* masked = apply_single_bitmask(bitmask_buf(*state_), modified,
+                                                       state_->dev_logits, model_.vocab_size,
+                                                       model_.vocab_size, constraint,
+                                                       stream_.get());
+            return SampledToken{forced_tok, masked};
         }
         return sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
                                  logits_dev, modifier, constraint);
     };
 
-    const bool supports_fast_greedy =
+    const bool raw_fast_greedy =
         (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
          state_->pruned_unembed.ready) &&
         !modifier.is_active() && sampler.params.temperature <= 0.0f && sampling.forced.empty();
-    const bool supports_fast_topk =
+    const bool raw_fast_topk =
         (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k) ||
          state_->pruned_unembed.ready) &&
         !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= kernels::head::pruned::k_max_top_k && sampling.forced.empty();
+    if (want_lp && (raw_fast_greedy || raw_fast_topk)) {
+        perf::state().note("logprobs_dense_head",
+                           "logprobs requires full-vocab logits; bypassing fast head");
+    }
+    const bool supports_fast_greedy = !want_lp && raw_fast_greedy;
+    const bool supports_fast_topk = !want_lp && raw_fast_topk;
 
     const float* logits = first_logits_dev;
     int pos = start_pos;
@@ -331,13 +362,25 @@ SpecStats Qwen4Runtime::run_plain_decode(
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int32_t tok = have_pruned_tok ? next_tok_pruned : select_token(logits, step);
+        SampledToken picked;
+        if (have_pruned_tok) {
+            picked.token = next_tok_pruned;
+        } else {
+            picked = select_token(logits, step);
+        }
         have_pruned_tok = false;
+        const int32_t tok = picked.token;
         if (constraint != nullptr) constraint->accept(tok);
         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
         ++stats.generated_tokens;
         ++stats.rounds;
 
+        const bool stop_hit = is_stop_token(tok, stop_ids);
+        if (want_lp && !stop_hit) {
+            capture.capture(picked.logits, stream_.get());
+            const std::array<int32_t, 1> emitted{tok};
+            capture.drain(emitted, on_token_logprobs);
+        }
         if (on_tokens) {
             const std::array<int32_t, 1> emitted{tok};
             if (!on_tokens(emitted)) {
@@ -345,7 +388,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
                 break;
             }
         }
-        if (is_stop_token(tok, stop_ids)) {
+        if (stop_hit) {
             stats.finish = FinishReason::stop;
             break;
         }
@@ -417,7 +460,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
     TokenConstraint* constraint = sampling.constraint.get();
     int32_t anchor =
         sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
-                          first_logits_dev, modifier, constraint);
+                          first_logits_dev, modifier, constraint)
+            .token;
     if (constraint != nullptr) constraint->accept(anchor);
     modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
@@ -654,7 +698,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     const float* logits = decode_logits(anchor, round_pos);
                     pos = round_pos + 1;
                     single_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(),
-                                                   sampler, rng, hws, logits, modifier, constraint);
+                                                   sampler, rng, hws, logits, modifier, constraint)
+                                       .token;
                 }
                 if (constraint != nullptr) constraint->accept(single_tok);
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());

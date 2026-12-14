@@ -77,7 +77,8 @@ GenerateStats FakeEngine::generate(
     std::span<const int32_t> stop_ids,
     const std::function<bool(std::span<const int32_t>)>& on_tokens,
     CancelToken cancel,
-    const std::function<void(int)>& on_prefill) {
+    const std::function<void(int)>& on_prefill,
+    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs) {
     if (!config_.has_vision && !prompt.images.empty()) {
         throw std::invalid_argument("vision is disabled on this engine");
     }
@@ -166,6 +167,27 @@ GenerateStats FakeEngine::generate(
             {
                 std::lock_guard lock(mu_);
                 calls_[call_idx].yielded_tokens = yielded;
+            }
+            if (on_token_logprobs && sampling.logprobs) {
+                std::vector<TokenLogprob> rows;
+                rows.reserve(static_cast<std::size_t>(count));
+                for (int t = 0; t < count; ++t) {
+                    const int32_t tok = output[static_cast<std::size_t>(i + t)];
+                    if (stops.contains(tok)) continue;  // stop tokens emit no logprob row
+                    if (config_.logprob_fn) {
+                        rows.push_back(config_.logprob_fn(tok, sampling.logprobs_top_k));
+                        continue;
+                    }
+                    TokenLogprob row;
+                    row.token_id = tok;
+                    row.logprob = -0.25f;
+                    const int alt_count = std::min(2, std::max(0, sampling.logprobs_top_k));
+                    for (int a = 0; a < alt_count; ++a) {
+                        row.top.push_back(TokenLogprob::Alt{(tok + a) % 1000, -0.25f - 1.25f * a});
+                    }
+                    rows.push_back(std::move(row));
+                }
+                if (!rows.empty()) on_token_logprobs(std::span<const TokenLogprob>(rows));
             }
             const bool more = on_tokens
                                   ? on_tokens(std::span<const int32_t>(output.data() + i,

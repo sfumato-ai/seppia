@@ -8,6 +8,7 @@
 #include "test_support.h"
 #include "text/chat.h"
 #include "text/grammar.h"
+#include "text/unicode.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -202,8 +203,10 @@ void test_sampling_params_and_validation() {
     expect_400({{"logit_bias", {{"0", true}}}}, "logit_bias");
     expect_400({{"logit_bias", {{"0", 101.0}}}}, "logit_bias");
     expect_400({{"logit_bias", {{"0", -101.0}}}}, "logit_bias");
-    expect_400({{"logprobs", true}}, "logprobs");
-    expect_400({{"top_logprobs", 5}}, "top_logprobs");
+    expect_400({{"logprobs", "yes"}}, "logprobs");
+    expect_400({{"top_logprobs", 21}}, "top_logprobs");
+    expect_400({{"top_logprobs", -1}}, "top_logprobs");
+    expect_400({{"top_logprobs", 1.5}}, "top_logprobs");
     expect_400({{"audio", {{"voice", "alloy"}}}}, "audio");
     expect_400({{"modalities", Json::array({"text", "audio"})}}, "modalities");
     expect_400({{"prediction", {{"type", "content"}, {"content", "x"}}}}, "prediction");
@@ -1067,6 +1070,438 @@ void test_context_length_exceeded_message() {
 
 }
 
+void test_logprobs_top_logprobs_zero() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lp0";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("hello world", true);
+    };
+    TestServer ts(std::move(cfg), fmt);
+    auto& cli = ts.cli;
+
+    const auto post_lp = [&](Json req, bool stream_out) {
+        req["logprobs"] = true;
+        if (stream_out) req["stream"] = true;
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        return res->body;
+    };
+    const auto make_base_req = [] {
+        return Json{{"model", "qwen4-lp0"},
+                    {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                    {"max_tokens", 4}};
+    };
+    const auto check_stream_tops_empty = [&](const std::string& body) {
+        bool saw_done = false;
+        const std::vector<Json> chunks = parse_openai_sse_chunks(body, saw_done);
+        SEPPIA_TEST_CHECK(saw_done);
+        for (const Json& chunk : chunks) {
+            if (!chunk.contains("choices") || chunk.at("choices").empty()) continue;
+            const Json& lp = chunk.at("choices")[0].at("logprobs");
+            if (!lp.is_object() || !lp.contains("content")) continue;
+            for (const Json& entry : lp.at("content")) {
+                SEPPIA_TEST_CHECK(entry.at("top_logprobs").size() == 0);
+            }
+        }
+    };
+
+    for (bool stream_out : {false, true}) {
+        Json req = make_base_req();
+        req["logprobs"] = true;
+        req["top_logprobs"] = 0;
+        const std::string body = post_lp(std::move(req), stream_out);
+        if (!stream_out) {
+            const Json parsed = Json::parse(body);
+            const Json& content = parsed.at("choices")[0].at("logprobs").at("content");
+            SEPPIA_TEST_CHECK(content.size() > 0);
+            for (const Json& entry : content) {
+                SEPPIA_TEST_CHECK(entry.at("top_logprobs").size() == 0);
+                SEPPIA_TEST_CHECK(entry.at("logprob").is_number());
+            }
+        } else {
+            check_stream_tops_empty(body);
+        }
+
+        req = make_base_req();
+        const std::string body2 = post_lp(std::move(req), stream_out);
+        if (!stream_out) {
+            const Json parsed = Json::parse(body2);
+            const Json& content = parsed.at("choices")[0].at("logprobs").at("content");
+            SEPPIA_TEST_CHECK(content.size() > 0);
+            for (const Json& entry : content) {
+                SEPPIA_TEST_CHECK(entry.at("top_logprobs").size() == 0);
+            }
+        } else {
+            check_stream_tops_empty(body2);
+        }
+    }
+}
+
+void test_logprobs_validation_matrix() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lpval";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("hello world", true);
+    };
+    TestServer ts(std::move(cfg), fmt);
+    auto& cli = ts.cli;
+
+    const auto expect_400 = [&](Json req, std::string_view param) {
+        req["model"] = "qwen4-lpval";
+        req["messages"] = Json::array({{{"role", "user"}, {"content", "hi"}}});
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+        const Json err = Json::parse(res->body);
+        SEPPIA_TEST_EQ(err.at("error").at("type").get<std::string>(), "invalid_request_error");
+        if (!param.empty()) {
+            SEPPIA_TEST_EQ(err.at("error").at("param").get<std::string>(),
+                           std::string(param));
+        }
+    };
+
+    expect_400({{"top_logprobs", 5}}, "top_logprobs");
+    expect_400({{"top_logprobs", 0}}, "top_logprobs");
+    expect_400({{"logprobs", false}, {"top_logprobs", 5}}, "top_logprobs");
+    expect_400({{"logprobs", false}, {"top_logprobs", 0}}, "top_logprobs");
+    expect_400({{"top_logprobs", 1.5}}, "top_logprobs");
+    expect_400({{"top_logprobs", true}}, "top_logprobs");
+    expect_400({{"top_logprobs", -1}}, "top_logprobs");
+    expect_400({{"top_logprobs", 21}}, "top_logprobs");
+    expect_400({{"logprobs", "true"}}, "logprobs");
+
+    const Json ok = {
+        {"model", "qwen4-lpval"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"max_tokens", 4},
+        {"logprobs", nullptr},
+        {"top_logprobs", nullptr},
+    };
+    const auto res = cli.Post("/v1/chat/completions", ok.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+    const Json body = Json::parse(res->body);
+    SEPPIA_TEST_CHECK(body.at("choices")[0].at("logprobs").is_null());
+}
+
+void test_logprobs_bytes_and_partial_utf8() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    int32_t bad_token = -1;
+    for (std::size_t id = 0; id < fmt.tokenizer().vocab_size(); ++id) {
+        const std::string_view raw = fmt.tokenizer().token_bytes_view(static_cast<int32_t>(id));
+        if (!raw.empty() && text::unicode::utf8_lossy(raw) != std::string(raw)) {
+            bad_token = static_cast<int32_t>(id);
+            break;
+        }
+    }
+    SEPPIA_TEST_CHECK(bad_token >= 0);
+    const std::string raw_bytes =
+        std::string(fmt.tokenizer().token_bytes_view(bad_token));
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lpbytes";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) {
+        std::vector<int32_t> ids = fmt.tokenizer().encode("hello", true);
+        ids.push_back(bad_token);
+        return ids;
+    };
+    TestServer ts(std::move(cfg), fmt);
+    auto& cli = ts.cli;
+
+    const Json req = {
+        {"model", "qwen4-lpbytes"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"max_tokens", 8},
+        {"logprobs", true},
+        {"top_logprobs", 2},
+    };
+    const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+    const Json body = Json::parse(res->body);
+    const Json& content = body.at("choices")[0].at("logprobs").at("content");
+    SEPPIA_TEST_CHECK(content.size() > 0);
+    const Json& last = content[content.size() - 1];
+    SEPPIA_TEST_CHECK(last.at("token") == text::unicode::utf8_lossy(raw_bytes));
+    SEPPIA_TEST_CHECK(last.at("token").get<std::string>().find("\uFFFD") != std::string::npos);
+    Json expect_bytes = Json::array();
+    for (const char c : raw_bytes) {
+        expect_bytes.push_back(static_cast<int>(static_cast<unsigned char>(c)));
+    }
+    Json got_bytes = Json::array();
+    for (const Json& b : last.at("bytes")) got_bytes.push_back(b.get<int>());
+    SEPPIA_TEST_EQ(got_bytes.dump(), expect_bytes.dump());
+}
+
+void test_logprobs_generation_error_500() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lperr";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) -> std::vector<int32_t> {
+        throw std::runtime_error("capture init failed");
+    };
+    TestServer ts(std::move(cfg), fmt);
+    auto& cli = ts.cli;
+
+    const Json req = {
+        {"model", "qwen4-lperr"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"max_tokens", 4},
+        {"logprobs", true},
+    };
+    const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res != nullptr && res->status == 500);
+    const Json err = Json::parse(res->body);
+    const std::string msg = err.at("error").at("message").get<std::string>();
+    SEPPIA_TEST_CHECK(msg.find("capture init failed") != std::string::npos);
+}
+
+void test_logprobs_unsupported_model_400() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lpno";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("hello", true);
+    };
+    TestServer ts(std::move(cfg), fmt);
+    ts.engine.set_supports_logprobs(false);
+    auto& cli = ts.cli;
+
+    const Json req = {
+        {"model", "qwen4-lpno"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"max_tokens", 4},
+        {"logprobs", true},
+    };
+    const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res != nullptr && res->status == 400);
+    const Json err = Json::parse(res->body);
+    SEPPIA_TEST_EQ(err.at("error").at("param").get<std::string>(), "logprobs");
+    const std::string msg = err.at("error").at("message").get<std::string>();
+    SEPPIA_TEST_CHECK(msg.find("not supported") != std::string::npos);
+}
+
+void test_logprobs_stop_token_parity() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const std::vector<int32_t> stop_ids = fmt.stop_ids();
+    SEPPIA_TEST_CHECK(!stop_ids.empty());
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lpstop";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) {
+        std::vector<int32_t> ids = fmt.tokenizer().encode("hello world", true);
+        ids.push_back(stop_ids.front());
+        ids.push_back(fmt.tokenizer().encode("extra", true).front());
+        return ids;
+    };
+    TestServer ts(std::move(cfg), fmt);
+    auto& cli = ts.cli;
+
+    const Json base = {
+        {"model", "qwen4-lpstop"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"max_tokens", 8},
+        {"logprobs", true},
+        {"top_logprobs", 2},
+    };
+
+    const auto res_ns = cli.Post("/v1/chat/completions", base.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res_ns != nullptr && res_ns->status == 200);
+    const Json body_ns = Json::parse(res_ns->body);
+    const Json content_ns = body_ns.at("choices")[0].at("logprobs").at("content");
+
+    Json req = base;
+    req["stream"] = true;
+    const auto res_st = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    SEPPIA_TEST_CHECK(res_st != nullptr && res_st->status == 200);
+    bool saw_done = false;
+    const std::vector<Json> chunks = parse_openai_sse_chunks(res_st->body, saw_done);
+    SEPPIA_TEST_CHECK(saw_done);
+    Json content_st = Json::array();
+    for (const Json& chunk : chunks) {
+        if (!chunk.contains("choices") || chunk.at("choices").empty()) continue;
+        const Json& lp = chunk.at("choices")[0].at("logprobs");
+        if (lp.is_object() && lp.contains("content")) {
+            for (const Json& entry : lp.at("content")) content_st.push_back(entry);
+        }
+    }
+    SEPPIA_TEST_EQ(content_st.size(), content_ns.size());
+    for (std::size_t i = 0; i < content_ns.size(); ++i) {
+        SEPPIA_TEST_EQ(content_st[i].dump(), content_ns[i].dump());
+    }
+    for (const Json& entry : content_ns) {
+        SEPPIA_TEST_CHECK(entry.at("token").get<std::string>() != "</think>");
+    }
+}
+
+void test_logprobs_chosen_not_argmax_sampled_token() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lp-sampled";
+    cfg.max_ctx_tokens = 8192;
+    const std::vector<int32_t> alpha = fmt.tokenizer().encode("alpha", true);
+    SEPPIA_TEST_CHECK(!alpha.empty());
+    std::vector<int32_t> sampled;
+    cfg.responder = [&](const Prompt&) {
+        sampled = fmt.tokenizer().encode("hello world", true);
+        return sampled;
+    };
+    cfg.logprob_fn = [alpha](int32_t tok, int top_k) {
+        TokenLogprob row;
+        row.token_id = tok;
+        row.logprob = -1.50f;
+        if (top_k > 0 && !alpha.empty()) {
+            row.top.push_back(TokenLogprob::Alt{alpha.front(), -0.10f});
+        }
+        return row;
+    };
+    TestServer ts(std::move(cfg), fmt);
+    auto& cli = ts.cli;
+
+    const Json base = {
+        {"model", "qwen4-lp-sampled"},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        {"max_tokens", 4},
+        {"logprobs", true},
+        {"top_logprobs", 1},
+    };
+
+    const auto post_and_check = [&](bool stream_out) {
+        sampled.clear();
+        Json req = base;
+        if (stream_out) req["stream"] = true;
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        Json content = Json::array();
+        if (!stream_out) {
+            const Json body = Json::parse(res->body);
+            SEPPIA_TEST_CHECK(body.at("choices")[0].at("message").contains("content"));
+            content = body.at("choices")[0].at("logprobs").at("content");
+        } else {
+            bool saw_done = false;
+            for (const Json& chunk : parse_openai_sse_chunks(res->body, saw_done)) {
+                if (!chunk.contains("choices") || chunk.at("choices").empty()) continue;
+                const Json& lp = chunk.at("choices")[0].at("logprobs");
+                if (lp.is_object() && lp.contains("content")) {
+                    for (const Json& entry : lp.at("content")) content.push_back(entry);
+                }
+            }
+            SEPPIA_TEST_CHECK(saw_done);
+        }
+        SEPPIA_TEST_CHECK(sampled.size() >= 4);
+        SEPPIA_TEST_EQ(content.size(), std::size_t{4});
+        for (std::size_t i = 0; i < content.size(); ++i) {
+            const int32_t tok = sampled[i];
+            const std::string_view raw = fmt.tokenizer().token_bytes_view(tok);
+            SEPPIA_TEST_EQ(content[i].at("token"), text::unicode::utf8_lossy(raw));
+            SEPPIA_TEST_CHECK(std::fabs(content[i].at("logprob").get<float>() - (-1.50f)) < 1e-4f);
+            SEPPIA_TEST_EQ(content[i].at("top_logprobs").size(), std::size_t{1});
+            const Json& top = content[i].at("top_logprobs")[0];
+            SEPPIA_TEST_EQ(top.at("token"), text::unicode::utf8_lossy(
+                                              fmt.tokenizer().token_bytes_view(alpha.front())));
+            SEPPIA_TEST_CHECK(top.at("token") != content[i].at("token"));
+            SEPPIA_TEST_CHECK(std::fabs(top.at("logprob").get<float>() - (-0.10f)) < 1e-4f);
+            SEPPIA_TEST_CHECK(top.at("logprob") > content[i].at("logprob"));
+        }
+    };
+    post_and_check(false);
+    post_and_check(true);
+}
+
+void test_logprobs_end_to_end() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-lp";
+    cfg.max_ctx_tokens = 8192;
+    cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("hello world", true);
+    };
+    TestServer ts(std::move(cfg), fmt);
+    auto& cli = ts.cli;
+
+    {
+        const Json req = {
+            {"model", "qwen4-lp"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            {"max_tokens", 4},
+            {"logprobs", true},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        const Json body = Json::parse(res->body);
+        const Json& lp = body.at("choices")[0].at("logprobs");
+        SEPPIA_TEST_CHECK(!lp.is_null());
+        SEPPIA_TEST_CHECK(lp.at("content").is_array());
+        SEPPIA_TEST_CHECK(lp.at("content").size() > 0);
+        const Json& first = lp.at("content")[0];
+        SEPPIA_TEST_CHECK(first.at("logprob").is_number());
+        SEPPIA_TEST_CHECK(first.at("token").is_string());
+        SEPPIA_TEST_CHECK(first.at("bytes").is_array());
+        SEPPIA_TEST_CHECK(first.at("top_logprobs").is_array());
+    }
+
+    {
+        const Json req = {
+            {"model", "qwen4-lp"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            {"max_tokens", 4},
+            {"logprobs", true},
+            {"top_logprobs", 3},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        const Json body = Json::parse(res->body);
+        const Json& tops = body.at("choices")[0].at("logprobs").at("content")[0].at("top_logprobs");
+        SEPPIA_TEST_CHECK(tops.is_array());
+        SEPPIA_TEST_CHECK(tops.size() <= 3);
+        for (const Json& t : tops) {
+            SEPPIA_TEST_CHECK(t.at("token").is_string());
+            SEPPIA_TEST_CHECK(t.at("logprob").is_number());
+            SEPPIA_TEST_CHECK(t.at("bytes").is_array());
+        }
+    }
+
+    {
+        const Json req = {
+            {"model", "qwen4-lp"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            {"max_tokens", 4},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        const Json body = Json::parse(res->body);
+        SEPPIA_TEST_CHECK(body.at("choices")[0].at("logprobs").is_null());
+    }
+
+    {
+        const Json req = {
+            {"model", "qwen4-lp"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            {"max_tokens", 4},
+            {"stream", true},
+            {"logprobs", true},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        bool saw_done = false;
+        const std::vector<Json> chunks = parse_openai_sse_chunks(res->body, saw_done);
+        SEPPIA_TEST_CHECK(saw_done);
+        bool saw_content_chunk_with_lp = false;
+        for (const Json& chunk : chunks) {
+            if (!chunk.contains("choices")) continue;
+            const Json& ch = chunk.at("choices")[0];
+            if (ch.contains("delta") && ch.at("logprobs").is_object() &&
+                ch.at("logprobs").contains("content")) {
+                saw_content_chunk_with_lp = true;
+            }
+        }
+        SEPPIA_TEST_CHECK(saw_content_chunk_with_lp);
+    }
+}
+
 int main() {
     return seppia::test::run("serve_openai_spec", [] {
         test_sampling_params_and_validation();
@@ -1077,5 +1512,13 @@ int main() {
         test_chat_completions_timings();
         test_anthropic_branch_checkpoint_split();
         test_context_length_exceeded_message();
+        test_logprobs_end_to_end();
+        test_logprobs_chosen_not_argmax_sampled_token();
+        test_logprobs_top_logprobs_zero();
+        test_logprobs_validation_matrix();
+        test_logprobs_bytes_and_partial_utf8();
+        test_logprobs_generation_error_500();
+        test_logprobs_unsupported_model_400();
+        test_logprobs_stop_token_parity();
     });
 }

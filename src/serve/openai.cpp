@@ -6,6 +6,7 @@
 #include "seppia/edit.h"
 #include "seppia/kv.h"
 #include "text/pyjson.h"
+#include "text/unicode.h"
 
 #include <algorithm>
 #include <charconv>
@@ -313,11 +314,7 @@ void reject_unsupported_fields(const Json& body) {
     if (const Json* m = find_non_null(body, "model")) {
         if (!m->is_string()) throw BadRequest("'model' must be a string", "model");
     }
-    if (const Json* lp = find_non_null(body, "logprobs")) {
-        if (!lp->is_boolean()) throw BadRequest("'logprobs' must be a boolean", "logprobs");
-        if (lp->get<bool>()) throw BadRequest("'logprobs' is not supported", "logprobs");
-    }
-    for (const char* k : {"top_logprobs", "audio", "prediction", "web_search_options"}) {
+    for (const char* k : {"audio", "prediction", "web_search_options"}) {
         if (find_non_null(body, k) != nullptr) {
             throw BadRequest(std::string("'") + k + "' is not supported", k);
         }
@@ -648,6 +645,22 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         static_cast<std::size_t>(rendered.gen_prompt_tokens) < rendered.ids.size()) {
         req.checkpoint_split = static_cast<int>(rendered.ids.size()) - rendered.gen_prompt_tokens;
     }
+    if (const Json* lp = find_non_null(body, "logprobs")) {
+        if (!lp->is_boolean()) throw BadRequest("'logprobs' must be a boolean", "logprobs");
+        req.want_logprobs = lp->get<bool>();
+    }
+    const std::optional<int64_t> top_logprobs =
+        parse_int_field(body, "top_logprobs", Bound{0, "0"}, Bound{20, "20"});
+    if (top_logprobs.has_value() && !req.want_logprobs) {
+        throw BadRequest("'top_logprobs' may only be set when 'logprobs' is true",
+                         "top_logprobs");
+    }
+    if (req.want_logprobs) {
+        req.logprobs_top_k = top_logprobs.has_value() ? static_cast<int>(*top_logprobs) : 0;
+        req.sampling.logprobs = true;
+        req.sampling.logprobs_top_k = req.logprobs_top_k;
+    }
+
     req.prompt_ids = std::move(rendered.ids);
     req.prefill_ids = std::move(rendered.prefill_ids);
     return req;
@@ -720,10 +733,40 @@ Json timings_json(const GenerateStats& stats) {
     return out;
 }
 
+Json token_entry(int32_t token_id, float logprob, const text::Tokenizer* tok) {
+    Json entry{{"token", ""},
+               {"logprob", std::isfinite(logprob) ? logprob : -9999.0f},
+               {"bytes", Json::array()}};
+    if (tok != nullptr) {
+        const std::string_view raw = tok->token_bytes_view(token_id);
+        entry["token"] = text::unicode::utf8_lossy(raw);
+        for (const char c : raw) {
+            entry["bytes"].push_back(static_cast<int>(static_cast<unsigned char>(c)));
+        }
+    }
+    return entry;
+}
+
+Json logprobs_json(const std::vector<TokenLogprob>* rows, const text::Tokenizer* tok) {
+    if (rows == nullptr) return Json();
+    Json content = Json::array();
+    for (const TokenLogprob& row : *rows) {
+        Json entry = token_entry(row.token_id, row.logprob, tok);
+        Json tops = Json::array();
+        for (const TokenLogprob::Alt& alt : row.top) {
+            tops.push_back(token_entry(alt.token_id, alt.logprob, tok));
+        }
+        entry["top_logprobs"] = std::move(tops);
+        content.push_back(std::move(entry));
+    }
+    return Json{{"content", std::move(content)}};
+}
+
 Json chunk_json(std::string_view id, int64_t created, std::string_view model_id, Json delta,
                 const std::optional<std::string>& finish_reason, bool include_usage,
                 std::optional<int> completion_tokens,
-                const std::optional<GenerateStats>& timings) {
+                const std::optional<GenerateStats>& timings,
+                const std::vector<TokenLogprob>* logprobs, const text::Tokenizer* tok) {
     Json c{{"id", id},
            {"object", "chat.completion.chunk"},
            {"created", created},
@@ -732,7 +775,7 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
            {"choices",
             Json::array({Json{{"index", 0},
                               {"delta", std::move(delta)},
-                              {"logprobs", nullptr},
+                              {"logprobs", logprobs_json(logprobs, tok)},
                               {"finish_reason", finish_reason.has_value() ? Json(*finish_reason) : Json()}}})}};
     if (include_usage) {
         c["usage"] = nullptr;
@@ -759,7 +802,8 @@ Json usage_chunk_json(std::string_view id, int64_t created, std::string_view mod
 
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
                      const text::Completion& result, int prompt_tokens, int completion_tokens,
-                     int cached_tokens, const std::optional<GenerateStats>& timings) {
+                     int cached_tokens, const std::optional<GenerateStats>& timings,
+                     const std::vector<TokenLogprob>* logprobs, const text::Tokenizer* tok) {
     Json message{{"role", "assistant"},
                  {"content", !result.content.empty() || result.tool_calls.empty() ? Json(result.content) : Json()},
                  {"reasoning_content", result.reasoning_content.empty() ? Json() : Json(result.reasoning_content)},
@@ -781,7 +825,7 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
              {"choices",
               Json::array({Json{{"index", 0},
                                 {"message", std::move(message)},
-                                {"logprobs", nullptr},
+                                {"logprobs", logprobs_json(logprobs, tok)},
                                 {"finish_reason",
                                  result.finish_reason.has_value() ? Json(*result.finish_reason) : Json()}}})},
              {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, result.reasoning_tokens)}};

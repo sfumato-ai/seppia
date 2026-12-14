@@ -339,6 +339,7 @@ class LiveEngine final : public Engine {
     std::string_view model_id() const noexcept override { return model_id_; }
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
+    bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
     LiveStats live_stats() const override {
@@ -355,7 +356,9 @@ class LiveEngine final : public Engine {
                            std::span<const int32_t> stop_ids,
                            const std::function<bool(std::span<const int32_t>)>& on_tokens,
                            CancelToken cancel,
-                           const std::function<void(int)>& on_prefill) override {
+                           const std::function<void(int)>& on_prefill,
+                           const std::function<void(std::span<const TokenLogprob>)>&
+                               on_token_logprobs) override {
         if (prompt.ids.empty()) {
             throw std::invalid_argument("LiveEngine::generate: prompt is empty");
         }
@@ -383,7 +386,17 @@ class LiveEngine final : public Engine {
             verify_reserve = *std::max_element(runtime_->verify_widths().begin(),
                                                runtime_->verify_widths().end());
         }
-        const bool use_spec = drafter_ != nullptr && (prompt_tokens + verify_reserve < max_ctx);
+        bool use_spec = drafter_ != nullptr && (prompt_tokens + verify_reserve < max_ctx);
+        if (sampling.logprobs) {
+            if (!runtime_->supports_logprobs()) {
+                throw std::invalid_argument("logprobs is not supported by this model");
+            }
+            if (use_spec) {
+                use_spec = false;
+                perf::state().note("logprobs_no_spec",
+                                   "logprobs requires dense logits; bypassing speculative decode");
+            }
+        }
         const int ctx_budget = max_ctx - prompt_tokens - (use_spec ? verify_reserve : 0);
         const bool hit_ctx_cap = budget > ctx_budget;
         if (hit_ctx_cap) budget = std::max(0, ctx_budget);
@@ -441,7 +454,8 @@ class LiveEngine final : public Engine {
                     ? runtime_->run_spec_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
                                                 stop_ids, *drafter_, emit_cb, cancel, prompt.ids)
                     : runtime_->run_plain_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
-                                                 stop_ids, emit_cb, cancel, prompt.ids);
+                                                 stop_ids, emit_cb, cancel, prompt.ids,
+                                                 on_token_logprobs);
             cuda::sync_download(runtime_->stream());
 
             if (saw_first) {

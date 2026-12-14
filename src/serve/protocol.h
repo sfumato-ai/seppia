@@ -1,13 +1,16 @@
 #pragma once
 
 #include "serve/openai.h"
+
 #include "text/chat.h"
+#include "text/tokenizer.h"
 
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace seppia::serve {
 
@@ -26,6 +29,9 @@ class SseWriter {
   public:
     virtual ~SseWriter() = default;
     virtual void write_delta(const text::Delta& delta, int output_tokens) = 0;
+    virtual void push_logprobs(const std::vector<TokenLogprob>& rows) {
+        (void)rows;
+    }
     virtual void finish(const std::optional<std::string>& finish_reason,
                         const std::optional<std::string>& stop_sequence, int output_tokens,
                         int cached_tokens = 0, int reasoning_tokens = 0,
@@ -62,7 +68,9 @@ Json protocol_error_body(ApiProtocol protocol, int status, std::string_view mess
 Json protocol_completion_json(ApiProtocol protocol, std::string_view id, int64_t created,
                               std::string_view model_id, const text::Completion& result,
                               int input_tokens, int output_tokens, int cached_tokens = 0,
-                              const std::optional<GenerateStats>& timings = std::nullopt);
+                              const std::optional<GenerateStats>& timings = std::nullopt,
+                              const std::vector<TokenLogprob>* logprobs = nullptr,
+                              const text::Tokenizer* tok = nullptr);
 
 std::unique_ptr<SseWriter> make_anthropic_sse_writer(SseSink& sink, std::string_view job_id,
                                                      std::string_view model_id, int input_tokens);
@@ -72,6 +80,7 @@ std::unique_ptr<SseWriter> make_responses_sse_writer(SseSink& sink, std::string_
 std::unique_ptr<SseWriter> make_sse_writer(ApiProtocol protocol, SseSink& sink,
                                            std::string_view job_id, int64_t created,
                                            std::string_view model_id, int input_tokens,
-                                           bool include_usage);
+                                           bool include_usage,
+                                           const text::Tokenizer* tok = nullptr);
 
 }  // namespace seppia::serve

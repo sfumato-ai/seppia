@@ -311,8 +311,10 @@ SpecStats Inkling2Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids) {
+    std::span<const int32_t> prompt_ids,
+    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_plain_decode: null logits");
+    (void)on_token_logprobs;  // inkling2 does not support logprob capture
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
 
     SpecStats stats{};

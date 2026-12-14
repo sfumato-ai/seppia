@@ -162,6 +162,115 @@ void test_close_fails_waiting_jobs() {
     SEPPIA_TEST_CHECK(err->find("shutting down") != std::string::npos);
 }
 
+void test_logprob_batch_atomicity_and_stop_filter() {
+    FakeConfig cfg;
+    cfg.chunk_tokens = 2;
+    cfg.default_tokens = {11, 12, 999, 14, 15};
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {999}, 1);
+
+    Sampling sampling;
+    sampling.logprobs = true;
+    auto job = std::make_shared<Job>(std::vector<int32_t>{1}, 8, sampling);
+    SEPPIA_TEST_CHECK(sched.submit(job));
+
+    std::vector<int32_t> tokens;
+    std::vector<TokenLogprob> logprobs;
+    for (;;) {
+        const JobBatch b = job->take(std::chrono::milliseconds(200));
+        tokens.insert(tokens.end(), b.tokens.begin(), b.tokens.end());
+        logprobs.insert(logprobs.end(), b.logprobs.begin(), b.logprobs.end());
+        if (b.end) break;
+    }
+
+    SEPPIA_TEST_EQ(tokens.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(tokens[0], 11);
+    SEPPIA_TEST_EQ(tokens[1], 12);
+    SEPPIA_TEST_EQ(tokens[2], 999);
+    SEPPIA_TEST_EQ(logprobs.size(), std::size_t{2});
+    for (const TokenLogprob& lp : logprobs) {
+        SEPPIA_TEST_CHECK(lp.token_id != 999);
+    }
+    SEPPIA_TEST_EQ(logprobs[0].token_id, 11);
+    SEPPIA_TEST_EQ(logprobs[1].token_id, 12);
+}
+
+void test_logprob_stop_token_never_pops_prior_row() {
+    // Engine skips the logprob row for the stop token (Qwen4 parity): the
+    // scheduler must NOT pop the previous token's row from the batch.
+    {
+        FakeConfig cfg;
+        cfg.chunk_tokens = 1;
+        cfg.default_tokens = {11, 12, 999, 14, 15};
+        cfg.logprob_fn = [](int32_t tok, int top_k) {
+            TokenLogprob row;
+            row.token_id = tok;
+            row.logprob = -0.5f;
+            if (top_k > 0) row.top.push_back(TokenLogprob::Alt{tok, -0.25f});
+            return row;
+        };
+        FakeEngine engine(std::move(cfg));
+        Scheduler sched(engine, {999}, 1);
+
+        Sampling sampling;
+        sampling.logprobs = true;
+        sampling.logprobs_top_k = 1;
+        auto job = std::make_shared<Job>(std::vector<int32_t>{1}, 8, sampling);
+        SEPPIA_TEST_CHECK(sched.submit(job));
+
+        std::vector<int32_t> tokens;
+        std::vector<TokenLogprob> logprobs;
+        for (;;) {
+            const JobBatch b = job->take(std::chrono::milliseconds(200));
+            tokens.insert(tokens.end(), b.tokens.begin(), b.tokens.end());
+            logprobs.insert(logprobs.end(), b.logprobs.begin(), b.logprobs.end());
+            if (b.end) break;
+        }
+
+        SEPPIA_TEST_EQ(tokens.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(tokens[2], 999);
+        SEPPIA_TEST_EQ(logprobs.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(logprobs[0].token_id, 11);
+        SEPPIA_TEST_EQ(logprobs[1].token_id, 12);
+    }
+    // Stop token mid-chunk: rows for prior tokens in earlier chunks must
+    // survive and the stop token must never append a row of its own.
+    {
+        FakeConfig cfg;
+        cfg.chunk_tokens = 2;
+        cfg.default_tokens = {11, 12, 999, 14, 15};
+        cfg.logprob_fn = [](int32_t tok, int top_k) {
+            TokenLogprob row;
+            row.token_id = tok;
+            row.logprob = -0.5f;
+            if (top_k > 0) row.top.push_back(TokenLogprob::Alt{tok, -0.25f});
+            return row;
+        };
+        FakeEngine engine(std::move(cfg));
+        Scheduler sched(engine, {999}, 1);
+
+        Sampling sampling;
+        sampling.logprobs = true;
+        sampling.logprobs_top_k = 1;
+        auto job = std::make_shared<Job>(std::vector<int32_t>{1}, 8, sampling);
+        SEPPIA_TEST_CHECK(sched.submit(job));
+
+        std::vector<int32_t> tokens;
+        std::vector<TokenLogprob> logprobs;
+        for (;;) {
+            const JobBatch b = job->take(std::chrono::milliseconds(200));
+            tokens.insert(tokens.end(), b.tokens.begin(), b.tokens.end());
+            logprobs.insert(logprobs.end(), b.logprobs.begin(), b.logprobs.end());
+            if (b.end) break;
+        }
+
+        SEPPIA_TEST_EQ(tokens.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(logprobs.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(logprobs[0].token_id, 11);
+        SEPPIA_TEST_EQ(logprobs[1].token_id, 12);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -170,5 +279,7 @@ int main() {
         test_fifo_and_bounded_queue();
         test_mid_run_cancel_token();
         test_close_fails_waiting_jobs();
+        test_logprob_batch_atomicity_and_stop_filter();
+        test_logprob_stop_token_never_pops_prior_row();
     });
 }
