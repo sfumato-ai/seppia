@@ -154,6 +154,8 @@ Tiny helper-only library `seppia_test_support` (assertion macros + timing, no `m
 
 ## 5. CLI Serving Reference (`seppia serve` / `bench` / `validate`)
 
+> For the complete flag, alias, profile, warmup preset, and `SEPPIA_*` environment variable reference across all 7 subcommands, see [CLI.md](CLI.md).
+
 ```bash
 # 512K context + vision tower + DSpark drafter + pinned-RAM/NVMe KV parking on 24 GB GPUs
 seppia serve /path/to/Inkling-2-Mini \
