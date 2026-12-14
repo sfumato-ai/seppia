@@ -273,6 +273,10 @@ class LiveEngine final : public Engine {
             precision.dense = resolved_policy.wproj[0];
         }
         precision.kv = runtime_->kv_format();
+        if (resolved.options.overrides.kv == kv::Format::k8v4 &&
+            precision.kv == kv::Format::fp8) {
+            perf::state().note("kv_k8v4_to_fp8", "kv=k8v4 unsupported by model; using fp8");
+        }
         kv_format_ = precision.kv;
 
         tier::Fingerprint fp{};

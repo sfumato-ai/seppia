@@ -501,6 +501,85 @@ bool test_prefill(GpuContext& ctx, Rng& rng, gdn::HeadMap head_map, bool fp16_st
     ctx.sync();
     ok &= OracleCheck{"prefill T=130 bf16 out", 1.5e-2, 1.5e-2, 1.0}(
         bf16_download(d_out_pre_bf16), out_seq_f64);
+
+    constexpr int k_prod_tokens = 2048;
+    const std::vector<float> qkv_p =
+        randn_bf16(rng, static_cast<std::size_t>(k_prod_tokens) * s.qkv_dim(), 0.5);
+    std::vector<float> g_p(static_cast<std::size_t>(k_prod_tokens) * s.v_heads);
+    std::vector<float> b_p(static_cast<std::size_t>(k_prod_tokens) * s.v_heads);
+    for (std::size_t i = 0; i < g_p.size(); ++i) {
+        g_p[i] = static_cast<float>(-rng.uniform(0.01, 0.25));
+        b_p[i] = static_cast<float>(rng.uniform(0.05, 0.95));
+    }
+    DeviceArray<uint16_t> d_qkv_p(to_bf16(qkv_p));
+    DeviceArray<float> d_g_p(g_p);
+    DeviceArray<float> d_b_p(b_p);
+    const auto* qp = reinterpret_cast<const __nv_bfloat16*>(d_qkv_p.get());
+    const auto* kp = qp + s.key_dim();
+    const auto* vp = qp + 2 * s.key_dim();
+    const std::size_t ws_p = gdn::prefill_workspace_bytes(s, k_prod_tokens);
+    DeviceArray<uint8_t> d_ws_p(ws_p);
+
+    DeviceArray<float> d_s1(s0);
+    DeviceArray<float> d_s2(s0);
+    DeviceArray<float> d_o1(static_cast<std::size_t>(k_prod_tokens) * s.value_dim());
+    DeviceArray<float> d_o2(static_cast<std::size_t>(k_prod_tokens) * s.value_dim());
+    gdn::prefill(s, qp, kp, vp, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g_p.get(), d_b_p.get(),
+                 d_s1.get(), d_s1.get(), d_o1.get(), k_prod_tokens, ctx.stream.get());
+    gdn::prefill(s, qp, kp, vp, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g_p.get(), d_b_p.get(),
+                 d_s2.get(), d_s2.get(), d_o2.get(), k_prod_tokens, ctx.stream.get(), d_ws_p.get(),
+                 ws_p);
+    ctx.sync();
+    ok &= OracleCheck{"prefill 2-stage vs 1-stage T=2048 f32 out", 2e-3, 2e-3, 1.0}(
+        d_o2.download(), to_f64(d_o1.download()));
+    ok &= OracleCheck{"prefill 2-stage vs 1-stage T=2048 f32 state", 2e-3, 2e-3, 1.0}(
+        d_s2.download(), to_f64(d_s1.download()));
+
+    DeviceArray<float> d_s2_bf(s0);
+    DeviceArray<uint16_t> d_o2_bf(static_cast<std::size_t>(k_prod_tokens) * s.value_dim());
+    gdn::prefill(s, qp, kp, vp, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g_p.get(), d_b_p.get(),
+                 d_s2_bf.get(), d_s2_bf.get(), reinterpret_cast<__nv_bfloat16*>(d_o2_bf.get()),
+                 k_prod_tokens, ctx.stream.get(), d_ws_p.get(), ws_p);
+    ctx.sync();
+    ok &= OracleCheck{"prefill 2-stage vs 1-stage T=2048 bf16 out", 1.5e-2, 1.5e-2, 1.0}(
+        bf16_download(d_o2_bf), to_f64(d_o1.download()));
+
+    for (int t_case : {233, 1784}) {
+        const std::vector<float> qkv_c =
+            randn_bf16(rng, static_cast<std::size_t>(t_case) * s.qkv_dim(), 2.5);
+        std::vector<float> g_c(static_cast<std::size_t>(t_case) * s.v_heads);
+        std::vector<float> b_c(static_cast<std::size_t>(t_case) * s.v_heads);
+        for (std::size_t i = 0; i < g_c.size(); ++i) {
+            g_c[i] = (i % 7 == 0) ? static_cast<float>(-rng.uniform(3.0, 12.0))
+                                  : static_cast<float>(-rng.uniform(0.0001, 0.4));
+            b_c[i] = static_cast<float>(rng.uniform(0.01, 0.99));
+        }
+        DeviceArray<uint16_t> d_qkv_c(to_bf16(qkv_c));
+        DeviceArray<float> d_g_c(g_c);
+        DeviceArray<float> d_b_c(b_c);
+        const auto* qc = reinterpret_cast<const __nv_bfloat16*>(d_qkv_c.get());
+        const auto* kc = qc + s.key_dim();
+        const auto* vc = qc + 2 * s.key_dim();
+        const std::size_t ws_c = gdn::prefill_workspace_bytes(s, t_case);
+        DeviceArray<uint8_t> d_ws_c(ws_c);
+
+        std::vector<float> z0(s.recurrent_state_elems(), 0.0f);
+        DeviceArray<float> d_sz1(z0);
+        DeviceArray<float> d_sz2(z0);
+        DeviceArray<uint16_t> d_oz1(static_cast<std::size_t>(t_case) * s.value_dim());
+        DeviceArray<uint16_t> d_oz2(static_cast<std::size_t>(t_case) * s.value_dim());
+        gdn::prefill(s, qc, kc, vc, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g_c.get(), d_b_c.get(),
+                     d_sz1.get(), d_sz1.get(), reinterpret_cast<__nv_bfloat16*>(d_oz1.get()), t_case,
+                     ctx.stream.get());
+        gdn::prefill(s, qc, kc, vc, s.qkv_dim(), s.qkv_dim(), s.qkv_dim(), d_g_c.get(), d_b_c.get(),
+                     d_sz2.get(), d_sz2.get(), reinterpret_cast<__nv_bfloat16*>(d_oz2.get()), t_case,
+                     ctx.stream.get(), d_ws_c.get(), ws_c);
+        ctx.sync();
+        ok &= OracleCheck{"prefill 2-stage vs 1-stage zero-init bf16 out", 1.5e-2, 1.5e-2, 1.0}(
+            bf16_download(d_oz2), to_f64(bf16_download(d_oz1)));
+        ok &= OracleCheck{"prefill 2-stage vs 1-stage zero-init f32 state", 2e-3, 2e-3, 1.0}(
+            d_sz2.download(), to_f64(d_sz1.download()));
+    }
     return ok;
 }
 
