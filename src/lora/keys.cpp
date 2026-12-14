@@ -40,17 +40,28 @@ namespace detail {
 
 std::optional<double> metadata_alpha(const safetensors::File& map,
                                      const std::filesystem::path& path) {
-    const auto it = map.metadata().find("lora_alpha");
-    if (it == map.metadata().end() || it->second.empty()) return std::nullopt;
-    try {
-        std::size_t end = 0;
-        const double v = std::stod(it->second, &end);
-        if (end != it->second.size() || !std::isfinite(v)) throw std::invalid_argument("invalid");
-        return v;
-    } catch (const std::exception&) {
-        throw std::runtime_error(os::path_utf8(path) + ": invalid __metadata__.lora_alpha '" +
-                                 it->second + "'");
+    static constexpr std::string_view k_alpha_keys[] = {
+        "lora_alpha",
+        "alpha",
+        "ss_network_alpha",
+    };
+    const auto& meta = map.metadata();
+    for (const std::string_view key : k_alpha_keys) {
+        const auto it = meta.find(key);
+        if (it == meta.end() || it->second.empty()) continue;
+        try {
+            std::size_t end = 0;
+            const double v = std::stod(it->second, &end);
+            if (end != it->second.size() || !std::isfinite(v)) {
+                throw std::invalid_argument("invalid");
+            }
+            return v;
+        } catch (const std::exception&) {
+            throw std::runtime_error(os::path_utf8(path) + ": invalid __metadata__." +
+                                     std::string(key) + " '" + it->second + "'");
+        }
     }
+    return std::nullopt;
 }
 
 double read_alpha_checked(const safetensors::File& map, const std::filesystem::path& path,

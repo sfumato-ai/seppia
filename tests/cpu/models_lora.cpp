@@ -297,6 +297,122 @@ void test_invalid_inputs_rejected() {
     SEPPIA_TEST_THROWS((void)lora::open(f_nan, linears), std::runtime_error);
 }
 
+void write_standalone_lora(const std::filesystem::path& path,
+                           const safetensors::StringMap<std::string>& metadata,
+                           std::optional<float> tensor_alpha = std::nullopt) {
+    const auto a_bytes = to_bf16_bytes(std::vector<float>(static_cast<std::size_t>(2 * 8), 0.25f));
+    const auto b_bytes = to_bf16_bytes(std::vector<float>(static_cast<std::size_t>(4 * 2), 0.5f));
+    std::vector<std::byte> alpha_bytes;
+
+    std::vector<safetensors::WriteTensor> tensors = {
+        {"layers.0.self_attn.q_proj.lora_A", weights::Storage::bf16, {2, 8}, a_bytes},
+        {"layers.0.self_attn.q_proj.lora_B", weights::Storage::bf16, {4, 2}, b_bytes},
+    };
+    if (tensor_alpha.has_value()) {
+        alpha_bytes = to_bytes({*tensor_alpha});
+        tensors.push_back(
+            {"layers.0.self_attn.q_proj.alpha", weights::Storage::f32, {}, alpha_bytes});
+    }
+    safetensors::write_file(path, tensors, metadata);
+}
+
+template <class Fn>
+void expect_throws_containing(Fn&& fn, std::string_view needle) {
+    try {
+        fn();
+    } catch (const std::runtime_error& e) {
+        SEPPIA_TEST_CHECK(std::string_view(e.what()).find(needle) != std::string_view::npos);
+        return;
+    }
+    SEPPIA_TEST_CHECK(false);
+}
+
+void check_open_scale(const std::filesystem::path& path, float expected_alpha_scale,
+                      float strength = 1.0f) {
+    const lora::Linear linears[] = {{"layers.0.self_attn.q_proj.weight", 4, 8}};
+    const lora::File files[] = {{path, strength, lora::Apply::fold}};
+    const lora::Stack st = lora::open(files, linears);
+    SEPPIA_TEST_EQ(st.stats[0].matched_adapters, std::size_t{1});
+    const lora::HostFactors hf =
+        lora::read_host(st, lora::Apply::fold, "layers.0.self_attn.q_proj.weight");
+    SEPPIA_TEST_EQ(hf.items.size(), std::size_t{1});
+    SEPPIA_TEST_NEAR(hf.items[0].alpha_scale, expected_alpha_scale, 1e-6f);
+    SEPPIA_TEST_NEAR(hf.items[0].scale, expected_alpha_scale * strength, 1e-6f);
+}
+
+void check_metadata_scale(const std::filesystem::path& path, float expected_alpha_scale,
+                          float strength = 1.0f) {
+    const safetensors::File map(path);
+    SEPPIA_TEST_NEAR(
+        lora::resolve_scale(map, path, "layers.0.self_attn.q_proj", "", 2, strength),
+        expected_alpha_scale * strength, 1e-6f);
+    check_open_scale(path, expected_alpha_scale, strength);
+}
+
+void test_metadata_alpha_fallback_and_precedence() {
+    test::TempDir tmp("seppia_lora_meta_alpha");
+
+    const std::filesystem::path pilot = tmp.child("pilot_v1.safetensors");
+    write_standalone_lora(pilot, {{"format", "pilot_lora_v1"}, {"alpha", "6"}, {"rank", "2"}});
+    check_metadata_scale(pilot, 3.0f, 1.0f);
+    check_metadata_scale(pilot, 3.0f, 0.5f);
+
+    const std::filesystem::path kohya = tmp.child("kohya_meta.safetensors");
+    write_standalone_lora(kohya, {{"ss_network_alpha", "10"}});
+    check_metadata_scale(kohya, 5.0f);
+
+    const std::filesystem::path all_three = tmp.child("all_three.safetensors");
+    write_standalone_lora(all_three,
+                          {{"lora_alpha", "12"}, {"alpha", "6"}, {"ss_network_alpha", "10"}});
+    check_metadata_scale(all_three, 6.0f);
+
+    const std::filesystem::path alpha_over_kohya = tmp.child("alpha_over_kohya.safetensors");
+    write_standalone_lora(alpha_over_kohya,
+                          {{"lora_alpha", ""}, {"alpha", "6"}, {"ss_network_alpha", "10"}});
+    check_metadata_scale(alpha_over_kohya, 3.0f);
+
+    const std::filesystem::path tensor_override = tmp.child("tensor_override.safetensors");
+    write_standalone_lora(tensor_override, {{"alpha", "6"}}, 14.0f);
+    check_metadata_scale(tensor_override, 7.0f);
+
+    const std::filesystem::path cfg_dir = tmp.child("cfg_override_dir");
+    std::filesystem::create_directories(cfg_dir);
+    write_standalone_lora(cfg_dir / "adapter_model.safetensors", {{"alpha", "6"}});
+    test::write_text_file(cfg_dir / "adapter_config.json",
+                          R"({"r": 2, "lora_alpha": 16, "use_rslora": false})");
+    check_open_scale(cfg_dir, 8.0f);
+}
+
+void test_invalid_metadata_alpha_rejected() {
+    test::TempDir tmp("seppia_lora_meta_alpha_invalid");
+    const lora::Linear linears[] = {{"layers.0.self_attn.q_proj.weight", 4, 8}};
+
+    static constexpr std::string_view k_bad_vals[] = {"not_a_number", "NaN", "inf", "6abc"};
+    int idx = 0;
+    for (const std::string_view bad : k_bad_vals) {
+        const std::filesystem::path p = tmp.child("bad_alpha_" + std::to_string(idx++) + ".safetensors");
+        write_standalone_lora(p, {{"alpha", std::string(bad)}});
+        const safetensors::File map(p);
+        expect_throws_containing(
+            [&] { (void)lora::resolve_scale(map, p, "layers.0.self_attn.q_proj", "", 2, 1.0f); },
+            "__metadata__.alpha");
+        const lora::File files[] = {{p, 1.0f, lora::Apply::fold}};
+        expect_throws_containing([&] { (void)lora::open(files, linears); }, "__metadata__.alpha");
+    }
+
+    const std::filesystem::path bad_primary = tmp.child("bad_primary.safetensors");
+    write_standalone_lora(bad_primary, {{"lora_alpha", "bad"}, {"alpha", "6"}});
+    const lora::File primary_files[] = {{bad_primary, 1.0f, lora::Apply::fold}};
+    expect_throws_containing([&] { (void)lora::open(primary_files, linears); },
+                             "__metadata__.lora_alpha");
+
+    const std::filesystem::path bad_kohya = tmp.child("bad_kohya.safetensors");
+    write_standalone_lora(bad_kohya, {{"ss_network_alpha", "NaN"}});
+    const lora::File kohya_files[] = {{bad_kohya, 1.0f, lora::Apply::fold}};
+    expect_throws_containing([&] { (void)lora::open(kohya_files, linears); },
+                             "__metadata__.ss_network_alpha");
+}
+
 }  // namespace
 
 int main() {
@@ -306,5 +422,7 @@ int main() {
         test_kohya_kron_diff_and_bias();
         test_gguf_rank1_1d_and_stacking();
         test_invalid_inputs_rejected();
+        test_metadata_alpha_fallback_and_precedence();
+        test_invalid_metadata_alpha_rejected();
     });
 }
