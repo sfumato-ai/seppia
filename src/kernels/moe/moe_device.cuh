@@ -3889,61 +3889,12 @@ __device__ __forceinline__ float dot_q4k_8l_bf16(const Sb256Dec8L<ExpertFormat::
            fmaf(dec.d1, fs1.x + fs1.y, -dec.mn1 * (fx1.x + fx1.y));
 }
 
-template <int kH, int kI, l2::Evict E>
-__global__ void __launch_bounds__(64, 16)
-moe_down_q4k_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
-                              const float* __restrict__ wts, const uint8_t* __restrict__ w,
-                              const float* __restrict__ conv_w, float* __restrict__ conv_state,
-                              float* __restrict__ out, float* __restrict__ conv_hist) {
-    static_assert(kI == 512);
-    constexpr int k_rows = 2;
-    constexpr std::size_t k_rb = expert_row_bytes(ExpertFormat::q4_k, kI);
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int hw = lane >> 4;
-    const int l16 = lane & 15;
-    const int sb = l16 >> 3;
-    const int l8 = l16 & 7;
-    const int sb_base = lane & ~7;
-    const int row_i = static_cast<int>(blockIdx.x) * k_rows + warp;
-    const std::size_t row_off = static_cast<std::size_t>(row_i);
-    const uint64_t pol = l2::policy<E>();
-
-    auto load_slot = [&](int slot) {
-        const int e = load_ro_i32(idx + slot);
-        const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
-        return load_sb256_raw_8l<ExpertFormat::q4_k, E>(w + row * k_rb, sb, l8, pol);
-    };
-
-    Sb256Raw8L<ExpertFormat::q4_k> nxt = load_slot(hw);
-    pdl_wait();
-    float acc = 0.0f;
-#pragma unroll
-    for (int step = 0; step < 4; ++step) {
-        const int slot = 2 * step + hw;
-        const Sb256Raw8L<ExpertFormat::q4_k> cur = nxt;
-        if (step + 1 < 4) nxt = load_slot(slot + 2);
-        const auto dec = decode_sb256_8l<ExpertFormat::q4_k>(cur, l8, sb_base, 0xFFFFFFFFu);
-        float dot = dot_q4k_8l_bf16(dec, sb, l8, act + static_cast<std::size_t>(slot) * kI);
-        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
-        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
-        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
-        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(load_ro_f32(wts + slot), round_bf16(dot)));
-    }
-    acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
-    if (lane == 0) {
-        apply_down_epilogue_m1<kH>(row_i, round_bf16(acc), conv_w, conv_state, out, conv_hist);
-    }
-    pdl_trigger();
-}
-
 template <ExpertFormat k_fmt>
 __device__ __forceinline__ float dot_kquant_8l_bf16(const Sb256Dec8L<k_fmt>& dec, int sb, int l8,
                                                     const uint16_t* __restrict__ act_row) {
-    if constexpr (k_fmt == ExpertFormat::q5_k) {
+    if constexpr (k_fmt == ExpertFormat::q4_k) {
+        return dot_q4k_8l_bf16(dec, sb, l8, act_row);
+    } else if constexpr (k_fmt == ExpertFormat::q5_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int col0 = sb * 256 + g * 64 + h * 16;
@@ -4020,25 +3971,30 @@ __device__ __forceinline__ float dot_kquant_8l_bf16(const Sb256Dec8L<k_fmt>& dec
     }
 }
 
-template <int kH, int kI, ExpertFormat k_fmt, l2::Evict E>
-__global__ void __launch_bounds__(64, 12)
+template <int kH, int kI, ExpertFormat k_fmt, l2::Evict E, int kWarpsPerRow = 1>
+__global__ void __launch_bounds__(64 * kWarpsPerRow,
+                                  ((k_fmt == ExpertFormat::q4_k) ? 16 : 12) / kWarpsPerRow)
 moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                                  const float* __restrict__ wts, const uint8_t* __restrict__ w,
                                  const float* __restrict__ conv_w, float* __restrict__ conv_state,
                                  float* __restrict__ out, float* __restrict__ conv_hist) {
     static_assert(kI == 512);
+    static_assert(kWarpsPerRow == 1 || kWarpsPerRow == 2);
     constexpr int k_rows = 2;
+    constexpr int k_steps = 4 / kWarpsPerRow;
     constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kI);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
+    const int row_local = (kWarpsPerRow == 1) ? warp : (warp & 1);
+    const int slot_grp = (kWarpsPerRow == 1) ? 0 : (warp >> 1);
     const int hw = lane >> 4;
     const int l16 = lane & 15;
     const int sb = l16 >> 3;
     const int l8 = l16 & 7;
     const int sb_base = lane & ~7;
-    const int row_i = static_cast<int>(blockIdx.x) * k_rows + warp;
+    const int row_i = static_cast<int>(blockIdx.x) * k_rows + row_local;
     const std::size_t row_off = static_cast<std::size_t>(row_i);
     const uint64_t pol = l2::policy<E>();
 
@@ -4048,14 +4004,14 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
         return load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     };
 
-    Sb256Raw8L<k_fmt> nxt = load_slot(hw);
+    Sb256Raw8L<k_fmt> nxt = load_slot(slot_grp * (2 * k_steps) + hw);
     pdl_wait();
     float acc = 0.0f;
 #pragma unroll
-    for (int step = 0; step < 4; ++step) {
-        const int slot = 2 * step + hw;
+    for (int step = 0; step < k_steps; ++step) {
+        const int slot = slot_grp * (2 * k_steps) + 2 * step + hw;
         const Sb256Raw8L<k_fmt> cur = nxt;
-        if (step + 1 < 4) nxt = load_slot(slot + 2);
+        if (step + 1 < k_steps) nxt = load_slot(slot + 2);
         const auto dec = decode_sb256_8l<k_fmt>(cur, l8, sb_base, 0xFFFFFFFFu);
         float dot =
             dot_kquant_8l_bf16<k_fmt>(dec, sb, l8, act + static_cast<std::size_t>(slot) * kI);
@@ -4066,8 +4022,18 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
         if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(load_ro_f32(wts + slot), round_bf16(dot)));
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
-    if (lane == 0) {
-        apply_down_epilogue_m1<kH>(row_i, round_bf16(acc), conv_w, conv_state, out, conv_hist);
+    if constexpr (kWarpsPerRow == 1) {
+        if (lane == 0) {
+            apply_down_epilogue_m1<kH>(row_i, round_bf16(acc), conv_w, conv_state, out, conv_hist);
+        }
+    } else {
+        __shared__ float s_row[k_rows];
+        if (slot_grp == 1 && lane == 0) s_row[row_local] = acc;
+        __syncthreads();
+        if (slot_grp == 0 && lane == 0) {
+            acc = __fadd_rn(acc, s_row[row_local]);
+            apply_down_epilogue_m1<kH>(row_i, round_bf16(acc), conv_w, conv_state, out, conv_hist);
+        }
     }
     pdl_trigger();
 }

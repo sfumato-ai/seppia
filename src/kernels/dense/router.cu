@@ -246,11 +246,12 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
 
     const float max_v = __shfl_sync(0xFFFFFFFFu, sel_v, 0);
     if (lane < 8) {
-        const float p = expf(sel_v - max_v);
+        const float raw_p = isfinite(max_v) ? expf(sel_v - max_v) : 0.0f;
+        const float p = isfinite(raw_p) ? raw_p : 0.0f;
         float sum = p;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFu, sum, off);
-        const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+        const float inv = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
         irow[lane] = sel_i;
         wrow[lane] = p * inv;
     }

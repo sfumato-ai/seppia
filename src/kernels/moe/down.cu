@@ -226,6 +226,86 @@ __device__ __forceinline__ void bf16_mma_q4k_subblock(
     acc[3] = fmaf(d1, sd[3], fmaf(-mn1, sx1, acc[3]));
 }
 
+template <int kH, int kWarps, bool Tree, bool SplitU>
+__device__ __forceinline__ void finish_down_16r_tile(
+    int tile, int sp, int tid, int m, const float (&wred)[kWarps][k_max_m][16],
+    float (&sbuf)[k_max_m][16], float* __restrict__ split_partial,
+    uint32_t* __restrict__ split_counters, const float* __restrict__ conv_w,
+    float* __restrict__ conv_state, float* __restrict__ out, float* __restrict__ conv_hist,
+    const uint8_t* __restrict__ tree_mask) {
+    constexpr int k_rows = 16;
+    const std::size_t tile_row = static_cast<std::size_t>(tile) * k_rows;
+    if constexpr (!SplitU) {
+        (void)sp;
+        (void)split_partial;
+        (void)split_counters;
+        pdl_trigger();
+        if (tid < m * k_rows) {
+            const int r = tid & 15;
+            const int mi = tid >> 4;
+            float s = 0.0f;
+#pragma unroll
+            for (int wp = 0; wp < kWarps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
+            const float rounded = round_bf16(s);
+            if (!Tree && conv_w == nullptr) {
+                out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
+            } else {
+                sbuf[mi][r] = rounded;
+            }
+        }
+        if (!Tree && conv_w == nullptr) return;
+        __syncthreads();
+        apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
+                                              tree_mask);
+        return;
+    }
+
+    __shared__ uint32_t s_last;
+    const std::size_t tile_stride = static_cast<std::size_t>(k_max_m) * k_rows;
+    if (tid < m * k_rows) {
+        const int r = tid & 15;
+        const int mi = tid >> 4;
+        float s = 0.0f;
+#pragma unroll
+        for (int wp = 0; wp < kWarps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
+        __stcg(split_partial + static_cast<std::size_t>(tile * 2 + sp) * tile_stride + tid, s);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t ticket = 0u;
+        // Acquire-release atomic orders split_partial stores before last-CTA reduction.
+        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                     : "=r"(ticket)
+                     : "l"(split_counters + tile)
+                     : "memory");
+        s_last = (ticket == 1u) ? 1u : 0u;
+        if (s_last != 0u) split_counters[tile] = 0u;
+    }
+    __syncthreads();
+    if (s_last == 0u) {
+        pdl_trigger();
+        return;
+    }
+    if (tid < m * k_rows) {
+        const int r = tid & 15;
+        const int mi = tid >> 4;
+        const float* p0 = split_partial + static_cast<std::size_t>(tile * 2) * tile_stride + tid;
+        const float s = __fadd_rn(__ldcg(p0), __ldcg(p0 + tile_stride));
+        const float rounded = round_bf16(s);
+        if (!Tree && conv_w == nullptr) {
+            out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
+        } else {
+            sbuf[mi][r] = rounded;
+        }
+    }
+    if (Tree || conv_w != nullptr) {
+        __syncthreads();
+        apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
+                                              tree_mask);
+    }
+    pdl_trigger();
+}
+
 template <int kH, int kI, int kExperts, bool Tree, l2::Evict E>
 __global__ void __launch_bounds__(256, 1)
 moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
@@ -339,6 +419,7 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
             out_r0[1] = __fadd_rn(out_r0[1], __fmul_rn(w1, round_bf16(acc[1])));
             out_r1[1] = __fadd_rn(out_r1[1], __fmul_rn(w1, round_bf16(acc[3])));
         }
+        __syncwarp();
     }
 
     wred[warp][2 * t][g] = out_r0[0];
@@ -346,25 +427,8 @@ moe_down_q4k_bf16_mma_kernel(const uint16_t* __restrict__ act, const int32_t* __
     wred[warp][2 * t][g + 8] = out_r1[0];
     wred[warp][2 * t + 1][g + 8] = out_r1[1];
     __syncthreads();
-    pdl_trigger();
-
-    if (tid < m * k_rows) {
-        const int r = tid & 15;
-        const int mi = tid >> 4;
-        float s = 0.0f;
-#pragma unroll
-        for (int wp = 0; wp < k_warps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
-        const float rounded = round_bf16(s);
-        if (!Tree && conv_w == nullptr) {
-            out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
-        } else {
-            sbuf[mi][r] = rounded;
-        }
-    }
-    if (!Tree && conv_w == nullptr) return;
-    __syncthreads();
-    apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
-                                          tree_mask);
+    finish_down_16r_tile<kH, k_warps, Tree, false>(tile, 0, tid, m, wred, sbuf, nullptr, nullptr,
+                                                   conv_w, conv_state, out, conv_hist, tree_mask);
 }
 
 template <int kI>
@@ -402,6 +466,7 @@ quantize_q8_mma_u4_kernel(const uint16_t* __restrict__ act, int nslots, uint32_t
     sq += __shfl_xor_sync(gmask, sq, 2);
     sq += __shfl_xor_sync(gmask, sq, 1);
     if (t == 0) ds[blk] = make_float2(d, -d * static_cast<float>(sq));
+    pdl_trigger();
 }
 
 __device__ __forceinline__ uint32_t read_smem_u32_even(const uint8_t* base, int off) {
@@ -414,14 +479,16 @@ inline constexpr int k_s8_sb_u4 = (kF == ExpertFormat::q5_k)     ? 11
                                   : (kF == ExpertFormat::q6_k)   ? 14
                                                                   : 9;
 
-template <int kH, int kI, int kExperts, ExpertFormat kF, bool Tree, l2::Evict E>
+template <int kH, int kI, int kExperts, ExpertFormat kF, bool Tree, bool SplitU, l2::Evict E>
 __global__ void __launch_bounds__(128, (kF == ExpertFormat::q6_k) ? 3 : 4)
 moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                                 const float2* __restrict__ q8_ds, const int32_t* __restrict__ idx,
                                 const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
                                 const float* __restrict__ conv_w, float* __restrict__ conv_state,
                                 float* __restrict__ out, float* __restrict__ conv_hist,
-                                const uint8_t* __restrict__ tree_mask = nullptr) {
+                                const uint8_t* __restrict__ tree_mask = nullptr,
+                                float* __restrict__ split_partial = nullptr,
+                                uint32_t* __restrict__ split_counters = nullptr) {
     static_assert(kI == 512);
     static_assert(kF == ExpertFormat::q4_k || kF == ExpertFormat::q5_k ||
                   kF == ExpertFormat::q6_k || kF == ExpertFormat::iq4_xs);
@@ -449,6 +516,7 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
     const int g = lane >> 2;
     const int t = lane & 3;
     const int tile = static_cast<int>(blockIdx.x);
+    const int sp = SplitU ? static_cast<int>(blockIdx.y) : 0;
     const int nslots = m * k_topk;
     const uint64_t pol = l2::policy<E>();
 
@@ -511,10 +579,12 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
     float out_r0[2] = {0.0f, 0.0f};
     float out_r1[2] = {0.0f, 0.0f};
 
-    if (warp < u_count) issue_sb(warp, 0, 0);
+    const int u_start = warp + sp * k_warps;
+    const int u_step = SplitU ? (2 * k_warps) : k_warps;
+    if (u_start < u_count) issue_sb(u_start, 0, 0);
 
 #pragma unroll 1
-    for (int u = warp; u < u_count; u += k_warps) {
+    for (int u = u_start; u < u_count; u += u_step) {
         issue_sb(u, 1, 1);
         cp_async_wait<1>();
         __syncwarp();
@@ -712,7 +782,7 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
 
         run_sb(0, 0);
         __syncwarp();
-        const int next_u = u + k_warps;
+        const int next_u = u + u_step;
         if (next_u < u_count) {
             issue_sb(next_u, 0, 0);
             cp_async_wait<1>();
@@ -740,25 +810,9 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
     wred[warp][col0][g + 8] = out_r1[0];
     wred[warp][col1][g + 8] = out_r1[1];
     __syncthreads();
-    pdl_trigger();
-
-    if (tid < m * k_rows) {
-        const int r = tid & 15;
-        const int mi = tid >> 4;
-        float s = 0.0f;
-#pragma unroll
-        for (int wp = 0; wp < k_warps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
-        const float rounded = round_bf16(s);
-        if (!Tree && conv_w == nullptr) {
-            out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
-        } else {
-            sbuf[mi][r] = rounded;
-        }
-    }
-    if (!Tree && conv_w == nullptr) return;
-    __syncthreads();
-    apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
-                                          tree_mask);
+    finish_down_16r_tile<kH, k_warps, Tree, SplitU>(tile, sp, tid, m, wred, sbuf, split_partial,
+                                                    split_counters, conv_w, conv_state, out,
+                                                    conv_hist, tree_mask);
 }
 
 template <int kH, int kI, int kExperts, ExpertFormat kF, l2::Evict kE>
@@ -769,15 +823,16 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                          bool enable_pdl, cudaStream_t stream) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     if (m == 1) {
-        if constexpr (kF == ExpertFormat::q4_k) {
-            CUDA_CHECK(pdl_launch(moe_down_q4k_m1_direct_kernel<kH, kI, kE>, dim3(kH / 2), dim3(64),
-                                  0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w, conv_state,
-                                  out_f32, conv_hist_f32));
-        } else if constexpr (kF == ExpertFormat::q5_k ||
-                             kF == ExpertFormat::q6_k) {
-            CUDA_CHECK(pdl_launch(moe_down_kquant_m1_direct_kernel<kH, kI, kF, kE>, dim3(kH / 2),
-                                  dim3(64), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
-                                  conv_state, out_f32, conv_hist_f32));
+        if constexpr (kF == ExpertFormat::q4_k || kF == ExpertFormat::q5_k ||
+                      kF == ExpertFormat::q6_k) {
+            const bool use_2w = (kH / 2) < (policy.sms * 8);
+            dispatch_bool(use_2w, [&](auto w2_c) {
+                constexpr int k_wpr = std::decay_t<decltype(w2_c)>::value ? 2 : 1;
+                CUDA_CHECK(pdl_launch(moe_down_kquant_m1_direct_kernel<kH, kI, kF, kE, k_wpr>,
+                                      dim3(kH / 2), dim3(64 * k_wpr), 0, stream, enable_pdl,
+                                      act_bf16, idx, wts, w, conv_w, conv_state, out_f32,
+                                      conv_hist_f32));
+            });
         } else {
             CUDA_CHECK(pdl_launch(moe_down_q8_m1_fast_kernel<kH, kI, kF, kE>, dim3(kH / 8),
                                   dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
@@ -788,24 +843,40 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
         const std::size_t total_blks = static_cast<std::size_t>(nslots) * (kI / 32);
         const std::size_t qs_bytes = math::align_up(total_blks * 8 * sizeof(uint32_t), 256u);
         const std::size_t ds_bytes = total_blks * sizeof(float2);
+        const std::size_t q8_total = math::align_up(qs_bytes + ds_bytes, 256u);
+        const std::size_t split_u_bytes = static_cast<std::size_t>(kH / 16) * 2u *
+                                          static_cast<std::size_t>(k_max_m) * 16u * sizeof(float);
+        const std::size_t cnt_need = static_cast<std::size_t>(kH / 16) * sizeof(uint32_t);
+        const bool want_split_u = (policy.sms > (kH / 16)) && (ws.counters != nullptr) &&
+                                  (ws.counter_bytes >= cnt_need);
         const bool use_s8_sb = (ws.scratch != nullptr && ws.scratch_bytes >= qs_bytes + ds_bytes) &&
                                (kF != ExpertFormat::q4_k || policy.cc < 89);
         if (use_s8_sb) {
             auto* q8_qs = static_cast<uint32_t*>(ws.scratch);
             auto* q8_ds =
                 reinterpret_cast<float2*>(static_cast<uint8_t*>(ws.scratch) + qs_bytes);
+            const bool split_u = want_split_u && (ws.scratch_bytes >= q8_total + split_u_bytes);
+            auto* split_p = split_u
+                                ? reinterpret_cast<float*>(static_cast<uint8_t*>(ws.scratch) +
+                                                           q8_total)
+                                : nullptr;
             const unsigned qgrid = static_cast<unsigned>((total_blks + 31) / 32);
             CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_kernel<kI>, dim3(qgrid), dim3(128), 0, stream,
                                   enable_pdl, act_bf16, nslots, q8_qs, q8_ds));
-            dispatch_bool(use_tree, [&](auto tree_c) {
-                constexpr auto k_fn =
-                    moe_down_kquant_s8_sb_db_kernel<kH, kI, kExperts, kF,
-                                                    std::decay_t<decltype(tree_c)>::value, kE>;
-                set_smem_carveout_once(k_fn, 100);
-                CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(128), 0, stream, enable_pdl, q8_qs,
-                                      q8_ds, idx, wts, w, m, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, active_tree_mask));
-            });
+            for_bools(
+                [&](auto tree_c, auto split_c) {
+                    constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
+                    constexpr auto k_fn =
+                        moe_down_kquant_s8_sb_db_kernel<kH, kI, kExperts, kF,
+                                                        std::decay_t<decltype(tree_c)>::value,
+                                                        k_sp, kE>;
+                    set_smem_carveout_once(k_fn, 100);
+                    CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16, k_sp ? 2u : 1u), dim3(128), 0,
+                                          stream, enable_pdl, q8_qs, q8_ds, idx, wts, w, m, conv_w,
+                                          conv_state, out_f32, conv_hist_f32, active_tree_mask,
+                                          split_p, ws.counters));
+                },
+                use_tree, split_u);
             return;
         }
         if constexpr (kF == ExpertFormat::q4_k) {

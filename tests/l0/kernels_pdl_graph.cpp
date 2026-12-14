@@ -353,6 +353,207 @@ void test_gdn_head_chain(const GpuContext& ctx, Rng& rng) {
     std::printf("PASS pdl_graph gdn+head+argmax (30 waves M=%d + CUDA graph)\n", k_m);
 }
 
+void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
+    gpu::Facts f188 = ctx.facts;
+    f188.sms = 188;
+    gpu::Paths paths_off = ctx.paths;
+    paths_off.pdl = gpu::PdlMode::off;
+    gpu::Paths paths_on = ctx.paths;
+    paths_on.pdl = gpu::PdlMode::on;
+    dense::q8_1_prewarm_scratch(ctx.stream.get());
+    ctx.sync();
+
+    auto make_s8tc = [&](int rows, int cols, DeviceArray<uint8_t>& tiles) {
+        const std::vector<uint8_t> raw = make_q6k_raw(rng, rows, cols, 0.03);
+        DeviceArray<uint8_t> w_raw(raw);
+        const std::size_t bytes = dense::s8tc_matrix_bytes(weights::DenseFormat::q6_k, rows, cols);
+        tiles = DeviceArray<uint8_t>(bytes);
+        dense::repack_to_s8tc(w_raw.get(), weights::DenseFormat::q6_k, rows, cols, tiles.get(),
+                              ctx.stream.get());
+        weights::Dense w{};
+        w.data = tiles.get();
+        w.rows = rows;
+        w.cols = cols;
+        w.format = weights::DenseFormat::q6_k;
+        w.layout = weights::DenseLayout::s8tc_16x32;
+        return w;
+    };
+
+    DeviceArray<uint8_t> t_dn, t_up, t_g, t_u, t_o;
+    const weights::Dense w_dn = make_s8tc(260, 8192, t_dn);
+    const weights::Dense w_up = make_s8tc(8192, 256, t_up);
+    const weights::Dense w_g = make_s8tc(512, 2048, t_g);
+    const weights::Dense w_u = make_s8tc(512, 2048, t_u);
+    const weights::Dense w_o = make_s8tc(2048, 512, t_o);
+    DeviceArray<uint16_t> r_w(to_bf16(randn_bf16(rng, std::size_t{256} * 2048, 0.03)));
+    DeviceArray<uint16_t> ex_w(to_bf16(randn_bf16(rng, 2048, 0.03)));
+    ctx.sync();
+
+    for (int m : {1, 8}) {
+        std::vector<DeviceArray<uint16_t>> xn_waves;
+        xn_waves.reserve(k_waves);
+        for (int w = 0; w < k_waves; ++w) {
+            xn_waves.emplace_back(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(m) * 8192, 0.4)));
+        }
+        DeviceArray<uint16_t> silu_out(static_cast<std::size_t>(m) * 256);
+        DeviceArray<float> tail_out(static_cast<std::size_t>(m) * 4);
+        DeviceArray<uint16_t> mix_out(static_cast<std::size_t>(m) * 2048);
+        DeviceArray<uint16_t> sw_out(static_cast<std::size_t>(m) * 512);
+        DeviceArray<uint16_t> dn_out(static_cast<std::size_t>(m) * 2048);
+        DeviceArray<uint16_t> ex_out(static_cast<std::size_t>(m));
+        DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * 8);
+        DeviceArray<float> wts(static_cast<std::size_t>(m) * 8);
+        const dense::WorkspaceBytes rwb = dense::workspace_bytes(f188, paths_on, m, 256);
+        DeviceArray<uint8_t> rscr(
+            std::max(rwb.scratch_bytes, static_cast<std::size_t>(m) * 256 * sizeof(float)));
+        DeviceArray<uint32_t> rcnt(std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 16));
+        CUDA_CHECK(cudaMemsetAsync(rcnt.get(), 0, rcnt.bytes(), ctx.stream.get()));
+
+        dense::SiluQ8Spec sspec{256, 4, 0.25f, 2.0f, 0, 1};
+        dense::GatedMixSpec mspec{4, 2048, 1, 0, true, nullptr, 0, 0};
+
+        auto launch_chain = [&](int w, const gpu::Paths& p) {
+            dense::gemv_silu_q8(xn_waves[w].get(), m, 8192, w_dn, sspec, false, silu_out.get(),
+                                tail_out.get(), f188, p, ctx.stream.get());
+            dense::gemv_gated_mix(silu_out.get(), xn_waves[w].get(), m, 256, w_up, mspec, true,
+                                  mix_out.get(), f188, p, ctx.stream.get());
+            SEPPIA_TEST_CHECK(dense::gemv_swiglu_bf16_prepared(
+                mix_out.get(), m, 2048, w_g, w_u, sw_out.get(), f188, p, ctx.stream.get(), 0, 1));
+            dense::gemv_bf16_prepared(sw_out.get(), m, 512, w_o, dn_out.get(), f188, p,
+                                      ctx.stream.get(), 1);
+            dense::Router rargs{};
+            rargs.x_bf16 = dn_out.get();
+            rargs.m = m;
+            rargs.w_bf16 = r_w.get();
+            rargs.idx = idx.get();
+            rargs.wts = wts.get();
+            rargs.hidden = 2048;
+            rargs.experts = 256;
+            rargs.top_k = 8;
+            rargs.use_softmax = true;
+            rargs.extra_row_w_bf16 = ex_w.get();
+            rargs.extra_row_out_bf16 = ex_out.get();
+            rargs.workspace = {rscr.get(), rscr.bytes(), rcnt.get(), rcnt.bytes()};
+            dense::router(rargs, f188, p, ctx.stream.get());
+        };
+
+        auto run_waves = [&](const gpu::Paths& p) {
+            CUDA_CHECK(cudaMemsetAsync(rcnt.get(), 0, rcnt.bytes(), ctx.stream.get()));
+            std::vector<std::vector<int32_t>> idxs(k_waves);
+            std::vector<std::vector<float>> wtss(k_waves);
+            for (int w = 0; w < k_waves; ++w) {
+                silu_out.poison_nan(ctx.stream.get());
+                tail_out.poison_nan(ctx.stream.get());
+                mix_out.poison_nan(ctx.stream.get());
+                sw_out.poison_nan(ctx.stream.get());
+                dn_out.poison_nan(ctx.stream.get());
+                rscr.poison(0xFF, ctx.stream.get());
+                idx.poison(0xFF, ctx.stream.get());
+                wts.poison_nan(ctx.stream.get());
+                launch_chain(w, p);
+                ctx.sync();
+                idxs[w] = idx.download();
+                wtss[w] = wts.download();
+                for (float v : wtss[w]) SEPPIA_TEST_CHECK(std::isfinite(v));
+            }
+            return std::make_pair(idxs, wtss);
+        };
+
+        const auto [ref_i, ref_w] = run_waves(paths_off);
+        const auto [pdl_i, pdl_w] = run_waves(paths_on);
+        for (int w = 0; w < k_waves; ++w) {
+            SEPPIA_TEST_CHECK(ref_i[w] == pdl_i[w]);
+            SEPPIA_TEST_CHECK(std::memcmp(ref_w[w].data(), pdl_w[w].data(),
+                                          ref_w[w].size() * sizeof(float)) == 0);
+        }
+
+        verify_graph_capture_parity(
+            ctx.stream.get(),
+            [&] { launch_chain(0, paths_on); },
+            wts,
+            [&] {
+                CUDA_CHECK(cudaMemsetAsync(rcnt.get(), 0, rcnt.bytes(), ctx.stream.get()));
+                silu_out.poison_nan(ctx.stream.get());
+                mix_out.poison_nan(ctx.stream.get());
+                sw_out.poison_nan(ctx.stream.get());
+                dn_out.poison_nan(ctx.stream.get());
+                rscr.poison(0xFF, ctx.stream.get());
+            });
+    }
+    std::printf("PASS pdl_graph s8tc_split+router256 (30 waves x M=1,8 + CUDA graph)\n");
+
+    const moe::Shape q4_sh{.hidden = 2048, .inter = 512, .experts = 256, .top_k = 8, .softcap_act = false};
+    constexpr int k_q4_m = 8;
+    constexpr int k_q4_e_alloc = 32;
+    auto make_kquant_w2 = [&](weights::ExpertFormat fmt) {
+        const std::size_t rb = (fmt == weights::ExpertFormat::q4_k)
+                                   ? (static_cast<std::size_t>(q4_sh.inter / 256) * sizeof(kernels::BlockQ4_K))
+                                   : (fmt == weights::ExpertFormat::q5_k)
+                                         ? (static_cast<std::size_t>(q4_sh.inter / 256) * sizeof(kernels::BlockQ5_K))
+                                         : (static_cast<std::size_t>(q4_sh.inter / 256) * sizeof(kernels::BlockQ6_K));
+        std::vector<uint8_t> buf(static_cast<std::size_t>(k_q4_e_alloc) * q4_sh.hidden * rb);
+        for (uint8_t& b : buf) b = static_cast<uint8_t>(rng.next() & 0x3Fu);
+        return DeviceArray<uint8_t>(buf);
+    };
+    moe::LaunchPolicy pol_off{};
+    pol_off.cc = ctx.facts.cc_major * 10 + ctx.facts.cc_minor;
+    pol_off.sms = 188;
+    pol_off.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
+    pol_off.has_fp8 = ctx.facts.has_fp8;
+    pol_off.has_clusters = ctx.facts.has_clusters;
+    pol_off.pdl = false;
+    moe::LaunchPolicy pol_on = pol_off;
+    pol_on.pdl = ctx.facts.has_pdl;
+    const moe::WorkspaceBytes mwb = moe::workspace_bytes(pol_on, k_q4_m, 0, q4_sh);
+    DeviceArray<uint8_t> mscr(std::max<std::size_t>(mwb.scratch_bytes, 256));
+    DeviceArray<uint32_t> mcnt(std::max<std::size_t>(mwb.counter_bytes / sizeof(uint32_t), 128));
+    CUDA_CHECK(cudaMemsetAsync(mcnt.get(), 0, mcnt.bytes(), ctx.stream.get()));
+    moe::Workspace mws{mscr.get(), mscr.bytes(), mcnt.get(), mcnt.bytes()};
+    DeviceArray<uint16_t> act_buf(
+        to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_q4_m) * q4_sh.top_k * q4_sh.inter, 0.3)));
+    std::vector<int32_t> idx_h(static_cast<std::size_t>(k_q4_m) * q4_sh.top_k);
+    std::vector<float> wts_h(static_cast<std::size_t>(k_q4_m) * q4_sh.top_k, 0.125f);
+    for (int mi = 0; mi < k_q4_m; ++mi) {
+        for (int k = 0; k < q4_sh.top_k; ++k) {
+            idx_h[static_cast<std::size_t>(mi) * q4_sh.top_k + k] =
+                (mi * 3 + k * 4) % k_q4_e_alloc;
+        }
+    }
+    DeviceArray<int32_t> didx(idx_h);
+    DeviceArray<float> dwts(wts_h);
+    DeviceArray<float> mout(static_cast<std::size_t>(k_q4_m) * q4_sh.hidden);
+
+    for (auto fmt : {weights::ExpertFormat::q4_k, weights::ExpertFormat::q5_k,
+                     weights::ExpertFormat::q6_k}) {
+        DeviceArray<uint8_t> w2_dev = make_kquant_w2(fmt);
+        weights::Expert ex{};
+        ex.w2 = w2_dev.get();
+        ex.w2_format = fmt;
+        auto run_once = [&](const moe::LaunchPolicy& pol) {
+            mscr.poison(0xFF, ctx.stream.get());
+            mout.poison_nan(ctx.stream.get());
+            moe::down(act_buf.get(), k_q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                      mout.get(), nullptr, mws, pol, ctx.stream.get(), q4_sh);
+            ctx.sync();
+            return mout.download();
+        };
+        const auto ref_o = run_once(pol_off);
+        const auto pdl_o = run_once(pol_on);
+        SEPPIA_TEST_CHECK(std::memcmp(ref_o.data(), pdl_o.data(), ref_o.size() * sizeof(float)) ==
+                          0);
+        verify_graph_capture_parity(
+            ctx.stream.get(),
+            [&] {
+                moe::down(act_buf.get(), k_q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                          mout.get(), nullptr, mws, pol_on, ctx.stream.get(), q4_sh);
+            },
+            mout,
+            [&] { mscr.poison(0xFF, ctx.stream.get()); });
+    }
+    std::printf("PASS pdl_graph qwen4 moe::down q4_k/q5_k/q6_k (M=8 + CUDA graph)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -363,5 +564,6 @@ int main() {
         test_norm_dense_chain(ctx, rng);
         test_moe_chain(ctx, rng);
         test_gdn_head_chain(ctx, rng);
+        test_s8tc_router_qwen4_moe_pdl_chain(ctx, rng);
     });
 }

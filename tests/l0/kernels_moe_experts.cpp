@@ -1094,7 +1094,8 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
 
     const auto wb = moe::workspace_bytes(nn::moe_policy(ctx.facts, ctx.paths), m, 0, k_sh);
     DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256));
-    DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+    DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128));
+    CUDA_CHECK(cudaMemsetAsync(dcnt.get(), 0, dcnt.bytes(), ctx.stream.get()));
     moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout.get(), nullptr,
               mws, nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get(), k_sh);
@@ -1108,6 +1109,61 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     std::printf("%s qwen4 moe::down %.*s M=%d: rel_l2=%.5f (bar=0.015)\n",
                 ok_dn ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w2.fmt).size()),
                 weights::name_of(w2.fmt).data(), m, l2_dn);
+    if (m == 8) {
+        const std::vector<uint8_t> tree_mask = {0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x81};
+        const std::vector<float> conv_w = randn(rng, static_cast<std::size_t>(k_sh.hidden) * 4, 0.2);
+        const std::vector<float> conv_st = randn(rng, static_cast<std::size_t>(k_sh.hidden) * 3, 0.2);
+        DeviceArray<uint8_t> dmask(tree_mask);
+        DeviceArray<float> dconv_w(conv_w), dconv_st(conv_st),
+            dconv_h82(static_cast<std::size_t>(m) * k_sh.hidden),
+            dconv_h188(static_cast<std::size_t>(m) * k_sh.hidden),
+            dout82(static_cast<std::size_t>(m) * k_sh.hidden),
+            dout188(static_cast<std::size_t>(m) * k_sh.hidden),
+            dout188_b(static_cast<std::size_t>(m) * k_sh.hidden);
+        moe::LaunchPolicy pol82 = nn::moe_policy(ctx.facts, ctx.paths);
+        pol82.sms = 82;
+        moe::LaunchPolicy pol188 = pol82;
+        pol188.sms = 188;
+        const auto wb188 = moe::workspace_bytes(pol188, m, 0, k_sh);
+        DeviceArray<uint8_t> dscr188(std::max<std::size_t>(wb188.scratch_bytes, 256));
+        DeviceArray<uint32_t> dcnt188(
+            std::max<std::size_t>(wb188.counter_bytes / sizeof(uint32_t), 128));
+        CUDA_CHECK(cudaMemsetAsync(dcnt188.get(), 0, dcnt188.bytes(), ctx.stream.get()));
+        moe::Workspace mws188{dscr188.get(), dscr188.bytes(), dcnt188.get(), dcnt188.bytes()};
+        dscr.poison(0xFF, ctx.stream.get());
+        dout82.poison_nan(ctx.stream.get());
+        dconv_h82.poison_nan(ctx.stream.get());
+        moe::down_tree(dact2.get(), m, didx.get(), dwts.get(), ex, dconv_w.get(), dconv_st.get(),
+                       dout82.get(), dconv_h82.get(), dmask.get(), mws, pol82, ctx.stream.get(),
+                       k_sh);
+        dscr188.poison(0xFF, ctx.stream.get());
+        dout188.poison_nan(ctx.stream.get());
+        dconv_h188.poison_nan(ctx.stream.get());
+        moe::down_tree(dact2.get(), m, didx.get(), dwts.get(), ex, dconv_w.get(), dconv_st.get(),
+                       dout188.get(), dconv_h188.get(), dmask.get(), mws188, pol188,
+                       ctx.stream.get(), k_sh);
+        dscr188.poison(0xFF, ctx.stream.get());
+        dout188_b.poison_nan(ctx.stream.get());
+        moe::down_tree(dact2.get(), m, didx.get(), dwts.get(), ex, dconv_w.get(), dconv_st.get(),
+                       dout188_b.get(), dconv_h188.get(), dmask.get(), mws188, pol188,
+                       ctx.stream.get(), k_sh);
+        ctx.sync();
+        const auto h_o82 = dout82.download();
+        const auto h_o188 = dout188.download();
+        const auto h_o188_b = dout188_b.download();
+        const auto h_c188 = dconv_h188.download();
+        std::vector<double> o82_d(h_o82.begin(), h_o82.end());
+        const double l2_cross = rel_l2(h_o188, o82_d);
+        const bool rep_bit_eq =
+            std::memcmp(h_o188.data(), h_o188_b.data(), h_o188.size() * sizeof(float)) == 0;
+        const double l2_hist = rel_l2(h_c188, ref_out);
+        const bool ok_tree = rep_bit_eq && std::isfinite(l2_cross) && l2_cross < 1e-4 &&
+                             std::isfinite(l2_hist) && l2_hist < 0.015;
+        std::printf("%s qwen4 moe::down_tree %.*s M=8 (sms82 vs sms188): rep_eq=%d cross_l2=%.6f hist_rel_l2=%.5f\n",
+                    ok_tree ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w2.fmt).size()),
+                    weights::name_of(w2.fmt).data(), rep_bit_eq ? 1 : 0, l2_cross, l2_hist);
+        ok_dn &= ok_tree;
+    }
     if (m > 1 && (w2.fmt == weights::ExpertFormat::q5_k || w2.fmt == weights::ExpertFormat::q6_k)) {
         moe::Workspace empty_ws{};
         moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout.get(), nullptr,
@@ -1697,7 +1753,12 @@ void run_moe_bench(const GpuContext& ctx) {
         const std::size_t e_dn_code = static_cast<std::size_t>(sh.hidden) * row_bytes(f_dn, sh.inter);
         const std::size_t e_dn_sc = static_cast<std::size_t>(sh.hidden) * scale_row_bytes(f_dn, sh.inter);
 
-        const int copies = (static_cast<std::size_t>(sh.experts) * (e_dn_code + e_dn_sc) < 160ull * 1024ull * 1024ull) ? 2 : 1;
+        const std::size_t cold_pool_bytes =
+            std::max<std::size_t>(64ull << 20, 2 * static_cast<std::size_t>(ctx.facts.l2_bytes));
+        const std::size_t single_dn_bytes =
+            std::max<std::size_t>(1, static_cast<std::size_t>(sh.experts) * (e_dn_code + e_dn_sc));
+        const int copies = static_cast<int>(
+            std::max<std::size_t>(1, (cold_pool_bytes + single_dn_bytes - 1) / single_dn_bytes));
         std::vector<DeviceArray<uint8_t>> w13_pool, w2_pool;
         std::vector<std::optional<DeviceArray<uint8_t>>> w13_sc_pool, w2_sc_pool;
         std::vector<std::optional<DeviceArray<float>>> w13_f_pool, w2_f_pool;

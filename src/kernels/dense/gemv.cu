@@ -1020,7 +1020,6 @@ constexpr int k_q8_max_blocks = 512;
 constexpr int k_q8_slot_blocks = k_q8_max_m * k_q8_max_blocks;
 constexpr int k_q8_splitk = 8;
 constexpr int k_q8_splitk_max_tiles = 32;
-constexpr int k_q8_done_max_tiles = 128;
 constexpr int k_silu_splitk_max = 16;
 
 struct Q8ScratchDev {
@@ -1061,8 +1060,10 @@ Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream = nullptr) {
     constexpr std::size_t k_silu_partial_bytes =
         static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 * k_q8_max_m *
         sizeof(float);
-    constexpr std::size_t k_partial_bytes =
-        k_base_partial_bytes > k_silu_partial_bytes ? k_base_partial_bytes : k_silu_partial_bytes;
+    constexpr std::size_t k_shared_partial_bytes = k_q8_partial_floats * sizeof(float);
+    static_assert(k_base_partial_bytes <= k_shared_partial_bytes);
+    static_assert(k_silu_partial_bytes <= k_shared_partial_bytes);
+    constexpr std::size_t k_partial_bytes = k_shared_partial_bytes;
     constexpr std::size_t k_done_bytes =
         static_cast<std::size_t>(k_q8_done_max_tiles) * sizeof(uint32_t);
     static std::mutex mu;
@@ -3865,8 +3866,7 @@ bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_di
         return false;
     }
     return static_cast<std::size_t>(w.rows) * k_q8_max_m * sizeof(float2) <=
-           static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 * k_q8_max_m *
-               sizeof(float);
+           k_q8_partial_floats * sizeof(float);
 }
 
 void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
@@ -3933,8 +3933,7 @@ bool can_gemv_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up
         return false;
     }
     return static_cast<std::size_t>(w_gate.rows >> 5) * 8 * k_q8_max_m * 32 * sizeof(float) <=
-           static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 * k_q8_max_m *
-               sizeof(float);
+           k_q8_partial_floats * sizeof(float);
 }
 
 bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dense& w_gate,
