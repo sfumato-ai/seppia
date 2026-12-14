@@ -124,6 +124,13 @@ bool can_prefill_quant_dense(const weights::Dense& w, int m) noexcept {
     }
 }
 
+bool can_prefill_native_fp8(const weights::Dense& w, int m) noexcept {
+    return w.format == weights::DenseFormat::fp8 &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 64 &&
+           w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0;
+}
+
 bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
     const weights::Dense& w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
     return kernels::dense::can_prepare_q8_1(w, tokens);
@@ -170,8 +177,11 @@ nn::LmHead Qwen4Runtime::make_lm_head() const noexcept {
 }
 
 int Qwen4Runtime::prefill_chunk_cap() const noexcept {
-    int cap = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
-    if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
+    if (state_ != nullptr && state_->prefill_chunk_cap > 0) {
+        return state_->prefill_chunk_cap;
+    }
+    int cap = std::max(1, cfg_.profile.prefill_chunk_tokens);
+    if (state_ != nullptr && state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }
     return cap;
@@ -189,8 +199,10 @@ Qwen4Runtime::QuantAct Qwen4Runtime::prepare_prefill_act(
         int eligible = 0;
         for (const weights::Dense* w : ws) {
             if (w == nullptr || w->data == nullptr) continue;
-            const bool ok =
-                use_fp8 ? can_prefill_quant_dense(*w, x.rows) : can_prefill_int8_sm86(*w, x.rows);
+            const bool ok = use_fp8
+                                ? (can_prefill_quant_dense(*w, x.rows) ||
+                                   can_prefill_native_fp8(*w, x.rows))
+                                : can_prefill_int8_sm86(*w, x.rows);
             if (ok) ++eligible;
         }
         if (eligible >= 2) {
@@ -287,15 +299,21 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                                   cfg_.profile.precision.paths, c.stream);
         return;
     }
-    if (can_prefill_quant_dense(w, x.rows) && cfg_.facts.has_fp8) {
+    const bool is_native_fp8 = can_prefill_native_fp8(w, x.rows);
+    if ((is_native_fp8 || can_prefill_quant_dense(w, x.rows)) && cfg_.facts.has_fp8) {
         auto sc = c.scope();
         const int m_pad = math::align_up(x.rows, 16);
         const int n_pad = math::align_up(w.rows, 16);
         const bool reuse_x = prefill_act != nullptr && prefill_act->valid() &&
                              prefill_act->is_fp8 && prefill_act->rows == x.rows &&
                              prefill_act->cols == w.cols;
-        auto w_fp8 = c.alloc<uint8_t>(n_pad, w.cols);
-        auto w_scales = c.alloc<float>(n_pad, 1);
+        const bool zero_copy_w = is_native_fp8 && (n_pad == w.rows);
+        nn::Tensor<uint8_t> w_fp8{};
+        nn::Tensor<float> w_scales{};
+        if (!zero_copy_w) {
+            w_fp8 = c.alloc<uint8_t>(n_pad, w.cols);
+            w_scales = c.alloc<float>(n_pad, 1);
+        }
         nn::Tensor<uint8_t> x_fp8_local{};
         nn::Tensor<float> x_scales_local{};
         if (!reuse_x) {
@@ -325,28 +343,41 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                     static_cast<std::size_t>(m_pad - x.rows) * w.cols, c.stream));
             }
         }
-        if (w.format != weights::DenseFormat::exl3) {
-            kernels::dense::dequant_fp8_rows(w, w_fp8.data, w_scales.data, c.stream);
-        }
-        if (n_pad != w.rows) {
-            CUDA_CHECK(cudaMemsetAsync(
-                w_fp8.data + static_cast<std::size_t>(w.rows) * w.cols, 0,
-                static_cast<std::size_t>(n_pad - w.rows) * w.cols, c.stream));
-            CUDA_CHECK(cudaMemsetAsync(w_scales.data + w.rows, 0,
-                                       static_cast<std::size_t>(n_pad - w.rows) * sizeof(float),
-                                       c.stream));
+        const void* w_q_ptr = w.data;
+        const float* w_s_ptr = static_cast<const float*>(w.scales);
+        if (!zero_copy_w) {
+            w_q_ptr = w_fp8.data;
+            w_s_ptr = w_scales.data;
+            if (is_native_fp8) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    w_fp8.data, w.data, static_cast<std::size_t>(w.rows) * w.cols,
+                    cudaMemcpyDeviceToDevice, c.stream));
+                CUDA_CHECK(cudaMemcpyAsync(
+                    w_scales.data, w.scales, static_cast<std::size_t>(w.rows) * sizeof(float),
+                    cudaMemcpyDeviceToDevice, c.stream));
+            } else if (w.format != weights::DenseFormat::exl3) {
+                kernels::dense::dequant_fp8_rows(w, w_fp8.data, w_scales.data, c.stream);
+            }
+            if (n_pad != w.rows) {
+                CUDA_CHECK(cudaMemsetAsync(
+                    w_fp8.data + static_cast<std::size_t>(w.rows) * w.cols, 0,
+                    static_cast<std::size_t>(n_pad - w.rows) * w.cols, c.stream));
+                CUDA_CHECK(cudaMemsetAsync(
+                    w_scales.data + w.rows, 0,
+                    static_cast<std::size_t>(n_pad - w.rows) * sizeof(float), c.stream));
+            }
         }
         const bool ok = kernels::blas::fp8_gemm(
-            x_q_ptr, w.cols, w_fp8.data, w.cols, y_pad.data, n_pad, false, m_pad, n_pad, w.cols,
+            x_q_ptr, w.cols, w_q_ptr, w.cols, y_pad.data, n_pad, false, m_pad, n_pad, w.cols,
             false, blas_ws.data, blas_ws.bytes, c.stream, cfg_.profile.precision.paths.prefill_gemm,
             cfg_.facts.sms);
         if (ok) {
             if (!need_y_pad && (w.rows % 8) == 0) {
-                kernels::dense::scale_bf16_rows_cols(out.data, w.rows, x_s_ptr, w_scales.data,
-                                                     x.rows, w.rows, c.stream);
+                kernels::dense::scale_bf16_rows_cols(out.data, w.rows, x_s_ptr, w_s_ptr, x.rows,
+                                                     w.rows, c.stream);
             } else {
-                kernels_q4::scale_bf16_unpad(y_pad.data, n_pad, out.data, w.rows, x_s_ptr,
-                                             w_scales.data, x.rows, w.rows, c.stream);
+                kernels_q4::scale_bf16_unpad(y_pad.data, n_pad, out.data, w.rows, x_s_ptr, w_s_ptr,
+                                             x.rows, w.rows, c.stream);
             }
             return;
         }

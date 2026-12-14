@@ -288,6 +288,7 @@ struct State {
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
+    int prefill_chunk_cap = 0;
 
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;

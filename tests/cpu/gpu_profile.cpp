@@ -185,6 +185,7 @@ int main() {
         h100.has_coop_launch = true;
         const Profile p = pick(h100, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p.support == Support::untested);
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, h100));
     }
@@ -206,6 +207,7 @@ int main() {
         rtx_pro_6000.has_graph_conditionals = true;
         rtx_pro_6000.has_block_scaled_mma = true;
         const Profile p = pick(rtx_pro_6000, Preset::auto_pick);
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(p.precision.paths.attn == AttnPath::cluster_reduce);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);

@@ -1,6 +1,7 @@
 #include "core/arena.h"
 #include "core/memory.h"
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "l0_common.h"
 #include "models/common/graph.h"
@@ -302,6 +303,74 @@ void test_linear(Rng& rng, const GpuContext& gpu) {
         std::vector<double> ref_h(ref.size());
         for (std::size_t i = 0; i < ref.size(); ++i) ref_h[i] = to_f64(h0[i]) + ref[i];
         SEPPIA_TEST_CHECK(rel_l2(d_h.download(), ref_h) < 1e-2);
+    }
+
+    {
+        constexpr int k_m = 70;
+        constexpr int k_n = 260;
+        constexpr int k_k = 256;
+        const auto x = rand_bf16(rng, std::size_t(k_m) * k_k, 0.25);
+        const auto w = rand_bf16(rng, std::size_t(k_n) * k_k, 0.2);
+        const auto h0 = rand_bf16(rng, std::size_t(k_m) * k_n, 0.25);
+
+        DeviceArray<__nv_bfloat16> d_x(x), d_w(w), d_y(std::size_t(k_m) * k_n), d_h(h0);
+        nn::Linear lin{};
+        lin.w = {.data = d_w.get(), .rows = k_n, .cols = k_k, .format = weights::DenseFormat::bf16};
+        lin.facts = &gpu.facts;
+        lin.paths = &gpu.paths;
+        lin.blas_workspace_bytes = std::size_t{4} << 20;
+
+        nn::Ctx mc = nn::Ctx::measure();
+        lin.forward(mc, {nullptr, k_m, k_k}, {nullptr, k_m, k_n});
+        lin.add_to(mc, {nullptr, k_m, k_k}, {nullptr, k_m, k_n});
+        cuda::Arena scratch(mc.total_bytes());
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+
+        lin.forward(c, {d_x.get(), k_m, k_k}, {d_y.get(), k_m, k_n});
+        lin.add_to(c, {d_x.get(), k_m, k_k}, {d_h.get(), k_m, k_n});
+        gpu.sync();
+
+        const auto ref = cpu_gemm_ref(x, w, k_m, k_n, k_k);
+        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < 1e-2);
+        std::vector<double> ref_h(ref.size());
+        for (std::size_t i = 0; i < ref.size(); ++i) ref_h[i] = to_f64(h0[i]) + ref[i];
+        SEPPIA_TEST_CHECK(rel_l2(d_h.download(), ref_h) < 1e-2);
+    }
+
+    if (gpu.facts.has_fp8) {
+        constexpr int k_m = 70;
+        constexpr int k_n = 128;
+        constexpr int k_k = 256;
+        const auto x = rand_bf16(rng, std::size_t(k_m) * k_k, 0.25);
+        const auto w = rand_bf16(rng, std::size_t(k_n) * k_k, 0.2);
+
+        DeviceArray<__nv_bfloat16> d_x(x), d_w_bf16(w), d_y(std::size_t(k_m) * k_n);
+        DeviceArray<uint8_t> d_w_fp8(std::size_t(k_n) * k_k);
+        DeviceArray<float> d_w_scales(k_n);
+        kernels::dense::quantize_fp8_rows(d_w_bf16.get(), k_n, k_k, d_w_fp8.get(), d_w_scales.get(),
+                                          gpu.stream.get());
+        gpu.sync();
+
+        nn::Linear lin{};
+        lin.w = {.data = d_w_fp8.get(),
+                 .scales = d_w_scales.get(),
+                 .rows = k_n,
+                 .cols = k_k,
+                 .format = weights::DenseFormat::fp8};
+        lin.facts = &gpu.facts;
+        lin.paths = &gpu.paths;
+        lin.blas_workspace_bytes = std::size_t{4} << 20;
+
+        nn::Ctx mc = nn::Ctx::measure();
+        lin.forward(mc, {nullptr, k_m, k_k}, {nullptr, k_m, k_n});
+        cuda::Arena scratch(mc.total_bytes());
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+
+        lin.forward(c, {d_x.get(), k_m, k_k}, {d_y.get(), k_m, k_n});
+        gpu.sync();
+
+        const auto ref = cpu_gemm_ref(x, w, k_m, k_n, k_k);
+        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < 6e-2);
     }
 }
 
