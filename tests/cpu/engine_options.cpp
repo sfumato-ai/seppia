@@ -1086,6 +1086,57 @@ void test_control_vector_cli_and_env() {
     }
 }
 
+void test_ple_io_and_cache_cli_and_env() {
+    SEPPIA_TEST_CHECK(parse_ple_io("--ple-io", "auto") == PleIoPreference::auto_pick);
+    SEPPIA_TEST_CHECK(parse_ple_io("--ple-io", "DIRECT") == PleIoPreference::direct);
+    SEPPIA_TEST_CHECK(parse_ple_io("--ple-io", "mmap") == PleIoPreference::mmap);
+    SEPPIA_TEST_CHECK(parse_ple_io("--ple-io", "ram") == PleIoPreference::ram);
+    SEPPIA_TEST_THROWS(parse_ple_io("--ple-io", "bogus"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(parse_ple_io("--ple-io", ""), std::invalid_argument);
+
+    SEPPIA_TEST_CHECK(!parse_ple_cache("--ple-cache", "auto").has_value());
+    SEPPIA_TEST_EQ(parse_ple_cache("--ple-cache", "off").value(), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_ple_cache("--ple-cache", "none").value(), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_ple_cache("--ple-cache", "0").value(), std::size_t{0});
+    SEPPIA_TEST_EQ(parse_ple_cache("--ple-cache", "512").value(), std::size_t{512} << 20);
+    SEPPIA_TEST_EQ(parse_ple_cache("--ple-cache", "512mb").value(), std::size_t{512} << 20);
+    SEPPIA_TEST_EQ(parse_ple_cache("--ple-cache", "1gb").value(), std::size_t{1} << 30);
+    SEPPIA_TEST_EQ(parse_ple_cache("--ple-cache", "2gb").value(), std::size_t{2} << 30);
+    SEPPIA_TEST_THROWS(parse_ple_cache("--ple-cache", "bogus"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(parse_ple_cache("--ple-cache", ""), std::invalid_argument);
+
+    {
+        test::ScopedEnv e_io("SEPPIA_PLE_IO", "direct");
+        test::ScopedEnv e_cache("SEPPIA_PLE_CACHE", "1gb");
+        const Options env_opt = options_from_env();
+        SEPPIA_TEST_CHECK(env_opt.ple_io == PleIoPreference::direct);
+        SEPPIA_TEST_CHECK(env_opt.ple_cache_bytes.has_value());
+        SEPPIA_TEST_EQ(*env_opt.ple_cache_bytes, std::size_t{1} << 30);
+
+        const Options cli_opt = parse_engine_args({"seppia", "model"});
+        SEPPIA_TEST_CHECK(cli_opt.ple_io == PleIoPreference::direct);
+        SEPPIA_TEST_EQ(cli_opt.ple_cache_bytes.value_or(0), std::size_t{1} << 30);
+
+        const Options cli_override =
+            parse_engine_args({"seppia", "model", "--ple-io", "mmap", "--ple-cache", "off"});
+        SEPPIA_TEST_CHECK(cli_override.ple_io == PleIoPreference::mmap);
+        SEPPIA_TEST_CHECK(cli_override.ple_cache_bytes.has_value());
+        SEPPIA_TEST_EQ(*cli_override.ple_cache_bytes, std::size_t{0});
+    }
+    {
+        test::ScopedEnv e_io("SEPPIA_PLE_IO", "ram");
+        test::ScopedEnv e_cache("SEPPIA_PLE_CACHE", "0");
+        const Options cli_auto =
+            parse_engine_args({"seppia", "model", "--ple-io", "direct", "--ple-cache", "auto"});
+        SEPPIA_TEST_CHECK(cli_auto.ple_io == PleIoPreference::direct);
+        SEPPIA_TEST_CHECK(!cli_auto.ple_cache_bytes.has_value());
+    }
+    SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--ple-io", "invalid"}),
+                       cli::ArgError);
+    SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--ple-cache", "invalid"}),
+                       std::invalid_argument);
+}
+
 }  // namespace
 
 int main() {
@@ -1100,5 +1151,6 @@ int main() {
         test_doctor_build_info();
         test_cli_flag_fixes_and_subcommands();
         test_control_vector_cli_and_env();
+        test_ple_io_and_cache_cli_and_env();
     });
 }

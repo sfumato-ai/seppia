@@ -517,6 +517,12 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
+    ap.advanced_option("--ple-io", "{" + join_names(k_ple_io_names) + "}",
+                       "PLE n-gram table I/O mode (default: auto)", &f.ple_io,
+                       enum_choices(k_ple_io_names));
+    ap.advanced_option("--ple-cache", "auto|off|SIZE",
+                       "bounded host-RAM cache for direct-streamed PLE table (e.g. 512mb, 1gb)",
+                       &f.ple_cache);
     ap.advanced_option("--lora", "PATH[:SCALE]",
                        "GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load "
                        "(repeatable, default scale 1.0)",
@@ -629,6 +635,8 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         }
     }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
+    if (ap.given("--ple-io")) opt.ple_io = parse_ple_io("--ple-io", f.ple_io);
+    if (ap.given("--ple-cache")) opt.ple_cache_bytes = parse_ple_cache("--ple-cache", f.ple_cache);
     for (const std::string& raw : f.lora) {
         std::string path = raw;
         float scale = 1.0f;

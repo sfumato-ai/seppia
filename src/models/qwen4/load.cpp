@@ -2861,8 +2861,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const bool can_uva = w->ple_table.is_single_shard() &&
                                  kernels_q4::supports_ple_uva_storage(w->ple_table.storage()) &&
                                  (w->ple_table.params().head_dim % 32) == 0;
+            const bool want_uva =
+                cfg.ple_io == PleIoPreference::auto_pick || cfg.ple_io == PleIoPreference::ram;
             bool uva_ok = false;
-            if (can_uva) {
+            if (want_uva && can_uva) {
                 const std::size_t ple_bytes = w->ple_table.single_shard_bytes();
                 const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
                 std::string pin_err;
@@ -2926,20 +2928,40 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     perf::state().note("ple_uva_fallback", pin_err.c_str());
                     log::info("qwen4: PLE UVA pin skipped (" + pin_err + "); using host staging");
                 }
+            } else if (cfg.ple_io == PleIoPreference::ram && !can_uva) {
+                perf::state().note("ple_uva_fallback",
+                                   "qwen4: PLE table incompatible with UVA; using host staging");
+                log::info("qwen4: PLE io=ram requested but table incompatible with UVA; using host staging");
             }
             if (!uva_ok) {
                 const std::size_t ple_bytes = w->ple_table.total_bytes();
-                if (select_ple_host_io_mode(ple_bytes) == PleIoMode::direct) {
-                    const bool unbuffered = w->ple_table.enable_direct_io();
+                const bool use_direct =
+                    cfg.ple_io == PleIoPreference::direct ||
+                    (cfg.ple_io == PleIoPreference::auto_pick &&
+                     select_ple_host_io_mode(ple_bytes) == PleIoMode::direct);
+                if (use_direct) {
+                    const std::size_t cache_bytes =
+                        select_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes);
+                    const bool unbuffered = w->ple_table.enable_direct_io(cache_bytes);
                     perf::state().note(
                         "ple_direct_io",
-                        "qwen4: host RAM tight; streaming PLE table via direct SSD reads");
-                    char msg[192];
-                    std::snprintf(
-                        msg, sizeof(msg),
-                        unbuffered ? "qwen4: PLE io=direct (%.2f GiB unbuffered SSD, 0 B host RAM)"
-                                   : "qwen4: PLE io=direct (%.2f GiB, O_DIRECT unavailable)",
-                        static_cast<double>(ple_bytes) / k_gib_bytes);
+                        cfg.ple_io == PleIoPreference::direct
+                            ? "qwen4: streaming PLE table via direct SSD reads (--ple-io direct)"
+                            : "qwen4: host RAM tight; streaming PLE table via direct SSD reads");
+                    const char* io_desc = unbuffered ? "unbuffered SSD" : "O_DIRECT unavailable";
+                    char msg[224];
+                    if (w->ple_table.has_ram_cache()) {
+                        std::snprintf(
+                            msg, sizeof(msg),
+                            "qwen4: PLE io=direct (%.2f GiB %s, %.0f MiB RAM cache, %zu slots)",
+                            static_cast<double>(ple_bytes) / k_gib_bytes, io_desc,
+                            static_cast<double>(w->ple_table.ram_cache_bytes()) / k_mib_bytes,
+                            w->ple_table.ram_cache_slots());
+                    } else {
+                        std::snprintf(msg, sizeof(msg),
+                                      "qwen4: PLE io=direct (%.2f GiB %s, 0 B host RAM)",
+                                      static_cast<double>(ple_bytes) / k_gib_bytes, io_desc);
+                    }
                     log::info(msg);
                 } else {
                     w->ple_table.start_prefault();

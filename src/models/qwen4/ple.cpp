@@ -3,11 +3,16 @@
 
 #include "core/check.h"
 #include "core/gguf.h"
+#include "core/log.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "models/common/weight_helpers.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -23,9 +28,28 @@ namespace {
 constexpr uint64_t k_splitmix_gamma = 0x9E3779B97F4A7C15ULL;
 constexpr uint64_t k_prime_stride = 10007ULL;
 constexpr std::size_t k_direct_fallback_align_bytes = 4096;
+constexpr std::size_t k_auto_ple_cache_max_bytes = std::size_t{2} << 30;
+constexpr std::size_t k_auto_ple_cache_min_bytes = std::size_t{64} << 20;
+constexpr std::size_t k_min_ple_cache_slots = 1024;
+constexpr std::size_t k_direct_batch_max_ops = 64;
+constexpr std::size_t k_direct_coalesce_max_bytes = std::size_t{64} << 10;
+constexpr double k_mib_bytes = 1048576.0;
 
-std::size_t ple_ram_headroom_bytes() noexcept {
-    const os::HostMemInfo mem = os::host_mem_info();
+struct DirectMiss {
+    uint64_t row_id = 0;
+    std::size_t out_idx = 0;
+};
+
+struct UniqueDirectMiss {
+    std::size_t file_index = 0;
+    std::size_t file_offset = 0;
+    uint64_t row_id = 0;
+    std::size_t miss_begin = 0;
+    std::size_t miss_end = 0;
+    std::size_t slab_offset = 0;
+};
+
+std::size_t ple_ram_headroom_bytes(const os::HostMemInfo& mem) noexcept {
     if (mem.total_bytes == 0) return 0;
     return std::clamp(mem.total_bytes / 8, std::size_t{1} << 30, std::size_t{4} << 30);
 }
@@ -52,6 +76,32 @@ struct DirectBounce {
         return data;
     }
 };
+
+struct DirectGatherScratch {
+    std::vector<DirectMiss> misses;
+    std::vector<UniqueDirectMiss> unique;
+    std::vector<os::DirectReadOp> ops;
+    DirectBounce slab;
+};
+
+void sort_misses_by_row(std::vector<DirectMiss>& misses) noexcept {
+    const std::size_t n = misses.size();
+    if (n <= 1) return;
+    if (n <= 32) {
+        for (std::size_t i = 1; i < n; ++i) {
+            const DirectMiss key = misses[i];
+            std::size_t j = i;
+            while (j > 0 && misses[j - 1].row_id > key.row_id) {
+                misses[j] = misses[j - 1];
+                --j;
+            }
+            misses[j] = key;
+        }
+        return;
+    }
+    std::sort(misses.begin(), misses.end(),
+              [](const DirectMiss& a, const DirectMiss& b) noexcept { return a.row_id < b.row_id; });
+}
 
 template <class Fn>
 void dispatch_range(std::size_t count, Fn&& fn) {
@@ -334,9 +384,75 @@ PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept {
     if (table_bytes == 0) return PleIoMode::mmap;
     const os::HostMemInfo mem = os::host_mem_info();
     if (mem.total_bytes == 0) return PleIoMode::mmap;
-    return os::has_ram_headroom(table_bytes, ple_ram_headroom_bytes()) ? PleIoMode::mmap
-                                                                       : PleIoMode::direct;
+    return os::has_ram_headroom(table_bytes, ple_ram_headroom_bytes(mem)) ? PleIoMode::mmap
+                                                                          : PleIoMode::direct;
 }
+
+std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested) {
+    if (table_bytes == 0) return 0;
+    if (requested.has_value() && *requested == 0) return 0;
+    const os::HostMemInfo mem = os::host_mem_info();
+    const std::size_t reserve_bytes = ple_ram_headroom_bytes(mem);
+    const std::size_t avail_bytes = mem.effective_available_bytes();
+    const std::size_t spare_bytes = avail_bytes > reserve_bytes ? avail_bytes - reserve_bytes : 0;
+
+    if (requested.has_value()) {
+        std::size_t budget_bytes = std::min(*requested, table_bytes);
+        if (mem.total_bytes > 0 && budget_bytes > spare_bytes) {
+            const std::size_t before_bytes = budget_bytes;
+            budget_bytes = spare_bytes;
+            perf::state().note("ple_cache_clamped",
+                               "qwen4: --ple-cache clamped to available host RAM headroom");
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "qwen4: --ple-cache clamped from %.0f MiB to %.0f MiB (host RAM headroom)",
+                          static_cast<double>(before_bytes) / k_mib_bytes,
+                          static_cast<double>(budget_bytes) / k_mib_bytes);
+            log::info(msg);
+        }
+        return budget_bytes;
+    }
+
+    if (mem.total_bytes == 0) return 0;
+    const std::size_t budget_bytes =
+        std::min({spare_bytes / 4, k_auto_ple_cache_max_bytes, table_bytes / 4});
+    return budget_bytes >= k_auto_ple_cache_min_bytes ? budget_bytes : 0;
+}
+
+struct PleHostTable::RamCache {
+    mutable std::mutex mu;
+    uint32_t* tags = nullptr;
+    std::byte* vals = nullptr;
+    std::size_t tag_bytes = 0;
+    std::size_t val_bytes = 0;
+    std::size_t slot_count = 0;
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> dedup_hits{0};
+    std::atomic<uint64_t> disk_reads{0};
+
+    RamCache() noexcept = default;
+    ~RamCache() noexcept { free_storage(); }
+    RamCache(const RamCache&) = delete;
+    RamCache& operator=(const RamCache&) = delete;
+
+    void free_storage() noexcept {
+        os::free_host(vals, val_bytes);
+        os::free_host(tags, tag_bytes);
+        vals = nullptr;
+        tags = nullptr;
+        val_bytes = 0;
+        tag_bytes = 0;
+        slot_count = 0;
+    }
+
+    std::size_t slot_of(uint32_t row_id) const noexcept {
+        const uint32_t h = row_id * 2654435761u;
+        return static_cast<std::size_t>((static_cast<uint64_t>(h) * slot_count) >> 32);
+    }
+};
+
+PleHostTable::PleHostTable() noexcept = default;
 
 PleHostTable::~PleHostTable() noexcept { prefaulter_.stop(); }
 
@@ -352,6 +468,7 @@ PleHostTable::PleHostTable(PleHostTable&& other) noexcept
       max_direct_align_bytes_(other.max_direct_align_bytes_),
       io_mode_(other.io_mode_),
       is_unbuffered_direct_(other.is_unbuffered_direct_),
+      ram_cache_(std::move(other.ram_cache_)),
       prefaulter_(std::move(other.prefaulter_)) {
     other.total_rows_ = 0;
     other.row_bytes_ = 0;
@@ -363,6 +480,7 @@ PleHostTable::PleHostTable(PleHostTable&& other) noexcept
 PleHostTable& PleHostTable::operator=(PleHostTable&& other) noexcept {
     if (this != &other) {
         prefaulter_.stop();
+        ram_cache_.reset();
         shards_.clear();
         owned_files_.clear();
         direct_align_bytes_.clear();
@@ -377,6 +495,7 @@ PleHostTable& PleHostTable::operator=(PleHostTable&& other) noexcept {
         max_direct_align_bytes_ = other.max_direct_align_bytes_;
         io_mode_ = other.io_mode_;
         is_unbuffered_direct_ = other.is_unbuffered_direct_;
+        ram_cache_ = std::move(other.ram_cache_);
         prefaulter_ = std::move(other.prefaulter_);
         other.total_rows_ = 0;
         other.row_bytes_ = 0;
@@ -392,6 +511,7 @@ void PleHostTable::adopt_external_single_shard(const std::byte* data) noexcept {
     if (data == nullptr || shards_.size() != 1) return;
     const uint64_t rows = shards_[0].row_count;
     shards_[0] = Shard{data, 0, rows, 0, 0};
+    ram_cache_.reset();
     owned_files_.clear();
     direct_align_bytes_.clear();
     max_direct_align_bytes_ = 0;
@@ -399,11 +519,35 @@ void PleHostTable::adopt_external_single_shard(const std::byte* data) noexcept {
     is_unbuffered_direct_ = false;
 }
 
-bool PleHostTable::enable_direct_io() noexcept {
+bool PleHostTable::enable_direct_io(std::size_t cache_bytes) noexcept {
     prefaulter_.stop();
+    ram_cache_.reset();
     if (shards_.empty() || owned_files_.empty()) return false;
     try {
         direct_align_bytes_.assign(owned_files_.size(), k_direct_fallback_align_bytes);
+        auto cache = std::make_unique<RamCache>();
+        const std::size_t slot_stride_bytes = row_bytes_ + sizeof(uint32_t);
+        if (cache_bytes > 0 && row_bytes_ > 0 && total_rows_ > 0 &&
+            total_rows_ < std::numeric_limits<uint32_t>::max()) {
+            const std::size_t slots = std::min<std::size_t>(
+                cache_bytes / slot_stride_bytes, std::numeric_limits<uint32_t>::max());
+            if (slots >= k_min_ple_cache_slots) {
+                const std::size_t t_bytes = slots * sizeof(uint32_t);
+                const std::size_t v_bytes = slots * row_bytes_;
+                try {
+                    cache->tags = static_cast<uint32_t*>(os::alloc_host(t_bytes));
+                    cache->tag_bytes = t_bytes;
+                    cache->vals = static_cast<std::byte*>(os::alloc_host(v_bytes));
+                    cache->val_bytes = v_bytes;
+                    cache->slot_count = slots;
+                } catch (...) {
+                    cache->free_storage();
+                    perf::state().note("ple_cache_alloc_failed",
+                                       "qwen4: PLE RAM cache allocation failed; continuing uncached");
+                }
+            }
+        }
+        ram_cache_ = std::move(cache);
     } catch (...) {
         return false;
     }
@@ -428,6 +572,29 @@ bool PleHostTable::enable_direct_io() noexcept {
     return all_unbuffered;
 }
 
+bool PleHostTable::has_ram_cache() const noexcept {
+    return ram_cache_ != nullptr && ram_cache_->slot_count > 0;
+}
+
+std::size_t PleHostTable::ram_cache_bytes() const noexcept {
+    if (!has_ram_cache()) return 0;
+    return ram_cache_->tag_bytes + ram_cache_->val_bytes;
+}
+
+std::size_t PleHostTable::ram_cache_slots() const noexcept {
+    return has_ram_cache() ? ram_cache_->slot_count : 0;
+}
+
+PleCacheStats PleHostTable::cache_stats() const noexcept {
+    if (!ram_cache_) return {};
+    return PleCacheStats{
+        ram_cache_->hits.load(std::memory_order_relaxed),
+        ram_cache_->misses.load(std::memory_order_relaxed),
+        ram_cache_->dedup_hits.load(std::memory_order_relaxed),
+        ram_cache_->disk_reads.load(std::memory_order_relaxed),
+    };
+}
+
 void PleHostTable::start_prefault() {
     if (io_mode_ != PleIoMode::mmap) return;
     if (shards_.empty() || row_bytes_ == 0 || total_rows_ == 0) return;
@@ -447,7 +614,7 @@ void PleHostTable::start_prefault() {
     } else {
         const os::HostMemInfo mem = os::host_mem_info();
         if (mem.total_bytes > 0) {
-            should_prefault = os::has_ram_headroom(total_bytes, ple_ram_headroom_bytes());
+            should_prefault = os::has_ram_headroom(total_bytes, ple_ram_headroom_bytes(mem));
         }
     }
     if (!should_prefault) {
@@ -463,6 +630,7 @@ void PleHostTable::start_prefault() {
 bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::Bundle& bundle,
                                     bool auto_prefault) {
     prefaulter_.stop();
+    ram_cache_.reset();
     shards_.clear();
     owned_files_.clear();
     direct_align_bytes_.clear();
@@ -556,51 +724,180 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
     return false;
 }
 
+const PleHostTable::Shard* PleHostTable::find_shard(uint64_t row) const noexcept {
+    if (shards_.size() == 1) {
+        return row < shards_[0].row_count ? &shards_[0] : nullptr;
+    }
+    auto it = std::upper_bound(
+        shards_.begin(), shards_.end(), row,
+        [](uint64_t r, const Shard& sh) noexcept { return r < sh.row_begin + sh.row_count; });
+    if (it == shards_.end() || row < it->row_begin || row >= it->row_begin + it->row_count) {
+        return nullptr;
+    }
+    return &*it;
+}
+
+void PleHostTable::gather_rows_direct(std::span<const int32_t> row_ids, std::byte* dst) const {
+    const std::size_t rb = row_bytes_;
+    const std::size_t n = row_ids.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const int32_t raw_id = row_ids[i];
+        SEPPIA_CHECK(raw_id >= 0 && static_cast<uint64_t>(raw_id) < total_rows_,
+                     "ple: row index out of range");
+    }
+
+    thread_local DirectGatherScratch scratch;
+    scratch.misses.clear();
+    const bool cached = has_ram_cache();
+    if (cached) {
+        uint64_t local_hits = 0;
+        {
+            std::lock_guard<std::mutex> lk(ram_cache_->mu);
+            for (std::size_t i = 0; i < n; ++i) {
+                const uint32_t rid = static_cast<uint32_t>(row_ids[i]);
+                const std::size_t slot = ram_cache_->slot_of(rid);
+                if (ram_cache_->tags[slot] == rid + 1u) {
+                    ++local_hits;
+                    if (dst != nullptr) {
+                        std::memcpy(dst + i * rb, ram_cache_->vals + slot * rb, rb);
+                    }
+                } else {
+                    scratch.misses.push_back(DirectMiss{rid, i});
+                }
+            }
+        }
+        if (local_hits > 0) ram_cache_->hits.fetch_add(local_hits, std::memory_order_relaxed);
+        if (!scratch.misses.empty()) {
+            ram_cache_->misses.fetch_add(static_cast<uint64_t>(scratch.misses.size()),
+                                         std::memory_order_relaxed);
+        }
+        if (scratch.misses.empty()) return;
+    } else {
+        scratch.misses.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            scratch.misses[i] = DirectMiss{static_cast<uint64_t>(row_ids[i]), i};
+        }
+        if (ram_cache_) {
+            ram_cache_->misses.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+        }
+    }
+
+    sort_misses_by_row(scratch.misses);
+
+    scratch.unique.clear();
+    for (std::size_t b = 0; b < scratch.misses.size();) {
+        const uint64_t rid = scratch.misses[b].row_id;
+        std::size_t e = b + 1;
+        while (e < scratch.misses.size() && scratch.misses[e].row_id == rid) ++e;
+        const Shard* sh = find_shard(rid);
+        SEPPIA_CHECK(sh != nullptr, "ple: shard lookup failed");
+        const std::size_t foff =
+            sh->file_offset + static_cast<std::size_t>(rid - sh->row_begin) * rb;
+        scratch.unique.push_back(UniqueDirectMiss{sh->file_index, foff, rid, b, e, 0});
+        b = e;
+    }
+    const uint64_t dedup = static_cast<uint64_t>(scratch.misses.size() - scratch.unique.size());
+    if (ram_cache_ && dedup > 0) {
+        ram_cache_->dedup_hits.fetch_add(dedup, std::memory_order_relaxed);
+    }
+    if (shards_.size() > 1) {
+        std::sort(scratch.unique.begin(), scratch.unique.end(),
+                  [](const UniqueDirectMiss& a, const UniqueDirectMiss& b) noexcept {
+                      if (a.file_index != b.file_index) return a.file_index < b.file_index;
+                      return a.file_offset < b.file_offset;
+                  });
+    }
+
+    const std::size_t max_align =
+        max_direct_align_bytes_ > 0 ? max_direct_align_bytes_ : k_direct_fallback_align_bytes;
+    std::array<std::size_t, k_direct_batch_max_ops> op_slab_offs{};
+    uint64_t local_reads = 0;
+
+    for (std::size_t u_idx = 0; u_idx < scratch.unique.size();) {
+        const std::size_t fi = scratch.unique[u_idx].file_index;
+        const std::size_t align = direct_align_bytes_[fi];
+        const std::size_t chunk_begin = u_idx;
+        scratch.ops.clear();
+        std::size_t slab_cursor = 0;
+
+        while (u_idx < scratch.unique.size() && scratch.unique[u_idx].file_index == fi) {
+            UniqueDirectMiss& um = scratch.unique[u_idx];
+            const std::size_t req_off = um.file_offset & ~(align - 1);
+            const std::size_t req_end = math::align_up(um.file_offset + rb, align);
+
+            if (!scratch.ops.empty()) {
+                os::DirectReadOp& prev = scratch.ops.back();
+                const std::size_t prev_end = prev.aligned_offset_bytes + prev.aligned_bytes;
+                if (um.file_offset + rb <= prev_end) {
+                    um.slab_offset = op_slab_offs[scratch.ops.size() - 1] +
+                                     (um.file_offset - prev.aligned_offset_bytes);
+                    ++u_idx;
+                    continue;
+                }
+                if (req_off <= prev_end &&
+                    req_end - prev.aligned_offset_bytes <= k_direct_coalesce_max_bytes) {
+                    const std::size_t add_bytes = req_end - prev_end;
+                    prev.aligned_bytes += add_bytes;
+                    slab_cursor += add_bytes;
+                    um.slab_offset = op_slab_offs[scratch.ops.size() - 1] +
+                                     (um.file_offset - prev.aligned_offset_bytes);
+                    ++u_idx;
+                    continue;
+                }
+            }
+            if (scratch.ops.size() == k_direct_batch_max_ops) break;
+            slab_cursor = math::align_up(slab_cursor, align);
+            const std::size_t op_off = slab_cursor;
+            op_slab_offs[scratch.ops.size()] = op_off;
+            scratch.ops.push_back(os::DirectReadOp{req_off, nullptr, req_end - req_off});
+            slab_cursor += (req_end - req_off);
+            um.slab_offset = op_off + (um.file_offset - req_off);
+            ++u_idx;
+        }
+        const std::size_t chunk_end = u_idx;
+
+        std::byte* slab = scratch.slab.ensure(slab_cursor, max_align);
+        for (std::size_t k = 0; k < scratch.ops.size(); ++k) {
+            scratch.ops[k].aligned_dst = slab + op_slab_offs[k];
+        }
+        owned_files_[fi].read_direct_batch(scratch.ops);
+        local_reads += static_cast<uint64_t>(scratch.ops.size());
+
+        if (dst != nullptr) {
+            for (std::size_t u = chunk_begin; u < chunk_end; ++u) {
+                const UniqueDirectMiss& um = scratch.unique[u];
+                const std::byte* src = slab + um.slab_offset;
+                for (std::size_t m = um.miss_begin; m < um.miss_end; ++m) {
+                    std::memcpy(dst + scratch.misses[m].out_idx * rb, src, rb);
+                }
+            }
+        }
+        if (cached) {
+            std::lock_guard<std::mutex> lk(ram_cache_->mu);
+            for (std::size_t u = chunk_begin; u < chunk_end; ++u) {
+                const UniqueDirectMiss& um = scratch.unique[u];
+                const uint32_t rid = static_cast<uint32_t>(um.row_id);
+                const std::size_t slot = ram_cache_->slot_of(rid);
+                std::memcpy(ram_cache_->vals + slot * rb, slab + um.slab_offset, rb);
+                ram_cache_->tags[slot] = rid + 1u;
+            }
+        }
+    }
+    if (ram_cache_ && local_reads > 0) {
+        ram_cache_->disk_reads.fetch_add(local_reads, std::memory_order_relaxed);
+    }
+}
+
 void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const {
     if (row_ids.empty() || shards_.empty()) return;
-    if (io_mode_ == PleIoMode::direct && dst == nullptr) return;
+    if (io_mode_ == PleIoMode::direct) {
+        if (dst == nullptr && !has_ram_cache()) return;
+        gather_rows_direct(row_ids, dst);
+        return;
+    }
     const std::size_t rb = row_bytes_;
     const std::size_t n = row_ids.size();
     constexpr std::size_t k_prefetch_dist = 8;
-
-    auto find_shard = [&](uint64_t r) -> const Shard* {
-        if (shards_.size() == 1) {
-            return r < shards_[0].row_count ? &shards_[0] : nullptr;
-        }
-        auto it = std::upper_bound(
-            shards_.begin(), shards_.end(), r,
-            [](uint64_t row, const Shard& sh) { return row < sh.row_begin + sh.row_count; });
-        if (it == shards_.end() || r < it->row_begin || r >= it->row_begin + it->row_count) {
-            return nullptr;
-        }
-        return &*it;
-    };
-
-    if (io_mode_ == PleIoMode::direct) {
-        const std::size_t max_align =
-            max_direct_align_bytes_ > 0 ? max_direct_align_bytes_ : k_direct_fallback_align_bytes;
-        const std::size_t bounce_bytes = math::align_up(rb, max_align) + max_align;
-
-        auto gather_direct_range = [&](std::size_t begin, std::size_t end) {
-            thread_local DirectBounce bounce;
-            std::byte* buf = bounce.ensure(bounce_bytes, max_align);
-            for (std::size_t i = begin; i < end; ++i) {
-                const uint64_t r = static_cast<uint64_t>(row_ids[i]);
-                const Shard* sh = find_shard(r);
-                SEPPIA_CHECK(sh != nullptr, "ple: row index out of range");
-                const std::size_t align = direct_align_bytes_[sh->file_index];
-                const std::size_t file_off =
-                    sh->file_offset + static_cast<std::size_t>(r - sh->row_begin) * rb;
-                const std::size_t aligned_off = file_off & ~(align - 1);
-                const std::size_t head_off = file_off - aligned_off;
-                const std::size_t read_bytes = math::align_up(head_off + rb, align);
-                owned_files_[sh->file_index].read_direct(aligned_off, buf, read_bytes);
-                std::memcpy(dst + i * rb, buf + head_off, rb);
-            }
-        };
-        dispatch_range(n, gather_direct_range);
-        return;
-    }
 
     auto gather_range = [&](std::size_t begin, std::size_t end) {
         if (shards_.size() == 1) {

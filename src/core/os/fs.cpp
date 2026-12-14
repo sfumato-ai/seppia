@@ -3,6 +3,7 @@
 #include "core/math.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -36,6 +37,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(O_DIRECT)
+#include <linux/io_uring.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace seppia::os {
@@ -44,9 +49,31 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_direct_align_min_bytes = 4096;
+constexpr std::size_t k_direct_batch_max_ops = 64;
 
 #ifdef _WIN32
 constexpr std::size_t k_cached_probe_min_bytes = std::size_t{256} << 10;
+constexpr std::size_t k_max_win_read_bytes = std::size_t{64} << 20;
+
+struct WinBatchEvents {
+    std::array<HANDLE, k_direct_batch_max_ops> handles{};
+
+    ~WinBatchEvents() noexcept {
+        for (HANDLE ev : handles) {
+            if (ev) CloseHandle(ev);
+        }
+    }
+
+    bool ensure(std::size_t count) noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!handles[i]) {
+                handles[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (!handles[i]) return false;
+            }
+        }
+        return true;
+    }
+};
 
 HANDLE thread_overlapped_event() {
     struct ThreadEvent {
@@ -66,7 +93,6 @@ std::size_t read_overlapped(HANDLE h, const std::string& label, const char* tag,
                             bool* invalid_param_out) {
     HANDLE ev = thread_overlapped_event();
     if (!ev) throw std::runtime_error(label + ": CreateEventW failed");
-    constexpr std::size_t k_max_win_read_bytes = std::size_t{64} << 20;
     std::size_t done = 0;
     while (done < expected_bytes) {
         const std::size_t req = std::min(req_bytes - done, k_max_win_read_bytes);
@@ -102,6 +128,206 @@ std::size_t read_overlapped(HANDLE h, const std::string& label, const char* tag,
     }
     return done;
 }
+#elif defined(__linux__) && defined(O_DIRECT) && defined(__NR_io_uring_setup) && \
+    defined(__NR_io_uring_enter)
+std::atomic<bool> g_uring_disabled{false};
+
+template <class T>
+T* ring_ptr(void* base, uint32_t off_bytes) noexcept {
+    return reinterpret_cast<T*>(static_cast<std::byte*>(base) + off_bytes);
+}
+
+struct DirectUring {
+    int ring_fd = -1;
+    void* sq_ring = nullptr;
+    std::size_t sq_ring_bytes = 0;
+    void* cq_ring = nullptr;
+    std::size_t cq_ring_bytes = 0;
+    struct io_uring_sqe* sqes = nullptr;
+    std::size_t sqes_bytes = 0;
+    uint32_t* sq_head = nullptr;
+    uint32_t* sq_tail = nullptr;
+    uint32_t* sq_ring_mask = nullptr;
+    uint32_t* sq_array = nullptr;
+    uint32_t* cq_head = nullptr;
+    uint32_t* cq_tail = nullptr;
+    uint32_t* cq_ring_mask = nullptr;
+    struct io_uring_cqe* cqes = nullptr;
+    uint32_t max_batch = 0;
+    bool attempted = false;
+
+    DirectUring() noexcept = default;
+    ~DirectUring() noexcept { close(); }
+    DirectUring(const DirectUring&) = delete;
+    DirectUring& operator=(const DirectUring&) = delete;
+
+    void close() noexcept {
+        if (sqes != nullptr) {
+            ::munmap(sqes, sqes_bytes);
+            sqes = nullptr;
+        }
+        if (cq_ring != nullptr && cq_ring != sq_ring) {
+            ::munmap(cq_ring, cq_ring_bytes);
+        }
+        cq_ring = nullptr;
+        if (sq_ring != nullptr) {
+            ::munmap(sq_ring, sq_ring_bytes);
+            sq_ring = nullptr;
+        }
+        if (ring_fd >= 0) {
+            ::close(ring_fd);
+            ring_fd = -1;
+        }
+        sq_head = nullptr;
+        sq_tail = nullptr;
+        sq_ring_mask = nullptr;
+        sq_array = nullptr;
+        cq_head = nullptr;
+        cq_tail = nullptr;
+        cq_ring_mask = nullptr;
+        cqes = nullptr;
+        sq_ring_bytes = 0;
+        cq_ring_bytes = 0;
+        sqes_bytes = 0;
+        max_batch = 0;
+    }
+
+    bool ensure_open() noexcept {
+        if (ring_fd >= 0) return true;
+        if (attempted || g_uring_disabled.load(std::memory_order_acquire)) return false;
+        attempted = true;
+
+        struct io_uring_params params{};
+        const long fd = ::syscall(__NR_io_uring_setup,
+                                  static_cast<unsigned int>(k_direct_batch_max_ops), &params);
+        if (fd < 0) {
+            if (errno == ENOSYS || errno == EPERM || errno == EACCES) {
+                g_uring_disabled.store(true, std::memory_order_release);
+            }
+            return false;
+        }
+        if (params.sq_entries == 0 || params.cq_entries == 0) {
+            ::close(static_cast<int>(fd));
+            return false;
+        }
+        ring_fd = static_cast<int>(fd);
+
+        sq_ring_bytes = static_cast<std::size_t>(params.sq_off.array) +
+                        static_cast<std::size_t>(params.sq_entries) * sizeof(uint32_t);
+        cq_ring_bytes = static_cast<std::size_t>(params.cq_off.cqes) +
+                        static_cast<std::size_t>(params.cq_entries) * sizeof(struct io_uring_cqe);
+        const bool single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        if (single_mmap) {
+            sq_ring_bytes = std::max(sq_ring_bytes, cq_ring_bytes);
+            cq_ring_bytes = sq_ring_bytes;
+        }
+        sq_ring = ::mmap(nullptr, sq_ring_bytes, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+        if (sq_ring == MAP_FAILED) {
+            sq_ring = nullptr;
+            close();
+            return false;
+        }
+        if (single_mmap) {
+            cq_ring = sq_ring;
+        } else {
+            cq_ring = ::mmap(nullptr, cq_ring_bytes, PROT_READ | PROT_WRITE,
+                             MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+            if (cq_ring == MAP_FAILED) {
+                cq_ring = nullptr;
+                close();
+                return false;
+            }
+        }
+        sqes_bytes = static_cast<std::size_t>(params.sq_entries) * sizeof(struct io_uring_sqe);
+        void* sqe_map = ::mmap(nullptr, sqes_bytes, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
+        if (sqe_map == MAP_FAILED) {
+            close();
+            return false;
+        }
+        sqes = static_cast<struct io_uring_sqe*>(sqe_map);
+        sq_head = ring_ptr<uint32_t>(sq_ring, params.sq_off.head);
+        sq_tail = ring_ptr<uint32_t>(sq_ring, params.sq_off.tail);
+        sq_ring_mask = ring_ptr<uint32_t>(sq_ring, params.sq_off.ring_mask);
+        sq_array = ring_ptr<uint32_t>(sq_ring, params.sq_off.array);
+        cq_head = ring_ptr<uint32_t>(cq_ring, params.cq_off.head);
+        cq_tail = ring_ptr<uint32_t>(cq_ring, params.cq_off.tail);
+        cq_ring_mask = ring_ptr<uint32_t>(cq_ring, params.cq_off.ring_mask);
+        cqes = ring_ptr<struct io_uring_cqe>(cq_ring, params.cq_off.cqes);
+        max_batch = std::min(params.sq_entries, params.cq_entries);
+        return true;
+    }
+
+    bool submit_chunk(int fd, std::size_t file_size, std::span<const DirectReadOp> batch,
+                      std::span<bool> ok_out) noexcept {
+        const uint32_t count = static_cast<uint32_t>(batch.size());
+        const uint32_t sq_mask = *sq_ring_mask;
+        const uint32_t cq_mask = *cq_ring_mask;
+        uint32_t tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t idx = tail & sq_mask;
+            struct io_uring_sqe& sqe = sqes[idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode = IORING_OP_READ;
+            sqe.fd = fd;
+            sqe.off = static_cast<uint64_t>(batch[i].aligned_offset_bytes);
+            sqe.addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(batch[i].aligned_dst));
+            sqe.len = static_cast<uint32_t>(batch[i].aligned_bytes);
+            sqe.user_data = static_cast<uint64_t>(i);
+            sq_array[idx] = idx;
+            ok_out[i] = false;
+            ++tail;
+        }
+        // Release barrier publishes SQEs and sq_array before kernel reads sq_tail.
+        __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
+
+        uint32_t to_submit = count;
+        uint32_t completed = 0;
+        int transient_retries = 0;
+        while (completed < count) {
+            const uint32_t min_complete = count - completed;
+            const long ret = ::syscall(__NR_io_uring_enter, static_cast<unsigned int>(ring_fd),
+                                       to_submit, min_complete,
+                                       static_cast<unsigned int>(IORING_ENTER_GETEVENTS), nullptr,
+                                       std::size_t{0});
+            const int err = ret < 0 ? errno : 0;
+            if (ret < 0 && err != EINTR && err != EAGAIN && err != EBUSY) {
+                close();
+                return false;
+            }
+            const uint32_t sq_h = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            to_submit = tail - sq_h;
+
+            uint32_t c_head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+            // Acquire barrier pairs with kernel CQE writes before reading cqes.
+            const uint32_t c_tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            const uint32_t prev_completed = completed;
+            while (c_head != c_tail) {
+                const struct io_uring_cqe& cqe = cqes[c_head & cq_mask];
+                const uint64_t ud = cqe.user_data;
+                if (ud < count) {
+                    const std::size_t expected = std::min(
+                        batch[ud].aligned_bytes, file_size - batch[ud].aligned_offset_bytes);
+                    if (cqe.res >= 0 && static_cast<std::size_t>(cqe.res) >= expected) {
+                        ok_out[ud] = true;
+                    }
+                }
+                ++c_head;
+                ++completed;
+            }
+            __atomic_store_n(cq_head, c_head, __ATOMIC_RELEASE);
+
+            if (ret >= 0 || completed > prev_completed) {
+                transient_retries = 0;
+            } else if (err != EINTR && ++transient_retries > 64) {
+                close();
+                return false;
+            }
+        }
+        return true;
+    }
+};
 #endif
 
 void advise_willneed_ptr(const std::byte* ptr, std::size_t bytes) noexcept {
@@ -592,6 +818,164 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
         throw std::runtime_error(path_utf8(path_) + ": pread O_DIRECT failed: " +
                                  std::generic_category().message(errno));
     }
+#endif
+}
+
+void MappedFile::read_direct_batch(std::span<const DirectReadOp> ops) const {
+    if (ops.empty()) return;
+    if (ops.size() == 1) {
+        read_direct(ops[0].aligned_offset_bytes, ops[0].aligned_dst, ops[0].aligned_bytes);
+        return;
+    }
+    for (const DirectReadOp& op : ops) {
+        if (op.aligned_bytes == 0) continue;
+        if (!op.aligned_dst) throw std::invalid_argument("MappedFile::read_direct_batch: null dst");
+        if (!data_ || size_ == 0 || op.aligned_offset_bytes >= size_) {
+            throw std::out_of_range("MappedFile::read_direct_batch: offset past end");
+        }
+    }
+
+    auto fallback_range = [&](std::size_t begin_idx) {
+        for (std::size_t i = begin_idx; i < ops.size(); ++i) {
+            read_direct(ops[i].aligned_offset_bytes, ops[i].aligned_dst, ops[i].aligned_bytes);
+        }
+    };
+
+    const std::size_t align = direct_align_bytes();
+    if (align == 0) {
+        fallback_range(0);
+        return;
+    }
+
+    auto is_aligned_op = [align](const DirectReadOp& op, std::size_t max_bytes) noexcept {
+        return op.aligned_bytes > 0 && op.aligned_bytes <= max_bytes &&
+               (op.aligned_offset_bytes & (align - 1)) == 0 &&
+               (op.aligned_bytes & (align - 1)) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(op.aligned_dst) & (align - 1)) == 0;
+    };
+
+#ifdef _WIN32
+    static_assert(k_direct_batch_max_ops <= MAXIMUM_WAIT_OBJECTS);
+    HANDLE h = static_cast<HANDLE>(direct_->direct_handle);
+    if (!h || h == INVALID_HANDLE_VALUE) {
+        fallback_range(0);
+        return;
+    }
+    thread_local WinBatchEvents events;
+    const std::size_t chunk_cap = std::min<std::size_t>(k_direct_batch_max_ops, ops.size());
+    if (!events.ensure(chunk_cap)) {
+        fallback_range(0);
+        return;
+    }
+    for (std::size_t base = 0; base < ops.size(); base += k_direct_batch_max_ops) {
+        const std::size_t n = std::min<std::size_t>(k_direct_batch_max_ops, ops.size() - base);
+        std::array<OVERLAPPED, k_direct_batch_max_ops> ovs{};
+        std::array<HANDLE, k_direct_batch_max_ops> wait_handles{};
+        std::array<std::size_t, k_direct_batch_max_ops> pending_slot{};
+        std::array<bool, k_direct_batch_max_ops> ok_mask{};
+        std::size_t pending = 0;
+
+        for (std::size_t i = 0; i < n; ++i) {
+            const DirectReadOp& op = ops[base + i];
+            if (op.aligned_bytes == 0) {
+                ok_mask[i] = true;
+                continue;
+            }
+            if (!is_aligned_op(op, k_max_win_read_bytes)) continue;
+            HANDLE ev = events.handles[i];
+            if (!ResetEvent(ev)) continue;
+            const std::uint64_t pos = static_cast<std::uint64_t>(op.aligned_offset_bytes);
+            ovs[i].Offset = static_cast<DWORD>(pos & 0xFFFFFFFFULL);
+            ovs[i].OffsetHigh = static_cast<DWORD>(pos >> 32);
+            ovs[i].hEvent = ev;
+            // Win32 async OVERLAPPED: lpNumberOfBytesRead must be nullptr (UB on pending I/O).
+            const BOOL ok = ReadFile(h, op.aligned_dst, static_cast<DWORD>(op.aligned_bytes),
+                                     nullptr, &ovs[i]);
+            const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+            if (ok || err == ERROR_IO_PENDING) {
+                wait_handles[pending] = ev;
+                pending_slot[pending] = i;
+                ++pending;
+            }
+        }
+        if (pending > 0) {
+            const DWORD wait_rc = WaitForMultipleObjects(static_cast<DWORD>(pending),
+                                                         wait_handles.data(), TRUE, INFINITE);
+            if (wait_rc == WAIT_FAILED) {
+                for (std::size_t p = 0; p < pending; ++p) {
+                    (void)CancelIoEx(h, &ovs[pending_slot[p]]);
+                }
+            }
+            for (std::size_t p = 0; p < pending; ++p) {
+                const std::size_t slot = pending_slot[p];
+                const DirectReadOp& op = ops[base + slot];
+                const std::size_t expected =
+                    std::min(op.aligned_bytes, size_ - op.aligned_offset_bytes);
+                DWORD got = 0;
+                const BOOL res = GetOverlappedResult(h, &ovs[slot], &got, TRUE);
+                const DWORD err = res ? ERROR_SUCCESS : GetLastError();
+                if ((err == ERROR_SUCCESS || err == ERROR_HANDLE_EOF) &&
+                    static_cast<std::size_t>(got) >= expected) {
+                    ok_mask[slot] = true;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!ok_mask[i]) {
+                read_direct(ops[base + i].aligned_offset_bytes, ops[base + i].aligned_dst,
+                            ops[base + i].aligned_bytes);
+            }
+        }
+    }
+#elif defined(__linux__) && defined(O_DIRECT) && defined(__NR_io_uring_setup) && \
+    defined(__NR_io_uring_enter)
+    const int fd = direct_->direct_fd;
+    if (fd < 0) {
+        fallback_range(0);
+        return;
+    }
+    thread_local DirectUring uring;
+    if (!uring.ensure_open()) {
+        fallback_range(0);
+        return;
+    }
+    const std::size_t max_req = std::size_t{0x7ffff000ULL} & ~(align - 1);
+    const std::size_t max_chunk = std::min<std::size_t>(k_direct_batch_max_ops, uring.max_batch);
+    std::array<DirectReadOp, k_direct_batch_max_ops> chunk{};
+    std::array<bool, k_direct_batch_max_ops> ok_mask{};
+
+    std::size_t idx = 0;
+    while (idx < ops.size()) {
+        std::size_t n_chunk = 0;
+        while (idx < ops.size() && n_chunk < max_chunk) {
+            const DirectReadOp& op = ops[idx++];
+            if (op.aligned_bytes == 0) continue;
+            if (!is_aligned_op(op, max_req)) {
+                read_direct(op.aligned_offset_bytes, op.aligned_dst, op.aligned_bytes);
+                continue;
+            }
+            chunk[n_chunk++] = op;
+        }
+        if (n_chunk == 0) continue;
+        if (!uring.submit_chunk(fd, size_, std::span<const DirectReadOp>(chunk.data(), n_chunk),
+                                std::span<bool>(ok_mask.data(), n_chunk))) {
+            for (std::size_t k = 0; k < n_chunk; ++k) {
+                read_direct(chunk[k].aligned_offset_bytes, chunk[k].aligned_dst,
+                            chunk[k].aligned_bytes);
+            }
+            fallback_range(idx);
+            return;
+        }
+        for (std::size_t k = 0; k < n_chunk; ++k) {
+            if (!ok_mask[k]) {
+                read_direct(chunk[k].aligned_offset_bytes, chunk[k].aligned_dst,
+                            chunk[k].aligned_bytes);
+            }
+        }
+    }
+#else
+    (void)is_aligned_op;
+    fallback_range(0);
 #endif
 }
 

@@ -32,6 +32,12 @@ struct HostMemInfo {
     }
 };
 
+struct DirectReadOp {
+    std::size_t aligned_offset_bytes = 0;
+    void* aligned_dst = nullptr;
+    std::size_t aligned_bytes = 0;
+};
+
 class MappedFile {
   public:
     MappedFile() noexcept;
@@ -63,6 +69,7 @@ class MappedFile {
     std::size_t direct_align_bytes() const noexcept;
     void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst,
                      std::size_t aligned_bytes) const;
+    void read_direct_batch(std::span<const DirectReadOp> ops) const;
     void read_cached(std::size_t offset_bytes, void* dst, std::size_t bytes) const;
 
   private:

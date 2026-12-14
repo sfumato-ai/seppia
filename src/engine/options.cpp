@@ -63,6 +63,20 @@ std::string first_non_empty_env(const char* a, const char* b) {
     return env::str(b);
 }
 
+std::optional<std::size_t> parse_auto_off_mib_bytes(std::string_view key, std::string_view spec,
+                                                    std::string_view empty_label) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail(key, spec, empty_label);
+    if (lower == "auto") return std::nullopt;
+    if (lower == "off" || lower == "none" || lower == "0") return std::size_t{0};
+    const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
+    const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
+    if (!bytes.has_value()) {
+        parse::fail(key, spec, "wanted auto, off, MiB, or a size with a unit (e.g. 512, 1gb)");
+    }
+    return *bytes;
+}
+
 }  // namespace
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
@@ -120,16 +134,17 @@ std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
 }
 
 std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view spec) {
+    return parse_auto_off_mib_bytes(key, spec, "empty MoE host budget");
+}
+
+PleIoPreference parse_ple_io(std::string_view key, std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
-    if (lower.empty()) parse::fail(key, spec, "empty MoE host budget");
-    if (lower == "auto") return std::nullopt;
-    if (lower == "off" || lower == "none") return std::size_t{0};
-    const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
-    const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
-    if (!bytes.has_value()) {
-        parse::fail(key, spec, "wanted auto, off, MiB, or a size with a unit (e.g. 4096, 6gb)");
-    }
-    return *bytes;
+    if (lower.empty()) parse::fail(key, spec, "empty PLE I/O mode");
+    return parse::named(key, spec, k_ple_io_names, lower);
+}
+
+std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_view spec) {
+    return parse_auto_off_mib_bytes(key, spec, "empty PLE cache budget");
 }
 
 edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
@@ -195,6 +210,12 @@ Options options_from_env(Options base) {
     }
     if (!base.ple_path.has_value()) {
         if (const std::string v = env::str("SEPPIA_PLE_PATH"); !v.empty()) base.ple_path = v;
+    }
+    if (const std::string v = env::str("SEPPIA_PLE_IO"); !v.empty()) {
+        base.ple_io = parse_ple_io("SEPPIA_PLE_IO", v);
+    }
+    if (const std::string v = env::str("SEPPIA_PLE_CACHE"); !v.empty()) {
+        base.ple_cache_bytes = parse_ple_cache("SEPPIA_PLE_CACHE", v);
     }
     if (const std::string v = env::str("SEPPIA_DEVICE"); !v.empty()) {
         base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);

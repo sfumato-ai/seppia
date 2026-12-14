@@ -9,6 +9,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -44,11 +46,20 @@ enum class PleIoMode : uint8_t {
     ram,
 };
 
+struct PleCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t dedup_hits = 0;
+    uint64_t disk_reads = 0;
+};
+
 PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept;
+std::size_t select_ple_cache_bytes(std::size_t table_bytes,
+                                   std::optional<std::size_t> requested);
 
 class PleHostTable {
   public:
-    PleHostTable() noexcept = default;
+    PleHostTable() noexcept;
     ~PleHostTable() noexcept;
     PleHostTable(const PleHostTable&) = delete;
     PleHostTable& operator=(const PleHostTable&) = delete;
@@ -76,7 +87,11 @@ class PleHostTable {
         return static_cast<std::size_t>(total_rows_) * row_bytes_;
     }
     void adopt_external_single_shard(const std::byte* data) noexcept;
-    bool enable_direct_io() noexcept;
+    bool enable_direct_io(std::size_t cache_bytes = 0) noexcept;
+    bool has_ram_cache() const noexcept;
+    std::size_t ram_cache_bytes() const noexcept;
+    std::size_t ram_cache_slots() const noexcept;
+    PleCacheStats cache_stats() const noexcept;
     void start_prefault();
     const PleParams& params() const noexcept { return params_; }
     weights::Storage storage() const noexcept { return storage_; }
@@ -98,6 +113,10 @@ class PleHostTable {
         std::size_t file_offset = 0;
     };
 
+    struct RamCache;
+    const Shard* find_shard(uint64_t row) const noexcept;
+    void gather_rows_direct(std::span<const int32_t> row_ids, std::byte* dst) const;
+
     PleParams params_{};
     weights::Storage storage_ = weights::Storage::bf16;
     float fp8_scale_ = 1.0f;
@@ -109,6 +128,7 @@ class PleHostTable {
     std::size_t max_direct_align_bytes_ = 0;
     PleIoMode io_mode_ = PleIoMode::mmap;
     bool is_unbuffered_direct_ = false;
+    std::unique_ptr<RamCache> ram_cache_;
     os::AsyncPrefaulter prefaulter_;
 };
 
