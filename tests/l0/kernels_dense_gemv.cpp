@@ -2197,6 +2197,19 @@ bool test_pack_bf16_to_q8_0(GpuContext& ctx, Rng& rng) {
                 vals[96u + static_cast<std::size_t>(j)] = (j % 2 == 0 ? 1.0f : -1.0f) * 80.0f;
             }
         }
+        if (n_blk >= 5) {
+            for (int j = 0; j < 32; ++j) {
+                vals[128u + static_cast<std::size_t>(j)] = (j & 1) ? -1e12f : 1e12f;
+            }
+        }
+        if (n_blk >= 6) {
+            for (int j = 0; j < 32; ++j) {
+                vals[160u + static_cast<std::size_t>(j)] =
+                    (j % 3 == 0) ? std::numeric_limits<float>::quiet_NaN()
+                                 : ((j % 3 == 1) ? std::numeric_limits<float>::infinity()
+                                                 : -std::numeric_limits<float>::infinity());
+            }
+        }
         const std::vector<uint16_t> in_bf16 = to_bf16(vals);
         for (std::size_t i = 0; i < n; ++i) vals[i] = bf16_to_f32(in_bf16[i]);
 
@@ -2215,16 +2228,24 @@ bool test_pack_bf16_to_q8_0(GpuContext& ctx, Rng& rng) {
         const std::vector<uint8_t> raw_q8 = d_q8.download();
         const std::vector<uint16_t> out_bf16 = d_out.download();
 
-        kq::BlockQ8_0 zero_blk{};
-        std::memcpy(&zero_blk, raw_q8.data(), sizeof(zero_blk));
-        bool zero_ok = (zero_blk.d == 0u);
-        for (int j = 0; j < 32; ++j) zero_ok &= (zero_blk.qs[j] == 0);
-        if (n_blk >= 2) {
-            kq::BlockQ8_0 tiny_blk{};
-            std::memcpy(&tiny_blk, raw_q8.data() + sizeof(kq::BlockQ8_0), sizeof(tiny_blk));
-            zero_ok &= (tiny_blk.d == 0u);
-            for (int j = 0; j < 32; ++j) zero_ok &= (tiny_blk.qs[j] == 0);
+        auto read_blk = [&](std::size_t b) {
+            kq::BlockQ8_0 blk{};
+            std::memcpy(&blk, raw_q8.data() + b * sizeof(blk), sizeof(blk));
+            return blk;
+        };
+        auto is_zero_blk = [](const kq::BlockQ8_0& blk) {
+            bool z = (blk.d == 0u);
+            for (int8_t q : blk.qs) z &= (q == 0);
+            return z;
+        };
+        bool edge_ok = is_zero_blk(read_blk(0));
+        if (n_blk >= 2) edge_ok &= is_zero_blk(read_blk(1));
+        if (n_blk >= 5) {
+            const kq::BlockQ8_0 clamp_blk = read_blk(4);
+            edge_ok &= (clamp_blk.d == f32_to_f16(65504.0f));
+            for (int j = 0; j < 32; ++j) edge_ok &= (clamp_blk.qs[j] == ((j & 1) ? -127 : 127));
         }
+        if (n_blk >= 6) edge_ok &= is_zero_blk(read_blk(5));
 
         double err2 = 0.0;
         double ref2 = 0.0;
@@ -2232,23 +2253,25 @@ bool test_pack_bf16_to_q8_0(GpuContext& ctx, Rng& rng) {
         int cpu_mismatch = 0;
         float blk_f32[32];
         for (std::size_t b = 0; b < n_blk; ++b) {
-            kq::BlockQ8_0 blk{};
-            std::memcpy(&blk, raw_q8.data() + b * sizeof(blk), sizeof(blk));
+            const kq::BlockQ8_0 blk = read_blk(b);
             kq::dequant_block(blk, blk_f32);
+            const bool measure_l2 = (b != 4u && b != 5u);
             for (int j = 0; j < 32; ++j) {
                 const std::size_t idx = b * 32u + static_cast<std::size_t>(j);
                 const float got = bf16_to_f32(out_bf16[idx]);
                 if (!std::isfinite(got)) finite_ok = false;
                 if (out_bf16[idx] != f32_to_bf16(blk_f32[j])) ++cpu_mismatch;
-                const double d = static_cast<double>(got) - static_cast<double>(vals[idx]);
-                err2 += d * d;
-                ref2 += static_cast<double>(vals[idx]) * static_cast<double>(vals[idx]);
+                if (measure_l2) {
+                    const double d = static_cast<double>(got) - static_cast<double>(vals[idx]);
+                    err2 += d * d;
+                    ref2 += static_cast<double>(vals[idx]) * static_cast<double>(vals[idx]);
+                }
             }
         }
         const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
-        const bool case_ok = zero_ok && finite_ok && (cpu_mismatch == 0) && (rel_l2 < 0.005);
-        std::printf("%s pack_bf16_to_q8_0 [%d,%d]: rel_l2=%.6f zero_ok=%d cpu_mismatch=%d\n",
-                    case_ok ? "PASS" : "FAIL", rows, cols, rel_l2, zero_ok ? 1 : 0, cpu_mismatch);
+        const bool case_ok = edge_ok && finite_ok && (cpu_mismatch == 0) && (rel_l2 < 0.005);
+        std::printf("%s pack_bf16_to_q8_0 [%d,%d]: rel_l2=%.6f edge_ok=%d cpu_mismatch=%d\n",
+                    case_ok ? "PASS" : "FAIL", rows, cols, rel_l2, edge_ok ? 1 : 0, cpu_mismatch);
         ok &= case_ok;
     }
     return ok;

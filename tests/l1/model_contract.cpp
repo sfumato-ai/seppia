@@ -47,71 +47,66 @@ constexpr int k_inter = 128;
 constexpr int k_shared_inter = 128;
 constexpr int k_vocab = 256;
 
+constexpr uint32_t k_ggml_f16 = 1u;
+constexpr uint32_t k_ggml_q8_0 = 8u;
+constexpr uint32_t k_ggml_q4_k = 12u;
+constexpr uint32_t k_ggml_q6_k = 14u;
+
 enum class ExpertLayoutMode : uint8_t {
     merged_bf16 = 0,
     mixed_quant = 1,
     mixed_float_quant = 2,
 };
 
-std::vector<std::byte> make_det_q4k(int rows, int cols, uint64_t& seed) {
+void fill_det_u8(std::span<uint8_t> dst, uint64_t& seed) {
+    for (uint8_t& b : dst) {
+        seed = math::splitmix64(seed);
+        b = static_cast<uint8_t>(seed & 0xFFu);
+    }
+}
+
+template <class BlockT, int k_qk, class FillFn>
+std::vector<std::byte> make_det_blocks(int rows, int cols, FillFn&& fill) {
     const std::size_t blocks =
-        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 256);
-    std::vector<std::byte> out(blocks * sizeof(kernels::BlockQ4_K));
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / k_qk);
+    std::vector<std::byte> out(blocks * sizeof(BlockT));
     for (std::size_t b = 0; b < blocks; ++b) {
-        kernels::BlockQ4_K blk{};
-        blk.d = f32_to_f16(0.006f + 0.003f * std::abs(test::GgufWriter::det_unit_f32(seed)));
-        blk.dmin = f32_to_f16(0.004f + 0.002f * std::abs(test::GgufWriter::det_unit_f32(seed)));
-        for (uint8_t& s : blk.scales) {
-            seed = math::splitmix64(seed);
-            s = static_cast<uint8_t>((seed & 0x3Fu) | ((seed >> 8) & 0xC0u));
-        }
-        for (uint8_t& q : blk.qs) {
-            seed = math::splitmix64(seed);
-            q = static_cast<uint8_t>(seed & 0xFFu);
-        }
+        BlockT blk{};
+        fill(blk);
         std::memcpy(out.data() + b * sizeof(blk), &blk, sizeof(blk));
     }
     return out;
 }
 
+std::vector<std::byte> make_det_q4k(int rows, int cols, uint64_t& seed) {
+    return make_det_blocks<kernels::BlockQ4_K, 256>(rows, cols, [&](kernels::BlockQ4_K& blk) {
+        blk.d = f32_to_f16(0.006f + 0.003f * std::abs(test::GgufWriter::det_unit_f32(seed)));
+        blk.dmin = f32_to_f16(0.004f + 0.002f * std::abs(test::GgufWriter::det_unit_f32(seed)));
+        fill_det_u8(blk.scales, seed);
+        fill_det_u8(blk.qs, seed);
+    });
+}
+
 std::vector<std::byte> make_det_q6k(int rows, int cols, uint64_t& seed) {
-    const std::size_t blocks =
-        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 256);
-    std::vector<std::byte> out(blocks * sizeof(kernels::BlockQ6_K));
-    for (std::size_t b = 0; b < blocks; ++b) {
-        kernels::BlockQ6_K blk{};
+    return make_det_blocks<kernels::BlockQ6_K, 256>(rows, cols, [&](kernels::BlockQ6_K& blk) {
         blk.d = f32_to_f16(0.002f + 0.001f * std::abs(test::GgufWriter::det_unit_f32(seed)));
-        for (uint8_t& q : blk.ql) {
-            seed = math::splitmix64(seed);
-            q = static_cast<uint8_t>(seed & 0xFFu);
-        }
-        for (uint8_t& q : blk.qh) {
-            seed = math::splitmix64(seed);
-            q = static_cast<uint8_t>(seed & 0xFFu);
-        }
+        fill_det_u8(blk.ql, seed);
+        fill_det_u8(blk.qh, seed);
         for (int8_t& s : blk.scales) {
             seed = math::splitmix64(seed);
             s = static_cast<int8_t>(static_cast<int>(seed % 31u) - 15);
         }
-        std::memcpy(out.data() + b * sizeof(blk), &blk, sizeof(blk));
-    }
-    return out;
+    });
 }
 
 std::vector<std::byte> make_det_q8_0(int rows, int cols, uint64_t& seed) {
-    const std::size_t blocks =
-        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
-    std::vector<std::byte> out(blocks * sizeof(kernels::BlockQ8_0));
-    for (std::size_t b = 0; b < blocks; ++b) {
-        kernels::BlockQ8_0 blk{};
+    return make_det_blocks<kernels::BlockQ8_0, 32>(rows, cols, [&](kernels::BlockQ8_0& blk) {
         blk.d = f32_to_f16(0.0005f + 0.0003f * std::abs(test::GgufWriter::det_unit_f32(seed)));
         for (int8_t& q : blk.qs) {
             seed = math::splitmix64(seed);
             q = static_cast<int8_t>(static_cast<int>(seed % 255u) - 127);
         }
-        std::memcpy(out.data() + b * sizeof(blk), &blk, sizeof(blk));
-    }
-    return out;
+    });
 }
 
 std::vector<std::byte> make_det_f16(int rows, int cols, uint64_t& seed) {
@@ -202,31 +197,26 @@ void write_tiny_qwen4_gguf(const std::filesystem::path& path,
         if (mode == ExpertLayoutMode::merged_bf16) {
             w.add_det_bf16_tensor(gp + "ffn_gate_up_exps.weight", {k_hidden, 2 * k_inter, k_experts},
                                   seed, 0.05f);
-        } else if (mode == ExpertLayoutMode::mixed_quant) {
-            const std::array<uint64_t, 3> exp_ne{k_hidden, k_inter, k_experts};
-            const int total_rows = k_inter * k_experts;
-            const auto gate_q4k = make_det_q4k(total_rows, k_hidden, seed);
-            w.add_tensor(gp + "ffn_gate_exps.weight", exp_ne, 12u, gate_q4k);
-            if (il == 0) {
-                const auto up_q6k = make_det_q6k(total_rows, k_hidden, seed);
-                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 14u, up_q6k);
-            } else {
-                const auto up_q8 = make_det_q8_0(total_rows, k_hidden, seed);
-                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 8u, up_q8);
-            }
         } else {
             const std::array<uint64_t, 3> exp_ne{k_hidden, k_inter, k_experts};
             const int total_rows = k_inter * k_experts;
-            if (il == 0) {
-                const auto gate_f16 = make_det_f16(total_rows, k_hidden, seed);
-                const auto up_q8 = make_det_q8_0(total_rows, k_hidden, seed);
-                w.add_tensor(gp + "ffn_gate_exps.weight", exp_ne, 1u, gate_f16);
-                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 8u, up_q8);
+            if (mode == ExpertLayoutMode::mixed_quant) {
+                w.add_tensor(gp + "ffn_gate_exps.weight", exp_ne, k_ggml_q4_k,
+                             make_det_q4k(total_rows, k_hidden, seed));
+                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne,
+                             il == 0 ? k_ggml_q6_k : k_ggml_q8_0,
+                             il == 0 ? make_det_q6k(total_rows, k_hidden, seed)
+                                     : make_det_q8_0(total_rows, k_hidden, seed));
+            } else if (il == 0) {
+                w.add_det_f32_tensor(gp + "ffn_gate_exps.weight", {k_hidden, k_inter, k_experts},
+                                     seed, 0.05f);
+                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, k_ggml_q8_0,
+                             make_det_q8_0(total_rows, k_hidden, seed));
             } else {
-                w.add_det_bf16_tensor(gp + "ffn_gate_exps.weight", {k_hidden, k_inter, k_experts},
+                w.add_tensor(gp + "ffn_gate_exps.weight", exp_ne, k_ggml_f16,
+                             make_det_f16(total_rows, k_hidden, seed));
+                w.add_det_bf16_tensor(gp + "ffn_up_exps.weight", {k_hidden, k_inter, k_experts},
                                       seed, 0.05f);
-                const auto up_q6k = make_det_q6k(total_rows, k_hidden, seed);
-                w.add_tensor(gp + "ffn_up_exps.weight", exp_ne, 14u, up_q6k);
             }
         }
         w.add_det_bf16_tensor(gp + "ffn_down_exps.weight", {k_inter, k_hidden, k_experts}, seed, 0.05f);

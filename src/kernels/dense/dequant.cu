@@ -122,12 +122,12 @@ __global__ void __launch_bounds__(256) pack_bf16_to_q8_0_kernel(const __nv_bfloa
     const int lane = tid & 31;
     if (blk >= num_blocks) return;
 
-    const float x = __bfloat162float(src[blk * 32 + lane]);
+    const float raw = __bfloat162float(src[blk * 32 + lane]);
+    const float x = isfinite(raw) ? raw : 0.0f;
     const float amax = warp_reduce_max(fabsf(x));
     const __half dh = __float2half_rn(fminf(amax * (1.0f / 127.0f), 65504.0f));
     const float d = __half2float(dh);
     const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
-    const int q = min(127, max(-127, __float2int_rn(x * inv_d)));
 
     uint8_t* blk_dst = dst_raw + blk * 34;
     if (lane == 0) {
@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(256) pack_bf16_to_q8_0_kernel(const __nv_bfloa
         blk_dst[0] = static_cast<uint8_t>(d_bits & 0xFFu);
         blk_dst[1] = static_cast<uint8_t>(d_bits >> 8);
     }
-    blk_dst[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    blk_dst[2 + lane] = static_cast<uint8_t>(f32_to_i8_byte(x, inv_d));
 }
 
 template <bool IsFp8>
