@@ -14,6 +14,19 @@ constexpr int k_pack_nw = 4;
 constexpr int k_pack_nt = k_pack_nw * 32;
 constexpr int k_seal_batch_layers = 16;
 constexpr int k_part_stride = k_gqa_d + 4;
+static_assert(k_part_stride >= k_gqa_d + 2 && (k_gqa_d % 4) == 0);
+
+__device__ __forceinline__ float2* gqa_partial_ml_ptr(float* partials, int m, int q_heads,
+                                                      int splits) {
+    return reinterpret_cast<float2*>(partials +
+                                     static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d);
+}
+
+__device__ __forceinline__ const float2* gqa_partial_ml_ptr(const float* partials, int m,
+                                                            int q_heads, int splits) {
+    return reinterpret_cast<const float2*>(
+        partials + static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d);
+}
 
 constexpr int k_tc_nw = 4;
 constexpr int k_tc_nt = k_tc_nw * 32;
@@ -613,9 +626,8 @@ __device__ __forceinline__ void gqa_emit_out_or_partial(
         *reinterpret_cast<float4*>(p_row + 128 + 4 * lane) =
             make_float4(o1[0], o1[1], o1[2], o1[3]);
         if (lane == 0) {
-            auto* const ml_buf = reinterpret_cast<float2*>(
-                partials + static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d);
-            ml_buf[slot] = make_float2((l_val > 0.0f) ? m_val : k_neg_init, l_val);
+            gqa_partial_ml_ptr(partials, m, q_heads, splits)[slot] =
+                make_float2((l_val > 0.0f) ? m_val : k_neg_init, l_val);
         }
     }
 }
@@ -1364,9 +1376,8 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
         }
         if (warp == 0 && lane == 0) {
             const float lv = sm.s_l[r];
-            auto* const ml_buf = reinterpret_cast<float2*>(
-                partials + static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d);
-            ml_buf[slot] = make_float2((lv > 0.0f) ? sm.s_m[r] : k_neg_init, lv);
+            gqa_partial_ml_ptr(partials, m, q_heads, splits)[slot] =
+                make_float2((lv > 0.0f) ? sm.s_m[r] : k_neg_init, lv);
         }
     }
 }
@@ -1492,9 +1503,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                 const int hq = g * gqa + q_local;
                 const std::size_t slot =
                     static_cast<std::size_t>(warp * q_heads + hq) * splits + sp;
-                auto* const ml_buf = reinterpret_cast<float2*>(
-                    partials + static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d);
-                ml_buf[slot] = make_float2(k_neg_init, 0.0f);
+                gqa_partial_ml_ptr(partials, m, q_heads, splits)[slot] =
+                    make_float2(k_neg_init, 0.0f);
             }
         }
         return;
@@ -1676,9 +1686,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     if (splits > 1 && sp >= eff_splits) {
         if (active_q && lane == 0) {
             const std::size_t slot = static_cast<std::size_t>(mi * q_heads + hq) * splits + sp;
-            auto* const ml_buf = reinterpret_cast<float2*>(
-                partials + static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d);
-            ml_buf[slot] = make_float2(k_neg_init, 0.0f);
+            gqa_partial_ml_ptr(partials, m, q_heads, splits)[slot] = make_float2(k_neg_init, 0.0f);
         }
         return;
     }
@@ -1779,9 +1787,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
         *reinterpret_cast<float4*>(p_row + 128 + 4 * lane) =
             make_float4(acc1[0], acc1[1], acc1[2], acc1[3]);
         if (lane == 0) {
-            auto* const ml_buf = reinterpret_cast<float2*>(
-                partials + static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d);
-            ml_buf[slot] = make_float2(m_max, l_sum);
+            gqa_partial_ml_ptr(partials, m, q_heads, splits)[slot] = make_float2(m_max, l_sum);
         }
     }
 }
@@ -1811,10 +1817,8 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
                   : splits;
 
     const float* const base = partials + static_cast<std::size_t>(item) * splits * k_gqa_d;
-    const auto* const ml_row =
-        reinterpret_cast<const float2*>(partials +
-                                        static_cast<std::size_t>(m) * q_heads * splits * k_gqa_d) +
-        static_cast<std::size_t>(item) * splits;
+    const float2* const ml_row =
+        gqa_partial_ml_ptr(partials, m, q_heads, splits) + static_cast<std::size_t>(item) * splits;
 
     __shared__ float s_m[k_gqa_max_splits];
     __shared__ float s_l[k_gqa_max_splits];
@@ -1859,6 +1863,19 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
     const float l_tot = (s_wl[0] + s_wl[1]) + (s_wl[2] + s_wl[3]);
     const float inv_l = l_tot > 0.0f ? __fdividef(1.0f, l_tot) : 0.0f;
 
+    auto gate_and_store_vec4 = [&](float (&o)[4], int d_base) {
+        if (gate != nullptr) {
+            const uint16_t* const gate_ptr =
+                gate + static_cast<std::size_t>(mi) * gate_row_stride +
+                static_cast<std::size_t>(hq) * gate_head_stride + d_base;
+            float g4[4];
+            load_bf16x4(gate_ptr, g4);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) o[e] *= sigmoid_fast(g4[e]);
+        }
+        store_bf16x4(out + static_cast<std::size_t>(item) * k_gqa_d + d_base, o);
+    };
+
     if constexpr (!IsSeal) {
         __shared__ float s_part[4][16];
         const int sp_lane = tid >> 2;
@@ -1868,8 +1885,8 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
         for (int sp = sp_lane; sp < eff_splits; sp += 32) {
             const float w = s_w[sp];
             if (w <= 0.0f) continue;
-            const float4 a =
-                __ldg(reinterpret_cast<const float4*>(base + static_cast<std::size_t>(sp) * k_gqa_d + d_off));
+            const float4 a = __ldg(reinterpret_cast<const float4*>(
+                base + static_cast<std::size_t>(sp) * k_gqa_d + d_off));
             acc[0] = fmaf(w, a.x, acc[0]);
             acc[1] = fmaf(w, a.y, acc[1]);
             acc[2] = fmaf(w, a.z, acc[2]);
@@ -1887,28 +1904,14 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
         }
         __syncthreads();
         if (tid < 4) {
-            float o[4] = {s_part[0][tid * 4 + 0] + s_part[1][tid * 4 + 0] + s_part[2][tid * 4 + 0] +
-                              s_part[3][tid * 4 + 0],
-                          s_part[0][tid * 4 + 1] + s_part[1][tid * 4 + 1] + s_part[2][tid * 4 + 1] +
-                              s_part[3][tid * 4 + 1],
-                          s_part[0][tid * 4 + 2] + s_part[1][tid * 4 + 2] + s_part[2][tid * 4 + 2] +
-                              s_part[3][tid * 4 + 2],
-                          s_part[0][tid * 4 + 3] + s_part[1][tid * 4 + 3] + s_part[2][tid * 4 + 3] +
-                              s_part[3][tid * 4 + 3]};
+            float o[4];
 #pragma unroll
-            for (int e = 0; e < 4; ++e) o[e] *= inv_l;
-            const int d_base = sub_blk * 16 + tid * 4;
-            if (gate != nullptr) {
-                const uint16_t* const gate_ptr =
-                    gate + static_cast<std::size_t>(mi) * gate_row_stride +
-                    static_cast<std::size_t>(hq) * gate_head_stride + d_base;
-                float g4[4];
-                load_bf16x4(gate_ptr, g4);
-#pragma unroll
-                for (int e = 0; e < 4; ++e) o[e] *= sigmoid_fast(g4[e]);
+            for (int e = 0; e < 4; ++e) {
+                o[e] = (s_part[0][tid * 4 + e] + s_part[1][tid * 4 + e] +
+                        s_part[2][tid * 4 + e] + s_part[3][tid * 4 + e]) *
+                       inv_l;
             }
-            uint16_t* const out_ptr = out + static_cast<std::size_t>(item) * k_gqa_d + d_base;
-            store_bf16x4(out_ptr, o);
+            gate_and_store_vec4(o, sub_blk * 16 + tid * 4);
         }
     } else {
         __shared__ float s_o[8 * 128];
@@ -1940,17 +1943,7 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
 #pragma unroll
             for (int e = 0; e < 4; ++e) o0[e] *= inv_l;
             unrotate_seal(o0, lane);
-            if (gate != nullptr) {
-                const uint16_t* const gate_ptr =
-                    gate + static_cast<std::size_t>(mi) * gate_row_stride +
-                    static_cast<std::size_t>(hq) * gate_head_stride + half_off;
-                float g0[4];
-                load_bf16x4(gate_ptr + 4 * lane, g0);
-#pragma unroll
-                for (int e = 0; e < 4; ++e) o0[e] *= sigmoid_fast(g0[e]);
-            }
-            uint16_t* const out_ptr = out + static_cast<std::size_t>(item) * k_gqa_d + half_off;
-            store_bf16x4(out_ptr + 4 * lane, o0);
+            gate_and_store_vec4(o0, half_off + 4 * lane);
         }
     }
 }

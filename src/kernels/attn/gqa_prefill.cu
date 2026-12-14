@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -565,6 +564,51 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
     }
 }
 
+__device__ __forceinline__ void gqa_sparse_softmax_tile(
+    float (&s)[4], bool v0, bool v1, float scale_log2e, float& m0, float& m1, float& l0, float& l1,
+    float (&o)[k_gqa_d / 16][4], uint32_t& pb0, uint32_t& pb1) {
+    s[0] = v0 ? (s[0] * scale_log2e) : -INFINITY;
+    s[1] = v0 ? (s[1] * scale_log2e) : -INFINITY;
+    s[2] = v1 ? (s[2] * scale_log2e) : -INFINITY;
+    s[3] = v1 ? (s[3] * scale_log2e) : -INFINITY;
+
+    float rm0 = fmaxf(m0, fmaxf(s[0], s[2]));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 4));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 8));
+    rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 16));
+    float rm1 = fmaxf(m1, fmaxf(s[1], s[3]));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 4));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 8));
+    rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 16));
+
+    const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
+    const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
+    const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
+    const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
+    m0 = rm0;
+    m1 = rm1;
+    l0 *= a0;
+    l1 *= a1;
+    if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
+#pragma unroll
+        for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
+            o[dt][0] *= a0;
+            o[dt][2] *= a0;
+            o[dt][1] *= a1;
+            o[dt][3] *= a1;
+        }
+    }
+
+    const float p0_v = ex2_approx_ftz(s[0] - mref0);
+    const float p1_v = ex2_approx_ftz(s[1] - mref1);
+    const float p2_v = ex2_approx_ftz(s[2] - mref0);
+    const float p3_v = ex2_approx_ftz(s[3] - mref1);
+    l0 += p0_v + p2_v;
+    l1 += p1_v + p3_v;
+    pb0 = movmatrix_x1(pack_bf16x2(p0_v, p1_v));
+    pb1 = movmatrix_x1(pack_bf16x2(p2_v, p3_v));
+}
+
 template <class Tag, bool IsV>
 __device__ __forceinline__ void stage_sparse_kv_cta(
     uint16_t* dst, const int* __restrict__ s_tok, const void* __restrict__ cache,
@@ -663,8 +707,8 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
     const int qi_base = qi_offset + static_cast<int>(blockIdx.x) * 4;
     const int n_q = min(4, total_tokens - qi_base);
-    const int g = kv_head_offset + static_cast<int>(blockIdx.y);
-    const int cache_g = (cache_kv_heads == kv_heads) ? g : 0;
+    const int cache_g = static_cast<int>(blockIdx.y);
+    const int g = kv_head_offset + cache_g;
     const int qg = static_cast<int>(blockIdx.z);
     const int gqa = q_heads / kv_heads;
 
@@ -905,46 +949,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
         if (active) {
             const bool v0 = ((s_qmask[gid] >> warp) & 1u) != 0u;
             const bool v1 = ((s_qmask[gid + 8] >> warp) & 1u) != 0u;
-            s[0] = v0 ? (s[0] * scale_log2e) : -INFINITY;
-            s[1] = v0 ? (s[1] * scale_log2e) : -INFINITY;
-            s[2] = v1 ? (s[2] * scale_log2e) : -INFINITY;
-            s[3] = v1 ? (s[3] * scale_log2e) : -INFINITY;
-
-            float rm0 = fmaxf(m0, fmaxf(s[0], s[2]));
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 4));
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 8));
-            rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 16));
-            float rm1 = fmaxf(m1, fmaxf(s[1], s[3]));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 4));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 8));
-            rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 16));
-
-            const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
-            const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-            const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-            const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
-            m0 = rm0;
-            m1 = rm1;
-            l0 *= a0;
-            l1 *= a1;
-            if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
-#pragma unroll
-                for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
-                    o[dt][0] *= a0;
-                    o[dt][2] *= a0;
-                    o[dt][1] *= a1;
-                    o[dt][3] *= a1;
-                }
-            }
-
-            const float p0_v = ex2_approx_ftz(s[0] - mref0);
-            const float p1_v = ex2_approx_ftz(s[1] - mref1);
-            const float p2_v = ex2_approx_ftz(s[2] - mref0);
-            const float p3_v = ex2_approx_ftz(s[3] - mref1);
-            l0 += p0_v + p2_v;
-            l1 += p1_v + p3_v;
-            pb0 = movmatrix_x1(pack_bf16x2(p0_v, p1_v));
-            pb1 = movmatrix_x1(pack_bf16x2(p2_v, p3_v));
+            gqa_sparse_softmax_tile(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
         }
 
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
@@ -1188,48 +1193,10 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             }
         }
 
-        const bool v0 = s_tok_w[gid] != -1;
-        const bool v1 = s_tok_w[gid + 8] != -1;
-        s[0] = v0 ? (s[0] * scale_log2e) : -INFINITY;
-        s[1] = v0 ? (s[1] * scale_log2e) : -INFINITY;
-        s[2] = v1 ? (s[2] * scale_log2e) : -INFINITY;
-        s[3] = v1 ? (s[3] * scale_log2e) : -INFINITY;
-
-        float rm0 = fmaxf(m0, fmaxf(s[0], s[2]));
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 4));
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 8));
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 16));
-        float rm1 = fmaxf(m1, fmaxf(s[1], s[3]));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 4));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 8));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 16));
-
-        const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
-        const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-        const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-        const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
-        m0 = rm0;
-        m1 = rm1;
-        l0 *= a0;
-        l1 *= a1;
-        if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
-#pragma unroll
-            for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
-                o[dt][0] *= a0;
-                o[dt][2] *= a0;
-                o[dt][1] *= a1;
-                o[dt][3] *= a1;
-            }
-        }
-
-        const float p0 = ex2_approx_ftz(s[0] - mref0);
-        const float p1 = ex2_approx_ftz(s[1] - mref1);
-        const float p2 = ex2_approx_ftz(s[2] - mref0);
-        const float p3 = ex2_approx_ftz(s[3] - mref1);
-        l0 += p0 + p2;
-        l1 += p1 + p3;
-        const uint32_t pb0 = movmatrix_x1(pack_bf16x2(p0, p1));
-        const uint32_t pb1 = movmatrix_x1(pack_bf16x2(p2, p3));
+        uint32_t pb0 = 0u;
+        uint32_t pb1 = 0u;
+        gqa_sparse_softmax_tile(s, s_tok_w[gid] != -1, s_tok_w[gid + 8] != -1, scale_log2e, m0, m1,
+                                l0, l1, o, pb0, pb1);
 
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
             cp_async_wait<0>();
@@ -1328,6 +1295,11 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     }
 }
 
+constexpr bool can_group_sparse(const GqaPrefill& args) noexcept {
+    return args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
+           (16 % args.compress_ratio) == 0 && args.top_blocks <= k_qsa_max_top_blocks;
+}
+
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                      float scale_log2e, cudaStream_t stream) {
@@ -1356,10 +1328,7 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
 
     if (sparse_tokens > 0) {
         const int q_groups = (gqa + 7) / 8;
-        const bool can_group = (args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
-                                (16 % args.compress_ratio) == 0 &&
-                                args.top_blocks <= k_qsa_max_top_blocks);
-        if (can_group) {
+        if (can_group_sparse(args)) {
             constexpr std::size_t k_smem =
                 static_cast<std::size_t>(GqaSparseGroupedSmem<Tag::k_is_seal>::k_bytes);
             set_dynamic_smem_once(gqa_prefill_sparse_grouped_tc_kernel<Tag, RotateQOut>, k_smem,
@@ -1502,7 +1471,7 @@ struct UnpackScratchView {
 };
 
 UnpackScratchView seal_unpack_scratch_ex(std::size_t min_bytes, std::size_t want_bytes,
-                                         std::size_t headroom_bytes, cudaStream_t stream) {
+                                         cudaStream_t stream) {
     static std::mutex mu;
     static std::array<cuda::DeviceBuffer, k_max_cuda_devices> bufs;
 
@@ -1522,13 +1491,18 @@ UnpackScratchView seal_unpack_scratch_ex(std::size_t min_bytes, std::size_t want
         return {};
     }
     const std::size_t avail_total = free_b + cur_cap;
-    if (avail_total <= min_bytes + headroom_bytes) {
+    const std::size_t max_base_b =
+        avail_total > k_unpack_min_headroom_bytes ? (avail_total - k_unpack_min_headroom_bytes) : 0;
+    if (max_base_b < min_bytes) {
         if (bufs[d] && cur_cap >= min_bytes) return {bufs[d].data(), cur_cap};
         return {};
     }
-    const std::size_t max_b = avail_total - headroom_bytes;
+    const std::size_t max_large_b =
+        avail_total > k_unpack_large_headroom_bytes
+            ? std::min(avail_total - k_unpack_large_headroom_bytes, avail_total / 4u)
+            : 0;
     const std::size_t budget_b =
-        std::min(max_b, std::max(k_unpack_sparse_cap_bytes, avail_total / 4u));
+        std::min(max_base_b, std::max(k_unpack_sparse_cap_bytes, max_large_b));
     const std::size_t grow_b =
         (cur_cap > 0 && want_bytes > cur_cap) ? std::max(want_bytes, cur_cap * 2u) : want_bytes;
     const std::size_t target_b =
@@ -1555,7 +1529,7 @@ UnpackScratchView seal_unpack_scratch_ex(std::size_t min_bytes, std::size_t want
 
 void* seal_unpack_scratch(std::size_t need_bytes, cudaStream_t stream) {
     const std::size_t want_bytes = std::max(need_bytes, k_unpack_default_cap_bytes);
-    return seal_unpack_scratch_ex(need_bytes, want_bytes, k_unpack_min_headroom_bytes, stream).ptr;
+    return seal_unpack_scratch_ex(need_bytes, want_bytes, stream).ptr;
 }
 
 template <class Tag>
@@ -1710,48 +1684,63 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
     }
 }
 
+struct SealSparseLayout {
+    static constexpr std::size_t k_count_bytes = 256u;
+    int n_qsa_blocks = 0;
+    std::size_t b2s_bytes = 0;
+    std::size_t full_remap_bytes = 0;
+    std::size_t full_s2b_bytes = 0;
+    std::size_t kv_per_slot_1h_bytes = 0;
+    std::size_t need_1h_bytes = 0;
+    std::size_t need_all_h_bytes = 0;
+
+    static constexpr std::size_t align256(std::size_t v) noexcept {
+        return (v + 255u) & ~std::size_t{255};
+    }
+
+    static SealSparseLayout plan(const GqaPrefill& args, int kv_len) noexcept {
+        SealSparseLayout l{};
+        l.n_qsa_blocks = (kv_len + args.compress_ratio - 1) / args.compress_ratio;
+        l.b2s_bytes = align256(static_cast<std::size_t>(l.n_qsa_blocks) * sizeof(int32_t));
+        l.full_remap_bytes =
+            align256(static_cast<std::size_t>(args.tokens) * args.top_blocks * sizeof(int32_t));
+        l.full_s2b_bytes = l.b2s_bytes;
+        l.kv_per_slot_1h_bytes = std::size_t{2} * static_cast<std::size_t>(args.compress_ratio) *
+                                 k_gqa_d * sizeof(uint16_t);
+        const std::size_t full_meta_bytes =
+            k_count_bytes + l.b2s_bytes + l.full_remap_bytes + l.full_s2b_bytes + 256u;
+        l.need_1h_bytes =
+            full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) * l.kv_per_slot_1h_bytes;
+        l.need_all_h_bytes = full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) *
+                                                   static_cast<std::size_t>(args.shape.kv_heads) *
+                                                   l.kv_per_slot_1h_bytes;
+        return l;
+    }
+};
+
 template <class Tag>
 bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                     float scale_log2e, void* scratch, std::size_t scratch_bytes,
                                     cudaStream_t stream) {
-    const int n_qsa_blocks = (kv_len + args.compress_ratio - 1) / args.compress_ratio;
-    auto align256 = [](std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255}; };
-    const std::size_t count_b = 256u;
-    const std::size_t b2s_b = align256(static_cast<std::size_t>(n_qsa_blocks) * sizeof(int32_t));
-    const std::size_t kv_per_slot_1h =
-        std::size_t{2} * static_cast<std::size_t>(args.compress_ratio) * k_gqa_d * sizeof(uint16_t);
-    const bool can_group = (args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
-                            (16 % args.compress_ratio) == 0 &&
-                            args.top_blocks <= k_qsa_max_top_blocks);
-
-    const std::size_t full_remap_b =
-        align256(static_cast<std::size_t>(args.tokens) * args.top_blocks * sizeof(int32_t));
-    const std::size_t full_s2b_b =
-        align256(static_cast<std::size_t>(n_qsa_blocks) * sizeof(int32_t));
-    const std::size_t full_meta_b = count_b + b2s_b + full_remap_b + full_s2b_b + 256u;
-    const std::size_t need_1h =
-        full_meta_b + static_cast<std::size_t>(n_qsa_blocks) * kv_per_slot_1h;
-    const std::size_t need_all_h =
-        full_meta_b + static_cast<std::size_t>(n_qsa_blocks) *
-                          static_cast<std::size_t>(args.shape.kv_heads) * kv_per_slot_1h;
-
+    const SealSparseLayout l = SealSparseLayout::plan(args, kv_len);
+    const int n_qsa_blocks = l.n_qsa_blocks;
     const int boundary = kv::seal_boundary(kv_len);
     const int gqa = args.shape.gqa();
     const int q_groups = (gqa + 7) / 8;
 
-    if (can_group && scratch_bytes >= need_1h) {
-        const bool all_heads = (scratch_bytes >= need_all_h);
+    if (can_group_sparse(args) && scratch_bytes >= l.need_1h_bytes) {
+        const bool all_heads = (scratch_bytes >= l.need_all_h_bytes);
         const int out_kv_heads = all_heads ? args.shape.kv_heads : 1;
         auto* const base = static_cast<char*>(scratch);
         std::size_t off = 0;
         auto* const d_count = reinterpret_cast<uint32_t*>(base + off);
-        off += count_b;
+        off += SealSparseLayout::k_count_bytes;
         auto* const d_b2s = reinterpret_cast<int32_t*>(base + off);
-        off += b2s_b;
+        off += l.b2s_bytes;
         auto* const d_remap = reinterpret_cast<int32_t*>(base + off);
-        off += full_remap_b;
+        off += l.full_remap_bytes;
         auto* const d_s2b = reinterpret_cast<int32_t*>(base + off);
-        off += full_s2b_b;
+        off += l.full_s2b_bytes;
         const std::size_t half_elems = static_cast<std::size_t>(n_qsa_blocks) *
                                        static_cast<std::size_t>(args.compress_ratio) *
                                        static_cast<std::size_t>(out_kv_heads) * k_gqa_d;
@@ -1813,24 +1802,25 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
 
     constexpr int k_q_batch = 512;
     const std::size_t remap_b =
-        align256(static_cast<std::size_t>(k_q_batch) * args.top_blocks * sizeof(int32_t));
-    const std::size_t overhead = count_b + b2s_b + remap_b + 256u;
-    if (scratch_bytes <= overhead + kv_per_slot_1h * 512u) return false;
+        SealSparseLayout::align256(static_cast<std::size_t>(k_q_batch) * args.top_blocks *
+                                   sizeof(int32_t));
+    const std::size_t overhead = SealSparseLayout::k_count_bytes + l.b2s_bytes + remap_b + 256u;
+    if (scratch_bytes <= overhead + l.kv_per_slot_1h_bytes * 512u) return false;
 
     const std::size_t avail = scratch_bytes - overhead;
-    const int max_slots = static_cast<int>(avail / (kv_per_slot_1h + sizeof(int32_t)));
+    const int max_slots = static_cast<int>(avail / (l.kv_per_slot_1h_bytes + sizeof(int32_t)));
     if (max_slots < args.top_blocks) return false;
 
     auto* const base = static_cast<char*>(scratch);
     std::size_t off = 0;
     auto* const d_count = reinterpret_cast<uint32_t*>(base + off);
-    off += count_b;
+    off += SealSparseLayout::k_count_bytes;
     auto* const d_b2s = reinterpret_cast<int32_t*>(base + off);
-    off += b2s_b;
+    off += l.b2s_bytes;
     auto* const d_remap = reinterpret_cast<int32_t*>(base + off);
     off += remap_b;
     auto* const d_s2b = reinterpret_cast<int32_t*>(base + off);
-    off += align256(static_cast<std::size_t>(max_slots) * sizeof(int32_t));
+    off += SealSparseLayout::align256(static_cast<std::size_t>(max_slots) * sizeof(int32_t));
     const std::size_t half_elems = static_cast<std::size_t>(max_slots) *
                                    static_cast<std::size_t>(args.compress_ratio) * k_gqa_d;
     auto* const d_k_bf16 = reinterpret_cast<uint16_t*>(base + off);
@@ -1953,40 +1943,20 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
         }
         if (args.selected_blocks != nullptr && args.top_blocks > 0 &&
             args.pos0 >= args.budget_tokens && args.tokens >= 8) {
-            const int n_qsa_blocks = (kv_len + args.compress_ratio - 1) / args.compress_ratio;
-            const std::size_t kv_per_slot_1h =
-                std::size_t{2} * static_cast<std::size_t>(args.compress_ratio) * k_gqa_d *
-                sizeof(uint16_t);
-            const std::size_t full_meta =
-                (static_cast<std::size_t>(args.tokens) * args.top_blocks +
-                 static_cast<std::size_t>(n_qsa_blocks) * 2u) *
-                    sizeof(int32_t) +
-                std::size_t{4096};
-            const std::size_t want_all_h =
-                full_meta + static_cast<std::size_t>(n_qsa_blocks) *
-                                static_cast<std::size_t>(args.shape.kv_heads) * kv_per_slot_1h;
-            const std::size_t want_bytes = std::min(want_all_h, k_unpack_sparse_max_bytes);
-
-            void* sp_scratch = nullptr;
-            std::size_t sp_bytes = 0;
-            if (args.scratch != nullptr && args.scratch_bytes >= k_unpack_default_cap_bytes) {
-                sp_scratch = args.scratch;
-                sp_bytes = args.scratch_bytes;
-            } else {
-                const UnpackScratchView v = seal_unpack_scratch_ex(
-                    k_unpack_default_cap_bytes, std::max(want_bytes, k_unpack_sparse_cap_bytes),
-                    want_bytes > k_unpack_sparse_cap_bytes ? k_unpack_large_headroom_bytes
-                                                           : k_unpack_min_headroom_bytes,
-                    s);
-                sp_scratch = v.ptr;
-                sp_bytes = v.bytes;
+            const SealSparseLayout layout = SealSparseLayout::plan(args, kv_len);
+            const std::size_t want_bytes =
+                std::min(layout.need_all_h_bytes, k_unpack_sparse_max_bytes);
+            UnpackScratchView sp{args.scratch, args.scratch_bytes};
+            if (sp.ptr == nullptr || sp.bytes < k_unpack_default_cap_bytes) {
+                sp = seal_unpack_scratch_ex(k_unpack_default_cap_bytes,
+                                            std::max(want_bytes, k_unpack_sparse_cap_bytes), s);
             }
-            if (sp_scratch != nullptr) {
+            if (sp.ptr != nullptr) {
                 bool ran = false;
                 dispatch_gqa_format(args.format, [&](auto tag) {
                     if constexpr (decltype(tag)::k_is_seal) {
                         ran = run_seal_sparse_unpack_prefill<decltype(tag)>(
-                            args, kv_len, gate_hs, gate_rs, scale_log2e, sp_scratch, sp_bytes, s);
+                            args, kv_len, gate_hs, gate_rs, scale_log2e, sp.ptr, sp.bytes, s);
                     }
                 });
                 if (ran) return;

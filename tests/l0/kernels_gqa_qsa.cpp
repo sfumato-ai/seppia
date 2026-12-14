@@ -698,120 +698,23 @@ void test_qsa_tc_and_sparse_prefill(const GpuContext& gpu, kv::Format fmt, int t
     check_gqa_accuracy(fmt, rel, cos);
 }
 
-void test_gqa_seal_long_sparse_unpack(const GpuContext& gpu, kv::Format fmt, int total_ctx,
-                                      uint64_t seed) {
-    Rng rng(seed);
-    constexpr int k_tokens = 32;
-    constexpr int k_budget = 256;
-    constexpr int k_top_blocks = k_budget / k_qsa_r;
-    const int pos0 = total_ctx - k_tokens;
-    const int n_vis_blocks = pos0 / k_qsa_r;
-    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
-
-    const auto k_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
-    const auto v_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
-    const auto q_pre = randn_bf16(rng, static_cast<std::size_t>(k_tokens) * k_hq * k_d, 0.5);
-    const auto gate_pre = randn_bf16(rng, static_cast<std::size_t>(k_tokens) * k_hq * k_d, 1.0);
-
-    std::vector<int32_t> sel_blocks(static_cast<std::size_t>(k_tokens) * k_top_blocks);
-    for (int ti = 0; ti < k_tokens; ++ti) {
-        for (int b = 0; b < k_top_blocks; ++b) {
-            const int blk =
-                (b < 8) ? b : static_cast<int>((b * 61 + (ti / 4) * 17 + (ti & 3) * 5) % n_vis_blocks);
-            sel_blocks[static_cast<std::size_t>(ti) * k_top_blocks + b] = blk;
-        }
-    }
-
-    DeviceArray<uint16_t> d_k_in(to_bf16(k_all));
-    DeviceArray<uint16_t> d_v_in(to_bf16(v_all));
-    DeviceArray<uint16_t> d_q(to_bf16(q_pre));
-    DeviceArray<uint16_t> d_gate(to_bf16(gate_pre));
-    DeviceArray<int32_t> d_sel(sel_blocks);
-    DeviceArray<uint16_t> d_out_pre(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
-    DeviceArray<uint16_t> d_out_dec(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
-
-    PackedKv kv_buf(fmt, total_ctx, k_hkv, k_d);
-    kv_buf.pack_all(gpu, fmt, d_k_in.get(), d_v_in.get(), total_ctx, shape);
-
-    attn::GqaPrefill pre{};
-    pre.q = d_q.get();
-    pre.gate = d_gate.get();
-    pre.format = fmt;
-    kv_buf.bind(pre);
-    pre.tokens = k_tokens;
-    pre.pos0 = pos0;
-    pre.kv_len = total_ctx;
-    pre.selected_blocks = d_sel.get();
-    pre.top_blocks = k_top_blocks;
-    pre.compress_ratio = k_qsa_r;
-    pre.budget_tokens = k_budget;
-    pre.out = d_out_pre.get();
-    pre.shape = shape;
-    attn::gqa_prefill(pre, gpu.stream.get());
-
-    const std::size_t dec_ws = attn::gqa_decode_scratch_bytes(8, shape);
-    DeviceArray<uint8_t> d_ws(dec_ws);
-    for (int off = 0; off < k_tokens; off += 8) {
-        attn::GqaDecode dec{};
-        dec.q = d_q.get() + static_cast<std::size_t>(off) * k_hq * k_d;
-        dec.gate = d_gate.get() + static_cast<std::size_t>(off) * k_hq * k_d;
-        dec.m = 8;
-        dec.format = fmt;
-        kv_buf.bind(dec);
-        dec.pos0 = pos0 + off;
-        dec.max_ctx_tokens = total_ctx;
-        dec.selected_blocks = d_sel.get() + static_cast<std::size_t>(off) * k_top_blocks;
-        dec.top_blocks = k_top_blocks;
-        dec.compress_ratio = k_qsa_r;
-        dec.scratch = d_ws.get();
-        dec.scratch_bytes = dec_ws;
-        dec.out = d_out_dec.get() + static_cast<std::size_t>(off) * k_hq * k_d;
-        dec.shape = shape;
-        attn::gqa_decode(dec, gpu.stream.get());
-    }
-    gpu.sync();
-
-    const auto got_pre = bf16_download(d_out_pre);
-    const auto got_dec = bf16_download(d_out_dec);
-    const std::vector<double> ref_dec(got_dec.begin(), got_dec.end());
-    const double rel = rel_l2(got_pre, ref_dec);
-    const double cos = cosine(got_pre, ref_dec);
-    std::printf("  gqa_seal_long_unpack_%s ctx=%d T=%d: pre_vs_dec rel=%.5f cos=%.6f\n",
-                std::string(kv::name_of(fmt)).c_str(), total_ctx, k_tokens, rel, cos);
-    SEPPIA_TEST_CHECK(rel < 1e-2);
-    SEPPIA_TEST_CHECK(cos > 0.9999);
-}
-
-void test_gqa_sparse_prod_budget(const GpuContext& gpu, kv::Format fmt, int total_ctx, int pos0,
-                                 bool disjoint_4q, uint64_t seed) {
-    Rng rng(seed);
-    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
-    constexpr int k_budget = 2048;
-    constexpr int k_top_blocks = k_budget / k_qsa_r;
+void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int total_ctx, int pos0,
+                                    int budget, const std::vector<int32_t>& sel_blocks,
+                                    const char* label, Rng& rng) {
     const int tokens = total_ctx - pos0;
+    const int top_blocks = budget / k_qsa_r;
+    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
 
     const auto k_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
     const auto v_all = randn_bf16(rng, static_cast<std::size_t>(total_ctx) * k_hkv * k_d, 0.5);
     const auto q_all = randn_bf16(rng, static_cast<std::size_t>(tokens) * k_hq * k_d, 0.5);
-    const auto g_all = randn_bf16(rng, static_cast<std::size_t>(tokens) * k_hq * k_d, 0.7);
-
-    std::vector<int32_t> h_sel(static_cast<std::size_t>(tokens) * k_top_blocks, -1);
-    for (int t = 0; t < tokens; ++t) {
-        const int kv_end = pos0 + t + 1;
-        const int n_pool = kv_end / k_qsa_r;
-        const int stride = disjoint_4q ? 4 : 1;
-        const int phase = disjoint_4q ? (t & 3) : 0;
-        for (int bi = 0; bi < k_top_blocks; ++bi) {
-            const int blk = bi * stride + phase;
-            if (blk < n_pool) h_sel[static_cast<std::size_t>(t) * k_top_blocks + bi] = blk;
-        }
-    }
+    const auto g_all = randn_bf16(rng, static_cast<std::size_t>(tokens) * k_hq * k_d, 0.8);
 
     DeviceArray<uint16_t> d_k_in(to_bf16(k_all));
     DeviceArray<uint16_t> d_v_in(to_bf16(v_all));
     DeviceArray<uint16_t> d_q(to_bf16(q_all));
     DeviceArray<uint16_t> d_gate(to_bf16(g_all));
-    DeviceArray<int32_t> d_sel(h_sel);
+    DeviceArray<int32_t> d_sel(sel_blocks);
     DeviceArray<uint16_t> d_out_pre(static_cast<std::size_t>(tokens) * k_hq * k_d);
     DeviceArray<uint16_t> d_out_dec(static_cast<std::size_t>(tokens) * k_hq * k_d);
 
@@ -827,9 +730,9 @@ void test_gqa_sparse_prod_budget(const GpuContext& gpu, kv::Format fmt, int tota
     pre.pos0 = pos0;
     pre.kv_len = total_ctx;
     pre.selected_blocks = d_sel.get();
-    pre.top_blocks = k_top_blocks;
+    pre.top_blocks = top_blocks;
     pre.compress_ratio = k_qsa_r;
-    pre.budget_tokens = k_budget;
+    pre.budget_tokens = budget;
     pre.out = d_out_pre.get();
     pre.shape = shape;
     attn::gqa_prefill(pre, gpu.stream.get());
@@ -846,9 +749,9 @@ void test_gqa_sparse_prod_budget(const GpuContext& gpu, kv::Format fmt, int tota
         kv_buf.bind(dec);
         dec.pos0 = pos0 + off;
         dec.max_ctx_tokens = total_ctx;
-        if (pos0 + off >= k_budget) {
-            dec.selected_blocks = d_sel.get() + static_cast<std::size_t>(off) * k_top_blocks;
-            dec.top_blocks = k_top_blocks;
+        if (pos0 + off >= budget) {
+            dec.selected_blocks = d_sel.get() + static_cast<std::size_t>(off) * top_blocks;
+            dec.top_blocks = top_blocks;
             dec.compress_ratio = k_qsa_r;
         }
         dec.scratch = d_ws.get();
@@ -864,11 +767,50 @@ void test_gqa_sparse_prod_budget(const GpuContext& gpu, kv::Format fmt, int tota
     const std::vector<double> ref_dec(got_dec.begin(), got_dec.end());
     const double rel = rel_l2(got_pre, ref_dec);
     const double cos = cosine(got_pre, ref_dec);
-    std::printf("  gqa_sparse_prod_%s ctx=%d pos0=%d disj=%d: pre_vs_dec rel=%.5f cos=%.6f\n",
-                std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, disjoint_4q ? 1 : 0, rel,
-                cos);
+    std::printf("  %s_%s ctx=%d pos0=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
+                std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, rel, cos);
     SEPPIA_TEST_CHECK(rel < 1e-2);
     SEPPIA_TEST_CHECK(cos > 0.9999);
+}
+
+void test_gqa_seal_long_sparse_unpack(const GpuContext& gpu, kv::Format fmt, int total_ctx,
+                                      uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_tokens = 32;
+    constexpr int k_budget = 256;
+    constexpr int k_top_blocks = k_budget / k_qsa_r;
+    const int pos0 = total_ctx - k_tokens;
+    const int n_vis_blocks = pos0 / k_qsa_r;
+    std::vector<int32_t> sel_blocks(static_cast<std::size_t>(k_tokens) * k_top_blocks);
+    for (int ti = 0; ti < k_tokens; ++ti) {
+        for (int b = 0; b < k_top_blocks; ++b) {
+            sel_blocks[static_cast<std::size_t>(ti) * k_top_blocks + b] =
+                (b < 8) ? b
+                        : static_cast<int>((b * 61 + (ti / 4) * 17 + (ti & 3) * 5) % n_vis_blocks);
+        }
+    }
+    check_sparse_prefill_vs_decode(gpu, fmt, total_ctx, pos0, k_budget, sel_blocks,
+                                   "gqa_seal_long_unpack", rng);
+}
+
+void test_gqa_sparse_prod_budget(const GpuContext& gpu, kv::Format fmt, int total_ctx, int pos0,
+                                 bool disjoint_4q, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_budget = 2048;
+    constexpr int k_top_blocks = k_budget / k_qsa_r;
+    const int tokens = total_ctx - pos0;
+    std::vector<int32_t> h_sel(static_cast<std::size_t>(tokens) * k_top_blocks, -1);
+    for (int t = 0; t < tokens; ++t) {
+        const int n_pool = (pos0 + t + 1) / k_qsa_r;
+        const int stride = disjoint_4q ? 4 : 1;
+        const int phase = disjoint_4q ? (t & 3) : 0;
+        for (int bi = 0; bi < k_top_blocks; ++bi) {
+            const int blk = bi * stride + phase;
+            if (blk < n_pool) h_sel[static_cast<std::size_t>(t) * k_top_blocks + bi] = blk;
+        }
+    }
+    check_sparse_prefill_vs_decode(gpu, fmt, total_ctx, pos0, k_budget, h_sel,
+                                   disjoint_4q ? "gqa_sparse_prod_disj" : "gqa_sparse_prod", rng);
 }
 
 
