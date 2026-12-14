@@ -408,7 +408,6 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
         DeviceArray<uint8_t> rscr(
             std::max(rwb.scratch_bytes, static_cast<std::size_t>(m) * 256 * sizeof(float)));
         DeviceArray<uint32_t> rcnt(std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 16));
-        CUDA_CHECK(cudaMemsetAsync(rcnt.get(), 0, rcnt.bytes(), ctx.stream.get()));
 
         dense::SiluQ8Spec sspec{256, 4, 0.25f, 2.0f, 0, 1};
         dense::GatedMixSpec mspec{4, 2048, 1, 0, true, nullptr, 0, 0};
@@ -484,14 +483,15 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     std::printf("PASS pdl_graph s8tc_split+router256 (30 waves x M=1,8 + CUDA graph)\n");
 
     const moe::Shape q4_sh{.hidden = 2048, .inter = 512, .experts = 256, .top_k = 8, .softcap_act = false};
-    constexpr int k_q4_m = 8;
+    constexpr int k_q4_max_m = 8;
     constexpr int k_q4_e_alloc = 32;
     auto make_kquant_w2 = [&](weights::ExpertFormat fmt) {
-        const std::size_t rb = (fmt == weights::ExpertFormat::q4_k)
-                                   ? (static_cast<std::size_t>(q4_sh.inter / 256) * sizeof(kernels::BlockQ4_K))
-                                   : (fmt == weights::ExpertFormat::q5_k)
-                                         ? (static_cast<std::size_t>(q4_sh.inter / 256) * sizeof(kernels::BlockQ5_K))
-                                         : (static_cast<std::size_t>(q4_sh.inter / 256) * sizeof(kernels::BlockQ6_K));
+        const std::size_t blk_bytes = (fmt == weights::ExpertFormat::q4_k)
+                                          ? sizeof(kernels::BlockQ4_K)
+                                          : (fmt == weights::ExpertFormat::q5_k)
+                                                ? sizeof(kernels::BlockQ5_K)
+                                                : sizeof(kernels::BlockQ6_K);
+        const std::size_t rb = static_cast<std::size_t>(q4_sh.inter / 256) * blk_bytes;
         std::vector<uint8_t> buf(static_cast<std::size_t>(k_q4_e_alloc) * q4_sh.hidden * rb);
         for (uint8_t& b : buf) b = static_cast<uint8_t>(rng.next() & 0x3Fu);
         return DeviceArray<uint8_t>(buf);
@@ -505,16 +505,15 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     pol_off.pdl = false;
     moe::LaunchPolicy pol_on = pol_off;
     pol_on.pdl = ctx.facts.has_pdl;
-    const moe::WorkspaceBytes mwb = moe::workspace_bytes(pol_on, k_q4_m, 0, q4_sh);
+    const moe::WorkspaceBytes mwb = moe::workspace_bytes(pol_on, k_q4_max_m, 0, q4_sh);
     DeviceArray<uint8_t> mscr(std::max<std::size_t>(mwb.scratch_bytes, 256));
     DeviceArray<uint32_t> mcnt(std::max<std::size_t>(mwb.counter_bytes / sizeof(uint32_t), 128));
-    CUDA_CHECK(cudaMemsetAsync(mcnt.get(), 0, mcnt.bytes(), ctx.stream.get()));
     moe::Workspace mws{mscr.get(), mscr.bytes(), mcnt.get(), mcnt.bytes()};
-    DeviceArray<uint16_t> act_buf(
-        to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_q4_m) * q4_sh.top_k * q4_sh.inter, 0.3)));
-    std::vector<int32_t> idx_h(static_cast<std::size_t>(k_q4_m) * q4_sh.top_k);
-    std::vector<float> wts_h(static_cast<std::size_t>(k_q4_m) * q4_sh.top_k, 0.125f);
-    for (int mi = 0; mi < k_q4_m; ++mi) {
+    DeviceArray<uint16_t> act_buf(to_bf16(
+        randn_bf16(rng, static_cast<std::size_t>(k_q4_max_m) * q4_sh.top_k * q4_sh.inter, 0.3)));
+    std::vector<int32_t> idx_h(static_cast<std::size_t>(k_q4_max_m) * q4_sh.top_k);
+    std::vector<float> wts_h(static_cast<std::size_t>(k_q4_max_m) * q4_sh.top_k, 0.125f);
+    for (int mi = 0; mi < k_q4_max_m; ++mi) {
         for (int k = 0; k < q4_sh.top_k; ++k) {
             idx_h[static_cast<std::size_t>(mi) * q4_sh.top_k + k] =
                 (mi * 3 + k * 4) % k_q4_e_alloc;
@@ -522,7 +521,6 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
     }
     DeviceArray<int32_t> didx(idx_h);
     DeviceArray<float> dwts(wts_h);
-    DeviceArray<float> mout(static_cast<std::size_t>(k_q4_m) * q4_sh.hidden);
 
     for (auto fmt : {weights::ExpertFormat::q4_k, weights::ExpertFormat::q5_k,
                      weights::ExpertFormat::q6_k}) {
@@ -530,28 +528,31 @@ void test_s8tc_router_qwen4_moe_pdl_chain(const GpuContext& ctx, Rng& rng) {
         weights::Expert ex{};
         ex.w2 = w2_dev.get();
         ex.w2_format = fmt;
-        auto run_once = [&](const moe::LaunchPolicy& pol) {
-            mscr.poison(0xFF, ctx.stream.get());
-            mout.poison_nan(ctx.stream.get());
-            moe::down(act_buf.get(), k_q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
-                      mout.get(), nullptr, mws, pol, ctx.stream.get(), q4_sh);
-            ctx.sync();
-            return mout.download();
-        };
-        const auto ref_o = run_once(pol_off);
-        const auto pdl_o = run_once(pol_on);
-        SEPPIA_TEST_CHECK(std::memcmp(ref_o.data(), pdl_o.data(), ref_o.size() * sizeof(float)) ==
-                          0);
-        verify_graph_capture_parity(
-            ctx.stream.get(),
-            [&] {
-                moe::down(act_buf.get(), k_q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
-                          mout.get(), nullptr, mws, pol_on, ctx.stream.get(), q4_sh);
-            },
-            mout,
-            [&] { mscr.poison(0xFF, ctx.stream.get()); });
+        for (int q4_m : {1, k_q4_max_m}) {
+            DeviceArray<float> mout(static_cast<std::size_t>(q4_m) * q4_sh.hidden);
+            auto run_once = [&](const moe::LaunchPolicy& pol) {
+                mscr.poison(0xFF, ctx.stream.get());
+                mout.poison_nan(ctx.stream.get());
+                moe::down(act_buf.get(), q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                          mout.get(), nullptr, mws, pol, ctx.stream.get(), q4_sh);
+                ctx.sync();
+                return mout.download();
+            };
+            const auto ref_o = run_once(pol_off);
+            const auto pdl_o = run_once(pol_on);
+            SEPPIA_TEST_CHECK(
+                std::memcmp(ref_o.data(), pdl_o.data(), ref_o.size() * sizeof(float)) == 0);
+            verify_graph_capture_parity(
+                ctx.stream.get(),
+                [&] {
+                    moe::down(act_buf.get(), q4_m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                              mout.get(), nullptr, mws, pol_on, ctx.stream.get(), q4_sh);
+                },
+                mout,
+                [&] { mscr.poison(0xFF, ctx.stream.get()); });
+        }
     }
-    std::printf("PASS pdl_graph qwen4 moe::down q4_k/q5_k/q6_k (M=8 + CUDA graph)\n");
+    std::printf("PASS pdl_graph qwen4 moe::down q4_k/q5_k/q6_k (M=1,8 + CUDA graph)\n");
 }
 
 }  // namespace

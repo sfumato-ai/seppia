@@ -1060,10 +1060,9 @@ Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream = nullptr) {
     constexpr std::size_t k_silu_partial_bytes =
         static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 * k_q8_max_m *
         sizeof(float);
-    constexpr std::size_t k_shared_partial_bytes = k_q8_partial_floats * sizeof(float);
-    static_assert(k_base_partial_bytes <= k_shared_partial_bytes);
-    static_assert(k_silu_partial_bytes <= k_shared_partial_bytes);
-    constexpr std::size_t k_partial_bytes = k_shared_partial_bytes;
+    constexpr std::size_t k_partial_bytes = k_q8_partial_floats * sizeof(float);
+    static_assert(k_base_partial_bytes <= k_partial_bytes);
+    static_assert(k_silu_partial_bytes <= k_partial_bytes);
     constexpr std::size_t k_done_bytes =
         static_cast<std::size_t>(k_q8_done_max_tiles) * sizeof(uint32_t);
     static std::mutex mu;

@@ -235,62 +235,48 @@ __device__ __forceinline__ void finish_down_16r_tile(
     const uint8_t* __restrict__ tree_mask) {
     constexpr int k_rows = 16;
     const std::size_t tile_row = static_cast<std::size_t>(tile) * k_rows;
-    if constexpr (!SplitU) {
+    const bool active = tid < m * k_rows;
+    const int r = tid & 15;
+    const int mi = tid >> 4;
+    float s = 0.0f;
+    if (active) {
+#pragma unroll
+        for (int wp = 0; wp < kWarps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
+    }
+    if constexpr (SplitU) {
+        __shared__ uint32_t s_last;
+        const std::size_t tile_stride = static_cast<std::size_t>(k_max_m) * k_rows;
+        if (active) {
+            __stcg(split_partial + static_cast<std::size_t>(tile * 2 + sp) * tile_stride + tid, s);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t ticket = 0u;
+            // Acquire-release atomic orders split_partial stores before last-CTA reduction.
+            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                         : "=r"(ticket)
+                         : "l"(split_counters + tile)
+                         : "memory");
+            s_last = (ticket == 1u) ? 1u : 0u;
+            if (s_last != 0u) split_counters[tile] = 0u;
+        }
+        __syncthreads();
+        if (s_last == 0u) {
+            pdl_trigger();
+            return;
+        }
+        if (active) {
+            const float* p0 =
+                split_partial + static_cast<std::size_t>(tile * 2) * tile_stride + tid;
+            s = __fadd_rn(__ldcg(p0), __ldcg(p0 + tile_stride));
+        }
+    } else {
         (void)sp;
         (void)split_partial;
         (void)split_counters;
         pdl_trigger();
-        if (tid < m * k_rows) {
-            const int r = tid & 15;
-            const int mi = tid >> 4;
-            float s = 0.0f;
-#pragma unroll
-            for (int wp = 0; wp < kWarps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
-            const float rounded = round_bf16(s);
-            if (!Tree && conv_w == nullptr) {
-                out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
-            } else {
-                sbuf[mi][r] = rounded;
-            }
-        }
-        if (!Tree && conv_w == nullptr) return;
-        __syncthreads();
-        apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
-                                              tree_mask);
-        return;
     }
-
-    __shared__ uint32_t s_last;
-    const std::size_t tile_stride = static_cast<std::size_t>(k_max_m) * k_rows;
-    if (tid < m * k_rows) {
-        const int r = tid & 15;
-        const int mi = tid >> 4;
-        float s = 0.0f;
-#pragma unroll
-        for (int wp = 0; wp < kWarps; ++wp) s = __fadd_rn(s, wred[wp][mi][r]);
-        __stcg(split_partial + static_cast<std::size_t>(tile * 2 + sp) * tile_stride + tid, s);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t ticket = 0u;
-        // Acquire-release atomic orders split_partial stores before last-CTA reduction.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(ticket)
-                     : "l"(split_counters + tile)
-                     : "memory");
-        s_last = (ticket == 1u) ? 1u : 0u;
-        if (s_last != 0u) split_counters[tile] = 0u;
-    }
-    __syncthreads();
-    if (s_last == 0u) {
-        pdl_trigger();
-        return;
-    }
-    if (tid < m * k_rows) {
-        const int r = tid & 15;
-        const int mi = tid >> 4;
-        const float* p0 = split_partial + static_cast<std::size_t>(tile * 2) * tile_stride + tid;
-        const float s = __fadd_rn(__ldcg(p0), __ldcg(p0 + tile_stride));
+    if (active) {
         const float rounded = round_bf16(s);
         if (!Tree && conv_w == nullptr) {
             out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
@@ -303,7 +289,7 @@ __device__ __forceinline__ void finish_down_16r_tile(
         apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
                                               tree_mask);
     }
-    pdl_trigger();
+    if constexpr (SplitU) pdl_trigger();
 }
 
 template <int kH, int kI, int kExperts, bool Tree, l2::Evict E>
@@ -844,10 +830,9 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
         const std::size_t qs_bytes = math::align_up(total_blks * 8 * sizeof(uint32_t), 256u);
         const std::size_t ds_bytes = total_blks * sizeof(float2);
         const std::size_t q8_total = math::align_up(qs_bytes + ds_bytes, 256u);
-        const std::size_t split_u_bytes = static_cast<std::size_t>(kH / 16) * 2u *
-                                          static_cast<std::size_t>(k_max_m) * 16u * sizeof(float);
-        const std::size_t cnt_need = static_cast<std::size_t>(kH / 16) * sizeof(uint32_t);
-        const bool want_split_u = (policy.sms > (kH / 16)) && (ws.counters != nullptr) &&
+        const std::size_t split_u_bytes = decode_split_u_bytes(kH);
+        const std::size_t cnt_need = static_cast<std::size_t>(down_tiles(kH)) * sizeof(uint32_t);
+        const bool want_split_u = (policy.sms > down_tiles(kH)) && (ws.counters != nullptr) &&
                                   (ws.counter_bytes >= cnt_need);
         const bool use_s8_sb = (ws.scratch != nullptr && ws.scratch_bytes >= qs_bytes + ds_bytes) &&
                                (kF != ExpertFormat::q4_k || policy.cc < 89);

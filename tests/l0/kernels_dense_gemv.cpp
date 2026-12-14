@@ -1335,7 +1335,6 @@ bool test_router_softmax_nonfinite(const GpuContext& ctx) {
         DeviceArray<uint8_t> scratch(std::max(
             wb.scratch_bytes, static_cast<std::size_t>(k_fused_m) * k_fused_e * sizeof(float)));
         DeviceArray<uint32_t> cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 16));
-        CUDA_CHECK(cudaMemsetAsync(cnt.get(), 0, cnt.bytes(), ctx.stream.get()));
 
         dense::Router args{};
         args.x_bf16 = dx.get();
@@ -2160,14 +2159,7 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                         dense::gemv_bf16_prepared(sw_out.get(), m, 512, wo, dn_out.get(), f_sms,
                                                   ctx.paths, ctx.stream.get(), 1);
                         ctx.sync();
-                        const auto sw_got = bf16_download(sw_out);
-                        double err2 = 0.0, ref2 = 0.0;
-                        for (std::size_t idx_i = 0; idx_i < sw_got.size(); ++idx_i) {
-                            const double d = static_cast<double>(sw_got[idx_i]) - sw_ref[idx_i];
-                            err2 += d * d;
-                            ref2 += sw_ref[idx_i] * sw_ref[idx_i];
-                        }
-                        const double rl2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+                        const double rl2 = rel_l2(bf16_download(sw_out), sw_ref);
                         const bool sw_ok = std::isfinite(rl2) && rl2 < 2.0e-2;
                         std::printf("%s s8tc swiglu M=%d sms=%d rep=%d: rel_l2=%.5f\n",
                                     sw_ok ? "PASS" : "FAIL", m, test_sms, rep, rl2);

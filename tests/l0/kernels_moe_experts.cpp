@@ -1095,7 +1095,6 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     const auto wb = moe::workspace_bytes(nn::moe_policy(ctx.facts, ctx.paths), m, 0, k_sh);
     DeviceArray<uint8_t> dscr(std::max<std::size_t>(wb.scratch_bytes, 256));
     DeviceArray<uint32_t> dcnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128));
-    CUDA_CHECK(cudaMemsetAsync(dcnt.get(), 0, dcnt.bytes(), ctx.stream.get()));
     moe::Workspace mws{dscr.get(), dscr.bytes(), dcnt.get(), dcnt.bytes()};
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout.get(), nullptr,
               mws, nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get(), k_sh);
@@ -1109,6 +1108,20 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
     std::printf("%s qwen4 moe::down %.*s M=%d: rel_l2=%.5f (bar=0.015)\n",
                 ok_dn ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w2.fmt).size()),
                 weights::name_of(w2.fmt).data(), m, l2_dn);
+    if (m == 1) {
+        moe::LaunchPolicy pol188 = nn::moe_policy(ctx.facts, ctx.paths);
+        pol188.sms = 188;
+        dout.poison_nan(ctx.stream.get());
+        moe::down(dact2.get(), 1, didx.get(), dwts.get(), ex, nullptr, nullptr, dout.get(), nullptr,
+                  mws, pol188, ctx.stream.get(), k_sh);
+        ctx.sync();
+        const double l2_188 = rel_l2(dout.download(), ref_out);
+        const bool ok_188 = std::isfinite(l2_188) && l2_188 < 0.015;
+        std::printf("%s qwen4 moe::down %.*s M=1 (sms=188): rel_l2=%.5f (bar=0.015)\n",
+                    ok_188 ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w2.fmt).size()),
+                    weights::name_of(w2.fmt).data(), l2_188);
+        ok_dn &= ok_188;
+    }
     if (m == 8) {
         const std::vector<uint8_t> tree_mask = {0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x81};
         const std::vector<float> conv_w = randn(rng, static_cast<std::size_t>(k_sh.hidden) * 4, 0.2);
@@ -1128,7 +1141,6 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
         DeviceArray<uint8_t> dscr188(std::max<std::size_t>(wb188.scratch_bytes, 256));
         DeviceArray<uint32_t> dcnt188(
             std::max<std::size_t>(wb188.counter_bytes / sizeof(uint32_t), 128));
-        CUDA_CHECK(cudaMemsetAsync(dcnt188.get(), 0, dcnt188.bytes(), ctx.stream.get()));
         moe::Workspace mws188{dscr188.get(), dscr188.bytes(), dcnt188.get(), dcnt188.bytes()};
         dscr.poison(0xFF, ctx.stream.get());
         dout82.poison_nan(ctx.stream.get());

@@ -3979,6 +3979,7 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
                                  const float* __restrict__ conv_w, float* __restrict__ conv_state,
                                  float* __restrict__ out, float* __restrict__ conv_hist) {
     static_assert(kI == 512);
+    static_assert(k_topk == 8);
     static_assert(kWarpsPerRow == 1 || kWarpsPerRow == 2);
     constexpr int k_rows = 2;
     constexpr int k_steps = 4 / kWarpsPerRow;

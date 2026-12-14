@@ -23,15 +23,12 @@
 namespace seppia::kernels::dense {
 namespace {
 
-int pick_s8tc_split_k(int row_tiles, int n_blks, int max_sk, int target_ctas,
-                      bool prefer_divisor) noexcept {
+int pick_s8tc_split_k(int row_tiles, int n_blks, int max_sk, int target_ctas) noexcept {
     if (max_sk < 2 || row_tiles <= 0) return 1;
-    static constexpr int k_cands[] = {64, 32, 16, 8, 4, 2};
-    if (prefer_divisor) {
-        for (int cand : k_cands) {
-            if (cand <= max_sk && (n_blks % cand) == 0 && row_tiles * cand <= target_ctas) {
-                return cand;
-            }
+    static constexpr int k_cands[] = {32, 16, 8, 4, 2};
+    for (int cand : k_cands) {
+        if (cand <= max_sk && (n_blks % cand) == 0 && row_tiles * cand <= target_ctas) {
+            return cand;
         }
     }
     for (int cand : k_cands) {
@@ -1917,12 +1914,13 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
                          void* out, int sms, bool use_pdl, cudaStream_t stream) {
     const int n_tiles = (w.rows + 15) >> 4;
     const int n_blks = w.cols >> 5;
+    const int eff_sms = std::max(1, sms);
     const unsigned gm = static_cast<unsigned>((m + BT * 8 - 1) / (BT * 8));
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
     const bool pdl = (m <= 16) && use_pdl;
     auto dispatch_tile = [&](auto ev_tag) {
         constexpr l2::Evict k_ev = decltype(ev_tag)::value;
-        if (n_blks <= 8 && ((n_tiles + 3) / 4) * static_cast<int>(gm) >= sms) {
+        if (n_blks <= 8 && ((n_tiles + 3) / 4) * static_cast<int>(gm) >= eff_sms) {
             const dim3 grid(gm, static_cast<unsigned>((n_tiles + 3) / 4));
             CUDA_CHECK(pdl_launch(s8tc_gemv_64r_kernel<Fmt, BT, OutF32, k_ev>, grid, dim3(128), 0,
                                   stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m));
@@ -1930,8 +1928,8 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
             const dim3 grid(gm, static_cast<unsigned>(n_tiles));
             if constexpr (BT == 1) {
                 if (m == 1) {
-                    const bool wide = (n_tiles <= 2 * sms) ||
-                                      (n_tiles <= 3 * sms && (n_tiles % sms) != 0);
+                    const bool wide = (n_tiles <= 2 * eff_sms) ||
+                                      (n_tiles <= 3 * eff_sms && (n_tiles % eff_sms) != 0);
                     if (wide && n_blks >= 32) {
                         CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 8, OutF32, k_ev, true>,
                                               grid, dim3(256), 0, stream, pdl, w_bytes, q8_qs,
@@ -1943,14 +1941,9 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
                     }
                     return;
                 }
-                if (n_tiles * static_cast<int>(gm) <= sms && n_blks >= 32) {
-                    CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 8, OutF32, k_ev>, grid,
-                                          dim3(256), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out,
-                                          w.rows, w.cols, m));
-                    return;
-                }
-            } else if constexpr (BT == 2) {
-                if (n_tiles * static_cast<int>(gm) <= sms && n_blks >= 32) {
+            }
+            if constexpr (BT <= 2) {
+                if (n_tiles * static_cast<int>(gm) <= eff_sms && n_blks >= 32) {
                     CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 8, OutF32, k_ev>, grid,
                                           dim3(256), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out,
                                           w.rows, w.cols, m));
@@ -1978,24 +1971,20 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
     const int eff_sms = std::max(1, sms);
     const bool partial_wave = (n_tiles < eff_sms) && (n_tiles * 2 > eff_sms);
     const int min_blks = (m == 1 && partial_wave) ? 16 : 32;
-    if (m <= 8 && split_partial != nullptr && split_done != nullptr &&
+    if (m <= 8 && n_tiles < eff_sms && split_partial != nullptr && split_done != nullptr &&
         n_tiles <= detail::k_q8_done_max_tiles && n_blks >= min_blks) {
-        int split_k = 1;
-        if (n_tiles < eff_sms) {
-            const std::size_t elem_stride = (m == 1) ? 16u : 128u;
-            const int max_sk_mem = static_cast<int>(
-                detail::k_q8_partial_floats / (static_cast<std::size_t>(n_tiles) * elem_stride));
-            const int max_sk = std::min({16, n_blks / 4, max_sk_mem});
-            const int target_ctas =
-                partial_wave
-                    ? (eff_sms * 4)
-                    : ((m == 1) ? (eff_sms * 2)
-                                : ((n_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2) : (eff_sms * 2)));
-            split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas, true);
-            if (split_k == 1 && max_sk >= 2) split_k = 2;
-        }
+        const std::size_t elem_stride = (m == 1) ? 16u : 128u;
+        const int max_sk_mem = static_cast<int>(
+            detail::k_q8_partial_floats / (static_cast<std::size_t>(n_tiles) * elem_stride));
+        const int max_sk = std::min({16, n_blks / 4, max_sk_mem});
+        const int target_ctas =
+            partial_wave
+                ? (eff_sms * 4)
+                : ((m == 1) ? (eff_sms * 2)
+                            : ((n_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2) : (eff_sms * 2)));
+        int split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
+        if (split_k == 1 && max_sk >= 2) split_k = 2;
         if (split_k > 1) {
-            const std::size_t elem_stride = (m == 1) ? 16u : 128u;
             SEPPIA_CHECK(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(split_k) *
                                  elem_stride <=
                              detail::k_q8_partial_floats,
@@ -2087,14 +2076,9 @@ void launch_s8tc_gated_mix_fmt(const weights::Dense& w, int m, const int32_t* q8
         constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
         if (m == 1 && n_blks == 8) {
             auto fn = s8tc_gated_mix_split_kernel<Fmt, 1, true, k_ev>;
-            unsigned threads = 512u;
-            if (split_s == 4) {
-                fn = s8tc_gated_mix_split_kernel<Fmt, 4, true, k_ev>;
-                threads = 256u;
-            } else if (split_s == 2) {
-                fn = s8tc_gated_mix_split_kernel<Fmt, 2, true, k_ev>;
-                threads = 256u;
-            }
+            if (split_s == 4) fn = s8tc_gated_mix_split_kernel<Fmt, 4, true, k_ev>;
+            else if (split_s == 2) fn = s8tc_gated_mix_split_kernel<Fmt, 2, true, k_ev>;
+            const unsigned threads = (split_s == 1) ? 512u : 256u;
             const bool split = split_s > 1;
             const dim3 grid(static_cast<unsigned>(n_qblk), static_cast<unsigned>(split_s));
             CUDA_CHECK(pdl_launch(fn, grid, dim3(threads), 0, stream, pdl, w_bytes, q8_qs, q8_ds,
@@ -2292,7 +2276,7 @@ void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, co
     const int max_sk = std::min({32, std::max(1, n_blks / 4),
                                  std::max(1, max_partial_tiles / row_pairs)});
     const int target_ctas = eff_sms + (eff_sms >> 2);
-    int split_k = pick_s8tc_split_k(row_pairs, n_blks, max_sk, target_ctas, true);
+    int split_k = pick_s8tc_split_k(row_pairs, n_blks, max_sk, target_ctas);
     if (split_k == 1 && max_sk >= 2) split_k = 2;
     SEPPIA_CHECK(static_cast<std::size_t>(row_pairs) * static_cast<std::size_t>(split_k) *
                          static_cast<std::size_t>(m) * 32u <=
@@ -2339,12 +2323,12 @@ void s8tc_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up, in
     const int max_partial_tiles =
         static_cast<int>(detail::k_q8_partial_floats / (static_cast<std::size_t>(m) * 32u));
     int split_k = 1;
-    if (row_pairs <= 64 && split_partial != nullptr && split_done != nullptr &&
-        row_pairs <= detail::k_q8_done_max_tiles) {
+    static_assert(64 <= detail::k_q8_done_max_tiles);
+    if (row_pairs <= 64 && split_partial != nullptr && split_done != nullptr) {
         const int max_sk = std::min({32, std::max(1, n_blks / 4),
                                      std::max(1, max_partial_tiles / (2 * row_pairs))});
         if (row_pairs * 8 < eff_sms) {
-            split_k = pick_s8tc_split_k(row_pairs, n_blks, max_sk, eff_sms * 2, true);
+            split_k = pick_s8tc_split_k(row_pairs, n_blks, max_sk, eff_sms * 2);
             if (split_k == 1 && max_sk >= 2) {
                 split_k = std::clamp((eff_sms + row_pairs - 1) / row_pairs, 2, max_sk);
             }

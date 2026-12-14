@@ -164,6 +164,13 @@ constexpr std::size_t decode_counter_bytes(int max_m, const Shape& shape = {}) n
                           k_workspace_align_bytes);
 }
 
+constexpr std::size_t decode_split_u_bytes(int hidden) noexcept {
+    return math::align_up(static_cast<std::size_t>(down_tiles(hidden)) * 2u *
+                              static_cast<std::size_t>(k_max_decode_m) *
+                              static_cast<std::size_t>(k_tile_rows_decode) * sizeof(float),
+                          k_workspace_align_bytes);
+}
+
 constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& shape = {}) noexcept {
     if (max_prefill_tokens <= 0) return 0;
     const std::size_t pairs =
@@ -184,8 +191,7 @@ constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
     const bool need_decode_split =
         shape.has_fast_tile() &&
         (policy.split_down_nvfp4 || policy.split_down_mxfp8 ||
-         (policy.sms > down_tiles(shape.hidden) && max_m > 1) ||
-         (policy.sms >= 100 && max_m > 1));
+         ((policy.sms >= 100 || policy.sms > down_tiles(shape.hidden)) && max_m > 1));
     const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
     const std::size_t q8_dec =
         (shape.has_fast_tile() && m_clamped > 1 && shape.inter > 0)
@@ -195,10 +201,7 @@ constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
             : 0;
     const std::size_t split_u_dec =
         (shape.has_fast_tile() && m_clamped > 1 && policy.sms > down_tiles(shape.hidden))
-            ? math::align_up(static_cast<std::size_t>(down_tiles(shape.hidden)) * 2u *
-                                 static_cast<std::size_t>(k_max_decode_m) *
-                                 static_cast<std::size_t>(k_tile_rows_decode) * sizeof(float),
-                             k_workspace_align_bytes)
+            ? decode_split_u_bytes(shape.hidden)
             : 0;
     const std::size_t split_dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
     const std::size_t dec =
