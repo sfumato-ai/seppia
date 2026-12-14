@@ -247,7 +247,8 @@ Qwen4Runtime::QuantAct Qwen4Runtime::prepare_prefill_act(
         for (const weights::Dense* w : ws) {
             if (w == nullptr || w->data == nullptr) continue;
             const bool handled_large =
-                (cfg_.facts.has_fp8 && can_prefill_quant_dense(*w, x.rows)) ||
+                (cfg_.facts.has_fp8 &&
+                 (can_prefill_quant_dense(*w, x.rows) || can_prefill_native_fp8(*w, x.rows))) ||
                 (!cfg_.facts.has_fp8 && can_prefill_int8_sm86(*w, x.rows));
             if (handled_large || !kernels::dense::supports_small_gemm_q8(*w, x.rows)) continue;
             ++small_eligible;
@@ -308,12 +309,10 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                              prefill_act->is_fp8 && prefill_act->rows == x.rows &&
                              prefill_act->cols == w.cols;
         const bool zero_copy_w = is_native_fp8 && (n_pad == w.rows);
-        nn::Tensor<uint8_t> w_fp8{};
-        nn::Tensor<float> w_scales{};
-        if (!zero_copy_w) {
-            w_fp8 = c.alloc<uint8_t>(n_pad, w.cols);
-            w_scales = c.alloc<float>(n_pad, 1);
-        }
+        nn::Tensor<uint8_t> w_fp8 =
+            zero_copy_w ? nn::Tensor<uint8_t>{} : c.alloc<uint8_t>(n_pad, w.cols);
+        nn::Tensor<float> w_scales =
+            is_native_fp8 ? nn::Tensor<float>{} : c.alloc<float>(n_pad, 1);
         nn::Tensor<uint8_t> x_fp8_local{};
         nn::Tensor<float> x_scales_local{};
         if (!reuse_x) {
@@ -343,17 +342,13 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                     static_cast<std::size_t>(m_pad - x.rows) * w.cols, c.stream));
             }
         }
-        const void* w_q_ptr = w.data;
-        const float* w_s_ptr = static_cast<const float*>(w.scales);
+        const void* w_q_ptr = zero_copy_w ? w.data : w_fp8.data;
+        const float* w_s_ptr =
+            is_native_fp8 ? static_cast<const float*>(w.scales) : w_scales.data;
         if (!zero_copy_w) {
-            w_q_ptr = w_fp8.data;
-            w_s_ptr = w_scales.data;
             if (is_native_fp8) {
                 CUDA_CHECK(cudaMemcpyAsync(
                     w_fp8.data, w.data, static_cast<std::size_t>(w.rows) * w.cols,
-                    cudaMemcpyDeviceToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(
-                    w_scales.data, w.scales, static_cast<std::size_t>(w.rows) * sizeof(float),
                     cudaMemcpyDeviceToDevice, c.stream));
             } else if (w.format != weights::DenseFormat::exl3) {
                 kernels::dense::dequant_fp8_rows(w, w_fp8.data, w_scales.data, c.stream);
@@ -362,9 +357,11 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                 CUDA_CHECK(cudaMemsetAsync(
                     w_fp8.data + static_cast<std::size_t>(w.rows) * w.cols, 0,
                     static_cast<std::size_t>(n_pad - w.rows) * w.cols, c.stream));
-                CUDA_CHECK(cudaMemsetAsync(
-                    w_scales.data + w.rows, 0,
-                    static_cast<std::size_t>(n_pad - w.rows) * sizeof(float), c.stream));
+                if (!is_native_fp8) {
+                    CUDA_CHECK(cudaMemsetAsync(
+                        w_scales.data + w.rows, 0,
+                        static_cast<std::size_t>(n_pad - w.rows) * sizeof(float), c.stream));
+                }
             }
         }
         const bool ok = kernels::blas::fp8_gemm(

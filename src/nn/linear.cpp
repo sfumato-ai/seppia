@@ -166,28 +166,25 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             }
         }
         if (!gemm_done) {
+            auto fb_sc = c.scope();
             const void* w_ptr = w_bf16;
             if (use_native_fp8) {
-                auto fb_sc = c.scope();
                 auto w_tmp = c.alloc<__nv_bfloat16>(out_cols, in_cols);
                 kernels::dense::dequant_rows(lin.w, w_tmp.data, c.stream);
                 w_ptr = w_tmp.data;
-                kernels::blas::bf16_gemm(in.data, in_cols, w_ptr, in_cols, gemm_dst.data, out_cols,
-                                         false, n, out_cols, in_cols, blas_ws.data, blas_ws.bytes,
-                                         c.stream, paths.prefill_gemm, facts.sms);
-            } else if (pad_bf16_n) {
-                kernels::blas::bf16_gemm(in.data, in_cols, w_ptr, in_cols, y_bf16_pad.data,
-                                         bf16_n_pad, false, n, bf16_n_pad, in_cols, blas_ws.data,
-                                         blas_ws.bytes, c.stream, paths.prefill_gemm, facts.sms);
+            }
+            Tensor<__nv_bfloat16> out_mat = pad_bf16_n ? y_bf16_pad : gemm_dst;
+            const int n_gemm = pad_bf16_n ? bf16_n_pad : out_cols;
+            kernels::blas::bf16_gemm(in.data, in_cols, w_ptr, in_cols, out_mat.data, n_gemm, false,
+                                     n, n_gemm, in_cols, blas_ws.data, blas_ws.bytes, c.stream,
+                                     paths.prefill_gemm, facts.sms);
+            if (pad_bf16_n) {
+                const std::size_t row_bytes =
+                    static_cast<std::size_t>(out_cols) * sizeof(__nv_bfloat16);
                 CUDA_CHECK(cudaMemcpy2DAsync(
-                    gemm_dst.data, static_cast<std::size_t>(out_cols) * sizeof(__nv_bfloat16),
-                    y_bf16_pad.data, static_cast<std::size_t>(bf16_n_pad) * sizeof(__nv_bfloat16),
-                    static_cast<std::size_t>(out_cols) * sizeof(__nv_bfloat16),
+                    gemm_dst.data, row_bytes, y_bf16_pad.data,
+                    static_cast<std::size_t>(bf16_n_pad) * sizeof(__nv_bfloat16), row_bytes,
                     static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, c.stream));
-            } else {
-                kernels::blas::bf16_gemm(in.data, in_cols, w_ptr, in_cols, gemm_dst.data, out_cols,
-                                         false, n, out_cols, in_cols, blas_ws.data, blas_ws.bytes,
-                                         c.stream, paths.prefill_gemm, facts.sms);
             }
         }
         if (lin.has_bias()) kernels::norm::add_bias(gemm_dst.data, lin.bias, n, out_cols, c.stream);

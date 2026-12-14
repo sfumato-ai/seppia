@@ -2459,6 +2459,10 @@ int main() {
 
         for (int m : {1, 2, 3, 8}) ok &= test_router_non_coop(ctx, rng, m, m == 2);
 
+        {
+            Rng fp8_rng(0x587cf8ULL);
+            ok &= test_dequant_fp8_rows(ctx, fp8_rng, weights::DenseFormat::q8_0, 70, 128);
+        }
         for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
                          weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,
                          weights::DenseFormat::iq4_xs}) {
