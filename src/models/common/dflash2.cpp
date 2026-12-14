@@ -577,6 +577,56 @@ void upload_tensor_as_bf16(const safetensors::Entry& e, void* dst_dev, cuda::Upl
     uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
 }
 
+struct DenseSliceBytes {
+    std::size_t data_bytes = 0;
+    std::size_t scale_bytes = 0;
+};
+
+DenseSliceBytes dense_slice_bytes(int rows, int cols, weights::DenseFormat fmt,
+                                  int int4_group_elems = 128) {
+    SEPPIA_CHECK(rows > 0 && cols > 0, "dflash2: invalid dense matrix dimensions");
+    const std::size_t r = static_cast<std::size_t>(rows);
+    const std::size_t c = static_cast<std::size_t>(cols);
+    if (fmt == weights::DenseFormat::bf16) {
+        return {r * c * sizeof(uint16_t), 0};
+    }
+    if (fmt == weights::DenseFormat::int8) {
+        return {r * c, r * sizeof(float)};
+    }
+    if (fmt == weights::DenseFormat::int4) {
+        SEPPIA_CHECK((cols % 128) == 0 && (int4_group_elems == 128 || int4_group_elems == 32),
+                     "dflash2: int4 weights require cols % 128 == 0 and group 32 or 128");
+        return {r * (c / 2u),
+                r * (c / static_cast<std::size_t>(int4_group_elems)) * sizeof(uint16_t)};
+    }
+    throw std::invalid_argument("dflash2: only bf16, int8, and int4 weights supported");
+}
+
+void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::DenseFormat fmt,
+                         int int4_group_elems, void* q_dst, void* s_dst, Stream stream) {
+    if (fmt == weights::DenseFormat::int4) {
+        const auto* src = static_cast<const __nv_bfloat16*>(bf16_dev);
+        if (int4_group_elems == 32) {
+            kernels::quantize_int4_g32(src, rows, cols, static_cast<uint32_t*>(q_dst),
+                                       static_cast<uint16_t*>(s_dst), stream);
+        } else {
+            kernels::quantize_int4_g128(src, rows, cols, static_cast<uint32_t*>(q_dst),
+                                        static_cast<uint16_t*>(s_dst), stream);
+        }
+        return;
+    }
+    SEPPIA_CHECK(fmt == weights::DenseFormat::int8,
+                 "dflash2: only int8 and int4 quantization supported");
+    seppia::kernels::dense::quantize_int8_rows(bf16_dev, rows, cols, static_cast<uint8_t*>(q_dst),
+                                               static_cast<float*>(s_dst), stream);
+}
+
+void read_f32_as_bf16_into(const safetensors::Entry& e, uint16_t* dst, std::size_t expect_elems) {
+    const std::vector<float> vals = e.file->read_f32(e->name);
+    SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
+    for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
+}
+
 weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
                                   std::span<const int> row_counts, int cols,
                                   weights::DenseFormat fmt, cuda::Heap& heap,
@@ -587,10 +637,11 @@ weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
         check_shape(*entries[i].tensor, {row_counts[i], cols});
         total_rows += row_counts[i];
     }
+    const DenseSliceBytes slice = dense_slice_bytes(total_rows, cols, fmt, int4_group_elems);
     const std::size_t bf16_bytes =
         static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
     void* bf16_dst =
-        (fmt == weights::DenseFormat::bf16) ? heap.alloc(bf16_bytes, 256) : stage.data();
+        (fmt == weights::DenseFormat::bf16) ? heap.alloc(slice.data_bytes, 256) : stage.data();
     SEPPIA_CHECK(fmt == weights::DenseFormat::bf16 || stage.bytes() >= bf16_bytes,
                  "dflash2: staging buffer too small for stacked matrix");
 
@@ -604,42 +655,14 @@ weights::Dense load_stacked_dense(std::span<const safetensors::Entry> entries,
     }
 
     if (fmt == weights::DenseFormat::bf16) {
-        return weights::Dense{bf16_dst, nullptr, nullptr, nullptr, total_rows, cols, 0,
-                              weights::DenseFormat::bf16};
+        return weights::Dense{bf16_dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
     }
-    if (fmt == weights::DenseFormat::int4) {
-        SEPPIA_CHECK((cols % 128) == 0 && (int4_group_elems == 128 || int4_group_elems == 32),
-                     "dflash2: int4 weights require cols % 128 == 0 and group 32 or 128");
-        const std::size_t q_bytes =
-            static_cast<std::size_t>(total_rows) * (static_cast<std::size_t>(cols) / 2u);
-        const std::size_t s_bytes =
-            static_cast<std::size_t>(total_rows) *
-            (static_cast<std::size_t>(cols) / static_cast<std::size_t>(int4_group_elems)) *
-            sizeof(uint16_t);
-        void* q_dst = heap.alloc(q_bytes, 256);
-        void* s_dst = heap.alloc(s_bytes, 256);
-        if (int4_group_elems == 32) {
-            kernels::quantize_int4_g32(static_cast<const __nv_bfloat16*>(stage.data()), total_rows,
-                                       cols, static_cast<uint32_t*>(q_dst),
-                                       static_cast<uint16_t*>(s_dst), stream);
-        } else {
-            kernels::quantize_int4_g128(static_cast<const __nv_bfloat16*>(stage.data()), total_rows,
-                                        cols, static_cast<uint32_t*>(q_dst),
-                                        static_cast<uint16_t*>(s_dst), stream);
-        }
-        return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, int4_group_elems,
-                              weights::DenseFormat::int4};
-    }
-    SEPPIA_CHECK(fmt == weights::DenseFormat::int8,
-                 "dflash2: only bf16, int8, and int4 weights supported");
-    void* q_dst =
-        heap.alloc(static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols), 256);
-    void* s_dst = heap.alloc(static_cast<std::size_t>(total_rows) * sizeof(float), 256);
-    seppia::kernels::dense::quantize_int8_rows(stage.data(), total_rows, cols,
-                                               static_cast<uint8_t*>(q_dst),
-                                               static_cast<float*>(s_dst), stream);
-    return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, 0,
-                          weights::DenseFormat::int8};
+    void* q_dst = heap.alloc(slice.data_bytes, 256);
+    void* s_dst = heap.alloc(slice.scale_bytes, 256);
+    quantize_dense_bf16(stage.data(), total_rows, cols, fmt, int4_group_elems, q_dst, s_dst,
+                        stream);
+    const int group_elems = (fmt == weights::DenseFormat::int4) ? int4_group_elems : 0;
+    return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, group_elems, fmt};
 }
 
 weights::Dense load_dense_matrix(const safetensors::Entry& e, int rows, int cols,
@@ -650,6 +673,132 @@ weights::Dense load_dense_matrix(const safetensors::Entry& e, int rows, int cols
     const int row_counts[1] = {rows};
     return load_stacked_dense(entries, row_counts, cols, fmt, heap, stage, uploader, stream,
                               int4_group_elems);
+}
+
+struct CodebookHostLayout {
+    std::size_t pred_data_off_bytes = 0;
+    std::size_t pred_scale_off_bytes = 0;
+    std::size_t succ_data_off_bytes = 0;
+    std::size_t succ_scale_off_bytes = 0;
+    std::size_t scale_bytes = 0;
+    std::size_t total_bytes = 0;
+};
+
+CodebookHostLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt) {
+    constexpr std::size_t k_align_bytes = 256;
+    const DenseSliceBytes s = dense_slice_bytes(rows, cols, fmt);
+    CodebookHostLayout out{};
+    out.scale_bytes = s.scale_bytes;
+    std::size_t cur = 0;
+    auto place = [&](std::size_t bytes) {
+        const std::size_t off = cur;
+        cur = math::align_up(cur + bytes, k_align_bytes);
+        return off;
+    };
+    out.pred_data_off_bytes = place(s.data_bytes);
+    if (s.scale_bytes > 0) out.pred_scale_off_bytes = place(s.scale_bytes);
+    out.succ_data_off_bytes = place(s.data_bytes);
+    if (s.scale_bytes > 0) out.succ_scale_off_bytes = place(s.scale_bytes);
+    out.total_bytes = cur;
+    return out;
+}
+
+std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat fmt) {
+    constexpr std::size_t k_align_bytes = 256;
+    const std::size_t bf16_bytes =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
+    const DenseSliceBytes s = dense_slice_bytes(rows, cols, fmt);
+    return math::align_up(bf16_bytes, k_align_bytes) +
+           math::align_up(s.data_bytes, k_align_bytes) +
+           math::align_up(s.scale_bytes, k_align_bytes);
+}
+
+weights::Dense load_codebook_to_host(const safetensors::Entry& e, int rows, int cols,
+                                     weights::DenseFormat fmt, std::byte* host_data_dst,
+                                     std::byte* host_scale_dst, void* dev_data_dst,
+                                     void* dev_scale_dst, cuda::DeviceBuffer& stage,
+                                     cuda::Uploader& uploader, Stream stream) {
+    check_shape(*e.tensor, {rows, cols});
+    const weights::Storage st = e->require_storage();
+    const bool is_bf16_storage = (st == weights::Storage::bf16);
+    const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    const std::size_t row_bf16_bytes = static_cast<std::size_t>(cols) * sizeof(uint16_t);
+    const std::size_t total_bf16_bytes = static_cast<std::size_t>(rows) * row_bf16_bytes;
+    if (is_bf16_storage) {
+        SEPPIA_CHECK(e->bytes == total_bf16_bytes, "dflash2: codebook byte size mismatch");
+    }
+
+    if (fmt == weights::DenseFormat::bf16) {
+        if (is_bf16_storage) {
+            uploader.read_host(host_data_dst, e.file->mapped_file(), e->file_offset,
+                               total_bf16_bytes);
+        } else {
+            read_f32_as_bf16_into(e, reinterpret_cast<uint16_t*>(host_data_dst), elems);
+        }
+        return weights::Dense{dev_data_dst, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
+    }
+
+    constexpr std::size_t k_align_bytes = 256;
+    constexpr int k_max_chunk_rows = 16384;
+    const DenseSliceBytes row_slice = dense_slice_bytes(1, cols, fmt);
+    const std::size_t per_row_bytes = row_bf16_bytes + row_slice.data_bytes + row_slice.scale_bytes;
+    const std::size_t max_rows = static_cast<std::size_t>(std::min(rows, k_max_chunk_rows));
+    std::size_t fit_rows = 0;
+    if (codebook_quant_stage_bytes(static_cast<int>(max_rows), cols, fmt) <= stage.bytes()) {
+        fit_rows = max_rows;
+    } else {
+        const std::size_t max_pad = 3u * (k_align_bytes - 1u);
+        fit_rows = stage.bytes() > max_pad ? ((stage.bytes() - max_pad) / per_row_bytes) : 0;
+        if (fit_rows == 0 && codebook_quant_stage_bytes(1, cols, fmt) <= stage.bytes()) {
+            fit_rows = 1;
+        }
+    }
+    const int chunk_rows = static_cast<int>(std::min(max_rows, fit_rows));
+    SEPPIA_CHECK(chunk_rows > 0 &&
+                     codebook_quant_stage_bytes(chunk_rows, cols, fmt) <= stage.bytes(),
+                 "dflash2: staging buffer too small for host codebook chunk");
+
+    std::vector<uint16_t> converted_bf16;
+    if (!is_bf16_storage) {
+        converted_bf16.resize(elems);
+        read_f32_as_bf16_into(e, converted_bf16.data(), elems);
+    }
+
+    auto* stage_base = static_cast<std::byte*>(stage.data());
+    for (int row_off = 0; row_off < rows; row_off += chunk_rows) {
+        const int n = std::min(chunk_rows, rows - row_off);
+        const std::size_t bf16_bytes = static_cast<std::size_t>(n) * row_bf16_bytes;
+        const std::size_t q_bytes = static_cast<std::size_t>(n) * row_slice.data_bytes;
+        const std::size_t s_bytes = static_cast<std::size_t>(n) * row_slice.scale_bytes;
+
+        void* chunk_bf16 = stage_base;
+        void* chunk_q = stage_base + math::align_up(bf16_bytes, k_align_bytes);
+        void* chunk_s = static_cast<std::byte*>(chunk_q) + math::align_up(q_bytes, k_align_bytes);
+
+        const cuda::UploadSlice slice =
+            is_bf16_storage
+                ? cuda::UploadSlice{e.file->mapped_file(),
+                                    e->file_offset +
+                                        static_cast<uint64_t>(row_off) * row_bf16_bytes,
+                                    bf16_bytes, chunk_bf16, nullptr}
+                : cuda::UploadSlice{nullptr, 0, bf16_bytes, chunk_bf16,
+                                    reinterpret_cast<const std::byte*>(converted_bf16.data()) +
+                                        static_cast<std::size_t>(row_off) * row_bf16_bytes};
+        uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
+        quantize_dense_bf16(chunk_bf16, n, cols, fmt, 128, chunk_q, chunk_s, stream);
+
+        CUDA_CHECK(cudaMemcpyAsync(
+            host_data_dst + static_cast<std::size_t>(row_off) * row_slice.data_bytes, chunk_q,
+            q_bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(
+            host_scale_dst + static_cast<std::size_t>(row_off) * row_slice.scale_bytes, chunk_s,
+            s_bytes, cudaMemcpyDeviceToHost, stream));
+        cuda::sync_setup(stream);
+    }
+
+    const int group_elems = (fmt == weights::DenseFormat::int4) ? 128 : 0;
+    return weights::Dense{dev_data_dst, dev_scale_dst, nullptr, nullptr, rows, cols, group_elems,
+                          fmt};
 }
 
 const __nv_bfloat16* load_bf16_tensor(const safetensors::Entry& e,
@@ -1066,6 +1215,28 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
                                                             : weights::DenseFormat::int8);
 
+    const CodebookHostLayout cb_layout =
+        plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
+    codebook_bytes_ = cb_layout.total_bytes;
+
+    void* cb_dev_base = nullptr;
+    if (settings.host_codebooks) {
+        std::string pin_err;
+        auto pinned =
+            cuda::try_pin(cb_layout.total_bytes, os::host_pin_headroom_bytes(), &pin_err, nullptr);
+        if (pinned.has_value()) {
+            cb_dev_base = pinned->device_ptr(&pin_err);
+        }
+        if (pinned.has_value() && cb_dev_base != nullptr) {
+            codebooks_host_ = std::move(*pinned);
+            codebooks_on_host_ = true;
+        } else {
+            const std::string reason = pin_err.empty() ? "host pin unavailable" : pin_err;
+            perf::state().note("dflash2_codebook_vram", reason.c_str());
+            log::info("dflash2: codebooks falling back to VRAM (" + reason + ")");
+        }
+    }
+
     std::size_t max_stage_bytes = 0;
     if (weight_format_ != weights::DenseFormat::bf16) {
         const std::size_t cb_bytes = static_cast<std::size_t>(cfg_.vocab_size) *
@@ -1079,9 +1250,22 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const std::size_t qkv_bytes =
             static_cast<std::size_t>(cfg_.q_dim() + 2 * cfg_.kv_dim()) *
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(uint16_t);
-        max_stage_bytes = std::max({cb_bytes, gate_up_bytes, fc_bytes, qkv_bytes});
+        const std::size_t cb_stage_bytes =
+            codebooks_on_host_
+                ? std::max(codebook_quant_stage_bytes(std::min(cfg_.vocab_size, 256),
+                                                      cfg_.selector_rank, codebook_fmt),
+                           std::min(cb_bytes, std::size_t{16} << 20))
+                : cb_bytes;
+        max_stage_bytes = std::max({cb_stage_bytes, gate_up_bytes, fc_bytes, qkv_bytes});
     }
     cuda::DeviceBuffer stage(max_stage_bytes);
+    struct StreamDrainGuard {
+        Stream s;
+        bool armed = true;
+        ~StreamDrainGuard() noexcept {
+            if (armed) cuda::drain_teardown(s);
+        }
+    } drain_guard{stream};
 
     const int hidden = cfg_.hidden_size;
     const int inter = cfg_.intermediate_size;
@@ -1106,12 +1290,31 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     selector_proj_.w = load_dense_matrix(
         require_tensor(bundle, "candidate_selector.hidden_projection.weight"), cfg_.selector_rank,
         hidden, weight_format_, heap_, stage, uploader, stream);
-    pred_codebook_ = load_dense_matrix(
-        require_tensor(bundle, "candidate_selector.predecessor_codebook"), cfg_.vocab_size,
-        cfg_.selector_rank, codebook_fmt, heap_, stage, uploader, stream);
-    succ_codebook_ = load_dense_matrix(
-        require_tensor(bundle, "candidate_selector.successor_codebook"), cfg_.vocab_size,
-        cfg_.selector_rank, codebook_fmt, heap_, stage, uploader, stream);
+    const safetensors::Entry pred_entry =
+        require_tensor(bundle, "candidate_selector.predecessor_codebook");
+    const safetensors::Entry succ_entry =
+        require_tensor(bundle, "candidate_selector.successor_codebook");
+    if (codebooks_on_host_) {
+        std::byte* host_base = codebooks_host_.data();
+        auto* dev_base = static_cast<std::byte*>(cb_dev_base);
+        auto load_cb = [&](const safetensors::Entry& entry, std::size_t data_off,
+                           std::size_t scale_off) {
+            std::byte* s_host = cb_layout.scale_bytes > 0 ? (host_base + scale_off) : nullptr;
+            void* s_dev = cb_layout.scale_bytes > 0 ? (dev_base + scale_off) : nullptr;
+            return load_codebook_to_host(entry, cfg_.vocab_size, cfg_.selector_rank, codebook_fmt,
+                                         host_base + data_off, s_host, dev_base + data_off, s_dev,
+                                         stage, uploader, stream);
+        };
+        pred_codebook_ =
+            load_cb(pred_entry, cb_layout.pred_data_off_bytes, cb_layout.pred_scale_off_bytes);
+        succ_codebook_ =
+            load_cb(succ_entry, cb_layout.succ_data_off_bytes, cb_layout.succ_scale_off_bytes);
+    } else {
+        pred_codebook_ = load_dense_matrix(pred_entry, cfg_.vocab_size, cfg_.selector_rank,
+                                           codebook_fmt, heap_, stage, uploader, stream);
+        succ_codebook_ = load_dense_matrix(succ_entry, cfg_.vocab_size, cfg_.selector_rank,
+                                           codebook_fmt, heap_, stage, uploader, stream);
+    }
 
     layers_.resize(static_cast<std::size_t>(cfg_.num_layers));
     kv_ring_base_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
@@ -1249,6 +1452,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     fingerprint_hash_ = fp;
 
     if (use_cuda_graphs_) ensure_graph(stream);
+    drain_guard.armed = false;
 
     std::string exl3_note;
     if (shared_.unembed.format == weights::DenseFormat::exl3) {
@@ -1264,13 +1468,16 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             exl3_note = ", exl3_strips=off";
         }
     }
-    char msg[320];
+    char msg[384];
     std::snprintf(msg, sizeof(msg),
                   "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s, "
+                  "codebooks=%s(%.1f MiB), "
                   "draft_ws=%.2f MiB, commit_ws=%.2f MiB, scratch=%.2f MiB, heap=%.1f MiB%s",
                   cfg_.num_layers, cfg_.block_size, ring_slots_,
                   static_cast<int>(weights::name_of(weight_format_).size()),
                   weights::name_of(weight_format_).data(),
+                  codebooks_on_host_ ? "host" : "vram",
+                  static_cast<double>(codebook_bytes_) / (1024.0 * 1024.0),
                   static_cast<double>(draft_ws) / (1024.0 * 1024.0),
                   static_cast<double>(commit_ws) / (1024.0 * 1024.0),
                   static_cast<double>(scratch_bytes_) / (1024.0 * 1024.0),

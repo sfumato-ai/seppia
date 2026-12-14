@@ -48,6 +48,7 @@ struct Settings {
     int max_tokens = 7;
     bool max_tokens_explicit = false;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
+    bool host_codebooks = true;
 };
 
 struct Proposal {

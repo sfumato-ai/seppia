@@ -54,6 +54,8 @@ Shared by `serve`, `bench`, `ppl`, `validate`, and `warmup`. Flags marked *(adva
 | `--moe-host-mb MiB\|SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_MB` | `auto` | MoE expert bytes kept in pinned host RAM (`auto` fits `--vram-budget`, `off`/`none` disables, bare integer is MiB, or specify a unit like `6gb`) |
 | `--embed-host [auto\|on\|off]`, `--no-embed-host` | `SEPPIA_EMBED_HOST` | Profile default | Keep BF16 embedding table in pinned host RAM (bare `--embed-host` sets `on`; `--no-embed-host` aliases `--embed-host off`) |
 | `--ple-path PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path |
+| `--ple-io {auto,direct,mmap,ram}` *(advanced)* | `SEPPIA_PLE_IO` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto` prefers pinned UVA RAM -> `mmap` -> `direct`; `direct` forces batched async `O_DIRECT` SSD streaming; `mmap` uses OS page cache; `ram` pins in host RAM via UVA) |
+| `--ple-cache auto\|off\|SIZE` *(advanced)* | `SEPPIA_PLE_CACHE` | `auto` | Bounded direct-mapped host-RAM cache for `io=direct` SSD-streamed PLE tables (`auto` sizes up to `min(spare/4, 2 GiB, table/4)`, `off`/`none`/`0` disables, bare integer is MiB, or specify a unit like `512mb`/`1gb`) |
 | `--layer-policy SPEC` *(advanced)* | `SEPPIA_LAYER_POLICY` | — | Per-layer dense weight precision override (syntax below) |
 | `--quant-override-dir DIR` *(advanced)* | `SEPPIA_QUANT_OVERRIDE_DIR` | — | Directory containing GPTQ INT4 Safetensors per-layer overrides |
 | `--kv-grow [on\|off]`, `--no-kv-grow` | `SEPPIA_KV_GROW` | `on` | Elastic CUDA VMM KV cache growth on demand (bare `--kv-grow` sets `on`; `--no-kv-grow` aliases `--kv-grow off`) |
@@ -329,6 +331,8 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_VISION` | `--vision` | Profile default | `auto` or boolean; enable or disable vision tower |
 | `SEPPIA_VISION_PATH` | `--vision PATH` | Auto-discovered | Path to `mmproj-*.gguf` sidecar or Safetensors vision directory |
 | `SEPPIA_PLE_PATH` | `--ple-path` | Auto-discovered | External Qwen4 PLE n-gram table checkpoint path |
+| `SEPPIA_PLE_IO` | `--ple-io` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto`, `direct`, `mmap`, or `ram`) |
+| `SEPPIA_PLE_CACHE` | `--ple-cache` | `auto` | Bounded host-RAM cache for `io=direct` PLE SSD streaming (`auto`, `off`/`none`/`0`, bare MiB integer, or size with unit) |
 | `SEPPIA_VRAM_BUDGET` | `--vram-budget` | `auto` | VRAM cap (`auto`/`off`/`none`/`0` or size with unit in `(0, 1024gb]`, e.g. `12gb`) |
 | `SEPPIA_MOE_HOST_MB` | `--moe-host-mb` | `auto` | MoE expert bytes in pinned host RAM (`auto`, `off`/`none`, bare MiB integer, or size with unit) |
 | `SEPPIA_LAYER_POLICY` | `--layer-policy` | — | Per-layer dense weight policy override (`target:format[,...]`) |
@@ -360,6 +364,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_MIN_CONFIDENCE` | `--min-confidence` | `0.8` | Minimum draft token probability threshold in `[0, 1]` |
 | `SEPPIA_DRAFT_TOKENS` | `--draft-tokens` | `7` | Maximum speculative draft tokens per round in `[1, 16]` |
 | `SEPPIA_DFLASH2_VOCAB` | — | `0` (auto) | Integer override for `DFlash2` draft unembedding vocabulary rows (clamped to `[selector_top_k, valid_vocab]`) |
+| `SEPPIA_DFLASH2_HOST_CODEBOOKS` | — | `1` (on) | Boolean; place `DFlash2` selector codebooks in pinned host RAM via zero-copy UVA (`1` = host RAM with automatic VRAM fallback, `0` = VRAM) |
 | `SEPPIA_MTP_TAU` | `--min-confidence` | `0.65` | Float fallback confidence cutoff for Qwen4 Native MTP when `--min-confidence` / `SEPPIA_MIN_CONFIDENCE` is not explicitly set |
 | `SEPPIA_MTP_STEPS` | `--draft-tokens` | `6` *(when `tau > 0`)* / `2` | Integer fallback draft step count for Qwen4 Native MTP when `--draft-tokens` / `SEPPIA_DRAFT_TOKENS` is not explicitly set |
 | `SEPPIA_MTP_VOCAB` | — | `0` (auto) | Integer override for Qwen4 MTP vocabulary shortlist size |

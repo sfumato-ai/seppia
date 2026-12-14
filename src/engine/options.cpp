@@ -264,6 +264,9 @@ Options options_from_env(Options base) {
         base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
         base.drafter.max_tokens_explicit = true;
     }
+    if (!env::str("SEPPIA_DFLASH2_HOST_CODEBOOKS").empty()) {
+        base.drafter.host_codebooks = parse_env_bool("SEPPIA_DFLASH2_HOST_CODEBOOKS");
+    }
     if (const std::string v = env::str("SEPPIA_EMBED_HOST"); !v.empty()) {
         if (parse::ascii_lower(v) == "auto") {
             base.overrides.is_embed_host.reset();

@@ -335,6 +335,9 @@ class DFlash2 final : public draft::Drafter {
     const Config& config() const noexcept { return cfg_; }
     std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
     std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
+    bool codebooks_on_host() const noexcept { return codebooks_on_host_; }
+    std::size_t codebook_bytes() const noexcept { return codebook_bytes_; }
+    std::size_t heap_bytes() const noexcept { return heap_.used_bytes(); }
     int length() const noexcept { return length_; }
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
@@ -392,6 +395,9 @@ class DFlash2 final : public draft::Drafter {
     Stream last_stream_ = nullptr;
 
     cuda::Heap heap_;
+    cuda::PinnedHost codebooks_host_{};
+    bool codebooks_on_host_ = false;
+    std::size_t codebook_bytes_ = 0;
     draft::SharedWeights shared_{};
     nn::Linear fc_{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm_{};
