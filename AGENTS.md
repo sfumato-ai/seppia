@@ -1,30 +1,46 @@
 # `seppia` Agent Instructions
 
-## Coding Style and Performance Engineering
+> **External contributor or coding agent?** Start with **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+
+## Read First
 
 Before editing `src/`, `include/`, or `tests/`, follow the core engineering guides plus [DESIGN.md](DESIGN.md):
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): six-layer architecture, adding a new LLM family under `src/models/<family>/`, and build/test/spill commands.
-- [docs/CODING_STYLE.md](docs/CODING_STYLE.md): C++20/CUDA architecture, zero-stutter naming, `nn::Ctx` single-source scratch sizing, Rewrite Never Wrap, Windows MSVC `/W4` plus CUDA 12.8 rules, RAII GPU resources, and zero prose comments.
-- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[seppia:perf]` telemetry, static `perf_lint` CI rules, Nsight Systems (`nsys`), and Nsight Compute (`ncu`) profiling.
-- [docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md): first-try implementation standard for all production C++20/CUDA work.
-- [docs/HOUSE/BIG_CHIEF_UNSLOP.md](docs/HOUSE/BIG_CHIEF_UNSLOP.md): mandatory persona for `unslop` audits and refactors on big (`>= 250`-line), architectural, multi-file, or external PRs (skip separate subagent on small `< 250`-line internal PRs already covered by CI).
-- [docs/HOUSE/GENERAL_OF_PRS.md](docs/HOUSE/GENERAL_OF_PRS.md): mandatory persona for PR reviews scoring 0 to 10 across four gates.
+- [docs/CODING_STYLE.md](docs/CODING_STYLE.md): single source of truth for C++20/CUDA architecture, Code Judo, layer boundaries, `nn::Ctx` single-source scratch sizing, Rewrite Never Wrap, RAII GPU resources, Windows MSVC `/W4` + CUDA 12.8 rules, and zero prose comments.
+- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[seppia:perf]` telemetry, static `perf_lint.py` CI rules, `nsys`, `ncu`, `check_spills.py`, `racecheck.sh`, and `profile_mem.py`.
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): layer architecture, adding a new LLM family under `src/models/<family>/`, and `CMakePresets.json` build/test/spill commands.
+- [docs/MODULES.md](docs/MODULES.md) & [docs/CLI.md](docs/CLI.md): module map, public seams, test inventory, and complete CLI flag reference.
+
+## House Personas
+
+| Agent | Use When |
+| :--- | :--- |
+| **[FUCKING_BIG_DICK_BUILDER](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md)** | Default C++20/CUDA first-try implementation standard. |
+| **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-PR / pre-merge structural & hygiene audit (`>= 250` lines, `>= 5` files, or arch/API change). |
+| **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | PR gatekeeper, fail-closed path router, and scorer (`0–10`). |
+| **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | Any `.cu`/`.cuh` kernel edit: Cold-L2 Graph `% SOL`, dual-CUDA `0` hot spills, L2 eviction audit. |
+| **[THE_ISSUE_SURGEON](docs/HOUSE/THE_ISSUE_SURGEON.md)** | Issue triage, Iron Repro Law, and Class A/B/C/D Anti-Band-Aid fixes. |
+| **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** | Adversarial bug hunts, live `nsys`/`ncu`/`compute-sanitizer`, OOM/race/leak audits. |
+| **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Spec/architecture panel (run in parallel with the other 3 Auditors before coding). |
+| **[AUDITOR_CODE_MAINTAINABILITY](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)** | Single source of truth, RAII, atomic commits, CUDA/thread safety. |
+| **[AUDITOR_CODE_EXTENSIBILITY](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)** | Multi-model boundaries, Rule of Two, public seams, Windows/arch portability. |
+| **[AUDITOR_TEST_RIGOR](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** | Real production tests, `cpu-tsan`/`cpu-asan`, `racecheck.sh`, unhappy paths & caps. |
 
 ## Canonical `src/` Layout
 
-Keep the six-layer dependency DAG strictly acyclic:
-`core/ -> kernels/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
+Keep the layer dependency DAG strictly acyclic:
+`core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
+(with side-branches `weights/`, `gpu/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
 
-- Put one primitive per file pair in `src/nn/`: `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`.
-- Keep `src/models/common/` 100% model-agnostic with zero family includes.
+- Put one primitive per file pair in `src/nn/`: `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `embedding.{h,cpp}`, `attn.{h,cpp}`, `moe.{h,cpp}`, `head.{h,cpp}`.
+- Keep `src/models/common/`, `src/lora/`, `src/edit/`, and `src/text/` 100% model-agnostic with zero family includes (only `src/models/common/registry.cpp` registers families).
 - Put each LLM family in `src/models/<family>/` with family-only kernels in `src/models/<family>/kernels/`.
-- Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/nn/` or `src/models/`.
+- Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
 
 ## Performance Engineering and Verification Tools
 
-Every PR touching `src/` or `include/` must pass CPU tests, verify runtime `[seppia:perf]` telemetry on GPU, and pass static perf-lint.
+Every PR touching `src/` or `include/` must pass CPU tests (`cmake --workflow --preset cpu-tests`), verify runtime `[seppia:perf]` telemetry on GPU, and pass static gates (`perf_lint.py --strict`, `style_scan.py . --include-tests --strict`, plus `check_spills.py --strict-hot`, `racecheck.sh`, and `profile_mem.py` where applicable).
 
-### 1. Static Perf-Lint
+### 1. Static Perf-Lint & Style Scan
 
 ```bash
 # CI gate: fails with exit 1 on ANY violation (zero baseline, zero exemptions)
@@ -32,17 +48,21 @@ python3 scripts/perf_lint.py --strict
 
 # Full breakdown by rule and file (exits 0)
 python3 scripts/perf_lint.py --report
+
+# 0-token style, duplicate helper/LUT, and dead golden pre-scanner
+python3 scripts/style_scan.py . --include-tests --strict
 ```
 
-Red flags blocked unless routed through `core/` semantic helpers, reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers:
-- `cudaDeviceSynchronize()` anywhere in `src/` or `include/`.
-- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/models/`, `src/kernels/`, `src/tier/`, or `src/engine/{live,session,validate}.*`.
-- Hot-path `cudaEventSynchronize()` or raw host-side `.sync()`/`.sync_noexcept()` (`hot-event-sync`): route through `cuda::sync_download`, `cuda::sync_stage`, `cuda::sync_setup`, `cuda::sync_diagnostic`, or `cuda::drain_teardown` (`src/core/stream.h`).
+Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semantic helpers (reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers):
+- `cudaDeviceSynchronize()` anywhere in `src/` or `include/` (`device-sync`).
+- Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/edit/`, or `src/engine/{live,session,validate}.*` (`hot-path-sync-alloc`).
+- Hot-path `cudaEventSynchronize()` or raw host-side `.sync()`/`.sync_noexcept()` (`hot-event-sync`): route `Stream` drains through `src/core/cuda_check.h` (`cuda::sync_download`, `cuda::sync_setup`, `cuda::drain_teardown`) and `Event` drains through `src/core/stream.h` (`cuda::sync_download`, `cuda::sync_stage`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`).
 - `pdl_launch(..., enable_pdl)` / `launch_pdl(..., enable_pdl)` where the target `__global__` kernel (including transitive `__device__` helpers) lacks `pdl_wait()` / `pdl_wait_fenced()` (`pdl-missing-wait`).
-- Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp`.
-- Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/`.
-- Mutable `__device__` global mailboxes in `src/kernels/`. Pass caller-owned Arena workspace pointers instead.
-- Unbounded `PinnedHost`, `MappedHost`, `cudaHostRegister`, `cudaHostAlloc`, or `cudaMallocHost` allocations without checking `ram_available_bytes`, `ram_total_bytes`, `budget`, or `cuda::try_pin()`.
+- Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp` (`uncached-lt-heuristic`).
+- Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/` (`hot-getenv`).
+- Mutable `__device__` global mailboxes in `src/kernels/` (`static-device-mailbox`). Pass caller-owned `Arena` workspace pointers instead.
+- Unbounded `PinnedHost`, `MappedHost`, `cudaHostRegister`, `cudaHostAlloc`, or `cudaMallocHost` allocations without checking `ram_available_bytes`, `ram_total_bytes`, `budget`, or `cuda::try_pin()` (`unbounded-pin`).
+- Upward layer includes across `kernels/`, `lora/`, `nn/`, `text/`, or `models/common/` (`layer-include-leak`), model-specific predicates/identifiers leaked into shared layers (`model-leak-identifier`), and nested generic-lambda `constexpr` captures in host code that break MSVC/CUDA 12.8 (`msvc-nested-lambda-capture`).
 
 Review requirement enforced by runtime `[seppia:perf]` and code review:
 - Never add silent fast-path fallbacks such as graph bypass, non-fused path, or pageable copy without `perf::state().note(...)`.
@@ -61,14 +81,18 @@ Red flags to investigate immediately:
 - Unexpected `reuse=none` on a multi-turn conversation that should hit `extend`, `checkpoint`, or `parked`.
 - Any `[seppia:perf:warn]` line, including `perf::state().note(...)` fallback alerts such as `pageable_h2d`, `uncached_lt`, or `dequant_fallback`.
 
-### 3. One-Command Nsight Systems & Nsight Compute Profilers
+### 3. One-Command Profilers, Sanitizers & Memory Gates
 
 ```bash
-./scripts/profile_nsys.sh -o /tmp/seppia_profile -- \
+./scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_profile -- \
   ./build/sm89/seppia bench /path/to/Inkling-2-Mini --spec --tokens 128 --runs 1
 
-./scripts/profile_ncu.sh -o /tmp/seppia_ncu -k "moe_down|moe_up" -n 10 -s 2 -- \
+./scripts/profile_ncu.sh -o /mnt/stash4t/tmp/seppia_ncu -k "moe_down|moe_up" -n 10 -s 2 -- \
   ./build/sm89/test_kernels_moe_experts
+
+python3 scripts/check_spills.py build/dev --strict-hot
+bash scripts/racecheck.sh build/sm89
+python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- ./build/sm89/seppia bench ...
 ```
 
 Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
@@ -92,6 +116,6 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 ## Pre-Code and Test Discipline
 
 - Inspect actual current code paths, default values, metadata, and callers before editing rather than trusting prior summaries.
-- Register-audit every touched CUDA kernel at full production shapes with `cuobjdump` and `ptxas` for `0` spills and `0` SASS `STL`/`LDL`.
+- Register-audit every touched CUDA kernel at full production shapes with `cuobjdump` and `ptxas` (`scripts/check_spills.py --strict-hot`) for `0` spills and `0` SASS `STL`/`LDL` across CUDA `12.8` and `13.4`.
 - Keep all code portable across Linux GCC `-Wall -Wextra -Werror`, Windows MSVC `/W4`, and CUDA 12.8+ with no nested generic-lambda `constexpr` captures.
 - Every benchmark or comparison MUST be strictly apples-to-apples on identical task, inputs, context length, quantization mode, and measured hardware.
