@@ -6,9 +6,11 @@
 #include "models/inkling2/prompt_format.h"
 
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace seppia::models::inkling2 {
@@ -47,14 +49,8 @@ int read_uniform_vec(const std::vector<T>& vec, std::string_view key, int expect
                                      " is unsupported");
         }
     }
-    if constexpr (std::is_signed_v<T>) {
-        if (first < 0 || first > std::numeric_limits<int>::max()) {
-            throw std::runtime_error("inkling2 gguf: out-of-range " + std::string(key));
-        }
-    } else {
-        if (first > static_cast<T>(std::numeric_limits<int>::max())) {
-            throw std::runtime_error("inkling2 gguf: out-of-range " + std::string(key));
-        }
+    if (!std::in_range<int>(first) || static_cast<int>(first) < 0) {
+        throw std::runtime_error("inkling2 gguf: out-of-range " + std::string(key));
     }
     return static_cast<int>(first);
 }
@@ -64,19 +60,17 @@ int read_uniform_layer_int(const gguf::File& file, std::string_view pfx, std::st
     if (pfx.empty()) return fallback;
     const std::string key = std::string(pfx) + std::string(suffix);
     if (const gguf::Array* arr = file.kv_array(key)) {
-        if (const auto* v = std::get_if<std::vector<int32_t>>(&arr->data)) {
-            return read_uniform_vec(*v, key, expected_len);
-        }
-        if (const auto* v = std::get_if<std::vector<uint32_t>>(&arr->data)) {
-            return read_uniform_vec(*v, key, expected_len);
-        }
-        if (const auto* v = std::get_if<std::vector<int64_t>>(&arr->data)) {
-            return read_uniform_vec(*v, key, expected_len);
-        }
-        if (const auto* v = std::get_if<std::vector<uint64_t>>(&arr->data)) {
-            return read_uniform_vec(*v, key, expected_len);
-        }
-        throw std::runtime_error("inkling2 gguf: " + key + " must be an integer or integer array");
+        return std::visit(
+            [&](const auto& vec) -> int {
+                using Elem = typename std::decay_t<decltype(vec)>::value_type;
+                if constexpr (std::is_integral_v<Elem> && !std::is_same_v<Elem, bool>) {
+                    return read_uniform_vec(vec, key, expected_len);
+                } else {
+                    throw std::runtime_error("inkling2 gguf: " + key +
+                                             " must be an integer or integer array");
+                }
+            },
+            arr->data);
     }
     return gguf_int(file, pfx, suffix, fallback);
 }

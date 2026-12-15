@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -51,16 +52,19 @@ const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle, T
 
 std::vector<float> read_rel_proj_f32(const checkpoint::Bundle& bundle, int layer) {
     const checkpoint::TensorInfo& t = require_tensor(bundle, TensorRole::attn_rel_proj, layer);
+    const bool is_gguf = bundle.container() == weights::Container::gguf;
+    if (is_gguf) {
+        SEPPIA_CHECK(t.shape.size() == 2 && t.shape[0] == k_d_rel && t.shape[1] == k_rel_extent,
+                     "inkling2 gguf: unexpected shape " + describe_dims(t.shape) + " for " +
+                         t.name + " (expected [" + std::to_string(k_d_rel) + ", " +
+                         std::to_string(k_rel_extent) + "])");
+    }
     const std::vector<float> vals = bundle.read_f32(t.name);
     const std::size_t expected = static_cast<std::size_t>(k_d_rel) * k_rel_extent;
     SEPPIA_CHECK(vals.size() == expected,
                  "inkling2 load: attn_rel_proj numel mismatch for " + t.name);
-    if (bundle.container() != weights::Container::gguf) return vals;
+    if (!is_gguf) return vals;
 
-    SEPPIA_CHECK(t.shape.size() == 2 && t.shape[0] == k_d_rel && t.shape[1] == k_rel_extent,
-                 "inkling2 gguf: unexpected shape " + describe_dims(t.shape) + " for " + t.name +
-                     " (expected [" + std::to_string(k_d_rel) + ", " +
-                     std::to_string(k_rel_extent) + "])");
     std::vector<float> out(expected);
     for (int d = 0; d < k_rel_extent; ++d) {
         const auto du = static_cast<std::size_t>(d);
@@ -80,15 +84,18 @@ std::vector<float> read_sconv_static_f32(const checkpoint::Bundle& bundle, Tenso
                      is_full_layer(layer),
                  "inkling2 load: read_sconv_static_f32 expects full-layer k/v static role");
     const checkpoint::TensorInfo& t = require_tensor(bundle, role, layer);
+    const bool is_gguf = bundle.container() == weights::Container::gguf;
+    if (is_gguf) {
+        SEPPIA_CHECK(is_gguf_conv_shape(t.shape, k_kv_dim),
+                     "inkling2 gguf: unexpected shape " + describe_dims(t.shape) +
+                         " for full-layer conv " + t.name);
+    }
     const std::vector<float> vals = bundle.read_f32(t.name);
     const std::size_t expected = static_cast<std::size_t>(k_conv_k) * k_kv_dim;
     SEPPIA_CHECK(vals.size() == expected,
                  "inkling2 load: sconv static numel mismatch for " + t.name);
-    if (bundle.container() != weights::Container::gguf) return vals;
+    if (!is_gguf) return vals;
 
-    SEPPIA_CHECK(is_gguf_conv_shape(t.shape, k_kv_dim),
-                 "inkling2 gguf: unexpected shape " + describe_dims(t.shape) +
-                     " for full-layer conv " + t.name);
     std::vector<float> out(expected);
     for (int lag = 0; lag < k_conv_k; ++lag) {
         const auto lu = static_cast<std::size_t>(lag);
@@ -117,69 +124,48 @@ std::vector<float> read_sconv_weight_f32(const checkpoint::Bundle& bundle, Tenso
     return vals;
 }
 
-CrossPassQueries unpack_loop_msg_queries(const checkpoint::Bundle& bundle) {
+std::vector<float> read_message_queries_f32(const checkpoint::Bundle& bundle) {
     constexpr std::size_t k_loop_layers = static_cast<std::size_t>(k_loop_end - k_loop_start);
-    constexpr std::size_t k_row_elems = static_cast<std::size_t>(k_hidden);
-    CrossPassQueries out;
-    out.queries.resize(k_loop_layers * 2u * k_row_elems);
-    out.kv_queries.resize(k_loop_layers * 2u * k_row_elems);
+    constexpr std::size_t k_row = static_cast<std::size_t>(k_hidden);
+    std::vector<float> mq(k_loop_layers * 4u * k_row);
 
-    for (std::size_t i = 0; i < k_loop_layers; ++i) {
-        const int layer = k_loop_start + static_cast<int>(i);
-        const checkpoint::TensorInfo& t = require_tensor(bundle, TensorRole::loop_msg_query, layer);
-        SEPPIA_CHECK(t.shape.size() == 2 && t.shape[0] == k_hidden && t.shape[1] == 4,
-                     "inkling2 gguf: unexpected shape " + describe_dims(t.shape) + " for " +
-                         t.name);
-        const std::vector<float> vals = bundle.read_f32(t.name);
-        SEPPIA_CHECK(vals.size() == 4u * k_row_elems,
-                     "inkling2 gguf: loop_msg_query numel mismatch for " + t.name);
-
-        const float* src = vals.data();
-        std::copy(src + 0u * k_row_elems, src + 1u * k_row_elems,
-                  out.queries.begin() + static_cast<std::ptrdiff_t>((2u * i) * k_row_elems));
-        std::copy(src + 1u * k_row_elems, src + 2u * k_row_elems,
-                  out.kv_queries.begin() + static_cast<std::ptrdiff_t>((2u * i) * k_row_elems));
-        std::copy(src + 2u * k_row_elems, src + 3u * k_row_elems,
-                  out.kv_queries.begin() + static_cast<std::ptrdiff_t>((2u * i + 1u) * k_row_elems));
-        std::copy(src + 3u * k_row_elems, src + 4u * k_row_elems,
-                  out.queries.begin() + static_cast<std::ptrdiff_t>((2u * i + 1u) * k_row_elems));
+    if (bundle.container() == weights::Container::gguf) {
+        for (std::size_t i = 0; i < k_loop_layers; ++i) {
+            const int layer = k_loop_start + static_cast<int>(i);
+            const checkpoint::TensorInfo& t =
+                require_tensor(bundle, TensorRole::loop_msg_query, layer);
+            SEPPIA_CHECK(t.shape.size() == 2 && t.shape[0] == k_hidden && t.shape[1] == 4,
+                         "inkling2 gguf: unexpected shape " + describe_dims(t.shape) + " for " +
+                             t.name);
+            const std::vector<float> vals = bundle.read_f32(t.name);
+            SEPPIA_CHECK(vals.size() == 4u * k_row,
+                         "inkling2 gguf: loop_msg_query numel mismatch for " + t.name);
+            std::copy(vals.begin(), vals.end(),
+                      mq.begin() + static_cast<std::ptrdiff_t>(i * 4u * k_row));
+        }
+        return mq;
     }
-    return out;
-}
 
-std::vector<float> pack_message_queries(std::span<const float> queries,
-                                        std::span<const float> kv_queries) {
-    constexpr std::size_t k_loop_layers = static_cast<std::size_t>(k_loop_end - k_loop_start);
-    constexpr std::size_t k_row_elems = static_cast<std::size_t>(k_hidden);
-    const std::size_t expected = k_loop_layers * 2u * k_row_elems;
+    const std::vector<float> queries =
+        bundle.read_f32(require_tensor(bundle, TensorRole::loop_cross_pass_queries).name);
+    const std::vector<float> kv_queries =
+        bundle.read_f32(require_tensor(bundle, TensorRole::loop_cross_pass_kv_queries).name);
+    const std::size_t expected = k_loop_layers * 2u * k_row;
     SEPPIA_CHECK(queries.size() == expected && kv_queries.size() == expected,
                  "weights: cross-pass message queries shape mismatch");
-
-    std::vector<float> mq(k_loop_layers * 4u * k_row_elems);
     for (std::size_t i = 0; i < k_loop_layers; ++i) {
         const float* rows[4] = {
-            &queries[(2u * i) * k_row_elems],
-            &kv_queries[(2u * i) * k_row_elems],
-            &kv_queries[(2u * i + 1u) * k_row_elems],
-            &queries[(2u * i + 1u) * k_row_elems],
+            &queries[(2u * i) * k_row],
+            &kv_queries[(2u * i) * k_row],
+            &kv_queries[(2u * i + 1u) * k_row],
+            &queries[(2u * i + 1u) * k_row],
         };
         for (std::size_t j = 0; j < 4u; ++j) {
-            std::copy(rows[j], rows[j] + k_row_elems,
-                      mq.begin() + static_cast<std::ptrdiff_t>((i * 4u + j) * k_row_elems));
+            std::copy(rows[j], rows[j] + k_row,
+                      mq.begin() + static_cast<std::ptrdiff_t>((i * 4u + j) * k_row));
         }
     }
     return mq;
-}
-
-std::vector<float> read_message_queries_f32(const checkpoint::Bundle& bundle) {
-    if (bundle.container() == weights::Container::gguf) {
-        const CrossPassQueries split = unpack_loop_msg_queries(bundle);
-        return pack_message_queries(split.queries, split.kv_queries);
-    }
-    const checkpoint::TensorInfo& q = require_tensor(bundle, TensorRole::loop_cross_pass_queries);
-    const checkpoint::TensorInfo& kv =
-        require_tensor(bundle, TensorRole::loop_cross_pass_kv_queries);
-    return pack_message_queries(bundle.read_f32(q.name), bundle.read_f32(kv.name));
 }
 
 std::vector<float> read_gguf_nvfp4_factors_f32(const checkpoint::Bundle& bundle,

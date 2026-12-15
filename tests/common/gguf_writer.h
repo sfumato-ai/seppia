@@ -73,14 +73,14 @@ struct GgufWriter {
 
     void kv_bool(std::string_view key, bool val) {
         kv_header(key, gguf::ValueType::bool_);
-        pod<uint8_t>(val ? 1u : 0u);
+        pod<uint8_t>(static_cast<uint8_t>(val ? 1 : 0));
     }
 
     void kv_bool_array(std::string_view key, std::span<const bool> vals) {
         kv_header(key, gguf::ValueType::array);
         pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::bool_));
         pod<uint64_t>(static_cast<uint64_t>(vals.size()));
-        for (bool v : vals) pod<uint8_t>(v ? 1u : 0u);
+        for (bool v : vals) pod<uint8_t>(static_cast<uint8_t>(v ? 1 : 0));
     }
 
     void kv_u32_array(std::string_view key, std::span<const uint32_t> vals) {

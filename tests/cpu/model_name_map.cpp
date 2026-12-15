@@ -111,26 +111,26 @@ void test_layer_mappings() {
         SEPPIA_TEST_CHECK(safetensors_name(TensorRole::router_weight, l) == "model.llm.layers." + ls + ".mlp.gate.weight");
         SEPPIA_TEST_CHECK(gguf_name(TensorRole::router_weight, l) == "blk." + ls + ".ffn_gate_inp.weight");
         SEPPIA_TEST_CHECK(safetensors_name(TensorRole::router_bias, l) == "model.llm.layers." + ls + ".mlp.gate.bias");
-        SEPPIA_TEST_CHECK(gguf_name(TensorRole::router_bias, l) == "blk." + ls + ".exp_probs_b.bias");
-        SEPPIA_TEST_CHECK(parse_gguf("blk." + ls + ".exp_probs_b.bias") == TensorKey{TensorRole::router_bias, l});
-        SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + ".ffn_gate_inp.bias").has_value());
-
-        SEPPIA_TEST_CHECK(gguf_name(TensorRole::attn_wsink, l) == "blk." + ls + ".attn_sink_proj.weight");
-        SEPPIA_TEST_CHECK(parse_gguf("blk." + ls + ".attn_sink_proj.weight") == TensorKey{TensorRole::attn_wsink, l});
-        SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + ".attn_sink.weight").has_value());
-        SEPPIA_TEST_CHECK(gguf_name(TensorRole::attn_q_scale, l) == "blk." + ls + ".attn_q_clip.weight");
-        SEPPIA_TEST_CHECK(parse_gguf("blk." + ls + ".attn_q_clip.weight") == TensorKey{TensorRole::attn_q_scale, l});
-        SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + ".attn_q_l2_clip.scale").has_value());
-        SEPPIA_TEST_CHECK(gguf_name(TensorRole::attn_r_scale, l) == "blk." + ls + ".attn_rel_clip.weight");
-        SEPPIA_TEST_CHECK(parse_gguf("blk." + ls + ".attn_rel_clip.weight") == TensorKey{TensorRole::attn_r_scale, l});
-        SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + ".attn_rel_l2_clip.scale").has_value());
-        SEPPIA_TEST_CHECK(gguf_name(TensorRole::attn_rel_proj, l) == "blk." + ls + ".attn_rel_bias.weight");
-        SEPPIA_TEST_CHECK(parse_gguf("blk." + ls + ".attn_rel_bias.weight") == TensorKey{TensorRole::attn_rel_proj, l});
-        SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + ".attn_rel_logits_proj.weight").has_value());
-        SEPPIA_TEST_CHECK(gguf_name(TensorRole::attn_sconv_weight, l) == "blk." + ls + ".attn_post_conv.weight");
-        SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + ".attn_sconv.weight").has_value());
-        SEPPIA_TEST_CHECK(gguf_name(TensorRole::mlp_sconv_weight, l) == "blk." + ls + ".ffn_post_conv.weight");
-        SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + ".ffn_sconv.weight").has_value());
+        struct GgufPair {
+            TensorRole role;
+            const char* canon;
+            const char* legacy;
+        };
+        constexpr GgufPair k_gguf_pairs[] = {
+            {TensorRole::router_bias, "exp_probs_b.bias", "ffn_gate_inp.bias"},
+            {TensorRole::attn_wsink, "attn_sink_proj.weight", "attn_sink.weight"},
+            {TensorRole::attn_q_scale, "attn_q_clip.weight", "attn_q_l2_clip.scale"},
+            {TensorRole::attn_r_scale, "attn_rel_clip.weight", "attn_rel_l2_clip.scale"},
+            {TensorRole::attn_rel_proj, "attn_rel_bias.weight", "attn_rel_logits_proj.weight"},
+            {TensorRole::attn_sconv_weight, "attn_post_conv.weight", "attn_sconv.weight"},
+            {TensorRole::mlp_sconv_weight, "ffn_post_conv.weight", "ffn_sconv.weight"},
+        };
+        for (const GgufPair& p : k_gguf_pairs) {
+            const std::string want = "blk." + ls + "." + p.canon;
+            SEPPIA_TEST_CHECK(gguf_name(p.role, l) == want);
+            SEPPIA_TEST_CHECK(parse_gguf(want) == TensorKey{p.role, l});
+            SEPPIA_TEST_CHECK(!parse_gguf("blk." + ls + "." + p.legacy).has_value());
+        }
 
         const std::string w13_gguf = gguf_name(TensorRole::experts_w13, l);
         const std::string w2_gguf = gguf_name(TensorRole::experts_w2, l);
@@ -339,6 +339,9 @@ void test_inkling2_lora_mappings() {
     const auto kdyn5_gguf = resolve("blk.5.attn_k_conv_proj.weight");
     SEPPIA_TEST_CHECK(kdyn5_gguf.has_value() && kdyn5_gguf->target_key == "layers.5.attn.wproj" &&
                       kdyn5_gguf->row_offset == i2::k_seg_begin[i2::seg_index(i2::Seg::k_dyn)]);
+    SEPPIA_TEST_CHECK(!resolve("blk.0.attn_sink.weight").has_value());
+    SEPPIA_TEST_CHECK(!resolve("blk.5.attn_k_sconv_proj.weight").has_value());
+    SEPPIA_TEST_CHECK(!resolve("blk.6.loop_attn_down.weight").has_value());
 
     test::TempDir tmp("seppia_inkling2_lora");
     const std::filesystem::path dir = tmp.child("rosetta_mini");
