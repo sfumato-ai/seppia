@@ -276,6 +276,20 @@ void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens, con
 void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens, const RouteWork& work,
                 uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
 
+bool wgemm_nvfp4_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
+                           const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
+
+void quantize_nvfp4(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_codes,
+                    uint8_t* out_scales, float* out_factors, cudaStream_t stream);
+
+void wgemm_gate_up_nvfp4(const Expert& expert, const uint8_t* x_codes, const uint8_t* x_scales,
+                         const float* x_factors, int tokens, const RouteWork& work,
+                         uint16_t* act_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+
+void wgemm_down_nvfp4(const Expert& expert, const uint8_t* act_codes, const uint8_t* act_scales,
+                      const float* act_factors, int tokens, const RouteWork& work,
+                      uint16_t* down_bf16, const LaunchPolicy& policy, cudaStream_t stream);
+
 bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                          const LaunchPolicy& policy, const Shape& shape = {}) noexcept;
 

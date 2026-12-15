@@ -13,10 +13,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <vector>
 #include "models/inkling2/arch.h"
+
+#ifdef SEPPIA_HAS_SM120A
+namespace seppia::test::l0 {
+void launch_nvfp4_mma_probe_120a(int tid_a, int tid_b, const uint8_t* a_codes,
+                                 const uint8_t* a_scales, const uint8_t* b_codes,
+                                 const uint8_t* b_scales, float* out_c, cudaStream_t stream);
+void launch_nvfp4_cvt_probe_120a(const float* in_f32, uint32_t* out_u32, cudaStream_t stream);
+}  // namespace seppia::test::l0
+#endif
 
 using namespace seppia;
 using namespace seppia::test::l0;
@@ -2423,6 +2433,84 @@ void run_prefill_wgemm_bench(const GpuContext& ctx) {
                      });
     };
 
+    auto run_nvfp4_case = [&](const char* name, const moe::Shape& sh,
+                              std::initializer_list<int> tok_list) {
+        if (!moe::wgemm_nvfp4_supported(weights::ExpertFormat::nvfp4,
+                                        weights::GateUpLayout::interleaved, true, pol, sh) ||
+            !moe::wgemm_nvfp4_supported(weights::ExpertFormat::nvfp4,
+                                        weights::GateUpLayout::interleaved, false, pol, sh)) {
+            return;
+        }
+        const std::size_t up_code_bytes =
+            static_cast<std::size_t>(sh.experts) * 2 * sh.inter * (sh.hidden / 2);
+        const std::size_t dn_code_bytes =
+            static_cast<std::size_t>(sh.experts) * sh.hidden * (sh.inter / 2);
+        const std::size_t up_sc_bytes =
+            static_cast<std::size_t>(sh.experts) * 2 * sh.inter * (sh.hidden / 16);
+        const std::size_t dn_sc_bytes =
+            static_cast<std::size_t>(sh.experts) * sh.hidden * (sh.inter / 16);
+
+        DeviceArray<uint8_t> w13(up_code_bytes), w2(dn_code_bytes);
+        DeviceArray<uint8_t> w13_sc(up_sc_bytes), w2_sc(dn_sc_bytes);
+        DeviceArray<float> w13_f(std::vector<float>(static_cast<std::size_t>(sh.experts), 0.01f));
+        DeviceArray<float> w2_f(std::vector<float>(static_cast<std::size_t>(sh.experts), 0.01f));
+        CUDA_CHECK(cudaMemsetAsync(w13.get(), 0x22, w13.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(w2.get(), 0x22, w2.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(w13_sc.get(), 0x38, w13_sc.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(w2_sc.get(), 0x38, w2_sc.bytes(), ctx.stream.get()));
+        weights::Expert ex{};
+        ex.w13 = w13.get();
+        ex.w13_scale = w13_sc.get();
+        ex.w13_factor = w13_f.get();
+        ex.w2 = w2.get();
+        ex.w2_scale = w2_sc.get();
+        ex.w2_factor = w2_f.get();
+        ex.w13_format = weights::ExpertFormat::nvfp4;
+        ex.w2_format = weights::ExpertFormat::nvfp4;
+        ex.gate_up = weights::GateUpLayout::interleaved;
+
+        bench_tokens(
+            name, sh, up_code_bytes + up_sc_bytes, dn_code_bytes + dn_sc_bytes, tok_list,
+            [&](int tokens, const moe::RouteWork& work, const DeviceArray<uint16_t>& d_x,
+                DeviceArray<uint16_t>& d_act, DeviceArray<uint16_t>& d_down) {
+                DeviceArray<uint8_t> d_x_c(static_cast<std::size_t>(tokens) * (sh.hidden / 2));
+                DeviceArray<uint8_t> d_x_s(static_cast<std::size_t>(tokens) * (sh.hidden / 16));
+                DeviceArray<float> d_x_f(static_cast<std::size_t>(tokens));
+                DeviceArray<uint8_t> d_a_c(static_cast<std::size_t>(tokens) * sh.top_k *
+                                           (sh.inter / 2));
+                DeviceArray<uint8_t> d_a_s(static_cast<std::size_t>(tokens) * sh.top_k *
+                                           (sh.inter / 16));
+                DeviceArray<float> d_a_f(static_cast<std::size_t>(tokens) * sh.top_k);
+                moe::quantize_nvfp4(d_x.get(), tokens, sh.hidden, d_x_c.get(), d_x_s.get(),
+                                    d_x_f.get(), ctx.stream.get());
+                moe::wgemm_gate_up_nvfp4(ex, d_x_c.get(), d_x_s.get(), d_x_f.get(), tokens, work,
+                                         d_act.get(), pol, ctx.stream.get());
+                moe::quantize_nvfp4(d_act.get(), tokens * sh.top_k, sh.inter, d_a_c.get(),
+                                    d_a_s.get(), d_a_f.get(), ctx.stream.get());
+                const double up_us = bench_stream_avg_us(
+                    ctx.stream.get(), 3, 15,
+                    [&](int) {
+                        moe::wgemm_gate_up_nvfp4(ex, d_x_c.get(), d_x_s.get(), d_x_f.get(), tokens,
+                                                 work, d_act.get(), pol, ctx.stream.get());
+                    },
+                    true);
+                const double dn_us = bench_stream_avg_us(
+                    ctx.stream.get(), 3, 15,
+                    [&](int) {
+                        moe::wgemm_down_nvfp4(ex, d_a_c.get(), d_a_s.get(), d_a_f.get(), tokens,
+                                              work, d_down.get(), pol, ctx.stream.get());
+                    },
+                    true);
+                return std::pair{up_us, dn_us};
+            });
+    };
+
+    run_nvfp4_case("qwen4 nvfp4 W4A4", k_q4, {64, 256, 512, 1024, 4096});
+    run_fp8_case("qwen4 nvfp4 W4A8", k_q4, weights::ExpertFormat::nvfp4,
+                 weights::GateUpLayout::interleaved, {64, 256, 512, 1024, 4096});
+    run_nvfp4_case("inkling2 nvfp4 W4A4", k_i2, {64, 256, 512, 1024, 4096});
+    run_fp8_case("inkling2 nvfp4 W4A8", k_i2, weights::ExpertFormat::nvfp4,
+                 weights::GateUpLayout::interleaved, {64, 256, 512, 1024, 4096});
     run_fp8_case("qwen4 fp8_block", k_q4, weights::ExpertFormat::fp8_block,
                  weights::GateUpLayout::split, {512, 2048, 4096});
     run_q8_case("qwen4 q4_k/q6_k", weights::ExpertFormat::q4_k, weights::ExpertFormat::q6_k,
@@ -2431,8 +2519,6 @@ void run_prefill_wgemm_bench(const GpuContext& ctx) {
                 {512, 2048, 4096});
     run_q8_case("qwen4 iq4_xs/q4_k", weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k,
                 {512, 2048, 4096});
-    run_fp8_case("inkling2 nvfp4", k_i2, weights::ExpertFormat::nvfp4,
-                 weights::GateUpLayout::interleaved, {512, 2048});
     run_fp8_case("inkling2 mxfp8", k_i2, weights::ExpertFormat::mxfp8,
                  weights::GateUpLayout::interleaved, {512, 2048});
 }
@@ -3145,6 +3231,495 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_nvfp4_mma_atom_120a(const GpuContext& ctx) {
+#ifndef SEPPIA_HAS_SM120A
+    (void)ctx;
+    std::printf("SKIP nvfp4_mma_atom_120a: built without sm_120a/sm_120f\n");
+    return true;
+#else
+    if (!ctx.facts.has_block_scaled_mma) {
+        std::printf("SKIP nvfp4_mma_atom_120a: GPU cc=%d lacks block_scaled_mma\n",
+                    ctx.facts.cc());
+        return true;
+    }
+
+    auto e2m1_f32 = [](uint8_t nib) noexcept -> float {
+        constexpr float k_mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        const float v = k_mag[nib & 7u];
+        return (nib & 8u) ? -v : v;
+    };
+    constexpr uint8_t k_ue4m3_vals[8] = {0x38u, 0x3Au, 0x3Cu, 0x3Eu, 0x40u, 0x42u, 0x44u, 0x46u};
+
+    {
+        const std::vector<float> in_vals = {0.0f, 0.5f, 1.5f, -4.0f, 6.0f, -6.0f, 100.0f, -100.0f};
+        const uint32_t want = 0xF7F7E310u;
+        DeviceArray<float> d_in(in_vals);
+        DeviceArray<uint32_t> d_out(1);
+        launch_nvfp4_cvt_probe_120a(d_in.get(), d_out.get(), ctx.stream.get());
+        ctx.sync();
+        const uint32_t got = d_out.download()[0];
+        const bool pass = (got == want);
+        std::printf("%s nvfp4_cvt_120a: got=0x%08x want=0x%08x\n", pass ? "PASS" : "FAIL", got,
+                    want);
+        if (!pass) return false;
+    }
+
+    DeviceArray<uint8_t> d_ac(16 * 32), d_as(16 * 4), d_bc(8 * 32), d_bs(8 * 4);
+    DeviceArray<float> d_c(16 * 8);
+    float max_impulse_err = 0.0f;
+
+    std::vector<uint8_t> ac(16 * 32, 0), as(16 * 4, 0), bc(8 * 32, 0), bs(8 * 4, 0);
+    for (int tid_a = 0; tid_a < 2; ++tid_a) {
+        for (int tid_b = 0; tid_b < 4; ++tid_b) {
+            for (int m = 0; m < 16; ++m) {
+                for (int k_blk = 0; k_blk < 4; ++k_blk) {
+                    std::fill(ac.begin(), ac.end(), 0u);
+                    std::fill(as.begin(), as.end(), 0u);
+                    std::fill(bc.begin(), bc.end(), 0u);
+                    std::fill(bs.begin(), bs.end(), 0u);
+
+                    const int n_sel = (m + k_blk + tid_a + tid_b) & 7;
+                    const uint8_t a_code = static_cast<uint8_t>(((m * 3 + k_blk + 1) % 7) + 1);
+                    const uint8_t b_code =
+                        static_cast<uint8_t>((((n_sel * 5 + k_blk + 1) % 7) + 1) |
+                                             (((m ^ n_sel) & 1) ? 8u : 0u));
+                    const uint8_t a_sc = k_ue4m3_vals[(m + k_blk) & 7];
+                    const uint8_t b_sc = k_ue4m3_vals[(n_sel * 3 + k_blk) & 7];
+
+                    const int k_pos = k_blk * 16 + ((m * 3 + n_sel) & 15);
+                    const int byte_idx = k_pos >> 1;
+                    const uint8_t a_pack =
+                        (k_pos & 1) ? static_cast<uint8_t>(a_code << 4) : a_code;
+                    const uint8_t b_pack =
+                        (k_pos & 1) ? static_cast<uint8_t>(b_code << 4) : b_code;
+                    ac[static_cast<std::size_t>(m) * 32 + byte_idx] = a_pack;
+                    bc[static_cast<std::size_t>(n_sel) * 32 + byte_idx] = b_pack;
+                    as[static_cast<std::size_t>(m) * 4 + k_blk] = a_sc;
+                    bs[static_cast<std::size_t>(n_sel) * 4 + k_blk] = b_sc;
+
+                    d_ac.upload(ac);
+                    d_as.upload(as);
+                    d_bc.upload(bc);
+                    d_bs.upload(bs);
+                    launch_nvfp4_mma_probe_120a(tid_a, tid_b, d_ac.get(), d_as.get(), d_bc.get(),
+                                                d_bs.get(), d_c.get(), ctx.stream.get());
+                    ctx.sync();
+                    const auto got = d_c.download();
+                    const float expected = e2m1_f32(a_code) * fp8_e4m3_to_f32(a_sc) *
+                                           e2m1_f32(b_code) * fp8_e4m3_to_f32(b_sc);
+                    for (int rm = 0; rm < 16; ++rm) {
+                        for (int rn = 0; rn < 8; ++rn) {
+                            const float want = (rm == m && rn == n_sel) ? expected : 0.0f;
+                            max_impulse_err = std::max(
+                                max_impulse_err,
+                                std::fabs(got[static_cast<std::size_t>(rm) * 8 + rn] - want));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Rng rng(1204);
+    float max_dense_err = 0.0f;
+    for (int tid_a = 0; tid_a < 2; ++tid_a) {
+        for (int tid_b = 0; tid_b < 4; ++tid_b) {
+            for (uint8_t& c : ac) c = static_cast<uint8_t>(rng.next());
+            for (uint8_t& c : bc) c = static_cast<uint8_t>(rng.next());
+            for (uint8_t& s : as) s = k_ue4m3_vals[rng.next() & 7];
+            for (uint8_t& s : bs) s = k_ue4m3_vals[rng.next() & 7];
+            d_ac.upload(ac);
+            d_as.upload(as);
+            d_bc.upload(bc);
+            d_bs.upload(bs);
+            launch_nvfp4_mma_probe_120a(tid_a, tid_b, d_ac.get(), d_as.get(), d_bc.get(),
+                                        d_bs.get(), d_c.get(), ctx.stream.get());
+            ctx.sync();
+            const auto got = d_c.download();
+            for (int m = 0; m < 16; ++m) {
+                for (int n = 0; n < 8; ++n) {
+                    float ref = 0.0f;
+                    for (int kb = 0; kb < 4; ++kb) {
+                        float blk_dot = 0.0f;
+                        for (int j = 0; j < 16; ++j) {
+                            const int k = kb * 16 + j;
+                            const uint8_t ab = ac[static_cast<std::size_t>(m) * 32 + (k >> 1)];
+                            const uint8_t bb = bc[static_cast<std::size_t>(n) * 32 + (k >> 1)];
+                            const uint8_t an = (k & 1) ? (ab >> 4) : (ab & 0xFu);
+                            const uint8_t bn = (k & 1) ? (bb >> 4) : (bb & 0xFu);
+                            blk_dot += e2m1_f32(an) * e2m1_f32(bn);
+                        }
+                        ref += blk_dot * fp8_e4m3_to_f32(as[static_cast<std::size_t>(m) * 4 + kb]) *
+                               fp8_e4m3_to_f32(bs[static_cast<std::size_t>(n) * 4 + kb]);
+                    }
+                    max_dense_err = std::max(
+                        max_dense_err, std::fabs(got[static_cast<std::size_t>(m) * 8 + n] - ref));
+                }
+            }
+        }
+    }
+
+    const bool pass = (max_impulse_err == 0.0f && max_dense_err == 0.0f);
+    std::printf("%s nvfp4_mma_atom_120a: impulse_err=%.1f dense_err=%.1f (exact 0.0f)\n",
+                pass ? "PASS" : "FAIL", max_impulse_err, max_dense_err);
+    return pass;
+#endif
+}
+
+bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    if (!moe::wgemm_nvfp4_supported(weights::ExpertFormat::nvfp4,
+                                    weights::GateUpLayout::interleaved, true, pol,
+                                    nn::moe_shape(ModelConfig::qwen4_35b_a3b()))) {
+        return true;
+    }
+
+    bool ok = true;
+    for (int cols : {512, 1152, 1536, 2048, 2304, 4096, 8192, 9216}) {
+        const int rows = 12;
+        std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(rows) * cols, 1.0);
+        x[static_cast<std::size_t>(1) * cols + 7] = 1024.0f;
+        for (int c = 0; c < cols; ++c) x[static_cast<std::size_t>(2) * cols + c] = 0.0f;
+        for (int c = 0; c < cols; ++c) x[static_cast<std::size_t>(3) * cols + c] = 1e-37f;
+        x[static_cast<std::size_t>(4) * cols + 0] = std::numeric_limits<float>::quiet_NaN();
+        x[static_cast<std::size_t>(4) * cols + 1] = std::numeric_limits<float>::infinity();
+        x[static_cast<std::size_t>(4) * cols + 2] = -std::numeric_limits<float>::infinity();
+        for (int c = 0; c < cols; ++c) {
+            x[static_cast<std::size_t>(5) * cols + c] =
+                (c & 1) ? std::numeric_limits<float>::quiet_NaN()
+                        : std::numeric_limits<float>::infinity();
+        }
+
+        std::vector<uint16_t> x_bf(x.size());
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            if (std::isnan(x[i])) {
+                x_bf[i] = 0x7FC0u;
+            } else if (std::isinf(x[i])) {
+                x_bf[i] = x[i] > 0.0f ? 0x7F80u : 0xFF80u;
+            } else {
+                x_bf[i] = f32_to_bf16(x[i]);
+            }
+        }
+
+        DeviceArray<uint16_t> d_x(x_bf);
+        DeviceArray<uint8_t> d_codes(static_cast<std::size_t>(rows) * (cols / 2));
+        DeviceArray<uint8_t> d_scales(static_cast<std::size_t>(rows) * (cols / 16));
+        DeviceArray<float> d_factors(static_cast<std::size_t>(rows));
+        moe::quantize_nvfp4(d_x.get(), rows, cols, d_codes.get(), d_scales.get(), d_factors.get(),
+                            ctx.stream.get());
+        ctx.sync();
+
+        const auto codes = d_codes.download();
+        const auto scales = d_scales.download();
+        const auto factors = d_factors.download();
+
+        int bad_scales = 0;
+        for (uint8_t s : scales) {
+            if (s == 0x7Fu || (s & 0x80u) != 0u) ++bad_scales;
+        }
+        int bad_factors = 0;
+        for (float f : factors) {
+            if (!std::isfinite(f) || f < 0.0f) ++bad_factors;
+        }
+        bool special_ok = (factors[2] == 0.0f && factors[3] == 0.0f && factors[5] == 0.0f &&
+                           factors[4] > 0.0f && std::isfinite(factors[4]));
+
+        std::vector<float> deq(static_cast<std::size_t>(cols));
+        double max_rel = 0.0;
+        for (int r : {0, 1, 6, 11}) {
+            model::dequant_nvfp4_native_row_f32(
+                &codes[static_cast<std::size_t>(r) * (cols / 2)],
+                &scales[static_cast<std::size_t>(r) * (cols / 16)], cols, deq.data(), factors[r]);
+            std::vector<double> ref(static_cast<std::size_t>(cols));
+            for (int c = 0; c < cols; ++c) ref[c] = x[static_cast<std::size_t>(r) * cols + c];
+            max_rel = std::max(max_rel, rel_l2(deq, ref));
+        }
+
+        const bool pass =
+            (bad_scales == 0 && bad_factors == 0 && special_ok && max_rel < 0.14);
+        std::printf("%s quantize_nvfp4 cols=%d: bad_sc=%d bad_f=%d special=%d rel_l2=%.4f\n",
+                    pass ? "PASS" : "FAIL", cols, bad_scales, bad_factors, special_ok ? 1 : 0,
+                    max_rel);
+        ok &= pass;
+    }
+    return ok;
+}
+
+bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    constexpr moe::Shape k_q4 = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
+    constexpr moe::Shape k_i2{};
+    constexpr moe::Shape k_gen{.hidden = 1536, .inter = 512, .experts = 64, .top_k = 4, .softcap_act = false};
+
+    if (!moe::wgemm_nvfp4_supported(weights::ExpertFormat::nvfp4,
+                                    weights::GateUpLayout::interleaved, true, pol, k_q4)) {
+        SEPPIA_TEST_CHECK(!moe::wgemm_nvfp4_supported(weights::ExpertFormat::nvfp4,
+                                                      weights::GateUpLayout::interleaved, false,
+                                                      pol, k_q4));
+        std::printf("PASS wgemm_nvfp4_120a fallback check (cc=%d, block_scaled_mma=%d)\n",
+                    ctx.facts.cc(), pol.block_scaled_mma ? 1 : 0);
+        return true;
+    }
+
+    bool ok = true;
+    auto run_shape = [&](const char* label, const moe::Shape& sh,
+                         std::initializer_list<int> tok_list) {
+        const ExpertMatrix w13 =
+            make_expert_matrix(rng, 2 * sh.inter, sh.hidden, weights::ExpertFormat::nvfp4, 0.03);
+        const ExpertMatrix w2 =
+            make_expert_matrix(rng, sh.hidden, sh.inter, weights::ExpertFormat::nvfp4, 0.03);
+        const weights::Expert ex = make_expert_desc(w13, w2, weights::GateUpLayout::interleaved);
+        const auto w13_codes = w13.codes->download();
+        const auto w13_scales = w13.scales->download();
+        const auto w13_factor = w13.factor->download();
+        const auto w2_codes = w2.codes->download();
+        const auto w2_scales = w2.scales->download();
+        const auto w2_factor = w2.factor->download();
+
+        for (int tokens : tok_list) {
+            std::vector<float> logits(static_cast<std::size_t>(tokens) * sh.experts);
+            for (float& v : logits) v = static_cast<float>(rng.normal() * 2.0);
+            for (int t = 0; t < tokens; ++t) {
+                for (int e = k_e_alloc; e < sh.experts; ++e) {
+                    logits[static_cast<std::size_t>(t) * sh.experts + e] = -1e30f;
+                }
+            }
+            const std::vector<float> x =
+                randn_bf16(rng, static_cast<std::size_t>(tokens) * sh.hidden, 1.0);
+
+            DeviceArray<float> d_logits(logits),
+                d_wts(static_cast<std::size_t>(tokens) * sh.top_k);
+            DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * sh.top_k),
+                d_counts(sh.experts);
+            DeviceArray<uint16_t> d_x(to_bf16(x)),
+                d_act(static_cast<std::size_t>(tokens) * sh.top_k * sh.inter),
+                d_down(static_cast<std::size_t>(tokens) * sh.top_k * sh.hidden);
+            DeviceArray<uint8_t> d_xc(static_cast<std::size_t>(tokens) * (sh.hidden / 2)),
+                d_xs(static_cast<std::size_t>(tokens) * (sh.hidden / 16));
+            DeviceArray<float> d_xf(static_cast<std::size_t>(tokens));
+            DeviceArray<uint8_t> d_ac(static_cast<std::size_t>(tokens) * sh.top_k * (sh.inter / 2)),
+                d_as(static_cast<std::size_t>(tokens) * sh.top_k * (sh.inter / 16));
+            DeviceArray<float> d_af(static_cast<std::size_t>(tokens) * sh.top_k);
+
+            const moe::WorkspaceBytes wb = moe::workspace_bytes(pol, 8, tokens, sh);
+            DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+            DeviceArray<uint32_t> counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+            moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+            const moe::RouteWork work = moe::bind_route_work(ws, tokens, sh);
+
+            moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_counts.get(),
+                      ctx.stream.get(), sh, !sh.softcap_act);
+            moe::route(d_idx.get(), tokens, work, ctx.stream.get());
+            moe::quantize_nvfp4(d_x.get(), tokens, sh.hidden, d_xc.get(), d_xs.get(), d_xf.get(),
+                                ctx.stream.get());
+            moe::wgemm_gate_up_nvfp4(ex, d_xc.get(), d_xs.get(), d_xf.get(), tokens, work,
+                                     d_act.get(), pol, ctx.stream.get());
+            moe::quantize_nvfp4(d_act.get(), tokens * sh.top_k, sh.inter, d_ac.get(), d_as.get(),
+                                d_af.get(), ctx.stream.get());
+            moe::wgemm_down_nvfp4(ex, d_ac.get(), d_as.get(), d_af.get(), tokens, work,
+                                  d_down.get(), pol, ctx.stream.get());
+            ctx.sync();
+
+            const auto idx = d_idx.download();
+            const auto xc = d_xc.download();
+            const auto xs = d_xs.download();
+            const auto xf = d_xf.download();
+            const auto ac = d_ac.download();
+            const auto as = d_as.download();
+            const auto af = d_af.download();
+            const auto act_g = bf16_download(d_act);
+            const auto down_g = bf16_download(d_down);
+
+            std::vector<int32_t> pdst(static_cast<std::size_t>(tokens) * sh.top_k);
+            CUDA_CHECK(cudaMemcpy(pdst.data(), work.pair_dst, pdst.size() * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost));
+            std::vector<int> pos_of(static_cast<std::size_t>(tokens) * sh.top_k);
+            for (int pp = 0; pp < tokens * sh.top_k; ++pp) pos_of[pdst[pp]] = pp;
+
+            std::vector<float> got_a, got_d, xq_row(sh.hidden), aq_row(sh.inter);
+            std::vector<float> grow(sh.hidden), urow(sh.hidden), drow(sh.inter);
+            std::vector<double> ref_a, ref_d;
+            const int t_step = std::max(1, tokens / 8);
+            const int i_step = std::max(1, sh.inter / 16);
+            const int n_step = std::max(1, sh.hidden / 16);
+            for (int t = 0; t < tokens; t += t_step) {
+                model::dequant_nvfp4_native_row_f32(
+                    &xc[static_cast<std::size_t>(t) * (sh.hidden / 2)],
+                    &xs[static_cast<std::size_t>(t) * (sh.hidden / 16)], sh.hidden, xq_row.data(),
+                    xf[t]);
+                for (int k = 0; k < sh.top_k; ++k) {
+                    const int dst = t * sh.top_k + k;
+                    const int e = idx[dst];
+                    const int pp = pos_of[dst];
+                    for (int i = 0; i < sh.inter; i += i_step) {
+                        const std::size_t gr = static_cast<std::size_t>(e) * 2 * sh.inter + 2 * i;
+                        const std::size_t ur = gr + 1;
+                        model::dequant_nvfp4_native_row_f32(
+                            &w13_codes[gr * (sh.hidden / 2)], &w13_scales[gr * (sh.hidden / 16)],
+                            sh.hidden, grow.data(), w13_factor[e]);
+                        model::dequant_nvfp4_native_row_f32(
+                            &w13_codes[ur * (sh.hidden / 2)], &w13_scales[ur * (sh.hidden / 16)],
+                            sh.hidden, urow.data(), w13_factor[e]);
+                        double g = 0.0, u = 0.0;
+                        for (int c = 0; c < sh.hidden; ++c) {
+                            g += static_cast<double>(grow[c]) * xq_row[c];
+                            u += static_cast<double>(urow[c]) * xq_row[c];
+                        }
+                        const double act_v = sh.softcap_act
+                                                 ? swiglu_ref(g, u)
+                                                 : (g / (1.0 + std::exp(-g))) * u;
+                        ref_a.push_back(act_v);
+                        got_a.push_back(act_g[static_cast<std::size_t>(pp) * sh.inter + i]);
+                    }
+                    model::dequant_nvfp4_native_row_f32(
+                        &ac[static_cast<std::size_t>(pp) * (sh.inter / 2)],
+                        &as[static_cast<std::size_t>(pp) * (sh.inter / 16)], sh.inter,
+                        aq_row.data(), af[pp]);
+                    for (int n = 0; n < sh.hidden; n += n_step) {
+                        const std::size_t dr = static_cast<std::size_t>(e) * sh.hidden + n;
+                        model::dequant_nvfp4_native_row_f32(
+                            &w2_codes[dr * (sh.inter / 2)], &w2_scales[dr * (sh.inter / 16)],
+                            sh.inter, drow.data(), w2_factor[e]);
+                        double acc = 0.0;
+                        for (int c = 0; c < sh.inter; ++c) {
+                            acc += static_cast<double>(drow[c]) * aq_row[c];
+                        }
+                        ref_d.push_back(acc);
+                        got_d.push_back(down_g[static_cast<std::size_t>(dst) * sh.hidden + n]);
+                    }
+                }
+            }
+            const double rms_a = rms(ref_a);
+            const double rms_d = rms(ref_d);
+            char what[96];
+            std::snprintf(what, sizeof(what), "wgemm_gate_up_nvfp4 %s T=%d", label, tokens);
+            ok &= OracleCheck{what, 1.0 / 64.0, 2e-3 + 2e-3 * rms_a, 1.0}(got_a, ref_a);
+            std::snprintf(what, sizeof(what), "wgemm_down_nvfp4 %s T=%d", label, tokens);
+            ok &= OracleCheck{what, 1.0 / 64.0, 1e-3 + 2e-3 * rms_d, 1.0}(got_d, ref_d);
+        }
+    };
+
+    run_shape("qwen4", k_q4, {9, 16, 17, 31, 32, 33, 64, 127, 128, 129, 256, 512, 513, 1024, 4096});
+    run_shape("inkling2", k_i2, {17, 64, 513, 1024});
+    run_shape("generic", k_gen, {33, 129, 513});
+
+    {
+        const ExpertMatrix w13 =
+            make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::nvfp4, 0.03);
+        const ExpertMatrix w2 =
+            make_expert_matrix(rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::nvfp4, 0.03);
+        nn::MoE moe_layer{};
+        moe_layer.experts = make_expert_desc(w13, w2, weights::GateUpLayout::interleaved);
+        moe_layer.facts = &ctx.facts;
+        moe_layer.paths = &ctx.paths;
+        moe_layer.shape = k_q4;
+
+        gpu::Paths fp8_paths = ctx.paths;
+        fp8_paths.moe_mma = gpu::MoeMmaPath::bf16_dequant;
+        nn::MoE moe_fp8 = moe_layer;
+        moe_fp8.paths = &fp8_paths;
+
+        const int measure_tok = 600;
+        const float dummy_logit = 0.0f;
+        nn::Ctx m_nv = nn::Ctx::measure();
+        moe_layer.prefill(m_nv, nn::Tensor<const __nv_bfloat16>{nullptr, measure_tok, k_q4.hidden},
+                          &dummy_logit,
+                          nn::Tensor<__nv_bfloat16>{nullptr, measure_tok, k_q4.hidden}, {}, nullptr,
+                          true);
+        nn::Ctx m_fp8 = nn::Ctx::measure();
+        moe_fp8.prefill(m_fp8, nn::Tensor<const __nv_bfloat16>{nullptr, measure_tok, k_q4.hidden},
+                        &dummy_logit,
+                        nn::Tensor<__nv_bfloat16>{nullptr, measure_tok, k_q4.hidden}, {}, nullptr,
+                        true);
+        const bool scratch_ok = m_nv.total_bytes() < m_fp8.total_bytes();
+        std::printf("%s nn::MoE::prefill nvfp4 scratch: nvfp4=%zu B < fp8=%zu B\n",
+                    scratch_ok ? "PASS" : "FAIL", m_nv.total_bytes(), m_fp8.total_bytes());
+        ok &= scratch_ok;
+
+        DeviceArray<uint8_t> scratch_buf(m_nv.total_bytes());
+        DeviceArray<uint8_t> scratch_ref(m_fp8.total_bytes());
+        for (int tokens : {8, 64}) {
+            std::vector<float> logits(static_cast<std::size_t>(tokens) * k_q4.experts, -1e30f);
+            for (int t = 0; t < tokens; ++t) {
+                for (int e = 0; e < k_e_alloc; ++e) {
+                    logits[static_cast<std::size_t>(t) * k_q4.experts + e] =
+                        static_cast<float>(rng.normal() * 2.0);
+                }
+            }
+            const std::vector<float> x =
+                randn_bf16(rng, static_cast<std::size_t>(tokens) * k_q4.hidden, 1.0);
+            DeviceArray<float> d_logits(logits);
+            DeviceArray<uint16_t> d_x(to_bf16(x));
+            DeviceArray<uint16_t> d_out_nv(static_cast<std::size_t>(tokens) * k_q4.hidden);
+            DeviceArray<uint16_t> d_out_ref(static_cast<std::size_t>(tokens) * k_q4.hidden);
+
+            nn::Ctx c_nv = nn::Ctx::over(scratch_buf.get(), scratch_buf.bytes(), ctx.stream.get());
+            moe_layer.prefill(
+                c_nv,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x.get()), tokens, k_q4.hidden},
+                d_logits.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_nv.get()), tokens,
+                                          k_q4.hidden},
+                {}, nullptr, true);
+
+            nn::Ctx c_ref =
+                nn::Ctx::over(scratch_ref.get(), scratch_ref.bytes(), ctx.stream.get());
+            moe_fp8.prefill(
+                c_ref,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x.get()), tokens, k_q4.hidden},
+                d_logits.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()),
+                                          tokens, k_q4.hidden},
+                {}, nullptr, true);
+            ctx.sync();
+
+            const auto got_nv = bf16_download(d_out_nv);
+            if (tokens <= 8) {
+                DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * k_q4.top_k),
+                    d_cnt(k_q4.experts);
+                DeviceArray<float> d_wts(static_cast<std::size_t>(tokens) * k_q4.top_k);
+                DeviceArray<uint16_t> d_act(static_cast<std::size_t>(tokens) * k_q4.top_k *
+                                            k_q4.inter),
+                    d_dn(static_cast<std::size_t>(tokens) * k_q4.top_k * k_q4.hidden),
+                    d_bf_out(static_cast<std::size_t>(tokens) * k_q4.hidden);
+                const moe::WorkspaceBytes wb = moe::workspace_bytes(pol, 8, tokens, k_q4);
+                DeviceArray<uint8_t> rscr(wb.scratch_bytes);
+                moe::Workspace rws{rscr.get(), rscr.bytes(), nullptr, 0};
+                const moe::RouteWork rwork = moe::bind_route_work(rws, tokens, k_q4);
+                moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_cnt.get(),
+                          ctx.stream.get(), k_q4, true);
+                moe::route(d_idx.get(), tokens, rwork, ctx.stream.get());
+                moe::wgemm_gate_up(moe_layer.experts, d_x.get(), tokens, rwork, d_act.get(), pol,
+                                   ctx.stream.get());
+                moe::wgemm_down(moe_layer.experts, d_act.get(), tokens, rwork, d_dn.get(), pol,
+                                ctx.stream.get());
+                moe::combine(d_dn.get(), d_wts.get(), tokens, d_bf_out.get(), ctx.stream.get(),
+                             k_q4);
+                ctx.sync();
+                const auto got_bf = bf16_download(d_bf_out);
+                std::vector<double> ref_d(got_bf.begin(), got_bf.end());
+                const double l2 = rel_l2(got_nv, ref_d);
+                const bool pass = std::isfinite(l2) && l2 == 0.0;
+                std::printf("%s nn::MoE::prefill end-to-end T=%d (W4A16 exact): rel_l2=%.6f\n",
+                            pass ? "PASS" : "FAIL", tokens, l2);
+                ok &= pass;
+            } else {
+                const auto got_ref = bf16_download(d_out_ref);
+                std::vector<double> ref_d(got_ref.begin(), got_ref.end());
+                const double l2 = rel_l2(got_nv, ref_d);
+                const bool pass = std::isfinite(l2) && l2 < 0.22;
+                std::printf("%s nn::MoE::prefill end-to-end T=%d (W4A4 vs W4A8): rel_l2=%.5f\n",
+                            pass ? "PASS" : "FAIL", tokens, l2);
+                ok &= pass;
+            }
+        }
+    }
+
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -3161,8 +3736,24 @@ int main() {
             run_moe_bench(ctx);
             return;
         }
+        if (const char* env = std::getenv("SEPPIA_MOE_NVFP4_ONLY");
+            env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+            Rng nv_rng(20261215);
+            bool ok = true;
+            ok &= test_nvfp4_mma_atom_120a(ctx);
+            ok &= test_quantize_nvfp4_120a(ctx, nv_rng);
+            ok &= test_prefill_moe_nvfp4_120a(ctx, nv_rng);
+            SEPPIA_TEST_CHECK(ok);
+            return;
+        }
         Rng rng(1152);
         bool ok = true;
+        {
+            Rng nv_rng(20261215);
+            ok &= test_nvfp4_mma_atom_120a(ctx);
+            ok &= test_quantize_nvfp4_120a(ctx, nv_rng);
+            ok &= test_prefill_moe_nvfp4_120a(ctx, nv_rng);
+        }
 
         const ExpertMatrix w13_nv = make_expert_matrix(rng, 2 * k_i, k_h, weights::ExpertFormat::nvfp4, 0.03);
         const ExpertMatrix w2_nv = make_expert_matrix(rng, k_h, k_i, weights::ExpertFormat::nvfp4, 0.03);

@@ -105,6 +105,35 @@ function(seppia_link target vis)
   endif()
 endfunction()
 
+function(seppia_configure_120a_target target)
+  set_target_properties(${target} PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
+    if((CMAKE_VERSION VERSION_GREATER_EQUAL "3.31.8" AND CMAKE_VERSION VERSION_LESS "4.0") OR
+       CMAKE_VERSION VERSION_GREATER_EQUAL "4.0.2")
+      set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES "120f-real")
+    else()
+      set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES OFF)
+      target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120f,code=sm_120f>"
+      )
+    endif()
+  elseif(CMAKE_VERSION VERSION_LESS "3.31")
+    set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES OFF)
+    foreach(_a IN LISTS _seppia_120a_archs)
+      target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_${_a}a,code=sm_${_a}a>"
+      )
+    endforeach()
+  else()
+    set(_seppia_120_real_archs)
+    foreach(_a IN LISTS _seppia_120a_archs)
+      list(APPEND _seppia_120_real_archs "${_a}a-real")
+    endforeach()
+    set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES "${_seppia_120_real_archs}")
+  endif()
+  seppia_apply_warnings(${target})
+endfunction()
+
 macro(seppia_static_library name)
   set(_seppia_sources ${ARGN})
   set(_seppia_120a_sources ${_seppia_sources})
@@ -123,35 +152,10 @@ macro(seppia_static_library name)
       ${PROJECT_SOURCE_DIR}/include
       ${PROJECT_SOURCE_DIR}/src
     )
-    set_target_properties(${name}_120a PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
-    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
-      if((CMAKE_VERSION VERSION_GREATER_EQUAL "3.31.8" AND CMAKE_VERSION VERSION_LESS "4.0") OR
-         CMAKE_VERSION VERSION_GREATER_EQUAL "4.0.2")
-        set_target_properties(${name}_120a PROPERTIES CUDA_ARCHITECTURES "120f-real")
-      else()
-        set_target_properties(${name}_120a PROPERTIES CUDA_ARCHITECTURES OFF)
-        target_compile_options(${name}_120a PRIVATE
-          "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120f,code=sm_120f>"
-        )
-      endif()
-    elseif(CMAKE_VERSION VERSION_LESS "3.31")
-      set_target_properties(${name}_120a PROPERTIES CUDA_ARCHITECTURES OFF)
-      foreach(_a IN LISTS _seppia_120a_archs)
-        target_compile_options(${name}_120a PRIVATE
-          "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_${_a}a,code=sm_${_a}a>"
-        )
-      endforeach()
-    else()
-      set(_seppia_120_real_archs)
-      foreach(_a IN LISTS _seppia_120a_archs)
-        list(APPEND _seppia_120_real_archs "${_a}a-real")
-      endforeach()
-      set_target_properties(${name}_120a PROPERTIES CUDA_ARCHITECTURES "${_seppia_120_real_archs}")
-    endif()
+    seppia_configure_120a_target(${name}_120a)
     if(TARGET seppia_core_cuda)
       target_link_libraries(${name}_120a PRIVATE seppia_core_cuda)
     endif()
-    seppia_apply_warnings(${name}_120a)
     target_sources(${name} PRIVATE $<TARGET_OBJECTS:${name}_120a>)
   endif()
 endmacro()
@@ -358,6 +362,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/up.cu
     src/kernels/moe/up_120a.cu
     src/kernels/moe/wgemm.cu
+    src/kernels/moe/wgemm_120a.cu
   )
   seppia_link(seppia_kernels_moe PUBLIC seppia_kernels_common seppia_core_cuda)
 
@@ -687,7 +692,17 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
-    seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+    if(SEPPIA_HAS_SM120A_ENABLED)
+      add_library(test_nvfp4_mma_probe_120a OBJECT tests/l0/nvfp4_mma_probe_120a.cu)
+      target_include_directories(test_nvfp4_mma_probe_120a PRIVATE
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/src
+      )
+      seppia_configure_120a_target(test_nvfp4_mma_probe_120a)
+      target_link_libraries(test_nvfp4_mma_probe_120a PRIVATE seppia_core_cuda)
+      target_sources(test_kernels_moe_experts PRIVATE $<TARGET_OBJECTS:test_nvfp4_mma_probe_120a>)
+    endif()
     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
