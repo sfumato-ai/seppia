@@ -35,6 +35,32 @@ inline gpu::GatesRouterPath resolve_gates_router_mode(const gpu::Facts& facts,
     return mode;
 }
 
+__device__ __forceinline__ uint32_t warp_reduce_max_u32(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xFFFFFFFFu, v);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (other > v) v = other;
+    }
+    return v;
+#endif
+}
+
+__device__ __forceinline__ int warp_reduce_min_i32(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_min_sync(0xFFFFFFFFu, v);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const int other = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (other < v) v = other;
+    }
+    return v;
+#endif
+}
+
 template <bool GlobalCg>
 __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict__ logits,
                                                  const float* __restrict__ bias,
@@ -60,31 +86,13 @@ __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict_
     for (int rank = 0; rank < k_tk; ++rank) {
         const uint32_t m01 = ord[0] > ord[1] ? ord[0] : ord[1];
         const uint32_t m23 = ord[2] > ord[3] ? ord[2] : ord[3];
-        uint32_t best_ord = m01 > m23 ? m01 : m23;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        best_ord = __reduce_max_sync(0xFFFFFFFFu, best_ord);
-#else
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, best_ord, off);
-            if (other > best_ord) best_ord = other;
-        }
-#endif
+        const uint32_t best_ord = warp_reduce_max_u32(m01 > m23 ? m01 : m23);
         int my_e = k_exp;
         if (ord[3] == best_ord) my_e = 96 + lane;
         if (ord[2] == best_ord) my_e = 64 + lane;
         if (ord[1] == best_ord) my_e = 32 + lane;
         if (ord[0] == best_ord) my_e = lane;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        const int win_e = __reduce_min_sync(0xFFFFFFFFu, my_e);
-#else
-        int win_e = my_e;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const int other = __shfl_xor_sync(0xFFFFFFFFu, win_e, off);
-            if (other < win_e) win_e = other;
-        }
-#endif
+        const int win_e = warp_reduce_min_i32(my_e);
         const int win_lane = win_e & 31;
         const int win_slot = win_e >> 5;
         float my_s = s[0];

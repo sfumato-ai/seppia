@@ -651,10 +651,8 @@ __host__ __device__ constexpr int gate_counter_base() noexcept {
 
 template <int Cl>
 __host__ __device__ constexpr int router_counter_slot() noexcept {
-    if constexpr (Cl == 128) return 1;
-    if constexpr (Cl == 64) return 2;
-    if constexpr (Cl == 32) return 3;
-    return 4;
+    static_assert(Cl == 64 || Cl == 128);
+    return (Cl == 128) ? 1 : 2;
 }
 
 template <int Cl>
@@ -1193,10 +1191,10 @@ __global__ void __launch_bounds__(k_mix_t_dec) mix_pair_kernel(MixKernelArgs a, 
 }
 
 template <int Cl, int M, l2::Evict Evict>
-__global__ void __launch_bounds__(k_l2_nt, (Cl == 32 && M == 8) ? 1 : 2)
+__global__ void __launch_bounds__(k_l2_nt, 2)
 router_fast_kernel(RouterL2Args rt, uint32_t* __restrict__ cnt_rt) {
+    static_assert(Cl == 64 || Cl == 128);
     constexpr int k_rpc = k_experts / Cl;
-    static_assert(k_rpc * Cl == k_experts && (k_rpc == 1 || k_rpc == 2 || k_rpc == 4));
 
     __shared__ float red[k_l2_nw * 32];
     __shared__ uint32_t s_last;

@@ -180,11 +180,6 @@ int pick_cluster_size_16_or_8() {
 
 }  // namespace
 
-__device__ __forceinline__ uint32_t f32_order_key(float v) {
-    const uint32_t u = __float_as_uint(v);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-}
-
 __device__ __forceinline__ float f32_from_order_key(uint32_t ord) {
     if (ord <= 1u) return __uint_as_float(0x7FC00000u);
     const uint32_t u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
@@ -199,7 +194,7 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const float val = __ldcg(lrow + i * 32 + lane);
-        ord[i] = isnan(val) ? 1u : f32_order_key(val);
+        ord[i] = isnan(val) ? 1u : float_order_key(val);
     }
 
     float sel_v = 0.0f;
@@ -212,16 +207,7 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
         const uint32_t b3 = ord[6] > ord[7] ? ord[6] : ord[7];
         const uint32_t b01 = b0 > b1 ? b0 : b1;
         const uint32_t b23 = b2 > b3 ? b2 : b3;
-        uint32_t best_ord = b01 > b23 ? b01 : b23;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        best_ord = __reduce_max_sync(0xFFFFFFFFu, best_ord);
-#else
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, best_ord, off);
-            if (other > best_ord) best_ord = other;
-        }
-#endif
+        const uint32_t best_ord = warp_reduce_max_u32(b01 > b23 ? b01 : b23);
         int my_e = 256;
         if (ord[7] == best_ord) my_e = 224 + lane;
         if (ord[6] == best_ord) my_e = 192 + lane;
@@ -231,16 +217,7 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
         if (ord[2] == best_ord) my_e = 64 + lane;
         if (ord[1] == best_ord) my_e = 32 + lane;
         if (ord[0] == best_ord) my_e = lane;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        const int win_e = __reduce_min_sync(0xFFFFFFFFu, my_e);
-#else
-        int win_e = my_e;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const int other = __shfl_xor_sync(0xFFFFFFFFu, win_e, off);
-            if (other < win_e) win_e = other;
-        }
-#endif
+        const int win_e = warp_reduce_min_i32(my_e);
         const int win_lane = win_e & 31;
         const int win_slot = win_e >> 5;
         if (lane == win_lane) {
