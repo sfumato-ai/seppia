@@ -4,6 +4,7 @@
 #include "core/parse.h"
 #include "engine/options.h"
 #include "models/common/qcache.h"
+#include "text/grammar.h"
 
 #include <algorithm>
 #include <cctype>
@@ -79,6 +80,17 @@ bool is_option_token(std::string_view token) noexcept {
 bool one_of(std::string_view value, std::initializer_list<std::string_view> names) {
     const std::string lower = parse::ascii_lower(value);
     return std::find(names.begin(), names.end(), lower) != names.end();
+}
+
+bool is_signed_int_token(std::string_view value) noexcept {
+    const std::string_view trimmed = parse::trim_ascii(value);
+    if (trimmed.empty()) return false;
+    std::size_t idx = (trimmed[0] == '-' || trimmed[0] == '+') ? 1 : 0;
+    if (idx >= trimmed.size()) return false;
+    for (; idx < trimmed.size(); ++idx) {
+        if (!std::isdigit(static_cast<unsigned char>(trimmed[idx]))) return false;
+    }
+    return true;
 }
 
 void check_range(double v, double lo, double hi, const char* msg) {
@@ -748,6 +760,13 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               "enforce response_format JSON schemas via XGrammar (default: on)",
               &f.structured_outputs_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
     ap.alias("--no-structured-outputs", "--structured-outputs", "off");
+    ap.option("--thinking-answer-reserve", "N",
+              "tokens reserved for final answer when thinking is enabled (default: 0 = off)",
+              &f.thinking_answer_reserve_tokens);
+    ap.toggle("--thinking-loop-guard", "off|on|N",
+              "force-close thinking on repeated N-gram [8, 128] (default: off, bare/on: 32)",
+              &f.thinking_loop_guard_opt, "on",
+              [](std::string_view v) { return one_of(v, {"off", "on"}) || is_signed_int_token(v); });
     ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)",
                        &f.image_max_tokens);
     ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)",
@@ -790,6 +809,23 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
         throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
     }
+    if (f.thinking_answer_reserve_tokens < 0) {
+        throw std::invalid_argument("--thinking-answer-reserve must be >= 0");
+    }
+    (void)parse_thinking_loop_guard(f.thinking_loop_guard_opt);
+}
+
+int parse_thinking_loop_guard(std::string_view value) {
+    const std::string_view trimmed = parse::trim_ascii(value);
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower == "off") return 0;
+    if (lower == "on") return text::k_default_thinking_loop_ngram_tokens;
+    const int n = parse::number<int>("--thinking-loop-guard", value, trimmed);
+    if (n == 0) return 0;
+    if (n < text::k_min_thinking_loop_ngram_tokens || n > text::k_max_thinking_loop_ngram_tokens) {
+        throw std::invalid_argument("--thinking-loop-guard must be 'off', 'on', 0, or in [8, 128]");
+    }
+    return n;
 }
 
 void add_flags(ArgParser& ap, BenchFlags& f) {

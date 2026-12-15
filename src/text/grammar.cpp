@@ -23,6 +23,16 @@ constexpr int64_t k_grammar_cache_max_bytes = int64_t{256} << 20;
 constexpr int k_grammar_compiler_threads = 4;
 constexpr const char* k_json_object_schema = R"({"type":"object"})";
 constexpr const char* k_leading_ws_regex = R"([ \n\r\t]{0,4})";
+inline constexpr int k_thinking_loop_window_tokens = 2048;
+
+uint64_t hash_ngram(const int32_t* tokens, int count) noexcept {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < count; ++i) {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) + 0x9e3779b97f4a7c15ull;
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
 
 bool contains_token(std::span<const int32_t> ids, int32_t target) noexcept {
     return std::find(ids.begin(), ids.end(), target) != ids.end();
@@ -327,14 +337,17 @@ class GrammarConstraint final : public TokenConstraint {
 
 class ThinkingBudgetConstraint final : public TokenConstraint {
   public:
-    ThinkingBudgetConstraint(int budget_tokens, std::optional<int32_t> think_open_token,
-                             int32_t think_close_token, bool start_in_thinking,
-                             std::shared_ptr<TokenConstraint> inner)
+    ThinkingBudgetConstraint(int budget_tokens, int loop_ngram_tokens,
+                             std::optional<int32_t> think_open_token, int32_t think_close_token,
+                             bool start_in_thinking, std::shared_ptr<TokenConstraint> inner)
         : budget_tokens_(budget_tokens),
+          loop_ngram_tokens_(loop_ngram_tokens),
           think_open_token_(think_open_token),
           think_close_token_(think_close_token),
           inner_(std::move(inner)),
           phase_(start_in_thinking ? Phase::thinking : Phase::waiting_open) {}
+
+    bool triggered_loop_cut() const noexcept { return is_loop_cut_; }
 
     bool is_active() const noexcept override {
         if (phase_ == Phase::forcing_close) return true;
@@ -343,7 +356,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
 
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
         SEPPIA_CHECK(dst_words != nullptr && word_count > 0,
-                     "thinking_budget: invalid bitmask buffer");
+                     "thinking_guard: invalid bitmask buffer");
         if (phase_ == Phase::forcing_close) {
             const int32_t allowed[1] = {think_close_token_};
             set_allowed_tokens(dst_words, word_count, allowed);
@@ -360,12 +373,12 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         if (phase_ == Phase::forcing_close) {
             if (token != think_close_token_) return false;
             if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-            history_.push_back(Step{phase_, think_tokens_, inner_mark});
+            history_.push_back(Step{phase_, think_tokens_, inner_mark, is_loop_cut_});
             phase_ = Phase::done;
             return true;
         }
         if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-        history_.push_back(Step{phase_, think_tokens_, inner_mark});
+        history_.push_back(Step{phase_, think_tokens_, inner_mark, is_loop_cut_});
         if (phase_ == Phase::waiting_open) {
             if (think_open_token_.has_value() && token == *think_open_token_) {
                 phase_ = Phase::thinking;
@@ -376,7 +389,10 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
                 phase_ = Phase::done;
             } else {
                 ++think_tokens_;
-                if (think_tokens_ >= budget_tokens_) phase_ = Phase::forcing_close;
+                const bool hit_budget = budget_tokens_ > 0 && think_tokens_ >= budget_tokens_;
+                const bool hit_loop = loop_ngram_tokens_ > 0 && record_and_detect_loop(token);
+                if (hit_loop) is_loop_cut_ = true;
+                if (hit_budget || hit_loop) phase_ = Phase::forcing_close;
             }
         }
         return true;
@@ -384,18 +400,30 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
 
     void accept(int32_t token) override {
         const bool ok = try_accept(token);
-        SEPPIA_CHECK(ok, "thinking_budget: accepted token violates active constraint");
+        SEPPIA_CHECK(ok, "thinking_guard: accepted token violates active constraint");
     }
 
     int checkpoint() const override { return static_cast<int>(history_.size()); }
 
     void rollback_to(int mark) override {
         const int cur = static_cast<int>(history_.size());
-        SEPPIA_CHECK(mark >= 0 && mark <= cur, "thinking_budget: rollback mark out of range");
+        SEPPIA_CHECK(mark >= 0 && mark <= cur, "thinking_guard: rollback mark out of range");
+        if (loop_ngram_tokens_ > 0) {
+            SEPPIA_CHECK(ngram_hashes_.size() == think_tokens_buf_.size(),
+                         "thinking_guard: hash buffer size mismatch");
+        }
         if (mark == cur) return;
         const Step& s = history_[static_cast<std::size_t>(mark)];
         phase_ = s.prev_phase;
         think_tokens_ = s.prev_think_tokens;
+        is_loop_cut_ = s.prev_is_loop_cut;
+        if (loop_ngram_tokens_ > 0) {
+            const std::size_t target_size = static_cast<std::size_t>(think_tokens_);
+            SEPPIA_CHECK(target_size <= think_tokens_buf_.size(),
+                         "thinking_guard: rollback buffer size out of range");
+            think_tokens_buf_.resize(target_size);
+            ngram_hashes_.resize(target_size);
+        }
         if (inner_ != nullptr) inner_->rollback_to(s.inner_mark);
         history_.resize(static_cast<std::size_t>(mark));
     }
@@ -412,14 +440,42 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         Phase prev_phase = Phase::waiting_open;
         int prev_think_tokens = 0;
         int inner_mark = 0;
+        bool prev_is_loop_cut = false;
     };
 
+    bool record_and_detect_loop(int32_t token) {
+        think_tokens_buf_.push_back(token);
+        const int n = loop_ngram_tokens_;
+        const int total = static_cast<int>(think_tokens_buf_.size());
+        if (total < n) {
+            ngram_hashes_.push_back(uint64_t{0});
+            return false;
+        }
+        const int cur_start = total - n;
+        const uint64_t cur_hash = hash_ngram(think_tokens_buf_.data() + cur_start, n);
+        ngram_hashes_.push_back(cur_hash);
+        const int min_start = std::max(0, cur_start - k_thinking_loop_window_tokens);
+        for (int p = min_start; p < cur_start; ++p) {
+            if (ngram_hashes_[static_cast<std::size_t>(p + n - 1)] != cur_hash) continue;
+            if (std::equal(think_tokens_buf_.begin() + cur_start,
+                           think_tokens_buf_.begin() + total,
+                           think_tokens_buf_.begin() + p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     int budget_tokens_ = 0;
+    int loop_ngram_tokens_ = 0;
     std::optional<int32_t> think_open_token_;
     int32_t think_close_token_ = -1;
     std::shared_ptr<TokenConstraint> inner_;
     Phase phase_ = Phase::waiting_open;
     int think_tokens_ = 0;
+    bool is_loop_cut_ = false;
+    std::vector<int32_t> think_tokens_buf_;
+    std::vector<uint64_t> ngram_hashes_;
     std::vector<Step> history_;
 };
 
@@ -611,12 +667,23 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
     return std::make_shared<GrammarConstraint>(compiled, std::move(cfg));
 }
 
-std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
-    int budget_tokens, std::span<const int32_t> prefill_ids,
-    std::shared_ptr<TokenConstraint> inner) {
-    if (budget_tokens <= 0) return inner;
+bool triggered_thinking_loop_cut(const TokenConstraint* constraint) noexcept {
+    const auto* guard = dynamic_cast<const ThinkingBudgetConstraint*>(constraint);
+    return guard != nullptr && guard->triggered_loop_cut();
+}
 
-    ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
+std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_guard(
+    const ThinkingGuardOptions& options, std::span<const int32_t> prefill_ids,
+    std::shared_ptr<TokenConstraint> inner) {
+    const int budget_tokens = options.budget_tokens > 0 ? options.budget_tokens : 0;
+    const int loop_ngram_tokens = options.loop_ngram_tokens > 0 ? options.loop_ngram_tokens : 0;
+    SEPPIA_CHECK(loop_ngram_tokens == 0 ||
+                     (loop_ngram_tokens >= k_min_thinking_loop_ngram_tokens &&
+                      loop_ngram_tokens <= k_max_thinking_loop_ngram_tokens),
+                 "thinking_guard: loop_ngram_tokens must be <= 0 or in [8, 128]");
+    if (budget_tokens == 0 && loop_ngram_tokens == 0) return inner;
+
+    const ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
     if (!spec.think_close_token.has_value()) return inner;
 
     if (spec.is_inline_tags) {
@@ -624,16 +691,19 @@ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
         const bool start_in_thinking = spec.think_open_token.has_value() &&
                                        contains_token(prefill_ids, *spec.think_open_token);
         return std::make_shared<ThinkingBudgetConstraint>(
-            budget_tokens, spec.think_open_token, *spec.think_close_token, start_in_thinking,
-            std::move(inner));
+            budget_tokens, loop_ngram_tokens, spec.think_open_token, *spec.think_close_token,
+            start_in_thinking, std::move(inner));
     }
 
     if (!spec.think_open_token.has_value() ||
         (spec.trigger_token.has_value() && contains_token(prefill_ids, *spec.trigger_token))) {
         return inner;
     }
+    const bool start_in_thinking = contains_token(prefill_ids, *spec.think_open_token) &&
+                                   !contains_token(prefill_ids, *spec.think_close_token);
     return std::make_shared<ThinkingBudgetConstraint>(
-        budget_tokens, spec.think_open_token, *spec.think_close_token, false, std::move(inner));
+        budget_tokens, loop_ngram_tokens, spec.think_open_token, *spec.think_close_token,
+        start_in_thinking, std::move(inner));
 }
 
 }  // namespace seppia::text

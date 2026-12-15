@@ -8,6 +8,7 @@
 #include "text/grammar.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace httplib {
@@ -24,9 +25,14 @@ struct ServerOptions {
     Sampling sampling{};
     ImageOptions images{};
     bool structured_outputs = true;
+    int thinking_answer_reserve_tokens = 0;
+    int thinking_loop_ngram_tokens = 0;
     std::string api_key;
     std::string cors_origin = "*";
 };
+
+int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
+                              int reserve_tokens) noexcept;
 
 class ChatService {
   public:
@@ -62,6 +68,8 @@ class ChatService {
     const Sampling sampling_defaults_;
     const ImageOptions image_options_;
     const bool structured_outputs_;
+    const int thinking_answer_reserve_tokens_;
+    const int thinking_loop_ngram_tokens_;
     const int64_t created_;
     text::GrammarEngine grammar_;
     Scheduler scheduler_;

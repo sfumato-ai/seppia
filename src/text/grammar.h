@@ -47,6 +47,17 @@ struct GrammarError : std::runtime_error {
     explicit GrammarError(const std::string& message) : std::runtime_error(message) {}
 };
 
+inline constexpr int k_min_thinking_loop_ngram_tokens = 8;
+inline constexpr int k_max_thinking_loop_ngram_tokens = 128;
+inline constexpr int k_default_thinking_loop_ngram_tokens = 32;
+
+struct ThinkingGuardOptions {
+    int budget_tokens = 0;
+    int loop_ngram_tokens = 0;
+};
+
+bool triggered_thinking_loop_cut(const TokenConstraint* constraint) noexcept;
+
 class GrammarEngine {
   public:
     explicit GrammarEngine(const ChatFormat& fmt);
@@ -64,9 +75,9 @@ class GrammarEngine {
                                                             bool enable_thinking,
                                                             std::span<const int32_t> prefill_ids);
 
-    std::shared_ptr<TokenConstraint> wrap_thinking_budget(int budget_tokens,
-                                                          std::span<const int32_t> prefill_ids,
-                                                          std::shared_ptr<TokenConstraint> inner);
+    std::shared_ptr<TokenConstraint> wrap_thinking_guard(const ThinkingGuardOptions& options,
+                                                         std::span<const int32_t> prefill_ids,
+                                                         std::shared_ptr<TokenConstraint> inner);
 
   private:
     struct Impl;

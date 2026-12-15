@@ -204,6 +204,8 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--max-model-len N` *(advanced)* | — | Engine `--ctx` | Override context length reported/enforced by the API (`>= 0`; `0` uses engine context) |
 | `--max-queue N` *(advanced)* | — | `4` | Maximum waiting requests queued behind the active generation job (`>= 0`) |
 | `--structured-outputs [on\|off]`, `--no-structured-outputs` | — | `on` | Enforce OpenAI `response_format` (`json_object` / `json_schema`) via vendored XGrammar (`off` returns HTTP `400`; bare flag sets `on`; `--no-structured-outputs` aliases `off`) |
+| `--thinking-answer-reserve N` | — | `0` (off) | Reserve at least `min(N, max(min(64, max_new_tokens/2), max_new_tokens/3))` tokens for the final answer when thinking is enabled and no explicit request thinking budget is set (`>= 0`) |
+| `--thinking-loop-guard [off\|on\|N]` | — | `off` | Force-close thinking when a trailing `N`-gram repeats within the last 2048 thinking tokens (`off` or `0` disables; bare flag or `on` uses `32`; `N` in `[8, 128]`) |
 | `--log-level LEVEL` | — | `INFO` | Server log verbosity: `TRACE`, `DEBUG`, `INFO`, `WARN` (`WARNING`), `ERROR`, `OFF` (case-insensitive) |
 | `--hud` | — | `false` | Live terminal telemetry panel instead of per-request log lines (requires a TTY) |
 | `--no-banner` *(advanced)* | — | `false` | Suppress the startup banner and load progress HUD |

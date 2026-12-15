@@ -1,4 +1,5 @@
 #include "core/log.h"
+#include "core/perf.h"
 #include "engine/fake.h"
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
@@ -308,7 +309,8 @@ void run_grammar_stress_for_format(const text::ChatFormat& fmt, bool is_qwen) {
                     } else {
                         auto inner = engine.create_constraint(
                             {text::ResponseFormatKind::json_object, "", false}, {});
-                        c = engine.wrap_thinking_budget(4 + (t % 3), {}, std::move(inner));
+                        c = engine.wrap_thinking_guard(
+                            text::ThinkingGuardOptions{4 + (t % 3), 8}, {}, std::move(inner));
                     }
 
                     if (!c) {
@@ -896,12 +898,122 @@ void test_disk_tier_concurrent_stress() {
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
 }
 
+void test_thinking_guard_concurrent_stress() {
+    const text::ChatFormat qfmt = test::make_qwen4_chat_format();
+    const text::ChatFormat ifmt = make_inkling2_test_format();
+    text::GrammarEngine qengine(qfmt);
+    text::GrammarEngine iengine(ifmt);
+    const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
+    const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
+    const int32_t i_open = *ifmt.tokenizer().token_id(models::inkling2::k_content_thinking);
+    const int32_t i_close = *ifmt.tokenizer().token_id(models::inkling2::k_end_message);
+
+    auto collect_plain = [](const text::ChatFormat& fmt) {
+        std::vector<int32_t> ids;
+        const auto& tok = fmt.tokenizer();
+        for (int32_t id = 0; id < static_cast<int32_t>(tok.vocab_size()) && ids.size() < 16; ++id) {
+            if (!tok.is_special(id) && !tok.is_added(id)) ids.push_back(id);
+        }
+        return ids;
+    };
+    const std::vector<int32_t> q_pool = collect_plain(qfmt);
+    const std::vector<int32_t> i_pool = collect_plain(ifmt);
+
+    perf::state().reset();
+    constexpr int k_threads = 16;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                const bool use_qwen = (t & 1) == 0;
+                text::GrammarEngine& eng = use_qwen ? qengine : iengine;
+                const std::vector<int32_t>& pool = use_qwen ? q_pool : i_pool;
+                const int32_t open_tok = use_qwen ? q_open : i_open;
+                const int32_t close_tok = use_qwen ? q_close : i_close;
+                const int ngram = 8 + (t % 5);
+
+                for (int iter = 0; iter < 16; ++iter) {
+                    const std::vector<int32_t> prefill =
+                        (iter & 1) == 0 ? std::vector<int32_t>{open_tok} : std::vector<int32_t>{};
+                    auto c = eng.wrap_thinking_guard(
+                        text::ThinkingGuardOptions{64, ngram}, prefill, nullptr);
+                    if (!c) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    const int start_mark = c->checkpoint();
+                    if (prefill.empty()) {
+                        if (!c->try_accept(open_tok)) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    for (int i = 0; i < ngram; ++i) {
+                        if (!c->try_accept(pool[static_cast<std::size_t>(i)])) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    for (int i = 0; i < ngram - 1; ++i) {
+                        if (!c->try_accept(pool[static_cast<std::size_t>(i)])) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    const int pre_cut = c->checkpoint();
+                    if (!c->try_accept(pool[static_cast<std::size_t>(ngram - 1)]) ||
+                        !text::triggered_thinking_loop_cut(c.get())) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    c->rollback_to(pre_cut);
+                    if (text::triggered_thinking_loop_cut(c.get())) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (!c->try_accept(pool[static_cast<std::size_t>(ngram - 1)]) ||
+                        !c->try_accept(close_tok) || !text::triggered_thinking_loop_cut(c.get())) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    if ((iter & 3) == 0) {
+                        perf::state().note("thinking_loop_cut",
+                                           "repeated thinking n-gram forced close");
+                    }
+                    c->rollback_to(start_mark);
+                    if (text::triggered_thinking_loop_cut(c.get())) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    {
+        std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+        const auto it = perf::state().notes.find("thinking_loop_cut");
+        SEPPIA_TEST_CHECK(it != perf::state().notes.end());
+        SEPPIA_TEST_EQ(it->second.first, static_cast<std::size_t>(k_threads * 4));
+    }
+    perf::state().reset();
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("concurrency", [] {
         test_kernel_attr_cache_stress();
         test_grammar_engine_concurrent_stress();
+        test_thinking_guard_concurrent_stress();
         test_serve_http_sse_concurrent_stress();
         test_serve_backpressure_and_shutdown();
         test_log_and_telemetry_stress();

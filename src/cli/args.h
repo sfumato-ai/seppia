@@ -159,12 +159,14 @@ struct ServeFlags {
     std::string model_id;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
+    std::string thinking_loop_guard_opt = "off";
     std::string api_key;
     std::string api_key_file;
     std::string cors_origin = "*";
     int port = 8003;
     int max_queue = 4;
     int max_model_len = 0;
+    int thinking_answer_reserve_tokens = 0;
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;
@@ -236,6 +238,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& flags, bool
 
 void add_flags(ArgParser& ap, ServeFlags& flags);
 void check_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
+int parse_thinking_loop_guard(std::string_view value);
 
 void add_flags(ArgParser& ap, BenchFlags& flags);
 void check_flags(const BenchFlags& flags);

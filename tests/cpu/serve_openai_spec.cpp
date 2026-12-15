@@ -1,6 +1,8 @@
+#include "core/perf.h"
 #include "engine/fake.h"
 #include "inkling2_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
+#include "serve/chat.h"
 #include "serve/http.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
@@ -16,7 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1502,6 +1506,306 @@ void test_logprobs_end_to_end() {
     }
 }
 
+class ConstraintDrivingEngine final : public Engine {
+  public:
+    ConstraintDrivingEngine(const text::ChatFormat& fmt, bool rollback_before_commit,
+                            bool commit_loop)
+        : fmt_(fmt),
+          rollback_before_commit_(rollback_before_commit),
+          commit_loop_(commit_loop) {}
+
+    std::string_view model_id() const noexcept override { return "qwen4-loop-drive"; }
+    int max_ctx_tokens() const noexcept override { return 8192; }
+    bool has_vision() const noexcept override { return false; }
+    LiveStats live_stats() const override { return {}; }
+
+    GenerateStats generate(
+        const Prompt& prompt, int, const Sampling& sampling, std::span<const int32_t>,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
+        const std::function<void(int)>&,
+        const std::function<void(std::span<const TokenLogprob>)>&) override {
+        const text::Tokenizer& tok = fmt_.tokenizer();
+        const int32_t think_close = *tok.token_id("</think>");
+        const int32_t im_end = *tok.token_id("<|im_end|>");
+        std::vector<int32_t> pool;
+        for (int32_t id = 0; id < static_cast<int32_t>(tok.vocab_size()) && pool.size() < 16; ++id) {
+            if (!tok.is_special(id) && !tok.is_added(id)) pool.push_back(id);
+        }
+
+        std::vector<int32_t> out;
+        if (sampling.constraint != nullptr) {
+            TokenConstraint& c = *sampling.constraint;
+            for (int i = 0; i < 8; ++i) {
+                SEPPIA_TEST_CHECK(c.try_accept(pool[static_cast<std::size_t>(i)]));
+                out.push_back(pool[static_cast<std::size_t>(i)]);
+            }
+            for (int i = 0; i < 7; ++i) {
+                SEPPIA_TEST_CHECK(c.try_accept(pool[static_cast<std::size_t>(i)]));
+                out.push_back(pool[static_cast<std::size_t>(i)]);
+            }
+            if (rollback_before_commit_) {
+                const int mark = c.checkpoint();
+                SEPPIA_TEST_CHECK(c.try_accept(pool[7]));
+                SEPPIA_TEST_CHECK(c.try_accept(think_close));
+                c.rollback_to(mark);
+            }
+            if (commit_loop_) {
+                SEPPIA_TEST_CHECK(c.try_accept(pool[7]));
+                out.push_back(pool[7]);
+            } else {
+                SEPPIA_TEST_CHECK(c.try_accept(pool[12]));
+                out.push_back(pool[12]);
+            }
+            SEPPIA_TEST_CHECK(c.try_accept(think_close));
+            out.push_back(think_close);
+            const auto ans = tok.encode("done", false);
+            for (int32_t id : ans) {
+                SEPPIA_TEST_CHECK(c.try_accept(id));
+                out.push_back(id);
+            }
+            out.push_back(im_end);
+        } else {
+            out = tok.encode("</think>done<|im_end|>", true);
+        }
+
+        if (on_tokens) (void)on_tokens(out);
+        GenerateStats st{};
+        st.prompt_tokens = static_cast<int>(prompt.ids.size());
+        st.generated_tokens = static_cast<int>(out.size());
+        return st;
+    }
+
+  private:
+    const text::ChatFormat& fmt_;
+    bool rollback_before_commit_ = false;
+    bool commit_loop_ = false;
+};
+
+void test_thinking_answer_reserve_and_loop_guard() {
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(0, std::nullopt, 512), 0);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(1, std::nullopt, 512), 0);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(2, std::nullopt, 512), 1);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(32, std::nullopt, 512), 16);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(64, std::nullopt, 512), 32);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(128, std::nullopt, 512), 64);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(256, std::nullopt, 512), 171);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(1024, std::nullopt, 256), 768);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(1024, std::nullopt, 512), 683);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(4096, std::nullopt, 512), 3584);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(4096, std::nullopt, 2000), 2731);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(4096, std::nullopt, 0), 0);
+
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(256, 100, 512), 100);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(256, 256, 512), 0);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(256, 500, 512), 0);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(256, 0, 512), 0);
+    SEPPIA_TEST_EQ(serve::effective_thinking_budget(256, -4, 512), 0);
+
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    {
+        FakeEngine eng(FakeConfig{});
+        for (const int bad_res : {-1, -100}) {
+            serve::ServerOptions bad;
+            bad.thinking_answer_reserve_tokens = bad_res;
+            SEPPIA_TEST_THROWS((void)serve::Server(eng, fmt, bad), std::invalid_argument);
+        }
+        for (const int bad_ngram : {-1, 7, 129}) {
+            serve::ServerOptions bad;
+            bad.thinking_loop_ngram_tokens = bad_ngram;
+            SEPPIA_TEST_THROWS((void)serve::Server(eng, fmt, bad), std::invalid_argument);
+        }
+    }
+
+    std::vector<int32_t> pool;
+    const text::Tokenizer& tok = fmt.tokenizer();
+    for (int32_t id = 0; id < static_cast<int32_t>(tok.vocab_size()) && pool.size() < 20; ++id) {
+        if (!tok.is_special(id) && !tok.is_added(id)) pool.push_back(id);
+    }
+
+    auto measure_budget = [&](TokenConstraint& c, int expected_budget) {
+        for (int i = 0; i < expected_budget - 1; ++i) {
+            const int blk = i / 4;
+            const int lane = i % 4;
+            const int32_t id =
+                lane == 0 ? pool[16]
+                : lane == 1 ? pool[static_cast<std::size_t>(blk & 15)]
+                : lane == 2 ? pool[static_cast<std::size_t>((blk >> 4) & 15)]
+                            : pool[static_cast<std::size_t>((blk >> 8) & 15)];
+            SEPPIA_TEST_CHECK(c.try_accept(id));
+            SEPPIA_TEST_CHECK(!c.is_active());
+        }
+        SEPPIA_TEST_CHECK(c.try_accept(pool[17]));
+        SEPPIA_TEST_CHECK(c.is_active());
+        SEPPIA_TEST_CHECK(!text::triggered_thinking_loop_cut(&c));
+    };
+
+    {
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-guard";
+        cfg.max_ctx_tokens = 32768;
+        cfg.responder = [&](const Prompt&) {
+            return fmt.tokenizer().encode("ok</think>answer<|im_end|>", true);
+        };
+        serve::ServerOptions opts;
+        opts.max_model_len = 32768;
+        opts.thinking_answer_reserve_tokens = 512;
+        opts.thinking_loop_ngram_tokens = 8;
+        TestServer ts(std::move(cfg), fmt, opts);
+
+        {
+            const Json req = {
+                {"model", "qwen4-guard"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"max_tokens", 256},
+            };
+            const auto res = ts.cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            const auto c = ts.engine.calls().back().sampling.constraint;
+            SEPPIA_TEST_CHECK(c != nullptr);
+            measure_budget(*c, 171);
+        }
+
+        {
+            const Json req = {
+                {"model", "qwen4-guard"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"max_completion_tokens", 256},
+                {"thinking_budget_tokens", 5},
+            };
+            const auto res = ts.cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            const auto c = ts.engine.calls().back().sampling.constraint;
+            SEPPIA_TEST_CHECK(c != nullptr);
+            measure_budget(*c, 5);
+        }
+
+        {
+            const Json req = {
+                {"model", "qwen4-guard"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"max_completion_tokens", 32},
+                {"thinking_budget_tokens", 32},
+            };
+            const auto res = ts.cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            const auto c = ts.engine.calls().back().sampling.constraint;
+            SEPPIA_TEST_CHECK(c != nullptr);
+            for (int rep = 0; rep < 2; ++rep) {
+                for (int i = 0; i < 8; ++i) {
+                    SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
+                }
+            }
+            SEPPIA_TEST_CHECK(c->is_active() && text::triggered_thinking_loop_cut(c.get()));
+        }
+
+        {
+            const Json req = {
+                {"model", "qwen4-guard"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"max_tokens", 256},
+                {"enable_thinking", false},
+            };
+            const auto res = ts.cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+        }
+
+        {
+            const Json req = {
+                {"model", "qwen4-guard"},
+                {"max_tokens", 128},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            };
+            const auto res = ts.cli.Post("/v1/messages", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            const auto c = ts.engine.calls().back().sampling.constraint;
+            SEPPIA_TEST_CHECK(c != nullptr);
+            measure_budget(*c, 64);
+
+            Json req_explicit = req;
+            req_explicit["thinking"] = {{"type", "enabled"}, {"budget_tokens", 6}};
+            const auto res_ex = ts.cli.Post("/v1/messages", req_explicit.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res_ex != nullptr && res_ex->status == 200);
+            const auto c_ex = ts.engine.calls().back().sampling.constraint;
+            SEPPIA_TEST_CHECK(c_ex != nullptr);
+            measure_budget(*c_ex, 6);
+
+            Json req_off = req;
+            req_off["thinking"] = {{"type", "disabled"}};
+            const auto res_off = ts.cli.Post("/v1/messages", req_off.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res_off != nullptr && res_off->status == 200);
+            SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+        }
+
+        {
+            const Json req = {
+                {"model", "qwen4-guard"},
+                {"input", "hi"},
+                {"max_output_tokens", 64},
+            };
+            const auto res = ts.cli.Post("/v1/responses", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            const auto c = ts.engine.calls().back().sampling.constraint;
+            SEPPIA_TEST_CHECK(c != nullptr);
+            measure_budget(*c, 32);
+
+            Json req_none = req;
+            req_none["reasoning"] = {{"effort", "none"}};
+            const auto res_none = ts.cli.Post("/v1/responses", req_none.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res_none != nullptr && res_none->status == 200);
+            SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+        }
+    }
+
+    auto note_count = []() -> std::size_t {
+        std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+        const auto it = perf::state().notes.find("thinking_loop_cut");
+        return it == perf::state().notes.end() ? std::size_t{0} : it->second.first;
+    };
+
+    for (const bool stream : {false, true}) {
+        {
+            perf::state().reset();
+            ConstraintDrivingEngine eng(fmt, true, false);
+            serve::ServerOptions opts;
+            opts.thinking_loop_ngram_tokens = 8;
+            serve::Server server(eng, fmt, opts);
+            SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+            server.start();
+            httplib::Client cli("127.0.0.1", server.port());
+            const Json req = {
+                {"model", "qwen4-loop-drive"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"stream", stream},
+            };
+            const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            server.stop();
+            SEPPIA_TEST_EQ(note_count(), std::size_t{0});
+        }
+        {
+            perf::state().reset();
+            ConstraintDrivingEngine eng(fmt, true, true);
+            serve::ServerOptions opts;
+            opts.thinking_loop_ngram_tokens = 8;
+            serve::Server server(eng, fmt, opts);
+            SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+            server.start();
+            httplib::Client cli("127.0.0.1", server.port());
+            const Json req = {
+                {"model", "qwen4-loop-drive"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"stream", stream},
+            };
+            const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+            server.stop();
+            SEPPIA_TEST_EQ(note_count(), std::size_t{1});
+        }
+    }
+    perf::state().reset();
+}
+
 int main() {
     return seppia::test::run("serve_openai_spec", [] {
         test_sampling_params_and_validation();
@@ -1520,5 +1824,6 @@ int main() {
         test_logprobs_generation_error_500();
         test_logprobs_unsupported_model_400();
         test_logprobs_stop_token_parity();
+        test_thinking_answer_reserve_and_loop_guard();
     });
 }

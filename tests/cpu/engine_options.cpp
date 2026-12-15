@@ -1137,6 +1137,66 @@ void test_cli_flag_fixes_and_subcommands() {
     }
     SEPPIA_TEST_THROWS(run_serve({"seppia", "model", "--max-model-len", "-1"}), std::invalid_argument);
 
+    {
+        auto parse_serve = [&](const std::vector<const char*>& args) {
+            cli::ArgParser ap("seppia serve", "test");
+            cli::ServeFlags f{};
+            cli::add_flags(ap, f);
+            parse_argv(ap, args);
+            cli::check_flags(ap, f, 4096);
+            return f;
+        };
+
+        const cli::ServeFlags def = parse_serve({"seppia", "model"});
+        SEPPIA_TEST_EQ(def.thinking_answer_reserve_tokens, 0);
+        SEPPIA_TEST_EQ(cli::parse_thinking_loop_guard(def.thinking_loop_guard_opt), 0);
+
+        const cli::ServeFlags bare = parse_serve({"seppia", "--thinking-loop-guard", "model"});
+        SEPPIA_TEST_EQ(bare.engine.model, std::string("model"));
+        SEPPIA_TEST_EQ(cli::parse_thinking_loop_guard(bare.thinking_loop_guard_opt), 32);
+
+        const cli::ServeFlags on = parse_serve(
+            {"seppia", "model", "--thinking-answer-reserve", "512", "--thinking-loop-guard", "on"});
+        SEPPIA_TEST_EQ(on.thinking_answer_reserve_tokens, 512);
+        SEPPIA_TEST_EQ(cli::parse_thinking_loop_guard(on.thinking_loop_guard_opt), 32);
+
+        const cli::ServeFlags off = parse_serve(
+            {"seppia", "model", "--thinking-answer-reserve", "0", "--thinking-loop-guard", "off"});
+        SEPPIA_TEST_EQ(off.thinking_answer_reserve_tokens, 0);
+        SEPPIA_TEST_EQ(cli::parse_thinking_loop_guard(off.thinking_loop_guard_opt), 0);
+
+        SEPPIA_TEST_EQ(
+            cli::parse_thinking_loop_guard(
+                parse_serve({"seppia", "model", "--thinking-loop-guard", "0"}).thinking_loop_guard_opt),
+            0);
+        SEPPIA_TEST_EQ(
+            cli::parse_thinking_loop_guard(
+                parse_serve({"seppia", "model", "--thinking-loop-guard", "8"}).thinking_loop_guard_opt),
+            8);
+        SEPPIA_TEST_EQ(
+            cli::parse_thinking_loop_guard(
+                parse_serve({"seppia", "model", "--thinking-loop-guard=64"}).thinking_loop_guard_opt),
+            64);
+        SEPPIA_TEST_EQ(
+            cli::parse_thinking_loop_guard(
+                parse_serve({"seppia", "model", "--thinking-loop-guard", "128"}).thinking_loop_guard_opt),
+            128);
+
+        for (const auto& bad : std::vector<std::vector<const char*>>{
+                 {"seppia", "model", "--thinking-answer-reserve", "-1"},
+                 {"seppia", "model", "--thinking-answer-reserve", "bogus"},
+                 {"seppia", "model", "--thinking-loop-guard", "-1"},
+                 {"seppia", "model", "--thinking-loop-guard", "7"},
+                 {"seppia", "model", "--thinking-loop-guard", "129"},
+                 {"seppia", "model", "--thinking-loop-guard=7"},
+                 {"seppia", "model", "--thinking-loop-guard=129"},
+                 {"seppia", "model", "--thinking-loop-guard=bogus"},
+                 {"seppia", "model", "--thinking-loop-guard", "bogus"},
+             }) {
+            SEPPIA_TEST_THROWS((void)parse_serve(bad), std::invalid_argument);
+        }
+    }
+
     auto run_bench = [&](const std::vector<const char*>& args) {
         cli::ArgParser ap("seppia bench", "test");
         cli::BenchFlags f{};

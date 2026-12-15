@@ -84,8 +84,10 @@ int serve(int argc, char** argv) {
     add_flags(ap, f);
     ap.parse(argc, argv);
 
+    int thinking_loop_ngram_tokens = 0;
     try {
         check_flags(ap, f, image::k_max_tokens);
+        thinking_loop_ngram_tokens = parse_thinking_loop_guard(f.thinking_loop_guard_opt);
     } catch (const std::invalid_argument& e) {
         std::cerr << "seppia serve: error: " << e.what() << "\n";
         return 2;
@@ -149,6 +151,8 @@ int serve(int argc, char** argv) {
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = f.max_queue;
         srv_opts.structured_outputs = (so_lower == "on");
+        srv_opts.thinking_answer_reserve_tokens = f.thinking_answer_reserve_tokens;
+        srv_opts.thinking_loop_ngram_tokens = thinking_loop_ngram_tokens;
         srv_opts.api_key = api_key;
         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));
         srv_opts.cors_origin =

@@ -1,6 +1,7 @@
 #include "serve/chat.h"
 
 #include "core/log.h"
+#include "core/perf.h"
 
 #include <httplib.h>
 
@@ -188,7 +189,27 @@ void log_disconnect(const Exchange& x) {
     log::emit("cancel", fields);
 }
 
+void note_thinking_loop_cut(const Job& job) {
+    if (text::triggered_thinking_loop_cut(job.sampling.constraint.get())) {
+        perf::state().note("thinking_loop_cut", "repeated thinking n-gram forced close");
+    }
+}
+
 }  // namespace
+
+int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
+                              int reserve_tokens) noexcept {
+    if (max_new_tokens <= 0) return 0;
+    if (explicit_budget.has_value()) {
+        return (*explicit_budget > 0 && *explicit_budget < max_new_tokens) ? *explicit_budget : 0;
+    }
+    if (reserve_tokens > 0 && max_new_tokens >= 2) {
+        const int min_res = std::min(64, max_new_tokens / 2);
+        const int eff_reserve = std::min(reserve_tokens, std::max(min_res, max_new_tokens / 3));
+        return max_new_tokens - eff_reserve;
+    }
+    return 0;
+}
 
 void send_json(httplib::Response& res, int status, const Json& body) {
     res.status = status;
@@ -209,9 +230,20 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
           return img;
       }()),
       structured_outputs_(options.structured_outputs),
+      thinking_answer_reserve_tokens_(options.thinking_answer_reserve_tokens),
+      thinking_loop_ngram_tokens_(options.thinking_loop_ngram_tokens),
       created_(static_cast<int64_t>(std::time(nullptr))),
       grammar_(fmt),
-      scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
+      scheduler_(engine, fmt.stop_ids(), options.max_queue) {
+    if (thinking_answer_reserve_tokens_ < 0) {
+        throw std::invalid_argument("thinking_answer_reserve_tokens must be >= 0");
+    }
+    if (thinking_loop_ngram_tokens_ != 0 &&
+        (thinking_loop_ngram_tokens_ < text::k_min_thinking_loop_ngram_tokens ||
+         thinking_loop_ngram_tokens_ > text::k_max_thinking_loop_ngram_tokens)) {
+        throw std::invalid_argument("thinking_loop_ngram_tokens must be 0 or in [8, 128]");
+    }
+}
 
 ChatService::~ChatService() { close(); }
 
@@ -304,10 +336,15 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
                 parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
                 parsed.enable_thinking, parsed.prefill_ids);
         }
-        if (parsed.enable_thinking && parsed.thinking_budget_tokens.has_value() &&
-            *parsed.thinking_budget_tokens < parsed.max_new_tokens) {
-            parsed.sampling.constraint = grammar_.wrap_thinking_budget(
-                *parsed.thinking_budget_tokens, parsed.prefill_ids, std::move(inner_constraint));
+        const int budget_tokens = effective_thinking_budget(
+            parsed.max_new_tokens, parsed.thinking_budget_tokens, thinking_answer_reserve_tokens_);
+        if (parsed.enable_thinking && (budget_tokens > 0 || thinking_loop_ngram_tokens_ > 0)) {
+            const text::ThinkingGuardOptions guard_opts{
+                .budget_tokens = budget_tokens,
+                .loop_ngram_tokens = thinking_loop_ngram_tokens_,
+            };
+            parsed.sampling.constraint = grammar_.wrap_thinking_guard(
+                guard_opts, parsed.prefill_ids, std::move(inner_constraint));
         } else {
             parsed.sampling.constraint = std::move(inner_constraint);
         }
@@ -377,6 +414,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
             return;
         }
         const GenerateStats stats = x->job->wait_stats();
+        note_thinking_loop_cut(*x->job);
         const text::Completion result = x->parser.result();
         const int input_tokens = static_cast<int>(x->job->prompt_ids.size());
         const int output_tokens = x->parser.num_tokens();
@@ -428,6 +466,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                     } else {
                         if (!ex.lp_rows.empty()) writer->push_logprobs(ex.lp_rows);
                         const GenerateStats stats = ex.job->wait_stats();
+                        note_thinking_loop_cut(*ex.job);
                         writer->finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
                                        ex.parser.num_tokens(), stats.reused_tokens,
                                        ex.parser.reasoning_tokens(), stats);
