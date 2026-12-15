@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <variant>
@@ -78,9 +79,54 @@ struct GdnWeights {
     const float* dt_bias = nullptr;
     const float* norm_w = nullptr;
     weights::Dense out{};
+    bool qkv_z_has_ba = false;
     bool a_is_neg_exp = false;
     kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
 };
+
+inline std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, int row_off,
+                                                      int row_cnt) noexcept {
+    if (w.data == nullptr || w.row_map != nullptr || w.strip_map != nullptr || row_off < 0 ||
+        row_cnt <= 0 || row_off > w.rows - row_cnt) {
+        return std::nullopt;
+    }
+    weights::Dense out = w;
+    out.rows = row_cnt;
+    const auto* base = static_cast<const uint8_t*>(w.data);
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        if ((row_off % 16) != 0 || (row_cnt % 16) != 0 || w.scales != nullptr ||
+            w.zeros != nullptr ||
+            kernels::dense::s8tc_matrix_bytes(w.format, row_cnt, w.cols) == 0) {
+            return std::nullopt;
+        }
+        const std::size_t off_bytes =
+            kernels::dense::s8tc_matrix_bytes(w.format, row_off, w.cols);
+        if (off_bytes == 0 && row_off > 0) return std::nullopt;
+        out.data = base + off_bytes;
+        return out;
+    }
+    if (w.layout != weights::DenseLayout::row_major || w.group_elems != 0) return std::nullopt;
+    if (w.format == weights::DenseFormat::bf16) {
+        if (w.scales != nullptr || w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols) *
+                              sizeof(uint16_t);
+        return out;
+    }
+    if (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) {
+        if (w.scales == nullptr || w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
+        out.scales = static_cast<const float*>(w.scales) + static_cast<std::size_t>(row_off);
+        return out;
+    }
+    if (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && (w.cols % 32) == 0) {
+        if (w.zeros != nullptr) return std::nullopt;
+        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
+        out.scales = static_cast<const uint16_t*>(w.scales) +
+                     static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols / 32);
+        return out;
+    }
+    return std::nullopt;
+}
 
 struct QsaWeights {
     weights::Dense q{};

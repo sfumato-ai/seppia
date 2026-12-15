@@ -1856,7 +1856,8 @@ struct BenchPool {
         cuda::sync_setup(nullptr);
     }
 
-    weights::Dense desc(int slot, int rows, int cols, weights::DenseFormat fmt) {
+    weights::Dense desc(int slot, int rows, int cols, weights::DenseFormat fmt,
+                        weights::DenseLayout layout = weights::DenseLayout::row_major) {
         weights::Dense d{};
         uint8_t* base = buf.get() + static_cast<std::size_t>(slot % slots) * slot_bytes;
         d.data = base;
@@ -1864,6 +1865,7 @@ struct BenchPool {
         d.rows = rows;
         d.cols = cols;
         d.format = fmt;
+        d.layout = layout;
         return d;
     }
 };
@@ -1988,6 +1990,99 @@ void run_gemv_bench(const GpuContext& ctx) {
             });
             report("swiglu q8_0 2x[512,2048]", m, 2 * (db + sb), us);
         }
+    }
+}
+
+void run_s8tc_bench(const GpuContext& ctx) {
+    using F = weights::DenseFormat;
+    using L = weights::DenseLayout;
+    const Stream s = ctx.stream.get();
+    std::printf("GPU facts: sms=%d sm=%d.%d l2=%zu MiB\n", ctx.facts.sms, ctx.facts.cc_major,
+                ctx.facts.cc_minor, ctx.facts.l2_bytes >> 20);
+    DeviceArray<uint16_t> x(static_cast<std::size_t>(8) * 16384);
+    DeviceArray<uint16_t> xn(static_cast<std::size_t>(8) * 8192);
+    CUDA_CHECK(cudaMemset(x.get(), 0x3c, x.bytes()));
+    CUDA_CHECK(cudaMemset(xn.get(), 0x3c, xn.bytes()));
+    DeviceArray<uint16_t> out(static_cast<std::size_t>(8) * 32768);
+    DeviceArray<float> tail(64);
+    const std::size_t cold_pool =
+        std::max<std::size_t>(192ull << 20, 3 * static_cast<std::size_t>(ctx.facts.l2_bytes));
+
+    auto report = [&](const char* tag, int m, std::size_t bytes, double us) {
+        std::printf("%-30s M=%d | %7.2f us | %7.1f GB/s\n", tag, m, us,
+                    static_cast<double>(bytes) / (us * 1e3));
+    };
+    auto gemv_case = [&](const char* tag, F fmt, int rows, int cols, int m) {
+        const std::size_t tb = dense::s8tc_matrix_bytes(fmt, rows, cols);
+        BenchPool pool(tb, 0, cold_pool);
+        dense::prepare_q8_1(x.get(), m, cols, dense::q8_1_needs_sum(fmt), s, 0);
+        const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+            dense::gemv_bf16_prepared(x.get(), m, cols,
+                                      pool.desc(it, rows, cols, fmt, L::s8tc_16x32), out.get(),
+                                      ctx.facts, ctx.paths, s, 0);
+        });
+        report(tag, m, tb, us);
+    };
+
+    for (int m : {1, 8}) {
+        {
+            const int rows = 512, cols = 2048;
+            const std::size_t tb = dense::s8tc_matrix_bytes(F::q8_0, rows, cols);
+            BenchPool pg(tb, 0, cold_pool);
+            BenchPool pu(tb, 0, cold_pool);
+            dense::prepare_q8_1(x.get(), m, cols, false, s, 0);
+            const double us = graph_avg_us(s, pg.slots * 4, [&](int it) {
+                (void)dense::gemv_swiglu_bf16_prepared(
+                    x.get(), m, cols, pg.desc(it, rows, cols, F::q8_0, L::s8tc_16x32),
+                    pu.desc(it, rows, cols, F::q8_0, L::s8tc_16x32), out.get(), ctx.facts,
+                    ctx.paths, s, 0, 1);
+            });
+            report("s8tc swiglu q8_0 2x[512,2048]", m, 2 * tb, us);
+        }
+        {
+            const int rows = 260, cols = 8192;
+            const std::size_t tb = dense::s8tc_matrix_bytes(F::q8_0, rows, cols);
+            BenchPool pool(tb, 0, cold_pool);
+            dense::SiluQ8Spec spec{};
+            spec.silu_rows = 256;
+            spec.tail_rows = 4;
+            spec.pre_scale = 0.25f;
+            spec.tail_scale = 2.0f;
+            spec.q8_in_slot = 0;
+            spec.q8_out_slot = 1;
+            dense::prepare_q8_1(x.get(), m, cols, false, s, 0);
+            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                dense::gemv_silu_q8(x.get(), m, cols,
+                                    pool.desc(it, rows, cols, F::q8_0, L::s8tc_16x32), spec, true,
+                                    out.get(), tail.get(), ctx.facts, ctx.paths, s);
+            });
+            report("s8tc silu q8_0 [260,8192]", m, tb, us);
+        }
+        for (F fmt : {F::q8_0, F::q6_k}) {
+            const int rows = 8192, cols = 256;
+            const std::size_t tb = dense::s8tc_matrix_bytes(fmt, rows, cols);
+            BenchPool pool(tb, 0, cold_pool);
+            dense::GatedMixSpec spec{};
+            spec.groups = 4;
+            spec.group_dim = 2048;
+            spec.q8_in_slot = 1;
+            spec.q8_out_slot = 0;
+            spec.emit_q8 = true;
+            dense::prepare_q8_1(x.get(), m, cols, false, s, 1);
+            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                dense::gemv_gated_mix(x.get(), xn.get(), m, cols,
+                                      pool.desc(it, rows, cols, fmt, L::s8tc_16x32), spec, true,
+                                      out.get(), ctx.facts, ctx.paths, s);
+            });
+            report(fmt == F::q8_0 ? "s8tc gated_mix q8_0 [8192,256]"
+                                  : "s8tc gated_mix q6_k [8192,256]",
+                   m, tb, us);
+        }
+        gemv_case("s8tc gemv q8_0 [64,2048]", F::q8_0, 64, 2048, m);
+        gemv_case("s8tc gemv q8_0 [2048,512]", F::q8_0, 2048, 512, m);
+        gemv_case("s8tc gemv q8_0 [2048,4096]", F::q8_0, 2048, 4096, m);
+        gemv_case("s8tc gemv q8_0 [12288,2048]", F::q8_0, 12288, 2048, m);
+        gemv_case("s8tc gemv q5_k [12288,2048]", F::q5_k, 12288, 2048, m);
     }
 }
 
@@ -2248,30 +2343,50 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
     {
         const DenseMat raw_ba = make_dense(rng, 64, 2048, weights::DenseFormat::q8_0, 0.04);
         const DenseMat raw_oo = make_dense(rng, 2048, 4096, weights::DenseFormat::q8_0, 0.02);
-        DeviceArray<uint8_t> t_ba, t_oo;
+        const DenseMat raw_tail = make_dense(rng, 2035, 512, weights::DenseFormat::q8_0, 0.04);
+        DeviceArray<uint8_t> t_ba, t_oo, t_tail;
         const weights::Dense w_ba = repack(raw_ba, t_ba);
         const weights::Dense w_oo = repack(raw_oo, t_oo);
+        const weights::Dense w_tail = repack(raw_tail, t_tail);
         for (const auto& [name, raw, w] : std::vector<std::tuple<const char*, const DenseMat*, weights::Dense>>{
-                 {"s8tc splitk gdn.ba [64,2048]", &raw_ba, w_ba},
-                 {"s8tc splitk ssm_out [2048,4096]", &raw_oo, w_oo}}) {
-            const int m = 8;
-            const std::vector<float> x =
-                randn_bf16(rng, static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols), 0.5);
-            DeviceArray<uint16_t> dx(to_bf16(x));
-            DeviceArray<uint16_t> y_s8(static_cast<std::size_t>(m) * static_cast<std::size_t>(w.rows));
-            dense::prepare_q8_1(dx.get(), m, w.cols, false, ctx.stream.get(), 0);
-            dense::gemv_bf16_prepared(dx.get(), m, w.cols, w, y_s8.get(), ctx.facts, ctx.paths,
-                                      ctx.stream.get(), 0);
-            ctx.sync();
-            std::vector<double> ref(static_cast<std::size_t>(m) * static_cast<std::size_t>(w.rows));
-            for (int mi = 0; mi < m; ++mi) {
-                for (int r = 0; r < w.rows; ++r) {
-                    ref[static_cast<std::size_t>(mi) * static_cast<std::size_t>(w.rows) +
-                        static_cast<std::size_t>(r)] =
-                        raw->dot(r, &x[static_cast<std::size_t>(mi) * static_cast<std::size_t>(w.cols)]);
+                 {"s8tc gdn.ba [64,2048]", &raw_ba, w_ba},
+                 {"s8tc ssm_out [2048,4096]", &raw_oo, w_oo},
+                 {"s8tc q8 tail [2035,512]", &raw_tail, w_tail}}) {
+            for (int m : {1, 8}) {
+                const std::vector<float> x = randn_bf16(
+                    rng, static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols), 0.5);
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<uint16_t> y_s8(static_cast<std::size_t>(m) *
+                                           static_cast<std::size_t>(w.rows));
+                std::vector<double> ref(static_cast<std::size_t>(m) *
+                                        static_cast<std::size_t>(w.rows));
+                for (int mi = 0; mi < m; ++mi) {
+                    for (int r = 0; r < w.rows; ++r) {
+                        ref[static_cast<std::size_t>(mi) * static_cast<std::size_t>(w.rows) +
+                            static_cast<std::size_t>(r)] =
+                            raw->dot(r, &x[static_cast<std::size_t>(mi) *
+                                           static_cast<std::size_t>(w.cols)]);
+                    }
+                }
+                for (int test_sms : {82, 188}) {
+                    gpu::Facts f_sms = ctx.facts;
+                    f_sms.sms = test_sms;
+                    y_s8.poison_nan(ctx.stream.get());
+                    dense::prepare_q8_1(dx.get(), m, w.cols, false, ctx.stream.get(), 0);
+                    dense::gemv_bf16_prepared(dx.get(), m, w.cols, w, y_s8.get(), f_sms, ctx.paths,
+                                              ctx.stream.get(), 0);
+                    ctx.sync();
+                    ok &= check_dp4a_parity(name, bf16_download(y_s8), ref);
+                    if (m == 1) {
+                        DeviceArray<float> y_f32(static_cast<std::size_t>(w.rows));
+                        y_f32.poison_nan(ctx.stream.get());
+                        dense::gemv(dx.get(), 1, w.cols, w, y_f32.get(), f_sms, ctx.paths,
+                                    ctx.stream.get());
+                        ctx.sync();
+                        ok &= check_dp4a_parity(name, y_f32.download(), ref);
+                    }
                 }
             }
-            ok &= check_dp4a_parity(name, bf16_download(y_s8), ref);
         }
     }
 
@@ -2425,6 +2540,11 @@ int main() {
         if (const char* env = std::getenv("SEPPIA_GEMV_BENCH");
             env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
             run_gemv_bench(ctx);
+            return;
+        }
+        if (const char* env = std::getenv("SEPPIA_S8TC_BENCH");
+            env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+            run_s8tc_bench(ctx);
             return;
         }
         Rng rng(20261201);

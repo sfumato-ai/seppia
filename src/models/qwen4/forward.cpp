@@ -32,50 +32,6 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, int row_off,
-                                               int row_cnt) noexcept {
-    if (w.data == nullptr || w.row_map != nullptr || w.strip_map != nullptr || row_off < 0 ||
-        row_cnt <= 0 || row_off + row_cnt > w.rows) {
-        return std::nullopt;
-    }
-    weights::Dense out = w;
-    out.rows = row_cnt;
-    const auto* base = static_cast<const uint8_t*>(w.data);
-    if (w.layout == weights::DenseLayout::s8tc_16x32) {
-        if ((row_off % 16) != 0 || (row_cnt % 16) != 0 || w.scales != nullptr ||
-            w.zeros != nullptr ||
-            kernels::dense::s8tc_matrix_bytes(w.format, row_cnt, w.cols) == 0) {
-            return std::nullopt;
-        }
-        const std::size_t off_bytes =
-            kernels::dense::s8tc_matrix_bytes(w.format, row_off, w.cols);
-        if (off_bytes == 0 && row_off > 0) return std::nullopt;
-        out.data = base + off_bytes;
-        return out;
-    }
-    if (w.layout != weights::DenseLayout::row_major || w.group_elems != 0) return std::nullopt;
-    if (w.format == weights::DenseFormat::bf16) {
-        if (w.scales != nullptr || w.zeros != nullptr) return std::nullopt;
-        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols) *
-                              sizeof(uint16_t);
-        return out;
-    }
-    if (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8) {
-        if (w.scales == nullptr || w.zeros != nullptr) return std::nullopt;
-        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
-        out.scales = static_cast<const float*>(w.scales) + row_off;
-        return out;
-    }
-    if (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && (w.cols % 32) == 0) {
-        if (w.zeros != nullptr) return std::nullopt;
-        out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
-        out.scales = static_cast<const uint16_t*>(w.scales) +
-                     static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols / 32);
-        return out;
-    }
-    return std::nullopt;
-}
-
 bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                       std::initializer_list<const weights::Dense*> ws) {
     if (c.is_measuring() || x.rows <= 0 || x.rows > kernels::dense::k_max_decode_m) return false;
@@ -866,34 +822,43 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
     auto out = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto tmp = c.scope();
 
+    const bool use_deferred = (deferred != nullptr && deferred->gdn_qkv != nullptr);
+    const bool merged_qkvz = (lw.gdn.qkv_z.data != nullptr);
+    const std::optional<weights::Dense> qkvz_only =
+        (merged_qkvz && lw.gdn.qkv_z_has_ba && use_deferred)
+            ? slice_dense_rows(lw.gdn.qkv_z, 0, qkv_dim + val_dim)
+            : std::nullopt;
+    const weights::Dense& qkvz_w = qkvz_only.has_value() ? *qkvz_only : lw.gdn.qkv_z;
+    const bool merged_qkvz_ba = merged_qkvz && lw.gdn.qkv_z_has_ba && !qkvz_only.has_value();
+    const bool merged_ba = (lw.gdn.ba.data != nullptr);
+
     const bool q8_x =
         x_q8_ready ||
         prepare_shared_x(c, x,
-                         {lw.gdn.qkv_z.data ? &lw.gdn.qkv_z : &lw.gdn.qkv,
-                          lw.gdn.qkv_z.data ? nullptr : &lw.gdn.z,
-                          lw.gdn.ba.data ? &lw.gdn.ba : &lw.gdn.b,
-                          lw.gdn.ba.data ? nullptr : &lw.gdn.a});
+                         {merged_qkvz ? &qkvz_w : &lw.gdn.qkv,
+                          merged_qkvz ? nullptr : &lw.gdn.z,
+                          merged_qkvz_ba ? nullptr : (merged_ba ? &lw.gdn.ba : &lw.gdn.b),
+                          (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a});
 
     const QuantAct qx_gdn =
-        is_prefill ? prepare_prefill_act(c, x,
-                                         {lw.gdn.qkv_z.data ? &lw.gdn.qkv_z : &lw.gdn.qkv,
-                                          lw.gdn.qkv_z.data ? nullptr : &lw.gdn.z,
-                                          lw.gdn.ba.data ? &lw.gdn.ba : &lw.gdn.b,
-                                          lw.gdn.ba.data ? nullptr : &lw.gdn.a})
-                   : QuantAct{};
+        is_prefill
+            ? prepare_prefill_act(c, x,
+                                  {merged_qkvz ? &qkvz_w : &lw.gdn.qkv,
+                                   merged_qkvz ? nullptr : &lw.gdn.z,
+                                   merged_qkvz_ba ? nullptr : (merged_ba ? &lw.gdn.ba : &lw.gdn.b),
+                                   (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a})
+            : QuantAct{};
 
-    const bool use_deferred = (deferred != nullptr && deferred->gdn_qkv != nullptr);
-    const bool merged_qkvz = (lw.gdn.qkv_z.data != nullptr);
-    const bool merged_ba = (lw.gdn.ba.data != nullptr);
     const bool par_ba = !is_prefill && !c.is_measuring() && state_->aux_stream && q8_x &&
-                        merged_qkvz && merged_ba &&
-                        (lw.gdn.qkv_z.format == weights::DenseFormat::q5_k ||
-                         lw.gdn.qkv_z.format == weights::DenseFormat::q6_k);
+                        merged_qkvz && merged_ba && !merged_qkvz_ba &&
+                        (qkvz_w.format == weights::DenseFormat::q5_k ||
+                         qkvz_w.format == weights::DenseFormat::q6_k);
     const cudaStream_t gdn_main_stream = c.stream;
     const __nv_bfloat16* qkv_in = nullptr;
     const __nv_bfloat16* z_in = nullptr;
     int qkv_stride = qkv_dim;
     int z_stride = val_dim;
+    int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
     nn::Tensor<__nv_bfloat16> ba{};
     nn::Tensor<__nv_bfloat16> b{};
     nn::Tensor<__nv_bfloat16> a{};
@@ -904,11 +869,21 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         state_->fork_event.record(gdn_main_stream);
     }
     if (merged_qkvz) {
-        auto qkvz = run_linear_bf16_prepared(c, lw.gdn.qkv_z, x, q8_x, &qx_gdn);
+        auto qkvz = run_linear_bf16_prepared(c, qkvz_w, x, q8_x, &qx_gdn);
+        const int row_stride = qkv_dim + val_dim + (merged_qkvz_ba ? (2 * shape.v_heads) : 0);
         qkv_in = qkvz.data;
         z_in = qkvz.data ? (qkvz.data + qkv_dim) : nullptr;
-        qkv_stride = qkv_dim + val_dim;
-        z_stride = qkv_dim + val_dim;
+        qkv_stride = row_stride;
+        z_stride = row_stride;
+        if (merged_qkvz_ba) {
+            ba = {qkvz.data ? (qkvz.data + qkv_dim + val_dim) : nullptr, tokens,
+                  2 * shape.v_heads};
+            ba_stride = row_stride;
+            if (tokens == 1) {
+                b = {ba.data, 1, shape.v_heads};
+                a = {ba.data ? ba.data + shape.v_heads : nullptr, 1, shape.v_heads};
+            }
+        }
     } else {
         auto qkv = run_linear_bf16_prepared(c, lw.gdn.qkv, x, q8_x, &qx_gdn);
         auto z = run_linear_bf16_prepared(c, lw.gdn.z, x, q8_x, &qx_gdn);
@@ -927,7 +902,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         }
     }
 
-    if (!par_ba) {
+    if (!par_ba && !merged_qkvz_ba) {
         if (merged_ba) {
             if (use_deferred) {
                 ba = {deferred->gdn_ba[gdn_idx], tokens, 2 * shape.v_heads};
@@ -1012,7 +987,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
         if (!c.is_measuring() && !fused_conv_done) {
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
-            const int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
             const bool want_q8 = kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens);
             if (use_deferred) {
                 const kernels::dense::Q8Scratch q8 =
@@ -1047,7 +1021,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
             wy_bytes > 0 ? c.alloc<uint8_t>(1, static_cast<int>(wy_bytes)) : nn::Tensor<uint8_t>{};
         if (!c.is_measuring()) {
             if (merged_ba && tokens > 1) {
-                kernels_q4::gdn_compute_gates_strided(ba.data, 2 * shape.v_heads, lw.gdn.a_log,
+                kernels_q4::gdn_compute_gates_strided(ba.data, ba_stride, lw.gdn.a_log,
                                                       lw.gdn.dt_bias, tokens, shape.v_heads,
                                                       g_buf.data, beta_buf.data, c.stream,
                                                       lw.gdn.a_is_neg_exp);

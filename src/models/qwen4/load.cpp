@@ -1302,37 +1302,47 @@ class Loader {
                               weights::DenseFormat::q8_0};
     }
 
-    weights::Dense dense_stacked_3(std::string_view n0, int r0, std::string_view n1, int r1,
-                                   std::string_view n2, int r2, int cols) {
-        if (has_lora(n0) || has_lora(n1) || has_lora(n2)) return {};
-        const checkpoint::TensorInfo& t0 = bundle_.require(n0);
-        const checkpoint::TensorInfo& t1 = bundle_.require(n1);
-        const checkpoint::TensorInfo& t2 = bundle_.require(n2);
-        if (is_float_storage(t0.storage) || t0.storage != t1.storage || t0.storage != t2.storage) {
-            return {};
+    weights::Dense dense_stacked(std::initializer_list<StackedPart> spec, int cols,
+                                 bool allow_raw_fallback = true) {
+        if (spec.size() == 0) return {};
+        std::vector<std::pair<const checkpoint::TensorInfo*, int>> parts;
+        parts.reserve(spec.size());
+        weights::Storage storage{};
+        int total_rows = 0;
+        std::size_t total_bytes = 0;
+        for (const StackedPart& p : spec) {
+            if (p.rows <= 0 || has_lora(p.name)) return {};
+            const checkpoint::TensorInfo& ti = bundle_.require(p.name);
+            if (is_float_storage(ti.storage)) return {};
+            if (parts.empty()) {
+                storage = ti.storage;
+            } else if (ti.storage != storage) {
+                return {};
+            }
+            parts.emplace_back(&ti, p.rows);
+            total_rows += p.rows;
+            total_bytes += ti.bytes;
         }
-        const auto fmt = model::storage_to_dense(t0.storage);
+        const auto fmt = model::storage_to_dense(storage);
         if (!fmt.has_value()) return {};
-        const int total_rows = r0 + r1 + r2;
-        const std::size_t total_bytes = t0.bytes + t1.bytes + t2.bytes;
         if (kernels::dense::s8tc_matrix_bytes(*fmt, total_rows, cols) > 0) {
-            const std::array<std::pair<const checkpoint::TensorInfo*, int>, 3> parts{
-                std::pair{&t0, r0}, std::pair{&t1, r1}, std::pair{&t2, r2}};
             if (const auto packed = upload_s8tc(parts, total_rows, cols, *fmt, total_bytes)) {
                 return *packed;
             }
         }
         if (*fmt == weights::DenseFormat::q8_0) {
-            const std::array<std::pair<const checkpoint::TensorInfo*, int>, 3> parts{
-                std::pair{&t0, r0}, std::pair{&t1, r1}, std::pair{&t2, r2}};
             if (const auto split = upload_q8_split(parts, total_rows, cols, total_bytes)) {
                 return *split;
             }
         }
+        if (!allow_raw_fallback) return {};
         auto* d = static_cast<std::byte*>(heap_.alloc(total_bytes, 256));
-        queue_slice(t0, d);
-        queue_slice(t1, d + t0.bytes);
-        queue_slice(t2, d + t0.bytes + t1.bytes);
+        std::size_t off = 0;
+        for (const auto& [tp, rp] : parts) {
+            (void)rp;
+            queue_slice(*tp, d + off);
+            off += tp->bytes;
+        }
         return weights::Dense{d, nullptr, nullptr, nullptr, total_rows, cols, 0, *fmt};
     }
 
@@ -2696,9 +2706,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                     const int total_qkv = q_heads * head_dim * 2 + 2 * kv_heads * head_dim;
                     lw.qsa.qkv = ld.dense(gp + "attn_qkv.weight", total_qkv, hidden);
                 } else {
-                    lw.qsa.qkv = ld.dense_stacked_3(
-                        gp + "attn_q.weight", q_heads * head_dim * 2, gp + "attn_k.weight",
-                        kv_heads * head_dim, gp + "attn_v.weight", kv_heads * head_dim, hidden);
+                    lw.qsa.qkv = ld.dense_stacked({{gp + "attn_q.weight", q_heads * head_dim * 2},
+                                                   {gp + "attn_k.weight", kv_heads * head_dim},
+                                                   {gp + "attn_v.weight", kv_heads * head_dim}},
+                                                  hidden);
                     if (lw.qsa.qkv.data == nullptr) {
                         lw.qsa.q = ld.dense(gp + "attn_q.weight", q_heads * head_dim * 2, hidden);
                         lw.qsa.k = ld.dense(gp + "attn_k.weight", kv_heads * head_dim, hidden);
@@ -2751,21 +2762,43 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             w->resolved_policy.wo[static_cast<std::size_t>(il)] = lw.qsa.o.format;
         } else {
             if (ld.is_gguf()) {
-                if (bundle.contains(gp + "attn_qkv_gate.weight")) {
+                const bool has_qkv_gate = bundle.contains(gp + "attn_qkv_gate.weight");
+                const bool has_ba = bundle.contains(gp + "ssm_beta_alpha.weight");
+                const bool ba_slice_aligned =
+                    ((gdn_qkv_dim + gdn_val_dim) % 16) == 0 && ((2 * gdn_v_heads) % 16) == 0;
+                if (has_qkv_gate && has_ba && ba_slice_aligned) {
                     lw.gdn.qkv_z =
-                        ld.dense(gp + "attn_qkv_gate.weight", gdn_qkv_dim + gdn_val_dim, hidden);
-                } else {
-                    lw.gdn.qkv = ld.dense(gp + "attn_qkv.weight", gdn_qkv_dim, hidden);
-                    lw.gdn.z = ld.dense(gp + "attn_gate.weight", gdn_val_dim, hidden);
+                        ld.dense_stacked({{gp + "attn_qkv_gate.weight", gdn_qkv_dim + gdn_val_dim},
+                                          {gp + "ssm_beta_alpha.weight", 2 * gdn_v_heads}},
+                                         hidden, false);
+                    if (lw.gdn.qkv_z.data != nullptr) {
+                        const auto qkvz_slice =
+                            slice_dense_rows(lw.gdn.qkv_z, 0, gdn_qkv_dim + gdn_val_dim);
+                        const auto ba_slice = slice_dense_rows(
+                            lw.gdn.qkv_z, gdn_qkv_dim + gdn_val_dim, 2 * gdn_v_heads);
+                        SEPPIA_CHECK(qkvz_slice.has_value() && ba_slice.has_value(),
+                                     "qwen4 load: failed to slice stacked gdn.qkv_z_ba");
+                        lw.gdn.ba = *ba_slice;
+                        lw.gdn.qkv_z_has_ba = true;
+                    }
                 }
-                if (bundle.contains(gp + "ssm_beta_alpha.weight")) {
-                    lw.gdn.ba = ld.dense(gp + "ssm_beta_alpha.weight", 2 * gdn_v_heads, hidden,
-                                         weights::DenseFormat::bf16);
-                } else {
-                    lw.gdn.b = ld.dense(gp + "ssm_beta.weight", gdn_v_heads, hidden,
-                                        weights::DenseFormat::bf16);
-                    lw.gdn.a = ld.dense(gp + "ssm_alpha.weight", gdn_v_heads, hidden,
-                                        weights::DenseFormat::bf16);
+                if (!lw.gdn.qkv_z_has_ba) {
+                    if (has_qkv_gate) {
+                        lw.gdn.qkv_z =
+                            ld.dense(gp + "attn_qkv_gate.weight", gdn_qkv_dim + gdn_val_dim, hidden);
+                    } else {
+                        lw.gdn.qkv = ld.dense(gp + "attn_qkv.weight", gdn_qkv_dim, hidden);
+                        lw.gdn.z = ld.dense(gp + "attn_gate.weight", gdn_val_dim, hidden);
+                    }
+                    if (has_ba) {
+                        lw.gdn.ba = ld.dense(gp + "ssm_beta_alpha.weight", 2 * gdn_v_heads, hidden,
+                                             weights::DenseFormat::bf16);
+                    } else {
+                        lw.gdn.b = ld.dense(gp + "ssm_beta.weight", gdn_v_heads, hidden,
+                                            weights::DenseFormat::bf16);
+                        lw.gdn.a = ld.dense(gp + "ssm_alpha.weight", gdn_v_heads, hidden,
+                                            weights::DenseFormat::bf16);
+                    }
                 }
                 lw.gdn.conv_w = ld.norm_f32(
                     gp + "ssm_conv1d.weight",
@@ -2778,14 +2811,34 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 lw.gdn.head_map = kernels::gdn::HeadMap::tiled;
             } else {
                 const std::string lp = hp + "linear_attn.";
-                if (!ld.has_lora(lp + "in_proj_qkv.weight") &&
-                    !ld.has_lora(lp + "in_proj_z.weight") &&
-                    ld.exl3_dense_mode() == weights::Exl3DenseMode::q8_0 &&
-                    has_exl3_module(bundle, lp + "in_proj_qkv") &&
-                    has_exl3_module(bundle, lp + "in_proj_z") && (gdn_qkv_dim % 128) == 0 &&
-                    (gdn_val_dim % 128) == 0 && (hidden % 128) == 0) {
+                const bool exl3_qkvz = !ld.has_lora(lp + "in_proj_qkv.weight") &&
+                                       !ld.has_lora(lp + "in_proj_z.weight") &&
+                                       ld.exl3_dense_mode() == weights::Exl3DenseMode::q8_0 &&
+                                       has_exl3_module(bundle, lp + "in_proj_qkv") &&
+                                       has_exl3_module(bundle, lp + "in_proj_z") &&
+                                       (gdn_qkv_dim % 128) == 0 && (gdn_val_dim % 128) == 0 &&
+                                       (hidden % 128) == 0;
+                if (exl3_qkvz) {
                     lw.gdn.qkv_z = ld.load_stacked_exl3_2(lp + "in_proj_qkv", gdn_qkv_dim,
                                                           lp + "in_proj_z", gdn_val_dim, hidden);
+                } else if (ld.can_stack_float({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
+                                               {lp + "in_proj_z.weight", gdn_val_dim},
+                                               {lp + "in_proj_b.weight", gdn_v_heads},
+                                               {lp + "in_proj_a.weight", gdn_v_heads}})) {
+                    lw.gdn.qkv_z = ld.load_stacked_float({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
+                                                          {lp + "in_proj_z.weight", gdn_val_dim},
+                                                          {lp + "in_proj_b.weight", gdn_v_heads},
+                                                          {lp + "in_proj_a.weight", gdn_v_heads}},
+                                                         hidden);
+                    const auto qkvz_slice =
+                        slice_dense_rows(lw.gdn.qkv_z, 0, gdn_qkv_dim + gdn_val_dim);
+                    const auto ba_slice =
+                        slice_dense_rows(lw.gdn.qkv_z, gdn_qkv_dim + gdn_val_dim, 2 * gdn_v_heads);
+                    SEPPIA_CHECK(qkvz_slice.has_value() && ba_slice.has_value(),
+                                 "qwen4 load: failed to slice stacked gdn.ba");
+                    lw.gdn.ba = *ba_slice;
+                    lw.gdn.qkv_z_has_ba = true;
+                    ld.note_exl3_stacked_ba();
                 } else if (ld.can_stack_float({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
                                                {lp + "in_proj_z.weight", gdn_val_dim}})) {
                     lw.gdn.qkv_z = ld.load_stacked_float({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
@@ -2795,17 +2848,19 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                     lw.gdn.qkv = ld.dense(lp + "in_proj_qkv.weight", gdn_qkv_dim, hidden);
                     lw.gdn.z = ld.dense(lp + "in_proj_z.weight", gdn_val_dim, hidden);
                 }
-                if (ld.can_stack_float({{lp + "in_proj_b.weight", gdn_v_heads},
-                                        {lp + "in_proj_a.weight", gdn_v_heads}})) {
-                    lw.gdn.ba = ld.load_stacked_float({{lp + "in_proj_b.weight", gdn_v_heads},
-                                                       {lp + "in_proj_a.weight", gdn_v_heads}},
-                                                      hidden, weights::DenseFormat::bf16);
-                    ld.note_exl3_stacked_ba();
-                } else {
-                    lw.gdn.b = ld.dense(lp + "in_proj_b.weight", gdn_v_heads, hidden,
-                                        weights::DenseFormat::bf16);
-                    lw.gdn.a = ld.dense(lp + "in_proj_a.weight", gdn_v_heads, hidden,
-                                        weights::DenseFormat::bf16);
+                if (!lw.gdn.qkv_z_has_ba) {
+                    if (ld.can_stack_float({{lp + "in_proj_b.weight", gdn_v_heads},
+                                            {lp + "in_proj_a.weight", gdn_v_heads}})) {
+                        lw.gdn.ba = ld.load_stacked_float({{lp + "in_proj_b.weight", gdn_v_heads},
+                                                           {lp + "in_proj_a.weight", gdn_v_heads}},
+                                                          hidden, weights::DenseFormat::bf16);
+                        ld.note_exl3_stacked_ba();
+                    } else {
+                        lw.gdn.b = ld.dense(lp + "in_proj_b.weight", gdn_v_heads, hidden,
+                                            weights::DenseFormat::bf16);
+                        lw.gdn.a = ld.dense(lp + "in_proj_a.weight", gdn_v_heads, hidden,
+                                            weights::DenseFormat::bf16);
+                    }
                 }
                 lw.gdn.conv_w = ld.norm_f32(
                     lp + "conv1d.weight",
