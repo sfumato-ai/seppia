@@ -45,7 +45,7 @@ The paper H100 kernel replicates its BF16 LUT 32 times across 128 KiB of shared 
 
 ## Verified Quality on Inkling-2-Mini
 
-Measured on RTX 4090 against unquantized BF16 with `dense=int8`. Short-suite fidelity uses `scripts/quality_gate.py`. Long-context logit fidelity uses `seppia validate` across two 3.5K-token prompts plus 16 greedy decode steps where over 90 percent of KV tokens reside in the sealed interior.
+Measured on RTX 4090 against unquantized BF16 with `dense=int8`. Short-suite and long-context logit fidelity use `seppia validate` across two 3.5K-token prompts plus 16 greedy decode steps where over 90 percent of KV tokens reside in the sealed interior.
 
 | Format | Bits / Val | Short Mean KL | 4K Mean KL | 4K Max KL | 4K Top-1 | 4K RMSE | 4K Cosine | Spec Width-1 Violations | 32K Needle |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
