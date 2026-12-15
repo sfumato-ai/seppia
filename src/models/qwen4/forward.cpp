@@ -1643,20 +1643,35 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
             const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
-            const float* exl3_slots_f32 = nullptr;
+            const float* moe_slots_f32 = nullptr;
             const kernels::moe::LaunchPolicy mpol =
                 nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
             if (use_exl3_v2) {
-                exl3_slots_f32 = kernels::moe::exl3_up_down_slots(
+                moe_slots_f32 = kernels::moe::exl3_up_down_slots(
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
                     exl3_ws.bytes, mpol, c.stream, shape);
-            } else {
-                auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
-                                 shape);
-
+            } else if (kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape)) {
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
+                const bool aux_writes_q8_slot0 =
+                    fork_shared && kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens) &&
+                    !(kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up,
+                                                           tokens) &&
+                      kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up,
+                                                         tokens));
+                const kernels::dense::Q8Scratch q8_in =
+                    (x_q8_ready && !aux_writes_q8_slot0) ? kernels::dense::q8_1_scratch(0)
+                                                         : kernels::dense::Q8Scratch{};
+                moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
+                    x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream,
+                    shape, nullptr, q8_in.qs, q8_in.ds);
+            } else {
+                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                            state_->moe_counters, state_->moe_counter_bytes};
+                auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
+                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
+                                 shape, nullptr, &mws);
+
                 kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
                                    nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
             }
@@ -1674,9 +1689,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
                 emit_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
-            if (exl3_slots_f32 != nullptr) {
+            if (moe_slots_f32 != nullptr) {
                 next_hc_q8_ready = kernels_q4::hc_post_combine_moe_slots(
-                    hc_state.data, exl3_slots_f32, exec_idx, shape.top_k, shape.experts,
+                    hc_state.data, moe_slots_f32, exec_idx, shape.top_k, shape.experts,
                     shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
                     tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
                     emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr, cvec_dir);
@@ -1774,7 +1789,10 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         auto sc = c.scope();
         auto inj = c.alloc<float>(tokens, hc_count);
         const bool want_mlp_q8 =
-            !is_prefill && any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up});
+            !is_prefill &&
+            (any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up}) ||
+             kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens,
+                                                      nn::moe_shape(model_)));
         bool x_q8_ready = false;
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
                             nullptr, 0, -1, x_q8_ready);

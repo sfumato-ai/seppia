@@ -721,11 +721,11 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
-        const Shape& shape, const float2* delta_gu) {
+        const Shape& shape, const float2* delta_gu, const Workspace* ws) {
     validate_up_args(x_bf16, m, idx, expert, out_bf16, shape);
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
         if (shape.top_k <= 64) {
-            detail::up_s8tc(x_bf16, m, idx, expert, out_bf16, policy, stream, shape, delta_gu);
+            detail::up_s8tc(x_bf16, m, idx, expert, out_bf16, policy, stream, shape, delta_gu, ws);
         } else {
             up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
         }

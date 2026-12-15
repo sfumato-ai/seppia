@@ -5072,7 +5072,8 @@ void launch_quantize_q8_mma_u4(const uint16_t* act, int nslots, int inter, uint3
 
 void up_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
              uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
-             const Shape& shape, const float2* delta_gu = nullptr);
+             const Shape& shape, const float2* delta_gu = nullptr,
+             const Workspace* ws = nullptr);
 
 void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,

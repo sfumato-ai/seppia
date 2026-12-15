@@ -235,9 +235,12 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
         moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
     const bool has_lora_up = (lora != nullptr && lora->has_up());
     const bool has_lora_down = (lora != nullptr && lora->has_down());
+    const bool fused_s8tc =
+        !has_lora_down && kernels::moe::supports_fused_s8tc_decode(experts, x.rows, shape);
 
     auto tmp = c.scope();
-    auto act = c.alloc<__nv_bfloat16>(x.rows * shape.top_k, shape.inter);
+    Tensor<__nv_bfloat16> act{};
+    if (!fused_s8tc) act = c.alloc<__nv_bfloat16>(x.rows * shape.top_k, shape.inter);
     Tensor<float2> delta_gu{};
     Tensor<float> z_up{};
     if (has_lora_up) {
@@ -256,13 +259,19 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     if (!detail::bind_scratch(c, mws, wb)) return;
 
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
-    auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
     if (has_lora_up) {
         kernels::moe::lora_gate_up_decode(x_u16, x.rows, idx, *lora, delta_gu.data, z_up.data,
                                           shape, c.stream);
     }
+    if (fused_s8tc) {
+        kernels::moe::up_down_s8tc(x_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
+                                   conv_hist_f32, tree_mask, mws, pol, c.stream, shape,
+                                   has_lora_up ? delta_gu.data : nullptr);
+        return;
+    }
+    auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
     kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, pol, c.stream, shape,
-                     has_lora_up ? delta_gu.data : nullptr);
+                     has_lora_up ? delta_gu.data : nullptr, &mws);
     if (has_lora_down) {
         if (tree_mask != nullptr) {
             kernels::moe::down_tree(act_u16, x.rows, idx, wts, experts, nullptr, nullptr, out_f32,
