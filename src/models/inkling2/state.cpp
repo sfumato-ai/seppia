@@ -322,41 +322,41 @@ void State::compact_tree(int pos0, int m, const uint8_t* path, int path_len,
     for (int k = 0; k < path_len; ++k) {
         if (path[k] != static_cast<uint8_t>(k)) identity = false;
     }
-    if (identity && path_len == m) return;
+    if (!(identity && path_len == m)) {
+        for (int i = 0; i < k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            kernels::attn::CompactKv full_args{};
+            full_args.format = kv_format;
+            full_args.window = 0;
+            full_args.pos0 = pos0;
+            full_args.m = m;
+            full_args.path_len = path_len;
+            for (int k = 0; k < path_len; ++k) full_args.path[k] = path[k];
+            full_args.k_cache = k_full[idx];
+            full_args.v_cache = v_full[idx];
+            full_args.k_sink = k_sink_at(i);
+            full_args.v_sink = v_sink_at(i);
+            full_args.k_win = k_win_at(i);
+            full_args.v_win = v_win_at(i);
+            kernels::attn::compact_kv(full_args, stream);
+        }
 
-    for (int i = 0; i < k_full_visits; ++i) {
-        const auto idx = static_cast<std::size_t>(i);
-        kernels::attn::CompactKv full_args{};
-        full_args.format = kv_format;
-        full_args.window = 0;
-        full_args.pos0 = pos0;
-        full_args.m = m;
-        full_args.path_len = path_len;
-        for (int k = 0; k < path_len; ++k) full_args.path[k] = path[k];
-        full_args.k_cache = k_full[idx];
-        full_args.v_cache = v_full[idx];
-        full_args.k_sink = k_sink_at(i);
-        full_args.v_sink = v_sink_at(i);
-        full_args.k_win = k_win_at(i);
-        full_args.v_win = v_win_at(i);
-        kernels::attn::compact_kv(full_args, stream);
+        kernels::attn::CompactKv ring_args{};
+        ring_args.format = kv::Format::bf16;
+        ring_args.window = k_window;
+        ring_args.pos0 = pos0;
+        ring_args.m = m;
+        ring_args.path_len = path_len;
+        ring_args.num_rings = k_sliding_visits;
+        for (int k = 0; k < path_len; ++k) ring_args.path[k] = path[k];
+        ring_args.k_cache = k_ring;
+        ring_args.v_cache = v_ring;
+        ring_args.kpos = ring_pos;
+        ring_args.backup_k = backup.k;
+        ring_args.backup_v = backup.v;
+        ring_args.backup_pos = backup.pos;
+        kernels::attn::compact_kv(ring_args, stream);
     }
-
-    kernels::attn::CompactKv ring_args{};
-    ring_args.format = kv::Format::bf16;
-    ring_args.window = k_window;
-    ring_args.pos0 = pos0;
-    ring_args.m = m;
-    ring_args.path_len = path_len;
-    ring_args.num_rings = k_sliding_visits;
-    for (int k = 0; k < path_len; ++k) ring_args.path[k] = path[k];
-    ring_args.k_cache = k_ring;
-    ring_args.v_cache = v_ring;
-    ring_args.kpos = ring_pos;
-    ring_args.backup_k = backup.k;
-    ring_args.backup_v = backup.v;
-    ring_args.backup_pos = backup.pos;
-    kernels::attn::compact_kv(ring_args, stream);
 
     kernels::attn::CompactConv conv_args{};
     conv_args.conv[0] = conv_k;

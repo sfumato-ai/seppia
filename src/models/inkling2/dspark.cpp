@@ -192,7 +192,10 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
                      shared_.unembed.rows <= k_logits_stride_elems,
                  "draft::dspark: shared unembed has invalid dimensions");
 
-    vocab_ = shared_.unembed.rows;
+    vocab_ = (shared_.valid_vocab_size > 0) ? shared_.valid_vocab_size : shared_.unembed.rows;
+    SEPPIA_CHECK(vocab_ >= kd::k_candidates && vocab_ <= shared_.unembed.rows &&
+                     vocab_ <= k_logits_stride_elems,
+                 "draft::dspark: invalid valid_vocab_size");
     compact_vram_ = shared_.unembed.format != weights::DenseFormat::bf16 &&
                     shared_.unembed.format != weights::DenseFormat::fp8;
     markov_grid_ctas_ = facts_.sms >= 128 ? 128 : (facts_.sms >= 64 ? 64 : 32);

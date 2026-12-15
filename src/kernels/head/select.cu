@@ -170,6 +170,7 @@ residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_log
         int acc = 0;
         for (; acc < n; ++acc) {
             const int d = drafts[acc];
+            if (d < 0 || d >= vocab) break;
             const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
             const float lhs = Dist ? __fmul_rn(u[acc], q_of(draft_logits, draft_stride, acc, d,
                                                             temperature, qstats))
@@ -263,6 +264,7 @@ residual_sparse_kernel(const float* __restrict__ p, int vocab,
         int acc = 0;
         for (; acc < n; ++acc) {
             const int32_t d = drafts[acc];
+            if (d < 0 || d >= vocab) break;
             const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
             const int32_t* s_ids = sparse_ids + static_cast<std::size_t>(acc) * sparse_stride;
             const float* s_probs = sparse_probs + static_cast<std::size_t>(acc) * sparse_stride;

@@ -1,5 +1,6 @@
 #include "l0_common.h"
 
+#include "models/inkling2/state.h"
 #include "models/inkling2/kernels/draft/draft.h"
 
 #include <algorithm>
@@ -393,6 +394,70 @@ bool test_markov_decode(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_compact_tree_full_identity_updates_conv(const GpuContext& ctx) {
+    namespace m2 = seppia::models::inkling2;
+    constexpr int k_m = 8;
+    auto st = m2::State::create(64, kv::Format::bf16, ctx.stream.get());
+    st->map_ctx(64, ctx.stream.get());
+    auto bk_buf_k = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_kv_dim);
+    auto bk_buf_v = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_kv_dim);
+    auto bk_buf_a = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_hidden);
+    auto bk_buf_m = DeviceArray<float>(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_hidden);
+    auto bk_ring_k = DeviceArray<uint16_t>(static_cast<std::size_t>(m2::k_sliding_visits) * 8 * m2::k_kv_dim);
+    auto bk_ring_v = DeviceArray<uint16_t>(static_cast<std::size_t>(m2::k_sliding_visits) * 8 * m2::k_kv_dim);
+    auto bk_ring_pos = DeviceArray<int64_t>(static_cast<std::size_t>(m2::k_sliding_visits) * 8);
+
+    std::vector<float> hk(static_cast<std::size_t>(m2::k_visits) * k_m * m2::k_kv_dim);
+    std::vector<float> hv(static_cast<std::size_t>(m2::k_visits) * k_m * m2::k_kv_dim);
+    std::vector<float> ha(static_cast<std::size_t>(m2::k_visits) * k_m * m2::k_hidden);
+    std::vector<float> hm(static_cast<std::size_t>(m2::k_visits) * k_m * m2::k_hidden);
+    for (int v = 0; v < m2::k_visits; ++v) {
+        for (int t = 0; t < k_m; ++t) {
+            const float base = static_cast<float>(v * 16 + t + 1);
+            for (int c = 0; c < m2::k_kv_dim; ++c) {
+                hk[(static_cast<std::size_t>(v) * k_m + t) * m2::k_kv_dim + c] = base + 0.01f * c;
+                hv[(static_cast<std::size_t>(v) * k_m + t) * m2::k_kv_dim + c] = -base - 0.01f * c;
+            }
+            for (int c = 0; c < m2::k_hidden; ++c) {
+                ha[(static_cast<std::size_t>(v) * k_m + t) * m2::k_hidden + c] = base + 0.001f * c;
+                hm[(static_cast<std::size_t>(v) * k_m + t) * m2::k_hidden + c] = -base - 0.001f * c;
+            }
+        }
+    }
+    DeviceArray<float> d_hk(hk), d_hv(hv), d_ha(ha), d_hm(hm);
+    kernels::control::VerifyBackup bk{};
+    bk.conv[0] = bk_buf_k.get();
+    bk.conv[1] = bk_buf_v.get();
+    bk.conv[2] = bk_buf_a.get();
+    bk.conv[3] = bk_buf_m.get();
+    bk.k = bk_ring_k.get();
+    bk.v = bk_ring_v.get();
+    bk.pos = bk_ring_pos.get();
+    const float* hist[4] = {d_hk.get(), d_hv.get(), d_ha.get(), d_hm.get()};
+    const uint8_t path[k_m] = {0, 1, 2, 3, 4, 5, 6, 7};
+
+    st->compact_tree(0, k_m, path, k_m, bk, hist, ctx.stream.get());
+    ctx.sync();
+
+    std::vector<float> got_k(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_kv_dim);
+    std::vector<float> got_m(static_cast<std::size_t>(m2::k_visits) * 3 * m2::k_hidden);
+    CUDA_CHECK(cudaMemcpy(got_k.data(), st->conv_k, got_k.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_m.data(), st->conv_mlp, got_m.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    bool ok = true;
+    for (int v = 0; v < m2::k_visits; ++v) {
+        for (int j = 0; j < 3; ++j) {
+            const int src_t = k_m - 3 + j;
+            const float exp_k = hk[(static_cast<std::size_t>(v) * k_m + src_t) * m2::k_kv_dim + 7];
+            const float exp_m = hm[(static_cast<std::size_t>(v) * k_m + src_t) * m2::k_hidden + 19];
+            ok &= (got_k[(static_cast<std::size_t>(v) * 3 + j) * m2::k_kv_dim + 7] == exp_k);
+            ok &= (got_m[(static_cast<std::size_t>(v) * 3 + j) * m2::k_hidden + 19] == exp_m);
+        }
+    }
+    std::printf("%s State::compact_tree full identity updates conv state\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -405,6 +470,7 @@ int main() {
         ok &= test_qkv_rope(ctx, rng);
         ok &= test_block_attention(ctx, rng);
         ok &= test_markov_decode(ctx, rng);
+        ok &= test_compact_tree_full_identity_updates_conv(ctx);
         {
             kd::TreeProposal host_tp{};
             host_tp.tokens[0] = 42;

@@ -1396,6 +1396,82 @@ bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_verify_accept_oob_draft_rejected(const GpuContext& ctx) {
+    constexpr int k_v = 18;
+    constexpr int k_stride = 24;
+    constexpr int k_m = 4;
+    DeviceArray<uint8_t> sc;
+    DeviceArray<uint32_t> ct;
+    const head::Workspace ws = alloc_ws(8, sc, ct);
+    DeviceArray<float> probs_dev(head::verify_probs_bytes(8, k_v) / sizeof(float));
+    DeviceArray<float> resid_dev(head::verify_resid_bytes(k_v) / sizeof(float));
+    head::VerifyScratch vsc{probs_dev.get(), resid_dev.get(), nullptr, nullptr};
+
+    std::vector<float> tgt(static_cast<std::size_t>(k_m) * k_stride, -INFINITY);
+    tgt[0 * k_stride + 10] = 20.0f;
+    tgt[1 * k_stride + 0] = 20.0f;
+    tgt[1 * k_stride + 1] = 20.0f;
+    tgt[2 * k_stride + 5] = 20.0f;
+    tgt[3 * k_stride + 7] = 20.0f;
+    DeviceArray<float> dtgt(tgt);
+
+    std::vector<float> dlog(static_cast<std::size_t>(k_m - 1) * k_stride, -INFINITY);
+    for (int r = 0; r < k_m - 1; ++r) {
+        dlog[static_cast<std::size_t>(r) * k_stride + 2] = 0.0f;
+        dlog[static_cast<std::size_t>(r) * k_stride + 10] = 0.0f;
+        dlog[static_cast<std::size_t>(r) * k_stride + k_v] = 0.0f;
+        dlog[static_cast<std::size_t>(r) * k_stride + k_v + 1] = 0.0f;
+    }
+    DeviceArray<float> ddlog(dlog);
+
+    constexpr int k_sp_stride = head::k_max_sparse_topk;
+    std::vector<int32_t> s_ids(static_cast<std::size_t>(k_m - 1) * k_sp_stride, -1);
+    std::vector<float> s_probs(static_cast<std::size_t>(k_m - 1) * k_sp_stride, 0.0f);
+    for (int r = 0; r < k_m - 1; ++r) {
+        s_ids[static_cast<std::size_t>(r) * k_sp_stride + 0] = 10;
+        s_probs[static_cast<std::size_t>(r) * k_sp_stride + 0] = 0.5f;
+        s_ids[static_cast<std::size_t>(r) * k_sp_stride + 1] = k_v + 1;
+        s_probs[static_cast<std::size_t>(r) * k_sp_stride + 1] = 0.5f;
+    }
+    DeviceArray<int32_t> ds_ids(s_ids);
+    DeviceArray<float> ds_probs(s_probs);
+
+    bool ok = true;
+    const head::SamplingParams sp{1.0f, 0, 1.0f, 0.0f};
+    const std::array<int32_t, 3> bad_tokens = {k_v, k_v + 1, -1};
+    for (int32_t bad : bad_tokens) {
+        DeviceArray<int32_t> ddrafts(std::vector<int32_t>{bad, 10, 5});
+        DeviceArray<head::AcceptResult> dout(1);
+        for (int mode_idx = 0; mode_idx < 3; ++mode_idx) {
+            draft::Proposal prop{};
+            prop.tokens_dev = ddrafts.get();
+            prop.max_tokens = k_m - 1;
+            if (mode_idx == 0) {
+                prop.mode = draft::Mode::distribution;
+                prop.logits_dev = ddlog.get();
+                prop.logits_stride_elems = k_stride;
+            } else if (mode_idx == 1) {
+                prop.mode = draft::Mode::greedy_only;
+            } else {
+                prop.mode = draft::Mode::distribution;
+                prop.sparse_ids_dev = ds_ids.get();
+                prop.sparse_probs_dev = ds_probs.get();
+                prop.sparse_stride_elems = k_sp_stride;
+                prop.sparse_k_elems = 2;
+            }
+            head::SamplerRng sr{1337, static_cast<uint64_t>(mode_idx * 10 + (bad + 2))};
+            head::verify_accept(dtgt.get(), k_m, k_v, k_stride, prop, sp, sr, vsc, dout.get(), ws,
+                                ctx.stream.get());
+            ctx.sync();
+            const head::AcceptResult res = dout.download()[0];
+            ok &= (res.accepted == 0 && res.next == 10);
+        }
+    }
+    std::printf("%s verify_accept rejects OOB draft tokens (dist/greedy/sparse)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1414,6 +1490,7 @@ int main() {
         ok &= test_topk_softcap(ctx);
         ok &= test_wide_verify_policy();
         ok &= test_rejection_sampling_invariance(ctx, rng);
+        ok &= test_verify_accept_oob_draft_rejected(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }
