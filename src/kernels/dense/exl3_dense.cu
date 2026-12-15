@@ -845,26 +845,49 @@ void exl3_dequant_rows_f32(const weights::Dense& w, float* out_f32, Stream strea
     else launch_reconstruct_had<8, 0>(w, 0, w.rows, out_f32, stream);
 }
 
-void exl3_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
-                           void* stage_bf16, std::size_t stage_bytes, Stream stream) {
-    validate_exl3_dense(w, "dense::exl3_dequant_fp8_rows: invalid weight");
-    SEPPIA_CHECK(w.strip_map == nullptr, "dense::exl3_dequant_fp8_rows: strip_map unsupported");
-    SEPPIA_CHECK(out_fp8 != nullptr && out_scales != nullptr && stage_bf16 != nullptr,
-                 "dense::exl3_dequant_fp8_rows: null pointer");
+template <bool k_to_int8>
+void exl3_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_scales,
+                            void* stage_bf16, std::size_t stage_bytes, Stream stream) {
+    validate_exl3_dense(w, k_to_int8 ? "dense::exl3_dequant_int8_rows: invalid weight"
+                                     : "dense::exl3_dequant_fp8_rows: invalid weight");
+    SEPPIA_CHECK(w.strip_map == nullptr,
+                 k_to_int8 ? "dense::exl3_dequant_int8_rows: strip_map unsupported"
+                           : "dense::exl3_dequant_fp8_rows: strip_map unsupported");
+    SEPPIA_CHECK(out_q != nullptr && out_scales != nullptr && stage_bf16 != nullptr,
+                 k_to_int8 ? "dense::exl3_dequant_int8_rows: null pointer"
+                           : "dense::exl3_dequant_fp8_rows: null pointer");
     const std::size_t row_bf16_bytes = static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16);
     SEPPIA_CHECK(stage_bytes >= std::size_t{128} * row_bf16_bytes,
-                 "dense::exl3_dequant_fp8_rows: stage smaller than 128 rows");
+                 k_to_int8 ? "dense::exl3_dequant_int8_rows: stage smaller than 128 rows"
+                           : "dense::exl3_dequant_fp8_rows: stage smaller than 128 rows");
     int chunk_rows = static_cast<int>((stage_bytes / row_bf16_bytes) & ~std::size_t{127});
     chunk_rows = std::max(128, std::min(chunk_rows, w.rows));
 
-    auto* dst_fp8 = static_cast<uint8_t*>(out_fp8);
+    auto* dst_q = static_cast<uint8_t*>(out_q);
     for (int n0 = 0; n0 < w.rows; n0 += chunk_rows) {
         const int nr = std::min(chunk_rows, w.rows - n0);
         if (w.exl3_bits == 4) launch_reconstruct_had<4, 1>(w, n0, nr, stage_bf16, stream);
         else launch_reconstruct_had<8, 1>(w, n0, nr, stage_bf16, stream);
-        quantize_fp8_rows(stage_bf16, nr, w.cols,
-                          dst_fp8 + static_cast<std::size_t>(n0) * w.cols, out_scales + n0, stream);
+        if constexpr (k_to_int8) {
+            quantize_act_int8(stage_bf16, 1, nr, nr, w.cols,
+                              reinterpret_cast<int8_t*>(dst_q) + static_cast<std::size_t>(n0) * w.cols,
+                              out_scales + n0, stream);
+        } else {
+            quantize_fp8_rows(stage_bf16, nr, w.cols,
+                              dst_q + static_cast<std::size_t>(n0) * w.cols, out_scales + n0,
+                              stream);
+        }
     }
+}
+
+void exl3_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
+                           void* stage_bf16, std::size_t stage_bytes, Stream stream) {
+    exl3_dequant_8bit_rows<false>(w, out_fp8, out_scales, stage_bf16, stage_bytes, stream);
+}
+
+void exl3_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                            void* stage_bf16, std::size_t stage_bytes, Stream stream) {
+    exl3_dequant_8bit_rows<true>(w, out_i8, out_scales, stage_bf16, stage_bytes, stream);
 }
 
 void exl3_quant_f32_to_split_q8_0(const float* src_f32, int rows, int cols, void* dst_qs,

@@ -87,13 +87,27 @@ bool can_prefill_native_fp8(const weights::Dense& w, int m) noexcept {
            w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0;
 }
 
+bool can_prefill_native_int8(const weights::Dense& w, int m) noexcept {
+    return w.format == weights::DenseFormat::int8 &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 128 &&
+           w.rows >= 512 && w.cols >= 1024 && (w.cols % 32) == 0 &&
+           (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
+}
+
 bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
     const weights::Dense& w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
     return kernels::dense::can_prepare_q8_1(w, tokens);
 }
 
 bool can_prefill_int8_sm86(const weights::Dense& w, int m) noexcept {
-    return m >= 256 && w.rows >= 512 && w.cols >= 2048 && can_prefill_quant_dense(w, m);
+    return m >= 128 && w.rows >= 512 && w.cols >= 1024 && (w.cols % 32) == 0 &&
+           (can_prefill_native_int8(w, m) || can_prefill_quant_dense(w, m));
+}
+
+bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
+    return facts.cc_major >= 8 &&
+           (can_prefill_native_int8(w, m) || (!facts.has_fp8 && can_prefill_int8_sm86(w, m)));
 }
 
 kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
@@ -165,49 +179,57 @@ Qwen4Runtime::QuantAct Qwen4Runtime::prepare_prefill_act(
     std::initializer_list<const weights::Dense*> ws) const {
     QuantAct act{};
     if (x.rows <= kernels::dense::k_max_decode_m || x.cols < 256 || (x.cols % 16) != 0) return act;
-    const bool use_fp8 = cfg_.facts.has_fp8 && x.rows >= 64;
-    const bool use_int8 = !cfg_.facts.has_fp8 && cfg_.facts.cc_major >= 8 && x.rows >= 256;
-
-    if (use_fp8 || use_int8) {
-        int eligible = 0;
+    if (cfg_.facts.has_fp8 && x.rows >= 64) {
+        int fp8_eligible = 0;
         for (const weights::Dense* w : ws) {
             if (w == nullptr || w->data == nullptr) continue;
-            const bool ok = use_fp8
-                                ? (can_prefill_quant_dense(*w, x.rows) ||
-                                   can_prefill_native_fp8(*w, x.rows))
-                                : can_prefill_int8_sm86(*w, x.rows);
-            if (ok) ++eligible;
+            if (can_prefill_quant_dense(*w, x.rows) || can_prefill_native_fp8(*w, x.rows)) {
+                ++fp8_eligible;
+            }
         }
-        if (eligible >= 2) {
+        if (fp8_eligible >= 2) {
             const int m_pad = math::align_up(x.rows, 16);
             act.rows = x.rows;
             act.m_pad = m_pad;
             act.cols = x.cols;
-            act.is_fp8 = use_fp8;
+            act.is_fp8 = true;
             act.active = true;
-            if (use_fp8) {
-                auto x_fp8 = c.alloc<uint8_t>(m_pad, x.cols);
-                auto x_scales = c.alloc<float>(m_pad, 1);
-                act.data = x_fp8.data;
-                act.scales = x_scales.data;
-                if (!c.is_measuring()) {
-                    kernels::dense::quantize_act_fp8(x.data, x.rows, x.cols, x_fp8.data,
-                                                     x_scales.data, c.stream);
-                    if (m_pad != x.rows) {
-                        CUDA_CHECK(cudaMemsetAsync(
-                            x_fp8.data + static_cast<std::size_t>(x.rows) * x.cols, 0,
-                            static_cast<std::size_t>(m_pad - x.rows) * x.cols, c.stream));
-                    }
+            auto x_fp8 = c.alloc<uint8_t>(m_pad, x.cols);
+            auto x_scales = c.alloc<float>(m_pad, 1);
+            act.data = x_fp8.data;
+            act.scales = x_scales.data;
+            if (!c.is_measuring()) {
+                kernels::dense::quantize_act_fp8(x.data, x.rows, x.cols, x_fp8.data,
+                                                 x_scales.data, c.stream);
+                if (m_pad != x.rows) {
+                    CUDA_CHECK(cudaMemsetAsync(
+                        x_fp8.data + static_cast<std::size_t>(x.rows) * x.cols, 0,
+                        static_cast<std::size_t>(m_pad - x.rows) * x.cols, c.stream));
                 }
-            } else {
-                auto x_i8 = c.alloc<int8_t>(m_pad, x.cols);
-                auto x_scales = c.alloc<float>(m_pad, 1);
-                act.data = x_i8.data;
-                act.scales = x_scales.data;
-                if (!c.is_measuring()) {
-                    kernels::dense::quantize_act_int8(x.data, 1, x.rows, m_pad, x.cols, x_i8.data,
-                                                      x_scales.data, c.stream);
-                }
+            }
+            return act;
+        }
+    }
+
+    if (cfg_.facts.cc_major >= 8 && x.rows >= 128 && (x.cols % 32) == 0) {
+        int i8_eligible = 0;
+        for (const weights::Dense* w : ws) {
+            if (w == nullptr || w->data == nullptr) continue;
+            if (use_prefill_w8a8(*w, x.rows, cfg_.facts)) ++i8_eligible;
+        }
+        if (i8_eligible >= 2) {
+            act.rows = x.rows;
+            act.m_pad = x.rows;
+            act.cols = x.cols;
+            act.is_fp8 = false;
+            act.active = true;
+            auto x_i8 = c.alloc<int8_t>(x.rows, x.cols);
+            auto x_scales = c.alloc<float>(x.rows, 1);
+            act.data = x_i8.data;
+            act.scales = x_scales.data;
+            if (!c.is_measuring()) {
+                kernels::dense::quantize_act_int8(x.data, 1, x.rows, x.rows, x.cols, x_i8.data,
+                                                  x_scales.data, c.stream);
             }
             return act;
         }
@@ -222,7 +244,7 @@ Qwen4Runtime::QuantAct Qwen4Runtime::prepare_prefill_act(
             const bool handled_large =
                 (cfg_.facts.has_fp8 &&
                  (can_prefill_quant_dense(*w, x.rows) || can_prefill_native_fp8(*w, x.rows))) ||
-                (!cfg_.facts.has_fp8 && can_prefill_int8_sm86(*w, x.rows));
+                use_prefill_w8a8(*w, x.rows, cfg_.facts);
             if (handled_large || !kernels::dense::supports_small_gemm_q8(*w, x.rows)) continue;
             ++small_eligible;
             needs_sum = needs_sum || kernels::dense::q8_1_needs_sum(w->format);
@@ -352,69 +374,62 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             return;
         }
         perf::state().note("fp8_gemm_fallback", "fp8_gemm unsupported; using bf16 linear");
-    } else if (can_prefill_int8_sm86(w, x.rows) && !cfg_.facts.has_fp8 &&
-               cfg_.facts.cc_major >= 8) {
+    } else if (use_prefill_w8a8(w, x.rows, cfg_.facts)) {
         auto sc = c.scope();
-        const int m_pad = math::align_up(x.rows, 16);
-        const int n_pad = math::align_up(w.rows, 16);
+        const bool zero_copy_w = can_prefill_native_int8(w, x.rows);
         const bool reuse_x = prefill_act != nullptr && prefill_act->valid() &&
                              !prefill_act->is_fp8 && !prefill_act->is_q8_small &&
                              prefill_act->rows == x.rows && prefill_act->cols == w.cols;
-        auto w_i8 = c.alloc<int8_t>(n_pad, w.cols);
-        auto w_scales = c.alloc<float>(n_pad, 1);
+        nn::Tensor<int8_t> w_i8 =
+            zero_copy_w ? nn::Tensor<int8_t>{} : c.alloc<int8_t>(w.rows, w.cols);
+        nn::Tensor<float> w_scales =
+            zero_copy_w ? nn::Tensor<float>{} : c.alloc<float>(w.rows, 1);
         nn::Tensor<int8_t> x_i8_local{};
         nn::Tensor<float> x_scales_local{};
         if (!reuse_x) {
-            x_i8_local = c.alloc<int8_t>(m_pad, w.cols);
-            x_scales_local = c.alloc<float>(m_pad, 1);
+            x_i8_local = c.alloc<int8_t>(x.rows, w.cols);
+            x_scales_local = c.alloc<float>(x.rows, 1);
         }
-        {
-            auto dq_sc = c.scope();
-            auto w_bf16 = c.alloc<__nv_bfloat16>(w.rows, w.cols);
-            if (!c.is_measuring()) {
-                kernels::dense::dequant_rows(w, w_bf16.data, c.stream);
-                kernels::dense::quantize_act_int8(w_bf16.data, 1, w.rows, n_pad, w.cols, w_i8.data,
-                                                  w_scales.data, c.stream);
+        if (!zero_copy_w) {
+            if (w.format == weights::DenseFormat::exl3) {
+                auto dq_sc = c.scope();
+                auto stage = c.alloc_ws(kernels::dense::exl3_dequant_fp8_stage_bytes(w));
+                if (!c.is_measuring()) {
+                    kernels::dense::exl3_dequant_int8_rows(w, w_i8.data, w_scales.data, stage.data,
+                                                           stage.bytes, c.stream);
+                }
+            } else if (!c.is_measuring()) {
+                kernels::dense::dequant_int8_rows(w, w_i8.data, w_scales.data, c.stream);
             }
         }
-        constexpr std::size_t k_max_i32_tile_bytes = std::size_t{48} << 20;
-        const std::size_t row_i32_bytes = static_cast<std::size_t>(n_pad) * sizeof(int32_t);
-        int m_tile = m_pad;
-        if (row_i32_bytes > 0) {
-            const int fit = static_cast<int>(k_max_i32_tile_bytes / row_i32_bytes);
-            m_tile = std::clamp(fit & ~15, 16, m_pad);
-        }
-        auto y_i32 = c.alloc<int32_t>(m_tile, n_pad);
-        auto blas_ws = c.alloc_ws(kernels::blas::k_default_workspace_bytes);
         if (c.is_measuring()) return;
         const auto* x_q_ptr =
             reuse_x ? static_cast<const int8_t*>(prefill_act->data) : x_i8_local.data;
         const float* x_s_ptr = reuse_x ? prefill_act->scales : x_scales_local.data;
         if (!reuse_x) {
-            kernels::dense::quantize_act_int8(x.data, 1, x.rows, m_pad, w.cols, x_i8_local.data,
+            kernels::dense::quantize_act_int8(x.data, 1, x.rows, x.rows, w.cols, x_i8_local.data,
                                               x_scales_local.data, c.stream);
         }
-        bool ok = true;
-        for (int r0 = 0; r0 < x.rows; r0 += m_tile) {
-            const int r_rows = std::min(m_tile, x.rows - r0);
-            const int r_pad = math::align_up(r_rows, 16);
-            ok = kernels::blas::int8_gemm(
-                x_q_ptr + static_cast<std::size_t>(r0) * w.cols, w.cols, w_i8.data, w.cols,
-                y_i32.data, n_pad, r_pad, n_pad, w.cols, blas_ws.data, blas_ws.bytes, c.stream,
-                cfg_.profile.precision.paths.prefill_gemm, cfg_.facts.sms);
-            if (!ok) break;
-            auto* dst_row = out.data + static_cast<std::size_t>(r0) * w.rows;
-            if (n_pad == w.rows && (w.rows % 8) == 0) {
-                kernels::dense::scale_i32_to_bf16(y_i32.data, n_pad, dst_row, w.rows, x_s_ptr + r0,
-                                                  w_scales.data, r_rows, w.rows, c.stream);
-            } else {
-                kernels_q4::scale_i32_to_bf16_unpad(y_i32.data, n_pad, dst_row, w.rows,
-                                                    x_s_ptr + r0, w_scales.data, r_rows, w.rows,
-                                                    c.stream);
-            }
-        }
-        if (ok) return;
-        perf::state().note("int8_gemm_fallback", "int8_gemm unsupported; using bf16 linear");
+        const void* w_q_ptr = zero_copy_w ? w.data : w_i8.data;
+        const float* w_s_ptr =
+            zero_copy_w ? static_cast<const float*>(w.scales) : w_scales.data;
+        kernels::dense::w8a8_gemm(
+            kernels::dense::W8A8Gemm{
+                .x_i8 = x_q_ptr,
+                .ldx = w.cols,
+                .w_i8 = w_q_ptr,
+                .ldw = w.cols,
+                .x_scales = x_s_ptr,
+                .w_scales = w_s_ptr,
+                .y_bf16 = out.data,
+                .ldy = w.rows,
+                .m = x.rows,
+                .n = w.rows,
+                .k = w.cols,
+                .w_sign_mag = zero_copy_w,
+            },
+            cfg_.facts, c.stream);
+        return;
     } else if (cfg_.facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(w, x.rows)) {
         const bool needs_sum = kernels::dense::q8_1_needs_sum(w.format);
         const bool reuse_x = prefill_act != nullptr && prefill_act->valid() &&

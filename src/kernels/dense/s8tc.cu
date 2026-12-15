@@ -865,13 +865,20 @@ __device__ __forceinline__ void reduce_fp8_amax_range(const uint8_t* __restrict_
                   fmaxf(sm_amax[2][gid + 8], sm_amax[3][gid + 8]));
 }
 
-template <weights::DenseFormat Fmt>
-__device__ __forceinline__ void write_fp8_range(const uint8_t* __restrict__ tp,
-                                                uint8_t* __restrict__ dst_fp8, int rows, int cols,
-                                                int blk_begin, int blk_end, int wid, int lane,
-                                                int gid, int gth, int r0, int r1, float inv0,
-                                                float inv1) {
+template <weights::DenseFormat Fmt, bool k_to_int8>
+__device__ __forceinline__ void write_8bit_range(const uint8_t* __restrict__ tp,
+                                                 uint8_t* __restrict__ dst_q, int rows, int cols,
+                                                 int blk_begin, int blk_end, int wid, int lane,
+                                                 int gid, int gth, int r0, int r1, float inv0,
+                                                 float inv1) {
     constexpr std::size_t k_tb = detail::s8tc_tile_bytes_ct<Fmt>();
+    auto pack4 = [](const float (&f)[4], float inv) -> uint32_t {
+        if constexpr (k_to_int8) {
+            return f32x4_to_i8x4(f[0], f[1], f[2], f[3], inv);
+        } else {
+            return fp8x::f32x4_to_e4m3x4(f[0] * inv, f[1] * inv, f[2] * inv, f[3] * inv);
+        }
+    };
     for (int blk = blk_begin + wid; blk < blk_end; blk += 4) {
         uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
         float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
@@ -882,27 +889,28 @@ __device__ __forceinline__ void write_fp8_range(const uint8_t* __restrict__ tp,
         float f[4];
         if (r0 < rows) {
             decode_s8tc_4<Fmt>(a0, dw0, dm0, false, f);
-            *reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<std::size_t>(r0) * cols + k0) =
-                fp8x::f32x4_to_e4m3x4(f[0] * inv0, f[1] * inv0, f[2] * inv0, f[3] * inv0);
+            *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r0) * cols + k0) =
+                pack4(f, inv0);
             decode_s8tc_4<Fmt>(a2, dw0, dm0, true, f);
-            *reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<std::size_t>(r0) * cols + k0 + 16) =
-                fp8x::f32x4_to_e4m3x4(f[0] * inv0, f[1] * inv0, f[2] * inv0, f[3] * inv0);
+            *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r0) * cols + k0 + 16) =
+                pack4(f, inv0);
         }
         if (r1 < rows) {
             decode_s8tc_4<Fmt>(a1, dw1, dm1, false, f);
-            *reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<std::size_t>(r1) * cols + k0) =
-                fp8x::f32x4_to_e4m3x4(f[0] * inv1, f[1] * inv1, f[2] * inv1, f[3] * inv1);
+            *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r1) * cols + k0) =
+                pack4(f, inv1);
             decode_s8tc_4<Fmt>(a3, dw1, dm1, true, f);
-            *reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<std::size_t>(r1) * cols + k0 + 16) =
-                fp8x::f32x4_to_e4m3x4(f[0] * inv1, f[1] * inv1, f[2] * inv1, f[3] * inv1);
+            *reinterpret_cast<uint32_t*>(dst_q + static_cast<std::size_t>(r1) * cols + k0 + 16) =
+                pack4(f, inv1);
         }
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::DenseFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(128)
-dequant_s8tc_fp8_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict__ dst_fp8,
-                        float* __restrict__ out_scales, int rows, int cols) {
+dequant_s8tc_8bit_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict__ dst_q,
+                         float* __restrict__ out_scales, int rows, int cols) {
+    constexpr float k_qmax = k_to_int8 ? 127.0f : 448.0f;
     const int tile_idx = static_cast<int>(blockIdx.x);
     const int n_tiles = (rows + 15) >> 4;
     if (tile_idx >= n_tiles) return;
@@ -922,21 +930,22 @@ dequant_s8tc_fp8_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict
     float amax1 = 0.0f;
     reduce_fp8_amax_range<Fmt>(tp, 0, n_blks, wid, lane, gid, gth, sm_amax, amax0, amax1);
 
-    const float inv0 = (amax0 > 0.0f) ? (448.0f / amax0) : 0.0f;
-    const float inv1 = (amax1 > 0.0f) ? (448.0f / amax1) : 0.0f;
+    const float inv0 = (amax0 > 0.0f) ? (k_qmax / amax0) : 0.0f;
+    const float inv1 = (amax1 > 0.0f) ? (k_qmax / amax1) : 0.0f;
     if (wid == 0 && gth == 0) {
-        if (r0 < rows) out_scales[r0] = amax0 * (1.0f / 448.0f);
-        if (r1 < rows) out_scales[r1] = amax1 * (1.0f / 448.0f);
+        if (r0 < rows) out_scales[r0] = amax0 * (1.0f / k_qmax);
+        if (r1 < rows) out_scales[r1] = amax1 * (1.0f / k_qmax);
     }
 
-    write_fp8_range<Fmt>(tp, dst_fp8, rows, cols, 0, n_blks, wid, lane, gid, gth, r0, r1, inv0,
-                         inv1);
+    write_8bit_range<Fmt, k_to_int8>(tp, dst_q, rows, cols, 0, n_blks, wid, lane, gid, gth, r0, r1,
+                                     inv0, inv1);
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::DenseFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(128)
-dequant_s8tc_fp8_amax_kernel(const uint8_t* __restrict__ w_tiles, float* __restrict__ out_scales,
-                             int rows, int cols, int blks_per_part) {
+dequant_s8tc_8bit_amax_kernel(const uint8_t* __restrict__ w_tiles, float* __restrict__ out_scales,
+                              int rows, int cols, int blks_per_part) {
+    constexpr float k_qmax = k_to_int8 ? 127.0f : 448.0f;
     const int tile_idx = static_cast<int>(blockIdx.x);
     const int n_tiles = (rows + 15) >> 4;
     if (tile_idx >= n_tiles) return;
@@ -961,8 +970,8 @@ dequant_s8tc_fp8_amax_kernel(const uint8_t* __restrict__ w_tiles, float* __restr
     reduce_fp8_amax_range<Fmt>(tp, blk_begin, blk_end, wid, lane, gid, gth, sm_amax, m0, m1);
 
     if (wid == 0 && gth == 0) {
-        const float sf0 = m0 * (1.0f / 448.0f);
-        const float sf1 = m1 * (1.0f / 448.0f);
+        const float sf0 = m0 * (1.0f / k_qmax);
+        const float sf1 = m1 * (1.0f / k_qmax);
         if (r0 < rows && sf0 > 0.0f) {
             atomicMax(reinterpret_cast<unsigned int*>(out_scales + r0), __float_as_uint(sf0));
         }
@@ -972,11 +981,11 @@ dequant_s8tc_fp8_amax_kernel(const uint8_t* __restrict__ w_tiles, float* __restr
     }
 }
 
-template <weights::DenseFormat Fmt>
+template <weights::DenseFormat Fmt, bool k_to_int8>
 __global__ void __launch_bounds__(128)
-dequant_s8tc_fp8_write_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict__ dst_fp8,
-                              const float* __restrict__ scales, int rows, int cols,
-                              int blks_per_part) {
+dequant_s8tc_8bit_write_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __restrict__ dst_q,
+                               const float* __restrict__ scales, int rows, int cols,
+                               int blks_per_part) {
     const int tile_idx = static_cast<int>(blockIdx.x);
     const int n_tiles = (rows + 15) >> 4;
     if (tile_idx >= n_tiles) return;
@@ -1000,8 +1009,8 @@ dequant_s8tc_fp8_write_kernel(const uint8_t* __restrict__ w_tiles, uint8_t* __re
     const float inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
     const float inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
 
-    write_fp8_range<Fmt>(tp, dst_fp8, rows, cols, blk_begin, blk_end, wid, lane, gid, gth, r0, r1,
-                         inv0, inv1);
+    write_8bit_range<Fmt, k_to_int8>(tp, dst_q, rows, cols, blk_begin, blk_end, wid, lane, gid, gth,
+                                     r0, r1, inv0, inv1);
 }
 
 template <weights::DenseFormat Fmt, int BT, int Warps, bool OutF32, l2::Evict Evict,
@@ -2462,11 +2471,12 @@ int device_sms() {
 
 }  // namespace
 
-void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
-                           Stream stream) {
+template <bool k_to_int8>
+void launch_s8tc_dequant_8bit_rows(const weights::Dense& w, void* out_q, float* out_scales,
+                                   const char* err_desc, const char* err_fmt, Stream stream) {
     SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
                      s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0,
-                 "dense::s8tc_dequant_fp8_rows: invalid descriptor");
+                 err_desc);
     const int n_tiles = (w.rows + 15) >> 4;
     const int n_blks = w.cols >> 5;
     const int target_ctas = std::max(1, device_sms() * 2);
@@ -2476,30 +2486,44 @@ void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_sc
         const int max_by_k = n_blks / 4;
         k_splits = std::clamp(want, 1, std::min(max_by_k, 32));
     }
-    dispatch_s8tc_fmt(
-        w.format, "dense::s8tc_dequant_fp8_rows: unsupported format", [&](auto fmt_c) {
-            constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
-            if (k_splits == 1) {
-                const dim3 grid(static_cast<unsigned>(n_tiles));
-                dequant_s8tc_fp8_kernel<k_fmt><<<grid, 128, 0, stream>>>(
-                    static_cast<const uint8_t*>(w.data), static_cast<uint8_t*>(out_fp8), out_scales,
-                    w.rows, w.cols);
-            } else {
-                const int blks_per_part = (n_blks + k_splits - 1) / k_splits;
-                const int active_splits = (n_blks + blks_per_part - 1) / blks_per_part;
-                const dim3 grid(static_cast<unsigned>(n_tiles),
-                                static_cast<unsigned>(active_splits));
-                CUDA_CHECK(cudaMemsetAsync(
-                    out_scales, 0, static_cast<std::size_t>(w.rows) * sizeof(float), stream));
-                dequant_s8tc_fp8_amax_kernel<k_fmt><<<grid, 128, 0, stream>>>(
-                    static_cast<const uint8_t*>(w.data), out_scales, w.rows, w.cols, blks_per_part);
-                CUDA_CHECK(cudaGetLastError());
-                dequant_s8tc_fp8_write_kernel<k_fmt><<<grid, 128, 0, stream>>>(
-                    static_cast<const uint8_t*>(w.data), static_cast<uint8_t*>(out_fp8), out_scales,
-                    w.rows, w.cols, blks_per_part);
-            }
-        });
+    dispatch_s8tc_fmt(w.format, err_fmt, [&](auto fmt_c) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_c)>::value;
+        if (k_splits == 1) {
+            const dim3 grid(static_cast<unsigned>(n_tiles));
+            dequant_s8tc_8bit_kernel<k_fmt, k_to_int8><<<grid, 128, 0, stream>>>(
+                static_cast<const uint8_t*>(w.data), static_cast<uint8_t*>(out_q), out_scales,
+                w.rows, w.cols);
+        } else {
+            const int blks_per_part = (n_blks + k_splits - 1) / k_splits;
+            const int active_splits = (n_blks + blks_per_part - 1) / blks_per_part;
+            const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(active_splits));
+            CUDA_CHECK(cudaMemsetAsync(
+                out_scales, 0, static_cast<std::size_t>(w.rows) * sizeof(float), stream));
+            dequant_s8tc_8bit_amax_kernel<k_fmt, k_to_int8><<<grid, 128, 0, stream>>>(
+                static_cast<const uint8_t*>(w.data), out_scales, w.rows, w.cols, blks_per_part);
+            CUDA_CHECK(cudaGetLastError());
+            dequant_s8tc_8bit_write_kernel<k_fmt, k_to_int8><<<grid, 128, 0, stream>>>(
+                static_cast<const uint8_t*>(w.data), static_cast<uint8_t*>(out_q), out_scales,
+                w.rows, w.cols, blks_per_part);
+        }
+    });
     CUDA_CHECK(cudaGetLastError());
+}
+
+void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
+                           Stream stream) {
+    launch_s8tc_dequant_8bit_rows<false>(w, out_fp8, out_scales,
+                                         "dense::s8tc_dequant_fp8_rows: invalid descriptor",
+                                         "dense::s8tc_dequant_fp8_rows: unsupported format",
+                                         stream);
+}
+
+void s8tc_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                            Stream stream) {
+    launch_s8tc_dequant_8bit_rows<true>(w, out_i8, out_scales,
+                                        "dense::s8tc_dequant_int8_rows: invalid descriptor",
+                                        "dense::s8tc_dequant_int8_rows: unsupported format",
+                                        stream);
 }
 
 void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,

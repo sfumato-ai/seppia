@@ -329,10 +329,22 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_kernels_blas src/kernels/blas)
   seppia_link(seppia_kernels_blas PUBLIC seppia_core_cuda CUDA::cublasLt)
 
-  foreach(_klib dense control)
-    seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
-    seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common seppia_core_cuda)
-  endforeach()
+  seppia_static_library(seppia_kernels_dense
+    src/kernels/dense/dequant.cu
+    src/kernels/dense/exl3_dense.cu
+    src/kernels/dense/gates.cu
+    src/kernels/dense/gemv.cu
+    src/kernels/dense/mix.cu
+    src/kernels/dense/router.cu
+    src/kernels/dense/rows.cu
+    src/kernels/dense/s8tc.cu
+    src/kernels/dense/small_gemm.cu
+    src/kernels/dense/w8a8_gemm.cu
+  )
+  seppia_link(seppia_kernels_dense PUBLIC seppia_kernels_common seppia_core_cuda)
+
+  seppia_library(seppia_kernels_control src/kernels/control)
+  seppia_link(seppia_kernels_control PUBLIC seppia_kernels_common seppia_core_cuda)
 
   seppia_static_library(seppia_kernels_moe
     src/kernels/moe/cache.cu

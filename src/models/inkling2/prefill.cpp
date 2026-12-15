@@ -192,17 +192,10 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
     const bool try_fp8 =
         can_quant && cfg_.facts.has_fp8 &&
         (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8);
-    const bool try_i8 = can_quant && !try_fp8 && (w.format == weights::DenseFormat::int8) &&
-                        blas_ws_bytes >= (std::size_t{1} << 20);
-    auto need_i8_y_bytes = [&]() -> std::size_t {
-        int max_part_n_pad = 0;
-        for (int i = 0; i < nparts; ++i) {
-            max_part_n_pad =
-                std::max(max_part_n_pad, math::align_up(parts[i].end - parts[i].begin, 16));
-        }
-        return static_cast<std::size_t>(math::align_up(m, 16)) *
-               static_cast<std::size_t>(max_part_n_pad) * sizeof(int32_t);
-    };
+    const bool try_i8 =
+        can_quant && !try_fp8 && (w.format == weights::DenseFormat::int8) &&
+        cfg_.facts.cc_major >= 8 && (w.cols % 32) == 0 &&
+        (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 
     if (c.is_measuring()) {
         if (try_fp8) {
@@ -214,13 +207,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             (void)c.alloc<float>(x_slots * m, 1);
         } else if (try_i8) {
             auto sc = c.scope();
-            const int w_pad_rows = math::align_up(w.rows, 16);
-            const int m_pad = math::align_up(m, 16);
-            (void)c.alloc_ws(static_cast<std::size_t>(w_pad_rows) * w.cols);
-            (void)c.alloc_ws(static_cast<std::size_t>(x_slots) * m_pad * w.cols);
-            (void)c.alloc<float>(x_slots * m_pad, 1);
-            const std::size_t y_i32_bytes = need_i8_y_bytes();
-            if (y_i32_bytes > blas_ws_bytes) (void)c.alloc_ws(y_i32_bytes);
+            (void)c.alloc_ws(static_cast<std::size_t>(x_slots) * m * w.cols);
+            (void)c.alloc<float>(x_slots * m, 1);
         }
         if (w.format != weights::DenseFormat::bf16) {
             auto sc = c.scope();
@@ -270,43 +258,37 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
         }
     } else if (try_i8) {
         auto sc = c.scope();
-        const int w_pad_rows = math::align_up(w.rows, 16);
-        const int m_pad = math::align_up(m, 16);
-        auto w_ws = c.alloc_ws(static_cast<std::size_t>(w_pad_rows) * w.cols);
-        auto x_ws = c.alloc_ws(static_cast<std::size_t>(x_slots) * m_pad * w.cols);
-        auto x_scales = c.alloc<float>(x_slots * m_pad, 1);
-
-        auto* w_i8 = static_cast<int8_t*>(w_ws.data);
+        auto x_ws = c.alloc_ws(static_cast<std::size_t>(x_slots) * m * w.cols);
+        auto x_scales = c.alloc<float>(x_slots * m, 1);
         auto* x_i8 = static_cast<int8_t*>(x_ws.data);
-        dense::quantize_act_int8(x_bf16, x_slots, m, m_pad, w.cols, x_i8, x_scales.data, c.stream);
-        dense::unpack_int8_rows(w, w_i8, w_pad_rows, c.stream);
+        dense::quantize_act_int8(x_bf16, x_slots, m, m, w.cols, x_i8, x_scales.data, c.stream);
 
-        const std::size_t need_y_bytes = need_i8_y_bytes();
-        nn::Workspace y_ws =
-            need_y_bytes > blas_ws_bytes ? c.alloc_ws(need_y_bytes) : nn::Workspace{};
-        auto* y_i32 =
-            static_cast<int32_t*>(need_y_bytes > blas_ws_bytes ? y_ws.data : blas_ws);
+        const auto* w_bytes = static_cast<const std::byte*>(w.data);
         const auto* w_scales = static_cast<const float*>(w.scales);
-        bool ok = true;
-        for (int i = 0; i < nparts && ok; ++i) {
+        for (int i = 0; i < nparts; ++i) {
             const DensePart& pt = parts[i];
             const int n = pt.end - pt.begin;
-            const int n_pad = math::align_up(n, 16);
-            if (pt.begin + n_pad > w_pad_rows) {
-                ok = false;
-                break;
-            }
-            const int8_t* x_slot = x_i8 + static_cast<std::size_t>(pt.input) * m_pad * w.cols;
-            const float* xs_slot = x_scales.data + static_cast<std::size_t>(pt.input) * m_pad;
-            const int8_t* w_part = w_i8 + static_cast<std::size_t>(pt.begin) * w.cols;
-            ok = blas::int8_gemm(x_slot, w.cols, w_part, w.cols, y_i32, n_pad, m_pad, n_pad, w.cols,
-                                 nullptr, 0, c.stream, p.prefill_gemm, cfg_.facts.sms);
-            if (ok) {
-                dense::scale_i32_to_bf16(y_i32, n_pad, y_bf16 + pt.begin, ldy, xs_slot,
-                                         w_scales + pt.begin, m, n, c.stream);
-            }
+            const int8_t* x_slot = x_i8 + static_cast<std::size_t>(pt.input) * m * w.cols;
+            const float* xs_slot = x_scales.data + static_cast<std::size_t>(pt.input) * m;
+            const void* w_part = w_bytes + static_cast<std::size_t>(pt.begin) * w.cols;
+            dense::w8a8_gemm(
+                dense::W8A8Gemm{
+                    .x_i8 = x_slot,
+                    .ldx = w.cols,
+                    .w_i8 = w_part,
+                    .ldw = w.cols,
+                    .x_scales = xs_slot,
+                    .w_scales = w_scales + pt.begin,
+                    .y_bf16 = y_bf16 + pt.begin,
+                    .ldy = ldy,
+                    .m = m,
+                    .n = n,
+                    .k = w.cols,
+                    .w_sign_mag = true,
+                },
+                cfg_.facts, c.stream);
         }
-        if (ok) return;
+        return;
     }
 
     auto bf_scope = c.scope();

@@ -2531,6 +2531,201 @@ bool test_pack_bf16_to_q8_0(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_w8a8_gemm(const GpuContext& ctx, Rng& rng) {
+    if (ctx.facts.cc_major < 8) return true;
+    struct Case {
+        int m;
+        int n;
+        int k;
+        int ldx;
+        int ldw;
+        int ldy;
+        int force_sms;
+        bool sign_mag;
+    };
+    const Case cases[] = {
+        {1, 1, 32, 32, 32, 1, 0, false},
+        {1, 1, 32, 32, 32, 1, 0, true},
+        {17, 13, 96, 112, 112, 19, 0, false},
+        {17, 13, 96, 112, 112, 19, 0, true},
+        {65, 129, 160, 160, 160, 136, 0, false},
+        {65, 129, 160, 160, 160, 136, 0, true},
+        {128, 260, 256, 256, 256, 260, 4, false},
+        {128, 260, 256, 256, 256, 260, 4, true},
+        {256, 128, 256, 256, 256, 128, 4, false},
+        {256, 128, 256, 256, 256, 128, 4, true},
+        {256, 256, 256, 256, 256, 256, 4, false},
+        {256, 256, 256, 256, 256, 256, 4, true},
+        {137, 264, 320, 352, 336, 272, 4, false},
+        {137, 264, 320, 352, 336, 272, 4, true},
+    };
+    bool ok = true;
+    for (const Case& tc : cases) {
+        std::vector<int8_t> h_x(static_cast<std::size_t>(tc.m) * tc.ldx, 0);
+        std::vector<int8_t> h_w_i8(static_cast<std::size_t>(tc.n) * tc.ldw, 0);
+        std::vector<uint8_t> h_w_raw(static_cast<std::size_t>(tc.n) * tc.ldw, 0);
+        std::vector<float> h_sx(tc.m);
+        std::vector<float> h_sw(tc.n);
+
+        for (int r = 0; r < tc.m; ++r) {
+            h_sx[r] = static_cast<float>(rng.uniform(0.01, 0.25));
+            for (int c = 0; c < tc.k; ++c) {
+                h_x[static_cast<std::size_t>(r) * tc.ldx + c] =
+                    static_cast<int8_t>(static_cast<int>(rng.next() % 255) - 127);
+            }
+        }
+        for (int r = 0; r < tc.n; ++r) {
+            h_sw[r] = static_cast<float>(rng.uniform(0.01, 0.25));
+            for (int c = 0; c < tc.k; c += 4) {
+                int q[4];
+                for (int j = 0; j < 4; ++j) {
+                    q[j] = static_cast<int>(rng.next() % 255) - 127;
+                    h_w_i8[static_cast<std::size_t>(r) * tc.ldw + c + j] =
+                        static_cast<int8_t>(q[j]);
+                }
+                if (tc.sign_mag) {
+                    pack_int8_sm(q, &h_w_raw[static_cast<std::size_t>(r) * tc.ldw + c]);
+                } else {
+                    std::memcpy(&h_w_raw[static_cast<std::size_t>(r) * tc.ldw + c],
+                                &h_w_i8[static_cast<std::size_t>(r) * tc.ldw + c], 4);
+                }
+            }
+        }
+
+        DeviceArray<int8_t> d_x(h_x);
+        DeviceArray<uint8_t> d_w(h_w_raw);
+        DeviceArray<float> d_sx(h_sx);
+        DeviceArray<float> d_sw(h_sw);
+        DeviceArray<uint16_t> d_y(static_cast<std::size_t>(tc.m) * tc.ldy);
+        d_y.poison_nan(ctx.stream.get());
+
+        gpu::Facts facts = ctx.facts;
+        if (tc.force_sms > 0) facts.sms = tc.force_sms;
+        SEPPIA_TEST_CHECK(
+            dense::supports_w8a8_gemm(tc.m, tc.n, tc.k, tc.ldx, tc.ldw, tc.ldy, facts));
+        dense::w8a8_gemm(dense::W8A8Gemm{.x_i8 = d_x.get(),
+                                         .ldx = tc.ldx,
+                                         .w_i8 = d_w.get(),
+                                         .ldw = tc.ldw,
+                                         .x_scales = d_sx.get(),
+                                         .w_scales = d_sw.get(),
+                                         .y_bf16 = d_y.get(),
+                                         .ldy = tc.ldy,
+                                         .m = tc.m,
+                                         .n = tc.n,
+                                         .k = tc.k,
+                                         .w_sign_mag = tc.sign_mag},
+                         facts, ctx.stream.get());
+        ctx.sync();
+
+        const std::vector<uint16_t> got_bits = d_y.download();
+        int mismatches = 0;
+        for (int r = 0; r < tc.m; ++r) {
+            for (int c = 0; c < tc.n; ++c) {
+                int32_t acc = 0;
+                for (int j = 0; j < tc.k; ++j) {
+                    acc += static_cast<int32_t>(h_x[static_cast<std::size_t>(r) * tc.ldx + j]) *
+                           static_cast<int32_t>(h_w_i8[static_cast<std::size_t>(c) * tc.ldw + j]);
+                }
+                const float ref_f = static_cast<float>(acc) * (h_sx[r] * h_sw[c]);
+                const uint16_t ref_b = f32_to_bf16(ref_f);
+                const uint16_t got_b = got_bits[static_cast<std::size_t>(r) * tc.ldy + c];
+                if (got_b != ref_b) ++mismatches;
+            }
+        }
+        const bool case_ok = (mismatches == 0);
+        std::printf("%s w8a8_gemm M=%d N=%d K=%d ldy=%d sm=%d: mismatches=%d\n",
+                    case_ok ? "PASS" : "FAIL", tc.m, tc.n, tc.k, tc.ldy, tc.sign_mag ? 1 : 0,
+                    mismatches);
+        ok &= case_ok;
+    }
+    return ok;
+}
+
+bool test_dequant_int8_rows(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    const weights::DenseFormat row_fmts[] = {
+        weights::DenseFormat::q4_0,   weights::DenseFormat::q5_0,   weights::DenseFormat::q8_0,
+        weights::DenseFormat::q4_k,   weights::DenseFormat::q5_k,   weights::DenseFormat::q6_k,
+        weights::DenseFormat::iq4_nl, weights::DenseFormat::iq4_xs, weights::DenseFormat::int4,
+        weights::DenseFormat::int8,
+    };
+    for (const weights::DenseFormat fmt : row_fmts) {
+        const DenseMat m = make_dense(rng, 73, 256, fmt, 0.35);
+        DeviceArray<int8_t> d_q(static_cast<std::size_t>(m.rows) * m.cols);
+        DeviceArray<float> d_s(static_cast<std::size_t>(m.rows));
+        dense::dequant_int8_rows(m.desc(), d_q.get(), d_s.get(), ctx.stream.get());
+        ctx.sync();
+        const auto h_q = d_q.download();
+        const auto h_s = d_s.download();
+        double max_err = 0.0;
+        double max_allowed = 0.0;
+        for (int r = 0; r < m.rows; ++r) {
+            const double bar = 0.51 * static_cast<double>(h_s[r]) + 1e-4;
+            max_allowed = std::max(max_allowed, bar);
+            for (int c = 0; c < m.cols; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(r) * m.cols + c;
+                const double got = static_cast<double>(h_q[idx]) * static_cast<double>(h_s[r]);
+                const double err = std::fabs(got - m.ref_vals[idx]);
+                max_err = std::max(max_err, err);
+                if (err > bar) ok = false;
+            }
+        }
+        std::printf("%s dequant_int8_rows row_major %.*s [73,256]: max_err=%.6f bar=%.6f\n",
+                    max_err <= max_allowed ? "PASS" : "FAIL",
+                    static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data(),
+                    max_err, max_allowed);
+    }
+
+    const weights::DenseFormat s8tc_fmts[] = {
+        weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q5_k,
+        weights::DenseFormat::q6_k, weights::DenseFormat::iq4_xs,
+    };
+    for (const int rows : {73, 256}) {
+        for (const int cols : {256, 512}) {
+            for (const weights::DenseFormat fmt : s8tc_fmts) {
+                const DenseMat m = make_dense(rng, rows, cols, fmt, 0.35);
+                const std::size_t packed_b = dense::s8tc_matrix_bytes(fmt, rows, cols);
+                DeviceArray<uint8_t> d_packed(packed_b);
+                dense::repack_to_s8tc(m.data->get(), fmt, rows, cols, d_packed.get(),
+                                      ctx.stream.get());
+                weights::Dense w = m.desc();
+                w.data = d_packed.get();
+                w.layout = weights::DenseLayout::s8tc_16x32;
+                DeviceArray<int8_t> d_q(static_cast<std::size_t>(rows) * cols);
+                DeviceArray<float> d_s(static_cast<std::size_t>(rows));
+                DeviceArray<uint16_t> d_bf(static_cast<std::size_t>(rows) * cols);
+                dense::dequant_int8_rows(w, d_q.get(), d_s.get(), ctx.stream.get());
+                dense::dequant_rows(w, d_bf.get(), ctx.stream.get());
+                ctx.sync();
+                const auto h_q = d_q.download();
+                const auto h_s = d_s.download();
+                const auto h_bf = d_bf.download();
+                bool case_ok = true;
+                double max_err = 0.0;
+                for (int r = 0; r < rows; ++r) {
+                    const double bar = 0.51 * static_cast<double>(h_s[r]) + 1e-4;
+                    for (int c = 0; c < cols; ++c) {
+                        const std::size_t idx = static_cast<std::size_t>(r) * cols + c;
+                        const double got =
+                            static_cast<double>(h_q[idx]) * static_cast<double>(h_s[r]);
+                        const double s8tc_ref = static_cast<double>(bf16_to_f32(h_bf[idx]));
+                        const double err = std::fabs(got - s8tc_ref);
+                        max_err = std::max(max_err, err);
+                        if (err > bar + 0.01 * std::fabs(s8tc_ref)) case_ok = false;
+                    }
+                }
+                std::printf("%s dequant_int8_rows s8tc %.*s [%d,%d]: max_err=%.6f\n",
+                            case_ok ? "PASS" : "FAIL",
+                            static_cast<int>(weights::name_of(fmt).size()),
+                            weights::name_of(fmt).data(), rows, cols, max_err);
+                ok &= case_ok;
+            }
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2702,6 +2897,8 @@ int main() {
 
         ok &= test_s8tc_16x32(ctx, rng);
         ok &= test_pack_bf16_to_q8_0(ctx, rng);
+        ok &= test_w8a8_gemm(ctx, rng);
+        ok &= test_dequant_int8_rows(ctx, rng);
 
         Rng extra_rng(20261202);
         for (int sms : {82, 128, 188}) {

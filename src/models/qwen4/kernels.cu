@@ -2236,11 +2236,4 @@ void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, 
                        "qwen4::scale_bf16_unpad: invalid arguments", stream);
 }
 
-void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
-                             const float* row_scales, const float* col_scales, int rows, int cols,
-                             cudaStream_t stream) {
-    launch_scale_unpad(src, src_ld, dst, dst_ld, row_scales, col_scales, rows, cols,
-                       "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
-}
-
 }  // namespace seppia::models::qwen4::kernels_q4

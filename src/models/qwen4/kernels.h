@@ -79,10 +79,6 @@ void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, 
                       const float* row_scales, const float* col_scales, int rows, int cols,
                       cudaStream_t stream);
 
-void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
-                             const float* row_scales, const float* col_scales, int rows, int cols,
-                             cudaStream_t stream);
-
 void ple_gate_value(const __nv_bfloat16* key_normed, const __nv_bfloat16* query_normed,
                     const __nv_bfloat16* value, __nv_bfloat16* gated_out, int tokens, int hc_count,
                     int hidden, cudaStream_t stream);
