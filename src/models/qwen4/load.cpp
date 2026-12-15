@@ -11,13 +11,16 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
+#include "kernels/moe/moe.h"
 #include "lora/lora.h"
 #include "models/common/stage.h"
 #include "models/common/weight_helpers.h"
 #include "models/common/nvfp4_reorder.h"
 #include "seppia/kv.h"
+#include "weights/repack_moe.h"
 
 #include <cuda_runtime.h>
 
@@ -2365,6 +2368,44 @@ std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* 
     return 0;
 }
 
+void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* moe_pinned,
+                           std::vector<weights::MoeS8tcHostJob>* host_jobs, int experts, int inter,
+                           int hidden, Stream stream) {
+    auto repack_one = [&](const void* ptr, int rows, int cols, weights::ExpertFormat fmt,
+                          weights::ExpertLayout& layout) {
+        if (moe_pinned != nullptr && host_jobs != nullptr) {
+            for (cuda::PinnedHost& pin : *moe_pinned) {
+                if (pin.device_ptr() == ptr) {
+                    host_jobs->push_back(
+                        weights::MoeS8tcHostJob{pin.data(), experts, rows, cols, fmt});
+                    layout = weights::ExpertLayout::s8tc_16x256;
+                    return;
+                }
+            }
+        }
+        kernels::moe::repack_s8tc_inplace(const_cast<void*>(ptr), experts, rows, cols, fmt, stream);
+        layout = weights::ExpertLayout::s8tc_16x256;
+    };
+    if (ex.w13 != nullptr &&
+        kernels::supports_moe_s8tc_gate_up(ex.w13_format, ex.gate_up, inter, hidden)) {
+        repack_one(ex.w13, 2 * inter, hidden, ex.w13_format, ex.w13_layout);
+    }
+    if (ex.w2 != nullptr && kernels::supports_moe_s8tc(ex.w2_format, hidden, inter)) {
+        repack_one(ex.w2, hidden, inter, ex.w2_format, ex.w2_layout);
+    }
+}
+
+void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Stream stream) {
+    std::vector<weights::MoeS8tcHostJob> host_jobs;
+    host_jobs.reserve(w.layers.size() * 2u);
+    for (LayerWeights& lw : w.layers) {
+        repack_moe_s8tc_layer(lw.moe.experts, &w.moe_pinned, &host_jobs, experts, inter, hidden,
+                              stream);
+    }
+    weights::repack_moe_s8tc_host_batch(host_jobs);
+    cuda::sync_setup(stream);
+}
+
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
 std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, int floor_slots,
@@ -2939,6 +2980,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     ld.flush();
     uploader.drain();
     cuda::sync_setup(stream);
+    repack_moe_s8tc_weights(*w, experts, moe_inter, hidden, stream);
     if (lora_stack) {
         lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
                                  "qwen4 load");
@@ -3254,6 +3296,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
 
     ld.flush();
     uploader.drain();
+    repack_moe_s8tc_layer(w->layer.moe.experts, nullptr, nullptr, experts, moe_inter, hidden,
+                          stream);
     w->heap.trim();
     cuda::sync_setup(stream);
     ld.release_scratch();

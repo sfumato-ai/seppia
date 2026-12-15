@@ -5,7 +5,9 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
+#include "kernels/moe/moe.h"
 #include "lora/lora.h"
 #include "models/inkling2/weights.h"
 #include "core/log.h"
@@ -1180,6 +1182,20 @@ std::unique_ptr<Weights> load_weights(
 
     ld.flush();
     uploader.drain();
+    for (Layer& lw : w->layers) {
+        weights::Expert& ex = lw.experts;
+        if (ex.w13 != nullptr &&
+            kernels::supports_moe_s8tc_gate_up(ex.w13_format, ex.gate_up, k_inter, k_hidden)) {
+            kernels::moe::repack_s8tc_inplace(const_cast<void*>(ex.w13), k_experts, 2 * k_inter,
+                                              k_hidden, ex.w13_format, stream);
+            ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+        }
+        if (ex.w2 != nullptr && kernels::supports_moe_s8tc(ex.w2_format, k_hidden, k_inter)) {
+            kernels::moe::repack_s8tc_inplace(const_cast<void*>(ex.w2), k_experts, k_hidden,
+                                              k_inter, ex.w2_format, stream);
+            ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+        }
+    }
     cuda::sync_setup(stream);
 
     if (lora_stack) {

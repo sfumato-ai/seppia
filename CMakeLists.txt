@@ -196,7 +196,10 @@ seppia_static_library(seppia_edit_host
 )
 seppia_link(seppia_edit_host PUBLIC seppia_core_host)
 
-seppia_library(seppia_weights src/weights)
+seppia_static_library(seppia_weights
+  src/weights/policy.cpp
+  src/weights/repack_moe.cpp
+)
 seppia_link(seppia_weights PUBLIC seppia_core_host)
 
 seppia_static_library(seppia_gpu_host
@@ -326,10 +329,25 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_library(seppia_kernels_blas src/kernels/blas)
   seppia_link(seppia_kernels_blas PUBLIC seppia_core_cuda CUDA::cublasLt)
 
-  foreach(_klib dense moe control)
+  foreach(_klib dense control)
     seppia_library(seppia_kernels_${_klib} src/kernels/${_klib})
     seppia_link(seppia_kernels_${_klib} PUBLIC seppia_kernels_common seppia_core_cuda)
   endforeach()
+
+  seppia_static_library(seppia_kernels_moe
+    src/kernels/moe/cache.cu
+    src/kernels/moe/down.cu
+    src/kernels/moe/down_120a.cu
+    src/kernels/moe/exl3_moe.cu
+    src/kernels/moe/lora.cu
+    src/kernels/moe/repack.cu
+    src/kernels/moe/route.cu
+    src/kernels/moe/s8tc.cu
+    src/kernels/moe/up.cu
+    src/kernels/moe/up_120a.cu
+    src/kernels/moe/wgemm.cu
+  )
+  seppia_link(seppia_kernels_moe PUBLIC seppia_kernels_common seppia_core_cuda)
 
   seppia_static_library(seppia_kernels_head
     src/kernels/head/bitmask.cu

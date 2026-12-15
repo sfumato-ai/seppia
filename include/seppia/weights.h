@@ -109,6 +109,7 @@ inline constexpr auto k_exl3_dense_names =
     });
 
 using kernels::Exl3Codebook;
+using kernels::ExpertLayout;
 using kernels::GateUpLayout;
 using kernels::k_exl3_flag_moe_strips;
 using kernels::k_exl3_flag_shared_w13_suh;

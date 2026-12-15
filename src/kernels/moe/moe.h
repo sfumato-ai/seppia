@@ -188,27 +188,29 @@ constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& s
 
 constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
                                          int max_prefill_tokens, const Shape& shape = {}) noexcept {
+    const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
+    const bool has_split_u = m_clamped >= 1 && shape.hidden > 0 && shape.inter > 0;
     const bool need_decode_split =
         shape.has_fast_tile() &&
         (policy.split_down_nvfp4 || policy.split_down_mxfp8 ||
          ((policy.sms >= 100 || policy.sms > down_tiles(shape.hidden)) && max_m > 1));
-    const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
+    const std::size_t q8_blks =
+        (m_clamped > 1 && shape.inter > 0 && shape.top_k > 0)
+            ? static_cast<std::size_t>(m_clamped) * static_cast<std::size_t>(shape.top_k) *
+                  static_cast<std::size_t>(shape.inter / 32)
+            : 0;
     const std::size_t q8_dec =
-        (shape.has_fast_tile() && m_clamped > 1 && shape.inter > 0)
-            ? math::align_up(static_cast<std::size_t>(m_clamped) * shape.top_k *
-                                 static_cast<std::size_t>(shape.inter / 32) * 48u,
-                             k_workspace_align_bytes)
-            : 0;
-    const std::size_t split_u_dec =
-        (shape.has_fast_tile() && m_clamped > 1 && policy.sms > down_tiles(shape.hidden))
-            ? decode_split_u_bytes(shape.hidden)
-            : 0;
+        q8_blks > 0 ? (math::align_up(q8_blks * 32u, k_workspace_align_bytes) +
+                       math::align_up(q8_blks * 8u, k_workspace_align_bytes))
+                    : 0;
+    const std::size_t split_u_dec = has_split_u ? decode_split_u_bytes(shape.hidden) : 0;
     const std::size_t split_dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
     const std::size_t dec =
         split_dec > (q8_dec + split_u_dec) ? split_dec : (q8_dec + split_u_dec);
     const std::size_t pre = route_scratch_bytes(max_prefill_tokens, shape);
+    const bool need_counters = need_decode_split || has_split_u;
     return WorkspaceBytes{dec > pre ? dec : pre,
-                          need_decode_split ? decode_counter_bytes(max_m, shape) : 0};
+                          need_counters ? decode_counter_bytes(max_m, shape) : 0};
 }
 
 inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
@@ -256,7 +258,11 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols, ExpertFormat format,
-                     uint16_t* out_bf16, cudaStream_t stream);
+                     uint16_t* out_bf16, cudaStream_t stream,
+                     ExpertLayout layout = ExpertLayout::row_major);
+
+void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertFormat format,
+                         cudaStream_t stream);
 
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
           int32_t* counts, cudaStream_t stream, const Shape& shape = {}, bool use_softmax = false);

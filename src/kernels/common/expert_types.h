@@ -43,6 +43,11 @@ enum class GateUpLayout : uint8_t {
     split,
 };
 
+enum class ExpertLayout : uint8_t {
+    row_major = 0,
+    s8tc_16x256 = 1,
+};
+
 struct Expert {
     const void* w13 = nullptr;
     const void* w13_scale = nullptr;
@@ -53,6 +58,8 @@ struct Expert {
     ExpertFormat w13_format = ExpertFormat::nvfp4;
     ExpertFormat w2_format = ExpertFormat::nvfp4;
     GateUpLayout gate_up = GateUpLayout::interleaved;
+    ExpertLayout w13_layout = ExpertLayout::row_major;
+    ExpertLayout w2_layout = ExpertLayout::row_major;
     uint8_t exl3_w13_bits = 0;
     uint8_t exl3_w2_bits = 0;
     uint8_t exl3_codebook = 0;

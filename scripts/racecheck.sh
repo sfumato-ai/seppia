@@ -51,6 +51,7 @@ TESTS=(
   "test_nn_primitives"
   "test_kernels_dense_gemv"
   "test_kernels_moe_experts"
+  "test_kernels_moe_lora"
   "test_kernels_moe_cache"
   "test_kernels_attn_decode"
   "test_kernels_attn_lb"

@@ -1,9 +1,11 @@
 #include "l0_common.h"
 #include "core/arena.h"
+#include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/moe.h"
 #include "nn/ctx.h"
 #include "nn/moe.h"
 
+#include <cstring>
 #include <random>
 
 namespace {
@@ -304,6 +306,197 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
     }
 }
 
+void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::ExpertFormat fmt,
+                            weights::GateUpLayout gate_up, bool softcap, int m_dec,
+                            int prefill_tokens) {
+    constexpr int kH = 2048;
+    constexpr int kI = 512;
+    constexpr int kE = 16;
+    constexpr int kK = 8;
+    constexpr int kR = 16;
+    const moe::Shape shape{kH, kI, kE, kK, softcap};
+    const cudaStream_t stream = ctx.stream.get();
+
+    std::mt19937 rng(fmt == weights::ExpertFormat::iq4_xs ? 303u : 404u);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::uniform_real_distribution<float> small(-0.06f, 0.06f);
+
+    auto make_kquant_raw = [&](int rows, int cols) {
+        const std::size_t blk_b = (fmt == weights::ExpertFormat::iq4_xs)
+                                      ? sizeof(kernels::BlockIQ4_XS)
+                                      : sizeof(kernels::BlockQ4_K);
+        const std::size_t row_b = static_cast<std::size_t>(cols / 256) * blk_b;
+        std::vector<uint8_t> raw(static_cast<std::size_t>(kE) * rows * row_b);
+        for (int e = 0; e < kE; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                uint8_t* rp = raw.data() + (static_cast<std::size_t>(e) * rows + r) * row_b;
+                for (int b = 0; b < cols / 256; ++b) {
+                    if (fmt == weights::ExpertFormat::iq4_xs) {
+                        kernels::BlockIQ4_XS blk{};
+                        blk.d = f32_to_f16(0.0004f);
+                        blk.scales_h = static_cast<uint16_t>(rng() & 0xFFFFu);
+                        for (uint8_t& sl : blk.scales_l) sl = static_cast<uint8_t>(rng() & 0xFFu);
+                        for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng() & 0xFFu);
+                        std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                    } else {
+                        kernels::BlockQ4_K blk{};
+                        blk.d = f32_to_f16(0.004f);
+                        blk.dmin = f32_to_f16(0.002f);
+                        for (uint8_t& sc : blk.scales) sc = static_cast<uint8_t>(rng() & 0xFFu);
+                        for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng() & 0xFFu);
+                        std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                    }
+                }
+            }
+        }
+        return raw;
+    };
+
+    const std::vector<uint8_t> w13_raw = make_kquant_raw(2 * kI, kH);
+    const std::vector<uint8_t> w2_raw = make_kquant_raw(kH, kI);
+    DeviceArray<uint8_t> d_w13_rm(w13_raw), d_w2_rm(w2_raw);
+    DeviceArray<uint8_t> d_w13_s8(w13_raw), d_w2_s8(w2_raw);
+    moe::repack_s8tc_inplace(d_w13_s8.get(), kE, 2 * kI, kH, fmt, stream);
+    moe::repack_s8tc_inplace(d_w2_s8.get(), kE, kH, kI, fmt, stream);
+
+    auto make_bf16 = [&](std::size_t n) {
+        std::vector<uint16_t> v(n);
+        for (std::size_t i = 0; i < n; ++i) v[i] = f32_to_bf16(small(rng));
+        return v;
+    };
+    DeviceArray<uint16_t> d_w1_a(make_bf16(std::size_t(kE) * kR * kH));
+    DeviceArray<uint16_t> d_w1_b(make_bf16(std::size_t(kE) * kI * kR));
+    DeviceArray<uint16_t> d_w3_a(make_bf16(std::size_t(kE) * kR * kH));
+    DeviceArray<uint16_t> d_w3_b(make_bf16(std::size_t(kE) * kI * kR));
+    DeviceArray<uint16_t> d_w2_a(make_bf16(std::size_t(kE) * kR * kI));
+    DeviceArray<uint16_t> d_w2_b(make_bf16(std::size_t(kE) * kH * kR));
+
+    moe::ExpertLora lora{};
+    lora.w1[0] = moe::LoraProj{d_w1_a.get(), d_w1_b.get(), kE, kE, kR, 0.7f};
+    lora.n_w1 = 1;
+    lora.w3[0] = moe::LoraProj{d_w3_a.get(), d_w3_b.get(), kE, kE, kR, 0.6f};
+    lora.n_w3 = 1;
+    lora.w2[0] = moe::LoraProj{d_w2_a.get(), d_w2_b.get(), kE, kE, kR, 0.8f};
+    lora.n_w2 = 1;
+
+    auto make_mod = [&](bool s8tc) {
+        weights::Expert ex{};
+        ex.w13 = s8tc ? d_w13_s8.get() : d_w13_rm.get();
+        ex.w2 = s8tc ? d_w2_s8.get() : d_w2_rm.get();
+        ex.w13_format = fmt;
+        ex.w2_format = fmt;
+        ex.gate_up = gate_up;
+        ex.w13_layout = s8tc ? weights::ExpertLayout::s8tc_16x256 : weights::ExpertLayout::row_major;
+        ex.w2_layout = s8tc ? weights::ExpertLayout::s8tc_16x256 : weights::ExpertLayout::row_major;
+        nn::MoE mod{};
+        mod.experts = ex;
+        mod.lora = &lora;
+        mod.facts = &ctx.facts;
+        mod.paths = &ctx.paths;
+        mod.shape = shape;
+        return mod;
+    };
+
+    const nn::MoE mod_rm = make_mod(false);
+    const nn::MoE mod_s8 = make_mod(true);
+
+    {
+        std::vector<uint16_t> x_h(std::size_t(m_dec) * kH);
+        for (auto& v : x_h) v = f32_to_bf16(dist(rng));
+        std::vector<int32_t> idx_h(std::size_t(m_dec) * kK);
+        std::vector<float> wts_h(std::size_t(m_dec) * kK);
+        for (int t = 0; t < m_dec; ++t) {
+            for (int k = 0; k < kK; ++k) {
+                idx_h[std::size_t(t) * kK + k] = (t * 3 + k) % kE;
+                wts_h[std::size_t(t) * kK + k] = 0.1f + 0.02f * static_cast<float>(k);
+            }
+        }
+        DeviceArray<uint16_t> d_x(x_h);
+        DeviceArray<int32_t> d_idx(idx_h);
+        DeviceArray<float> d_wts(wts_h);
+
+        auto run_dec = [&](const nn::MoE& mod) {
+            DeviceArray<float> d_out(std::size_t(m_dec) * kH);
+            const auto wb = mod.workspace_bytes(m_dec, 0);
+            DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes, 256u) /
+                                        sizeof(uint32_t));
+            CUDA_CHECK(cudaMemsetAsync(d_cnt.get(), 0, d_cnt.bytes(), stream));
+            moe::Workspace mws{};
+            mws.counters = d_cnt.get();
+            mws.counter_bytes = d_cnt.bytes();
+            nn::Ctx measure = nn::Ctx::measure();
+            mod.decode(measure, nn::Tensor<const __nv_bfloat16>{nullptr, m_dec, kH}, nullptr,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, mws);
+            cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
+            nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
+            mod.decode(run_ctx,
+                       nn::Tensor<const __nv_bfloat16>{
+                           reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m_dec, kH},
+                       d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr,
+                       mws);
+            ctx.sync();
+            return d_out.download();
+        };
+
+        const std::vector<float> ref = run_dec(mod_rm);
+        const std::vector<float> got = run_dec(mod_s8);
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+            num += d * d;
+            den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-12));
+        std::printf("  s8tc lora decode %.*s %s m=%d: rel_l2=%.5f\n",
+                    static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data(),
+                    gate_up == weights::GateUpLayout::split ? "split" : "inter", m_dec, rel);
+        SEPPIA_TEST_CHECK(rel < 0.035);
+    }
+
+    if (prefill_tokens > 0) {
+        std::vector<uint16_t> x_h(std::size_t(prefill_tokens) * kH);
+        for (auto& v : x_h) v = f32_to_bf16(dist(rng));
+        std::vector<float> rlog_h(std::size_t(prefill_tokens) * kE, -5.0f);
+        for (int t = 0; t < prefill_tokens; ++t) {
+            for (int k = 0; k < kK; ++k) {
+                rlog_h[std::size_t(t) * kE + ((t * 5 + k) % kE)] =
+                    2.0f + 0.1f * static_cast<float>(k);
+            }
+        }
+        DeviceArray<uint16_t> d_x(x_h);
+        DeviceArray<float> d_rl(rlog_h);
+
+        auto run_pre = [&](const nn::MoE& mod) {
+            DeviceArray<uint16_t> d_out(std::size_t(prefill_tokens) * kH);
+            nn::Ctx measure = nn::Ctx::measure();
+            mod.prefill(measure, nn::Tensor<const __nv_bfloat16>{nullptr, prefill_tokens, kH},
+                        d_rl.get(), nn::Tensor<__nv_bfloat16>{nullptr, prefill_tokens, kH});
+            cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
+            nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
+            mod.prefill(run_ctx,
+                        nn::Tensor<const __nv_bfloat16>{
+                            reinterpret_cast<const __nv_bfloat16*>(d_x.get()), prefill_tokens, kH},
+                        d_rl.get(),
+                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()),
+                                                  prefill_tokens, kH});
+            ctx.sync();
+            return d_out.download();
+        };
+
+        const auto ref = run_pre(mod_rm);
+        const auto got = run_pre(mod_s8);
+        float max_abs = 0.0f;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            max_abs = std::max(max_abs, std::abs(bf16_to_f32(got[i]) - bf16_to_f32(ref[i])));
+        }
+        std::printf("  s8tc lora prefill %.*s %s toks=%d: max_abs=%.5f\n",
+                    static_cast<int>(weights::name_of(fmt).size()), weights::name_of(fmt).data(),
+                    gate_up == weights::GateUpLayout::split ? "split" : "inter", prefill_tokens,
+                    max_abs);
+        SEPPIA_TEST_CHECK(max_abs <= 0.03f);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -313,5 +506,9 @@ int main() {
         run_moe_lora_case(ctx, true, true, true, false, 1, 19);
         run_moe_lora_case(ctx, true, true, true, true, 4, 0);
         run_moe_lora_case(ctx, false, false, false, false, 4, 11);
+        run_moe_lora_s8tc_case(ctx, weights::ExpertFormat::iq4_xs, weights::GateUpLayout::split,
+                               false, 1, 19);
+        run_moe_lora_s8tc_case(ctx, weights::ExpertFormat::q4_k, weights::GateUpLayout::interleaved,
+                               true, 4, 19);
     });
 }
