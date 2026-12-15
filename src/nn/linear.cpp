@@ -270,9 +270,9 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             }
             Tensor<__nv_bfloat16> fp8_dst = pad_y_fp8 ? y_fp8_pad : gemm_dst;
             if (kernels::blas::fp8_gemm(x_fp8.data, in_cols, w_fp8_ptr, in_cols, fp8_dst.data,
-                                        fp8_n_pad, false, m_pad, fp8_n_pad, in_cols,
-                                        paths.fp8_fast_accum, blas_ws.data, blas_ws.bytes,
-                                        c.stream, paths.prefill_gemm, facts.sms)) {
+                                        fp8_n_pad, false, m_pad, fp8_n_pad, in_cols, false,
+                                        blas_ws.data, blas_ws.bytes, c.stream, paths.prefill_gemm,
+                                        facts.sms)) {
                 kernels::dense::scale_bf16_rows_cols(fp8_dst.data, fp8_n_pad, x_scales.data,
                                                      w_fp8_scales, n, fp8_n_pad, c.stream);
                 if (pad_fp8_n) {

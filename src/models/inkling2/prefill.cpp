@@ -242,9 +242,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             const DensePart& pt = parts[i];
             ok = blas::fp8_gemm(x_fp8 + static_cast<std::size_t>(pt.input) * m * w.cols, w.cols,
                                 w_fp8 + static_cast<std::size_t>(pt.begin) * w.cols, w.cols,
-                                y_bf16 + pt.begin, ldy, false, m, pt.end - pt.begin, w.cols,
-                                p.fp8_fast_accum, blas_ws, blas_ws_bytes, c.stream, p.prefill_gemm,
-                                cfg_.facts.sms);
+                                y_bf16 + pt.begin, ldy, false, m, pt.end - pt.begin, w.cols, false,
+                                blas_ws, blas_ws_bytes, c.stream, p.prefill_gemm, cfg_.facts.sms);
         }
         if (ok) {
             const auto* w_scales = static_cast<const float*>(w.scales);

@@ -141,6 +141,15 @@ kernels::attn::GqaSealWinCopy make_seal_win_copy(const ModelConfig& model, const
     return args;
 }
 
+std::span<const int32_t> ple_history_prev(const std::vector<int32_t>& history,
+                                          int ngram_size) noexcept {
+    const int n_prev = std::max(0, ngram_size - 1);
+    const int hist_len = static_cast<int>(history.size());
+    const int take = std::min(n_prev, hist_len);
+    return {take > 0 ? (history.data() + (hist_len - take)) : nullptr,
+            static_cast<std::size_t>(take)};
+}
+
 static_assert(draft::k_suffix_wide_max_tokens + 1 < kv::k_seal_distance_tokens);
 
 }  // namespace
@@ -356,8 +365,8 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         }
         const bool ok = kernels::blas::fp8_gemm(
             x_q_ptr, w.cols, w_q_ptr, w.cols, y_pad.data, n_pad, false, m_pad, n_pad, w.cols,
-            cfg_.profile.precision.paths.fp8_fast_accum, blas_ws.data, blas_ws.bytes, c.stream,
-            cfg_.profile.precision.paths.prefill_gemm, cfg_.facts.sms);
+            false, blas_ws.data, blas_ws.bytes, c.stream, cfg_.profile.precision.paths.prefill_gemm,
+            cfg_.facts.sms);
         if (ok) {
             if (!need_y_pad && (w.rows % 8) == 0) {
                 kernels::dense::scale_bf16_rows_cols(out.data, w.rows, x_s_ptr, w_s_ptr, x.rows,
@@ -575,8 +584,6 @@ void Qwen4Runtime::submit_ple_prefetch(int slot, std::span<const int32_t> tokens
     cuda::Event* const consumed_ev = &state_->ple_consumed_event[idx];
     cuda::Event* const ready_ev = &state_->ple_ready_event[idx];
 
-    state_->ple_host_in_flight[idx] = true;
-
     PlePrefetchJob job{};
     job.slot = slot;
     job.table = &weights_->ple_table;
@@ -594,6 +601,7 @@ void Qwen4Runtime::submit_ple_prefetch(int slot, std::span<const int32_t> tokens
         host_done->record(copy_stream);
     };
     state_->ple_prefetch.submit(std::move(job));
+    state_->ple_host_in_flight[idx] = true;
 }
 
 void Qwen4Runtime::stage_embed_if_host(std::span<const int32_t> tokens) {
@@ -2000,13 +2008,9 @@ void Qwen4Runtime::upload_ple_prev_from_history() {
 }
 
 void Qwen4Runtime::stage_ple_from_history(int slot, std::span<const int32_t> tokens) {
-    const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-    const int hist_len = static_cast<int>(state_->token_history.size());
-    const int take = std::min(n_prev, hist_len);
-    const std::span<const int32_t> prev_span(
-        take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
-        static_cast<std::size_t>(take));
-    stage_ple_sync_slot(slot, tokens, prev_span);
+    stage_ple_sync_slot(
+        slot, tokens,
+        ple_history_prev(state_->token_history, weights_->ple_table.params().ngram_size));
 }
 
 void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree,
@@ -2529,7 +2533,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     struct PlePrefetchGuard {
         State* st = nullptr;
         ~PlePrefetchGuard() noexcept {
-            if (st != nullptr && st->has_ple) st->ple_prefetch.drain_noexcept();
+            if (st != nullptr && st->has_ple) st->ple_prefetch.cancel_noexcept();
         }
     } ple_guard{state_.get()};
 
@@ -2572,13 +2576,10 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             } else {
                 chunk_ple_slot = state_->ple_ring_slot;
                 state_->ple_ring_slot ^= 1;
-                const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-                const int hist_len = static_cast<int>(state_->token_history.size());
-                const int take = std::min(n_prev, hist_len);
-                const std::span<const int32_t> prev_span(
-                    take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
-                    static_cast<std::size_t>(take));
-                submit_ple_prefetch(chunk_ple_slot, chunk_toks, prev_span);
+                submit_ple_prefetch(
+                    chunk_ple_slot, chunk_toks,
+                    ple_history_prev(state_->token_history,
+                                     weights_->ple_table.params().ngram_size));
             }
         } else if (ple_uva) {
             upload_ple_prev_from_history();

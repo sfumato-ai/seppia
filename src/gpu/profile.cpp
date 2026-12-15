@@ -67,7 +67,6 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     paths.gates_router = GatesRouterPath::non_coop;
     paths.l2_hints = facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
     paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
-    paths.fp8_fast_accum = false;
     return paths;
 }
 
@@ -188,9 +187,6 @@ const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noex
     if (paths.pdl == PdlMode::on && !facts.has_pdl) {
         return "gpu::pick: pdl=on requires sm_90+";
     }
-    if (paths.fp8_fast_accum && !facts.has_fp8) {
-        return "gpu::pick: fp8_fast_accum requires hardware FP8";
-    }
     return nullptr;
 }
 
@@ -288,7 +284,6 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     if (po.gates_router) p.precision.paths.gates_router = *po.gates_router;
     if (po.l2_hints) p.precision.paths.l2_hints = *po.l2_hints;
     if (po.pdl) p.precision.paths.pdl = *po.pdl;
-    if (po.fp8_fast_accum) p.precision.paths.fp8_fast_accum = *po.fp8_fast_accum;
 
     if (p.precision.paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
         throw std::invalid_argument("gpu::pick: l2_hints=evict_first is unsupported (" +

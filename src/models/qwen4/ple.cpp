@@ -1029,6 +1029,7 @@ void PlePrefetchWorker::run_loop() noexcept {
                 step_err = std::current_exception();
             }
         }
+        item.job = {};
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (step_err && !err_) err_ = step_err;
@@ -1038,26 +1039,36 @@ void PlePrefetchWorker::run_loop() noexcept {
     }
 }
 
-uint64_t PlePrefetchWorker::submit(PlePrefetchJob job) {
+void PlePrefetchWorker::drop_pending_unlocked() noexcept {
+    std::deque<QueueItem> dropped;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const QueueItem& item : queue_) {
+            completed_seq_[static_cast<std::size_t>(item.job.slot)] = item.seq;
+        }
+        dropped.swap(queue_);
+    }
+    done_cv_.notify_all();
+    dropped.clear();
+}
+
+void PlePrefetchWorker::submit(PlePrefetchJob job) {
     SEPPIA_CHECK(job.slot == 0 || job.slot == 1, "ple_prefetch: slot must be 0 or 1");
     const auto slot = static_cast<std::size_t>(job.slot);
-    uint64_t seq = 0;
     {
         std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&] {
-            return stop_ || err_ != nullptr || completed_seq_[slot] == submitted_seq_[slot];
-        });
+        done_cv_.wait(lk, [&] { return stop_ || completed_seq_[slot] == submitted_seq_[slot]; });
         if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
-        if (stop_) return 0;
+        if (stop_) return;
         if (!thread_.joinable()) {
             thread_ = std::thread(&PlePrefetchWorker::run_loop, this);
         }
-        seq = ++next_seq_;
-        submitted_seq_[slot] = seq;
+        const uint64_t seq = next_seq_ + 1;
         queue_.push_back(QueueItem{seq, std::move(job)});
+        next_seq_ = seq;
+        submitted_seq_[slot] = seq;
     }
     work_cv_.notify_one();
-    return seq;
 }
 
 void PlePrefetchWorker::wait_slot(int slot) {
@@ -1069,17 +1080,8 @@ void PlePrefetchWorker::wait_slot(int slot) {
 }
 
 void PlePrefetchWorker::cancel_pending() {
-    std::unique_lock<std::mutex> lk(mu_);
-    while (!queue_.empty()) {
-        const QueueItem& item = queue_.front();
-        completed_seq_[static_cast<std::size_t>(item.job.slot)] = item.seq;
-        queue_.pop_front();
-    }
-    done_cv_.notify_all();
-    done_cv_.wait(lk, [&] {
-        return completed_seq_[0] == submitted_seq_[0] && completed_seq_[1] == submitted_seq_[1];
-    });
-    if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
+    drop_pending_unlocked();
+    drain();
 }
 
 void PlePrefetchWorker::drain() {
@@ -1090,7 +1092,8 @@ void PlePrefetchWorker::drain() {
     if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
 }
 
-void PlePrefetchWorker::drain_noexcept() noexcept {
+void PlePrefetchWorker::cancel_noexcept() noexcept {
+    drop_pending_unlocked();
     std::unique_lock<std::mutex> lk(mu_);
     done_cv_.wait(lk, [&] {
         return completed_seq_[0] == submitted_seq_[0] && completed_seq_[1] == submitted_seq_[1];
@@ -1099,17 +1102,18 @@ void PlePrefetchWorker::drain_noexcept() noexcept {
 }
 
 void PlePrefetchWorker::shutdown() noexcept {
+    std::deque<QueueItem> dropped;
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
-        while (!queue_.empty()) {
-            const QueueItem& item = queue_.front();
+        for (const QueueItem& item : queue_) {
             completed_seq_[static_cast<std::size_t>(item.job.slot)] = item.seq;
-            queue_.pop_front();
         }
+        dropped.swap(queue_);
     }
     work_cv_.notify_all();
     done_cv_.notify_all();
+    dropped.clear();
     if (thread_.joinable()) thread_.join();
     err_ = nullptr;
 }

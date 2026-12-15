@@ -71,7 +71,6 @@ struct PathOverrides {
     std::optional<GatesRouterPath> gates_router;
     std::optional<L2HintMode> l2_hints;
     std::optional<PdlMode> pdl;
-    std::optional<bool> fp8_fast_accum;
 };
 
 struct Precision {

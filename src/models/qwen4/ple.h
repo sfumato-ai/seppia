@@ -147,11 +147,11 @@ class PlePrefetchWorker {
     PlePrefetchWorker(const PlePrefetchWorker&) = delete;
     PlePrefetchWorker& operator=(const PlePrefetchWorker&) = delete;
 
-    uint64_t submit(PlePrefetchJob job);
+    void submit(PlePrefetchJob job);
     void wait_slot(int slot);
     void cancel_pending();
     void drain();
-    void drain_noexcept() noexcept;
+    void cancel_noexcept() noexcept;
     void shutdown() noexcept;
 
   private:
@@ -161,6 +161,7 @@ class PlePrefetchWorker {
     };
 
     void run_loop() noexcept;
+    void drop_pending_unlocked() noexcept;
 
     std::thread thread_;
     std::mutex mu_;

@@ -252,12 +252,6 @@ void test_validation_and_resolve() {
         SEPPIA_TEST_CHECK(res.profile.precision.dense == weights::DenseFormat::int8);
         SEPPIA_TEST_CHECK(res.profile.precision.kv == kv::Format::fp8);
         SEPPIA_TEST_CHECK(res.weight_policy.wproj[0] == weights::DenseFormat::int8);
-        SEPPIA_TEST_CHECK(!res.profile.precision.paths.fp8_fast_accum);
-
-        test::ScopedEnv fa_env("SEPPIA_FP8_FAST_ACCUM", "1");
-        const Options env_opts = options_from_env(auto_5090);
-        const ResolvedOptions res_fa = resolve_options(env_opts, f5090);
-        SEPPIA_TEST_CHECK(res_fa.profile.precision.paths.fp8_fast_accum);
     }
 }
 
