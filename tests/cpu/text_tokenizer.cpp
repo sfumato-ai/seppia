@@ -163,6 +163,26 @@ SyntheticVocab build_synthetic_vocab(std::string_view split_pattern = k_split_pa
     return v;
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void check_gguf_load_paths(const std::filesystem::path& dir, std::size_t expected_vocab) {
+    const Tokenizer gguf_via_dir = Tokenizer::load(dir);
+    SEPPIA_TEST_EQ(gguf_via_dir.vocab_size(), expected_vocab);
+    bool missing_threw = false;
+    try {
+        (void)Tokenizer::load(dir / "does_not_exist.gguf");
+    } catch (const std::runtime_error& e) {
+        const std::string_view msg(e.what());
+        SEPPIA_TEST_CHECK(msg.find("does not exist") != std::string_view::npos);
+        SEPPIA_TEST_CHECK(msg.find("tokenizer.json") == std::string_view::npos);
+        missing_threw = true;
+    }
+    SEPPIA_TEST_CHECK(missing_threw);
+}
+
 }  // namespace
 
 int main() {
@@ -190,19 +210,7 @@ int main() {
         const seppia::gguf::File gfile(gguf_path);
         const Tokenizer gguf_tok = Tokenizer::from_gguf(gfile);
         const Tokenizer gguf_via_load = Tokenizer::load(gguf_path);
-        const Tokenizer gguf_via_dir = Tokenizer::load(tmp.path());
-        SEPPIA_TEST_EQ(gguf_via_dir.vocab_size(), gguf_tok.vocab_size());
-
-        bool missing_threw = false;
-        try {
-            (void)Tokenizer::load(tmp.child("does_not_exist.gguf"));
-        } catch (const std::runtime_error& e) {
-            const std::string_view msg(e.what());
-            SEPPIA_TEST_CHECK(msg.find("does not exist") != std::string_view::npos);
-            SEPPIA_TEST_CHECK(msg.find("tokenizer.json") == std::string_view::npos);
-            missing_threw = true;
-        }
-        SEPPIA_TEST_CHECK(missing_threw);
+        check_gguf_load_paths(tmp.path(), gguf_tok.vocab_size());
 
         SEPPIA_TEST_EQ(gguf_tok.vocab_size(), hf_tok.vocab_size());
         SEPPIA_TEST_EQ(gguf_tok.added_tokens().size(), hf_tok.added_tokens().size());
