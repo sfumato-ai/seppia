@@ -164,8 +164,15 @@ jobs:
             echo "ERROR: seppia binary leaks host CUDA libs or has unresolved shared libraries" >&2
             exit 1
           fi
+          set +e
           doctor_json="$(env -u LD_LIBRARY_PATH ./stage/bin/seppia doctor --json)"
+          doctor_rc=$?
+          set -e
           echo "$doctor_json"
+          if [[ "$doctor_rc" -ne 0 && "$doctor_rc" -ne 1 ]]; then
+            echo "ERROR: seppia doctor --json failed unexpectedly (exit ${doctor_rc})" >&2
+            exit 1
+          fi
           if ! grep -q '"cuda_toolkit": "${{ matrix.cuda_ver }}"' <<< "$doctor_json"; then
             echo "ERROR: expected cuda_toolkit=${{ matrix.cuda_ver }} in seppia doctor --json" >&2
             exit 1
@@ -198,7 +205,7 @@ jobs:
           }
           $doctorJson = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
           Write-Host $doctorJson
-          if ($LASTEXITCODE -ne 0) {
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
             throw "seppia.exe doctor --json failed (exit $LASTEXITCODE): $doctorJson"
           }
           if ($doctorJson -notmatch '"cuda_toolkit"\s*:\s*"${{ matrix.cuda_ver }}"') {

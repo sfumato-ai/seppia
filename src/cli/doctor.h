@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -242,7 +243,10 @@ inline std::string format_model_value(const DoctorModelReport& m, std::string_vi
     const std::string path_str =
         os::path_utf8(m.exists && !m.resolved_path.empty() ? m.resolved_path : m.requested_path);
     if (!m.exists) return std::format("{} (not found)", path_str);
-    if (!m.ok) return std::format("{} (invalid: {})", path_str, m.error.empty() ? "unreadable" : m.error);
+    if (!m.ok) {
+        return std::format("{} (invalid: {})", path_str,
+                           m.error.empty() ? std::string_view("unreadable") : std::string_view(m.error));
+    }
     const std::string fam = m.family.empty() ? std::string("unknown") : m.family;
     std::string out = std::format("{} [{}{}{}]", path_str, fam, sep, m.is_gguf ? "gguf" : "safetensors");
     if (!m.is_gguf && !m.chat_template.empty()) out += std::format("{}template={}", sep, m.chat_template);

@@ -16,11 +16,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -31,15 +33,16 @@ namespace fs = std::filesystem;
 
 fs::path nearest_existing_dir(const fs::path& dir) {
     std::error_code ec;
-    fs::path probe = dir;
+    fs::path probe = dir.is_relative() ? fs::absolute(dir, ec) : dir;
+    if (ec) probe = dir;
+    ec.clear();
     while (!probe.empty() && !fs::exists(probe, ec) && probe != probe.parent_path()) {
         probe = probe.parent_path();
     }
     return (!probe.empty() && fs::is_directory(probe, ec)) ? probe : fs::path{};
 }
 
-bool probe_dir_writable(const fs::path& dir) {
-    const fs::path target = nearest_existing_dir(dir);
+bool probe_dir_writable(const fs::path& target) {
     if (target.empty()) return false;
     std::error_code ec;
     const fs::path probe = target / (".seppia_probe_" + std::to_string(os::process_id()));
@@ -51,12 +54,13 @@ bool probe_dir_writable(const fs::path& dir) {
     return false;
 }
 
-std::uint64_t probe_dir_free_bytes(const fs::path& dir) {
-    const fs::path target = nearest_existing_dir(dir);
+std::uint64_t probe_dir_free_bytes(const fs::path& target) {
     if (target.empty()) return 0;
     std::error_code ec;
     const fs::space_info sp = fs::space(target, ec);
-    return ec ? 0ull : static_cast<std::uint64_t>(sp.available);
+    return (ec || sp.available == static_cast<std::uintmax_t>(-1))
+               ? 0ull
+               : static_cast<std::uint64_t>(sp.available);
 }
 
 DoctorCacheEntry scan_cache(std::string key, std::string label, const fs::path& dir,
@@ -67,13 +71,17 @@ DoctorCacheEntry scan_cache(std::string key, std::string label, const fs::path& 
     out.dir = dir;
     std::error_code ec;
     out.exists = fs::is_directory(dir, ec);
-    out.writable = probe_dir_writable(dir);
-    out.free_bytes = probe_dir_free_bytes(dir);
+    const fs::path target = out.exists ? dir : nearest_existing_dir(dir);
+    out.writable = probe_dir_writable(target);
+    out.free_bytes = probe_dir_free_bytes(target);
     if (!out.exists) return out;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code f_ec;
         if (!it->is_regular_file(f_ec) || it->path().extension() != extension) continue;
-        const std::uint64_t sz = f_ec ? 0ull : static_cast<std::uint64_t>(it->file_size(f_ec));
+        const std::uintmax_t raw_sz = it->file_size(f_ec);
+        const std::uint64_t sz = (f_ec || raw_sz == static_cast<std::uintmax_t>(-1))
+                                     ? 0ull
+                                     : static_cast<std::uint64_t>(raw_sz);
         out.files.push_back({os::path_utf8(it->path().filename()), sz});
         out.total_bytes += sz;
     }
@@ -88,6 +96,8 @@ std::optional<fs::path> find_mmproj(const fs::path& model) {
     for (const fs::path& root : {dir, dir.parent_path()}) {
         if (root.empty()) continue;
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code f_ec;
+            if (!it->is_regular_file(f_ec)) continue;
             const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
             if (name.starts_with("mmproj") && name.ends_with(".gguf")) return it->path();
         }

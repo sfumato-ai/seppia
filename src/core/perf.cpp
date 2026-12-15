@@ -25,7 +25,7 @@ struct PerfSinkState {
     std::atomic<bool> echo{true};
 };
 
-PerfSinkState& sink_state() {
+PerfSinkState& active_sink() {
     static PerfSinkState st;
     return st;
 }
@@ -81,12 +81,12 @@ void State::note(const char* tag, const char* reason) {
 }
 
 void set_sink(Sink sink) {
-    auto& st = sink_state();
+    auto& st = active_sink();
     std::lock_guard<std::mutex> lk(st.mu);
     st.sink = std::move(sink);
 }
 
-void set_console_echo(bool enabled) { sink_state().echo.store(enabled, std::memory_order_release); }
+void set_console_echo(bool enabled) { active_sink().echo.store(enabled, std::memory_order_release); }
 
 std::string State::format_summary(const Summary& s) const {
     const double accept = s.spec_rounds > 0
@@ -116,16 +116,9 @@ std::string State::format_warnings() const {
         if (!warns.empty()) warns += "; ";
         warns += item;
     };
-    const std::pair<const char*, const GraphStats*> graphs[] = {
+    const std::pair<const char*, const Gate*> gates[] = {
         {"decode_graph", &decode_graph},
         {"spec_graph", &spec_graph},
-    };
-    for (const auto& [name, g] : graphs) {
-        if (g->warn_off.load(std::memory_order_acquire)) {
-            add_warn(std::format("{}=OFF({})", name, g->reason_str()));
-        }
-    }
-    const std::pair<const char*, const Gate*> gates[] = {
         {"l2_hints", &l2_hints},
         {"prefill_gemm_pin", &prefill_gemm_pin},
         {"sliding_l2_split", &sliding_l2_split},
@@ -150,7 +143,7 @@ std::string State::format_warnings() const {
 void State::emit(const Summary& s) const {
     bool echo = true;
     {
-        auto& sink_st = sink_state();
+        auto& sink_st = active_sink();
         std::lock_guard<std::mutex> lk(sink_st.mu);
         if (sink_st.sink) sink_st.sink(s);
         echo = sink_st.echo.load(std::memory_order_acquire);
