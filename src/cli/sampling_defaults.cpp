@@ -92,10 +92,16 @@ bool read_generation_config(const std::filesystem::path& dir, Sampling& s) {
 
 Defaults load(const std::filesystem::path& model_path) {
     Defaults d;
-    if (checkpoint::is_gguf_file(model_path)) {
-        if (read_gguf(model_path, d.values)) d.origin = Origin::gguf;
-    } else if (std::filesystem::is_directory(model_path)) {
-        if (read_generation_config(model_path, d.values)) d.origin = Origin::generation_config;
+    std::filesystem::path resolved;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+        return d;
+    }
+    if (checkpoint::is_gguf_file(resolved)) {
+        if (read_gguf(resolved, d.values)) d.origin = Origin::gguf;
+    } else if (std::filesystem::is_directory(resolved)) {
+        if (read_generation_config(resolved, d.values)) d.origin = Origin::generation_config;
     }
     return d;
 }

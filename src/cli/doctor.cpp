@@ -4,6 +4,7 @@
 #include "cli/commands.h"
 #include "cli/history.h"
 #include "cli/sfumato_ui.h"
+#include "core/checkpoint.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/common/l2.h"
@@ -123,16 +124,6 @@ bool has_shard_mtp(const fs::path& dir) {
     return false;
 }
 
-bool has_any_gguf(const fs::path& dir) {
-    std::error_code ec;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code f_ec;
-        if (!it->is_regular_file(f_ec)) continue;
-        if (parse::ascii_lower(os::path_utf8(it->path().extension())) == ".gguf") return true;
-    }
-    return false;
-}
-
 std::string detect_chat_template(const fs::path& dir) {
     std::error_code ec;
     if (fs::is_regular_file(dir / "chat_template.jinja", ec)) return "chat_template.jinja";
@@ -192,25 +183,31 @@ DoctorModelReport probe_model_path(const fs::path& path) {
         return m;
     }
     m.exists = true;
-    const fs::path abs_path = fs::absolute(path, ec);
-    m.resolved_path = ec ? path : abs_path;
-    const bool is_dir = fs::is_directory(path, ec);
-    const bool is_gguf_file =
-        fs::is_regular_file(path, ec) && parse::ascii_lower(os::path_utf8(path.extension())) == ".gguf";
+    fs::path resolved;
+    try {
+        resolved = checkpoint::resolve_model_path(path);
+    } catch (const std::exception& e) {
+        m.error = e.what();
+        return m;
+    }
+    const fs::path abs_path = fs::absolute(resolved, ec);
+    m.resolved_path = ec ? resolved : abs_path;
+    const bool is_dir = fs::is_directory(resolved, ec);
+    const bool is_gguf_file = checkpoint::is_gguf_file(resolved);
     if (!is_dir && !is_gguf_file) {
         m.error = "expected model directory or .gguf file";
         return m;
     }
-    m.is_gguf = is_gguf_file || (is_dir && !fs::is_regular_file(path / "config.json", ec) && has_any_gguf(path));
+    m.is_gguf = is_gguf_file;
     if (!m.is_gguf) {
-        m.has_config = fs::is_regular_file(path / "config.json", ec);
-        const bool has_tok_json = fs::is_regular_file(path / "tokenizer.json", ec);
-        const bool has_tiktoken = fs::is_regular_file(path / "tiktoken.model", ec);
+        m.has_config = fs::is_regular_file(resolved / "config.json", ec);
+        const bool has_tok_json = fs::is_regular_file(resolved / "tokenizer.json", ec);
+        const bool has_tiktoken = fs::is_regular_file(resolved / "tiktoken.model", ec);
         m.has_tokenizer = has_tok_json || has_tiktoken;
         m.tokenizer = has_tok_json ? "tokenizer.json" : (has_tiktoken ? "tiktoken.model" : "missing");
-        m.chat_template = detect_chat_template(path);
-        const bool mtp_sidecar = fs::is_regular_file(path / "mtp.safetensors", ec);
-        const bool mtp_inline = !mtp_sidecar && has_shard_mtp(path);
+        m.chat_template = detect_chat_template(resolved);
+        const bool mtp_sidecar = fs::is_regular_file(resolved / "mtp.safetensors", ec);
+        const bool mtp_inline = !mtp_sidecar && has_shard_mtp(resolved);
         m.has_mtp = mtp_sidecar || mtp_inline;
         m.mtp = mtp_sidecar ? "mtp.safetensors" : (mtp_inline ? "native" : "none");
         if (!m.has_config) {
@@ -221,7 +218,7 @@ DoctorModelReport probe_model_path(const fs::path& path) {
     }
     if (m.error.empty()) {
         try {
-            const models::DetectedModel det = models::detect_model(path);
+            const models::DetectedModel det = models::detect_model(resolved);
             const models::Family* fam = models::find_family(det.family);
             m.family = fam != nullptr ? std::string(fam->name) : det.arch_name;
             m.ok = true;
@@ -229,8 +226,16 @@ DoctorModelReport probe_model_path(const fs::path& path) {
             m.error = e.what();
         }
     }
-    if (const auto dflash2 = find_dflash2(path)) m.dflash2_path = *dflash2;
-    if (const auto mmproj = find_mmproj(path)) m.mmproj_path = *mmproj;
+    if (const auto dflash2 = find_dflash2(resolved)) {
+        m.dflash2_path = *dflash2;
+    } else if (resolved != path) {
+        if (const auto dflash2_orig = find_dflash2(path)) m.dflash2_path = *dflash2_orig;
+    }
+    if (const auto mmproj = find_mmproj(resolved)) {
+        m.mmproj_path = *mmproj;
+    } else if (resolved != path) {
+        if (const auto mmproj_orig = find_mmproj(path)) m.mmproj_path = *mmproj_orig;
+    }
     m.ple_env = os::env_var("SEPPIA_PLE_PATH");
     return m;
 }

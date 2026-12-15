@@ -1,6 +1,7 @@
 #include "core/os.h"
 #include "models/common/registry.h"
 
+#include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/parse.h"
 #include "models/common/probe_helpers.h"
@@ -20,23 +21,6 @@
 
 namespace seppia::models {
 namespace {
-
-bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
-    return parse::ascii_lower(os::path_utf8(p.extension())) == ext;
-}
-
-std::optional<std::filesystem::path> find_single_gguf(const std::filesystem::path& dir) {
-    if (!std::filesystem::is_directory(dir)) return std::nullopt;
-    std::optional<std::filesystem::path> found;
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (!entry.is_regular_file()) continue;
-        if (!has_extension_ci(entry.path(), ".gguf")) continue;
-        if (!found || os::path_utf8(entry.path().filename()) < os::path_utf8(found->filename())) {
-            found = entry.path();
-        }
-    }
-    return found;
-}
 
 void standard_transformer_json(const JsonProbeView& view, ModelConfig& cfg) {
     finalize_standard_transformer(&view, cfg);
@@ -194,24 +178,20 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         throw std::invalid_argument("models::detect_model: empty model_path");
     }
 
-    if (std::filesystem::is_regular_file(model_path) && has_extension_ci(model_path, ".gguf")) {
-        parse_gguf_config(model_path, out);
+    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    if (checkpoint::is_gguf_file(resolved)) {
+        parse_gguf_config(resolved, out);
         return out;
     }
 
     const std::filesystem::path dir =
-        std::filesystem::is_directory(model_path) ? model_path : model_path.parent_path();
+        std::filesystem::is_directory(resolved) ? resolved : resolved.parent_path();
     const std::filesystem::path cfg_path = dir / "config.json";
     if (std::filesystem::is_regular_file(cfg_path)) {
         std::ifstream f(cfg_path);
         if (!f) throw std::runtime_error("models::detect_model: cannot open " + os::path_utf8(cfg_path));
         nlohmann::json j = nlohmann::json::parse(f);
         parse_json_config(j, out);
-        return out;
-    }
-
-    if (auto gguf = find_single_gguf(dir)) {
-        parse_gguf_config(*gguf, out);
         return out;
     }
 
@@ -224,13 +204,14 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
+    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     ArchFamily preferred = ArchFamily::unknown;
     try {
-        preferred = detect_model(model_path).family;
+        preferred = detect_model(resolved).family;
     } catch (...) {
     }
     const std::vector<text::ChatDialect> dialects = registered_dialects(preferred);
-    return text::ChatFormat::load(model_path, dialects);
+    return text::ChatFormat::load(resolved, dialects);
 }
 
 void register_factory(ArchFamily family, RuntimeFactory factory) {

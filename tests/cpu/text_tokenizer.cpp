@@ -190,6 +190,19 @@ int main() {
         const seppia::gguf::File gfile(gguf_path);
         const Tokenizer gguf_tok = Tokenizer::from_gguf(gfile);
         const Tokenizer gguf_via_load = Tokenizer::load(gguf_path);
+        const Tokenizer gguf_via_dir = Tokenizer::load(tmp.path());
+        SEPPIA_TEST_EQ(gguf_via_dir.vocab_size(), gguf_tok.vocab_size());
+
+        bool missing_threw = false;
+        try {
+            (void)Tokenizer::load(tmp.child("does_not_exist.gguf"));
+        } catch (const std::runtime_error& e) {
+            const std::string_view msg(e.what());
+            SEPPIA_TEST_CHECK(msg.find("does not exist") != std::string_view::npos);
+            SEPPIA_TEST_CHECK(msg.find("tokenizer.json") == std::string_view::npos);
+            missing_threw = true;
+        }
+        SEPPIA_TEST_CHECK(missing_threw);
 
         SEPPIA_TEST_EQ(gguf_tok.vocab_size(), hf_tok.vocab_size());
         SEPPIA_TEST_EQ(gguf_tok.added_tokens().size(), hf_tok.added_tokens().size());

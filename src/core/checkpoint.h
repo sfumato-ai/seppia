@@ -16,6 +16,7 @@
 namespace seppia::checkpoint {
 
 bool is_gguf_file(const std::filesystem::path& path);
+std::filesystem::path resolve_model_path(const std::filesystem::path& path);
 
 struct TensorInfo {
     std::string name;
