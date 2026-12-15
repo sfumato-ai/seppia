@@ -724,6 +724,39 @@ void test_mtp_window() {
     SEPPIA_TEST_EQ(tiny.pos_base, 200000);
     SEPPIA_TEST_EQ(tiny.cell_of(200000), 0);
     SEPPIA_TEST_EQ(tiny.remaining_from(200000), 64);
+
+    constexpr int k_chunk = 128;
+    const auto probes = q4::mtp_kv_scratch_probe_tokens(k_chunk);
+    auto has_probe = [&](int target) {
+        return std::find(probes.begin(), probes.end(), target) != probes.end();
+    };
+    SEPPIA_TEST_CHECK(has_probe(128));
+    SEPPIA_TEST_CHECK(has_probe(63));
+    SEPPIA_TEST_CHECK(has_probe(17));
+    SEPPIA_TEST_CHECK(has_probe(16));
+    SEPPIA_TEST_CHECK(has_probe(15));
+    SEPPIA_TEST_CHECK(has_probe(8));
+    auto fp8_kv_scratch_bytes = [](int m) -> std::size_t {
+        const std::size_t k_blas_ws = std::size_t{32} << 20;
+        const std::size_t m_pad = static_cast<std::size_t>((m + 15) & ~15);
+        const std::size_t qkv_rows = 1024;
+        const std::size_t hidden = 2048;
+        const std::size_t io = (m_pad * hidden + m_pad * qkv_rows) * 2u;
+        const std::size_t w_dequant =
+            (m > 8 && m < 64) ? (qkv_rows * hidden * 2u) : std::size_t{0};
+        const std::size_t eh_m = static_cast<std::size_t>(m * 4);
+        const std::size_t eh_dequant =
+            (eh_m > 8 && eh_m < 64) ? (hidden * (2u * hidden) * 2u) : std::size_t{0};
+        return k_blas_ws + std::max(io + w_dequant, eh_m * hidden * 4u + eh_dequant);
+    };
+    std::size_t probed_peak = 0;
+    for (int p : probes) {
+        if (p > 0) probed_peak = std::max(probed_peak, fp8_kv_scratch_bytes(p));
+    }
+    SEPPIA_TEST_CHECK(probed_peak > fp8_kv_scratch_bytes(k_chunk));
+    for (int m = 1; m <= k_chunk; ++m) {
+        SEPPIA_TEST_CHECK(probed_peak >= fp8_kv_scratch_bytes(m));
+    }
 }
 
 void test_ple_fp8_sharded_and_planes() {

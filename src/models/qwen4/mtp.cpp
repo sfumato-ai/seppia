@@ -251,12 +251,14 @@ void MtpDrafter::allocate_scratch() {
     nn::Ctx m_stoch = nn::Ctx::measure();
     emit_draft_step(m_stoch, 0, nullptr, nullptr, {nullptr, 1, hc_dim}, nullptr, vocab, true);
 
-    nn::Ctx m_kv = nn::Ctx::measure();
-    emit_kv_only(m_kv, k_mtp_kv_chunk, nullptr, {}, {nullptr, k_mtp_kv_chunk, hc_dim}, 0, 0,
-                 nullptr);
-
-    const std::size_t bytes = std::max(
-        {m_greedy.total_bytes(), m_stoch.total_bytes(), m_kv.total_bytes(), std::size_t{4096}});
+    std::size_t bytes =
+        std::max({m_greedy.total_bytes(), m_stoch.total_bytes(), std::size_t{4096}});
+    for (int kv_m : mtp_kv_scratch_probe_tokens(k_mtp_kv_chunk)) {
+        if (kv_m <= 0) continue;
+        nn::Ctx m_kv = nn::Ctx::measure();
+        emit_kv_only(m_kv, kv_m, nullptr, {}, {nullptr, kv_m, hc_dim}, 0, 0, nullptr);
+        bytes = std::max(bytes, m_kv.total_bytes());
+    }
     scratch_arena_.resize(bytes);
 }
 
@@ -760,9 +762,12 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
     {
         auto msc = c.scope();
         auto inj_mlp = c.alloc<float>(1, hc_count);
+        const bool want_mlp_q8 =
+            kernels::dense::can_prepare_q8_1(lw.moe.shared_gate, 1) ||
+            kernels::dense::can_prepare_q8_1(lw.moe.shared_up, 1);
         bool x_mlp_q8 = false;
-        auto x_mlp = rt_.run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj_mlp.data, hc_mlp_q8, true,
-                                    nullptr, 0, -1, x_mlp_q8);
+        auto x_mlp = rt_.run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj_mlp.data, hc_mlp_q8,
+                                    want_mlp_q8, nullptr, 0, -1, x_mlp_q8);
         const weights::Dense& head_down = weights_->hc_head.has_merged_down_inject()
                                               ? weights_->hc_head.down_inject
                                               : weights_->hc_head.down;

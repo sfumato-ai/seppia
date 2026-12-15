@@ -282,6 +282,28 @@ __device__ __forceinline__ void mma_step(float (&c)[4], const uint4& av, const u
     }
 }
 
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void mma_load_x_step(float (&c)[4], const uint4& av, const uint4& bv,
+                                                const __nv_bfloat16* xp, bool lx) {
+    const uint4 x0 = lx ? load_x_u4(xp) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 x1 =
+        (Fmt != weights::DenseFormat::bf16 && lx) ? load_x_u4(xp + 8) : make_uint4(0u, 0u, 0u, 0u);
+    mma_step<Fmt, true>(c, av, bv, x0, x1);
+}
+
+template <l2::Evict Evict>
+__device__ __forceinline__ uint4 ld_stream_256b_pred(const void* ptr, bool pred, uint64_t wpol) {
+    return pred ? l2::ld_stream_256b<Evict>(ptr, wpol) : make_uint4(0u, 0u, 0u, 0u);
+}
+
+__device__ __forceinline__ void mma_store_tile_smem(float (&sm)[8][17], const float (&c)[4], int g,
+                                                    int t) {
+    sm[2 * t][g] = c[0];
+    sm[2 * t + 1][g] = c[1];
+    sm[2 * t][g + 8] = c[2];
+    sm[2 * t + 1][g + 8] = c[3];
+}
+
 template <weights::DenseFormat Fmt, int NJ, int U, l2::Evict Evict, bool Pred, bool Use256B>
 __device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, const uint8_t* wb,
                                            const __nv_bfloat16* xp, bool la, bool lb, bool lx,
@@ -4165,6 +4187,251 @@ gemv_swiglu_native_kernel(const uint8_t* __restrict__ wg, const float* __restric
     }
 }
 
+enum class NativeMmaOp { silu, swiglu };
+
+__device__ __forceinline__ uint32_t splitk_arrive_last_u32(uint32_t* split_done, int tile_idx,
+                                                           int arrivals) {
+    const uint32_t ticket = atom_add_acq_rel_gpu(split_done + tile_idx, 1u);
+    const uint32_t is_last = (ticket == static_cast<uint32_t>(arrivals - 1)) ? 1u : 0u;
+    if (is_last != 0u) __stcg(split_done + tile_idx, 0u);
+    return is_last;
+}
+
+__device__ __forceinline__ float sum_tile_partials_cg(const float* base, int count) {
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    float s3 = 0.0f;
+    int k = 0;
+    for (; k + 3 < count; k += 4) {
+        s0 += __ldcg(base + static_cast<std::size_t>(k + 0) * 128u);
+        s1 += __ldcg(base + static_cast<std::size_t>(k + 1) * 128u);
+        s2 += __ldcg(base + static_cast<std::size_t>(k + 2) * 128u);
+        s3 += __ldcg(base + static_cast<std::size_t>(k + 3) * 128u);
+    }
+    for (; k < count; ++k) s0 += __ldcg(base + static_cast<std::size_t>(k) * 128u);
+    return (s0 + s1) + (s2 + s3);
+}
+
+template <weights::DenseFormat Fmt, l2::Evict Evict, NativeMmaOp Op>
+__global__ void __launch_bounds__(128, 4)
+gemv_native_mma_fused_kernel(const uint8_t* __restrict__ w0, const float* __restrict__ s0,
+                             const uint8_t* __restrict__ w1, const float* __restrict__ s1,
+                             const int32_t* __restrict__ row_map, int rows, int cols,
+                             const __nv_bfloat16* __restrict__ x, int active_m,
+                             float* __restrict__ split_partial, uint32_t* __restrict__ split_done,
+                             uint16_t* __restrict__ out_bf16, float* __restrict__ tail_out,
+                             int silu_rows, int tail_rows, float pre_scale, float tail_scale,
+                             uint32_t zero_opaque) {
+    constexpr int k_warps = 4;
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr int k_unit = k_warps * k_span;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_unit_bytes = static_cast<std::size_t>(k_unit) * k_elem_bytes;
+    // Stride 17 avoids 2-way SMEM bank conflicts between MMA store and 16-row coalesced read.
+    __shared__ float cs[k_warps][8][17];
+    __shared__ uint32_t s_last;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int r0 = bx * 16;
+    const int sk = static_cast<int>(blockIdx.y);
+    const int split_k = static_cast<int>(gridDim.y);
+    const int mat = (Op == NativeMmaOp::swiglu) ? static_cast<int>(blockIdx.z) : 0;
+    const uint8_t* w = (Op == NativeMmaOp::swiglu && mat != 0) ? w1 : w0;
+
+    const int total_units = cols / k_unit;
+    const int u_beg = (total_units * sk) / split_k;
+    const int u_end = (total_units * (sk + 1)) / split_k;
+
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+    const bool la = (ra < rows);
+    const bool lb = (rb < rows);
+    const int wra = la ? ((Op == NativeMmaOp::silu && row_map != nullptr) ? __ldg(row_map + ra) : ra) : 0;
+    const int wrb = lb ? ((Op == NativeMmaOp::silu && row_map != nullptr) ? __ldg(row_map + rb) : rb) : 0;
+
+    const std::size_t row_bytes = static_cast<std::size_t>(cols) * k_elem_bytes;
+    const std::size_t warp_c0 = static_cast<std::size_t>(warp * k_span + t * k_cpl);
+    const uint8_t* wa_base = w + static_cast<std::size_t>(wra) * row_bytes + warp_c0 * k_elem_bytes;
+    const uint8_t* wb_base = w + static_cast<std::size_t>(wrb) * row_bytes + warp_c0 * k_elem_bytes;
+    const bool lx = (g < active_m);
+    const __nv_bfloat16* xp_base = x + static_cast<std::size_t>(lx ? g : 0) * cols + warp_c0;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool waited = false;
+    int u = u_beg;
+#pragma unroll 1
+    for (; u + 1 < u_end; u += 2) {
+        const std::size_t off0 = static_cast<std::size_t>(u) * k_unit_bytes;
+        const std::size_t off1 = off0 + k_unit_bytes;
+        const uint4 a0 = ld_stream_256b_pred<Evict>(wa_base + off0, la, wpol);
+        const uint4 b0 = ld_stream_256b_pred<Evict>(wb_base + off0, lb, wpol);
+        const uint4 a1 = ld_stream_256b_pred<Evict>(wa_base + off1, la, wpol);
+        const uint4 b1 = ld_stream_256b_pred<Evict>(wb_base + off1, lb, wpol);
+        if (!waited) {
+            pdl_fence_and_launch(zero_opaque);
+            waited = true;
+        }
+        const std::size_t xoff0 = static_cast<std::size_t>(u) * k_unit;
+        mma_load_x_step<Fmt>(c, a0, b0, xp_base + xoff0, lx);
+        mma_load_x_step<Fmt>(c, a1, b1, xp_base + xoff0 + k_unit, lx);
+    }
+    if (u < u_end) {
+        const std::size_t off0 = static_cast<std::size_t>(u) * k_unit_bytes;
+        const uint4 a0 = ld_stream_256b_pred<Evict>(wa_base + off0, la, wpol);
+        const uint4 b0 = ld_stream_256b_pred<Evict>(wb_base + off0, lb, wpol);
+        if (!waited) {
+            pdl_fence_and_launch(zero_opaque);
+            waited = true;
+        }
+        const std::size_t xoff0 = static_cast<std::size_t>(u) * k_unit;
+        mma_load_x_step<Fmt>(c, a0, b0, xp_base + xoff0, lx);
+    }
+    if (!waited) pdl_fence_and_launch(zero_opaque);
+
+    mma_store_tile_smem(cs[warp], c, g, t);
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    const int row = r0 + pr;
+    const bool valid_out = (pm < active_m && row < rows);
+    const float local_sum =
+        valid_out ? (cs[0][pm][pr] + cs[1][pm][pr] + cs[2][pm][pr] + cs[3][pm][pr]) : 0.0f;
+
+    constexpr int k_mats = (Op == NativeMmaOp::swiglu) ? 2 : 1;
+    const int arrivals = split_k * k_mats;
+    float tot0 = local_sum;
+    float tot1 = 0.0f;
+    if (arrivals > 1) {
+        const std::size_t tile_base = static_cast<std::size_t>(bx) * arrivals * 128u;
+        if (valid_out) {
+            __stcg(split_partial + tile_base +
+                       (static_cast<std::size_t>(mat) * split_k + sk) * 128u + tid,
+                   local_sum);
+        }
+        __syncthreads();
+        if (tid == 0) s_last = splitk_arrive_last_u32(split_done, bx, arrivals);
+        __syncthreads();
+        if (s_last == 0u) return;
+        if (valid_out) {
+            const float* pbase = split_partial + tile_base + tid;
+            tot0 = sum_tile_partials_cg(pbase, split_k);
+            if constexpr (Op == NativeMmaOp::swiglu) {
+                tot1 = sum_tile_partials_cg(pbase + static_cast<std::size_t>(split_k) * 128u,
+                                            split_k);
+            }
+        }
+    }
+    if (!valid_out) return;
+
+    if constexpr (Op == NativeMmaOp::silu) {
+        (void)s1;
+        (void)tot1;
+        const int phys_row = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        const float scale = native_row_scale<Fmt>(s0, static_cast<std::size_t>(phys_row));
+        const float scaled = round_bf16(tot0 * scale) * pre_scale;
+        if (row < silu_rows) {
+            out_bf16[static_cast<std::size_t>(pm) * silu_rows + row] =
+                f32_to_bf16_bits(silu_f32(scaled));
+        } else if (tail_out != nullptr && (row - silu_rows) < tail_rows) {
+            tail_out[static_cast<std::size_t>(pm) * tail_rows + (row - silu_rows)] =
+                tail_scale / (1.0f + expf(-scaled));
+        }
+    } else {
+        (void)tail_out;
+        (void)silu_rows;
+        (void)tail_rows;
+        (void)pre_scale;
+        (void)tail_scale;
+        const float sc_g = native_row_scale<Fmt>(s0, static_cast<std::size_t>(row));
+        const float sc_u = native_row_scale<Fmt>(s1, static_cast<std::size_t>(row));
+        const float gv = round_bf16(tot0 * sc_g);
+        const float uv = round_bf16(tot1 * sc_u);
+        out_bf16[static_cast<std::size_t>(pm) * rows + row] = f32_to_bf16_bits(silu_f32(gv) * uv);
+    }
+}
+
+template <weights::DenseFormat Fmt, l2::Evict Evict>
+__global__ void __launch_bounds__(128, 4)
+gemv_gated_mix_native_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
+                                 const __nv_bfloat16* __restrict__ x,
+                                 const __nv_bfloat16* __restrict__ xn,
+                                 uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ tap_out,
+                                 std::size_t tap_row_elems, std::size_t tap_col_offset,
+                                 int group_dim, int active_m, uint32_t zero_opaque) {
+    constexpr int k_groups = 4;
+    constexpr int k_cols = 256;
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr int k_nj = k_cols / k_span;
+    constexpr int k_u = 4;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_row_bytes = static_cast<std::size_t>(k_cols) * k_elem_bytes;
+    // Stride 17 avoids 2-way SMEM bank conflicts between MMA store and 16-row coalesced read.
+    __shared__ float sm[k_groups][8][17];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int c_grp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int d0 = static_cast<int>(blockIdx.x) * 16;
+    const int da = d0 + g;
+    const int db = d0 + g + 8;
+    const bool la = (da < group_dim);
+    const bool lb = (db < group_dim);
+    const std::size_t wra = static_cast<std::size_t>(c_grp) * group_dim + (la ? da : 0);
+    const std::size_t wrb = static_cast<std::size_t>(c_grp) * group_dim + (lb ? db : 0);
+    const std::size_t c0 = static_cast<std::size_t>(t * k_cpl);
+    const std::size_t c0_bytes = c0 * k_elem_bytes;
+    const uint8_t* wa = w + wra * k_row_bytes + c0_bytes;
+    const uint8_t* wb = w + wrb * k_row_bytes + c0_bytes;
+    const bool lx = (g < active_m);
+    const __nv_bfloat16* xp = x + static_cast<std::size_t>(lx ? g : 0) * k_cols + c0;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool waited = false;
+    if (d0 + 16 <= group_dim) {
+        mma_k_loop<Fmt, k_nj, k_u, Evict, false, true>(acc, wa, wb, xp, true, true, lx, wpol,
+                                                       zero_opaque, waited);
+    } else {
+        mma_k_loop<Fmt, k_nj, k_u, Evict, true, true>(acc, wa, wb, xp, la, lb, lx, wpol,
+                                                      zero_opaque, waited);
+    }
+
+    mma_store_tile_smem(sm[c_grp], acc, g, t);
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    const int d = d0 + pr;
+    if (pm < active_m && d < group_dim) {
+        float mix = 0.0f;
+#pragma unroll
+        for (int grp = 0; grp < k_groups; ++grp) {
+            const float sc =
+                native_row_scale<Fmt>(scales, static_cast<std::size_t>(grp) * group_dim + d);
+            const float gate = sigmoid_f32(round_bf16(sm[grp][pm][pr] * sc));
+            const std::size_t xn_off = (static_cast<std::size_t>(pm) * k_groups + grp) * group_dim + d;
+            mix = fmaf(__bfloat162float(pdl_ldg_dep_bf16(xn + xn_off)), gate, mix);
+        }
+        const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
+        out_bf16[static_cast<std::size_t>(pm) * group_dim + d] = bf_bits;
+        if (tap_out != nullptr) {
+            tap_out[static_cast<std::size_t>(pm) * tap_row_elems + tap_col_offset + d] = bf_bits;
+        }
+    }
+}
+
 bool native_fused_weight_ok(const weights::Dense& w, bool allow_row_map) noexcept {
     return is_native_format(w.format) && w.layout == weights::DenseLayout::row_major &&
            w.data != nullptr && (allow_row_map || w.row_map == nullptr) &&
@@ -4172,42 +4439,71 @@ bool native_fused_weight_ok(const weights::Dense& w, bool allow_row_map) noexcep
            w.cols > 0 && (w.cols & 255) == 0;
 }
 
-template <weights::DenseFormat Fmt, int M, class Fn>
+int pick_native_mma_split_k(int rows, int cols, int num_mats, weights::DenseFormat fmt,
+                            int sms) noexcept {
+    const int k_unit = (fmt != weights::DenseFormat::bf16) ? 256 : 128;
+    const int total_units = cols / k_unit;
+    const int row_tiles = (rows + 15) / 16;
+    if (total_units <= 0 || row_tiles <= 0) return 0;
+    if (row_tiles > k_q8_done_max_tiles) return (num_mats == 1) ? 1 : 0;
+    const std::size_t per_sk = static_cast<std::size_t>(row_tiles) * num_mats * 128u;
+    if (per_sk > k_q8_partial_floats) return (num_mats == 1) ? 1 : 0;
+    const int cap_sk = static_cast<int>(std::min<std::size_t>(16, k_q8_partial_floats / per_sk));
+    const int max_sk = std::min(total_units, cap_sk);
+    const int base_ctas = row_tiles * num_mats;
+    const int target = (sms > 0) ? sms : 128;
+    int split_k = 1;
+    while (split_k * 2 <= max_sk && base_ctas * split_k < target) split_k *= 2;
+    return split_k;
+}
+
+template <weights::DenseFormat Fmt, class Fn>
 void dispatch_native_evict(bool use_l2, Fn&& fn) {
     if (use_l2) {
-        fn(std::integral_constant<weights::DenseFormat, Fmt>{}, std::integral_constant<int, M>{},
+        fn(std::integral_constant<weights::DenseFormat, Fmt>{},
            std::integral_constant<l2::Evict, l2::Evict::first>{});
     } else {
-        fn(std::integral_constant<weights::DenseFormat, Fmt>{}, std::integral_constant<int, M>{},
+        fn(std::integral_constant<weights::DenseFormat, Fmt>{},
            std::integral_constant<l2::Evict, l2::Evict::none>{});
     }
 }
 
-template <weights::DenseFormat Fmt, class Fn>
-void dispatch_native_m12_fmt(int m, bool use_l2, Fn&& fn) {
-    if (m == 1) dispatch_native_evict<Fmt, 1>(use_l2, std::forward<Fn>(fn));
-    else dispatch_native_evict<Fmt, 2>(use_l2, std::forward<Fn>(fn));
+template <class Fn>
+void dispatch_native_mma(weights::DenseFormat fmt, bool use_l2, Fn&& fn) {
+    if (fmt == weights::DenseFormat::fp8) {
+        dispatch_native_evict<weights::DenseFormat::fp8>(use_l2, std::forward<Fn>(fn));
+    } else if (fmt == weights::DenseFormat::int8) {
+        dispatch_native_evict<weights::DenseFormat::int8>(use_l2, std::forward<Fn>(fn));
+    } else {
+        dispatch_native_evict<weights::DenseFormat::bf16>(use_l2, std::forward<Fn>(fn));
+    }
 }
 
 template <class Fn>
-void dispatch_native_m12(weights::DenseFormat fmt, int m, bool use_l2, Fn&& fn) {
-    if (fmt == weights::DenseFormat::fp8) {
-        dispatch_native_m12_fmt<weights::DenseFormat::fp8>(m, use_l2, std::forward<Fn>(fn));
-    } else if (fmt == weights::DenseFormat::int8) {
-        dispatch_native_m12_fmt<weights::DenseFormat::int8>(m, use_l2, std::forward<Fn>(fn));
-    } else {
-        dispatch_native_m12_fmt<weights::DenseFormat::bf16>(m, use_l2, std::forward<Fn>(fn));
+struct DispatchNativeM12 {
+    int m;
+    Fn& fn;
+    template <class Fc, class Ec>
+    void operator()(Fc fc, Ec ec) const {
+        if (m == 1) fn(fc, std::integral_constant<int, 1>{}, ec);
+        else fn(fc, std::integral_constant<int, 2>{}, ec);
     }
+};
+
+template <class Fn>
+void dispatch_native_m12(weights::DenseFormat fmt, int m, bool use_l2, Fn&& fn) {
+    dispatch_native_mma(fmt, use_l2, DispatchNativeM12<Fn>{m, fn});
 }
 
 template <weights::DenseFormat Fmt, int M, int Block, l2::Evict Evict>
 void launch_silu_native_block(const weights::Dense& w, const __nv_bfloat16* x,
                               uint16_t* silu_bf16_out, float* tail_out, const SiluQ8Spec& spec,
                               bool use_pdl, Stream stream) {
-    launch_dense(gemv_silu_native_kernel<Fmt, M, Block, Evict>, dim3(static_cast<unsigned>(w.rows)),
-                 Block, 0, 1, false, use_pdl, stream, static_cast<const uint8_t*>(w.data),
-                 static_cast<const float*>(w.scales), w.row_map, w.cols, x, silu_bf16_out, tail_out,
-                 spec.silu_rows, spec.tail_rows, spec.pre_scale, spec.tail_scale, 0u);
+    launch_dense(gemv_silu_native_kernel<Fmt, M, Block, Evict>,
+                 dim3(static_cast<unsigned>(w.rows)), Block, 0, 1, false, use_pdl, stream,
+                 static_cast<const uint8_t*>(w.data), static_cast<const float*>(w.scales),
+                 w.row_map, w.cols, x, silu_bf16_out, tail_out, spec.silu_rows, spec.tail_rows,
+                 spec.pre_scale, spec.tail_scale, 0u);
 }
 
 }  // namespace
@@ -4282,7 +4578,7 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
 
 bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept {
     if (is_native_format(w.format)) {
-        return m >= 1 && m <= 2 && native_fused_weight_ok(w, true) && silu_rows > 0 &&
+        return m >= 1 && m <= k_max_decode_m && native_fused_weight_ok(w, true) && silu_rows > 0 &&
                tail_rows >= 0 && (silu_rows + tail_rows) == w.rows;
     }
     if (!can_prepare_q8_1(w, m)) return false;
@@ -4306,20 +4602,36 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
         SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr,
                      "dense::gemv_silu_q8: native format requires x_bf16 and silu_bf16_out");
         const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
-        dispatch_native_m12(w.format, m, use_l2, [&](auto fc, auto mc, auto ec) {
-            constexpr weights::DenseFormat k_f = decltype(fc)::value;
-            constexpr int k_m = decltype(mc)::value;
-            constexpr l2::Evict k_ev = decltype(ec)::value;
-            if (w.cols >= 8192) {
-                launch_silu_native_block<k_f, k_m, 512, k_ev>(w, xp, out_u16, tail_out, spec,
-                                                              use_pdl, stream);
-            } else if (w.cols >= 4096) {
-                launch_silu_native_block<k_f, k_m, 256, k_ev>(w, xp, out_u16, tail_out, spec,
-                                                              use_pdl, stream);
-            } else {
-                launch_silu_native_block<k_f, k_m, 128, k_ev>(w, xp, out_u16, tail_out, spec,
-                                                              use_pdl, stream);
-            }
+        if (m <= 2) {
+            dispatch_native_m12(w.format, m, use_l2, [&](auto fc, auto mc, auto ec) {
+                constexpr weights::DenseFormat k_f = decltype(fc)::value;
+                constexpr int k_m = decltype(mc)::value;
+                constexpr l2::Evict k_ev = decltype(ec)::value;
+                if (w.cols >= 8192) {
+                    launch_silu_native_block<k_f, k_m, 512, k_ev>(w, xp, out_u16, tail_out, spec,
+                                                                  use_pdl, stream);
+                } else {
+                    launch_silu_native_block<k_f, k_m, 256, k_ev>(w, xp, out_u16, tail_out, spec,
+                                                                  use_pdl, stream);
+                }
+            });
+            return;
+        }
+        const int split_k = pick_native_mma_split_k(w.rows, w.cols, 1, w.format, facts.sms);
+        SEPPIA_CHECK(split_k >= 1, "dense::gemv_silu_q8: native mma split_k scratch overflow");
+        const Q8ScratchDev scratch =
+            (split_k > 1) ? q8_scratch_for_current_device(stream) : Q8ScratchDev{};
+        const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k),
+                        1u);
+        dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
+            launch_dense(gemv_native_mma_fused_kernel<decltype(fc)::value, decltype(ec)::value,
+                                                      NativeMmaOp::silu>,
+                         grid, 128, 0, 1, false, use_pdl, stream,
+                         static_cast<const uint8_t*>(w.data), static_cast<const float*>(w.scales),
+                         static_cast<const uint8_t*>(nullptr), static_cast<const float*>(nullptr),
+                         w.row_map, w.rows, w.cols, xp, m, scratch.split_partial,
+                         scratch.split_done, out_u16, tail_out, spec.silu_rows, spec.tail_rows,
+                         spec.pre_scale, spec.tail_scale, 0u);
         });
         return;
     }
@@ -4345,7 +4657,7 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
 
 bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_dim) noexcept {
     if (is_native_format(w.format)) {
-        return m >= 1 && m <= 2 && native_fused_weight_ok(w, false) && w.cols == 256 &&
+        return m >= 1 && m <= k_max_decode_m && native_fused_weight_ok(w, false) && w.cols == 256 &&
                groups == 4 && group_dim > 0 && groups * group_dim == w.rows;
     }
     if (!can_prepare_q8_1(w, m) || w.row_map != nullptr) return false;
@@ -4380,14 +4692,26 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
         SEPPIA_CHECK(x_bf16 != nullptr && !spec.emit_q8,
                      "dense::gemv_gated_mix: native format requires x_bf16 and emit_q8=false");
         const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
-        dispatch_native_m12(w.format, m, use_l2, [&](auto fc, auto mc, auto ec) {
-            launch_dense(gemv_gated_mix_native_kernel<decltype(fc)::value, decltype(mc)::value,
-                                                      decltype(ec)::value>,
-                         dim3(static_cast<unsigned>(spec.group_dim)), 128, 0, 1, false, use_pdl,
-                         stream, static_cast<const uint8_t*>(w.data),
-                         static_cast<const float*>(w.scales), xp, xn, out_u16,
-                         static_cast<uint16_t*>(spec.tap_out), spec.tap_row_elems,
-                         spec.tap_col_offset, spec.group_dim, 0u);
+        if (m <= 2) {
+            dispatch_native_m12(w.format, m, use_l2, [&](auto fc, auto mc, auto ec) {
+                launch_dense(gemv_gated_mix_native_kernel<decltype(fc)::value, decltype(mc)::value,
+                                                          decltype(ec)::value>,
+                             dim3(static_cast<unsigned>(spec.group_dim)), 128, 0, 1, false, use_pdl,
+                             stream, static_cast<const uint8_t*>(w.data),
+                             static_cast<const float*>(w.scales), xp, xn, out_u16,
+                             static_cast<uint16_t*>(spec.tap_out), spec.tap_row_elems,
+                             spec.tap_col_offset, spec.group_dim, 0u);
+            });
+            return;
+        }
+        const dim3 grid(static_cast<unsigned>((spec.group_dim + 15) / 16));
+        dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
+            launch_dense(
+                gemv_gated_mix_native_mma_kernel<decltype(fc)::value, decltype(ec)::value>, grid,
+                128, 0, 1, false, use_pdl, stream, static_cast<const uint8_t*>(w.data),
+                static_cast<const float*>(w.scales), xp, xn, out_u16,
+                static_cast<uint16_t*>(spec.tap_out), spec.tap_row_elems, spec.tap_col_offset,
+                spec.group_dim, m, 0u);
         });
         return;
     }
@@ -4414,9 +4738,15 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
 bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                           int m) noexcept {
     if (is_native_format(w_gate.format)) {
-        return m >= 1 && m <= 2 && native_fused_weight_ok(w_gate, false) &&
-               native_fused_weight_ok(w_up, false) && w_gate.format == w_up.format &&
-               w_gate.rows == w_up.rows && w_gate.cols == w_up.cols;
+        if (!(m >= 1 && m <= k_max_decode_m && native_fused_weight_ok(w_gate, false) &&
+              native_fused_weight_ok(w_up, false) && w_gate.format == w_up.format &&
+              w_gate.rows == w_up.rows && w_gate.cols == w_up.cols)) {
+            return false;
+        }
+        const int row_tiles = (w_gate.rows + 15) / 16;
+        return m <= 2 ||
+               (row_tiles <= k_q8_done_max_tiles &&
+                static_cast<std::size_t>(row_tiles) * 256u <= k_q8_partial_floats);
     }
     return m >= 1 && m <= k_q8_max_m && dp4a_eligible(w_gate) && dp4a_eligible(w_up) &&
            w_gate.format == w_up.format && w_gate.rows == w_up.rows && w_gate.cols == w_up.cols &&
@@ -4466,15 +4796,37 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
         SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr && q8_out_slot < 0,
                      "dense::gemv_swiglu_bf16_prepared: native format requires x_bf16 and out_bf16");
         const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
-        dispatch_native_m12(w_gate.format, m, use_l2, [&](auto fc, auto mc, auto ec) {
-            launch_dense(gemv_swiglu_native_kernel<decltype(fc)::value, decltype(mc)::value,
-                                                   decltype(ec)::value>,
-                         dim3(static_cast<unsigned>(w_gate.rows)), 256, 0, 1, false, use_pdl,
-                         stream, static_cast<const uint8_t*>(w_gate.data),
+        if (m <= 2) {
+            dispatch_native_m12(w_gate.format, m, use_l2, [&](auto fc, auto mc, auto ec) {
+                launch_dense(gemv_swiglu_native_kernel<decltype(fc)::value, decltype(mc)::value,
+                                                       decltype(ec)::value>,
+                             dim3(static_cast<unsigned>(w_gate.rows)), 256, 0, 1, false, use_pdl,
+                             stream, static_cast<const uint8_t*>(w_gate.data),
+                             static_cast<const float*>(w_gate.scales),
+                             static_cast<const uint8_t*>(w_up.data),
+                             static_cast<const float*>(w_up.scales), w_gate.rows, w_gate.cols, xp,
+                             out_u16, 0u);
+            });
+            return false;
+        }
+        const int split_k =
+            pick_native_mma_split_k(w_gate.rows, w_gate.cols, 2, w_gate.format, facts.sms);
+        SEPPIA_CHECK(split_k >= 1,
+                     "dense::gemv_swiglu_bf16_prepared: native mma split_k scratch overflow");
+        const Q8ScratchDev scratch = q8_scratch_for_current_device(stream);
+        const dim3 grid(static_cast<unsigned>((w_gate.rows + 15) / 16),
+                        static_cast<unsigned>(split_k), 2u);
+        dispatch_native_mma(w_gate.format, use_l2, [&](auto fc, auto ec) {
+            launch_dense(gemv_native_mma_fused_kernel<decltype(fc)::value, decltype(ec)::value,
+                                                      NativeMmaOp::swiglu>,
+                         grid, 128, 0, 1, false, use_pdl, stream,
+                         static_cast<const uint8_t*>(w_gate.data),
                          static_cast<const float*>(w_gate.scales),
                          static_cast<const uint8_t*>(w_up.data),
-                         static_cast<const float*>(w_up.scales), w_gate.rows, w_gate.cols, xp,
-                         out_u16, 0u);
+                         static_cast<const float*>(w_up.scales),
+                         static_cast<const int32_t*>(nullptr), w_gate.rows, w_gate.cols, xp, m,
+                         scratch.split_partial, scratch.split_done, out_u16,
+                         static_cast<float*>(nullptr), 0, 0, 0.0f, 0.0f, 0u);
         });
         return false;
     }

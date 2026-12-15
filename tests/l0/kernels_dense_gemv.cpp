@@ -2630,7 +2630,7 @@ int main() {
                 ok &= test_gemv_bf16(ctx, r2a_rng, m, 64, 2048, fmt);
                 ok &= test_gemv_bf16(ctx, r2a_rng, m, 260, 8192, fmt);
             }
-            for (int m : {1, 2}) {
+            for (int m : {1, 2, 3, 4, 5, 7, 8}) {
                 ok &= test_gemv_swiglu_bf16_prepared(ctx, r2a_rng, m, 512, 2048, fmt, false);
                 ok &= test_gemv_swiglu_bf16_prepared(ctx, r2a_rng, m, 128, 4096, fmt, false);
                 ok &= test_gemv_silu_q8(ctx, r2a_rng, m, 256, 4, 8192, fmt, false, false);
