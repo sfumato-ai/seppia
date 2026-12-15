@@ -84,6 +84,27 @@ void test_detect_config_json() {
     SEPPIA_TEST_CHECK(threw);
 }
 
+void write_synthetic_inkling2_gguf(const std::filesystem::path& path) {
+    test::GgufWriter w;
+    w.header(0, 14);
+    w.kv_str("general.architecture", "inkling2_loop");
+    w.kv_u32("inkling2_loop.block_count", 24u);
+    w.kv_u32("inkling2_loop.embedding_length", 2304u);
+    w.kv_u32("inkling2_loop.attention.head_count", 24u);
+    w.kv_u32("inkling2_loop.attention.head_count_kv", 8u);
+    w.kv_u32("inkling2_loop.attention.key_length", 128u);
+    w.kv_u32("inkling2_loop.expert_feed_forward_length", 1152u);
+    w.kv_u32("inkling2_loop.expert_count", 128u);
+    w.kv_u32("inkling2_loop.expert_used_count", 8u);
+    w.kv_u32("inkling2_loop.loop.start", 6u);
+    w.kv_u32("inkling2_loop.loop.end", 18u);
+    w.kv_u32("inkling2_loop.loop.count", 3u);
+    w.kv_u32("inkling2_loop.loop.gate_rank", 64u);
+    w.kv_bool("inkling2_loop.loop.varying", false);
+    w.pad_to(32);
+    w.write_to(path);
+}
+
 void test_detect_gguf() {
     test::TempDir tmp("seppia_test_registry_gguf");
 
@@ -100,10 +121,15 @@ void test_detect_gguf() {
     SEPPIA_TEST_EQ(q3.config.inter_size, 6144);
 
     const auto ink_path = tmp.child("inkling_test.gguf");
-    write_synthetic_gguf(ink_path, "inkling2_loop");
+    write_synthetic_inkling2_gguf(ink_path);
     const models::DetectedModel ink = models::detect_model(ink_path);
     SEPPIA_TEST_EQ(ink.family, models::ArchFamily::inkling2);
     SEPPIA_TEST_EQ(ink.config.num_visits, 48);
+    SEPPIA_TEST_EQ(ink.config.hidden, 2304);
+    SEPPIA_TEST_EQ(ink.config.loop_start, 6);
+    SEPPIA_TEST_EQ(ink.config.loop_end, 18);
+    SEPPIA_TEST_EQ(ink.config.loop_passes, 3);
+    SEPPIA_TEST_EQ(ink.config.gate_rank, 64);
 }
 
 void test_log_ring_buffer() {

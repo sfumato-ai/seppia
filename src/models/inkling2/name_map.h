@@ -61,6 +61,7 @@ enum class TensorRole : uint8_t {
     attn_res_query,
     mlp_res_query,
 
+    loop_msg_query,
     loop_attn_down,
     loop_attn_forget,
     loop_attn_gain,

@@ -229,6 +229,7 @@ target_link_libraries(seppia_lora_host PUBLIC seppia_core_host)
 target_link_libraries(seppia_lora_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_inkling2_host
+  src/models/inkling2/gguf_load.cpp
   src/models/inkling2/name_map.cpp
   src/models/inkling2/probe.cpp
   src/models/inkling2/prompt_format.cpp
@@ -622,6 +623,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu disk_tier tests/cpu/tier_disk.cpp seppia_tier_host)
   seppia_add_test(cpu edit_parser tests/cpu/edit_parser.cpp seppia_edit_host)
   seppia_add_test(cpu model_name_map tests/cpu/model_name_map.cpp seppia_model_inkling2_host)
+  seppia_add_test(cpu model_inkling2_gguf tests/cpu/model_inkling2_gguf.cpp seppia_model_inkling2_host seppia_models_common_host)
   seppia_add_test(cpu model_nvfp4_reorder tests/cpu/model_nvfp4_reorder.cpp seppia_models_common_host)
   seppia_add_test(cpu qcache tests/cpu/models_qcache.cpp seppia_model_inkling2_host seppia_models_common_host)
   seppia_add_test(cpu models_registry tests/cpu/models_registry.cpp seppia_models_common_host)
