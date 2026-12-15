@@ -12,18 +12,13 @@
 
 namespace seppia::checkpoint {
 
-bool is_gguf_file(const std::filesystem::path& path) {
-    namespace fs = std::filesystem;
-    if (!fs::is_regular_file(path)) return false;
-    if (parse::ascii_lower(os::path_utf8(path.extension())) == ".gguf") return true;
-    std::ifstream in(path, std::ios::binary);
-    char magic[4]{};
-    return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
-}
-
 namespace {
 
 constexpr std::size_t k_max_gguf_shards = 256;
+
+bool has_gguf_extension(const std::filesystem::path& path) {
+    return parse::ascii_lower(os::path_utf8(path.extension())) == ".gguf";
+}
 
 bool parse_decimal(std::string_view sv, std::size_t& out) noexcept {
     if (sv.empty() || sv.size() > 5) return false;
@@ -51,8 +46,8 @@ struct SplitShardInfo {
     std::size_t width = 0;
 };
 
-bool has_gguf_extension(const std::filesystem::path& path) {
-    return parse::ascii_lower(os::path_utf8(path.extension())) == ".gguf";
+std::string split_key(const SplitShardInfo& info) {
+    return parse::ascii_lower(info.prefix) + "|" + info.total_str;
 }
 
 bool is_sidecar_gguf(std::string_view lower_filename) noexcept {
@@ -100,9 +95,10 @@ std::vector<std::filesystem::path> discover_split_gguf_siblings(const std::files
     for (std::size_t shard = 2; shard <= shard_info->total; ++shard) {
         std::string num = std::to_string(shard);
         if (num.size() < shard_info->width) num.insert(0, shard_info->width - num.size(), '0');
-        fs::path cand =
-            parent / (shard_info->prefix + "-" + num + "-of-" + shard_info->total_str + ext);
-        if (fs::is_regular_file(cand)) siblings.push_back(std::move(cand));
+        fs::path cand = parent / os::path_from_utf8(shard_info->prefix + "-" + num + "-of-" +
+                                                    shard_info->total_str + ext);
+        std::error_code ec;
+        if (fs::is_regular_file(cand, ec)) siblings.push_back(std::move(cand));
     }
     return siblings;
 }
@@ -114,8 +110,7 @@ std::vector<std::filesystem::path> find_primary_ggufs_in_dir(const std::filesyst
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code f_ec;
         if (!it->is_regular_file(f_ec) || !has_gguf_extension(it->path())) continue;
-        const std::string lower = parse::ascii_lower(os::path_utf8(it->path().filename()));
-        if (is_sidecar_gguf(lower)) continue;
+        if (is_sidecar_gguf(parse::ascii_lower(os::path_utf8(it->path().filename())))) continue;
         ggufs.push_back(it->path());
     }
     if (ggufs.empty()) return {};
@@ -123,7 +118,7 @@ std::vector<std::filesystem::path> find_primary_ggufs_in_dir(const std::filesyst
     std::unordered_set<std::string> first_shard_keys;
     for (const fs::path& p : ggufs) {
         if (const auto info = parse_split_gguf_shard(p); info && info->idx == 1) {
-            first_shard_keys.insert(parse::ascii_lower(info->prefix) + "|" + info->total_str);
+            first_shard_keys.insert(split_key(*info));
         }
     }
 
@@ -131,8 +126,7 @@ std::vector<std::filesystem::path> find_primary_ggufs_in_dir(const std::filesyst
     primary.reserve(ggufs.size());
     for (const fs::path& p : ggufs) {
         if (const auto info = parse_split_gguf_shard(p); info && info->idx > 1) {
-            const std::string key = parse::ascii_lower(info->prefix) + "|" + info->total_str;
-            if (first_shard_keys.contains(key)) continue;
+            if (first_shard_keys.contains(split_key(*info))) continue;
         }
         primary.push_back(p);
     }
@@ -142,20 +136,35 @@ std::vector<std::filesystem::path> find_primary_ggufs_in_dir(const std::filesyst
     return primary;
 }
 
-std::string format_gguf_choices(const std::filesystem::path& root,
-                                const std::vector<std::filesystem::path>& choices) {
+[[noreturn]] void throw_ambiguous_gguf(const std::filesystem::path& root,
+                                       std::vector<std::filesystem::path>& choices,
+                                       std::string_view hint) {
     namespace fs = std::filesystem;
-    std::string out;
+    std::sort(choices.begin(), choices.end(), [](const fs::path& a, const fs::path& b) {
+        return os::path_utf8(a) < os::path_utf8(b);
+    });
+    std::string list;
     for (std::size_t i = 0; i < choices.size(); ++i) {
-        if (i > 0) out += ", ";
+        if (i > 0) list += ", ";
         std::error_code ec;
         const fs::path rel = fs::relative(choices[i], root, ec);
-        out += os::path_utf8(ec || rel.empty() ? choices[i].filename() : rel);
+        list += os::path_utf8(ec || rel.empty() ? choices[i].filename() : rel);
     }
-    return out;
+    throw std::runtime_error("ambiguous model directory " + os::path_utf8(root) +
+                             ": found multiple GGUF checkpoints (" + list + "); " +
+                             std::string(hint));
 }
 
 }  // namespace
+
+bool is_gguf_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return false;
+    if (has_gguf_extension(path)) return true;
+    std::ifstream in(path, std::ios::binary);
+    char magic[4]{};
+    return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
+}
 
 std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
@@ -174,10 +183,7 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
     std::vector<fs::path> direct = find_primary_ggufs_in_dir(path);
     if (direct.size() == 1) return direct.front();
     if (direct.size() > 1) {
-        throw std::runtime_error("ambiguous model directory " + os::path_utf8(path) +
-                                 ": found multiple GGUF checkpoints (" +
-                                 format_gguf_choices(path, direct) +
-                                 "); pass the desired .gguf file directly");
+        throw_ambiguous_gguf(path, direct, "pass the desired .gguf file directly");
     }
 
     std::vector<fs::path> nested;
@@ -192,13 +198,7 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
     }
     if (nested.size() == 1) return nested.front();
     if (nested.size() > 1) {
-        std::sort(nested.begin(), nested.end(), [](const fs::path& a, const fs::path& b) {
-            return os::path_utf8(a) < os::path_utf8(b);
-        });
-        throw std::runtime_error("ambiguous model directory " + os::path_utf8(path) +
-                                 ": found multiple GGUF checkpoints (" +
-                                 format_gguf_choices(path, nested) +
-                                 "); pass the desired .gguf file or subdirectory directly");
+        throw_ambiguous_gguf(path, nested, "pass the desired .gguf file or subdirectory directly");
     }
     return path;
 }

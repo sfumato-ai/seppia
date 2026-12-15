@@ -98,9 +98,10 @@ Defaults load(const std::filesystem::path& model_path) {
     } catch (...) {
         return d;
     }
+    std::error_code ec;
     if (checkpoint::is_gguf_file(resolved)) {
         if (read_gguf(resolved, d.values)) d.origin = Origin::gguf;
-    } else if (std::filesystem::is_directory(resolved)) {
+    } else if (std::filesystem::is_directory(resolved, ec)) {
         if (read_generation_config(resolved, d.values)) d.origin = Origin::generation_config;
     }
     return d;

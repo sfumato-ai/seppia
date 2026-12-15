@@ -1185,34 +1185,36 @@ void test_cached_tokens_usage() {
     SEPPIA_TEST_CHECK(sink.buf.find("\"prompt_tokens\":20") != std::string::npos);
     SEPPIA_TEST_CHECK(sink.buf.find("\"cached_tokens\":12") != std::string::npos);
 
+    const auto check_usage = [](const Json& u, int exp_in, int exp_rd, int exp_out = -1) {
+        SEPPIA_TEST_EQ(u.at("input_tokens").get<int>(), exp_in);
+        SEPPIA_TEST_EQ(u.at("cache_read_input_tokens").get<int>(), exp_rd);
+        if (exp_out >= 0) SEPPIA_TEST_EQ(u.at("output_tokens").get<int>(), exp_out);
+    };
+    const auto find_event = [](const std::vector<NamedSseEvent>& evs, std::string_view name) {
+        const auto it = std::find_if(evs.begin(), evs.end(),
+                                     [name](const NamedSseEvent& ev) { return ev.event == name; });
+        SEPPIA_TEST_CHECK(it != evs.end());
+        return it;
+    };
+
     struct AnthropicCase {
-        int prompt;
-        int cached;
-        int exp_input;
-        int exp_cache_read;
+        int prompt, cached, exp_input, exp_cache_read;
     };
-    const AnthropicCase cases[] = {
-        {2440, 0, 2440, 0},
-        {2440, 1000, 1440, 1000},
-        {2440, 2440, 0, 2440},
-        {2440, -5, 2440, 0},
-        {2440, 9999, 0, 2440},
-    };
-    for (const AnthropicCase& tc : cases) {
+    for (const AnthropicCase& tc : std::initializer_list<AnthropicCase>{
+             {2440, 0, 2440, 0},
+             {2440, 1000, 1440, 1000},
+             {2440, 2440, 0, 2440},
+             {2440, -5, 2440, 0},
+             {2440, 9999, 0, 2440},
+         }) {
         const Json msg = serve::anthropic_message_json("a-ns", "m", done, tc.prompt, 7, tc.cached);
-        SEPPIA_TEST_EQ(msg.at("usage").at("input_tokens").get<int>(), tc.exp_input);
-        SEPPIA_TEST_EQ(msg.at("usage").at("cache_read_input_tokens").get<int>(), tc.exp_cache_read);
-        SEPPIA_TEST_EQ(msg.at("usage").at("output_tokens").get<int>(), 7);
-        SEPPIA_TEST_EQ(msg.at("usage").at("input_tokens").get<int>() +
-                           msg.at("usage").at("cache_read_input_tokens").get<int>(),
-                       tc.prompt);
+        check_usage(msg.at("usage"), tc.exp_input, tc.exp_cache_read, 7);
+        SEPPIA_TEST_EQ(tc.exp_input + tc.exp_cache_read, tc.prompt);
 
         const Json pmsg = serve::protocol_completion_json(
             serve::ApiProtocol::anthropic_messages, "a-proto", 1, "m", done, tc.prompt, 7,
             tc.cached);
-        SEPPIA_TEST_EQ(pmsg.at("usage").at("input_tokens").get<int>(), tc.exp_input);
-        SEPPIA_TEST_EQ(pmsg.at("usage").at("cache_read_input_tokens").get<int>(),
-                       tc.exp_cache_read);
+        check_usage(pmsg.at("usage"), tc.exp_input, tc.exp_cache_read, 7);
 
         for (const bool with_delta : {true, false}) {
             Sink asink;
@@ -1223,21 +1225,9 @@ void test_cached_tokens_usage() {
             const std::vector<NamedSseEvent> evs = parse_named_sse(asink.buf);
             SEPPIA_TEST_CHECK(evs.size() >= std::size_t{4});
             SEPPIA_TEST_EQ(evs.front().event, "message_start");
-            const Json& start_usage = evs.front().data.at("message").at("usage");
-            SEPPIA_TEST_EQ(start_usage.at("input_tokens").get<int>(), tc.exp_input);
-            SEPPIA_TEST_EQ(start_usage.at("cache_read_input_tokens").get<int>(), tc.exp_cache_read);
-
-            bool saw_delta = false;
-            for (const NamedSseEvent& ev : evs) {
-                if (ev.event == "message_delta") {
-                    saw_delta = true;
-                    const Json& du = ev.data.at("usage");
-                    SEPPIA_TEST_EQ(du.at("input_tokens").get<int>(), tc.exp_input);
-                    SEPPIA_TEST_EQ(du.at("cache_read_input_tokens").get<int>(), tc.exp_cache_read);
-                    SEPPIA_TEST_EQ(du.at("output_tokens").get<int>(), 7);
-                }
-            }
-            SEPPIA_TEST_CHECK(saw_delta);
+            check_usage(evs.front().data.at("message").at("usage"), tc.exp_input, tc.exp_cache_read);
+            check_usage(find_event(evs, "message_delta")->data.at("usage"), tc.exp_input,
+                        tc.exp_cache_read, 7);
         }
     }
 
@@ -1260,56 +1250,32 @@ void test_cached_tokens_usage() {
                  {"thinking", {{"type", "disabled"}}},
                  {"messages", msgs}};
         if (stream) req["stream"] = true;
-        return cli.Post("/v1/messages", req.dump(), "application/json");
+        auto res = cli.Post("/v1/messages", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        return res->body;
     };
-    const auto r1 = post_msg(Json::array({{{"role", "user"}, {"content", "turn one"}}}), false);
-    SEPPIA_TEST_CHECK(r1 != nullptr && r1->status == 200);
-    const Json b1 = Json::parse(r1->body);
-    const int p1 = static_cast<int>(engine.calls().back().prompt_ids.size());
-    SEPPIA_TEST_EQ(b1.at("usage").at("input_tokens").get<int>(), p1);
-    SEPPIA_TEST_EQ(b1.at("usage").at("cache_read_input_tokens").get<int>(), 0);
+    Json convo = Json::array({{{"role", "user"}, {"content", "turn one"}}});
+    const Json b1 = Json::parse(post_msg(convo, false));
+    check_usage(b1.at("usage"), static_cast<int>(engine.calls().back().prompt_ids.size()), 0);
 
-    const Json turn2 = Json::array({
-        {{"role", "user"}, {"content", "turn one"}},
-        {{"role", "assistant"}, {"content", "ack"}},
-        {{"role", "user"}, {"content", "turn two"}},
-    });
-    const auto r2 = post_msg(turn2, false);
-    SEPPIA_TEST_CHECK(r2 != nullptr && r2->status == 200);
-    const Json b2 = Json::parse(r2->body);
-    const int p2 = static_cast<int>(engine.calls().back().prompt_ids.size());
+    convo.push_back({{"role", "assistant"}, {"content", "ack"}});
+    convo.push_back({{"role", "user"}, {"content", "turn two"}});
+    const Json b2 = Json::parse(post_msg(convo, false));
     const int in2 = b2.at("usage").at("input_tokens").get<int>();
     const int rd2 = b2.at("usage").at("cache_read_input_tokens").get<int>();
     SEPPIA_TEST_CHECK(rd2 > 0 && in2 > 0);
-    SEPPIA_TEST_EQ(in2 + rd2, p2);
+    SEPPIA_TEST_EQ(in2 + rd2, static_cast<int>(engine.calls().back().prompt_ids.size()));
 
-    const Json turn3 = Json::array({
-        {{"role", "user"}, {"content", "turn one"}},
-        {{"role", "assistant"}, {"content", "ack"}},
-        {{"role", "user"}, {"content", "turn two"}},
-        {{"role", "assistant"}, {"content", "ack"}},
-        {{"role", "user"}, {"content", "turn three"}},
-    });
-    const auto r3 = post_msg(turn3, true);
-    SEPPIA_TEST_CHECK(r3 != nullptr && r3->status == 200);
-    const int p3 = static_cast<int>(engine.calls().back().prompt_ids.size());
-    const std::vector<NamedSseEvent> ev3 = parse_named_sse(r3->body);
-    SEPPIA_TEST_CHECK(!ev3.empty());
-    SEPPIA_TEST_EQ(ev3.front().event, "message_start");
+    convo.push_back({{"role", "assistant"}, {"content", "ack"}});
+    convo.push_back({{"role", "user"}, {"content", "turn three"}});
+    const std::vector<NamedSseEvent> ev3 = parse_named_sse(post_msg(convo, true));
+    SEPPIA_TEST_CHECK(!ev3.empty() && ev3.front().event == "message_start");
     const Json& s3u = ev3.front().data.at("message").at("usage");
     const int s3_in = s3u.at("input_tokens").get<int>();
     const int s3_rd = s3u.at("cache_read_input_tokens").get<int>();
     SEPPIA_TEST_CHECK(s3_rd > 0 && s3_in > 0);
-    SEPPIA_TEST_EQ(s3_in + s3_rd, p3);
-    bool saw_d3 = false;
-    for (const NamedSseEvent& ev : ev3) {
-        if (ev.event == "message_delta") {
-            saw_d3 = true;
-            SEPPIA_TEST_EQ(ev.data.at("usage").at("input_tokens").get<int>(), s3_in);
-            SEPPIA_TEST_EQ(ev.data.at("usage").at("cache_read_input_tokens").get<int>(), s3_rd);
-        }
-    }
-    SEPPIA_TEST_CHECK(saw_d3);
+    SEPPIA_TEST_EQ(s3_in + s3_rd, static_cast<int>(engine.calls().back().prompt_ids.size()));
+    check_usage(find_event(ev3, "message_delta")->data.at("usage"), s3_in, s3_rd);
     server.stop();
 }
 

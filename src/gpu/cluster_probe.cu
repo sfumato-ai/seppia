@@ -8,12 +8,11 @@ __global__ void cluster_probe_kernel() {}
 
 }  // namespace
 
-const char* probe_kernel_image_error() noexcept {
+cudaError_t probe_kernel_image() noexcept {
     cudaFuncAttributes attr{};
     const cudaError_t err = cudaFuncGetAttributes(&attr, cluster_probe_kernel);
-    if (err == cudaSuccess) return nullptr;
-    (void)cudaGetLastError();
-    return cudaGetErrorName(err);
+    if (err != cudaSuccess) (void)cudaGetLastError();
+    return err;
 }
 
 int max_potential_cluster_size() noexcept {

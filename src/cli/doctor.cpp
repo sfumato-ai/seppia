@@ -226,16 +226,15 @@ DoctorModelReport probe_model_path(const fs::path& path) {
             m.error = e.what();
         }
     }
-    if (const auto dflash2 = find_dflash2(resolved)) {
-        m.dflash2_path = *dflash2;
-    } else if (resolved != path) {
-        if (const auto dflash2_orig = find_dflash2(path)) m.dflash2_path = *dflash2_orig;
-    }
-    if (const auto mmproj = find_mmproj(resolved)) {
-        m.mmproj_path = *mmproj;
-    } else if (resolved != path) {
-        if (const auto mmproj_orig = find_mmproj(path)) m.mmproj_path = *mmproj_orig;
-    }
+    const auto find_sidecar = [&](auto fn) -> fs::path {
+        if (auto p = fn(resolved)) return *p;
+        if (resolved != path) {
+            if (auto p = fn(path)) return *p;
+        }
+        return {};
+    };
+    m.dflash2_path = find_sidecar(find_dflash2);
+    m.mmproj_path = find_sidecar(find_mmproj);
     m.ple_env = os::env_var("SEPPIA_PLE_PATH");
     return m;
 }
