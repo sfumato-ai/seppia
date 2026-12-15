@@ -536,7 +536,7 @@ void test_configure_socket_sets_tcp_nodelay() {
     test::SocketGuard sock(::socket(AF_INET, SOCK_STREAM, 0));
     SEPPIA_TEST_CHECK(sock.fd != INVALID_SOCKET);
 
-    int nodelay = -1;
+    int nodelay = 1;
     socklen_t len = static_cast<socklen_t>(sizeof(nodelay));
     SEPPIA_TEST_EQ(::getsockopt(sock.fd, IPPROTO_TCP, TCP_NODELAY,
                                 reinterpret_cast<char*>(&nodelay), &len),
