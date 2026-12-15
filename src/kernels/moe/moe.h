@@ -171,11 +171,13 @@ constexpr std::size_t decode_split_u_bytes(int hidden) noexcept {
                           k_workspace_align_bytes);
 }
 
+inline constexpr std::size_t k_s8tc_wl_bytes = 1536u;
+
 constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = {}) noexcept {
     if (max_m <= 0 || shape.hidden <= 0 || shape.inter <= 0 || shape.top_k <= 0) return 0;
     const int m = max_m > k_max_decode_m ? k_max_decode_m : max_m;
     const std::size_t nslots = static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k);
-    const std::size_t wl_bytes = math::align_up(std::size_t{1536}, k_workspace_align_bytes);
+    const std::size_t wl_bytes = math::align_up(k_s8tc_wl_bytes, k_workspace_align_bytes);
     const std::size_t x_blks =
         static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.hidden / 32);
     const std::size_t x_q8_bytes =
@@ -226,7 +228,8 @@ constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
                     : 0;
     const std::size_t split_u_dec = has_split_u ? decode_split_u_bytes(shape.hidden) : 0;
     const std::size_t split_dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
-    const std::size_t s8tc_dec = s8tc_decode_scratch_bytes(m_clamped, shape);
+    const std::size_t s8tc_dec =
+        m_clamped > 1 ? s8tc_decode_scratch_bytes(m_clamped, shape) : 0;
     const std::size_t dec_base =
         split_dec > (q8_dec + split_u_dec) ? split_dec : (q8_dec + split_u_dec);
     const std::size_t dec = dec_base > s8tc_dec ? dec_base : s8tc_dec;

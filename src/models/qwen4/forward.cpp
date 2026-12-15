@@ -1551,12 +1551,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     nn::Tensor<__nv_bfloat16> up_act{};
     nn::Tensor<float> moe_acc{};
     const kernels::moe::cache::Table& cache = lw.moe.cache;
+    const bool fused_s8tc =
+        !is_prefill && kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
     if (!is_prefill) {
         top_idx = c.alloc<int32_t>(tokens, shape.top_k);
         slot_idx = cache.is_backed() ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
-        up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
-        moe_acc = c.alloc<float>(tokens, hidden);
+        if (!fused_s8tc) {
+            up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
+            moe_acc = c.alloc<float>(tokens, hidden);
+        }
     }
     auto run_shared = [&]() {
         auto sh_sc = c.scope();
@@ -1650,15 +1654,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 moe_slots_f32 = kernels::moe::exl3_up_down_slots(
                     x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
                     exl3_ws.bytes, mpol, c.stream, shape);
-            } else if (kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape)) {
+            } else if (fused_s8tc) {
                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                             state_->moe_counters, state_->moe_counter_bytes};
                 const bool aux_writes_q8_slot0 =
                     fork_shared && kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens) &&
-                    !(kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up,
-                                                           tokens) &&
-                      kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up,
-                                                         tokens));
+                    !kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up,
+                                                        tokens);
                 const kernels::dense::Q8Scratch q8_in =
                     (x_q8_ready && !aux_writes_q8_slot0) ? kernels::dense::q8_1_scratch(0)
                                                          : kernels::dense::Q8Scratch{};
