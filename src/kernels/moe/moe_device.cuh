@@ -2260,6 +2260,161 @@ moe_down_m1_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t* __
     finish_down_m1_ybuf<kRows, kRows + 1, kH>(tile, ybuf, wts, conv_w, conv_state, out, conv_hist);
 }
 
+template <int kH, int kI, int kExperts, int kRows, int kWarps, l2::Evict E, bool Tree = false>
+__global__ void __launch_bounds__(kWarps * 32, (kWarps <= 4) ? 8 : 4)
+moe_down_multi_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
+                                const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                                const uint8_t* __restrict__ ws, int m,
+                                const float* __restrict__ conv_w, float* __restrict__ conv_state,
+                                float* __restrict__ out, float* __restrict__ conv_hist,
+                                const uint8_t* __restrict__ tree_mask = nullptr) {
+    static_assert((kI % 512) == 0 && (kH % 128) == 0 && (128 % kRows) == 0);
+    static_assert(kRows == 2 || kRows == 4);
+    constexpr int k_steps = kI / 512;
+    constexpr int k_cb = FastLayout<2>::code_bytes(kI);
+    constexpr int k_row_shift = (kRows == 4) ? 2 : 1;
+
+    __shared__ int uexp[k_topk * k_max_m];
+    __shared__ uint64_t umask[k_topk * k_max_m];
+    __shared__ float swts[k_topk * k_max_m];
+    __shared__ uint8_t first_lo_slot[kExperts];
+    __shared__ uint32_t hi_for_lo[32];
+    __shared__ int nuniq;
+    __shared__ float wacc[kWarps][k_max_m][kRows];
+    __shared__ float sbuf[k_max_m][kRows];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tile = static_cast<int>(blockIdx.x);
+    const uint64_t wpol = l2::policy<E>();
+
+    if (warp == 0) {
+        load_wts_and_compact_warp0<kExperts>(idx, wts, m * k_topk, uexp, umask, swts, &nuniq,
+                                             first_lo_slot, hi_for_lo);
+    }
+    if (lane < m * kRows) {
+        wacc[warp][lane >> k_row_shift][lane & (kRows - 1)] = 0.0f;
+    }
+    __syncthreads();
+
+    const int u_count = nuniq;
+    const std::size_t row_off = static_cast<std::size_t>(tile) * kRows;
+
+    if constexpr (k_steps == 1) {
+        uint4 nxt[kRows];
+        if (warp < u_count) {
+            const std::size_t row0 = static_cast<std::size_t>(uexp[warp]) * kH + row_off;
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                nxt[r] = l2::ld_stream_256b<E>(
+                    w + (row0 + r) * k_cb + static_cast<std::size_t>(lane) * 16, wpol);
+            }
+        }
+        pdl_wait();
+
+#pragma unroll 1
+        for (int u = warp; u < u_count; u += kWarps) {
+            uint4 cur[kRows];
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) cur[r] = nxt[r];
+            const std::size_t row0 = static_cast<std::size_t>(uexp[u]) * kH + row_off;
+            const float sc = load_ro_f32(
+                reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0, kI)) +
+                (lane >> 3));
+            if (u + kWarps < u_count) {
+                const std::size_t nrow0 =
+                    static_cast<std::size_t>(uexp[u + kWarps]) * kH + row_off;
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    nxt[r] = l2::ld_stream_256b<E>(
+                        w + (nrow0 + r) * k_cb + static_cast<std::size_t>(lane) * 16, wpol);
+                }
+            }
+            uint64_t mask = umask[u];
+#pragma unroll 1
+            while (mask != 0ULL) {
+                const int sl = __ffsll(static_cast<long long>(mask)) - 1;
+                mask &= mask - 1ULL;
+                const uint16_t* xrow = act + static_cast<std::size_t>(sl) * kI + lane * 16;
+                const uint4 x0 = pdl_ldg_dep_u4(xrow);
+                const uint4 x1 = pdl_ldg_dep_u4(xrow + 8);
+                const int mi = sl >> 3;
+                const float wt = swts[sl];
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    const float v = warp_reduce_sum(dot_fp8_u4_bf16(cur[r], x0, x1) * sc);
+                    if (lane == 0) {
+                        wacc[warp][mi][r] =
+                            __fadd_rn(wacc[warp][mi][r], __fmul_rn(wt, round_bf16(v)));
+                    }
+                }
+            }
+        }
+    } else {
+        pdl_wait();
+#pragma unroll 1
+        for (int u = warp; u < u_count; u += kWarps) {
+            const std::size_t row0 = static_cast<std::size_t>(uexp[u]) * kH + row_off;
+            const auto* sr =
+                reinterpret_cast<const float*>(FastLayout<2>::scale_row_ptr(ws, row0, kI));
+            uint64_t mask = umask[u];
+#pragma unroll 1
+            while (mask != 0ULL) {
+                const int sl = __ffsll(static_cast<long long>(mask)) - 1;
+                mask &= mask - 1ULL;
+                float acc[kRows];
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) acc[r] = 0.0f;
+#pragma unroll 1
+                for (int s = 0; s < k_steps; ++s) {
+                    const int xoff = s * 512 + lane * 16;
+                    const uint4 x0 = pdl_ldg_dep_u4(act + static_cast<std::size_t>(sl) * kI + xoff);
+                    const uint4 x1 =
+                        pdl_ldg_dep_u4(act + static_cast<std::size_t>(sl) * kI + xoff + 8);
+                    const float sc = load_ro_f32(sr + s * 4 + (lane >> 3));
+#pragma unroll
+                    for (int r = 0; r < kRows; ++r) {
+                        const uint4 cw =
+                            l2::ld_stream_256b<E>(w + (row0 + r) * k_cb + xoff, wpol);
+                        acc[r] = fmaf(dot_fp8_u4_bf16(cw, x0, x1), sc, acc[r]);
+                    }
+                }
+                const int mi = sl >> 3;
+                const float wt = swts[sl];
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    const float v = warp_reduce_sum(acc[r]);
+                    if (lane == 0) {
+                        wacc[warp][mi][r] = __fadd_rn(wacc[warp][mi][r], __fmul_rn(wt, round_bf16(v)));
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    pdl_trigger();
+    if (tid < m * kRows) {
+        const int r = tid & (kRows - 1);
+        const int mi = tid >> k_row_shift;
+        float s = 0.0f;
+#pragma unroll
+        for (int wp = 0; wp < kWarps; ++wp) s = __fadd_rn(s, wacc[wp][mi][r]);
+        const float rounded = round_bf16(s);
+        if (!Tree && conv_w == nullptr) {
+            out[static_cast<std::size_t>(mi) * kH + row_off + r] = rounded;
+        } else {
+            sbuf[mi][r] = rounded;
+        }
+    }
+    if (Tree || conv_w != nullptr) {
+        __syncthreads();
+        apply_down_epilogue<kRows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
+                                             tree_mask);
+    }
+}
+
 template <int kH, int kI, int k_fmt, l2::Evict E, int kRows = 8>
 __global__ void __launch_bounds__(k_topk * 32, (kRows <= 2) ? 6 : 4)
 moe_down_m1_warp_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
@@ -4693,6 +4848,19 @@ inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx
                     conv_w, conv_state, out, conv_hist));
             }
             return;
+        }
+
+        if constexpr (k_fmt == 2 && (kI % 512) == 0 && (kH % 128) == 0) {
+            if (policy.has_fp8 || m <= 4) {
+                constexpr int k_rows = 2;
+                constexpr int k_warps = 4;
+                CUDA_CHECK(pdl_launch(
+                    moe_down_multi_fp8_block_kernel<kH, kI, kExperts, k_rows, k_warps,
+                                                    std::decay_t<decltype(evict_c)>::value, Tree>,
+                    dim3(kH / k_rows), dim3(k_warps * 32), 0, stream, enable_pdl, act, idx, wts, w,
+                    sc, m, conv_w, conv_state, out, conv_hist, tree_mask));
+                return;
+            }
         }
 
         if constexpr (kH == 2304 && kI == 1152 && kExperts == 128 && k_fmt == 1) {

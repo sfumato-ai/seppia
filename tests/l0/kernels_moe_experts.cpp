@@ -1750,20 +1750,32 @@ void run_moe_bench(const GpuContext& ctx) {
                           weights::ExpertFormat f_dn, weights::GateUpLayout layout, int u8) {
         auto row_bytes = [](weights::ExpertFormat fmt, int cols) -> std::size_t {
             if (fmt == weights::ExpertFormat::nvfp4) return static_cast<std::size_t>(cols) / 2;
-            if (fmt == weights::ExpertFormat::mxfp8) return static_cast<std::size_t>(cols);
+            if (fmt == weights::ExpertFormat::mxfp8 || fmt == weights::ExpertFormat::fp8_block) {
+                return static_cast<std::size_t>(cols);
+            }
             if (fmt == weights::ExpertFormat::iq4_xs) return static_cast<std::size_t>(cols / 256) * 136;
             if (fmt == weights::ExpertFormat::q4_k) return static_cast<std::size_t>(cols / 256) * 144;
+            if (fmt == weights::ExpertFormat::q5_k) return static_cast<std::size_t>(cols / 256) * 176;
+            if (fmt == weights::ExpertFormat::q6_k) return static_cast<std::size_t>(cols / 256) * 210;
             return static_cast<std::size_t>(cols) * 2;
         };
-        auto scale_row_bytes = [](weights::ExpertFormat fmt, int cols) -> std::size_t {
-            if (fmt == weights::ExpertFormat::nvfp4) return static_cast<std::size_t>(cols) / 16;
-            if (fmt == weights::ExpertFormat::mxfp8) return static_cast<std::size_t>(cols) / 32;
+        auto scale_expert_bytes = [](weights::ExpertFormat fmt, int rows, int cols) -> std::size_t {
+            if (fmt == weights::ExpertFormat::nvfp4) {
+                return static_cast<std::size_t>(rows) * (static_cast<std::size_t>(cols) / 16);
+            }
+            if (fmt == weights::ExpertFormat::mxfp8) {
+                return static_cast<std::size_t>(rows) * (static_cast<std::size_t>(cols) / 32);
+            }
+            if (fmt == weights::ExpertFormat::fp8_block) {
+                return static_cast<std::size_t>(rows / 128) * static_cast<std::size_t>(cols / 128) *
+                       sizeof(float);
+            }
             return 0;
         };
         const std::size_t e_up_code = static_cast<std::size_t>(2 * sh.inter) * row_bytes(f_up, sh.hidden);
-        const std::size_t e_up_sc = static_cast<std::size_t>(2 * sh.inter) * scale_row_bytes(f_up, sh.hidden);
+        const std::size_t e_up_sc = scale_expert_bytes(f_up, 2 * sh.inter, sh.hidden);
         const std::size_t e_dn_code = static_cast<std::size_t>(sh.hidden) * row_bytes(f_dn, sh.inter);
-        const std::size_t e_dn_sc = static_cast<std::size_t>(sh.hidden) * scale_row_bytes(f_dn, sh.inter);
+        const std::size_t e_dn_sc = scale_expert_bytes(f_dn, sh.hidden, sh.inter);
 
         const std::size_t cold_pool_bytes =
             std::max<std::size_t>(64ull << 20, 2 * static_cast<std::size_t>(ctx.facts.l2_bytes));
@@ -1818,7 +1830,7 @@ void run_moe_bench(const GpuContext& ctx) {
         const bool is_inkling = (sh.hidden == 2304 && sh.inter == 1152 && sh.experts == 128);
         const std::vector<std::pair<int, int>> cases =
             is_inkling ? std::vector<std::pair<int, int>>{{1, sh.top_k}, {2, 14}, {4, 24}, {6, 31}, {8, u8}}
-                       : std::vector<std::pair<int, int>>{{1, sh.top_k}, {8, u8}};
+                       : std::vector<std::pair<int, int>>{{1, sh.top_k}, {2, 14}, {4, 24}, {8, u8}};
         for (const auto& [m, u] : cases) {
             const int sets_per_copy = std::max(1, sh.experts / u);
             const int total_slots = sets_per_copy * copies;
@@ -1863,6 +1875,8 @@ void run_moe_bench(const GpuContext& ctx) {
         }
     };
 
+    bench_pair("Qwen4 FP8_BLK u38", nn::moe_shape(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::fp8_block,
+               weights::ExpertFormat::fp8_block, weights::GateUpLayout::split, 38);
     bench_pair("Qwen4 IQ4_XS/Q4_K u38", nn::moe_shape(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::iq4_xs,
                weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 38);
     bench_pair("Qwen4 IQ4_XS/Q4_K", nn::moe_shape(ModelConfig::qwen4_35b_a3b()), weights::ExpertFormat::iq4_xs,
