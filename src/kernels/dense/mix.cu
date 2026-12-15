@@ -651,10 +651,8 @@ __host__ __device__ constexpr int gate_counter_base() noexcept {
 
 template <int Cl>
 __host__ __device__ constexpr int router_counter_slot() noexcept {
-    if constexpr (Cl == 128) return 1;
-    if constexpr (Cl == 64) return 2;
-    if constexpr (Cl == 32) return 3;
-    return 4;
+    static_assert(Cl == 64 || Cl == 128);
+    return (Cl == 128) ? 1 : 2;
 }
 
 template <int Cl>
@@ -1195,8 +1193,8 @@ __global__ void __launch_bounds__(k_mix_t_dec) mix_pair_kernel(MixKernelArgs a, 
 template <int Cl, int M, l2::Evict Evict>
 __global__ void __launch_bounds__(k_l2_nt, 2)
 router_fast_kernel(RouterL2Args rt, uint32_t* __restrict__ cnt_rt) {
+    static_assert(Cl == 64 || Cl == 128);
     constexpr int k_rpc = k_experts / Cl;
-    static_assert(k_rpc * Cl == k_experts && (k_rpc == 1 || k_rpc == 2 || k_rpc == 4));
 
     __shared__ float red[k_l2_nw * 32];
     __shared__ uint32_t s_last;
@@ -1287,7 +1285,7 @@ mix_router_local_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict_
 }
 
 template <int Ns, int Cl, int M, bool HasCopies, l2::Evict Evict>
-__global__ void __launch_bounds__(k_l2_nt, 2)
+__global__ void __launch_bounds__(k_l2_nt, (Cl == 32 && M == 8) ? 1 : 2)
 mix_router_kernel(MixKernelArgs ma, RouterL2Args rt, uint32_t* __restrict__ counters) {
     constexpr int k_rpc = k_experts / Cl;
     __shared__ union {
@@ -1370,7 +1368,7 @@ mix_pair_gates_kernel(MixKernelArgs ma, MixKernelArgs mb, gate::Args ga,
 }
 
 template <int Ns, int M, bool HasCopies, l2::Evict Evict, weights::DenseFormat Fmt>
-__global__ void __launch_bounds__(k_l2_nt, (M <= 2) ? 2 : 1)
+__global__ void __launch_bounds__(k_l2_nt, (M <= 2 && !HasCopies) ? 2 : 1)
 mix_gate_router_kernel(MixKernelArgs ma, gate::Args ga, RouterL2Args rt,
                        __nv_bfloat16* __restrict__ ws_norm, uint32_t* __restrict__ counters) {
     __shared__ union {
@@ -1804,9 +1802,8 @@ void launch_router_fast_l2_impl(const RouterL2Args& rt, uint32_t* counters, int 
         launch_dense(router_fast_kernel<k_cl, M, Evict>, dim3(static_cast<unsigned>(k_cl)), k_l2_nt,
                      0, 1, false, use_pdl, stream, rt, counters + router_counter_slot<k_cl>());
     };
-    if (sms >= 160) go(std::integral_constant<int, 128>{});
-    else if (sms >= 112) go(std::integral_constant<int, 64>{});
-    else go(std::integral_constant<int, 32>{});
+    if (sms > k_experts) go(std::integral_constant<int, 128>{});
+    else go(std::integral_constant<int, 64>{});
 }
 
 void launch_router_fast_l2(const Router& args, int sms, bool use_pdl, bool use_l2, Stream stream) {

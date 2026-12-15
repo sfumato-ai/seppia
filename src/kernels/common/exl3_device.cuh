@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/common/convert.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 
 #include <cuda_bf16.h>
@@ -18,20 +19,6 @@ template <int K>
 __host__ __device__ constexpr int tile_words() noexcept {
     static_assert(K == 4 || K == 8, "exl3: only K=4 and K=8 bitrates are supported");
     return 8 * K;
-}
-
-__device__ __forceinline__ uint32_t ld_stream_u32(const uint32_t* p) {
-    uint32_t r;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p));
-    return r;
-}
-
-__device__ __forceinline__ uint2 ld_stream_u32x2(const uint32_t* p) {
-    uint2 r;
-    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
-                 : "=r"(r.x), "=r"(r.y)
-                 : "l"(p));
-    return r;
 }
 
 __device__ __forceinline__ uint32_t lop3_mcg(uint32_t x) {
@@ -89,11 +76,11 @@ template <int K>
 __device__ __forceinline__ void ldg_decode_mcg(const uint32_t* tile, int lane, uint32_t (&b0)[2],
                                                uint32_t (&b1)[2]) {
     if constexpr (K == 4) {
-        const uint32_t b = ld_stream_u32(tile + lane);
+        const uint32_t b = l2::ld_stream_u32<l2::Evict::normal>(tile + lane, 0);
         const uint32_t a = __shfl_sync(0xFFFFFFFFu, b, (lane + 31) & 31);
         decode_k4_mcg_words(a, b, b0, b1);
     } else {
-        const uint2 v = ld_stream_u32x2(tile + (2 * lane));
+        const uint2 v = l2::ld_stream_u2<l2::Evict::normal>(tile + (2 * lane), 0);
         const uint32_t u0 = __shfl_sync(0xFFFFFFFFu, v.y, (lane + 31) & 31);
         decode_k8_mcg_words(u0, v.x, v.y, b0, b1);
     }
@@ -112,44 +99,6 @@ __device__ __forceinline__ void smem_decode_mcg(const uint32_t* tile, int lane, 
         const uint32_t u2 = tile[2 * lane + 1];
         decode_k8_mcg_words(u0, u1, u2, b0, b1);
     }
-}
-
-__device__ __forceinline__ void load_bf16x4(const __nv_bfloat16* p, float (&v)[4]) {
-    const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
-    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-    v[0] = a.x;
-    v[1] = a.y;
-    v[2] = b.x;
-    v[3] = b.y;
-}
-
-__device__ __forceinline__ void load_f16x4(const __half* p, float (&v)[4]) {
-    const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
-    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-    v[0] = a.x;
-    v[1] = a.y;
-    v[2] = b.x;
-    v[3] = b.y;
-}
-
-__device__ __forceinline__ void store_f16x4(__half* p, const float (&v)[4]) {
-    const __half2 a = __floats2half2_rn(v[0], v[1]);
-    const __half2 b = __floats2half2_rn(v[2], v[3]);
-    uint2 u;
-    u.x = *reinterpret_cast<const uint32_t*>(&a);
-    u.y = *reinterpret_cast<const uint32_t*>(&b);
-    *reinterpret_cast<uint2*>(p) = u;
-}
-
-__device__ __forceinline__ void store_bf16x4(__nv_bfloat16* p, const float (&v)[4]) {
-    const __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]);
-    const __nv_bfloat162 b = __floats2bfloat162_rn(v[2], v[3]);
-    uint2 u;
-    u.x = *reinterpret_cast<const uint32_t*>(&a);
-    u.y = *reinterpret_cast<const uint32_t*>(&b);
-    *reinterpret_cast<uint2*>(p) = u;
 }
 
 __device__ __forceinline__ void store_f32x4(float* p, const float (&v)[4]) {

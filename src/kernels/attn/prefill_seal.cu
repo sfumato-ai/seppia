@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(k_pf_nt, 1) seal_prefill_kernel(const Prefill 
     const int cta_qmax = p.pos0 + max(0, r0 + cta_active - 1) / k_gqa;
     const int cta_kv_lim = min(p.kv_len, cta_qmax + 1);
     const int cta_nb_lim = (cta_kv_lim + k_seal_blk - 1) / k_seal_blk;
-    const int m_cut = seal_boundary_dev(p.kv_len);
+    const int m_cut = kv::seal_boundary(p.kv_len);
     const int cta_nb_sink = min(8, cta_nb_lim);
     const int cta_nb_seal_end = min(cta_nb_lim, max(cta_nb_sink, m_cut / k_seal_blk));
 

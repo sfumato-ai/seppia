@@ -377,7 +377,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
     const int row_hi = r0 + k_pf_br - 1 < rows ? (r0 + k_pf_br - 1) : (rows - 1);
     const int kv_cta_end = min(p0 + row_hi / gqa + 1, kvl);
     const int qpos_cta_min = p0 + r0 / gqa;
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(kvl) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(kvl) : 0;
 
     int qpos[2];
 #pragma unroll
@@ -822,7 +822,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
     const int p0 = (pos_dev != nullptr) ? static_cast<int>(*pos_dev) : pos0;
     const int kvl = (pos_dev != nullptr) ? (p0 + total_tokens) : kv_len;
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(kvl) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(kvl) : 0;
 
     float o[k_gqa_d / 16][4];
 #pragma unroll
@@ -1168,7 +1168,7 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     const int kvl = (pos_dev != nullptr) ? (p0 + total_tokens) : kv_len;
     const int ctx_len = p0 + qi + 1;
     const int kv_end = ctx_len < kvl ? ctx_len : kvl;
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(kvl) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(kvl) : 0;
     const int n_pool_blocks = kv_end / compress_ratio;
     const int tail_start = n_pool_blocks * compress_ratio;
     const int tail_len = kv_end - tail_start;

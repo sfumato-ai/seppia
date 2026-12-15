@@ -72,7 +72,7 @@ conv1d_decode_m1_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __re
 }
 
 template <class WeightT, int k_conv>
-__global__ void __launch_bounds__(k_decode_threads)
+__global__ void __launch_bounds__(k_decode_threads, 16)
 conv1d_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
                      const WeightT* __restrict__ weight, const float* state_in, float* state_out,
                      __nv_bfloat16* __restrict__ out, float* __restrict__ state_snapshots,

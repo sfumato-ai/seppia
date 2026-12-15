@@ -919,6 +919,14 @@ void test_thinking_guard_concurrent_stress() {
     };
     const std::vector<int32_t> q_pool = collect_plain(qfmt);
     const std::vector<int32_t> i_pool = collect_plain(ifmt);
+    auto build_close_seq = [](const text::ChatFormat& fmt, int32_t close_id) {
+        std::vector<int32_t> seq =
+            fmt.tokenizer().encode("\n\n" + std::string(text::k_default_thinking_loop_note), false);
+        seq.push_back(close_id);
+        return seq;
+    };
+    const std::vector<int32_t> q_close_seq = build_close_seq(qfmt, q_close);
+    const std::vector<int32_t> i_close_seq = build_close_seq(ifmt, i_close);
 
     perf::state().reset();
     constexpr int k_threads = 16;
@@ -934,6 +942,7 @@ void test_thinking_guard_concurrent_stress() {
                 const bool use_qwen = (t & 1) == 0;
                 text::GrammarEngine& eng = use_qwen ? qengine : iengine;
                 const std::vector<int32_t>& pool = use_qwen ? q_pool : i_pool;
+                const std::vector<int32_t>& close_seq = use_qwen ? q_close_seq : i_close_seq;
                 const int32_t open_tok = use_qwen ? q_open : i_open;
                 const int32_t close_tok = use_qwen ? q_close : i_close;
                 const int ngram = 8 + (t % 5);
@@ -979,7 +988,33 @@ void test_thinking_guard_concurrent_stress() {
                     }
                     if ((iter & 3) == 0) {
                         if (!c->try_accept(pool[static_cast<std::size_t>(ngram - 1)]) ||
-                            !c->is_active() || !c->try_accept(close_tok) || c->is_active()) {
+                            !c->is_active() || !c->try_accept(close_seq[0])) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        const int mid_note = c->checkpoint();
+                        for (std::size_t k = 1; k < close_seq.size(); ++k) {
+                            if (!c->try_accept(close_seq[k])) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                        if (c->is_active()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        c->rollback_to(mid_note);
+                        if (!c->is_active()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        for (std::size_t k = 1; k < close_seq.size(); ++k) {
+                            if (!c->try_accept(close_seq[k])) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                        if (c->is_active()) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                             return;
                         }

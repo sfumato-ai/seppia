@@ -56,12 +56,19 @@ __device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
 #endif
 }
 
-// Volatile inline-PTX loads stay ordered after griddepcontrol.wait without clobbering K-loop weight loads.
+// Volatile inline-PTX loads stay ordered around griddepcontrol.wait (CacheGlobal uses .cg for read-only weights).
+template <bool CacheGlobal = false>
 __device__ __forceinline__ uint4 pdl_load_dep_u4(const void* ptr) {
     uint4 v;
-    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
+    if constexpr (CacheGlobal) {
+        asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr));
+    } else {
+        asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr));
+    }
     return v;
 }
 

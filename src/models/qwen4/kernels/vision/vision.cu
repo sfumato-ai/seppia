@@ -28,8 +28,6 @@ constexpr int k_vec_threads = 256;
 constexpr int k_vec_warps = k_vec_threads / 32;
 constexpr int k_fa_stride = k_head_dim_pad + 8;
 constexpr int k_merge_tile_chunk = k_token_chunk / 4;
-constexpr float k_sqrt_2_over_pi = 0.79788456080286535588f;
-constexpr float k_gelu_tanh_c = 0.044715f;
 constexpr float k_fp8_max = 448.0f;
 
 static_assert(k_row_threads * 4 == k_hidden);
@@ -368,13 +366,8 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
 }
 
 __device__ __forceinline__ float apply_act(float v, ActKind act) {
-    if (act == ActKind::gelu_tanh) {
-        const float u = k_sqrt_2_over_pi * fmaf(k_gelu_tanh_c, v * v * v, v);
-        return 0.5f * v * (1.0f + tanhf(u));
-    }
-    if (act == ActKind::gelu_exact) {
-        return 0.5f * v * (1.0f + erff(v * vc::k_inv_sqrt2));
-    }
+    if (act == ActKind::gelu_tanh) return gelu_tanh_f32(v);
+    if (act == ActKind::gelu_exact) return gelu_exact_f32(v);
     return v;
 }
 

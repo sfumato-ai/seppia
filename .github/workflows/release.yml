@@ -220,9 +220,11 @@ jobs:
             throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
           }
           $doctorJson = (& .\stage\bin\seppia.exe doctor --json 2>&1 | Out-String)
+          $doctorRc = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
           Write-Host $doctorJson
-          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
-            throw "seppia.exe doctor --json failed (exit $LASTEXITCODE): $doctorJson"
+          if ($doctorRc -ne 0 -and $doctorRc -ne 1) {
+            throw "seppia.exe doctor --json failed (exit $doctorRc): $doctorJson"
           }
           if ($doctorJson -notmatch '"cuda_toolkit"\s*:\s*"${{ matrix.cuda_ver }}"') {
             throw "Expected cuda_toolkit=${{ matrix.cuda_ver }} in seppia.exe doctor --json"
@@ -234,7 +236,11 @@ jobs:
             throw "Missing LICENSE or THIRD_PARTY_NOTICES.txt in stage/"
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path stage\bin, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt -DestinationPath "dist\seppia-windows-x86_64-${{ matrix.cuda_tag }}.zip" -Force
+          $zipPath = "dist\seppia-windows-x86_64-${{ matrix.cuda_tag }}.zip"
+          Compress-Archive -Path stage\bin, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt -DestinationPath $zipPath -Force
+          if (-not (Test-Path $zipPath)) {
+            throw "Expected archive not found at $zipPath"
+          }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

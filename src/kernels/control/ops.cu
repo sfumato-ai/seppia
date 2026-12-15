@@ -1,6 +1,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/control/control.h"
 
 #include <cuda_runtime.h>
@@ -103,10 +104,6 @@ __device__ __forceinline__ void copy_verify_ring(int j, int p, int commit, int m
         if constexpr (Save) bp = rp;
         else rp = bp;
     }
-}
-
-unsigned blocks_for(int64_t items) noexcept {
-    return static_cast<unsigned>((items + k_threads - 1) / k_threads);
 }
 
 struct StepInputs {
@@ -313,7 +310,7 @@ void chain_advance(const int32_t* sampled_dev, int64_t* token_dev, int64_t* pos_
                    Stream stream) {
     SEPPIA_CHECK(sampled_dev && token_dev && pos_dev, "control::chain_advance: null pointer");
     const int64_t items = k_conv_vecs + k_sliding_visits_fast * (2 * k_ring_vec + 1);
-    chain_advance_kernel<<<blocks_for(items), k_threads, 0, stream>>>(
+    chain_advance_kernel<<<blocks_for(static_cast<std::size_t>(items), k_threads), k_threads, 0, stream>>>(
         sampled_dev, token_dev, pos_dev, position, host_token_mapped, checked_state(state),
         checked_undo(undo));
     CUDA_CHECK(cudaGetLastError());
@@ -321,7 +318,7 @@ void chain_advance(const int32_t* sampled_dev, int64_t* token_dev, int64_t* pos_
 
 void chain_undo(const StatePtrs& state, const StepUndo& undo, int position, Stream stream) {
     const int64_t items = k_conv_vecs + k_sliding_visits_fast * (2 * k_ring_vec + 1);
-    chain_undo_kernel<<<blocks_for(items), k_threads, 0, stream>>>(checked_state(state),
+    chain_undo_kernel<<<blocks_for(static_cast<std::size_t>(items), k_threads), k_threads, 0, stream>>>(checked_state(state),
                                                                    checked_undo(undo), position);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -331,7 +328,7 @@ void verify_save(const StatePtrs& state, const VerifyBackup& backup, const int64
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_rows, "control::verify_save: m out of range");
     const int64_t items =
         2LL * k_conv_vecs + static_cast<int64_t>(k_sliding_visits_fast) * m * (2 * k_ring_vec + 1);
-    verify_save_kernel<<<blocks_for(items), k_threads, 0, stream>>>(
+    verify_save_kernel<<<blocks_for(static_cast<std::size_t>(items), k_threads), k_threads, 0, stream>>>(
         checked_state(state), checked_backup(backup), pos_dev, pos_host, m);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -346,7 +343,7 @@ void verify_rollback(const StatePtrs& state, const VerifyBackup& backup,
     const int64_t items =
         3LL * k_conv_vecs + static_cast<int64_t>(k_sliding_visits_fast) * m * (2 * k_ring_vec + 1);
     const HistPtrs h{{hist[0], hist[1], hist[2], hist[3]}};
-    verify_rollback_kernel<<<blocks_for(items), k_threads, 0, stream>>>(
+    verify_rollback_kernel<<<blocks_for(static_cast<std::size_t>(items), k_threads), k_threads, 0, stream>>>(
         checked_state(state), checked_backup(backup), h, pos_dev, pos_host, accepted_dev,
         commit_host, m);
     CUDA_CHECK(cudaGetLastError());

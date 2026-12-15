@@ -35,7 +35,7 @@ using seppia::kernels::common::warp_bitonic_merge32_desc;
 using seppia::kernels::common::warp_bitonic_sort32_asc;
 
 // 0x4300|q encodes exact bf16 (128+q) for q in [0..15]; subtracting 136 (0x4308) yields exact (q-8).
-__device__ __forceinline__ uint32_t i4_pair_to_bf16x2(uint32_t byte_pair) {
+__device__ __forceinline__ uint32_t i4_byte_to_bf16x2(uint32_t byte_pair) {
     const uint32_t packed =
         (byte_pair & 0x000Fu) | ((byte_pair & 0x00F0u) << 12) | 0x43004300u;
     const uint32_t bias_bits = 0x43084308u;
@@ -256,13 +256,13 @@ int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                                     : make_uint4(0u, 0u, 0u, 0u);
                 float gacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 const uint32_t af0[4] = {
-                    i4_pair_to_bf16x2(aw[s]), i4_pair_to_bf16x2(bw[s]),
-                    i4_pair_to_bf16x2(aw[s] >> 8), i4_pair_to_bf16x2(bw[s] >> 8),
+                    i4_byte_to_bf16x2(aw[s]), i4_byte_to_bf16x2(bw[s]),
+                    i4_byte_to_bf16x2(aw[s] >> 8), i4_byte_to_bf16x2(bw[s] >> 8),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af0, xv.x, xv.y);
                 const uint32_t af1[4] = {
-                    i4_pair_to_bf16x2(aw[s] >> 16), i4_pair_to_bf16x2(bw[s] >> 16),
-                    i4_pair_to_bf16x2(aw[s] >> 24), i4_pair_to_bf16x2(bw[s] >> 24),
+                    i4_byte_to_bf16x2(aw[s] >> 16), i4_byte_to_bf16x2(bw[s] >> 16),
+                    i4_byte_to_bf16x2(aw[s] >> 24), i4_byte_to_bf16x2(bw[s] >> 24),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af1, xv.z, xv.w);
                 if (valid_a) {
@@ -309,7 +309,7 @@ int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
 }
 
 template <int SplitK, bool AddToOut>
-__global__ void __launch_bounds__(SplitK * 32)
+__global__ void __launch_bounds__(SplitK * 32, SplitK == 4 ? 8 : 1)
 int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                       const uint32_t* __restrict__ qwords,
                       const uint16_t* __restrict__ scales_f16, int rows, int cols,
@@ -371,13 +371,13 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                 const uint4 xv = lx ? __ldg(reinterpret_cast<const uint4*>(x_grp + s * 8))
                                     : make_uint4(0u, 0u, 0u, 0u);
                 const uint32_t af0[4] = {
-                    i4_pair_to_bf16x2(aw[s]), i4_pair_to_bf16x2(bw[s]),
-                    i4_pair_to_bf16x2(aw[s] >> 8), i4_pair_to_bf16x2(bw[s] >> 8),
+                    i4_byte_to_bf16x2(aw[s]), i4_byte_to_bf16x2(bw[s]),
+                    i4_byte_to_bf16x2(aw[s] >> 8), i4_byte_to_bf16x2(bw[s] >> 8),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af0, xv.x, xv.y);
                 const uint32_t af1[4] = {
-                    i4_pair_to_bf16x2(aw[s] >> 16), i4_pair_to_bf16x2(bw[s] >> 16),
-                    i4_pair_to_bf16x2(aw[s] >> 24), i4_pair_to_bf16x2(bw[s] >> 24),
+                    i4_byte_to_bf16x2(aw[s] >> 16), i4_byte_to_bf16x2(bw[s] >> 16),
+                    i4_byte_to_bf16x2(aw[s] >> 24), i4_byte_to_bf16x2(bw[s] >> 24),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af1, xv.z, xv.w);
             }
@@ -639,7 +639,7 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
 }
 
 template <int M, seppia::kernels::l2::Evict Evict>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128, M == 7 ? 7 : 8)
 q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ row_map,
                     int cols, int valid_vocab, int top_k, const int32_t* __restrict__ q8_qs,
                     const float* __restrict__ q8_d, float* __restrict__ stage_vals,

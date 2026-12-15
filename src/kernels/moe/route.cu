@@ -143,7 +143,7 @@ __device__ __forceinline__ void block_prefix_sum2(int tid, int experts, int c, i
 
 namespace cg = cooperative_groups;
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int tr, RouteWork w) {
     extern __shared__ int smem[];
     int* sh_counts = smem;

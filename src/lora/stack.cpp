@@ -2,6 +2,7 @@
 #include "lora/lora_internal.cuh"
 
 #include "core/check.h"
+#include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/gguf.h"
 #include "core/log.h"
@@ -682,21 +683,6 @@ std::size_t bf16_aligned_bytes(int64_t r, int64_t c) noexcept {
                           detail::k_align_bytes);
 }
 
-bool is_gguf_file(const std::filesystem::path& path) {
-    const os::FileHandle fh = os::open_readonly(path);
-    std::byte magic[4]{};
-    bool is_gguf = false;
-    try {
-        os::pread_all(fh, 0, sizeof(magic), magic);
-        is_gguf = (std::memcmp(magic, "GGUF", 4) == 0);
-    } catch (const std::exception&) {
-        os::close_file(fh);
-        return false;
-    }
-    os::close_file(fh);
-    return is_gguf;
-}
-
 std::filesystem::path resolve_adapter_path(const std::filesystem::path& path) {
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) {
@@ -1256,7 +1242,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
         }
         const std::filesystem::path resolved = resolve_adapter_path(file.path);
         FileStats& st = stack.stats[file_idx];
-        if (is_gguf_file(resolved)) {
+        if (checkpoint::is_gguf_file(resolved)) {
             load_gguf_file(*stack.impl, file_idx, file, resolved, by_key, policy, st);
         } else {
             load_safetensors_file(*stack.impl, file_idx, file, resolved, by_key, policy, st);

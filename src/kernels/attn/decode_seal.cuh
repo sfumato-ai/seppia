@@ -57,7 +57,15 @@ struct SealDecodeSmem {
 
 template <int M, int B_K, int B_V, bool Tree>
 constexpr int seal_min_blocks() {
+#if SEPPIA_L2_HINTS
     return ((M == 1 && !(B_K == 4 && B_V == 2)) || (M == 2 && !Tree && B_K <= 3)) ? 2 : 1;
+#else
+    return ((M == 1 && !(B_K == 4 && B_V == 2) &&
+             !(!Tree && ((B_K == 4 && B_V == 4) || (B_K == 2 && B_V == 2)))) ||
+            (M == 2 && !Tree && B_K <= 3))
+               ? 2
+               : 1;
+#endif
 }
 
 template <int M, int B_K, int B_V, l2::Evict Evict, bool Tree>
@@ -120,8 +128,8 @@ seal_decode_kernel(const SealDecodeParams p) {
         f32(L::k_reld)[idx] = (row < k_rows) ? rel_post(r, tau_of(row / k_gqa), true) : 0.0f;
     }
 
-    auto* const s_own_k = reinterpret_cast<uint16_t*>(smc + L::k_own_k);
-    auto* const s_own_v = reinterpret_cast<uint16_t*>(smc + L::k_own_v);
+    auto own_k = [&]() { return reinterpret_cast<uint16_t*>(smc + L::k_own_k); };
+    auto own_v = [&]() { return reinterpret_cast<uint16_t*>(smc + L::k_own_v); };
     if (owner) {
         float* nkf = f32(L::k_nkf);
         if constexpr (Tree) {
@@ -141,7 +149,7 @@ seal_decode_kernel(const SealDecodeParams p) {
             float y[4] = {round_bf16(xv.x * f), round_bf16(xv.y * f),
                           round_bf16(xv.z * f), round_bf16(xv.w * f)};
             rotate_seal(y, lane);
-            store_bf16x4((kv == 0 ? s_own_k : s_own_v) + m * k_d + 4 * lane, y);
+            store_bf16x4((kv == 0 ? own_k() : own_v()) + m * k_d + 4 * lane, y);
         }
     }
     __syncthreads();
@@ -194,7 +202,7 @@ seal_decode_kernel(const SealDecodeParams p) {
     };
 
     const int nb_sink = min(8, nb_total);
-    const int m_cut = seal_boundary_dev(p0);
+    const int m_cut = kv::seal_boundary(p0);
     const int nb_seal_end = max(nb_sink, m_cut / k_seal_blk);
     const int nb_far_raw =
         (p0 > k_rel_extent + k_seal_blk - 1) ? ((p0 - k_rel_extent) / k_seal_blk) : 0;
@@ -215,7 +223,7 @@ seal_decode_kernel(const SealDecodeParams p) {
         for (int pass = -own_cnt; pass < 1; ++pass) {
             if (pass < 0) {
                 attend_bf16_block<k_ntn>(
-                    s_own_k, s_own_v, M, qfrag,
+                    own_k(), own_v(), M, qfrag,
                     [&](int key, int row, float sc) { return fix_score(key, row, sc, 0, true, true); },
                     st, lane);
                 continue;
@@ -350,8 +358,8 @@ seal_decode_kernel(const SealDecodeParams p) {
     auto owner_writes = [&]() {
         for (int m = warp; m < M; m += k_nw) {
             const int pos = p0 + m;
-            const uint2 ku = *reinterpret_cast<const uint2*>(s_own_k + m * k_d + 4 * lane);
-            const uint2 vu = *reinterpret_cast<const uint2*>(s_own_v + m * k_d + 4 * lane);
+            const uint2 ku = *reinterpret_cast<const uint2*>(own_k() + m * k_d + 4 * lane);
+            const uint2 vu = *reinterpret_cast<const uint2*>(own_v() + m * k_d + 4 * lane);
             if (pos < k_seal_sink) {
                 const std::size_t off =
                     (static_cast<std::size_t>(g) * k_seal_sink + static_cast<std::size_t>(pos)) *

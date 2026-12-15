@@ -982,7 +982,7 @@ __device__ __forceinline__ bool eval_refine3_row(const float4& m3, float d3, flo
 }
 
 template <int H>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __restrict__ meta01,
                            int rows, ScratchHeader* __restrict__ hdr, float* __restrict__ est_buf) {
     constexpr int k_htiles = H / 256;
@@ -2338,6 +2338,8 @@ void dispatch_fmt_layout(const weights::Dense& w, Fn&& fn) {
         case F::q4_0: fn(std::integral_constant<F, F::q4_0>{}, LTag{}); return;
         case F::q5_0: fn(std::integral_constant<F, F::q5_0>{}, LTag{}); return;
         case F::q8_0: fn(std::integral_constant<F, F::q8_0>{}, LTag{}); return;
+        case F::q2_k: fn(std::integral_constant<F, F::q2_k>{}, LTag{}); return;
+        case F::q3_k: fn(std::integral_constant<F, F::q3_k>{}, LTag{}); return;
         case F::q4_k: fn(std::integral_constant<F, F::q4_k>{}, LTag{}); return;
         case F::q5_k: fn(std::integral_constant<F, F::q5_k>{}, LTag{}); return;
         case F::q6_k: fn(std::integral_constant<F, F::q6_k>{}, LTag{}); return;

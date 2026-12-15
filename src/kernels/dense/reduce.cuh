@@ -35,6 +35,32 @@ inline gpu::GatesRouterPath resolve_gates_router_mode(const gpu::Facts& facts,
     return mode;
 }
 
+__device__ __forceinline__ uint32_t warp_reduce_max_u32(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xFFFFFFFFu, v);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (other > v) v = other;
+    }
+    return v;
+#endif
+}
+
+__device__ __forceinline__ int warp_reduce_min_i32(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_min_sync(0xFFFFFFFFu, v);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const int other = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (other < v) v = other;
+    }
+    return v;
+#endif
+}
+
 template <bool GlobalCg>
 __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict__ logits,
                                                  const float* __restrict__ bias,
@@ -43,30 +69,30 @@ __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict_
     constexpr int k_tk = 8;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     float s[4];
-    uint64_t k[4];
+    uint32_t ord[4];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int e = r * 32 + lane;
         const float l = GlobalCg ? __ldcg(logits + e) : logits[e];
         const float b = __ldg(bias + e);
         s[r] = sigmoid_f32(l);
-        const uint32_t o = float_order_key(s[r] + b + 0.0f);
-        k[r] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_exp - 1 - e);
+        const float sc = s[r] + b + 0.0f;
+        ord[r] = isnan(sc) ? 1u : float_order_key(sc);
     }
 
     int sel_e = 0;
     float sel_s = 0.0f;
 #pragma unroll
     for (int rank = 0; rank < k_tk; ++rank) {
-        uint64_t best = k[0] > k[1] ? k[0] : k[1];
-        const uint64_t b23 = k[2] > k[3] ? k[2] : k[3];
-        if (b23 > best) best = b23;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, off);
-            if (other > best) best = other;
-        }
-        const int win_e = (k_exp - 1) - static_cast<int>(best & 127u);
+        const uint32_t m01 = ord[0] > ord[1] ? ord[0] : ord[1];
+        const uint32_t m23 = ord[2] > ord[3] ? ord[2] : ord[3];
+        const uint32_t best_ord = warp_reduce_max_u32(m01 > m23 ? m01 : m23);
+        int my_e = k_exp;
+        if (ord[3] == best_ord) my_e = 96 + lane;
+        if (ord[2] == best_ord) my_e = 64 + lane;
+        if (ord[1] == best_ord) my_e = 32 + lane;
+        if (ord[0] == best_ord) my_e = lane;
+        const int win_e = warp_reduce_min_i32(my_e);
         const int win_lane = win_e & 31;
         const int win_slot = win_e >> 5;
         float my_s = s[0];
@@ -74,10 +100,10 @@ __device__ __forceinline__ void warp_select_top8(int m, const float* __restrict_
         else if (win_slot == 2) my_s = s[2];
         else if (win_slot == 3) my_s = s[3];
         if (lane == win_lane) {
-            if (win_slot == 0) k[0] = 0ULL;
-            else if (win_slot == 1) k[1] = 0ULL;
-            else if (win_slot == 2) k[2] = 0ULL;
-            else k[3] = 0ULL;
+            if (win_slot == 0) ord[0] = 0u;
+            else if (win_slot == 1) ord[1] = 0u;
+            else if (win_slot == 2) ord[2] = 0u;
+            else ord[3] = 0u;
         }
         const float win_s = __shfl_sync(0xFFFFFFFFu, my_s, win_lane);
         if (lane == rank) {

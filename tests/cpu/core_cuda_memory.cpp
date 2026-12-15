@@ -63,6 +63,14 @@ void test_try_pin_contract() {
             mapped.reset();
         }
         SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before_pinned_bytes);
+
+        if (!cuda::has_driver()) {
+            err.clear();
+            SEPPIA_TEST_CHECK(!cuda::try_pin(4096, 0, &err).has_value());
+            SEPPIA_TEST_CHECK(err.find("NVIDIA CUDA driver not found") != std::string::npos);
+            SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(64), std::runtime_error);
+            SEPPIA_TEST_THROWS((void)cuda::MappedHost(64), std::runtime_error);
+        }
     }
 
     {
@@ -202,6 +210,7 @@ void test_pin_headroom_trim_retry() {
 }
 
 bool has_cuda_device() noexcept {
+    if (!cuda::has_driver()) return false;
     int count = 0;
     return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
 }

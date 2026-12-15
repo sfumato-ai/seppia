@@ -20,6 +20,7 @@ namespace {
 
 constexpr int k_threads = 256;
 
+using seppia::kernels::block_reduce_sum;
 using seppia::kernels::load_bf16x4;
 using seppia::kernels::pdl_device_enabled;
 using seppia::kernels::pdl_ldg_dep_bf16;
@@ -110,30 +111,6 @@ __device__ __forceinline__ void emit_q8_1_warp32(float xf, int32_t* dst_qs, floa
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off);
     if (lane == 0) *dst_ds = make_float2(d, d * static_cast<float>(qsum));
-}
-
-template <int k_n_threads = k_threads>
-__device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, offset);
-    }
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    if (lane == 0) smem[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float acc = (lane < (k_n_threads >> 5)) ? smem[lane] : 0.0f;
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            acc += __shfl_down_sync(0xffffffffu, acc, offset);
-        }
-        if (lane == 0) smem[0] = acc;
-    }
-    __syncthreads();
-    const float out = smem[0];
-    __syncthreads();
-    return out;
 }
 
 template <bool HasShared, bool AccumSs, bool HasCvec = false>

@@ -47,14 +47,17 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         decode_row_chunk32<k_fmt>(w + row0 * k_rb, ws, wfactor, e, row0, k_k, chunk, a0);
         decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, chunk, a1);
 
-        uint32_t xv[16];
-        load_x_chunk_or_zero(on ? x + static_cast<std::size_t>(g) * k_k : nullptr, chunk, xv);
-
+        const auto* xp =
+            on ? reinterpret_cast<const uint8_t*>(x + static_cast<std::size_t>(g) * k_k + 32 * chunk)
+               : nullptr;
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t am[4] = {a0[2 * i], a1[2 * i], a0[2 * i + 1], a1[2 * i + 1]};
-            mma_m16n8k16_bf16(d, am, xv[2 * i], xv[2 * i + 1]);
+        for (int v = 0; v < 4; ++v) {
+            const uint4 qx = xp != nullptr ? load_ro_u4(xp + 16 * v) : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t am0[4] = {a0[4 * v + 0], a1[4 * v + 0], a0[4 * v + 1], a1[4 * v + 1]};
+            mma_m16n8k16_bf16(d, am0, qx.x, qx.y);
+            const uint32_t am1[4] = {a0[4 * v + 2], a1[4 * v + 2], a0[4 * v + 3], a1[4 * v + 3]};
+            mma_m16n8k16_bf16(d, am1, qx.z, qx.w);
         }
         store_up_tile<D::k_up_warps, k_split, kI, k_softcap>(warp, lane, g, t, tile, m, mask, d,
                                                              red, tile_out, out, delta_gu);
@@ -500,8 +503,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
                     constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
                     constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
                     if (m == 1) {
-                        const int grid_x =
-                            pick_persistent_grid(k_topk * kI, 8, policy.sms, 3);
+                        const int grid_x = pick_persistent_grid(
+                            k_topk * kI, 8, policy.sms, k_f == ExpertFormat::q6_k ? 2 : 3);
                         CUDA_CHECK(pdl_launch(
                             moe_up_q8_m1_fast_kernel<kH, kI, k_f, k_sp, k_softcap, k_e>,
                             dim3(grid_x), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w,
@@ -718,11 +721,11 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
-        const Shape& shape, const float2* delta_gu) {
+        const Shape& shape, const float2* delta_gu, const Workspace* ws) {
     validate_up_args(x_bf16, m, idx, expert, out_bf16, shape);
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
         if (shape.top_k <= 64) {
-            detail::up_s8tc(x_bf16, m, idx, expert, out_bf16, policy, stream, shape, delta_gu);
+            detail::up_s8tc(x_bf16, m, idx, expert, out_bf16, policy, stream, shape, delta_gu, ws);
         } else {
             up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
         }

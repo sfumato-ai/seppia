@@ -184,8 +184,8 @@ void test_resolve_model_path() {
     std::filesystem::create_directories(hf_hidden);
     const auto nested1 = hf_sub / "Qwen4-UD-IQ4_XS-00001-of-00002.gguf";
     const auto nested2 = hf_sub / "Qwen4-UD-IQ4_XS-00002-of-00002.gguf";
-    write_synthetic_gguf(nested1, "inkling2_loop");
-    write_synthetic_gguf(nested2, "inkling2_loop");
+    write_synthetic_inkling2_gguf(nested1);
+    write_synthetic_inkling2_gguf(nested2);
     write_synthetic_gguf(hf_hidden / "ignored.gguf", "qwen3");
     SEPPIA_TEST_EQ(checkpoint::resolve_model_path(hf_root), nested1);
     SEPPIA_TEST_EQ(models::detect_model(hf_root).family, models::ArchFamily::inkling2);

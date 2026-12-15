@@ -765,9 +765,15 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               "tokens reserved for final answer when thinking is enabled (default: 0 = off)",
               &f.thinking_answer_reserve_tokens);
     ap.toggle("--thinking-loop-guard", "off|on|N",
-              "force-close thinking on repeated N-gram [8, 128] (default: off, bare/on: 32)",
+              "force-close thinking on repeated N-gram [8, 128] (default: on = 32, off/0 disables)",
               &f.thinking_loop_guard_opt, "on",
               [](std::string_view v) { return one_of(v, {"off", "on"}) || is_signed_int_token(v); });
+    ap.option("--thinking-close-note", "TEXT",
+              "text inserted before </think> on thinking budget close (\"\" for raw </think>)",
+              &f.thinking_close_note);
+    ap.option("--thinking-loop-note", "TEXT",
+              "text inserted before </think> on thinking loop close (\"\" for raw </think>)",
+              &f.thinking_loop_note);
     ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)",
                        &f.image_max_tokens);
     ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)",

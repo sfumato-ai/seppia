@@ -180,66 +180,58 @@ int pick_cluster_size_16_or_8() {
 
 }  // namespace
 
-__device__ __forceinline__ uint32_t f32_order_key(float v) {
-    const uint32_t u = __float_as_uint(v);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+__device__ __forceinline__ float f32_from_order_key(uint32_t ord) {
+    if (ord <= 1u) return __uint_as_float(0x7FC00000u);
+    const uint32_t u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
+    return __uint_as_float(u);
 }
 
 __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict__ lrow,
                                                          int32_t* __restrict__ irow,
                                                          float* __restrict__ wrow) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    float v[8];
-    uint64_t key[8];
+    uint32_t ord[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int e = i * 32 + lane;
-        const float val = __ldcg(lrow + e);
-        v[i] = val;
-        const uint32_t ord = isnan(val) ? 0u : f32_order_key(val);
-        key[i] = (static_cast<uint64_t>(ord) << 8) | static_cast<uint64_t>(255 - e);
+        const float val = __ldcg(lrow + i * 32 + lane);
+        ord[i] = isnan(val) ? 1u : float_order_key(val);
     }
 
     float sel_v = 0.0f;
     int32_t sel_i = 0;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        const uint64_t b0 = key[0] > key[1] ? key[0] : key[1];
-        const uint64_t b1 = key[2] > key[3] ? key[2] : key[3];
-        const uint64_t b2 = key[4] > key[5] ? key[4] : key[5];
-        const uint64_t b3 = key[6] > key[7] ? key[6] : key[7];
-        const uint64_t b01 = b0 > b1 ? b0 : b1;
-        const uint64_t b23 = b2 > b3 ? b2 : b3;
-        uint64_t best = b01 > b23 ? b01 : b23;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, off);
-            if (other > best) best = other;
-        }
-        const int win_e = 255 - static_cast<int>(best & 255u);
+        const uint32_t b0 = ord[0] > ord[1] ? ord[0] : ord[1];
+        const uint32_t b1 = ord[2] > ord[3] ? ord[2] : ord[3];
+        const uint32_t b2 = ord[4] > ord[5] ? ord[4] : ord[5];
+        const uint32_t b3 = ord[6] > ord[7] ? ord[6] : ord[7];
+        const uint32_t b01 = b0 > b1 ? b0 : b1;
+        const uint32_t b23 = b2 > b3 ? b2 : b3;
+        const uint32_t best_ord = warp_reduce_max_u32(b01 > b23 ? b01 : b23);
+        int my_e = 256;
+        if (ord[7] == best_ord) my_e = 224 + lane;
+        if (ord[6] == best_ord) my_e = 192 + lane;
+        if (ord[5] == best_ord) my_e = 160 + lane;
+        if (ord[4] == best_ord) my_e = 128 + lane;
+        if (ord[3] == best_ord) my_e = 96 + lane;
+        if (ord[2] == best_ord) my_e = 64 + lane;
+        if (ord[1] == best_ord) my_e = 32 + lane;
+        if (ord[0] == best_ord) my_e = lane;
+        const int win_e = warp_reduce_min_i32(my_e);
         const int win_lane = win_e & 31;
         const int win_slot = win_e >> 5;
-        float my_v = v[0];
-        if (win_slot == 1) my_v = v[1];
-        else if (win_slot == 2) my_v = v[2];
-        else if (win_slot == 3) my_v = v[3];
-        else if (win_slot == 4) my_v = v[4];
-        else if (win_slot == 5) my_v = v[5];
-        else if (win_slot == 6) my_v = v[6];
-        else if (win_slot == 7) my_v = v[7];
         if (lane == win_lane) {
-            if (win_slot == 0) key[0] = 0ULL;
-            else if (win_slot == 1) key[1] = 0ULL;
-            else if (win_slot == 2) key[2] = 0ULL;
-            else if (win_slot == 3) key[3] = 0ULL;
-            else if (win_slot == 4) key[4] = 0ULL;
-            else if (win_slot == 5) key[5] = 0ULL;
-            else if (win_slot == 6) key[6] = 0ULL;
-            else key[7] = 0ULL;
+            if (win_slot == 0) ord[0] = 0u;
+            else if (win_slot == 1) ord[1] = 0u;
+            else if (win_slot == 2) ord[2] = 0u;
+            else if (win_slot == 3) ord[3] = 0u;
+            else if (win_slot == 4) ord[4] = 0u;
+            else if (win_slot == 5) ord[5] = 0u;
+            else if (win_slot == 6) ord[6] = 0u;
+            else ord[7] = 0u;
         }
-        const float win_v = __shfl_sync(0xFFFFFFFFu, my_v, win_lane);
         if (lane == r) {
-            sel_v = win_v;
+            sel_v = f32_from_order_key(best_ord);
             sel_i = win_e;
         }
     }
@@ -257,7 +249,7 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
     }
 }
 
-template <int M, l2::Evict Evict>
+template <int M, int RowsPerCta, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                 const __nv_bfloat16* __restrict__ w,
@@ -266,10 +258,10 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                 float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt,
                                 int32_t* __restrict__ idx, float* __restrict__ wts,
                                 uint32_t zero_opaque) {
+    static_assert(RowsPerCta == 1 || RowsPerCta == 2 || RowsPerCta == 4);
     constexpr int k_hidden_u4 = 256;
-    constexpr int k_rows_per_cta = 4;
-    constexpr int k_grid = 256 / k_rows_per_cta;
-    constexpr int k_total_acc = k_rows_per_cta * M;
+    constexpr int k_grid = 256 / RowsPerCta;
+    constexpr int k_total_acc = RowsPerCta * M;
     static_assert(k_total_acc <= 32);
     __shared__ float red[8 * 32];
     __shared__ uint32_t s_last;
@@ -308,10 +300,10 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
         return;
     }
 
-    const int e0 = rank * k_rows_per_cta;
-    uint4 wv[k_rows_per_cta];
+    const int e0 = rank * RowsPerCta;
+    uint4 wv[RowsPerCta];
 #pragma unroll
-    for (int r = 0; r < k_rows_per_cta; ++r) {
+    for (int r = 0; r < RowsPerCta; ++r) {
         wv[r] = l2::ld_stream_256b<Evict>(wu4 + static_cast<std::size_t>(e0 + r) * k_hidden_u4 + tid,
                                           wpol);
     }
@@ -322,7 +314,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
         float xf[8];
         unpack_bf16x8(pdl_ldg_dep_u4(xu4 + tid), xf);
 #pragma unroll
-        for (int r = 0; r < k_rows_per_cta; ++r) {
+        for (int r = 0; r < RowsPerCta; ++r) {
             float wf[8];
             unpack_bf16x8(wv[r], wf);
             float a = 0.0f;
@@ -332,13 +324,14 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
         }
     } else {
 #pragma unroll
-        for (int r = 0; r < k_rows_per_cta; ++r) {
-            float wf[8];
-            unpack_bf16x8(wv[r], wf);
+        for (int m = 0; m < M; ++m) {
+            float xf[8];
+            unpack_bf16x8(pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid),
+                          xf);
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                float xf[8];
-                unpack_bf16x8(pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid), xf);
+            for (int r = 0; r < RowsPerCta; ++r) {
+                float wf[8];
+                unpack_bf16x8(wv[r], wf);
                 float a = 0.0f;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
@@ -392,11 +385,21 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 template <int M, l2::Evict Evict>
 void launch_router_softmax_256(const __nv_bfloat16* xp, const __nv_bfloat16* wp,
                                const __nv_bfloat16* ex_w, __nv_bfloat16* ex_o, float* ws_logits,
-                               uint32_t* cnt_rt, int32_t* idx, float* wts, bool use_pdl,
-                               Stream stream) {
-    const unsigned grid = static_cast<unsigned>(64 + (ex_w != nullptr ? 1 : 0));
-    launch_dense(router_softmax_256_fused_kernel<M, Evict>, dim3(grid), 256, 0, 1, false, use_pdl,
-                 stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt, idx, wts, 0u);
+                               uint32_t* cnt_rt, std::size_t cnt_bytes, int32_t* idx, float* wts,
+                               int sms, bool use_pdl, Stream stream) {
+    const unsigned extra = ex_w != nullptr ? 1u : 0u;
+    if (sms > 128 && cnt_bytes >= 3u * sizeof(uint32_t)) {
+        launch_dense(router_softmax_256_fused_kernel<M, 1, Evict>, dim3(256u + extra), 256, 0, 1,
+                     false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt + 2, idx, wts,
+                     0u);
+    } else if ((M == 1 || sms >= 128) && cnt_bytes >= 2u * sizeof(uint32_t)) {
+        launch_dense(router_softmax_256_fused_kernel<M, 2, Evict>, dim3(128u + extra), 256, 0, 1,
+                     false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt + 1, idx, wts,
+                     0u);
+    } else {
+        launch_dense(router_softmax_256_fused_kernel<M, 4, Evict>, dim3(64u + extra), 256, 0, 1,
+                     false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt, idx, wts, 0u);
+    }
 }
 
 template <int M, l2::Evict Evict>
@@ -407,9 +410,7 @@ router_generic_logits_vec_kernel(const __nv_bfloat16* __restrict__ x,
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int lr = warp >> 1;
-    const int sk = warp & 1;
-    const int e = static_cast<int>(blockIdx.x) * 2 + lr;
+    const int e = static_cast<int>(blockIdx.x);
     const uint64_t wpol = l2::policy<Evict>();
 
     float acc[M];
@@ -420,7 +421,7 @@ router_generic_logits_vec_kernel(const __nv_bfloat16* __restrict__ x,
         const auto* xu4 = reinterpret_cast<const uint4*>(x);
         const auto* wu4 = reinterpret_cast<const uint4*>(w) +
                           static_cast<std::size_t>(e) * hidden_u4;
-        for (int idx = sk * 32 + lane; idx < hidden_u4; idx += 64) {
+        for (int idx = tid; idx < hidden_u4; idx += 128) {
             const uint4 wv = l2::ld_stream_256b<Evict>(wu4 + idx, wpol);
             float wf[8];
             unpack_bf16x8(wv, wf);
@@ -437,23 +438,17 @@ router_generic_logits_vec_kernel(const __nv_bfloat16* __restrict__ x,
         }
     }
 
-    __shared__ float sm[2][2][M];
+    __shared__ float sm[4][M];
 #pragma unroll
     for (int m = 0; m < M; ++m) {
         const float part = warp_reduce_sum(acc[m]);
-        if (lane == 0) sm[lr][sk][m] = part;
+        if (lane == 0) sm[warp][m] = part;
     }
     __syncthreads();
 
-    if (tid < 2) {
-        const int out_e = static_cast<int>(blockIdx.x) * 2 + tid;
-        if (out_e < experts) {
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                logits[static_cast<std::size_t>(m) * experts + out_e] =
-                    sm[tid][0][m] + sm[tid][1][m];
-            }
-        }
+    if (tid < M && e < experts) {
+        logits[static_cast<std::size_t>(tid) * experts + e] =
+            (sm[0][tid] + sm[1][tid]) + (sm[2][tid] + sm[3][tid]);
     }
 }
 
@@ -539,14 +534,15 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                     constexpr int k_m = decltype(mc)::value;
                     constexpr l2::Evict k_ev = decltype(ev_c)::value;
                     launch_router_softmax_256<k_m, k_ev>(xp, wp, ex_w, ex_o, ws_logits,
-                                                         args.workspace.counters, args.idx,
-                                                         args.wts, use_pdl, stream);
+                                                         args.workspace.counters,
+                                                         args.workspace.counter_bytes, args.idx,
+                                                         args.wts, facts.sms, use_pdl, stream);
                 });
             });
             return;
         }
         if (vec_ok) {
-            const dim3 grid(static_cast<unsigned>((args.experts + 1) / 2));
+            const dim3 grid(static_cast<unsigned>(args.experts));
             const int hidden_u4 = args.hidden >> 3;
             const bool use_l2 =
                 (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;

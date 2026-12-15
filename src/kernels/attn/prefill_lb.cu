@@ -13,7 +13,10 @@ struct PfLbSmem {
     static constexpr int k_pf_nt = Nt;
     static constexpr int k_pf_nw = k_pf_nt / 32;
     static constexpr int k_pf_rows = k_pf_nw * 16;
-    static constexpr int k_stage = (k_pf_nt == 384) ? 3 : ((k_pf_nt == 320) ? 2 : 4);
+    static constexpr int k_stage =
+        (k_pf_nt == 384)
+            ? ((SEPPIA_L2_HINTS == 0 && FusedRel && Codec::k_val_offset != 0.0f) ? 2 : 3)
+            : ((k_pf_nt == 320) ? 2 : 4);
     static constexpr int k_stg_pipe = (k_pf_nt >= 320) ? 3 : 2;
     static constexpr int k_blkb =
         static_cast<int>(Codec::k_key_block_bytes + Codec::k_val_block_bytes);
@@ -271,7 +274,6 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
                         mma_u4_f16(s[bb][nn], a[bb], qb[nn][2 * kk + j][0], qb[nn][2 * kk + j][1]);
                     }
             }
-        if (grp + 1 < ng) decode_stage(grp + 1);
 
         float mgrp[2][2] = {{st.m[0][0], st.m[0][1]}, {st.m[1][0], st.m[1][1]}};
 #pragma unroll
@@ -349,6 +351,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
                 for (int nn = 0; nn < 2; ++nn) mma_u4_f16(st.acc[dt][nn], a, pb[nn][0], pb[nn][1]);
             }
         }
+        if (grp + 1 < ng) decode_stage(grp + 1);
     }
     __syncthreads();
 

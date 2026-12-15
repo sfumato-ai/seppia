@@ -14,6 +14,8 @@ namespace seppia::cuda {
 
 inline constexpr std::size_t k_default_pin_headroom_bytes = std::size_t{512} << 20;
 
+bool has_driver() noexcept;
+
 class DeviceBuffer {
   public:
     DeviceBuffer() noexcept = default;
