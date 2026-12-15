@@ -1057,10 +1057,12 @@ __global__ void __launch_bounds__(k_threads)
 ple_dilated_conv_k4d3_commit_kernel(const __nv_bfloat16* __restrict__ conv_in_stash,
                                     float* __restrict__ state, int channels,
                                     const kernels::TreeCommit* __restrict__ commit_dev,
-                                    int linear_count) {
+                                    int linear_count,
+                                    const int32_t* __restrict__ linear_count_dev) {
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (c >= channels) return;
-    const int n = commit_dev ? commit_dev->count : linear_count;
+    const int n = commit_dev ? commit_dev->count
+                             : (linear_count_dev ? *linear_count_dev : linear_count);
     if (n <= 0) return;
 
     const std::size_t C = static_cast<std::size_t>(channels);
@@ -1846,13 +1848,16 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
 
 void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
                                const kernels::TreeCommit* commit_dev, int linear_count,
-                               cudaStream_t stream) {
-    if (channels <= 0 || (commit_dev == nullptr && linear_count <= 0)) return;
+                               cudaStream_t stream, const int32_t* linear_count_dev) {
+    if (channels <= 0 ||
+        (commit_dev == nullptr && linear_count_dev == nullptr && linear_count <= 0)) {
+        return;
+    }
     SEPPIA_CHECK(conv_in_stash != nullptr && state != nullptr,
                  "qwen4::ple_dilated_conv1d_commit: null pointer");
     const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
     ple_dilated_conv_k4d3_commit_kernel<<<grid, k_threads, 0, stream>>>(
-        conv_in_stash, state, channels, commit_dev, linear_count);
+        conv_in_stash, state, channels, commit_dev, linear_count, linear_count_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -738,13 +738,14 @@ template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads, int v_heads,
                              int v_per_k, float eps, const TreeCommit* __restrict__ commit_dev,
-                             int linear_count) {
+                             int linear_count, const int32_t* __restrict__ linear_count_dev) {
     using V = VecTraits<k_head_dim>;
     using Vec = typename V::Vec;
     constexpr int k_elems = V::k_elems;
 
     pdl_wait();
-    const int n = commit_dev ? commit_dev->count : linear_count;
+    const int n = commit_dev ? commit_dev->count
+                             : (linear_count_dev ? *linear_count_dev : linear_count);
     if (n <= 0) {
         pdl_trigger();
         return;
@@ -1249,12 +1250,16 @@ bool recurrent_step_deferred_norm_gated_q8(
 }
 
 void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream) {
+                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                           const int32_t* linear_count_dev) {
     SEPPIA_CHECK(num_layers >= 0 && shape.k_heads > 0 && shape.v_heads > 0 &&
                      (shape.v_heads % shape.k_heads) == 0 &&
                      (shape.head_dim == 128 || shape.head_dim == 64),
                  "gdn::commit_rec_all_layers: invalid shape");
-    if (num_layers == 0 || (commit_dev == nullptr && linear_count <= 0)) return;
+    if (num_layers == 0 ||
+        (commit_dev == nullptr && linear_count_dev == nullptr && linear_count <= 0)) {
+        return;
+    }
     SEPPIA_CHECK(layers_dev != nullptr, "gdn::commit_rec_all_layers: null layers_dev");
     const dim3 grid(static_cast<unsigned>(shape.v_heads),
                     static_cast<unsigned>(shape.head_dim / k_cta_rows),
@@ -1266,16 +1271,19 @@ void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev
                 commit_rec_all_layers_kernel<decltype(hd128_c)::value ? 128 : 64,
                                              decltype(tiled_c)::value, decltype(evict_c)::value>,
                 grid, dim3(k_threads), 0, stream, use_pdl, layers_dev, shape.k_heads,
-                shape.v_heads, shape.v_per_k(), shape.rms_eps, commit_dev, linear_count));
+                shape.v_heads, shape.v_per_k(), shape.rms_eps, commit_dev, linear_count,
+                linear_count_dev));
         },
         shape.head_dim == 128, shape.head_map == HeadMap::tiled, !shape.persist_state_l2);
 }
 
 void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream) {
+                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                       const int32_t* linear_count_dev) {
     commit_conv_all_layers(layers_dev, num_layers, shape.qkv_dim(), shape.conv_k, commit_dev,
-                           linear_count, stream);
-    commit_rec_all_layers(shape, layers_dev, num_layers, commit_dev, linear_count, stream);
+                           linear_count, stream, linear_count_dev);
+    commit_rec_all_layers(shape, layers_dev, num_layers, commit_dev, linear_count, stream,
+                          linear_count_dev);
 }
 
 }  // namespace seppia::kernels::gdn

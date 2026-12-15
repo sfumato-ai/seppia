@@ -103,7 +103,7 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
 
 void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
                                const kernels::TreeCommit* commit_dev, int linear_count,
-                               cudaStream_t stream);
+                               cudaStream_t stream, const int32_t* linear_count_dev = nullptr);
 
 struct PleDeviceParams {
     uint64_t multipliers[k_max_ple_ngram];

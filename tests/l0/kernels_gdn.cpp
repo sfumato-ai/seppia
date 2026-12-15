@@ -889,6 +889,128 @@ bool test_strided_and_fused_norm_gated(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_commit_all_layers_dev_count(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    constexpr int k_layers = 3;
+    constexpr int k_bucket = 32;
+    const std::vector<int> keeps = {1, 7, 16, 32};
+
+    for (int hd : {128, 64}) {
+        for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+            gdn::Shape s{};
+            s.k_heads = 4;
+            s.v_heads = 8;
+            s.head_dim = hd;
+            s.conv_k = 4;
+            s.head_map = hm;
+            const int qkv_dim = s.qkv_dim();
+            const std::size_t conv_elems = s.conv_state_elems();
+            const std::size_t rec_elems = s.recurrent_state_elems();
+
+            std::vector<DeviceArray<uint16_t>> d_qkv_in;
+            std::vector<DeviceArray<uint16_t>> d_qkv_conv;
+            std::vector<DeviceArray<uint16_t>> d_conv_in;
+            std::vector<DeviceArray<uint16_t>> d_ba;
+            std::vector<DeviceArray<float>> d_cw;
+            std::vector<DeviceArray<float>> d_alog;
+            std::vector<DeviceArray<float>> d_dt;
+            std::vector<DeviceArray<float>> d_cs_ref;
+            std::vector<DeviceArray<float>> d_cs_dev;
+            std::vector<DeviceArray<float>> d_rs_ref;
+            std::vector<DeviceArray<float>> d_rs_dev;
+            std::vector<gdn::CommitLayerDesc> h_descs(k_layers);
+
+            for (int l = 0; l < k_layers; ++l) {
+                d_qkv_in.emplace_back(to_bf16(randn_bf16(rng, std::size_t{k_bucket} * qkv_dim, 0.5)));
+                d_qkv_conv.emplace_back(std::size_t{k_bucket} * qkv_dim);
+                d_conv_in.emplace_back(std::size_t{k_bucket} * qkv_dim);
+                d_ba.emplace_back(to_bf16(randn_bf16(rng, std::size_t{k_bucket} * 2 * s.v_heads, 0.4)));
+                d_cw.emplace_back(randn(rng, static_cast<std::size_t>(qkv_dim) * s.conv_k, 0.3));
+                d_alog.emplace_back(randn(rng, s.v_heads, 0.2));
+                d_dt.emplace_back(randn(rng, s.v_heads, 0.2));
+                const auto cs0 = randn(rng, conv_elems, 0.3);
+                const auto rs0 = randn(rng, rec_elems, 0.1);
+                d_cs_ref.emplace_back(cs0);
+                d_cs_dev.emplace_back(cs0);
+                d_rs_ref.emplace_back(rs0);
+                d_rs_dev.emplace_back(rs0);
+
+                gdn::CommitLayerDesc d{};
+                d.qkv_conv = reinterpret_cast<const __nv_bfloat16*>(d_qkv_conv[l].get());
+                d.conv_in = reinterpret_cast<const __nv_bfloat16*>(d_conv_in[l].get());
+                d.b = reinterpret_cast<const __nv_bfloat16*>(d_ba[l].get());
+                d.a = d.b + s.v_heads;
+                d.a_log = d_alog[l].get();
+                d.dt_bias = d_dt[l].get();
+                d.conv_state = d_cs_dev[l].get();
+                d.rec_state = d_rs_dev[l].get();
+                d.qkv_stride = qkv_dim;
+                d.ba_stride = 2 * s.v_heads;
+                d.a_is_neg_exp = false;
+                h_descs[l] = d;
+            }
+            DeviceArray<gdn::CommitLayerDesc> d_descs(h_descs);
+            DeviceArray<int32_t> d_keep(std::vector<int32_t>{0});
+            DeviceArray<uint16_t> d_out_tmp(std::size_t{k_bucket} * s.value_dim());
+            DeviceArray<uint16_t> d_qkv_ref(std::size_t{k_bucket} * qkv_dim);
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(ctx.stream.get(), cudaStreamCaptureModeThreadLocal));
+            gdn::commit_all_layers(s, d_descs.get(), k_layers, nullptr, 0, ctx.stream.get(),
+                                   d_keep.get());
+            CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+
+            for (int keep : keeps) {
+                for (int l = 0; l < k_layers; ++l) {
+                    const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(d_qkv_in[l].get());
+                    gdn::conv1d_silu_deferred(
+                        x_ptr, qkv_dim, d_cw[l].get(), d_cs_dev[l].get(),
+                        reinterpret_cast<__nv_bfloat16*>(d_qkv_conv[l].get()),
+                        reinterpret_cast<__nv_bfloat16*>(d_conv_in[l].get()), k_bucket, qkv_dim,
+                        s.conv_k, nullptr, ctx.stream.get());
+
+                    gdn::conv1d_silu(x_ptr, d_cw[l].get(), d_cs_ref[l].get(), d_cs_ref[l].get(),
+                                     reinterpret_cast<__nv_bfloat16*>(d_qkv_ref.get()), keep,
+                                     qkv_dim, s.conv_k, ctx.stream.get());
+                    const auto* q_r = reinterpret_cast<const __nv_bfloat16*>(d_qkv_ref.get());
+                    const auto* ba_r = reinterpret_cast<const __nv_bfloat16*>(d_ba[l].get());
+                    gdn::recurrent_step_fused(
+                        s, q_r, q_r + s.key_dim(), q_r + 2 * s.key_dim(), qkv_dim, qkv_dim, qkv_dim,
+                        ba_r + s.v_heads, ba_r, d_alog[l].get(), d_dt[l].get(), false,
+                        d_rs_ref[l].get(), d_rs_ref[l].get(),
+                        reinterpret_cast<__nv_bfloat16*>(d_out_tmp.get()), keep, ctx.stream.get(),
+                        nullptr, -1, 0, 2 * s.v_heads);
+                }
+                const int32_t keep32 = keep;
+                CUDA_CHECK(cudaMemcpyAsync(d_keep.get(), &keep32, sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream.get()));
+                ctx.sync();
+
+                for (int l = 0; l < k_layers; ++l) {
+                    const auto cs_r = d_cs_ref[l].download();
+                    const auto cs_d = d_cs_dev[l].download();
+                    const auto rs_r = d_rs_ref[l].download();
+                    const auto rs_d = d_rs_dev[l].download();
+                    if (cs_r != cs_d) ok = false;
+                    float max_diff = 0.0f;
+                    for (std::size_t i = 0; i < rs_r.size(); ++i) {
+                        max_diff = std::max(max_diff, std::fabs(rs_r[i] - rs_d[i]));
+                    }
+                    if (max_diff > 1e-5f) ok = false;
+                }
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            std::printf("%s commit_all_layers_dev_count hd=%d %s\n", ok ? "PASS" : "FAIL", hd,
+                        hm == gdn::HeadMap::tiled ? "tiled" : "grouped");
+        }
+    }
+    return ok;
+}
+
 void run_bench(GpuContext& ctx) {
     gdn::Shape s{};
     constexpr int k_layers = 30;
@@ -1098,6 +1220,7 @@ int main(int argc, char** argv) {
         }
         ok &= test_rms_norm_gated_sigmoid(ctx, rng);
         ok &= test_strided_and_fused_norm_gated(ctx, rng);
+        ok &= test_commit_all_layers_dev_count(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
         if (bench) run_bench(ctx);
     });

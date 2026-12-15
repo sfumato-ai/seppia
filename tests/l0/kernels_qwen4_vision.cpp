@@ -910,6 +910,66 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     return ok;
 }
 
+bool test_ple_dilated_conv1d_commit_dev_count(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_channels = 512;
+    constexpr int k_conv_k = 4;
+    constexpr int k_dilation = 3;
+    constexpr int k_hist = (k_conv_k - 1) * k_dilation;
+    constexpr int k_bucket = 32;
+    const std::vector<int> keeps = {1, 5, 9, 16, 32};
+
+    const auto x_norm = to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_bucket) * k_channels, 0.5));
+    const auto gated = to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_bucket) * k_channels, 0.5));
+    const auto conv_w = randn(rng, static_cast<std::size_t>(k_channels) * k_conv_k, 0.4);
+    const auto state0 = randn(rng, static_cast<std::size_t>(k_hist) * k_channels, 0.3);
+
+    DeviceArray<uint16_t> d_x(x_norm);
+    DeviceArray<uint16_t> d_g(gated);
+    DeviceArray<uint16_t> d_hc_ref(static_cast<std::size_t>(k_bucket) * k_channels);
+    DeviceArray<uint16_t> d_hc_dev(static_cast<std::size_t>(k_bucket) * k_channels);
+    DeviceArray<uint16_t> d_stash(static_cast<std::size_t>(k_bucket) * k_channels);
+    DeviceArray<float> d_w(conv_w);
+    DeviceArray<float> d_s_ref(state0);
+    DeviceArray<float> d_s_dev(state0);
+    DeviceArray<int32_t> d_keep(std::vector<int32_t>{0});
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(ctx.stream.get(), cudaStreamCaptureModeThreadLocal));
+    q4k::ple_dilated_conv1d_commit(reinterpret_cast<const __nv_bfloat16*>(d_stash.get()),
+                                   d_s_dev.get(), k_channels, nullptr, 0, ctx.stream.get(),
+                                   d_keep.get());
+    CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+
+    bool ok = true;
+    for (int keep : keeps) {
+        q4k::ple_dilated_conv1d_silu_add_deferred(
+            reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_g.get()), d_w.get(), d_s_dev.get(),
+            reinterpret_cast<__nv_bfloat16*>(d_hc_dev.get()),
+            reinterpret_cast<__nv_bfloat16*>(d_stash.get()), k_bucket, k_channels, k_conv_k,
+            k_dilation, nullptr, ctx.stream.get());
+        const int32_t keep32 = keep;
+        CUDA_CHECK(cudaMemcpyAsync(d_keep.get(), &keep32, sizeof(int32_t), cudaMemcpyHostToDevice,
+                                   ctx.stream.get()));
+        CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream.get()));
+
+        q4k::ple_dilated_conv1d_silu_add(
+            reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+            reinterpret_cast<const __nv_bfloat16*>(d_g.get()), d_w.get(), d_s_ref.get(),
+            d_s_ref.get(), reinterpret_cast<__nv_bfloat16*>(d_hc_ref.get()), keep, k_channels,
+            k_conv_k, k_dilation, ctx.stream.get(), nullptr, -1, 0);
+        ctx.sync();
+        if (d_s_ref.download() != d_s_dev.download()) ok = false;
+    }
+
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    std::printf("%s ple_dilated_conv1d_commit_dev_count (graphed)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool test_hc_pre_mix_and_scale_unpad(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
     constexpr int k_hidden = 2048;
@@ -1099,6 +1159,7 @@ int main() {
                 }
             }
         }
+        ok &= test_ple_dilated_conv1d_commit_dev_count(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

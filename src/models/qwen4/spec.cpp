@@ -111,23 +111,18 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
     TokenConstraint* constraint, draft::Drafter& drafter) {
     const int m = static_cast<int>(batch_tokens.size());
     const int k_draft = m - 1;
-    WidePassOut wp = run_wide_layers(batch_tokens, round_pos, 0, need_dflash_taps, true);
-
-    WideVerifyOut out{0, 0, wp.taps_ptr, std::move(wp.stash)};
-    const nn::LmHead lm_head = make_lm_head();
     const bool is_greedy = sampler.params.temperature <= 0.0f;
     const bool constrain_active = (constraint != nullptr && constraint->is_active());
-    const bool use_s8tc_greedy =
+    const bool use_greedy_wide_head =
         is_greedy && !modifier.is_active() && !constrain_active &&
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1) &&
-        kernels::dense::s8tc_q6k_topk_scratch_bytes(m, weights_->lm_head.cols, model_.vocab_size,
-                                                    1) <= state_->decode_scratch.capacity_bytes();
-    const bool use_pruned_greedy =
-        !use_s8tc_greedy && is_greedy && state_->pruned_unembed.ready && !modifier.is_active() &&
-        !constrain_active;
-    const bool use_q6k_greedy =
-        !use_s8tc_greedy && !use_pruned_greedy && is_greedy && !modifier.is_active() &&
-        !constrain_active && kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+        (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1) ||
+         state_->pruned_unembed.ready);
+    const HeadMode wide_head =
+        use_greedy_wide_head ? HeadMode::pruned_argmax : HeadMode::full_logits;
+    WidePassOut wp = run_wide_layers(batch_tokens, round_pos, need_dflash_taps, wide_head);
+
+    WideVerifyOut out{0, 0, wp.taps_ptr};
+    const nn::LmHead lm_head = make_lm_head();
     const std::size_t s8tc_topk_need =
         (!is_greedy && sampler.params.top_k >= 1 &&
          kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, sampler.params.top_k))
@@ -150,78 +145,65 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, sampler.params.top_k);
     const uint64_t rng_start = rng.counter;
     const int c_mark = constrain_active ? constraint->checkpoint() : 0;
-    const bool batch_fast_head = !constrain_active &&
-                                 (use_s8tc_greedy || use_q6k_greedy || use_pruned_greedy ||
-                                  use_s8tc_topk || use_q6k_topk || use_pruned_topk);
+    const bool batch_fast_head =
+        use_greedy_wide_head ||
+        (!constrain_active && (use_s8tc_topk || use_q6k_topk || use_pruned_topk));
     if (batch_fast_head) {
-        if (use_s8tc_greedy) {
-            kernels::dense::s8tc_q6k_topk(wp.final_h.data, m, weights_->lm_head, model_.vocab_size,
-                                          1, state_->dev_argmax, nullptr,
-                                          state_->decode_scratch.data(),
-                                          state_->decode_scratch.capacity_bytes(), cfg_.facts,
-                                          cfg_.profile.precision.paths, stream_.get());
-        } else if (use_s8tc_topk) {
-            nn::Ctx lm_ctx = nn::Ctx::over(state_->decode_scratch.data(),
-                                           state_->decode_scratch.capacity_bytes(), stream_.get());
-            auto ids_t = lm_ctx.alloc<int32_t>(m, sampler.params.top_k);
-            auto vals_t = lm_ctx.alloc<float>(m, sampler.params.top_k);
-            auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-                m, weights_->lm_head.cols, model_.vocab_size, sampler.params.top_k));
-            kernels::dense::s8tc_q6k_topk(wp.final_h.data, m, weights_->lm_head, model_.vocab_size,
-                                          sampler.params.top_k, ids_t.data, vals_t.data, ws.data,
-                                          ws.bytes, cfg_.facts, cfg_.profile.precision.paths,
-                                          stream_.get());
-            kernels::head::SamplerRng batch_rng{rng.seed, rng_start};
-            kernels::head::sample_topk(ids_t.data, vals_t.data, m, sampler.params.top_k,
-                                       sampler.params, batch_rng, state_->dev_argmax,
-                                       stream_.get());
-        } else {
-            for (int off = 0; off < m; off += k_max_decode_m) {
-                const int slice_m = std::min(k_max_decode_m, m - off);
-                nn::Ctx lm_ctx = nn::Ctx::over(
-                    state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(),
-                    stream_.get());
-                const nn::Tensor<const __nv_bfloat16> h_slice{
-                    wp.final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
-                    model_.hidden};
-                kernels::head::SamplerRng slice_rng{rng.seed,
-                                                    rng_start + static_cast<uint64_t>(off)};
-                if (use_q6k_greedy &&
-                    kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, slice_m, 1)) {
-                    auto sc = lm_ctx.scope();
-                    auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-                        slice_m, weights_->lm_head.cols, model_.vocab_size, 1));
-                    kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
-                                                  model_.vocab_size, 1, state_->dev_argmax + off,
-                                                  nullptr, ws.data, ws.bytes, cfg_.facts,
-                                                  cfg_.profile.precision.paths, stream_.get());
-                } else if (use_pruned_greedy) {
-                    kernels::head::pruned::argmax(
-                        h_slice.data, slice_m, state_->pruned_unembed.weights,
-                        state_->pruned_unembed.index, state_->dev_argmax + off,
-                        state_->pruned_unembed.ws, stream_.get(), nullptr, 0.0f);
-                } else if (use_q6k_topk && kernels::dense::supports_s8tc_q6k_topk(
-                                               weights_->lm_head, slice_m, sampler.params.top_k)) {
-                    auto sc = lm_ctx.scope();
-                    auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
-                        slice_m, weights_->lm_head.cols, model_.vocab_size, sampler.params.top_k));
-                    kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
-                                                  model_.vocab_size, sampler.params.top_k,
-                                                  state_->dev_topk_ids, state_->dev_topk_vals,
-                                                  ws.data, ws.bytes, cfg_.facts,
-                                                  cfg_.profile.precision.paths, stream_.get());
-                    kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
-                                               sampler.params.top_k, sampler.params, slice_rng,
-                                               state_->dev_argmax + off, stream_.get());
-                } else {
-                    kernels::head::pruned::topk(h_slice.data, slice_m, sampler.params.top_k,
-                                                state_->pruned_unembed.weights,
-                                                state_->pruned_unembed.index, state_->dev_topk_ids,
-                                                state_->dev_topk_vals, state_->pruned_unembed.ws,
-                                                stream_.get(), nullptr, false);
-                    kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
-                                               sampler.params.top_k, sampler.params, slice_rng,
-                                               state_->dev_argmax + off, stream_.get());
+        if (!use_greedy_wide_head) {
+            if (use_s8tc_topk) {
+                nn::Ctx lm_ctx = nn::Ctx::over(state_->decode_scratch.data(),
+                                               state_->decode_scratch.capacity_bytes(),
+                                               stream_.get());
+                auto ids_t = lm_ctx.alloc<int32_t>(m, sampler.params.top_k);
+                auto vals_t = lm_ctx.alloc<float>(m, sampler.params.top_k);
+                auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                    m, weights_->lm_head.cols, model_.vocab_size, sampler.params.top_k));
+                kernels::dense::s8tc_q6k_topk(wp.final_h.data, m, weights_->lm_head,
+                                              model_.vocab_size, sampler.params.top_k, ids_t.data,
+                                              vals_t.data, ws.data, ws.bytes, cfg_.facts,
+                                              cfg_.profile.precision.paths, stream_.get());
+                kernels::head::SamplerRng batch_rng{rng.seed, rng_start};
+                kernels::head::sample_topk(ids_t.data, vals_t.data, m, sampler.params.top_k,
+                                           sampler.params, batch_rng, state_->dev_argmax,
+                                           stream_.get());
+            } else {
+                for (int off = 0; off < m; off += k_max_decode_m) {
+                    const int slice_m = std::min(k_max_decode_m, m - off);
+                    nn::Ctx lm_ctx = nn::Ctx::over(
+                        state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(),
+                        stream_.get());
+                    const nn::Tensor<const __nv_bfloat16> h_slice{
+                        wp.final_h.data + static_cast<std::size_t>(off) * model_.hidden, slice_m,
+                        model_.hidden};
+                    kernels::head::SamplerRng slice_rng{rng.seed,
+                                                        rng_start + static_cast<uint64_t>(off)};
+                    if (use_q6k_topk && kernels::dense::supports_s8tc_q6k_topk(
+                                            weights_->lm_head, slice_m, sampler.params.top_k)) {
+                        auto sc = lm_ctx.scope();
+                        auto ws = lm_ctx.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+                            slice_m, weights_->lm_head.cols, model_.vocab_size,
+                            sampler.params.top_k));
+                        kernels::dense::s8tc_q6k_topk(h_slice.data, slice_m, weights_->lm_head,
+                                                      model_.vocab_size, sampler.params.top_k,
+                                                      state_->dev_topk_ids, state_->dev_topk_vals,
+                                                      ws.data, ws.bytes, cfg_.facts,
+                                                      cfg_.profile.precision.paths, stream_.get());
+                        kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                                   slice_m, sampler.params.top_k, sampler.params,
+                                                   slice_rng, state_->dev_argmax + off,
+                                                   stream_.get());
+                    } else {
+                        kernels::head::pruned::topk(h_slice.data, slice_m, sampler.params.top_k,
+                                                    state_->pruned_unembed.weights,
+                                                    state_->pruned_unembed.index,
+                                                    state_->dev_topk_ids, state_->dev_topk_vals,
+                                                    state_->pruned_unembed.ws, stream_.get(),
+                                                    nullptr, false);
+                        kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                                   slice_m, sampler.params.top_k, sampler.params,
+                                                   slice_rng, state_->dev_argmax + off,
+                                                   stream_.get());
+                    }
                 }
             }
         }
@@ -591,7 +573,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int accepted = 0;
         int32_t next_tok = 0;
         const uint16_t* round_taps_ptr = taps_dev;
-        WideDeferredStash wide_stash{};
         flush_pending_tree_commit();
 
         if (is_wide) {
@@ -604,7 +585,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
             accepted = wv.accepted;
             next_tok = wv.next_tok;
             round_taps_ptr = wv.taps_ptr;
-            wide_stash = std::move(wv.stash);
         } else if (is_tree) {
             const auto* tree_spec_dev =
                 static_cast<const kernels::TreeSpec*>(prop.tree_spec_dev);
@@ -825,7 +805,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int keep_acc = terminal ? std::max(0, emit_n - 1) : keep_round_acc;
 
         if (is_wide) {
-            commit_wide_deferred(wide_stash, keep_acc + 1, round_pos);
+            commit_wide_deferred(k_draft + 1, keep_acc + 1, round_pos);
         } else if (is_tree) {
             if (keep_acc < accepted) {
                 *state_->host_commit_count_pinned = keep_acc + 1;

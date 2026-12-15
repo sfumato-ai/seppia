@@ -145,6 +145,7 @@ struct QsaIndexAppendBatch {
     int tokens = 0;
     int64_t pos0 = 0;
     const int64_t* pos_dev = nullptr;
+    const int32_t* tokens_dev = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppendBatch>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppendBatch>);
@@ -230,19 +231,24 @@ static_assert(!std::is_polymorphic_v<GqaCompactKv>);
 
 void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stream stream);
 
-struct GqaRestoreSealWin {
+struct GqaSealWinCopy {
     int64_t begin_pos = 0;
     int64_t end_pos = 0;
+    const int64_t* pos_dev = nullptr;
+    const int32_t* offset_dev = nullptr;
+    const int32_t* tokens_dev = nullptr;
+    int32_t total_tokens = 0;
     int layers = 0;
-    const void* backup_base = nullptr;
+    void* backup_base = nullptr;
     void* k_win[kv::k_max_full_visits]{};
     void* v_win[kv::k_max_full_visits]{};
     GqaShape shape{};
 };
-static_assert(std::is_trivially_copyable_v<GqaRestoreSealWin>);
-static_assert(!std::is_polymorphic_v<GqaRestoreSealWin>);
+static_assert(std::is_trivially_copyable_v<GqaSealWinCopy>);
+static_assert(!std::is_polymorphic_v<GqaSealWinCopy>);
 
-void gqa_restore_seal_win(const GqaRestoreSealWin& args, Stream stream);
+void gqa_backup_seal_win(const GqaSealWinCopy& args, Stream stream);
+void gqa_restore_seal_win(const GqaSealWinCopy& args, Stream stream);
 
 struct GqaPrefill {
     const void* q = nullptr;

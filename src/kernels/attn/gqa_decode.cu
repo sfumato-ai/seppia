@@ -104,10 +104,25 @@ gqa_compact_kv_seal_kernel(GqaCompactKv args, const TreeCommit* __restrict__ com
     }
 }
 
+template <bool k_restore>
 __global__ void __launch_bounds__(256)
-gqa_restore_seal_win_kernel(GqaRestoreSealWin args) {
-    const int64_t lo = args.begin_pos > k_seal_sink ? args.begin_pos : k_seal_sink;
-    if (lo >= args.end_pos) return;
+gqa_seal_win_copy_kernel(GqaSealWinCopy args) {
+    int64_t begin = args.begin_pos;
+    int64_t end = args.end_pos;
+    if (args.pos_dev != nullptr || args.offset_dev != nullptr || args.tokens_dev != nullptr) {
+        const int64_t p0 = args.pos_dev != nullptr ? *args.pos_dev : args.begin_pos;
+        const int32_t skip = args.offset_dev != nullptr ? *args.offset_dev : 0;
+        const int32_t total = args.tokens_dev != nullptr ? *args.tokens_dev : args.total_tokens;
+        const int32_t clamped_skip = skip > 0 ? skip : 0;
+        const int32_t clamped_total =
+            total > k_seal_ring ? k_seal_ring : (total > 0 ? total : 0);
+        begin = p0 + clamped_skip;
+        end = p0 + clamped_total;
+    }
+    const int64_t lo = begin > k_seal_sink ? begin : k_seal_sink;
+    if (lo >= end) return;
+    if (end - lo > k_seal_ring) end = lo + k_seal_ring;
+
     const int layer = static_cast<int>(blockIdx.x);
     const int g = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(threadIdx.x);
@@ -115,19 +130,24 @@ gqa_restore_seal_win_kernel(GqaRestoreSealWin args) {
 
     const std::size_t visit_elems =
         static_cast<std::size_t>(args.shape.kv_heads) * k_seal_ring * k_gqa_d;
-    const auto* const bak_base =
-        static_cast<const uint16_t*>(args.backup_base) +
+    auto* const bak_base =
+        static_cast<uint16_t*>(args.backup_base) +
         static_cast<std::size_t>(layer) * 2 * visit_elems;
-    const uint16_t* const bak_k = bak_base;
-    const uint16_t* const bak_v = bak_base + visit_elems;
-    auto* const dst_k = static_cast<uint16_t*>(args.k_win[layer]);
-    auto* const dst_v = static_cast<uint16_t*>(args.v_win[layer]);
-    for (int64_t pos = lo; pos < args.end_pos; ++pos) {
+    uint16_t* const bak_k = bak_base;
+    uint16_t* const bak_v = bak_base + visit_elems;
+    auto* const win_k = static_cast<uint16_t*>(args.k_win[layer]);
+    auto* const win_v = static_cast<uint16_t*>(args.v_win[layer]);
+    for (int64_t pos = lo; pos < end; ++pos) {
         const std::size_t rslot =
             static_cast<std::size_t>((pos - k_seal_sink) & (k_seal_ring - 1));
         const std::size_t off = (static_cast<std::size_t>(g) * k_seal_ring + rslot) * k_gqa_d + d;
-        dst_k[off] = bak_k[off];
-        dst_v[off] = bak_v[off];
+        if constexpr (k_restore) {
+            win_k[off] = bak_k[off];
+            win_v[off] = bak_v[off];
+        } else {
+            bak_k[off] = win_k[off];
+            bak_v[off] = win_v[off];
+        }
     }
 }
 
@@ -2296,19 +2316,39 @@ void gqa_compact_kv(const GqaCompactKv& args, const TreeCommit* commit_dev, Stre
     CUDA_CHECK(cudaGetLastError());
 }
 
-void gqa_restore_seal_win(const GqaRestoreSealWin& args, Stream stream) {
-    if (args.layers <= 0 || args.begin_pos >= args.end_pos) return;
-    validate_gqa_shape(args.shape, "gqa_restore_seal_win: invalid shape");
+template <bool k_restore>
+void launch_gqa_seal_win_copy(const GqaSealWinCopy& args, Stream stream) {
+    if (args.layers <= 0) return;
+    const bool has_dev_args =
+        args.pos_dev != nullptr || args.offset_dev != nullptr || args.tokens_dev != nullptr;
+    if (!has_dev_args) {
+        if (args.begin_pos >= args.end_pos) return;
+        SEPPIA_CHECK(args.end_pos - args.begin_pos <= kv::k_seal_ring_tokens,
+                     "gqa_seal_win_copy: span exceeds k_seal_ring_tokens");
+    } else if (args.tokens_dev == nullptr) {
+        SEPPIA_CHECK(args.total_tokens >= 0 && args.total_tokens <= kv::k_seal_ring_tokens,
+                     "gqa_seal_win_copy: total_tokens out of range");
+    }
+    validate_gqa_shape(args.shape, k_restore ? "gqa_restore_seal_win: invalid shape"
+                                             : "gqa_backup_seal_win: invalid shape");
     SEPPIA_CHECK(args.layers <= kv::k_max_full_visits && args.backup_base != nullptr,
-                 "gqa_restore_seal_win: invalid args");
+                 "gqa_seal_win_copy: invalid args");
     for (int l = 0; l < args.layers; ++l) {
         SEPPIA_CHECK(args.k_win[l] != nullptr && args.v_win[l] != nullptr,
-                     "gqa_restore_seal_win: null win pointer");
+                     "gqa_seal_win_copy: null win pointer");
     }
     const dim3 grid(static_cast<unsigned>(args.layers), static_cast<unsigned>(args.shape.kv_heads));
     auto s = static_cast<cudaStream_t>(stream);
-    gqa_restore_seal_win_kernel<<<grid, 256, 0, s>>>(args);
+    gqa_seal_win_copy_kernel<k_restore><<<grid, 256, 0, s>>>(args);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void gqa_backup_seal_win(const GqaSealWinCopy& args, Stream stream) {
+    launch_gqa_seal_win_copy<false>(args, stream);
+}
+
+void gqa_restore_seal_win(const GqaSealWinCopy& args, Stream stream) {
+    launch_gqa_seal_win_copy<true>(args, stream);
 }
 
 }  // namespace seppia::kernels::attn

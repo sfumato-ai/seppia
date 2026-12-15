@@ -227,6 +227,9 @@ __global__ void __launch_bounds__(k_append_nt)
 qsa_append_blocks_batch_kernel(QsaIndexAppendBatch args, float neg_2_log_theta_over_d) {
     __shared__ float s_vec[k_append_nw][k_qsa_head_dim];
 
+    const int tokens = args.tokens_dev != nullptr ? *args.tokens_dev : args.tokens;
+    if (tokens <= 0) return;
+
     const int f = static_cast<int>(blockIdx.y);
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
@@ -237,7 +240,7 @@ qsa_append_blocks_batch_kernel(QsaIndexAppendBatch args, float neg_2_log_theta_o
     uint8_t* k_pool_fp8 = args.k_pool_fp8[f];
 
     const int64_t b_start = p0 / args.compress_ratio;
-    const int64_t b_end = (p0 + args.tokens) / args.compress_ratio;
+    const int64_t b_end = (p0 + tokens) / args.compress_ratio;
     const int64_t b = b_start + static_cast<int64_t>(blockIdx.x) * k_append_nw + warp;
     if (b < b_end) {
         qsa_append_one_block(k_raw, k_norm_weight, args.norm_eps, args.rotary_dim,
@@ -246,17 +249,19 @@ qsa_append_blocks_batch_kernel(QsaIndexAppendBatch args, float neg_2_log_theta_o
     }
     if constexpr (SaveTail) {
         __syncthreads();
-        if (warp == 0) qsa_save_tail_warp(k_raw, args.compress_ratio, args.tokens, p0, k_raw_tail, lane);
+        if (warp == 0) qsa_save_tail_warp(k_raw, args.compress_ratio, tokens, p0, k_raw_tail, lane);
     }
 }
 
 __global__ void __launch_bounds__(32)
 qsa_save_tail_batch_kernel(QsaIndexAppendBatch args) {
+    const int tokens = args.tokens_dev != nullptr ? *args.tokens_dev : args.tokens;
+    if (tokens <= 0) return;
     const int f = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     const int64_t p0 = args.pos_dev != nullptr ? *args.pos_dev : args.pos0;
     qsa_save_tail_warp(static_cast<const uint16_t*>(args.k_raw[f]), args.compress_ratio,
-                       args.tokens, p0, args.k_raw_tail[f], lane);
+                       tokens, p0, args.k_raw_tail[f], lane);
 }
 
 enum class PackAppendKind : int { bf16 = 0, fp8 = 1, seal = 2 };
@@ -1954,7 +1959,9 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
 }
 
 void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream) {
-    if (args.tokens <= 0 || args.layers <= 0) return;
+    if (args.layers <= 0) return;
+    if (args.tokens_dev == nullptr && args.tokens <= 0) return;
+    SEPPIA_CHECK(args.tokens > 0, "qsa_index_append_batch: tokens bound must be > 0");
     SEPPIA_CHECK(args.layers <= kv::k_max_full_visits,
                  "qsa_index_append_batch: layer count exceeds k_max_full_visits");
     SEPPIA_CHECK(args.head_dim == k_qsa_head_dim, "qsa_index_append_batch: head_dim must be 128");
@@ -1979,7 +1986,7 @@ void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream) {
             : 0.0f;
 
     const int64_t max_new_blocks =
-        args.pos_dev != nullptr
+        (args.pos_dev != nullptr || args.tokens_dev != nullptr)
             ? (static_cast<int64_t>(args.tokens + args.compress_ratio - 1) / args.compress_ratio + 1)
             : ((args.pos0 + args.tokens) / args.compress_ratio - args.pos0 / args.compress_ratio);
     if (max_new_blocks > 0 && max_new_blocks <= k_append_nw) {

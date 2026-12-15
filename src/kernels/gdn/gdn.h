@@ -178,13 +178,15 @@ static_assert(!std::is_polymorphic_v<CommitLayerDesc>);
 
 void commit_conv_all_layers(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                             int conv_k, const TreeCommit* commit_dev, int linear_count,
-                            cudaStream_t stream);
+                            cudaStream_t stream, const int32_t* linear_count_dev = nullptr);
 
 void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream);
+                           const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                           const int32_t* linear_count_dev = nullptr);
 
 void commit_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
-                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream);
+                       const TreeCommit* commit_dev, int linear_count, cudaStream_t stream,
+                       const int32_t* linear_count_dev = nullptr);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 

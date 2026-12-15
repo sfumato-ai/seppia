@@ -50,6 +50,14 @@ namespace seppia::models::qwen4 {
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
+inline constexpr std::array<int, 4> k_wide_buckets = {16, 32, 64, 128};
+
+constexpr int wide_bucket_index(int n) noexcept {
+    for (std::size_t i = 0; i < k_wide_buckets.size(); ++i) {
+        if (k_wide_buckets[i] == n) return static_cast<int>(i);
+    }
+    return -1;
+}
 
 struct MoeCachePlane {
     cuda::Heap heap;
@@ -231,13 +239,27 @@ struct WideGraphKey {
     int n = 16;
     bool sparse_qsa = false;
     bool record_taps = false;
-    bool need_final_h = false;
+    HeadMode head_mode = HeadMode::full_logits;
     bool operator==(const WideGraphKey&) const noexcept = default;
 };
 
 struct WideGraphPayload {
     __nv_bfloat16* final_h = nullptr;
 };
+
+struct WideCommitGraphKey {
+    int n = 16;
+    bool operator==(const WideCommitGraphKey&) const noexcept = default;
+};
+
+struct WideCommitArgs {
+    int64_t pos0 = 0;
+    int32_t keep_tokens = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(WideCommitArgs) == 16);
+static_assert(std::is_trivially_copyable_v<WideCommitArgs>);
+static_assert(!std::is_polymorphic_v<WideCommitArgs>);
 
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
@@ -280,8 +302,8 @@ struct State {
     std::vector<__nv_bfloat16*> gdn_ba_stash;
     __nv_bfloat16* ple_conv_in_stash = nullptr;
     kernels::gdn::CommitLayerDesc* dev_gdn_commit_descs = nullptr;
-    kernels::gdn::CommitLayerDesc* dev_wide_commit_descs = nullptr;
-    float* wide_qsa_tail_ckpt = nullptr;
+    std::array<kernels::gdn::CommitLayerDesc*, k_wide_buckets.size()> dev_wide_commit_descs{};
+    WideCommitArgs* dev_wide_commit_args = nullptr;
     kernels::TreeSpec* dev_tree_spec = nullptr;
     kernels::TreeCommit* dev_tree_commit = nullptr;
     std::array<__nv_bfloat16*, kv::k_max_full_visits> qsa_k_idx_stash{};
@@ -391,7 +413,7 @@ struct State {
     int32_t* host_emitted_pinned = nullptr;
     int32_t* host_commit_count_pinned = nullptr;
     int32_t* host_wide_tokens_pinned[2] = {nullptr, nullptr};
-    kernels::gdn::CommitLayerDesc* host_wide_commit_descs_pinned = nullptr;
+    WideCommitArgs* host_wide_commit_args_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
     model::PrunedHead pruned_unembed;
@@ -524,6 +546,12 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
+    void populate_wide_commit_descs();
+    void clear_all_graphs() noexcept {
+        graphs_.clear();
+        wide_graphs_.clear();
+        wide_commit_graphs_.clear();
+    }
     bool can_use_pruned_unembed() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
@@ -579,35 +607,35 @@ class Qwen4Runtime final : public ModelRuntime {
                    const int32_t* ple_tokens_dev = nullptr) const;
 
     struct WideDeferredStash {
+        void* seal_win_bak = nullptr;
         std::vector<__nv_bfloat16*> gdn_qkv;
         std::vector<__nv_bfloat16*> gdn_conv_in;
         std::vector<__nv_bfloat16*> gdn_ba;
         __nv_bfloat16* ple_conv_in = nullptr;
         std::array<__nv_bfloat16*, kv::k_max_full_visits> qsa_k_idx{};
-        int total_tokens = 0;
     };
 
     struct WidePassOut {
         nn::Tensor<__nv_bfloat16> final_h{};
         const uint16_t* taps_ptr = nullptr;
-        WideDeferredStash stash{};
     };
 
     struct WideVerifyOut {
         int accepted = 0;
         int32_t next_tok = 0;
         const uint16_t* taps_ptr = nullptr;
-        WideDeferredStash stash{};
     };
 
+    WideDeferredStash layout_wide_stash(nn::Ctx& c, int n) const;
+    void emit_wide_greedy_head(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> final_h) const;
     void emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, bool sparse_qsa = true,
                           HeadMode head_mode = HeadMode::full_logits, int pruned_top_k = 0,
                           const kernels::TreeSpec* tree_spec_dev = nullptr) const;
     const float* run_decode_impl(int m, bool allow_graph, bool deferred_commit,
                                  HeadMode head_mode = HeadMode::full_logits, int pruned_top_k = 0,
                                  const kernels::TreeSpec* tree_spec_dev = nullptr);
-    WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, int pinned_slot,
-                                bool record_taps, bool need_final_h);
+    WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, bool record_taps,
+                                HeadMode head_mode);
     WideVerifyOut verify_wide_round(std::span<const int32_t> batch_tokens, int round_pos,
                                     bool need_dflash_taps, const nn::Sampler& sampler,
                                     kernels::head::SamplerRng& rng,
@@ -619,7 +647,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                 Stream commit_stream = nullptr, int round_pos = -1);
     void commit_decode_tree(int keep_tokens, int round_pos, bool need_dflash_taps,
                             Stream commit_stream = nullptr, bool taps_already_compacted = false);
-    void commit_wide_deferred(const WideDeferredStash& ws, int keep_tokens, int round_pos);
+    void commit_wide_deferred(int total_tokens, int keep_tokens, int round_pos);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
     void sync_pending_draft_prompt() noexcept;
 
@@ -637,6 +665,7 @@ class Qwen4Runtime final : public ModelRuntime {
     bool wants_raw_hc_ = false;
     model::GraphCache<GraphKey, std::monostate, 64> graphs_;
     model::GraphCache<WideGraphKey, WideGraphPayload, 32> wide_graphs_;
+    model::GraphCache<WideCommitGraphKey, std::monostate, 16> wide_commit_graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };
