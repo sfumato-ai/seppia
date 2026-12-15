@@ -1,13 +1,13 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/dense/dense.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -313,14 +313,7 @@ void launch_w8a8_cfg(int ctas, const uint8_t* x, const uint8_t* w, uint16_t* y,
     constexpr int k_threads = k_wm * k_wn * 32;
     auto fn = w8a8_gemm_bf16_kernel<k_bm, k_bn, k_bk, k_wm, k_wn, k_stages, k_min_ctas, k_sign_mag>;
     if constexpr (k_smem_bytes > 32768) {
-        int dev = 0;
-        CUDA_CHECK(cudaGetDevice(&dev));
-        static std::atomic<int> max_smem[16]{};
-        if (dev < 0 || dev >= 16 || max_smem[dev].load(std::memory_order_relaxed) < k_smem_bytes) {
-            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            k_smem_bytes));
-            if (dev >= 0 && dev < 16) max_smem[dev].store(k_smem_bytes, std::memory_order_relaxed);
-        }
+        set_dynamic_smem_once(fn, k_smem_bytes);
     }
     fn<<<static_cast<unsigned>(ctas), k_threads, k_smem_bytes, stream>>>(
         x, args.ldx, w, args.ldw, args.x_scales, args.w_scales, y, args.ldy, args.m, args.n,

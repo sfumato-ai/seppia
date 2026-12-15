@@ -20,8 +20,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -817,130 +815,6 @@ void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
     }
 }
 
-void run_w8a8_bench(const GpuContext& gpu) {
-    struct Shape {
-        int m;
-        int n;
-        int k;
-        const char* tag;
-    };
-    const Shape shapes[] = {
-        {128, 2048, 2048, "M128_2048x2048"},
-        {128, 8192, 2048, "M128_8192x2048"},
-        {256, 2048, 4096, "M256_2048x4096"},
-        {512, 6144, 2304, "M512_6144x2304"},
-        {1024, 4096, 2048, "M1024_4096x2048"},
-        {2048, 260, 8192, "q4_hc_down"},
-        {2048, 8192, 256, "q4_hc_up"},
-        {2048, 512, 2048, "q4_sh_gate"},
-        {2048, 2048, 512, "q4_sh_down"},
-        {2048, 2048, 4096, "q4_ssm_out"},
-        {2048, 9216, 2048, "q4_qsa_qkv"},
-        {2048, 12288, 2048, "q4_gdn_qkvz"},
-        {2048, 8600, 2304, "i2_wproj"},
-        {2048, 2304, 3072, "i2_wo"},
-        {4096, 4096, 4096, "M4096_4096x4096"},
-        {4096, 10240, 2048, "M4096_10240x2048"},
-    };
-    cuda::DeviceBuffer blas_ws(kernels::blas::k_default_workspace_bytes);
-    cudaEvent_t e0 = nullptr;
-    cudaEvent_t e1 = nullptr;
-    CUDA_CHECK(cudaEventCreate(&e0));
-    CUDA_CHECK(cudaEventCreate(&e1));
-
-    auto time_ms = [&](auto&& fn, int warm, int iters) -> double {
-        for (int i = 0; i < warm; ++i) fn();
-        CUDA_CHECK(cudaEventRecord(e0, gpu.stream.get()));
-        for (int i = 0; i < iters; ++i) fn();
-        CUDA_CHECK(cudaEventRecord(e1, gpu.stream.get()));
-        CUDA_CHECK(cudaEventSynchronize(e1));
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
-        return static_cast<double>(ms) / static_cast<double>(iters);
-    };
-
-    std::printf("%-18s %5s %5s %5s | %8s %8s %8s %8s %8s | %s\n", "shape", "M", "N", "K",
-                "w8a8(T)", "sm(T)", "lt8+s(T)", "fp8+s(T)", "bf16(T)", "winner");
-    for (const Shape& s : shapes) {
-        const int n_pad = math::align_up(s.n, 16);
-        const int m_pad = math::align_up(s.m, 16);
-        DeviceArray<int8_t> d_x(std::size_t(m_pad) * s.k);
-        DeviceArray<int8_t> d_w(std::size_t(n_pad) * s.k);
-        DeviceArray<float> d_sx(m_pad);
-        DeviceArray<float> d_sw(n_pad);
-        DeviceArray<__nv_bfloat16> d_xb(std::size_t(s.m) * s.k);
-        DeviceArray<__nv_bfloat16> d_wb(std::size_t(s.n) * s.k);
-        DeviceArray<__nv_bfloat16> d_y(std::size_t(m_pad) * n_pad);
-        DeviceArray<int32_t> d_yi32(std::size_t(m_pad) * n_pad);
-        CUDA_CHECK(cudaMemsetAsync(d_x.get(), 1, d_x.bytes(), gpu.stream.get()));
-        CUDA_CHECK(cudaMemsetAsync(d_w.get(), 1, d_w.bytes(), gpu.stream.get()));
-        CUDA_CHECK(cudaMemsetAsync(d_sx.get(), 0, d_sx.bytes(), gpu.stream.get()));
-        CUDA_CHECK(cudaMemsetAsync(d_sw.get(), 0, d_sw.bytes(), gpu.stream.get()));
-        CUDA_CHECK(cudaMemsetAsync(d_xb.get(), 0, d_xb.bytes(), gpu.stream.get()));
-        CUDA_CHECK(cudaMemsetAsync(d_wb.get(), 0, d_wb.bytes(), gpu.stream.get()));
-
-        const double ops = 2.0 * s.m * s.n * s.k;
-        const int iters = (ops > 1e11) ? 10 : 30;
-
-        const double t_w8 = time_ms(
-            [&] {
-                kernels::dense::w8a8_gemm(
-                    kernels::dense::W8A8Gemm{d_x.get(), s.k, d_w.get(), s.k, d_sx.get(), d_sw.get(),
-                                             d_y.get(), s.n, s.m, s.n, s.k, false},
-                    gpu.facts, gpu.stream.get());
-            },
-            5, iters);
-        const double t_sm = time_ms(
-            [&] {
-                kernels::dense::w8a8_gemm(
-                    kernels::dense::W8A8Gemm{d_x.get(), s.k, d_w.get(), s.k, d_sx.get(), d_sw.get(),
-                                             d_y.get(), s.n, s.m, s.n, s.k, true},
-                    gpu.facts, gpu.stream.get());
-            },
-            5, iters);
-        const double t_lt8 = time_ms(
-            [&] {
-                kernels::blas::int8_gemm(d_x.get(), s.k, d_w.get(), s.k, d_yi32.get(), n_pad, m_pad,
-                                         n_pad, s.k, blas_ws.data(), blas_ws.bytes(),
-                                         gpu.stream.get(), gpu.paths.prefill_gemm, gpu.facts.sms);
-                kernels::dense::scale_i32_to_bf16(d_yi32.get(), n_pad, d_y.get(), n_pad, d_sx.get(),
-                                                  d_sw.get(), s.m, n_pad, gpu.stream.get());
-            },
-            5, iters);
-        double t_fp8 = 0.0;
-        if (gpu.facts.has_fp8) {
-            t_fp8 = time_ms(
-                [&] {
-                    kernels::blas::fp8_gemm(d_x.get(), s.k, d_w.get(), s.k, d_y.get(), n_pad, false,
-                                            m_pad, n_pad, s.k, false, blas_ws.data(),
-                                            blas_ws.bytes(), gpu.stream.get(),
-                                            gpu.paths.prefill_gemm, gpu.facts.sms);
-                    kernels::dense::scale_bf16_rows_cols(d_y.get(), n_pad, d_sx.get(), d_sw.get(),
-                                                         s.m, n_pad, gpu.stream.get());
-                },
-                5, iters);
-        }
-        const double t_bf16 = time_ms(
-            [&] {
-                kernels::blas::bf16_gemm(d_xb.get(), s.k, d_wb.get(), s.k, d_y.get(), s.n, false,
-                                         s.m, s.n, s.k, blas_ws.data(), blas_ws.bytes(),
-                                         gpu.stream.get(), gpu.paths.prefill_gemm, gpu.facts.sms);
-            },
-            5, iters);
-
-        const double g_w8 = ops / (t_w8 * 1e9);
-        const double g_sm = ops / (t_sm * 1e9);
-        const double g_lt8 = ops / (t_lt8 * 1e9);
-        const double g_fp8 = t_fp8 > 0.0 ? (ops / (t_fp8 * 1e9)) : 0.0;
-        const double g_bf16 = ops / (t_bf16 * 1e9);
-        const char* win = (t_w8 <= t_lt8) ? "w8a8" : "lt8+s";
-        std::printf("%-18s %5d %5d %5d | %8.1f %8.1f %8.1f %8.1f %8.1f | %s (%.2fx)\n", s.tag,
-                    s.m, s.n, s.k, g_w8, g_sm, g_lt8, g_fp8, g_bf16, win, t_lt8 / t_w8);
-    }
-    CUDA_CHECK(cudaEventDestroy(e0));
-    CUDA_CHECK(cudaEventDestroy(e1));
-}
-
 }
 
 int main() {
@@ -948,11 +822,6 @@ int main() {
     return seppia::test::run("nn_primitives", [] {
         Rng rng{20261204};
         GpuContext gpu;
-        if (const char* env = std::getenv("SEPPIA_W8A8_BENCH");
-            env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
-            run_w8a8_bench(gpu);
-            return;
-        }
         test_rms_and_layer_norm(rng, gpu);
         test_add_inplace_and_activations(rng, gpu);
         test_linear(rng, gpu);

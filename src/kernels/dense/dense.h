@@ -417,10 +417,6 @@ void scale_bf16_rows_cols(void* y_bf16, int ldy, const float* row_scales, const 
 void scale_wproj_bf16(void* proj_bf16, int ldy, const float* row_scales, int row_stride,
                       const float* col_scales, int rows, int cols, Stream stream);
 
-void scale_i32_to_bf16(const int32_t* src_i32, int src_ld, void* dst_bf16, int dst_ld,
-                       const float* row_scales, const float* col_scales, int rows, int cols,
-                       Stream stream);
-
 void unpack_int8_rows(const weights::Dense& w, int8_t* out_i8, int pad_rows, Stream stream);
 
 void unpack_int8_to_fp8(const weights::Dense& w, void* out_fp8, Stream stream);

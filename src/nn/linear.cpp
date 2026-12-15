@@ -38,15 +38,17 @@ bool can_w8a8_linear(const weights::Dense& w) noexcept {
         case weights::DenseFormat::q5_0:
         case weights::DenseFormat::q8_0:
         case weights::DenseFormat::iq4_nl:
-        case weights::DenseFormat::mxfp4:
             return true;
+        case weights::DenseFormat::mxfp4:
+            return w.layout == weights::DenseLayout::row_major;
         case weights::DenseFormat::q4_k:
         case weights::DenseFormat::q5_k:
         case weights::DenseFormat::q6_k:
         case weights::DenseFormat::iq4_xs:
             return (w.cols % 256) == 0;
         case weights::DenseFormat::int4:
-            return w.group_elems == 128 && w.scales != nullptr && (w.cols % 128) == 0;
+            return w.layout == weights::DenseLayout::row_major && w.group_elems == 128 &&
+                   w.scales != nullptr && (w.cols % 128) == 0;
         case weights::DenseFormat::exl3:
             return w.strip_map == nullptr && (w.rows % 128) == 0 && (w.cols % 128) == 0 &&
                    (w.exl3_bits == 4 || w.exl3_bits == 8) &&

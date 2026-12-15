@@ -100,14 +100,11 @@ bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
     return kernels::dense::can_prepare_q8_1(w, tokens);
 }
 
-bool can_prefill_int8_sm86(const weights::Dense& w, int m) noexcept {
-    return m >= 128 && w.rows >= 512 && w.cols >= 1024 && (w.cols % 32) == 0 &&
-           (can_prefill_native_int8(w, m) || can_prefill_quant_dense(w, m));
-}
-
 bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
-    return facts.cc_major >= 8 &&
-           (can_prefill_native_int8(w, m) || (!facts.has_fp8 && can_prefill_int8_sm86(w, m)));
+    if (facts.cc_major < 8 || m < 128 || w.rows < 512 || w.cols < 1024 || (w.cols % 32) != 0) {
+        return false;
+    }
+    return can_prefill_native_int8(w, m) || (!facts.has_fp8 && can_prefill_quant_dense(w, m));
 }
 
 kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,

@@ -194,7 +194,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
         (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8);
     const bool try_i8 =
         can_quant && !try_fp8 && (w.format == weights::DenseFormat::int8) &&
-        cfg_.facts.cc_major >= 8 && (w.cols % 32) == 0 &&
+        w.layout == weights::DenseLayout::row_major && cfg_.facts.cc_major >= 8 && w.cols >= 32 &&
+        (w.cols % 32) == 0 &&
         (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 
     if (c.is_measuring()) {
@@ -210,7 +211,7 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             (void)c.alloc_ws(static_cast<std::size_t>(x_slots) * m * w.cols);
             (void)c.alloc<float>(x_slots * m, 1);
         }
-        if (w.format != weights::DenseFormat::bf16) {
+        if (w.format != weights::DenseFormat::bf16 && !try_i8) {
             auto sc = c.scope();
             (void)c.alloc<uint16_t>(w.rows, w.cols);
         }
