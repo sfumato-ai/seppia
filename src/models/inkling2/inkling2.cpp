@@ -141,12 +141,7 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
 }
 
 kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
-    return kernels::head::pruned::Handle{
-        pruned_unembed_.index,
-        pruned_unembed_.ws,
-        pruned_unembed_.unpadded_weights,
-        pruned_unembed_.ready,
-    };
+    return pruned_unembed_.handle();
 }
 
 void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
@@ -157,17 +152,13 @@ void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 bool Inkling2Runtime::can_use_pruned_unembed() const noexcept {
-    return cfg_.use_pruned_unembed && weights_ != nullptr && weights_->unembed.data != nullptr &&
-           weights_->unembed.row_map == nullptr &&
-           weights_->unembed.cols == head::pruned::k_hidden &&
-           (weights_->unembed.format == weights::DenseFormat::int8 ||
-            weights_->unembed.format == weights::DenseFormat::fp8 ||
-            weights_->unembed.format == weights::DenseFormat::bf16);
+    return cfg_.use_pruned_unembed && weights_ != nullptr &&
+           model::PrunedHead::supports(weights_->unembed);
 }
 
 std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
-    if (!can_use_pruned_unembed() || pruned_unembed_.ready) return 0;
-    return head::pruned::reserve_bytes(std::min(weights_->unembed.rows, k_vocab_unpadded), k_hidden);
+    if (!can_use_pruned_unembed()) return 0;
+    return pruned_unembed_.reserve_bytes(weights_->unembed, k_vocab_unpadded);
 }
 
 void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
@@ -181,31 +172,11 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     scratch_->reset_counters(stream_.get());
     state_->reset(stream_.get());
 
-    if (can_use_pruned_unembed() && !pruned_unembed_.ready) {
-        const int rows = std::min(weights_->unembed.rows, k_vocab_unpadded);
-        const std::size_t idx_bytes = head::pruned::index_bytes(rows, k_hidden).total_bytes;
-        const std::size_t ws_bytes = head::pruned::workspace_bytes(head::pruned::k_max_rows, rows);
+    if (can_use_pruned_unembed()) {
         constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        if (idx_bytes > 0 && ws_bytes > 0 &&
-            free_bytes >= idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
-            pruned_unembed_.index_buf = cuda::DeviceBuffer(idx_bytes);
-            pruned_unembed_.ws_buf = cuda::DeviceBuffer(ws_bytes);
-            pruned_unembed_.index = head::pruned::bind_index(
-                pruned_unembed_.index_buf.data(), idx_bytes, rows, k_hidden, cfg_.facts.sms,
-                head::pruned::default_mma_mode(cfg_.facts.cc_major));
-            pruned_unembed_.ws = head::pruned::Workspace{pruned_unembed_.ws_buf.data(), ws_bytes};
-            pruned_unembed_.unpadded_weights = weights_->unembed;
-            pruned_unembed_.unpadded_weights.rows = rows;
-            head::pruned::build(pruned_unembed_.unpadded_weights, pruned_unembed_.index,
-                                stream_.get());
-            pruned_unembed_.ready = true;
-        } else {
-            perf::state().note("pruned_unembed_oom",
-                               "inkling2: insufficient free VRAM for pruned unembed index");
-        }
+        pruned_unembed_.init(weights_->unembed, k_vocab_unpadded, cfg_.facts, stream_.get(),
+                             k_pruned_headroom_bytes,
+                             "inkling2: insufficient free VRAM for pruned unembed index");
     }
 
     verify_switch_graph_.reset();
@@ -242,7 +213,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
             run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
         }
         if (pruned_unembed_.ready) {
-            head::pruned::argmax(out.xf, m, pruned_unembed_.unpadded_weights, pruned_unembed_.index,
+            head::pruned::argmax(out.xf, m, pruned_unembed_.weights, pruned_unembed_.index,
                                  scratch_->sampled_dev, pruned_unembed_.ws, stream_.get());
         }
         if (slot == 0 && (pruned_unembed_.ready ||
@@ -264,7 +235,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
             greedy_step1_graph_.capture(stream_.get(), [&] {
                 run_decode(1, scratch_->pos_dev, hist, record_taps, stream_.get(), nullptr, nullptr,
                            false);
-                head::pruned::argmax(out.xf, 1, pruned_unembed_.unpadded_weights,
+                head::pruned::argmax(out.xf, 1, pruned_unembed_.weights,
                                      pruned_unembed_.index, scratch_->sampled_dev,
                                      pruned_unembed_.ws, stream_.get());
             });

@@ -12,6 +12,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
 #include "models/common/model.h"
+#include "models/common/pruned_head.h"
 #include "models/common/spec_helpers.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/dspark.h"
@@ -160,24 +161,6 @@ struct WideVerifyRuntime {
     }
     uint16_t* full_v(int fi) const noexcept {
         return full_v_base + static_cast<std::size_t>(fi) * max_tokens * k_kv_dim;
-    }
-};
-
-struct PrunedUnembed {
-    cuda::DeviceBuffer index_buf;
-    cuda::DeviceBuffer ws_buf;
-    kernels::head::pruned::Index index{};
-    kernels::head::pruned::Workspace ws{};
-    weights::Dense unpadded_weights{};
-    bool ready = false;
-
-    void reset() noexcept {
-        index_buf.reset();
-        ws_buf.reset();
-        index = {};
-        ws = {};
-        unpadded_weights = {};
-        ready = false;
     }
 };
 
@@ -409,7 +392,7 @@ class Inkling2Runtime final : public ModelRuntime {
     std::unique_ptr<ScratchArena> scratch_;
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
-    PrunedUnembed pruned_unembed_{};
+    model::PrunedHead pruned_unembed_{};
 
     cuda::DeviceBuffer segments_buf_;
     const int* seg_sliding_single_ = nullptr;

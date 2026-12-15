@@ -2,6 +2,7 @@
 
 #include "kernels/blas/blas.h"
 #include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
 #include "nn/ctx.h"
 #include "nn/tensor.h"
 #include "seppia/gpu_facts.h"
@@ -23,6 +24,9 @@ struct LmHead {
 
     constexpr int vocab_size() const noexcept { return w.rows; }
     constexpr int in_features() const noexcept { return w.cols; }
+    constexpr bool supports_pruned() const noexcept {
+        return kernels::head::pruned::supports_weights(w);
+    }
 
     Tensor<float> operator()(Ctx& c, Tensor<const __nv_bfloat16> x) const {
         auto logits = c.alloc<float>(x.rows, vocab_size());

@@ -101,7 +101,7 @@ void Inkling2Runtime::run_greedy_step1() {
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const DecodeOut& out1 = scratch_->out(1);
     run_decode(1, scratch_->pos_dev, false, record_taps, stream_.get(), nullptr, nullptr, false);
-    head::pruned::argmax(out1.xf, 1, pruned_unembed_.unpadded_weights, pruned_unembed_.index,
+    head::pruned::argmax(out1.xf, 1, pruned_unembed_.weights, pruned_unembed_.index,
                          scratch_->sampled_dev, pruned_unembed_.ws, stream_.get());
 }
 
@@ -113,7 +113,7 @@ void Inkling2Runtime::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, in
     vals_out = vals.data;
     if (use_pruned) {
         if (!c.is_measuring()) {
-            head::pruned::topk(scratch_->out(1).xf, 1, top_k, pruned_unembed_.unpadded_weights,
+            head::pruned::topk(scratch_->out(1).xf, 1, top_k, pruned_unembed_.weights,
                                pruned_unembed_.index, ids.data, vals.data, pruned_unembed_.ws,
                                c.stream, nullptr, true);
         }

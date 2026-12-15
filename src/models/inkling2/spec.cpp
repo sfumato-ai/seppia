@@ -132,7 +132,7 @@ void Inkling2Runtime::emit_greedy_verify_branch(Stream cs, int m,
                                                 MappedControlBlock* dev_blk) {
     const DecodeOut& out = scratch_->out(m);
     if (pruned_unembed_.ready && !is_forced) {
-        head::pruned::argmax(out.xf, m, pruned_unembed_.unpadded_weights, pruned_unembed_.index,
+        head::pruned::argmax(out.xf, m, pruned_unembed_.weights, pruned_unembed_.index,
                              argmax_dst, pruned_unembed_.ws, cs);
         head::verify_accept_greedy(argmax_dst, m, branch_prop, scratch_->accept_result_dev, cs);
     } else {
@@ -205,7 +205,7 @@ void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_
                         cs);
                 } else {
                     if (pruned_unembed_.ready) {
-                        head::pruned::argmax(out.xf, bm, pruned_unembed_.unpadded_weights,
+                        head::pruned::argmax(out.xf, bm, pruned_unembed_.weights,
                                              pruned_unembed_.index, tree_spec_.argmax_dev(),
                                              pruned_unembed_.ws, cs);
                     } else {
@@ -293,7 +293,7 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
                    tree_spec_dev->depth, !use_pruned);
         if (is_greedy) {
             if (use_pruned) {
-                head::pruned::argmax(out8.xf, k_m, pruned_unembed_.unpadded_weights,
+                head::pruned::argmax(out8.xf, k_m, pruned_unembed_.weights,
                                      pruned_unembed_.index, dflash_tree_.argmax_dev,
                                      pruned_unembed_.ws, s);
             } else {
@@ -308,7 +308,7 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
                                            sizeof(DFlashTreeOut), cudaMemcpyDeviceToHost, s));
             }
         } else {
-            head::pruned::topk(out8.xf, k_m, sp.top_k, pruned_unembed_.unpadded_weights,
+            head::pruned::topk(out8.xf, k_m, sp.top_k, pruned_unembed_.weights,
                                pruned_unembed_.index, dflash_tree_.topk_ids_dev,
                                dflash_tree_.topk_vals_dev, pruned_unembed_.ws, s, nullptr, true);
         }
@@ -485,11 +485,11 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
             const int slice_m = std::min(8, m - off);
             const uint16_t* const xf_slice = wide_.xf_dev + static_cast<std::size_t>(off) * k_hidden;
             if (fast_greedy) {
-                head::pruned::argmax(xf_slice, slice_m, pruned_unembed_.unpadded_weights,
+                head::pruned::argmax(xf_slice, slice_m, pruned_unembed_.weights,
                                      pruned_unembed_.index, wide_.argmax_dev + off,
                                      pruned_unembed_.ws, s);
             } else {
-                head::pruned::topk(xf_slice, slice_m, sp.top_k, pruned_unembed_.unpadded_weights,
+                head::pruned::topk(xf_slice, slice_m, sp.top_k, pruned_unembed_.weights,
                                    pruned_unembed_.index, wide_.topk_ids_dev, wide_.topk_vals_dev,
                                    pruned_unembed_.ws, s, nullptr, true);
                 head::SamplerRng slice_rng{rng.seed, rng_start + static_cast<uint64_t>(off)};
@@ -688,7 +688,7 @@ void Inkling2Runtime::verify_linear_round(
         topk_ids_dev = ids.data;
         topk_vals_dev = vals.data;
         head::pruned::topk(scratch_->out(width).xf, width, sp.top_k,
-                           pruned_unembed_.unpadded_weights, pruned_unembed_.index, topk_ids_dev,
+                           pruned_unembed_.weights, pruned_unembed_.index, topk_ids_dev,
                            topk_vals_dev, pruned_unembed_.ws, s, nullptr, true);
         used_pruned_topk = true;
     };
@@ -748,7 +748,7 @@ void Inkling2Runtime::verify_linear_round(
 
         if (want_pruned_greedy && !cfg_.use_cuda_graphs) {
             run_eager_no_head(m);
-            head::pruned::argmax(scratch_->out(m).xf, m, pruned_unembed_.unpadded_weights,
+            head::pruned::argmax(scratch_->out(m).xf, m, pruned_unembed_.weights,
                                  pruned_unembed_.index, scratch_->sampled_dev, pruned_unembed_.ws,
                                  s);
             used_pruned = true;

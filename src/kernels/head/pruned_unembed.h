@@ -42,6 +42,74 @@ static_assert(k_words_per_plane == 72 && k_k_tiles == 9);
 
 constexpr bool is_supported_cols(int cols) noexcept { return cols == 2048 || cols == 2304; }
 
+constexpr bool supports_format(
+    weights::DenseFormat fmt,
+    weights::DenseLayout layout = weights::DenseLayout::row_major) noexcept {
+    using F = weights::DenseFormat;
+    if (layout == weights::DenseLayout::s8tc_16x32) {
+        switch (fmt) {
+            case F::q4_0:
+            case F::q5_0:
+            case F::q8_0:
+            case F::q4_k:
+            case F::q5_k:
+            case F::q6_k:
+            case F::iq4_nl:
+            case F::iq4_xs:
+                return true;
+            case F::bf16:
+            case F::fp8:
+            case F::int8:
+            case F::int4:
+            case F::mxfp4:
+            case F::exl3:
+                return false;
+        }
+        return false;
+    }
+    if (layout != weights::DenseLayout::row_major) return false;
+    switch (fmt) {
+        case F::bf16:
+        case F::fp8:
+        case F::int8:
+        case F::int4:
+        case F::q4_0:
+        case F::q5_0:
+        case F::q8_0:
+        case F::q4_k:
+        case F::q5_k:
+        case F::q6_k:
+        case F::iq4_nl:
+        case F::iq4_xs:
+        case F::mxfp4:
+            return true;
+        case F::exl3:
+            return false;
+    }
+    return false;
+}
+
+constexpr bool supports_weights(const weights::Dense& w) noexcept {
+    if (w.data == nullptr || w.rows <= 0 || !is_supported_cols(w.cols) ||
+        w.row_map != nullptr || !supports_format(w.format, w.layout)) {
+        return false;
+    }
+    using F = weights::DenseFormat;
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        return w.scales == nullptr;
+    }
+    if (w.format == F::int8 || w.format == F::fp8) {
+        return w.scales != nullptr;
+    }
+    if (w.format == F::int4) {
+        return w.scales != nullptr && w.group_elems == 128;
+    }
+    if (w.format == F::q8_0) {
+        return true;
+    }
+    return w.scales == nullptr;
+}
+
 struct IndexBytes {
     std::size_t plane01_bytes = 0;
     std::size_t plane2_bytes = 0;

@@ -423,6 +423,100 @@ void test_measure_embedding_attn_moe_head() {
     }
 }
 
+void test_pruned_unembed_eligibility() {
+    using F = weights::DenseFormat;
+    using L = weights::DenseLayout;
+    const uint8_t dummy_data = 0;
+    const float dummy_scale = 1.0f;
+    const std::int32_t dummy_map = 0;
+
+    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k,
+                  F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4}) {
+        SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::row_major));
+    }
+    SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(F::exl3, L::row_major));
+
+    for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
+        SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
+    }
+    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::mxfp4, F::exl3}) {
+        SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
+    }
+
+    auto check_head = [&](weights::Dense w, bool expect) {
+        nn::LmHead head{};
+        head.w = w;
+        SEPPIA_TEST_EQ(head.supports_pruned(), expect);
+        SEPPIA_TEST_EQ(kernels::head::pruned::supports_weights(w), expect);
+    };
+
+    for (int cols : {2048, 2304}) {
+        for (F fmt : {F::bf16, F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl,
+                      F::iq4_xs, F::mxfp4}) {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = fmt;
+            check_head(w, true);
+            w.scales = &dummy_scale;
+            check_head(w, fmt == F::q8_0);
+        }
+        for (F fmt : {F::fp8, F::int8}) {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = fmt;
+            check_head(w, false);
+            w.scales = &dummy_scale;
+            check_head(w, true);
+        }
+        {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.scales = &dummy_scale;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = F::int4;
+            w.group_elems = 128;
+            check_head(w, true);
+            w.group_elems = 64;
+            check_head(w, false);
+            w.group_elems = 128;
+            w.scales = nullptr;
+            check_head(w, false);
+        }
+        for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = fmt;
+            w.layout = L::s8tc_16x32;
+            check_head(w, true);
+            w.scales = &dummy_scale;
+            check_head(w, false);
+        }
+    }
+
+    weights::Dense bad{};
+    bad.data = &dummy_data;
+    bad.rows = 1024;
+    bad.cols = 2048;
+    bad.format = F::exl3;
+    check_head(bad, false);
+    bad.format = F::bf16;
+    bad.row_map = &dummy_map;
+    check_head(bad, false);
+    bad.row_map = nullptr;
+    bad.cols = 1536;
+    check_head(bad, false);
+    bad.cols = 2048;
+    bad.data = nullptr;
+    check_head(bad, false);
+}
+
 }
 
 int main() {
@@ -434,5 +528,6 @@ int main() {
         test_tap_and_measuring_ops();
         test_measure_linear_and_mlp();
         test_measure_embedding_attn_moe_head();
+        test_pruned_unembed_eligibility();
     });
 }

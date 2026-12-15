@@ -12,6 +12,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
+#include "models/common/pruned_head.h"
 #include "models/common/model.h"
 #include "models/common/spec_helpers.h"
 #include "models/qwen4/arch.h"
@@ -393,23 +394,7 @@ struct State {
     kernels::gdn::CommitLayerDesc* host_wide_commit_descs_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
-    struct PrunedUnembedState {
-        cuda::DeviceBuffer index_buf;
-        cuda::DeviceBuffer ws_buf;
-        kernels::head::pruned::Index index{};
-        kernels::head::pruned::Workspace ws{};
-        weights::Dense weights{};
-        bool ready = false;
-
-        void reset() noexcept {
-            ready = false;
-            index = {};
-            ws = {};
-            weights = {};
-            index_buf = {};
-            ws_buf = {};
-        }
-    } pruned_unembed;
+    model::PrunedHead pruned_unembed;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
