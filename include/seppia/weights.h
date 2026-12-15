@@ -42,6 +42,10 @@ enum class Storage : uint8_t {
     nvfp4_ggml,
 };
 
+constexpr bool is_float_storage(Storage s) noexcept {
+    return s == Storage::bf16 || s == Storage::f16 || s == Storage::f32;
+}
+
 enum class DenseFormat : uint8_t {
     bf16,
     fp8,

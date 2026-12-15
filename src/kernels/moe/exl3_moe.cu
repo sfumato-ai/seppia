@@ -17,7 +17,6 @@
 namespace seppia::kernels::moe {
 namespace {
 
-using exl3::fwht128;
 using exl3::k_had_scale;
 using exl3::load_bf16x4;
 using exl3::load_f16x4;

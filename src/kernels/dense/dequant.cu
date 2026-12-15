@@ -177,16 +177,6 @@ __global__ void __launch_bounds__(256) dequant_tile_rows_kernel(weights::Dense w
     out_u4[i] = make_uint4(bf[0], bf[1], bf[2], bf[3]);
 }
 
-// Unswizzles [m0|s2, m3|s0, m1|s3, m2|s1] sign-magnitude words to two's-complement int8x4; nz prevents -0 byte carry.
-__device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
-    const uint32_t mags = __byte_perm(word, 0u, 0x1320u) & 0x7F7F7F7Fu;
-    const uint32_t nz = (mags + 0x7F7F7F7Fu) & 0x80808080u;
-    const uint32_t signs = __byte_perm(word, 0u, 0x2031u) & nz;
-    const uint32_t sbit = signs >> 7;
-    const uint32_t mask = signs | (signs - sbit);
-    return (mags ^ mask) + sbit;
-}
-
 __device__ __forceinline__ uint32_t i8_sm_word_to_e4m3x4(uint32_t word) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     // fma by 64.0 (+ +0.0) rescales i8_sm q*2^-6 to exact BF16 integers and canonicalizes -0 to +0.

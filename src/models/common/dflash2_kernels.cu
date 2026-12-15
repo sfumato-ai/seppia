@@ -27,21 +27,12 @@ struct DraftTokenPack {
     int32_t tokens[k_max_block_size];
 };
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
-    }
-    return v;
-}
+using seppia::kernels::i8_sm_word_to_i8x4;
+using seppia::kernels::sincos_cody_waite;
+using seppia::kernels::warp_reduce_max;
+using seppia::kernels::warp_reduce_sum;
+using seppia::kernels::common::warp_bitonic_merge32_desc;
+using seppia::kernels::common::warp_bitonic_sort32_asc;
 
 // 0x4300|q encodes exact bf16 (128+q) for q in [0..15]; subtracting 136 (0x4308) yields exact (q-8).
 __device__ __forceinline__ uint32_t i4_pair_to_bf16x2(uint32_t byte_pair) {
@@ -57,17 +48,10 @@ __device__ __forceinline__ uint32_t i4_pair_to_bf16x2(uint32_t byte_pair) {
 __device__ __forceinline__ void apply_neox_rope_pair(float x0, float x1, int pair, int64_t pos,
                                                      float neg_2_log_theta_over_d,
                                                      __nv_bfloat16& out0, __nv_bfloat16& out1) {
-    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-    constexpr float k_inv_two_pi = 0.15915494309189533577f;
-    constexpr float k_two_pi_hi = 6.28318500518798828125f;
-    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
     const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    const float angle = static_cast<float>(pos) * inv_freq;
-    const float turns = rintf(angle * k_inv_two_pi);
-    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
     float s = 0.0f;
     float c = 0.0f;
-    __sincosf(rem, &s, &c);
+    sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
     out0 = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
     out1 = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
 }
@@ -131,7 +115,7 @@ quantize_int4_g128_kernel(const __nv_bfloat16* __restrict__ w_bf16, int rows, in
     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
     const float local_max = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
-    const float amax = warp_max(local_max);
+    const float amax = warp_reduce_max(local_max);
     const __half s_h = __float2half_rn(amax * (1.0f / 7.0f));
     const float s_q = __half2float(s_h);
     const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
@@ -452,7 +436,7 @@ quantize_x_q8_1_dflash2_kernel(const __nv_bfloat16* __restrict__ x, int m, int c
     const float xf = __bfloat162float(
         x[static_cast<std::size_t>(mi) * static_cast<std::size_t>(cols) +
           static_cast<std::size_t>(b) * 32u + static_cast<std::size_t>(lane)]);
-    const float amax = warp_max(fabsf(xf));
+    const float amax = warp_reduce_max(fabsf(xf));
     const float d = amax * (1.0f / 127.0f);
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     const int32_t q = max(-127, min(127, __float2int_rn(xf * inv_d)));
@@ -599,9 +583,9 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
             const uint32_t hi2_lo = (odd_quad == 0 ? (vh << 4) : (vh << 2)) & 0x30303030u;
             const uint32_t hi2_hi = (odd_quad == 0 ? vh : (vh >> 2)) & 0x30303030u;
             const int32_t q_lo =
-                static_cast<int32_t>(seppia::kernels::dense::q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
+                static_cast<int32_t>(seppia::kernels::q6_sub32_u32((vl & 0x0F0F0F0Fu) | hi2_lo));
             const int32_t q_hi =
-                static_cast<int32_t>(seppia::kernels::dense::q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
+                static_cast<int32_t>(seppia::kernels::q6_sub32_u32(((vl >> 4) & 0x0F0F0F0Fu) | hi2_hi));
             const uint32_t sc_lo_w = __shfl_sync(0xFFFFFFFFu, u1a, 16 + (sc_lo_idx >> 2));
             const uint32_t sc_hi_w = __shfl_sync(0xFFFFFFFFu, u1a, 17 + (sc_lo_idx >> 2));
             const float ds_lo =
@@ -625,7 +609,7 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
         }
 #pragma unroll
         for (int mi = 0; mi < M; ++mi) {
-            const float v = __bfloat162float(__float2bfloat16_rn(warp_sum(acc[mi])));
+            const float v = __bfloat162float(__float2bfloat16_rn(warp_reduce_sum(acc[mi])));
             if (lane == 0 && seppia::kernels::common::topk_better(v, row, kth_val[mi], kth_id[mi])) {
                 seppia::kernels::common::insert_topk_smem(sm_vals[warp][mi], sm_ids[warp][mi],
                                                           top_k, v, row);
@@ -1582,7 +1566,7 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
                 *reinterpret_cast<uint4*>(residual + row_off + col) = res_out;
             }
         }
-        ss = warp_sum(ss);
+        ss = warp_reduce_sum(ss);
         if (lane == 0) sm_red[warp] = ss;
         __syncthreads();
         if (warp == 0) {
@@ -1639,7 +1623,7 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
         ss = fmaf(rf, rf, ss);
     }
 
-    ss = warp_sum(ss);
+    ss = warp_reduce_sum(ss);
     if (lane == 0) sm_red[warp] = ss;
     __syncthreads();
     if (warp == 0) {
@@ -1705,7 +1689,7 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
         const float a1 = __bfloat162float(src[lane + 64]);
         const float b0 = __bfloat162float(src[lane + 32]);
         const float b1 = __bfloat162float(src[lane + 96]);
-        const float ss = warp_sum(fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, b1 * b1))));
+        const float ss = warp_reduce_sum(fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, b1 * b1))));
         const float inv = rsqrtf(ss * (1.0f / 128.0f) + rms_norm_eps);
         const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(nw[lane])));
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 64])));
@@ -1717,7 +1701,7 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
     } else {
         const float a0 = __bfloat162float(src[lane]);
         const float a1 = __bfloat162float(src[lane + 32]);
-        const float ss = warp_sum(fmaf(a0, a0, a1 * a1));
+        const float ss = warp_reduce_sum(fmaf(a0, a0, a1 * a1));
         const float inv = rsqrtf(ss * (1.0f / 64.0f) + rms_norm_eps);
         const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(nw[lane])));
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 32])));
@@ -1766,7 +1750,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         const float a1 = __bfloat162float(src[lane + 64]);
         const float b0 = __bfloat162float(src[lane + 32]);
         const float b1 = __bfloat162float(src[lane + 96]);
-        const float ss = warp_sum(fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, b1 * b1))));
+        const float ss = warp_reduce_sum(fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, b1 * b1))));
         const float inv = rsqrtf(ss * (1.0f / 128.0f) + rms_norm_eps);
         const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(k_norm_w[lane])));
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 64])));
@@ -1778,7 +1762,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
     } else {
         const float a0 = __bfloat162float(src[lane]);
         const float a1 = __bfloat162float(src[lane + 32]);
-        const float ss = warp_sum(fmaf(a0, a0, a1 * a1));
+        const float ss = warp_reduce_sum(fmaf(a0, a0, a1 * a1));
         const float inv = rsqrtf(ss * (1.0f / 64.0f) + rms_norm_eps);
         const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(k_norm_w[lane])));
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 32])));
@@ -2333,40 +2317,6 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
     }
 }
 
-__device__ __forceinline__ void warp_bitonic_merge32_desc(float& v, int32_t& id, int lane) {
-#pragma unroll
-    for (int j = 16; j > 0; j >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
-        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
-        const bool swap = ((lane & j) == 0)
-                              ? seppia::kernels::common::topk_better(ov, oi, v, id)
-                              : seppia::kernels::common::topk_better(v, id, ov, oi);
-        if (swap) {
-            v = ov;
-            id = oi;
-        }
-    }
-}
-
-__device__ __forceinline__ void warp_bitonic_sort32_asc(float& v, int32_t& id, int lane) {
-#pragma unroll
-    for (int k = 2; k <= 32; k <<= 1) {
-#pragma unroll
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
-            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
-            const bool want_better = ((lane & k) == 0) != ((lane & j) == 0);
-            const bool swap = want_better
-                                  ? seppia::kernels::common::topk_better(ov, oi, v, id)
-                                  : seppia::kernels::common::topk_better(v, id, ov, oi);
-            if (swap) {
-                v = ov;
-                id = oi;
-            }
-        }
-    }
-}
-
 __global__ void __launch_bounds__(512)
 topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restrict__ stage_ids,
                    const int32_t* __restrict__ row_map, int num_chunks, int top_k,
@@ -2448,16 +2398,6 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
 }
 
 enum class CodebookFmt : uint8_t { bf16, int8, int4 };
-
-// Unswizzles [m0|s2, m3|s0, m1|s3, m2|s1] sign-magnitude words to two's-complement int8x4; nz prevents -0 byte carry.
-__device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
-    const uint32_t mags = __byte_perm(word, 0u, 0x1320u) & 0x7F7F7F7Fu;
-    const uint32_t nz = (mags + 0x7F7F7F7Fu) & 0x80808080u;
-    const uint32_t signs = __byte_perm(word, 0u, 0x2031u) & nz;
-    const uint32_t sbit = signs >> 7;
-    const uint32_t mask = signs | (signs - sbit);
-    return (mags ^ mask) + sbit;
-}
 
 template <CodebookFmt Fmt>
 __device__ __forceinline__ float read_codebook(const void* data, const void* scales, int32_t row,
@@ -2714,7 +2654,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                                read_codebook<Fmt>(succ_data, succ_scales, cand_tok, r, rank), acc);
                 }
             }
-            const float dot = warp_sum(acc);
+            const float dot = warp_reduce_sum(acc);
             if (lane == 0) {
                 float s = __ldg(unary_logits + c_base + static_cast<std::size_t>(c)) + dot;
                 if (post_softcap > 0.0f) s = post_softcap * tanhf(s / post_softcap);
@@ -2797,7 +2737,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     const float inv_t =
                         (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
                     const float p = (lane < top_k) ? expf((val - best_val) * inv_t) : 0.0f;
-                    const float sum_p = warp_sum(p);
+                    const float sum_p = warp_reduce_sum(p);
                     if (lane == 0) {
                         max_prob = (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
                         if (draft_confidences_out != nullptr) {
@@ -2986,7 +2926,7 @@ __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_dat
             acc = fmaf(sm_ph[r], read_codebook<Fmt>(succ_data, succ_scales, cand_tok, r, rank), acc);
         }
     }
-    return warp_sum(acc);
+    return warp_reduce_sum(acc);
 }
 
 template <CodebookFmt Fmt>

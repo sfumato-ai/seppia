@@ -8,6 +8,9 @@
 namespace seppia::model {
 namespace {
 
+using seppia::models::inkling2::is_full_layer;
+using seppia::models::inkling2::is_loop_layer;
+
 struct GlobalEntry {
     TensorRole role;
     std::string_view canonical;

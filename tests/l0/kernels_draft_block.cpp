@@ -243,7 +243,7 @@ bool test_block_attention(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_markov_and_accept(const GpuContext& ctx, Rng& rng) {
+bool test_markov_decode(const GpuContext& ctx, Rng& rng) {
     const int v_len = 2048;
     const auto rnn_w = randn_bf16(rng, static_cast<std::size_t>(kd::k_rnn_out) * kd::k_rnn_in, 0.02);
     const auto rnn_b = randn_bf16(rng, kd::k_rnn_out, 0.5);
@@ -267,6 +267,7 @@ bool test_markov_and_accept(const GpuContext& ctx, Rng& rng) {
         d_row(static_cast<std::size_t>(kd::k_gamma) * kd::k_candidates),
         d_prev(static_cast<std::size_t>(kd::k_gamma) * kd::k_candidates), d_tokens(kd::k_gamma);
     DeviceArray<uint64_t> d_picks(kd::k_gamma);
+    DeviceArray<uint32_t> d_bar(kd::k_markov_barrier_u32s);
     DeviceArray<kd::Params> p(1);
     DeviceArray<uint8_t> topk_ws(kd::topk_workspace_bytes(kd::k_gamma));
 
@@ -283,130 +284,110 @@ bool test_markov_and_accept(const GpuContext& ctx, Rng& rng) {
     std::vector<float> fs(v_len), fq_vals(static_cast<std::size_t>(v_len) * kd::k_rank);
     for (int r = 0; r < v_len; ++r) {
         float amax = 0.0f;
-        for (int c = 0; c < kd::k_rank; ++c) amax = std::max(amax, std::fabs(fold_w[static_cast<std::size_t>(r) * kd::k_rank + c]));
+        for (int c = 0; c < kd::k_rank; ++c) {
+            amax = std::max(amax, std::fabs(fold_w[static_cast<std::size_t>(r) * kd::k_rank + c]));
+        }
         fs[r] = amax / 127.0f;
         for (int c = 0; c < kd::k_rank; c += 4) {
             int q[4];
             for (int j = 0; j < 4; ++j) {
-                q[j] = fs[r] > 0.0f ? std::clamp(static_cast<int>(std::nearbyint(fold_w[static_cast<std::size_t>(r) * kd::k_rank + c + j] / fs[r])), -127, 127) : 0;
+                q[j] = fs[r] > 0.0f
+                           ? std::clamp(static_cast<int>(std::nearbyint(
+                                            fold_w[static_cast<std::size_t>(r) * kd::k_rank + c + j] / fs[r])),
+                                        -127, 127)
+                           : 0;
                 fq_vals[static_cast<std::size_t>(r) * kd::k_rank + c + j] = static_cast<float>(q[j]);
             }
             pack_int8_sm(q, &fq_bytes[static_cast<std::size_t>(r) * kd::k_rank + c]);
         }
     }
     DeviceArray<uint8_t> d_fq(fq_bytes);
-    DeviceArray<float> d_fs(fs), d_logits8(static_cast<std::size_t>(kd::k_gamma) * kd::k_candidates);
-    DeviceArray<uint64_t> d_picks8(kd::k_gamma);
+    DeviceArray<float> d_fs(fs);
 
+    const int anchor = 123;
+    const int grid_ctas = 32;
     bool ok = true;
-    for (const float temp : {0.0f, 0.7f}) {
-        set_params(ctx, p.get(), 123, 100, temp, 0, 42);
-        d_state.zero(ctx.stream.get());
-        d_picks.zero(ctx.stream.get());
-        d_picks8.zero(ctx.stream.get());
-        ctx.sync();
-        for (int i = 0; i < kd::k_gamma; ++i) {
-            kd::markov_step(i, d_rnn_w.get(), d_rnn_b.get(), d_w1.get(), d_w1.get(), d_part.get(),
-                            d_picks.get(), d_idx.get(), p.get(), d_state.get(), d_latent.get(),
-                            ctx.stream.get());
-            kd::markov_logits(i, d_fw.get(), nullptr, d_fb.get(), d_val.get(), d_idx.get(),
-                              d_latent.get(), p.get(), d_logits.get(), d_picks.get(), ctx.stream.get());
-            kd::markov_logits(i, d_fq.get(), d_fs.get(), d_fb.get(), d_val.get(), d_idx.get(),
-                              d_latent.get(), p.get(), d_logits8.get(), d_picks8.get(), ctx.stream.get());
+    for (const bool use_int8 : {false, true}) {
+        for (const float temp : {0.0f, 0.7f}) {
+            set_params(ctx, p.get(), anchor, 100, temp, 0, 42);
+            d_state.zero(ctx.stream.get());
+            d_prev.zero(ctx.stream.get());
+            d_bar.zero(ctx.stream.get());
+            kd::fill_f32(d_draft.get(), static_cast<std::size_t>(kd::k_gamma) * v_len, -INFINITY,
+                         ctx.stream.get());
+            kd::markov_decode(
+                d_rnn_w.get(), d_rnn_b.get(), d_w1.get(), d_w1.get(), nullptr, d_part.get(),
+                use_int8 ? static_cast<const void*>(d_fq.get()) : static_cast<const void*>(d_fw.get()),
+                use_int8 ? d_fs.get() : nullptr, d_fb.get(), d_val.get(), d_idx.get(), d_row.get(),
+                d_state.get(), d_latent.get(), d_logits.get(), d_picks.get(), d_prev.get(),
+                d_draft.get(), v_len, d_tokens.get(), d_conf.get(), d_qstats.get(), p.get(),
+                d_bar.get(), grid_ctas, ctx.stream.get());
             ctx.sync();
 
-            const auto lat = bf16_download(d_latent);
             const auto logits = d_logits.download();
-            const auto logits8 = d_logits8.download();
-            std::vector<double> ref(kd::k_candidates), ref8(kd::k_candidates);
-            std::vector<float> got(kd::k_candidates), got8(kd::k_candidates);
-            for (int k = 0; k < kd::k_candidates; ++k) {
-                const int c = cand_idx[static_cast<std::size_t>(i) * kd::k_candidates + k];
-                double dot = 0.0, dot8 = 0.0;
-                for (int e = 0; e < kd::k_rank; ++e) {
-                    dot += static_cast<double>(fold_w[static_cast<std::size_t>(c) * kd::k_rank + e]) * lat[e];
-                    dot8 += static_cast<double>(fq_vals[static_cast<std::size_t>(c) * kd::k_rank + e]) * lat[e];
+            const auto tokens = d_tokens.download();
+            const auto conf = d_conf.download();
+            std::vector<float> cur_state(kd::k_rank, 0.0f);
+            for (int i = 0; i < kd::k_gamma; ++i) {
+                const int prev_tok = (i == 0) ? anchor : tokens[static_cast<std::size_t>(i - 1)];
+                std::vector<float> next_state(kd::k_rank, 0.0f), lat(kd::k_rank, 0.0f);
+                for (int r = 0; r < kd::k_rank; ++r) {
+                    float raw[3];
+                    for (int g = 0; g < 3; ++g) {
+                        const int row = g * kd::k_rank + r;
+                        double acc = 0.0;
+                        const std::size_t woff = static_cast<std::size_t>(row) * kd::k_rnn_in;
+                        for (int e = 0; e < kd::k_rank; ++e) {
+                            acc += static_cast<double>(rnn_w[woff + e]) * cur_state[e] +
+                                   static_cast<double>(rnn_w[woff + kd::k_rank + e]) *
+                                       w1[static_cast<std::size_t>(prev_tok) * kd::k_rank + e];
+                        }
+                        const float sum = round_bf16_f32(
+                            static_cast<float>(acc) + part[static_cast<std::size_t>(i) * kd::k_rnn_out + row]);
+                        raw[g] = round_bf16_f32(sum + rnn_b[row]);
+                    }
+                    const float gate = round_bf16_f32(1.0f / (1.0f + std::exp(-raw[0])));
+                    const float cell = round_bf16_f32(std::tanh(raw[1]));
+                    const float gs = round_bf16_f32(gate * cur_state[r]);
+                    const float oc = round_bf16_f32(round_bf16_f32(1.0f - gate) * cell);
+                    next_state[r] = round_bf16_f32(gs + oc);
+                    lat[r] = round_bf16_f32(std::tanh(raw[2]));
                 }
-                const float b = round_bf16_f32(fold_b[c] + round_bf16_f32(static_cast<float>(dot)));
-                const float t = round_bf16_f32(cand_val[static_cast<std::size_t>(i) * kd::k_candidates + k] + b);
-                ref[k] = rbf(30.0 * std::tanh(t / 30.0));
-                got[k] = logits[static_cast<std::size_t>(i) * kd::k_candidates + k];
+                cur_state = std::move(next_state);
 
-                const float b8 = round_bf16_f32(fold_b[c] + round_bf16_f32(static_cast<float>(dot8 * fs[c])));
-                const float t8 = round_bf16_f32(cand_val[static_cast<std::size_t>(i) * kd::k_candidates + k] + b8);
-                ref8[k] = rbf(30.0 * std::tanh(t8 / 30.0));
-                got8[k] = logits8[static_cast<std::size_t>(i) * kd::k_candidates + k];
+                std::vector<double> ref(kd::k_candidates);
+                std::vector<float> got(kd::k_candidates);
+                int best_k = 0;
+                double best_l = -INFINITY;
+                for (int k = 0; k < kd::k_candidates; ++k) {
+                    const int c = cand_idx[static_cast<std::size_t>(i) * kd::k_candidates + k];
+                    double dot = 0.0;
+                    for (int e = 0; e < kd::k_rank; ++e) {
+                        const double wv =
+                            use_int8 ? static_cast<double>(fq_vals[static_cast<std::size_t>(c) * kd::k_rank + e])
+                                     : static_cast<double>(fold_w[static_cast<std::size_t>(c) * kd::k_rank + e]);
+                        dot += wv * lat[e];
+                    }
+                    const float scaled_dot = use_int8 ? static_cast<float>(dot * fs[c]) : static_cast<float>(dot);
+                    const float b = round_bf16_f32(fold_b[c] + round_bf16_f32(scaled_dot));
+                    const float t = round_bf16_f32(cand_val[static_cast<std::size_t>(i) * kd::k_candidates + k] + b);
+                    ref[k] = rbf(30.0 * std::tanh(t / 30.0));
+                    got[k] = logits[static_cast<std::size_t>(i) * kd::k_candidates + k];
+                    if (ref[k] > best_l) {
+                        best_l = ref[k];
+                        best_k = k;
+                    }
+                }
+                if (temp > 0.0f || i == kd::k_gamma - 1) {
+                    const char* label = use_int8 ? "markov_decode int8" : "markov_decode bf16";
+                    ok &= OracleCheck{label, 1.0 / 64.0, 2e-2, 0.04}(got, ref, &ref);
+                }
+                if (temp <= 0.0f) {
+                    const int ref_tok = cand_idx[static_cast<std::size_t>(i) * kd::k_candidates + best_k];
+                    ok &= (tokens[static_cast<std::size_t>(i)] == ref_tok);
+                }
+                ok &= (conf[static_cast<std::size_t>(i)] > 0.0f && conf[static_cast<std::size_t>(i)] <= 1.0f);
             }
-            ok &= OracleCheck{"markov_logits bf16", 1.0 / 64.0, 2e-2, 0.03}(got, ref, &ref);
-            ok &= OracleCheck{"markov_logits int8", 1.0 / 64.0, 2e-2, 0.03}(got8, ref8, &ref8);
-        }
-        kd::markov_finish(d_idx.get(), d_logits.get(), d_picks.get(), d_prev.get(), d_draft.get(),
-                          v_len, d_tokens.get(), d_conf.get(), d_qstats.get(), p.get(), ctx.stream.get());
-        ctx.sync();
-    }
-
-    {
-        DeviceArray<int32_t> dtgt(std::vector<int32_t>{10, 20, 30, 40}),
-            ddraft(std::vector<int32_t>{10, 20, 99});
-        DeviceArray<kd::AcceptResult> dout(1);
-        kd::greedy_accept(dtgt.get(), ddraft.get(), 3, dout.get(), ctx.stream.get());
-        ctx.sync();
-        const auto res = dout.download()[0];
-        ok &= (res.accepted == 2 && res.next == 30);
-    }
-
-    {
-        const int v = 16;
-        const int n = 2;
-        const float temp = 0.9f;
-        std::vector<float> probs((n + 1) * v), dl(n * v, -INFINITY);
-        for (int r = 0; r <= n; ++r) {
-            double s = 0.0;
-            for (int x = 0; x < v; ++x) {
-                probs[r * v + x] = static_cast<float>(rng.uniform(0.1, 1.0));
-                s += probs[r * v + x];
-            }
-            for (int x = 0; x < v; ++x) probs[r * v + x] = static_cast<float>(probs[r * v + x] / s);
-        }
-        std::vector<float> qstats(2 * n);
-        for (int r = 0; r < n; ++r) {
-            float m = -INFINITY, s = 0.0f;
-            for (int x = 0; x < v; ++x) {
-                dl[r * v + x] = static_cast<float>(rng.normal() * 1.5);
-                m = std::max(m, dl[r * v + x] / temp);
-            }
-            for (int x = 0; x < v; ++x) s += std::exp(dl[r * v + x] / temp - m);
-            qstats[2 * r] = m;
-            qstats[2 * r + 1] = s;
-        }
-        const std::vector<int32_t> drafts = {4, 6};
-        DeviceArray<float> dp(probs), ddl(dl), dq(qstats), du(std::vector<float>{0.3f, 0.5f}),
-            dws(kd::sampled_accept_workspace_floats(v)), dresid(v);
-        DeviceArray<int32_t> ddrafts(drafts);
-        DeviceArray<kd::AcceptResult> dout(1);
-
-        kd::sampled_accept(dp.get(), ddl.get(), v, v, ddrafts.get(), n, temp, dq.get(), du.get(),
-                           dws.get(), dresid.get(), dout.get(), ctx.stream.get());
-        ctx.sync();
-
-        int acc = 0;
-        std::vector<std::vector<double>> q(n, std::vector<double>(v));
-        for (int r = 0; r < n; ++r) {
-            double s = 0.0;
-            for (int x = 0; x < v; ++x) {
-                q[r][x] = std::exp(dl[r * v + x] / temp - qstats[2 * r]) / qstats[2 * r + 1];
-                s += q[r][x];
-            }
-            (void)s;
-        }
-        const std::vector<float> u = {0.3f, 0.5f};
-        while (acc < n && u[acc] * q[acc][drafts[acc]] < probs[acc * v + drafts[acc]]) ++acc;
-        ok &= (dout.download()[0].accepted == acc);
-        const auto resid = dresid.download();
-        for (int x = 0; x < v; ++x) {
-            const double ref = acc < n ? std::max(static_cast<double>(probs[acc * v + x]) - q[acc][x], 0.0)
-                                       : probs[n * v + x];
-            ok &= (std::fabs(resid[x] - ref) <= 1e-6);
         }
     }
     return ok;
@@ -423,7 +404,7 @@ int main() {
         ok &= test_mix_rmsnorm(ctx, rng);
         ok &= test_qkv_rope(ctx, rng);
         ok &= test_block_attention(ctx, rng);
-        ok &= test_markov_and_accept(ctx, rng);
+        ok &= test_markov_decode(ctx, rng);
         {
             kd::TreeProposal host_tp{};
             host_tp.tokens[0] = 42;

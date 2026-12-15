@@ -30,7 +30,6 @@ inline constexpr int k_attn_tile = 16;
 inline constexpr int k_attn_max_chunks = 64;
 inline constexpr int k_attn_min_tiles = 5;
 inline constexpr int k_topk_slices = 32;
-inline constexpr int k_residual_span = 256 * 4;
 inline constexpr int k_int4_group = 64;
 inline constexpr std::size_t k_markov_barrier_u32s = 16;
 inline constexpr float k_rope_theta = 1e6f;
@@ -47,7 +46,6 @@ struct WorkspaceBytes {
 
 struct Workspace {
     float* attn_scratch = nullptr;
-    float* accept_scratch = nullptr;
     void* topk_state = nullptr;
     void* blas_scratch = nullptr;
     std::size_t blas_scratch_bytes = 0;
@@ -85,11 +83,6 @@ struct CtxLayers {
     bool is_fp8[k_layers] = {};
     int32_t* ctx_pos[k_layers] = {};
     int ring_slots[k_layers] = {};
-};
-
-struct AcceptResult {
-    int32_t accepted = 0;
-    int32_t next = 0;
 };
 
 struct Int4Matrix {
@@ -135,7 +128,6 @@ static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<Params>);
 static_assert(std::is_trivially_copyable_v<RoundInputs>);
 static_assert(std::is_trivially_copyable_v<CtxLayers>);
-static_assert(std::is_trivially_copyable_v<AcceptResult>);
 static_assert(std::is_trivially_copyable_v<Int4Matrix>);
 static_assert(std::is_trivially_copyable_v<SuffixGraft>);
 
@@ -250,28 +242,18 @@ constexpr std::size_t topk_workspace_bytes(int rows) noexcept {
     return rows > 0 ? static_cast<std::size_t>(rows) * k_topk_row_ws_bytes : 0;
 }
 
-constexpr std::size_t sampled_accept_workspace_floats(int vocab_elems) noexcept {
-    return vocab_elems > 0
-               ? static_cast<std::size_t>((vocab_elems + k_residual_span - 1) / k_residual_span)
-               : 0;
-}
-
-constexpr std::size_t sampled_accept_workspace_bytes(int vocab_elems) noexcept {
-    return sampled_accept_workspace_floats(vocab_elems) * sizeof(float);
-}
-
 constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
                                          int max_nkeys, int vocab_elems,
                                          int topk_rows = k_gamma) noexcept {
     (void)facts;
     (void)paths;
+    (void)vocab_elems;
     auto align256 = [](std::size_t n) constexpr noexcept -> std::size_t {
         return n == 0 ? 0 : ((n + 255) / 256) * 256;
     };
     const int nkeys = max_nkeys > (k_window + k_block_tokens) ? max_nkeys : (k_window + k_block_tokens);
     return WorkspaceBytes{
-        .scratch_bytes = align256(attention_workspace_bytes(nkeys)) +
-                         align256(sampled_accept_workspace_bytes(vocab_elems)),
+        .scratch_bytes = align256(attention_workspace_bytes(nkeys)),
         .counter_bytes = align256(topk_workspace_bytes(topk_rows)),
     };
 }
@@ -279,12 +261,9 @@ constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Pat
 inline Workspace bind_workspace(void* scratch_ptr, void* counter_ptr, int max_nkeys,
                                 void* blas_scratch = nullptr,
                                 std::size_t blas_scratch_bytes = 0) noexcept {
-    const int nkeys = max_nkeys > (k_window + k_block_tokens) ? max_nkeys : (k_window + k_block_tokens);
-    const std::size_t attn_bytes = ((attention_workspace_bytes(nkeys) + 255) / 256) * 256;
-    auto* base = static_cast<std::byte*>(scratch_ptr);
+    (void)max_nkeys;
     return Workspace{
-        .attn_scratch = reinterpret_cast<float*>(base),
-        .accept_scratch = base != nullptr ? reinterpret_cast<float*>(base + attn_bytes) : nullptr,
+        .attn_scratch = static_cast<float*>(scratch_ptr),
         .topk_state = counter_ptr,
         .blas_scratch = blas_scratch,
         .blas_scratch_bytes = blas_scratch_bytes,
@@ -372,22 +351,6 @@ void topk_candidates(const float* base_f32, int rows, int cols, const int32_t* r
 void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16_t* f_rnn_bf16,
                 float* part_f32, Stream stream, bool enable_pdl = false);
 
-void markov_step(int step, const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
-                 const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
-                 const float* part_f32, const uint64_t* picks, const int32_t* cand_row,
-                 const Params* p, uint16_t* state_bf16, uint16_t* latent_bf16, Stream stream,
-                 bool enable_pdl = false);
-
-void markov_logits(int step, const void* fold_w, const float* fold_scales,
-                   const uint16_t* fold_b_bf16, const float* cand_val, const int32_t* cand_idx,
-                   const uint16_t* latent_bf16, const Params* p, float* cand_logits,
-                   uint64_t* picks, Stream stream, bool enable_pdl = false);
-
-void markov_finish(const int32_t* cand_idx, const float* cand_logits, const uint64_t* picks,
-                   int32_t* prev_cand, float* draft_logits, int logits_stride_elems,
-                   int32_t* tokens, float* confidences, float* qstats, Params* p, Stream stream,
-                   bool enable_pdl = false);
-
 void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
                    const int32_t* tok_to_row, const float* part_f32, const void* fold_w,
@@ -419,14 +382,5 @@ void tree_publish_linear(const int32_t* m_dev, const int32_t* accepted_dev,
 void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,
                uint16_t* fold_b_bf16, Stream stream);
-
-void greedy_accept(const int32_t* target_tokens, const int32_t* draft_tokens, int num_drafts,
-                   AcceptResult* out, Stream stream);
-
-void sampled_accept(const float* target_probs, const float* draft_logits, int vocab_elems,
-                    int logits_stride_elems, const int32_t* draft_tokens, int num_drafts,
-                    float temperature, const float* qstats, const float* uniforms,
-                    float* accept_scratch, float* residual_out, AcceptResult* out, Stream stream,
-                    bool enable_pdl = false);
 
 }  // namespace seppia::kernels::draft

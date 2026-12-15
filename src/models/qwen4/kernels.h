@@ -143,22 +143,6 @@ void compact_rows_u16(uint16_t* buf, int row_elems, const kernels::TreeCommit* c
 void compact_batch_rows_u16(uint16_t* const* bufs_dev, int num_bufs, int row_elems,
                             const kernels::TreeCommit* commit_dev, cudaStream_t stream);
 
-inline constexpr int k_rollback_cta_elems = 8192;
-
-struct RollbackRegion {
-    const void* snap_base = nullptr;
-    float* dst = nullptr;
-    std::size_t elems = 0;
-    uint32_t cta_begin = 0;
-    uint32_t cta_end = 0;
-    bool is_f16 = false;
-};
-static_assert(std::is_trivially_copyable_v<RollbackRegion>);
-static_assert(!std::is_polymorphic_v<RollbackRegion>);
-
-void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream);
-
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);

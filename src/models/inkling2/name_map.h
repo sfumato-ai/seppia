@@ -14,14 +14,6 @@ namespace seppia::model {
 inline constexpr std::string_view k_gguf_arch = "inkling2_loop";
 inline constexpr std::string_view k_legacy_gguf_arch = "inkling2";
 
-constexpr bool is_full_layer(int layer) noexcept {
-    return seppia::models::inkling2::is_full_layer(layer);
-}
-
-constexpr bool is_loop_layer(int layer) noexcept {
-    return seppia::models::inkling2::is_loop_layer(layer);
-}
-
 constexpr bool is_supported_gguf_arch(std::string_view arch) noexcept {
     return arch == k_gguf_arch;
 }

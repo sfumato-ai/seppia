@@ -123,6 +123,16 @@ __device__ __forceinline__ uint32_t i8_sm_hi_to_bf16x2(uint32_t word) {
     return i8_sm_lo_to_bf16x2(__funnelshift_l(word, word, 8));
 }
 
+// Unswizzles [m0|s2, m3|s0, m1|s3, m2|s1] sign-magnitude words to two's-complement int8x4; nz prevents -0 byte carry.
+__device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
+    const uint32_t mags = __byte_perm(word, 0u, 0x1320u) & 0x7F7F7F7Fu;
+    const uint32_t nz = (mags + 0x7F7F7F7Fu) & 0x80808080u;
+    const uint32_t signs = __byte_perm(word, 0u, 0x2031u) & nz;
+    const uint32_t sbit = signs >> 7;
+    const uint32_t mask = signs | (signs - sbit);
+    return (mags ^ mask) + sbit;
+}
+
 __device__ __forceinline__ void unpack_i8_sm_x16(const uint4& v, float (&out)[16]) {
     const uint32_t words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
@@ -164,6 +174,10 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
 
 __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float softplus_f32(float x) {
+    return x > 20.0f ? x : log1pf(expf(x));
 }
 
 __device__ __forceinline__ float dot4(float4 a, float4 b) {
@@ -257,6 +271,26 @@ __device__ __forceinline__ uint64_t pack_argmax(float score, uint32_t index) {
 
 __device__ __forceinline__ uint32_t unpack_argmax_index(uint64_t packed) {
     return 0xFFFFFFFFu - static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+}
+
+__device__ __forceinline__ void fwht128(float (&x)[4], int lane) {
+    const float a = x[0] + x[1];
+    const float b = x[0] - x[1];
+    const float c = x[2] + x[3];
+    const float d = x[2] - x[3];
+    x[0] = a + c;
+    x[1] = b + d;
+    x[2] = a - c;
+    x[3] = b - d;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const bool up = (lane & m) != 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, x[e], m);
+            x[e] = up ? (o - x[e]) : (x[e] + o);
+        }
+    }
 }
 
 }  // namespace seppia::kernels

@@ -3,6 +3,7 @@
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
@@ -73,12 +74,6 @@ __device__ __forceinline__ uint4 ld_weight_cg(const void* ptr) {
 
 inline void require_aligned16(const void* ptr, const char* msg) {
     SEPPIA_CHECK(ptr != nullptr && (reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0, msg);
-}
-
-template <class Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-    if (flag) fn(std::true_type{});
-    else fn(std::false_type{});
 }
 
 template <class... Params, class... Args>

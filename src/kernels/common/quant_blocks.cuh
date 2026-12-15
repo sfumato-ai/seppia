@@ -163,6 +163,11 @@ __device__ __forceinline__ int32_t iq4nl_decode4_nibbles(uint32_t nibs) {
     const uint32_t sel = __byte_perm(nibs | (nibs >> 4), 0u, 0x4420u);
     return static_cast<int32_t>(iq4nl_sel_to_s8x4(sel));
 }
+
+// Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
+__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
+    return (u + 0x60606060u) ^ 0x80808080u;
+}
 #endif
 
 SEPPIA_HD int8_t mxfp4_value(uint8_t idx) {
@@ -174,8 +179,8 @@ SEPPIA_HD int8_t mxfp4_value(uint8_t idx) {
 
 SEPPIA_HD void decode_k4_scale_min(int j, const uint8_t* scales, uint8_t& sc, uint8_t& m) {
     if (j < 4) {
-        sc = scales[j] & 63u;
-        m = scales[j + 4] & 63u;
+        sc = static_cast<uint8_t>(scales[j] & 63u);
+        m = static_cast<uint8_t>(scales[j + 4] & 63u);
     } else {
         sc = static_cast<uint8_t>((scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4));
         m = static_cast<uint8_t>((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
@@ -209,16 +214,16 @@ SEPPIA_HD void dequant_block(const BlockQ8_0& blk, float* out) {
 SEPPIA_HD void dequant_block(const BlockIQ4_NL& blk, float* out) {
     const float d = quant_f16_to_f32(blk.d);
     for (int j = 0; j < 16; ++j) {
-        out[j] = d * static_cast<float>(iq4nl_value(blk.qs[j] & 0x0Fu));
-        out[j + 16] = d * static_cast<float>(iq4nl_value(blk.qs[j] >> 4));
+        out[j] = d * static_cast<float>(iq4nl_value(static_cast<uint8_t>(blk.qs[j] & 0x0Fu)));
+        out[j + 16] = d * static_cast<float>(iq4nl_value(static_cast<uint8_t>(blk.qs[j] >> 4)));
     }
 }
 
 SEPPIA_HD void dequant_block(const BlockMXFP4& blk, float* out) {
     const float d = quant_e8m0_to_f32_half(blk.e);
     for (int j = 0; j < 16; ++j) {
-        out[j] = static_cast<float>(mxfp4_value(blk.qs[j] & 0x0Fu)) * d;
-        out[j + 16] = static_cast<float>(mxfp4_value(blk.qs[j] >> 4)) * d;
+        out[j] = static_cast<float>(mxfp4_value(static_cast<uint8_t>(blk.qs[j] & 0x0Fu))) * d;
+        out[j + 16] = static_cast<float>(mxfp4_value(static_cast<uint8_t>(blk.qs[j] >> 4))) * d;
     }
 }
 

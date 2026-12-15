@@ -610,13 +610,6 @@ template <weights::DenseFormat Fmt>
 inline constexpr bool k_dp4a_needs_sum =
     (Fmt == weights::DenseFormat::q4_k) || (Fmt == weights::DenseFormat::q5_k);
 
-
-
-__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
-    // Branchless 4-way (u-32) for [0..63]: +0x60 never carries across bytes, ^0x80 sign-extends.
-    return (u + 0x60606060u) ^ 0x80808080u;
-}
-
 namespace detail {
 
 template <l2::Evict E>

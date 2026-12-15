@@ -20,7 +20,6 @@ namespace seppia::kernels::dense {
 namespace {
 
 using exl3::finish_had_out;
-using exl3::fwht128;
 using exl3::k_had_scale;
 using exl3::ldg_decode_mcg;
 using exl3::load_bf16x4;

@@ -450,7 +450,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/inkling2/state.cpp
     src/models/inkling2/vision.cpp
     src/models/inkling2/weights.cpp
-    src/models/inkling2/kernels/draft/accept.cu
     src/models/inkling2/kernels/draft/attention.cu
     src/models/inkling2/kernels/draft/block.cu
     src/models/inkling2/kernels/draft/fold.cu

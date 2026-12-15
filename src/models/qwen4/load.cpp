@@ -39,12 +39,10 @@
 namespace seppia::models::qwen4 {
 namespace {
 
+using seppia::weights::is_float_storage;
+
 constexpr double k_mib_bytes = 1048576.0;
 constexpr double k_gib_bytes = 1073741824.0;
-
-constexpr bool is_float_storage(weights::Storage s) noexcept {
-    return s == weights::Storage::bf16 || s == weights::Storage::f16 || s == weights::Storage::f32;
-}
 
 constexpr weights::ExpertFormat mixed_gate_up_format(weights::Storage sg,
                                                      weights::Storage su) noexcept {

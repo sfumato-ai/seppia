@@ -33,10 +33,6 @@ __device__ __forceinline__ void store_out_pair(OutT* dst, float v0, float v1) {
     }
 }
 
-__device__ __forceinline__ float softplus_f32(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));
-}
-
 template <bool k_tiled_heads>
 __device__ __forceinline__ int key_head_of(int v_head, int k_heads, int v_per_k) {
     if constexpr (k_tiled_heads) {

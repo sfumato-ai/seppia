@@ -411,14 +411,12 @@ __device__ __forceinline__ const uint16_t* step_prev_row(int step, const uint64_
     return w1_rows + std::size_t(cand_row[(step - 1) * k_candidates + prev_pick]) * k_rank;
 }
 
-template <bool ApproxTanh>
 __device__ __forceinline__ float compute_cand_logit(float base_val, uint16_t fold_b_bits,
                                                     float acc) {
     const float bias = round_bf16(__fadd_rn(bf16_bits_to_f32(fold_b_bits), round_bf16(acc)));
     const float t = round_bf16(__fadd_rn(base_val, bias));
     const float scaled = __fdiv_rn(t, 30.0f);
-    const float th = ApproxTanh ? tanh_approx(scaled) : tanhf(scaled);
-    return round_bf16(__fmul_rn(30.0f, th));
+    return round_bf16(__fmul_rn(30.0f, tanh_approx(scaled)));
 }
 
 __device__ __forceinline__ void online_softmax_update(float logit, float& m_local, float& l_local) {
@@ -487,133 +485,6 @@ __device__ __forceinline__ void markov_rnn_step_row(
         const float oc = round_bf16(__fmul_rn(om, cell));
         state[std::size_t(out_state) * k_rank + rnn_row] = f32_to_bf16_bits(__fadd_rn(gs, oc));
         latent[rnn_row] = f32_to_bf16_bits(tanh_approx(raw[2]));
-    }
-}
-
-template <bool k_is_int8>
-__device__ __forceinline__ uint64_t eval_markov_logit_warp(
-    int step, int k, int lane, const void* __restrict__ fold_w,
-    const float* __restrict__ fold_scales, const uint16_t* __restrict__ fold_b,
-    const float* cand_val, int fold_row, const float (&l)[8], const Params* p,
-    float* cand_logits) {
-    const int at = step * k_candidates + k;
-    float w[8];
-    if constexpr (k_is_int8) {
-        const uint2 q = *reinterpret_cast<const uint2*>(
-            static_cast<const uint8_t*>(fold_w) + std::size_t(fold_row) * k_rank + 8 * lane);
-        const uint32_t words[2] = {q.x, q.y};
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const uint32_t lo = i8_sm_lo_to_bf16x2(words[i]);
-            const uint32_t hi = i8_sm_hi_to_bf16x2(words[i]);
-            w[4 * i + 0] = bf16_lo_to_f32(lo);
-            w[4 * i + 1] = bf16_hi_to_f32(lo);
-            w[4 * i + 2] = bf16_lo_to_f32(hi);
-            w[4 * i + 3] = bf16_hi_to_f32(hi);
-        }
-    } else {
-        unpack_bf16x8(*reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(fold_w) +
-                                                      std::size_t(fold_row) * k_rank + 8 * lane),
-                      w);
-    }
-    float acc = 0.0f;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) acc = fmaf(w[e], l[e], acc);
-    acc = warp_reduce_sum(acc);
-    if constexpr (k_is_int8) acc *= fold_scales[fold_row] * k_int8_sm_unit;
-    if (lane == 0) {
-        const float logit = compute_cand_logit<false>(cand_val[at], fold_b[fold_row], acc);
-        cand_logits[at] = logit;
-        const float temp = p->temperature;
-        float score = logit;
-        if (temp > 0.0f) {
-            score = __fadd_rn(__fdiv_rn(logit, fmaxf(temp, 1e-6f)),
-                              gumbel(p->seed, p->draws, static_cast<uint32_t>(step),
-                                     static_cast<uint32_t>(k)));
-        }
-        return pack_argmax(score, static_cast<uint32_t>(k));
-    }
-    return 0ull;
-}
-
-__global__ void __launch_bounds__(256)
-    markov_step_kernel(int step, const uint16_t* __restrict__ rnn_w,
-                       const uint16_t* __restrict__ rnn_b, const uint16_t* w1_rows,
-                       const uint16_t* w1_anchor, const float* part, const uint64_t* picks,
-                       const int32_t* cand_row, const Params* p, uint16_t* state,
-                       uint16_t* latent) {
-    pdl_trigger();
-    const int j = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int lane = threadIdx.x & 31;
-    pdl_wait();
-    const uint16_t* w1 = step_prev_row(step, picks, cand_row, w1_rows, w1_anchor, nullptr, p);
-    uint4 wa_reg[3], wb_reg[3];
-    float rb_reg[3];
-    markov_load_rnn_row(rnn_w, rnn_b, j, lane, wa_reg, wb_reg, rb_reg);
-    markov_rnn_step_row(step, step + 1, step, j, lane, wa_reg, wb_reg, rb_reg, w1, part, state,
-                        latent);
-}
-
-template <bool k_is_int8>
-__global__ void __launch_bounds__(256)
-    markov_logits_kernel(int step, const void* __restrict__ fold_w,
-                         const float* __restrict__ fold_scales,
-                         const uint16_t* __restrict__ fold_b, const float* cand_val,
-                         const int32_t* cand_idx, const uint16_t* latent, const Params* p,
-                         float* cand_logits, uint64_t* picks) {
-    pdl_trigger();
-    pdl_wait();
-    const int k = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int lane = threadIdx.x & 31;
-    const int c = cand_idx[step * k_candidates + k];
-    float l_reg[8];
-    unpack_bf16x8(*reinterpret_cast<const uint4*>(latent + 8 * lane), l_reg);
-    const uint64_t pk = eval_markov_logit_warp<k_is_int8>(step, k, lane, fold_w, fold_scales,
-                                                          fold_b, cand_val, c, l_reg, p,
-                                                          cand_logits);
-    if (lane == 0) {
-        atomicMax(reinterpret_cast<unsigned long long*>(&picks[step]),
-                  static_cast<unsigned long long>(pk));
-    }
-}
-
-__global__ void __launch_bounds__(k_candidates)
-    markov_finish_kernel(const int32_t* cand_idx, const float* cand_logits, const uint64_t* picks,
-                         int32_t* prev_cand, float* draft_logits, int logits_stride_elems,
-                         int32_t* tokens, float* confidences, float* qstats, Params* p) {
-    __shared__ float scratch[33];
-    pdl_trigger();
-    pdl_wait();
-    const int i = blockIdx.x;
-    const int t = threadIdx.x;
-    const int at = i * k_candidates + t;
-    float* row = draft_logits + std::size_t(i) * logits_stride_elems;
-    row[prev_cand[at]] = -INFINITY;
-    __syncthreads();
-    const int c = cand_idx[at];
-    const float l = cand_logits[at];
-    row[c] = l;
-    prev_cand[at] = c;
-    const float m = block_reduce_max(l, scratch);
-    const float s = block_reduce_sum(expf(l - m), scratch);
-    const float temp = p->temperature;
-    float qm = 0.0f;
-    float qs = 0.0f;
-    if (temp > 0.0f) {
-        const float x = __fdiv_rn(l, temp);
-        qm = block_reduce_max(x, scratch);
-        qs = block_reduce_sum(expf(__fsub_rn(x, qm)), scratch);
-    }
-    if (t == 0) {
-        confidences[i] = 1.0f / s;
-        qstats[2 * i] = qm;
-        qstats[2 * i + 1] = qs;
-        const int best_k = static_cast<int>(unpack_argmax_index(picks[i]));
-        tokens[i] = cand_idx[i * k_candidates + best_k];
-        if (i == 0) {
-            p->draws += 1;
-            p->round_start = p->pos;
-        }
     }
 }
 
@@ -895,7 +766,7 @@ __global__ void __launch_bounds__(256, 2)
             uint64_t best0 = 0ull, best1 = 0ull, best2 = 0ull;
             auto score_cand = [&](int at, int k, int fold_row, float acc) {
                 const float logit =
-                    compute_cand_logit<true>(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
+                    compute_cand_logit(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
                 online_softmax_update(logit, m_local, l_local);
                 push_top3(pack_argmax(logit, static_cast<uint32_t>(k)), best0, best1, best2);
             };
@@ -978,7 +849,7 @@ __global__ void __launch_bounds__(256, 2)
             uint64_t best = 0ull;
             auto score_candidate = [&](int at, int k, int fold_row, float acc) {
                 const float logit =
-                    compute_cand_logit<true>(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
+                    compute_cand_logit(__ldg(cand_val + at), __ldg(fold_b + fold_row), acc);
                 if (store_logit) {
                     cand_logits[at] = logit;
                 } else {
@@ -1304,59 +1175,6 @@ void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16
     SEPPIA_CHECK(part_f32 != nullptr, "draft::markov_pre: null part_f32");
     launch_pdl(markov_pre_kernel, dim3(k_rnn_out * 32 / k_pre_threads), dim3(k_pre_threads), stream,
                enable_pdl, rnn_w_bf16, h_bf16, f_rnn_bf16, part_f32);
-}
-
-void markov_step(int step, const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
-                 const uint16_t* w1_rows_bf16, const uint16_t* w1_anchor_bf16,
-                 const float* part_f32, const uint64_t* picks, const int32_t* cand_row,
-                 const Params* p, uint16_t* state_bf16, uint16_t* latent_bf16, Stream stream,
-                 bool enable_pdl) {
-    SEPPIA_CHECK(step >= 0 && step < k_gamma, "draft::markov_step: step out of range");
-    require_aligned16(rnn_w_bf16, "draft::markov_step: rnn_w_bf16 must be 16B-aligned");
-    require_aligned16(w1_rows_bf16, "draft::markov_step: w1_rows_bf16 must be 16B-aligned");
-    require_aligned16(w1_anchor_bf16, "draft::markov_step: w1_anchor_bf16 must be 16B-aligned");
-    require_aligned16(state_bf16, "draft::markov_step: state_bf16 must be 16B-aligned");
-    SEPPIA_CHECK(rnn_b_bf16 != nullptr && part_f32 != nullptr && picks != nullptr &&
-                     cand_row != nullptr && p != nullptr && latent_bf16 != nullptr,
-                 "draft::markov_step: null pointer");
-    launch_pdl(markov_step_kernel, dim3(k_rank * 32 / 256), dim3(256), stream, enable_pdl, step,
-               rnn_w_bf16, rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, part_f32, picks, cand_row, p,
-               state_bf16, latent_bf16);
-}
-
-void markov_logits(int step, const void* fold_w, const float* fold_scales,
-                   const uint16_t* fold_b_bf16, const float* cand_val, const int32_t* cand_idx,
-                   const uint16_t* latent_bf16, const Params* p, float* cand_logits,
-                   uint64_t* picks, Stream stream, bool enable_pdl) {
-    SEPPIA_CHECK(step >= 0 && step < k_gamma, "draft::markov_logits: step out of range");
-    require_aligned16(fold_w, "draft::markov_logits: fold_w must be 16B-aligned");
-    require_aligned16(latent_bf16, "draft::markov_logits: latent_bf16 must be 16B-aligned");
-    SEPPIA_CHECK(fold_b_bf16 != nullptr && cand_val != nullptr && cand_idx != nullptr &&
-                     p != nullptr && cand_logits != nullptr && picks != nullptr,
-                 "draft::markov_logits: null pointer");
-    const dim3 grid(k_candidates * 32 / 256);
-    const dim3 block(256);
-    dispatch_bool(fold_scales != nullptr, [&](auto i8_c) {
-        launch_pdl(markov_logits_kernel<decltype(i8_c)::value>, grid, block, stream, enable_pdl,
-                   step, fold_w, fold_scales, fold_b_bf16, cand_val, cand_idx, latent_bf16, p,
-                   cand_logits, picks);
-    });
-}
-
-void markov_finish(const int32_t* cand_idx, const float* cand_logits, const uint64_t* picks,
-                   int32_t* prev_cand, float* draft_logits, int logits_stride_elems,
-                   int32_t* tokens, float* confidences, float* qstats, Params* p, Stream stream,
-                   bool enable_pdl) {
-    SEPPIA_CHECK(logits_stride_elems >= k_candidates && (logits_stride_elems % 4) == 0,
-                 "draft::markov_finish: logits_stride_elems must be >= 1024 and 16B-aligned (% 4 == 0)");
-    require_aligned16(draft_logits, "draft::markov_finish: draft_logits must be 16B-aligned");
-    SEPPIA_CHECK(cand_idx != nullptr && cand_logits != nullptr && picks != nullptr &&
-                     prev_cand != nullptr && tokens != nullptr && confidences != nullptr &&
-                     qstats != nullptr && p != nullptr,
-                 "draft::markov_finish: null pointer");
-    launch_pdl(markov_finish_kernel, dim3(k_gamma), dim3(k_candidates), stream, enable_pdl,
-               cand_idx, cand_logits, picks, prev_cand, draft_logits, logits_stride_elems, tokens,
-               confidences, qstats, p);
 }
 
 void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,

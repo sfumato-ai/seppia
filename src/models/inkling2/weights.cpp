@@ -46,11 +46,8 @@ using seppia::model::dequant_row_f32;
 using seppia::model::resolve_nvfp4_factors;
 using seppia::model::reorder_nvfp4_gate_up_experts;
 using seppia::model::reorder_nvfp4_down_experts;
+using seppia::weights::is_float_storage;
 namespace {
-
-bool is_float_storage(weights::Storage s) noexcept {
-    return s == weights::Storage::bf16 || s == weights::Storage::f16 || s == weights::Storage::f32;
-}
 
 struct QuantizedRecord {
     TensorRole role = TensorRole::attn_wproj;

@@ -1,10 +1,11 @@
 #include "models/common/nvfp4_reorder.h"
 
 #include "core/convert.h"
+#include "kernels/common/quant_blocks.cuh"
 
 #include <algorithm>
-#include <bit>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -13,25 +14,6 @@
 namespace seppia::model {
 namespace {
 
-uint16_t load_u16_le(const uint8_t* p) noexcept {
-    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
-}
-
-uint32_t load_u32_le(const uint8_t* p) noexcept {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-void decode_k4_scale_min(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
-    if (j < 4) {
-        d = q[j] & 63u;
-        m = q[j + 4] & 63u;
-    } else {
-        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
-        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-    }
-}
-
 void require_divisible(int cols, int qk, const char* what) {
     if (cols <= 0 || (cols % qk) != 0) {
         throw std::invalid_argument(std::string(what) + ": cols=" + std::to_string(cols) +
@@ -39,18 +21,13 @@ void require_divisible(int cols, int qk, const char* what) {
     }
 }
 
-void dequant_q4_0(const uint8_t* src, int cols, float* out) {
-    require_divisible(cols, 32, "dequant_q4_0");
+template <class BlockT>
+void dequant_blocks_32(const uint8_t* src, int cols, float* out, const char* what) {
+    require_divisible(cols, 32, what);
     const int nb = cols / 32;
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * 18;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const uint8_t* qs = blk + 2;
-        float* y = out + std::size_t(i) * 32;
-        for (int j = 0; j < 16; ++j) {
-            y[j] = static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8) * d;
-            y[j + 16] = static_cast<float>(static_cast<int>(qs[j] >> 4) - 8) * d;
-        }
+        const BlockT blk = kernels::load_block_unaligned<BlockT>(src, static_cast<std::size_t>(i));
+        kernels::dequant_block(blk, out + std::size_t(i) * 32);
     }
 }
 
@@ -59,8 +36,8 @@ void dequant_q4_1(const uint8_t* src, int cols, float* out) {
     const int nb = cols / 32;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 20;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const float m = f16_to_f32(load_u16_le(blk + 2));
+        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const float m = f16_to_f32(kernels::load_u16_unaligned(blk + 2));
         const uint8_t* qs = blk + 4;
         float* y = out + std::size_t(i) * 32;
         for (int j = 0; j < 16; ++j) {
@@ -70,47 +47,13 @@ void dequant_q4_1(const uint8_t* src, int cols, float* out) {
     }
 }
 
-void dequant_q5_0(const uint8_t* src, int cols, float* out) {
-    require_divisible(cols, 32, "dequant_q5_0");
-    const int nb = cols / 32;
-    for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * 22;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const uint32_t qh = load_u32_le(blk + 2);
-        const uint8_t* qs = blk + 6;
-        float* y = out + std::size_t(i) * 32;
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t xh0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
-            const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
-            const int x0 = static_cast<int>((qs[j] & 0x0Fu) | xh0) - 16;
-            const int x1 = static_cast<int>((qs[j] >> 4) | xh1) - 16;
-            y[j] = static_cast<float>(x0) * d;
-            y[j + 16] = static_cast<float>(x1) * d;
-        }
-    }
-}
-
-void dequant_q8_0(const uint8_t* src, int cols, float* out) {
-    require_divisible(cols, 32, "dequant_q8_0");
-    const int nb = cols / 32;
-    for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * 34;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const uint8_t* qs = blk + 2;
-        float* y = out + std::size_t(i) * 32;
-        for (int j = 0; j < 32; ++j) {
-            y[j] = static_cast<float>(static_cast<int8_t>(qs[j])) * d;
-        }
-    }
-}
-
 void dequant_q4_k(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_q4_k");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 144;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const float dmin = f16_to_f32(load_u16_le(blk + 2));
+        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const float dmin = f16_to_f32(kernels::load_u16_unaligned(blk + 2));
         const uint8_t* scales = blk + 4;
         const uint8_t* q = blk + 16;
         float* y = out + std::size_t(i) * 256;
@@ -118,10 +61,10 @@ void dequant_q4_k(const uint8_t* src, int cols, float* out) {
         for (int j = 0; j < 256; j += 64) {
             uint8_t sc = 0;
             uint8_t m = 0;
-            decode_k4_scale_min(is + 0, scales, sc, m);
+            kernels::decode_k4_scale_min(is + 0, scales, sc, m);
             const float d1 = d * static_cast<float>(sc);
             const float m1 = dmin * static_cast<float>(m);
-            decode_k4_scale_min(is + 1, scales, sc, m);
+            kernels::decode_k4_scale_min(is + 1, scales, sc, m);
             const float d2 = d * static_cast<float>(sc);
             const float m2 = dmin * static_cast<float>(m);
             for (int l = 0; l < 32; ++l) {
@@ -141,8 +84,8 @@ void dequant_q5_k(const uint8_t* src, int cols, float* out) {
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 176;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const float dmin = f16_to_f32(load_u16_le(blk + 2));
+        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const float dmin = f16_to_f32(kernels::load_u16_unaligned(blk + 2));
         const uint8_t* scales = blk + 4;
         const uint8_t* qh = blk + 16;
         const uint8_t* ql = blk + 48;
@@ -153,10 +96,10 @@ void dequant_q5_k(const uint8_t* src, int cols, float* out) {
         for (int j = 0; j < 256; j += 64) {
             uint8_t sc = 0;
             uint8_t m = 0;
-            decode_k4_scale_min(is + 0, scales, sc, m);
+            kernels::decode_k4_scale_min(is + 0, scales, sc, m);
             const float d1 = d * static_cast<float>(sc);
             const float m1 = dmin * static_cast<float>(m);
-            decode_k4_scale_min(is + 1, scales, sc, m);
+            kernels::decode_k4_scale_min(is + 1, scales, sc, m);
             const float d2 = d * static_cast<float>(sc);
             const float m2 = dmin * static_cast<float>(m);
             for (int l = 0; l < 32; ++l) {
@@ -183,7 +126,7 @@ void dequant_q6_k(const uint8_t* src, int cols, float* out) {
         const uint8_t* ql = blk;
         const uint8_t* qh = blk + 128;
         const uint8_t* sc = blk + 192;
-        const float d = f16_to_f32(load_u16_le(blk + 208));
+        const float d = f16_to_f32(kernels::load_u16_unaligned(blk + 208));
         float* y = out + std::size_t(i) * 256;
         for (int n = 0; n < 256; n += 128) {
             for (int l = 0; l < 32; ++l) {
@@ -204,28 +147,13 @@ void dequant_q6_k(const uint8_t* src, int cols, float* out) {
     }
 }
 
-void dequant_iq4_nl(const uint8_t* src, int cols, float* out) {
-    require_divisible(cols, 32, "dequant_iq4_nl");
-    const int nb = cols / 32;
-    for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * 18;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const uint8_t* qs = blk + 2;
-        float* y = out + std::size_t(i) * 32;
-        for (int j = 0; j < 16; ++j) {
-            y[j] = d * static_cast<float>(k_iq4nl_values[qs[j] & 0x0Fu]);
-            y[j + 16] = d * static_cast<float>(k_iq4nl_values[qs[j] >> 4]);
-        }
-    }
-}
-
 void dequant_iq4_xs(const uint8_t* src, int cols, float* out) {
     require_divisible(cols, 256, "dequant_iq4_xs");
     const int nb = cols / 256;
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = src + std::size_t(i) * 136;
-        const float d = f16_to_f32(load_u16_le(blk));
-        const uint16_t scales_h = load_u16_le(blk + 2);
+        const float d = f16_to_f32(kernels::load_u16_unaligned(blk));
+        const uint16_t scales_h = kernels::load_u16_unaligned(blk + 2);
         const uint8_t* scales_l = blk + 4;
         const uint8_t* qs = blk + 8;
         float* y = out + std::size_t(i) * 256;
@@ -239,21 +167,6 @@ void dequant_iq4_xs(const uint8_t* src, int cols, float* out) {
                 yb[j] = dl * static_cast<float>(k_iq4nl_values[q[j] & 0x0Fu]);
                 yb[j + 16] = dl * static_cast<float>(k_iq4nl_values[q[j] >> 4]);
             }
-        }
-    }
-}
-
-void dequant_mxfp4(const uint8_t* src, int cols, float* out) {
-    require_divisible(cols, 32, "dequant_mxfp4");
-    const int nb = cols / 32;
-    for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = src + std::size_t(i) * 17;
-        const float d = e8m0_to_f32_half(blk[0]);
-        const uint8_t* qs = blk + 1;
-        float* y = out + std::size_t(i) * 32;
-        for (int j = 0; j < 16; ++j) {
-            y[j] = static_cast<float>(k_mxfp4_values[qs[j] & 0x0Fu]) * d;
-            y[j + 16] = static_cast<float>(k_mxfp4_values[qs[j] >> 4]) * d;
         }
     }
 }
@@ -290,15 +203,26 @@ void parallel_experts(int experts, Fn&& fn) {
         fn(0, experts);
         return;
     }
+    std::vector<std::exception_ptr> errors(static_cast<std::size_t>(threads));
     std::vector<std::thread> pool;
     pool.reserve(static_cast<std::size_t>(threads - 1));
     try {
         for (int t = 1; t < threads; ++t) {
             const int begin = (experts * t) / threads;
             const int end = (experts * (t + 1)) / threads;
-            pool.emplace_back([&, begin, end] { fn(begin, end); });
+            pool.emplace_back([&, t, begin, end] {
+                try {
+                    fn(begin, end);
+                } catch (...) {
+                    errors[static_cast<std::size_t>(t)] = std::current_exception();
+                }
+            });
         }
-        fn(0, experts / threads);
+        try {
+            fn(0, experts / threads);
+        } catch (...) {
+            errors[0] = std::current_exception();
+        }
     } catch (...) {
         for (std::thread& th : pool) {
             if (th.joinable()) th.join();
@@ -306,6 +230,9 @@ void parallel_experts(int experts, Fn&& fn) {
         throw;
     }
     for (std::thread& th : pool) th.join();
+    for (const std::exception_ptr& ep : errors) {
+        if (ep) std::rethrow_exception(ep);
+    }
 }
 
 }  // namespace
@@ -315,12 +242,7 @@ float ue4m3_to_f32(uint8_t bits) noexcept {
     return mag == 0x7Fu ? 0.0f : seppia::fp8_e4m3_to_f32(mag);
 }
 
-float e4m3fn_to_f32(uint8_t bits) noexcept { return seppia::fp8_e4m3_to_f32(bits); }
-
-float e8m0_to_f32_half(uint8_t bits) noexcept {
-    const uint32_t f32 = (bits < 2u) ? (0x00200000u << bits) : (static_cast<uint32_t>(bits - 1u) << 23);
-    return std::bit_cast<float>(f32);
-}
+float e8m0_to_f32_half(uint8_t bits) noexcept { return kernels::quant_e8m0_to_f32_half(bits); }
 
 void reorder_nvfp4_row(const void* ggml_blocks, int cols, uint8_t* out_codes, uint8_t* out_scales) {
     if (!ggml_blocks || !out_codes || !out_scales) {
@@ -452,17 +374,39 @@ void dequant_row_f32(weights::Storage type, const void* src, int cols, float* ou
     }
     const auto* bytes = static_cast<const uint8_t*>(src);
     switch (type) {
-        case weights::Storage::q4_0:       dequant_q4_0(bytes, cols, out); return;
-        case weights::Storage::q4_1:       dequant_q4_1(bytes, cols, out); return;
-        case weights::Storage::q5_0:       dequant_q5_0(bytes, cols, out); return;
-        case weights::Storage::q8_0:       dequant_q8_0(bytes, cols, out); return;
-        case weights::Storage::q4_k:       dequant_q4_k(bytes, cols, out); return;
-        case weights::Storage::q5_k:       dequant_q5_k(bytes, cols, out); return;
-        case weights::Storage::q6_k:       dequant_q6_k(bytes, cols, out); return;
-        case weights::Storage::iq4_nl:     dequant_iq4_nl(bytes, cols, out); return;
-        case weights::Storage::iq4_xs:     dequant_iq4_xs(bytes, cols, out); return;
-        case weights::Storage::mxfp4:      dequant_mxfp4(bytes, cols, out); return;
-        case weights::Storage::nvfp4_ggml: dequant_nvfp4_ggml(bytes, cols, out, global_scale); return;
+        case weights::Storage::q4_0:
+            dequant_blocks_32<kernels::BlockQ4_0>(bytes, cols, out, "dequant_q4_0");
+            return;
+        case weights::Storage::q4_1:
+            dequant_q4_1(bytes, cols, out);
+            return;
+        case weights::Storage::q5_0:
+            dequant_blocks_32<kernels::BlockQ5_0>(bytes, cols, out, "dequant_q5_0");
+            return;
+        case weights::Storage::q8_0:
+            dequant_blocks_32<kernels::BlockQ8_0>(bytes, cols, out, "dequant_q8_0");
+            return;
+        case weights::Storage::q4_k:
+            dequant_q4_k(bytes, cols, out);
+            return;
+        case weights::Storage::q5_k:
+            dequant_q5_k(bytes, cols, out);
+            return;
+        case weights::Storage::q6_k:
+            dequant_q6_k(bytes, cols, out);
+            return;
+        case weights::Storage::iq4_nl:
+            dequant_blocks_32<kernels::BlockIQ4_NL>(bytes, cols, out, "dequant_iq4_nl");
+            return;
+        case weights::Storage::iq4_xs:
+            dequant_iq4_xs(bytes, cols, out);
+            return;
+        case weights::Storage::mxfp4:
+            dequant_blocks_32<kernels::BlockMXFP4>(bytes, cols, out, "dequant_mxfp4");
+            return;
+        case weights::Storage::nvfp4_ggml:
+            dequant_nvfp4_ggml(bytes, cols, out, global_scale);
+            return;
         default:
             throw std::invalid_argument("dequant_row_f32: unsupported quantized storage type");
     }
@@ -476,7 +420,7 @@ void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, i
     require_divisible(cols, k_nvfp4_subblock_elems, "dequant_nvfp4_native_row_f32");
     const int blocks = cols / k_nvfp4_subblock_elems;
     for (int b = 0; b < blocks; ++b) {
-        const float scale = e4m3fn_to_f32(scales[b]);
+        const float scale = seppia::fp8_e4m3_to_f32(scales[b]);
         const uint8_t* c = codes + std::size_t(b) * 8;
         float* y = out + std::size_t(b) * k_nvfp4_subblock_elems;
         for (int i = 0; i < 8; ++i) {

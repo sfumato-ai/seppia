@@ -85,10 +85,6 @@ __device__ __forceinline__ uint32_t q5k_hi_bit(uint32_t vh, int sub) {
     return ((sub <= 4) ? (vh << (4 - sub)) : (vh >> (sub - 4))) & 0x10101010u;
 }
 
-__device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
-    return (u + 0x60606060u) ^ 0x80808080u;
-}
-
 __device__ __forceinline__ uint32_t q6k_hi2_bits(uint32_t qh, int q_idx) {
     return ((q_idx <= 2) ? (qh << (4 - 2 * q_idx)) : (qh >> 2)) & 0x30303030u;
 }

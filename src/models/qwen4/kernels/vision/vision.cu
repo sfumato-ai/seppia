@@ -327,17 +327,11 @@ qkv_post_kernel(const float* __restrict__ qkv, const float* __restrict__ bias,
             v[dst1] = 0;
             continue;
         }
-        // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-        constexpr float k_inv_two_pi = 0.15915494309189533577f;
-        constexpr float k_two_pi_hi = 6.28318500518798828125f;
-        constexpr float k_two_pi_lo = 3.019915982909033e-7f;
         const float angle = __fmul_rn(j < k_rope_freqs ? pos_row : pos_col,
                                       inv_freq[j < k_rope_freqs ? j : (j - k_rope_freqs)]);
-        const float turns = rintf(angle * k_inv_two_pi);
-        const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
         float sn = 0.0f;
         float cs = 0.0f;
-        __sincosf(rem, &sn, &cs);
+        sincos_cody_waite(angle, sn, cs);
 
         const float sq0 = w_scale ? (xs * w_scale[c0]) : 1.0f;
         const float sq1 = w_scale ? (xs * w_scale[c1]) : 1.0f;

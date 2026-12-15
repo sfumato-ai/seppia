@@ -28,7 +28,7 @@ compute_gates_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* _
     const float dt_b = dt_bias[h];
     pdl_wait();
     const float a_val = __bfloat162float(a[idx]) + dt_b;
-    g_out[idx] = neg_a * detail::softplus_f32(a_val);
+    g_out[idx] = neg_a * softplus_f32(a_val);
     beta_out[idx] = sigmoid_f32(__bfloat162float(b[idx]));
     pdl_trigger();
 }
@@ -188,7 +188,7 @@ recurrent_step_m1_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat1
     float decay;
     float beta_t;
     if constexpr (k_fused_gates) {
-        const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_b);
+        const float g_val = neg_a * softplus_f32(__bfloat162float(a[h]) + dt_b);
         decay = expf(g_val);
         beta_t = sigmoid_f32(__bfloat162float(b[h]));
     } else {
@@ -274,7 +274,7 @@ recurrent_step_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* 
         float decay;
         float beta_t;
         if constexpr (k_fused_gates) {
-            const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+            const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
             decay = expf(g_val);
             beta_t = sigmoid_f32(__bfloat162float(b[gh]));
         } else {
@@ -371,7 +371,7 @@ recurrent_step_norm_gated_128_q8_kernel(
         kv = V::scale(kv, kinv);
 
         const std::size_t gh = static_cast<std::size_t>(t) * gate_stride + h;
-        const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+        const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
         const float decay = expf(g_val);
         const float beta_t = sigmoid_f32(__bfloat162float(b[gh]));
 
@@ -514,7 +514,7 @@ recurrent_step_conv_norm_gated_128_q8_kernel(
     const float vf0 = s_v[wid * k_rows_per_warp + 0];
     const float vf1 = s_v[wid * k_rows_per_warp + 1];
 
-    const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[h]) + dt_b);
+    const float g_val = neg_a * softplus_f32(__bfloat162float(a[h]) + dt_b);
     const float decay = expf(g_val);
     const float beta_t = sigmoid_f32(__bfloat162float(b[h]));
 
@@ -654,7 +654,7 @@ recurrent_step_deferred_norm_gated_128_kernel(
             s_k[wid][lane] = V::scale(kv_p, kinv_p);
             if (lane == 0) {
                 const std::size_t gh = static_cast<std::size_t>(t_p) * gate_stride + h;
-                const float g_val = neg_a * detail::softplus_f32(__bfloat162float(a[gh]) + dt_b);
+                const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
                 s_decay[wid] = expf(g_val);
                 s_beta[wid] = sigmoid_f32(__bfloat162float(b[gh]));
             }
@@ -805,7 +805,7 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
                 if (lane == 0) {
                     const std::size_t gh = static_cast<std::size_t>(t) * ba_stride + h;
                     const float g_val =
-                        neg_a * detail::softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
+                        neg_a * softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
                     s_decay_c[c] = expf(g_val);
                     s_beta_c[c] = sigmoid_f32(__bfloat162float(desc.b[gh]));
                 }
@@ -846,7 +846,7 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
             const float kinv = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
             kv = V::scale(kv, kinv);
             const std::size_t gh = static_cast<std::size_t>(t) * ba_stride + h;
-            const float g_val = neg_a * detail::softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
+            const float g_val = neg_a * softplus_f32(__bfloat162float(desc.a[gh]) + dt_b);
             const float decay = expf(g_val);
             const float beta_t = sigmoid_f32(__bfloat162float(desc.b[gh]));
 

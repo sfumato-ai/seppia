@@ -83,8 +83,8 @@ void test_layer_mappings() {
         const std::string ls = std::to_string(l);
         const bool full = (l == 5 || l == 11 || l == 17 || l == 23);
         const bool loop = (l >= 6 && l < 18);
-        SEPPIA_TEST_CHECK(is_full_layer(l) == full);
-        SEPPIA_TEST_CHECK(is_loop_layer(l) == loop);
+        SEPPIA_TEST_CHECK(seppia::models::inkling2::is_full_layer(l) == full);
+        SEPPIA_TEST_CHECK(seppia::models::inkling2::is_loop_layer(l) == loop);
 
         SEPPIA_TEST_CHECK(gguf_name(TensorRole::attn_wproj, l) == "blk." + ls + ".attn_qkv.weight");
         SEPPIA_TEST_CHECK(parse_gguf("blk." + ls + ".attn_qkv.weight") == TensorKey{TensorRole::attn_wproj, l});

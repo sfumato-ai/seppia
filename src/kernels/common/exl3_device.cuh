@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/convert.cuh"
 #include "kernels/common/mma.cuh"
 
 #include <cuda_bf16.h>
@@ -110,25 +111,6 @@ __device__ __forceinline__ void smem_decode_mcg(const uint32_t* tile, int lane, 
         const uint32_t u1 = tile[2 * lane];
         const uint32_t u2 = tile[2 * lane + 1];
         decode_k8_mcg_words(u0, u1, u2, b0, b1);
-    }
-}
-
-__device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
-    const float a = v[0] + v[1];
-    const float b = v[0] - v[1];
-    const float c = v[2] + v[3];
-    const float d = v[2] - v[3];
-    v[0] = a + c;
-    v[1] = b + d;
-    v[2] = a - c;
-    v[3] = b - d;
-#pragma unroll
-    for (int m = 1; m < 32; m <<= 1) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[j], m);
-            v[j] = (lane & m) ? (o - v[j]) : (v[j] + o);
-        }
     }
 }
 
