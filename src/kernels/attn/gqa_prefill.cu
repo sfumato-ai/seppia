@@ -643,6 +643,28 @@ __device__ __forceinline__ int resolve_grouped_tok(
     return tok;
 }
 
+template <class Tag, bool IsV, class ResolveFn>
+__device__ __forceinline__ void stage_grouped_seal_tile(
+    uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ aux_cache,
+    const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int tile,
+    int boundary, const uint16_t* s_lut, int warp, int lane, ResolveFn&& resolve_row) {
+    int cached_bi = -1;
+    float mu0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float mu1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int row_base = warp * 4;
+    for (int r = 0; r < 4; ++r) {
+        uint32_t qm_dummy = 0u;
+        const int tok = resolve_row(tile, row_base + r, qm_dummy);
+        if (tok >= 0) {
+            load_seal_single_to_smem<Tag, IsV>(dst, row_base + r, cache, aux_cache, sink, win,
+                                               kv_heads, g, tok, boundary, s_lut, lane, cached_bi,
+                                               mu0, mu1);
+        } else {
+            gqa_tc_store_zero_row(dst, row_base + r, lane);
+        }
+    }
+}
+
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 __global__ void __launch_bounds__(k_pf_nt, 3)
 gqa_prefill_sparse_grouped_tc_kernel(
@@ -673,7 +695,6 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
     auto* const s_buf_base = reinterpret_cast<uint16_t*>(smc + S::k_buf_off);
     auto* const s_k = s_buf_base;
-    auto* const s_v = s_buf_base + 16 * k_gqa_d;
     auto* const u_list = reinterpret_cast<uint32_t*>(smc + S::k_ulist_off);
     auto* const s_bkt = reinterpret_cast<uint32_t*>(smc + S::k_bkt_off);
 
@@ -758,8 +779,8 @@ gqa_prefill_sparse_grouped_tc_kernel(
     }
     __syncthreads();
 
-    // Stage Q into s_k + s_v (16 KB) and hoist into warp registers (32 regs/thread) so s_k + s_v
-    // become free double buffers for async K/V prefetching in the main loop.
+    // Stage Q across s_buf_base (16 KB) and hoist into warp registers (32 regs/thread) so
+    // s_buf_base becomes free 2/3-stage K/V buffers in the main loop.
     {
         const int g_pro = kv_head_offset + cache_g;
         const int qg_pro = static_cast<int>(blockIdx.z);
@@ -827,63 +848,10 @@ gqa_prefill_sparse_grouped_tc_kernel(
                                    blk_to_slot, qm);
     };
 
-    auto stage_bf16_tile = [&](uint16_t* dst, const void* cache, int tile) {
-        const auto* const ptr = static_cast<const uint16_t*>(cache);
-        const int row_base = warp * 4;
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            uint32_t qm_dummy = 0u;
-            const int tok = resolve_row(tile, row_base + r, qm_dummy);
-            const int bytes = tok >= 0 ? 16 : 0;
-            const int t_safe = tok >= 0 ? tok : 0;
-            const uint16_t* const src =
-                ptr + (static_cast<std::size_t>(t_safe) * cache_kv_heads + cache_g) * k_gqa_d +
-                lane * 8;
-            cp_async16(dst + swizzle_chunk<k_pf_dch>(row_base + r, lane), src, bytes);
-        }
-        cp_async_commit();
-    };
-
-    auto fetch_fp8_pair = [&](const void* cache, int tile, uint4& raw0, uint4& raw1) {
-        const auto* const ptr = static_cast<const uint8_t*>(cache);
-        const int r0 = tid >> 4;
-        const int c = tid & 15;
-        uint32_t qm0 = 0u;
-        uint32_t qm1 = 0u;
-        const int tok0 = resolve_row(tile, r0, qm0);
-        const int tok1 = resolve_row(tile, r0 + 8, qm1);
-        raw0 = make_uint4(0u, 0u, 0u, 0u);
-        raw1 = make_uint4(0u, 0u, 0u, 0u);
-        if (tok0 >= 0) {
-            raw0 = __ldg(reinterpret_cast<const uint4*>(
-                ptr + (static_cast<std::size_t>(tok0) * cache_kv_heads + cache_g) * k_gqa_d +
-                c * 16));
-        }
-        if (tok1 >= 0) {
-            raw1 = __ldg(reinterpret_cast<const uint4*>(
-                ptr + (static_cast<std::size_t>(tok1) * cache_kv_heads + cache_g) * k_gqa_d +
-                c * 16));
-        }
-    };
-
-    auto stage_seal_tile = [&](uint16_t* dst, const void* cache, const void* sink, const void* win,
-                               int tile, auto is_v_tag) {
-        constexpr bool k_is_v = decltype(is_v_tag)::value;
-        int cached_bi = -1;
-        float mu0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float mu1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const int row_base = warp * 4;
-        for (int r = 0; r < 4; ++r) {
-            uint32_t qm_dummy = 0u;
-            const int tok = resolve_row(tile, row_base + r, qm_dummy);
-            if (tok >= 0) {
-                load_seal_single_to_smem<Tag, k_is_v>(dst, row_base + r, cache, aux_cache, sink,
-                                                      win, cache_kv_heads, cache_g, tok, boundary,
-                                                      s_lut, lane, cached_bi, mu0, mu1);
-            } else {
-                gqa_tc_store_zero_row(dst, row_base + r, lane);
-            }
-        }
+    auto tile_row_mask = [&](int tile) -> uint32_t {
+        uint32_t qm_lane = 0u;
+        if (lane < 16) (void)resolve_row(tile, lane, qm_lane);
+        return __ballot_sync(0xFFFFFFFFu, lane < 16 && (((qm_lane >> warp) & 1u) != 0u));
     };
 
     const int ka_row = lane & 15;
@@ -940,6 +908,23 @@ gqa_prefill_sparse_grouped_tc_kernel(
     };
 
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+        auto stage_bf16_tile = [&](uint16_t* dst, const void* cache, int tile) {
+            const auto* const ptr = static_cast<const uint16_t*>(cache);
+            const int row_base = warp * 4;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                uint32_t qm_dummy = 0u;
+                const int tok = resolve_row(tile, row_base + r, qm_dummy);
+                const int bytes = tok >= 0 ? 16 : 0;
+                const int t_safe = tok >= 0 ? tok : 0;
+                const uint16_t* const src =
+                    ptr + (static_cast<std::size_t>(t_safe) * cache_kv_heads + cache_g) * k_gqa_d +
+                    lane * 8;
+                cp_async16(dst + swizzle_chunk<k_pf_dch>(row_base + r, lane), src, bytes);
+            }
+            cp_async_commit();
+        };
+
         if (total_tiles > 0) {
             stage_bf16_tile(s_buf_base, k_cache, 0);
             stage_bf16_tile(s_buf_base + 16 * k_gqa_d, v_cache, 0);
@@ -956,10 +941,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
             if (has_next) stage_bf16_tile(buf_nxt, k_cache, tile + 1);
 
-            uint32_t qm_lane = 0u;
-            if (lane < 16) (void)resolve_row(tile, lane, qm_lane);
-            const uint32_t my_row_mask =
-                __ballot_sync(0xFFFFFFFFu, lane < 16 && (((qm_lane >> warp) & 1u) != 0u));
+            const uint32_t my_row_mask = tile_row_mask(tile);
             const bool active = (warp < n_q) && (my_row_mask != 0u);
 
             uint32_t pb0 = 0u;
@@ -978,64 +960,93 @@ gqa_prefill_sparse_grouped_tc_kernel(
             buf_nxt = buf_v;
             buf_v = old_k;
         }
-    } else {
-        if (total_tiles > 0) {
-            if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-                uint4 rk0, rk1;
-                fetch_fp8_pair(k_cache, 0, rk0, rk1);
-                store_swizzled_fp8x16_as_bf16(s_k, tid >> 4, tid & 15, rk0);
-                store_swizzled_fp8x16_as_bf16(s_k, (tid >> 4) + 8, tid & 15, rk1);
-            } else {
-                stage_seal_tile(s_k, k_cache, k_sink, k_win, 0, std::false_type{});
+    } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
+        auto* const s_v = s_buf_base + 16 * k_gqa_d;
+        auto fetch_fp8_pair = [&](const void* cache, int tile, uint4& raw0, uint4& raw1) {
+            const auto* const ptr = static_cast<const uint8_t*>(cache);
+            const int r0 = tid >> 4;
+            const int c = tid & 15;
+            uint32_t qm0 = 0u;
+            uint32_t qm1 = 0u;
+            const int tok0 = resolve_row(tile, r0, qm0);
+            const int tok1 = resolve_row(tile, r0 + 8, qm1);
+            raw0 = make_uint4(0u, 0u, 0u, 0u);
+            raw1 = make_uint4(0u, 0u, 0u, 0u);
+            if (tok0 >= 0) {
+                raw0 = __ldg(reinterpret_cast<const uint4*>(
+                    ptr + (static_cast<std::size_t>(tok0) * cache_kv_heads + cache_g) * k_gqa_d +
+                    c * 16));
             }
+            if (tok1 >= 0) {
+                raw1 = __ldg(reinterpret_cast<const uint4*>(
+                    ptr + (static_cast<std::size_t>(tok1) * cache_kv_heads + cache_g) * k_gqa_d +
+                    c * 16));
+            }
+        };
+        auto store_fp8_pair = [&](uint16_t* dst, const uint4& r0, const uint4& r1) {
+            store_swizzled_fp8x16_as_bf16(dst, tid >> 4, tid & 15, r0);
+            store_swizzled_fp8x16_as_bf16(dst, (tid >> 4) + 8, tid & 15, r1);
+        };
+
+        if (total_tiles > 0) {
+            uint4 rk0, rk1;
+            fetch_fp8_pair(k_cache, 0, rk0, rk1);
+            store_fp8_pair(s_k, rk0, rk1);
         }
 
 #pragma unroll 1
         for (int tile = 0; tile < total_tiles; ++tile) {
             __syncthreads();
 
-            uint4 rv0 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 rv1 = make_uint4(0u, 0u, 0u, 0u);
-            if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-                fetch_fp8_pair(v_cache, tile, rv0, rv1);
-            }
+            uint4 rv0, rv1;
+            fetch_fp8_pair(v_cache, tile, rv0, rv1);
 
-            uint32_t qm_lane = 0u;
-            if (lane < 16) (void)resolve_row(tile, lane, qm_lane);
-            const uint32_t my_row_mask =
-                __ballot_sync(0xFFFFFFFFu, lane < 16 && (((qm_lane >> warp) & 1u) != 0u));
+            const uint32_t my_row_mask = tile_row_mask(tile);
             const bool active = (warp < n_q) && (my_row_mask != 0u);
 
             uint32_t pb0 = 0u;
             uint32_t pb1 = 0u;
             if (active) compute_qk_softmax(s_k, my_row_mask, pb0, pb1);
 
-            if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-                store_swizzled_fp8x16_as_bf16(s_v, tid >> 4, tid & 15, rv0);
-                store_swizzled_fp8x16_as_bf16(s_v, (tid >> 4) + 8, tid & 15, rv1);
-            } else {
-                stage_seal_tile(s_v, v_cache, v_sink, v_win, tile, std::true_type{});
-            }
+            store_fp8_pair(s_v, rv0, rv1);
             __syncthreads();
 
-            uint4 rk0 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 rk1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 rk0{};
+            uint4 rk1{};
             const bool has_next = (tile + 1 < total_tiles);
-            if (has_next) {
-                if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-                    fetch_fp8_pair(k_cache, tile + 1, rk0, rk1);
-                }
-            }
+            if (has_next) fetch_fp8_pair(k_cache, tile + 1, rk0, rk1);
+            if (active) compute_pv(s_v, pb0, pb1);
+            if (has_next) store_fp8_pair(s_k, rk0, rk1);
+        }
+    } else {
+        auto* const s_v = s_buf_base + 16 * k_gqa_d;
+        if (total_tiles > 0) {
+            stage_grouped_seal_tile<Tag, false>(s_k, k_cache, aux_cache, k_sink, k_win,
+                                                cache_kv_heads, cache_g, 0, boundary, s_lut, warp,
+                                                lane, resolve_row);
+        }
+
+#pragma unroll 1
+        for (int tile = 0; tile < total_tiles; ++tile) {
+            __syncthreads();
+
+            const uint32_t my_row_mask = tile_row_mask(tile);
+            const bool active = (warp < n_q) && (my_row_mask != 0u);
+
+            uint32_t pb0 = 0u;
+            uint32_t pb1 = 0u;
+            if (active) compute_qk_softmax(s_k, my_row_mask, pb0, pb1);
+
+            stage_grouped_seal_tile<Tag, true>(s_v, v_cache, aux_cache, v_sink, v_win,
+                                               cache_kv_heads, cache_g, tile, boundary, s_lut, warp,
+                                               lane, resolve_row);
+            __syncthreads();
 
             if (active) compute_pv(s_v, pb0, pb1);
-
-            if (has_next) {
-                if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-                    store_swizzled_fp8x16_as_bf16(s_k, tid >> 4, tid & 15, rk0);
-                    store_swizzled_fp8x16_as_bf16(s_k, (tid >> 4) + 8, tid & 15, rk1);
-                } else {
-                    stage_seal_tile(s_k, k_cache, k_sink, k_win, tile + 1, std::false_type{});
-                }
+            if (tile + 1 < total_tiles) {
+                stage_grouped_seal_tile<Tag, false>(s_k, k_cache, aux_cache, k_sink, k_win,
+                                                    cache_kv_heads, cache_g, tile + 1, boundary,
+                                                    s_lut, warp, lane, resolve_row);
             }
         }
     }

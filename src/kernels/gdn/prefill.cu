@@ -106,7 +106,6 @@ struct alignas(16) ScanWySmem {
     float inv_syt0[2];
     float inv_sdt0[2];
     float inv_sdd[2][2];
-    float pad;
     alignas(16) union {
         uint16_t q[k_chunk * k_head_dim];
         struct {
@@ -235,14 +234,12 @@ __device__ __forceinline__ void load_norm_split_chunk(uint16_t (&dst_hi)[k_chunk
     }
 }
 
-__device__ __forceinline__ uint4 load_bf16x8_safe(const __nv_bfloat16* ptr, bool aligned16) {
-    if (aligned16) return *reinterpret_cast<const uint4*>(ptr);
+__device__ __forceinline__ uint4 load_bf16x8_u2(const __nv_bfloat16* ptr) {
     const uint2 u0 = *reinterpret_cast<const uint2*>(ptr);
     const uint2 u1 = *reinterpret_cast<const uint2*>(ptr + 4);
     return make_uint4(u0.x, u0.y, u1.x, u1.y);
 }
 
-template <bool Swizzled>
 __device__ __forceinline__ void prod_reg16x32_tril(const float (&a)[4][4], float s_a,
                                                    const uint16_t* bh_m, const uint16_t* bl_m,
                                                    int lane, float (&c)[4][4]) {
@@ -267,12 +264,12 @@ __device__ __forceinline__ void prod_reg16x32_tril(const float (&a)[4][4], float
     }
 }
 
-template <class StateT, int NCols = 8>
+template <class StateT>
 __device__ __forceinline__ void load_state_tile(const StateT* state_in,
                                                 std::size_t state_head_off, int j0, int v0, int k0,
-                                                int gid, int tig, float (&s)[NCols][4]) {
+                                                int gid, int tig, float (&s)[8][4]) {
 #pragma unroll
-    for (int j = 0; j < NCols; ++j) {
+    for (int j = 0; j < 8; ++j) {
         if (state_in) {
             const int c_col = k0 + 8 * j + 2 * tig;
             const std::size_t r0 =
@@ -291,13 +288,13 @@ __device__ __forceinline__ void load_state_tile(const StateT* state_in,
     }
 }
 
-template <class StateT, int NCols = 8>
+template <class StateT>
 __device__ __forceinline__ void store_state_tile(StateT* state_out, std::size_t state_head_off,
                                                  int j0, int v0, int k0, int gid, int tig,
-                                                 const float (&s)[NCols][4]) {
+                                                 const float (&s)[8][4]) {
     if (!state_out) return;
 #pragma unroll
-    for (int j = 0; j < NCols; ++j) {
+    for (int j = 0; j < 8; ++j) {
         const int c_col = k0 + 8 * j + 2 * tig;
         const std::size_t r0 =
             state_head_off + static_cast<std::size_t>(j0 + v0 + gid) * k_head_dim + c_col;
@@ -372,7 +369,7 @@ __device__ __forceinline__ void mma_state_kq(
     }
 }
 
-template <bool Swizzled, class OutT>
+template <class OutT>
 __device__ __forceinline__ void emit_chunk_outputs(
     int valid, int chunk_start, int h, int v_heads, int j0, int v0, int gid, int tig, int lane,
     const float (&yt)[4][4], const float (&my)[4], const float (&qs)[4][4],
@@ -382,7 +379,7 @@ __device__ __forceinline__ void emit_chunk_outputs(
     const int ey =
         fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(my[0], my[1]), fmaxf(my[2], my[3]))));
     float dt[4][4] = {};
-    prod_reg16x32_tril<Swizzled>(yt, pow2_f32(ey), t_hi, t_lo, lane, dt);
+    prod_reg16x32_tril(yt, pow2_f32(ey), t_hi, t_lo, lane, dt);
     const float s_yt = pow2_f32(-ey) * inv_st;
     float md[4] = {};
 #pragma unroll
@@ -397,7 +394,7 @@ __device__ __forceinline__ void emit_chunk_outputs(
     const int ed =
         fp16_scale_exp(warp_reduce_max(fmaxf(fmaxf(md[0], md[1]), fmaxf(md[2], md[3]))));
     float intra[4][4] = {};
-    prod_reg16x32_tril<Swizzled>(dt, pow2_f32(ed), p_hi, p_lo, lane, intra);
+    prod_reg16x32_tril(dt, pow2_f32(ed), p_hi, p_lo, lane, intra);
     const float s_dp = pow2_f32(-ed) * inv_sp;
 
     float dd[4][4];
@@ -694,7 +691,6 @@ prefill_scan_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
     const bool v_aligned16 =
         ((reinterpret_cast<std::uintptr_t>(v) & 15u) == 0u) && ((v_stride & 7) == 0);
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-    const __nv_bfloat16 zero_bf = __float2bfloat16_rn(0.0f);
 
     auto prefetch_kq = [&](uint16_t* dst, const __nv_bfloat16* src, int stride, bool aligned,
                            int cs, int val_c, int r, int c8) {
@@ -704,7 +700,7 @@ prefill_scan_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
         if (aligned && r < val_c) {
             cp_async_ca16(dst, row);
         } else {
-            *reinterpret_cast<uint4*>(dst) = r < val_c ? load_bf16x8_safe(row, false) : zero4;
+            *reinterpret_cast<uint4*>(dst) = r < val_c ? load_bf16x8_u2(row) : zero4;
         }
     };
 
@@ -746,13 +742,13 @@ prefill_scan_wy_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
                            v + static_cast<std::size_t>(cs + vr_safe) * v_stride +
                                static_cast<std::size_t>(h) * k_head_dim + j0 + vc8,
                            vr < val_c ? 16 : 0);
-            } else {
+            } else if (vr < val_c) {
                 const __nv_bfloat16* vrow = v + static_cast<std::size_t>(cs + vr) * v_stride +
                                             static_cast<std::size_t>(h) * k_head_dim + j0 + vc8;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    smem.v[vr][vc8 + i] = vr < val_c ? vrow[i] : zero_bf;
-                }
+                for (int i = 0; i < 8; ++i) smem.v[vr][vc8 + i] = vrow[i];
+            } else {
+                *reinterpret_cast<uint4*>(&smem.v[vr][vc8]) = zero4;
             }
         }
         cp_async_commit();
@@ -1218,11 +1214,11 @@ prefill_chunk32_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16*
 #pragma unroll
                 for (int q_i = 0; q_i < 4; ++q_i) my[q_i] = fmaxf(my[q_i], fabsf(yt[nt][q_i]));
             }
-            emit_chunk_outputs<false>(valid, chunk_start, h, v_heads, j0, v0, gid, tig, lane, yt,
-                                      my, qs, smem.exp_cg, smem.exp_dec, &smem.u.p2.t_hi[0][0],
-                                      &smem.u.p2.t_lo[0][0], &smem.u.p2.p_hi[0][0],
-                                      &smem.u.p2.p_lo[0][0], smem.inv_st, smem.inv_sp, out,
-                                      &smem.g.dd.hi[0][0], &smem.g.dd.lo[0][0], smem.inv_sdd[w_v]);
+            emit_chunk_outputs(valid, chunk_start, h, v_heads, j0, v0, gid, tig, lane, yt, my, qs,
+                               smem.exp_cg, smem.exp_dec, &smem.u.p2.t_hi[0][0],
+                               &smem.u.p2.t_lo[0][0], &smem.u.p2.p_hi[0][0], &smem.u.p2.p_lo[0][0],
+                               smem.inv_st, smem.inv_sp, out, &smem.g.dd.hi[0][0],
+                               &smem.g.dd.lo[0][0], smem.inv_sdd[w_v]);
         }
         __syncthreads();
 
