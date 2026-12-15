@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>seppia · HUD</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0e14; --card:#141a24; --line:#243044; --fg:#e6edf7; --dim:#8b9bb4; --accent:#5eead4; --warn:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; }
+  header { display:flex; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:15px; margin:0; letter-spacing:.06em; }
+  header .meta { color:var(--dim); margin-left:auto; font-size:11px; }
+  header button { background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:4px 10px; cursor:pointer; font:inherit; }
+  header button.on { border-color:var(--accent); color:var(--accent); }
+  #notice { padding:8px 16px; color:var(--warn); display:none; }
+  main { padding:14px 16px 28px; max-width:1500px; margin:0 auto; }
+  .cards { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:10px 12px; min-height:96px; position:relative; overflow:hidden; }
+  .card .label { color:var(--dim); font-size:10px; letter-spacing:.12em; text-transform:uppercase; }
+  .card .value { font-size:22px; margin-top:4px; white-space:nowrap; }
+  .card .sub { color:var(--dim); font-size:10px; }
+  .card svg { position:absolute; right:8px; bottom:8px; width:46%; height:34px; opacity:.85; }
+  .row { display:grid; grid-template-columns:minmax(280px,1fr) minmax(280px,2fr); gap:10px; margin-top:10px; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:12px; }
+  .panel h2 { font-size:11px; color:var(--dim); text-transform:uppercase; letter-spacing:.12em; margin:0 0 10px; }
+  .ringwrap { display:flex; align-items:center; gap:18px; }
+  .ringwrap svg { width:104px; height:104px; flex:none; }
+  .kvtext .big { font-size:19px; }
+  .kvtext .dim { color:var(--dim); font-size:11px; }
+  table { width:100%; border-collapse:collapse; font-size:11px; }
+  th { color:var(--dim); text-align:right; font-weight:400; padding:4px 6px; border-bottom:1px solid var(--line); }
+  td { text-align:right; padding:4px 6px; border-bottom:1px solid #1b2330; }
+  th:first-child, td:first-child { text-align:left; }
+  .spec { display:flex; gap:24px; margin-top:12px; }
+  .spec div { font-size:12px; }
+  .spec span { color:var(--dim); }
+  @media (max-width:960px) { .cards { grid-template-columns:repeat(2,minmax(0,1fr)); } .row { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>SEPPIA · LIVE HUD</h1>
+  <span class="meta" id="meta">connecting…</span>
+  <button id="live">Live stream: off</button>
+</header>
+<div id="notice"></div>
+<main>
+  <div class="cards" id="cards"></div>
+  <div class="row">
+    <div class="panel">
+      <h2>Context fill</h2>
+      <div class="ringwrap">
+        <svg viewBox="0 0 120 120">
+          <circle cx="60" cy="60" r="48" fill="none" stroke="#243044" stroke-width="10"/>
+          <circle id="ring" cx="60" cy="60" r="48" fill="none" stroke="var(--accent)" stroke-width="10"
+                  stroke-linecap="round" stroke-dasharray="301.6" stroke-dashoffset="301.6"
+                  transform="rotate(-90 60 60)"/>
+        </svg>
+        <div class="kvtext">
+          <div class="big" id="ctxused">—</div>
+          <div class="dim" id="ctxmax">—</div>
+          <div class="dim" id="ctxpct">—</div>
+        </div>
+      </div>
+      <div class="spec">
+        <div><span>spec </span><b id="spectpr">—</b></div>
+        <div><span>finish </span><b id="finish">—</b></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>Recent requests</h2>
+      <table>
+        <thead><tr><th>time</th><th>prompt</th><th>gen</th><th>ttft</th><th>decode</th><th>spec</th><th>finish</th></tr></thead>
+        <tbody id="reqs"><tr><td colspan="7" style="text-align:center;color:var(--dim)">waiting for samples…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+<script>
+(() => {
+  const fields = [
+    ['VRAM', s => s.vram_used_bytes, s => pct(s.vram_used_bytes, s.vram_total_bytes), 'vram_total_bytes'],
+    ['RAM', s => s.ram_used_bytes, s => pct(s.ram_used_bytes, s.ram_total_bytes), 'ram_total_bytes'],
+    ['GPU util', s => s.util_pct, () => '%', 'util_pct'],
+    ['Power', s => s.power_w, () => 'W', 'power_w'],
+    ['Temperature', s => s.temp_c, () => '°C', 'temp_c'],
+    ['CPU', s => s.cpu_pct, () => '%', 'cpu_pct'],
+    ['Decode', s => s.decode_tok_s, () => 'tok/s', 'decode_tok_s'],
+    ['Prefill', s => s.prefill_tok_s, () => 'tok/s', 'prefill_tok_s'],
+  ];
+  const cards = document.getElementById('cards');
+  for (const [label] of fields) {
+    const el = document.createElement('div');
+    el.className = 'card';
+    el.innerHTML = `<div class="label">${label}</div><div class="value" data-v>—</div><div class="sub" data-s></div><svg viewBox="0 0 100 30" preserveAspectRatio="none"><polyline data-p fill="none" stroke="var(--accent)" stroke-width="1.4" vector-effect="non-scaling-stroke"/></svg>`;
+    cards.appendChild(el);
+  }
+  const state = { stats:null, samples:[], live:false, source:null };
+  const fmtBytes = b => b == null ? '—' : b >= 1073741824 ? (b/1073741824).toFixed(1)+' GiB' : b >= 1048576 ? (b/1048576).toFixed(0)+' MiB' : String(b);
+  const fmtNum = v => v == null ? '—' : typeof v === 'number' ? (v >= 100 ? v.toFixed(0) : v.toFixed(1)) : String(v);
+  const pct = (a,b) => a != null && b ? (100*a/b).toFixed(0)+'%' : '—';
+  const notice = msg => { const n = document.getElementById('notice'); n.textContent = msg; n.style.display = msg ? 'block' : 'none'; };
+
+  function sparkline(el, values) {
+    const pts = values.slice(-120).filter(v => typeof v === 'number' && isFinite(v));
+    if (pts.length < 2) { el.setAttribute('points',''); return; }
+    const lo = Math.min(...pts), hi = Math.max(...pts), span = hi - lo || 1;
+    el.setAttribute('points', pts.map((v,i) => `${(100*i/(pts.length-1)).toFixed(2)},${(29-28*(v-lo)/span).toFixed(2)}`).join(' '));
+  }
+  function render() {
+    const s = state.stats || {};
+    fields.forEach(([label, value, sub, key], i) => {
+      const card = cards.children[i];
+      const sample = state.samples[state.samples.length-1] || {};
+      const v = value(sample) != null ? value(sample) : value(s);
+      card.querySelector('[data-v]').textContent = label === 'VRAM' || label === 'RAM' ? fmtBytes(v) : fmtNum(v);
+      card.querySelector('[data-s]').textContent = sub(sample, key);
+      sparkline(card.querySelector('[data-p]'), state.samples.map(x => value(x)));
+    });
+    const kv = s.kv || {}, last = s.last_request || {};
+    const used = kv.used_tokens, max = kv.max_tokens;
+    document.getElementById('ring').setAttribute('stroke-dashoffset', String(301.6*(1-(max ? Math.min(1,used/max) : 0))));
+    document.getElementById('ctxused').textContent = max ? `${used} / ${max}` : '—';
+    document.getElementById('ctxmax').textContent = kv.format ? `KV ${kv.format}` : '';
+    document.getElementById('ctxpct').textContent = max ? `${(100*used/max).toFixed(1)}%` : '';
+    document.getElementById('spectpr').textContent = fmtNum(last.spec_tokens_per_round);
+    document.getElementById('finish').textContent = last.finish || '—';
+    const rows = [];
+    for (const x of state.samples) {
+      const r = x.last_request;
+      if (!r || !r.prompt_tokens) continue;
+      rows.push(`<tr><td>${new Date(x.t).toLocaleTimeString()}</td><td>${r.prompt_tokens}</td><td>${r.generated_tokens ?? '—'}</td><td>${r.ttft_s != null ? r.ttft_s.toFixed(3) : '—'}</td><td>${r.decode_tok_s != null ? r.decode_tok_s.toFixed(1) : '—'}</td><td>${r.spec_tokens_per_round != null ? r.spec_tokens_per_round.toFixed(2) : '—'}</td><td>${r.finish || '—'}</td></tr>`);
+    }
+    const seen = new Set(), out = [];
+    for (let i = rows.length-1; i >= 0; i--) { const k = rows[i].replace(/<td>\d+:\d+:\d+<\/td>/,''); if (seen.has(k)) continue; seen.add(k); out.push(rows[i]); }
+    const body = document.getElementById('reqs');
+    body.innerHTML = out.slice(0,40).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--dim)">waiting for samples…</td></tr>';
+    const gpu = s.gpu || {}, sys = s.system || {};
+    document.getElementById('meta').textContent = `${s.model || '—'} · ${gpu.name || 'no GPU telemetry'} · ${sys.cpu_name || ''}`;
+  }
+  async function poll() {
+    try {
+      const res = await fetch('/v1/stats', {cache:'no-store'});
+      if (!res.ok) { notice(res.status === 401 ? 'Stats require an API key on this listener; use --stats-port for a dedicated panel.' : `stats HTTP ${res.status}`); return; }
+      state.stats = await res.json(); notice(''); render();
+    } catch (e) { notice('stats unavailable: '+e.message); }
+  }
+  async function loadHistory() {
+    try {
+      const res = await fetch('/v1/stats/history', {cache:'no-store'});
+      if (!res.ok) return;
+      const data = await res.json();
+      state.samples = Array.isArray(data.samples) ? data.samples : [];
+      render();
+    } catch (e) { /* first load racing with server startup */ }
+  }
+  function toggleLive() {
+    const btn = document.getElementById('live');
+    if (state.live) { state.source && state.source.close(); state.source = null; state.live = false; btn.classList.remove('on'); btn.textContent = 'Live stream: off'; return; }
+    state.source = new EventSource('/v1/stats/stream');
+    state.source.onmessage = ev => { try { state.stats = JSON.parse(ev.data); render(); } catch (e) {} };
+    state.source.onerror = () => { state.source.close(); state.live = false; btn.classList.remove('on'); btn.textContent = 'Live stream: off'; };
+    state.live = true; btn.classList.add('on'); btn.textContent = 'Live stream: on';
+  }
+  document.getElementById('live').addEventListener('click', toggleLive);
+  loadHistory(); poll();
+  setInterval(poll, 1000);
+  setInterval(loadHistory, 5000);
+})();
+</script>
+</body>
+</html>

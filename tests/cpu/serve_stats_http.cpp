@@ -1299,6 +1299,105 @@ void test_api_key_auth() {
     }
 }
 
+void test_http_hud_and_history() {
+    const text::ChatFormat fmt = make_test_chat_format();
+
+    FakeConfig first_cfg;
+    first_cfg.model_id = "hud-test";
+    first_cfg.max_ctx_tokens = 8192;
+    FakeEngine first_engine(std::move(first_cfg));
+    serve::ServerOptions opts;
+    opts.api_key = "secret";
+    opts.stats_history = 32;
+    serve::Server server(first_engine, fmt, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+    {
+        const auto res = cli.Get("/hud");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        SEPPIA_TEST_CHECK(res->body.find("seppia · HUD") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("cdn.") == std::string::npos);
+    }
+    {
+        const auto res = cli.Get("/v1/stats/history");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 401);
+    }
+    {
+        const auto res = cli.Get("/v1/stats/history", httplib::Headers{{"x-api-key", "secret"}});
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const Json body = Json::parse(res->body);
+        SEPPIA_TEST_EQ(body.at("capacity").get<int>(), 32);
+        SEPPIA_TEST_CHECK(body.at("count").get<int>() >= 1);
+        const Json& samples = body.at("samples");
+        SEPPIA_TEST_CHECK(samples.size() >= 1);
+        SEPPIA_TEST_CHECK(samples[0].contains("t"));
+        SEPPIA_TEST_CHECK(samples[0].contains("vram_used_bytes"));
+        SEPPIA_TEST_CHECK(samples[0].contains("last_request"));
+    }
+    {
+        const auto res = cli.Get("/v1/stats/stream?n=1",
+                                 httplib::Headers{{"x-api-key", "secret"}});
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        SEPPIA_TEST_CHECK(res->body.find("data: ") != std::string::npos);
+        SEPPIA_TEST_CHECK(res->body.find("[DONE]") != std::string::npos);
+        const std::size_t start = res->body.find("data: ") + 6;
+        const std::size_t end = res->body.find('\n', start);
+        const Json snapshot = Json::parse(res->body.substr(start, end - start));
+        SEPPIA_TEST_CHECK(snapshot.contains("gpu"));
+        SEPPIA_TEST_CHECK(snapshot.contains("last_request"));
+    }
+    server.stop();
+
+    int panel_port = 0;
+    {
+        httplib::Server probe;
+        panel_port = probe.bind_to_any_port("127.0.0.1");
+        probe.stop();
+    }
+    SEPPIA_TEST_CHECK(panel_port > 0);
+
+    FakeConfig second_cfg;
+    second_cfg.model_id = "hud-panel-test";
+    second_cfg.max_ctx_tokens = 8192;
+    FakeEngine second_engine(std::move(second_cfg));
+    serve::ServerOptions panel_opts;
+    panel_opts.api_key = "secret";
+    panel_opts.stats_host = "127.0.0.1";
+    panel_opts.stats_port = panel_port;
+    panel_opts.stats_history = 16;
+    serve::Server panel_server(second_engine, fmt, panel_opts);
+    SEPPIA_TEST_CHECK(panel_server.bind("127.0.0.1", 0));
+    SEPPIA_TEST_EQ(panel_server.stats_port(), panel_port);
+    panel_server.start();
+
+    httplib::Client panel_cli("127.0.0.1", panel_port);
+    panel_cli.set_read_timeout(5, 0);
+    for (const char* path : {"/hud", "/v1/stats", "/v1/stats/history", "/v1/stats/stream?n=1"}) {
+        const auto res = panel_cli.Get(path);
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+    }
+    {
+        const auto res = panel_cli.Post("/v1/chat/completions", "{}", "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 404);
+    }
+    httplib::Client main_cli("127.0.0.1", panel_server.port());
+    {
+        const auto res = main_cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 401);
+    }
+    panel_server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1313,5 +1412,6 @@ int main() {
         test_anthropic_messages_and_openai_responses();
         test_cached_tokens_usage();
         test_api_key_auth();
+        test_http_hud_and_history();
     });
 }

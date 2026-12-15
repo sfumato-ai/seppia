@@ -1150,6 +1150,19 @@ void test_cli_flag_fixes_and_subcommands() {
         const cli::ServeFlags def = parse_serve({"seppia", "model"});
         SEPPIA_TEST_EQ(def.thinking_answer_reserve_tokens, 0);
         SEPPIA_TEST_EQ(cli::parse_thinking_loop_guard(def.thinking_loop_guard_opt), 0);
+        SEPPIA_TEST_EQ(def.stats_port, 0);
+        SEPPIA_TEST_EQ(def.stats_history, 240);
+        SEPPIA_TEST_CHECK(def.stats_host.empty());
+
+        const cli::ServeFlags stats = parse_serve({"seppia", "model", "--stats-host", "0.0.0.0",
+                                                   "--stats-port", "9001", "--stats-history", "120"});
+        SEPPIA_TEST_EQ(stats.stats_host, std::string("0.0.0.0"));
+        SEPPIA_TEST_EQ(stats.stats_port, 9001);
+        SEPPIA_TEST_EQ(stats.stats_history, 120);
+        SEPPIA_TEST_THROWS(run_serve({"seppia", "model", "--stats-port", "65536"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS(run_serve({"seppia", "model", "--stats-history", "4097"}),
+                           std::invalid_argument);
 
         const cli::ServeFlags bare = parse_serve({"seppia", "--thinking-loop-guard", "model"});
         SEPPIA_TEST_EQ(bare.engine.model, std::string("model"));

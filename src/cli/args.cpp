@@ -736,6 +736,12 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.section("serve options");
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &f.host);
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &f.port);
+    ap.option("--stats-host", "ADDR", "dedicated panel listener address (default: --host)",
+              &f.stats_host);
+    ap.option("--stats-port", "PORT",
+              "dedicated panel listener port (default: 0 = use the main listener)", &f.stats_port);
+    ap.advanced_option("--stats-history", "N", "stats ring capacity, 0..4096 (default: 240)",
+                       &f.stats_history);
     ap.option("--api-key", "KEY", "require this key on every /v1/* route (default: no auth)", &f.api_key);
     ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
               &f.api_key_file);
@@ -806,6 +812,12 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     }
     if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
         throw std::invalid_argument("invalid --port or --max-queue");
+    }
+    if (f.stats_port < 0 || f.stats_port > 65535) {
+        throw std::invalid_argument("--stats-port must be in [0, 65535]");
+    }
+    if (f.stats_history < 0 || f.stats_history > 4096) {
+        throw std::invalid_argument("--stats-history must be in [0, 4096]");
     }
     if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
         throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");

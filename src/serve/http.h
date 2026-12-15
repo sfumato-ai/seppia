@@ -17,6 +17,7 @@ class Server {
 
     bool bind(const std::string& host, int port);
     int port() const noexcept;
+    int stats_port() const noexcept;
     bool listen();
     void start();
     void stop();

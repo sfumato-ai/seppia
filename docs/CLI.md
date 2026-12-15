@@ -197,6 +197,9 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 |---|---|---|---|
 | `--host ADDR` | — | `127.0.0.1` | Bind address (non-loopback without `--api-key` logs a startup warning) |
 | `--port PORT` | — | `8003` | TCP listen port (`0..65535`) |
+| `--stats-host ADDR` | — | `--host` | Dedicated HTTP HUD listener address (used only with `--stats-port`) |
+| `--stats-port PORT` | — | `0` (main listener) | Dedicated HTTP HUD listener port (`0..65535`); `/hud`, `/health` and `/v1/stats*` are unauthenticated here, no completion routes are registered |
+| `--stats-history N` *(advanced)* | — | `240` | `/v1/stats/history` ring capacity (`0..4096`; `0` disables sampling) |
 | `--api-key KEY` | `SEPPIA_API_KEY` | *(no auth)* | Require `Authorization: Bearer KEY` or `x-api-key: KEY` on all `/v1/*` routes (mutually exclusive with `--api-key-file`; empty/newline keys rejected) |
 | `--api-key-file PATH` | `SEPPIA_API_KEY` | *(no auth)* | Read API key from `PATH`, keeping it out of the process list (mutually exclusive with `--api-key`) |
 | `--cors-origin ORIGIN` | — | `*` | `Access-Control-Allow-Origin` header value (`off` disables CORS header) |
@@ -209,6 +212,15 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--log-level LEVEL` | — | `INFO` | Server log verbosity: `TRACE`, `DEBUG`, `INFO`, `WARN` (`WARNING`), `ERROR`, `OFF` (case-insensitive) |
 | `--hud` | — | `false` | Live terminal telemetry panel instead of per-request log lines (requires a TTY) |
 | `--no-banner` *(advanced)* | — | `false` | Suppress the startup banner and load progress HUD |
+
+### HTTP HUD endpoints
+
+`GET /hud` serves a self-contained dashboard compiled into the binary. It reads
+`GET /v1/stats` (1 Hz), `GET /v1/stats/history` (fixed ring, oldest first) and
+optionally `GET /v1/stats/stream` (SSE, `?n=<count>` limits events). See
+[docs/http-hud-spec.md](http-hud-spec.md) for the sample schema and CLI semantics.
+On the main listener these stats routes follow the `/v1/*` API-key rule; a
+dedicated `--stats-port` listener serves them without a key.
 
 ---
 

@@ -7,6 +7,7 @@
 #include "text/chat.h"
 #include "text/grammar.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -29,6 +30,9 @@ struct ServerOptions {
     int thinking_loop_ngram_tokens = 0;
     std::string api_key;
     std::string cors_origin = "*";
+    std::string stats_host;
+    int stats_port = 0;
+    std::size_t stats_history = 240;
 };
 
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,

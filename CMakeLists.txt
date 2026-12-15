@@ -292,6 +292,24 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/web/index.html" AND NOT _seppia_serve_type STREQU
   target_include_directories(seppia_serve PRIVATE "${CMAKE_BINARY_DIR}/generated")
 endif()
 
+set(HUD_UI_H "${CMAKE_BINARY_DIR}/generated/serve/hud_ui.h")
+if(EXISTS "${CMAKE_SOURCE_DIR}/web/hud.html" AND NOT _seppia_serve_type STREQUAL "INTERFACE_LIBRARY")
+  add_custom_command(
+    OUTPUT "${HUD_UI_H}"
+    COMMAND ${CMAKE_COMMAND}
+      -DINPUT=${CMAKE_SOURCE_DIR}/web/hud.html
+      -DOUTPUT=${HUD_UI_H}
+      -DSYMBOL=k_hud_ui_html
+      -P ${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake
+    DEPENDS
+      "${CMAKE_SOURCE_DIR}/web/hud.html"
+      "${CMAKE_SOURCE_DIR}/cmake/GenerateWebUI.cmake"
+    COMMENT "Generating serve/hud_ui.h from web/hud.html"
+    VERBATIM
+  )
+  target_sources(seppia_serve PRIVATE "${HUD_UI_H}")
+endif()
+
 if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_core_cuda
     src/core/arena.cpp

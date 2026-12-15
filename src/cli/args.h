@@ -163,7 +163,10 @@ struct ServeFlags {
     std::string api_key;
     std::string api_key_file;
     std::string cors_origin = "*";
+    std::string stats_host;
     int port = 8003;
+    int stats_port = 0;
+    int stats_history = 240;
     int max_queue = 4;
     int max_model_len = 0;
     int thinking_answer_reserve_tokens = 0;

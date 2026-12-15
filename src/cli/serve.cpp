@@ -104,6 +104,9 @@ int serve(int argc, char** argv) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    if (!f.stats_host.empty() && f.stats_port == 0) {
+        log::warn("--stats-host needs --stats-port; using the main listener");
+    }
 
     const bool key_inline = ap.given("--api-key");
     const bool key_from_file = ap.given("--api-key-file");
@@ -159,6 +162,9 @@ int serve(int argc, char** argv) {
             parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
         srv_opts.max_model_len = f.max_model_len;
         srv_opts.model_id = f.model_id;
+        srv_opts.stats_host = f.stats_host;
+        srv_opts.stats_port = f.stats_port;
+        srv_opts.stats_history = f.stats_history;
         const sampling::Defaults model_sampling = sampling::load(options.model_path);
         srv_opts.sampling = model_sampling.values;
         if (ap.given("--temperature")) srv_opts.sampling.temperature = static_cast<float>(f.temperature);
@@ -239,6 +245,9 @@ int serve(int argc, char** argv) {
         }
         log::info("sampling defaults (" + std::string(sampling::label(model_sampling.origin)) +
                   (cli_sampling ? " + CLI flags" : "") + "): " + sampling::describe(srv_opts.sampling));
+        const std::string panel_host = srv_opts.stats_host.empty() ? f.host : srv_opts.stats_host;
+        const int panel_port = server.stats_port() > 0 ? server.stats_port() : server.port();
+        log::info("HTTP HUD on http://" + panel_host + ":" + std::to_string(panel_port) + "/hud");
 
         bool listened = true;
         std::thread listener([&] {
