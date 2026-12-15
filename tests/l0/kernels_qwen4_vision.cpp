@@ -910,6 +910,85 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     return ok;
 }
 
+bool test_hc_pre_mix_and_scale_unpad(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    constexpr int k_hidden = 2048;
+    constexpr int k_hc = 4;
+    for (const int tokens : {8, 64, 73}) {
+        const std::size_t in_n = static_cast<std::size_t>(tokens) * k_hc * k_hidden;
+        const std::size_t out_n = static_cast<std::size_t>(tokens) * k_hidden;
+        std::vector<uint16_t> xn(in_n), gate(in_n);
+        for (std::size_t i = 0; i < in_n; ++i) {
+            xn[i] = f32_to_bf16(static_cast<float>(0.6 * rng.normal()));
+            gate[i] = f32_to_bf16(static_cast<float>(0.8 * rng.normal()));
+        }
+        DeviceArray<uint16_t> d_xn(xn), d_gate(gate), d_mixed(out_n), d_taps(out_n * 2u);
+        q4k::hc_pre_mix(reinterpret_cast<const __nv_bfloat16*>(d_xn.get()),
+                        reinterpret_cast<const __nv_bfloat16*>(d_gate.get()),
+                        reinterpret_cast<__nv_bfloat16*>(d_mixed.get()), tokens, k_hidden, k_hc,
+                        ctx.stream.get(), d_taps.get(), 2, 1);
+        ctx.sync();
+
+        const auto got_mixed = d_mixed.download();
+        const auto got_taps = d_taps.download();
+        std::vector<double> ref(out_n, 0.0);
+        std::vector<float> got_f(out_n), tap_f(out_n);
+        for (int t = 0; t < tokens; ++t) {
+            for (int d = 0; d < k_hidden; ++d) {
+                double acc = 0.0;
+                for (int c = 0; c < k_hc; ++c) {
+                    const std::size_t off =
+                        (static_cast<std::size_t>(t) * k_hc + c) * k_hidden + d;
+                    const double x = bf16_to_f32(xn[off]);
+                    const double g = 1.0 / (1.0 + std::exp(-static_cast<double>(bf16_to_f32(gate[off]))));
+                    acc += x * g;
+                }
+                const std::size_t oi = static_cast<std::size_t>(t) * k_hidden + d;
+                ref[oi] = acc / static_cast<double>(k_hc);
+                got_f[oi] = bf16_to_f32(got_mixed[oi]);
+                tap_f[oi] = bf16_to_f32(got_taps[(static_cast<std::size_t>(t) * 2u + 1u) * k_hidden + d]);
+            }
+        }
+        ok &= OracleCheck{"hc_pre_mix", 2e-2, 2e-2, 0.0}(got_f, ref);
+        ok &= OracleCheck{"hc_pre_mix_taps", 2e-2, 2e-2, 0.0}(tap_f, ref);
+    }
+
+    for (const int cols : {256, 260, 512, 520}) {
+        const int src_ld = (cols + 15) & ~15;
+        for (const int rows : {8, 64, 73}) {
+            std::vector<uint16_t> src(static_cast<std::size_t>(rows) * src_ld, 0u);
+            std::vector<float> rs(rows), cs(cols);
+            for (int r = 0; r < rows; ++r) {
+                rs[r] = static_cast<float>(0.5 * rng.normal());
+                for (int c = 0; c < cols; ++c) {
+                    src[static_cast<std::size_t>(r) * src_ld + c] =
+                        f32_to_bf16(static_cast<float>(0.5 * rng.normal()));
+                }
+            }
+            for (int c = 0; c < cols; ++c) cs[c] = static_cast<float>(0.5 * rng.normal());
+            DeviceArray<uint16_t> d_src(src), d_dst(static_cast<std::size_t>(rows) * cols);
+            DeviceArray<float> d_rs(rs), d_cs(cs);
+            q4k::scale_bf16_unpad(reinterpret_cast<const __nv_bfloat16*>(d_src.get()), src_ld,
+                                  reinterpret_cast<__nv_bfloat16*>(d_dst.get()), cols, d_rs.get(),
+                                  d_cs.get(), rows, cols, ctx.stream.get());
+            ctx.sync();
+            const auto got = d_dst.download();
+            std::vector<float> got_f(got.size());
+            std::vector<double> ref(got.size());
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    const std::size_t di = static_cast<std::size_t>(r) * cols + c;
+                    got_f[di] = bf16_to_f32(got[di]);
+                    ref[di] = static_cast<double>(bf16_to_f32(src[static_cast<std::size_t>(r) * src_ld + c])) *
+                              rs[r] * cs[c];
+                }
+            }
+            ok &= OracleCheck{"scale_bf16_unpad", 2e-2, 2e-2, 0.0}(got_f, ref);
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -992,12 +1071,13 @@ int main() {
                             cosine_bf16(ref_bf16, out));
             }
         }
-        for (int m : {1, 8}) {
+        for (int m : {1, 8, 64, 73}) {
             ok &= test_hc_post_combine(ctx, rng, m, false, false, true, true);
             ok &= test_hc_post_combine(ctx, rng, m, false, false, false, false);
             ok &= test_hc_post_combine(ctx, rng, m, true, true, true, true);
             ok &= test_hc_post_combine(ctx, rng, m, true, false, true, false);
         }
+        ok &= test_hc_pre_mix_and_scale_unpad(ctx, rng);
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::iq4_nl));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q4_1));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q8_0));

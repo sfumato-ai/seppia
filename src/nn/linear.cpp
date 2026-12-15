@@ -15,6 +15,15 @@
 namespace seppia::nn {
 namespace {
 
+void copy_unpad_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int rows, int cols, int src_ld,
+                     Stream stream) {
+    const std::size_t row_bytes = static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpy2DAsync(dst, row_bytes, src,
+                                 static_cast<std::size_t>(src_ld) * sizeof(__nv_bfloat16),
+                                 row_bytes, static_cast<std::size_t>(rows),
+                                 cudaMemcpyDeviceToDevice, stream));
+}
+
 void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
                 detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf) {
     const int rows = x.rows;
@@ -37,40 +46,63 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         !use_gemv && facts.has_fp8 && lin.w.format == weights::DenseFormat::fp8 &&
         lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr &&
         lin.w.scales != nullptr && lin.w.zeros == nullptr && lin.w.group_elems == 0 &&
-        step >= 64 && out_cols >= 64 && (out_cols % 16) == 0 && in_cols >= 256 &&
-        (in_cols % 16) == 0;
-    const bool pad_bf16_n =
-        !use_gemv && !use_native_fp8 && lin.w.format == weights::DenseFormat::bf16 &&
-        lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr &&
-        (out_cols % 8) != 0 && step >= 64 && out_cols <= 1024 && in_cols >= 256 &&
-        (in_cols % 16) == 0;
-    const int bf16_n_pad = pad_bf16_n ? math::align_up(out_cols, 8) : out_cols;
+        step >= 64 && out_cols >= 64 && in_cols >= 256 && (in_cols % 16) == 0;
+    const int fp8_n_pad = use_native_fp8 ? math::align_up(out_cols, 16) : out_cols;
+    const bool pad_fp8_n = use_native_fp8 && (fp8_n_pad != out_cols);
     const bool need_dequant =
         !use_gemv && !use_native_fp8 &&
         (lin.w.format != weights::DenseFormat::bf16 || lin.w.row_map != nullptr);
+    const bool pad_bf16_n =
+        !use_gemv && !use_native_fp8 && (out_cols % 8) != 0 && step >= 16 && out_cols <= 1024 &&
+        in_cols >= 256 && (in_cols % 16) == 0 &&
+        (need_dequant ||
+         (lin.w.format == weights::DenseFormat::bf16 &&
+          lin.w.layout == weights::DenseLayout::row_major && lin.w.row_map == nullptr));
+    const int bf16_n_pad = pad_bf16_n ? math::align_up(out_cols, 8) : out_cols;
     const bool need_y_tmp = out_kind == detail::OutKind::add_h && (!use_gemv || lin.has_bias());
 
     auto outer = c.scope();
-    auto w_dequant =
-        need_dequant ? c.alloc<__nv_bfloat16>(out_cols, in_cols) : Tensor<__nv_bfloat16>{};
-    auto w_bf16_pad =
-        pad_bf16_n ? c.alloc<__nv_bfloat16>(bf16_n_pad, in_cols) : Tensor<__nv_bfloat16>{};
+    auto w_bf16_buf = (need_dequant || pad_bf16_n) ? c.alloc<__nv_bfloat16>(bf16_n_pad, in_cols)
+                                                   : Tensor<__nv_bfloat16>{};
+    auto w_fp8_pad = pad_fp8_n ? c.alloc<uint8_t>(fp8_n_pad, in_cols) : Tensor<uint8_t>{};
+    auto w_fp8_scales_pad = pad_fp8_n ? c.alloc<float>(fp8_n_pad, 1) : Tensor<float>{};
     auto blas_ws = !use_gemv ? c.alloc_ws(lin.blas_workspace_bytes) : Workspace{};
     const void* w_bf16 = lin.w.data;
-    if (need_dequant && !c.is_measuring()) {
-        kernels::dense::dequant_rows(lin.w, w_dequant.data, c.stream);
-        w_bf16 = w_dequant.data;
-    } else if (pad_bf16_n && !c.is_measuring()) {
-        const std::size_t valid_bytes =
-            static_cast<std::size_t>(out_cols) * in_cols * sizeof(__nv_bfloat16);
-        const std::size_t tail_bytes =
-            static_cast<std::size_t>(bf16_n_pad - out_cols) * in_cols * sizeof(__nv_bfloat16);
-        CUDA_CHECK(cudaMemcpyAsync(w_bf16_pad.data, lin.w.data, valid_bytes,
-                                   cudaMemcpyDeviceToDevice, c.stream));
-        CUDA_CHECK(cudaMemsetAsync(
-            w_bf16_pad.data + static_cast<std::size_t>(out_cols) * in_cols, 0, tail_bytes,
-            c.stream));
-        w_bf16 = w_bf16_pad.data;
+    const void* w_fp8_ptr = lin.w.data;
+    const float* w_fp8_scales = static_cast<const float*>(lin.w.scales);
+    if (!c.is_measuring()) {
+        if (need_dequant || pad_bf16_n) {
+            if (need_dequant) {
+                kernels::dense::dequant_rows(lin.w, w_bf16_buf.data, c.stream);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    w_bf16_buf.data, lin.w.data,
+                    static_cast<std::size_t>(out_cols) * in_cols * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToDevice, c.stream));
+            }
+            if (pad_bf16_n) {
+                CUDA_CHECK(cudaMemsetAsync(
+                    w_bf16_buf.data + static_cast<std::size_t>(out_cols) * in_cols, 0,
+                    static_cast<std::size_t>(bf16_n_pad - out_cols) * in_cols *
+                        sizeof(__nv_bfloat16),
+                    c.stream));
+            }
+            w_bf16 = w_bf16_buf.data;
+        } else if (pad_fp8_n) {
+            const std::size_t valid_bytes = static_cast<std::size_t>(out_cols) * in_cols;
+            const std::size_t tail_bytes = static_cast<std::size_t>(fp8_n_pad - out_cols) * in_cols;
+            CUDA_CHECK(cudaMemcpyAsync(w_fp8_pad.data, lin.w.data, valid_bytes,
+                                       cudaMemcpyDeviceToDevice, c.stream));
+            CUDA_CHECK(cudaMemsetAsync(w_fp8_pad.data + valid_bytes, 0, tail_bytes, c.stream));
+            CUDA_CHECK(cudaMemcpyAsync(w_fp8_scales_pad.data, lin.w.scales,
+                                       static_cast<std::size_t>(out_cols) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, c.stream));
+            CUDA_CHECK(cudaMemsetAsync(
+                w_fp8_scales_pad.data + out_cols, 0,
+                static_cast<std::size_t>(fp8_n_pad - out_cols) * sizeof(float), c.stream));
+            w_fp8_ptr = w_fp8_pad.data;
+            w_fp8_scales = w_fp8_scales_pad.data;
+        }
     }
 
     for (int r0 = 0; r0 < rows; r0 += step) {
@@ -84,7 +116,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
         const bool run_fp8 = use_native_fp8 && n >= 64;
         const int m_pad = run_fp8 ? math::align_up(n, 16) : 0;
-        const bool pad_y_fp8 = run_fp8 && (m_pad != n);
+        const bool pad_y_fp8 = run_fp8 && (m_pad != n || pad_fp8_n);
         auto y_bf16_pad =
             pad_bf16_n ? c.alloc<__nv_bfloat16>(n, bf16_n_pad) : Tensor<__nv_bfloat16>{};
         if (c.is_measuring()) {
@@ -92,7 +124,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 auto fp8_sc = c.scope();
                 (void)c.alloc<uint8_t>(m_pad, in_cols);
                 (void)c.alloc<float>(m_pad, 1);
-                (void)c.alloc<__nv_bfloat16>(m_pad, out_cols);
+                (void)c.alloc<__nv_bfloat16>(m_pad, fp8_n_pad);
             }
             if (use_native_fp8) {
                 auto fb_sc = c.scope();
@@ -138,23 +170,24 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
             auto x_fp8 = c.alloc<uint8_t>(m_pad, in_cols);
             auto x_scales = c.alloc<float>(m_pad, 1);
             auto y_fp8_pad =
-                pad_y_fp8 ? c.alloc<__nv_bfloat16>(m_pad, out_cols) : Tensor<__nv_bfloat16>{};
+                pad_y_fp8 ? c.alloc<__nv_bfloat16>(m_pad, fp8_n_pad) : Tensor<__nv_bfloat16>{};
             kernels::dense::quantize_act_fp8(in.data, n, in_cols, x_fp8.data, x_scales.data,
                                              c.stream);
-            if (pad_y_fp8) {
+            if (m_pad != n) {
                 CUDA_CHECK(cudaMemsetAsync(
                     x_fp8.data + static_cast<std::size_t>(n) * in_cols, 0,
                     static_cast<std::size_t>(m_pad - n) * in_cols, c.stream));
             }
             Tensor<__nv_bfloat16> fp8_dst = pad_y_fp8 ? y_fp8_pad : gemm_dst;
-            if (kernels::blas::fp8_gemm(x_fp8.data, in_cols, lin.w.data, in_cols, fp8_dst.data,
-                                        out_cols, false, m_pad, out_cols, in_cols, false,
+            if (kernels::blas::fp8_gemm(x_fp8.data, in_cols, w_fp8_ptr, in_cols, fp8_dst.data,
+                                        fp8_n_pad, false, m_pad, fp8_n_pad, in_cols, false,
                                         blas_ws.data, blas_ws.bytes, c.stream, paths.prefill_gemm,
                                         facts.sms)) {
-                kernels::dense::scale_bf16_rows_cols(fp8_dst.data, out_cols, x_scales.data,
-                                                     static_cast<const float*>(lin.w.scales), n,
-                                                     out_cols, c.stream);
-                if (pad_y_fp8) {
+                kernels::dense::scale_bf16_rows_cols(fp8_dst.data, fp8_n_pad, x_scales.data,
+                                                     w_fp8_scales, n, fp8_n_pad, c.stream);
+                if (pad_fp8_n) {
+                    copy_unpad_bf16(gemm_dst.data, fp8_dst.data, n, out_cols, fp8_n_pad, c.stream);
+                } else if (m_pad != n) {
                     CUDA_CHECK(cudaMemcpyAsync(
                         gemm_dst.data, fp8_dst.data,
                         static_cast<std::size_t>(n) * out_cols * sizeof(__nv_bfloat16),
@@ -179,12 +212,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                                      n, n_gemm, in_cols, blas_ws.data, blas_ws.bytes, c.stream,
                                      paths.prefill_gemm, facts.sms);
             if (pad_bf16_n) {
-                const std::size_t row_bytes =
-                    static_cast<std::size_t>(out_cols) * sizeof(__nv_bfloat16);
-                CUDA_CHECK(cudaMemcpy2DAsync(
-                    gemm_dst.data, row_bytes, y_bf16_pad.data,
-                    static_cast<std::size_t>(bf16_n_pad) * sizeof(__nv_bfloat16), row_bytes,
-                    static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, c.stream));
+                copy_unpad_bf16(gemm_dst.data, y_bf16_pad.data, n, out_cols, bf16_n_pad, c.stream);
             }
         }
         if (lin.has_bias()) kernels::norm::add_bias(gemm_dst.data, lin.bias, n, out_cols, c.stream);
