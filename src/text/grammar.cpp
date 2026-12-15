@@ -1,6 +1,7 @@
 #include "text/grammar.h"
 
 #include "core/check.h"
+#include "core/perf.h"
 
 #include <dlpack/dlpack.h>
 #include <xgrammar/xgrammar.h>
@@ -23,7 +24,7 @@ constexpr int64_t k_grammar_cache_max_bytes = int64_t{256} << 20;
 constexpr int k_grammar_compiler_threads = 4;
 constexpr const char* k_json_object_schema = R"({"type":"object"})";
 constexpr const char* k_leading_ws_regex = R"([ \n\r\t]{0,4})";
-inline constexpr int k_thinking_loop_window_tokens = 2048;
+constexpr int k_thinking_loop_window_tokens = 2048;
 
 uint64_t hash_ngram(const int32_t* tokens, int count) noexcept {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -337,17 +338,15 @@ class GrammarConstraint final : public TokenConstraint {
 
 class ThinkingBudgetConstraint final : public TokenConstraint {
   public:
-    ThinkingBudgetConstraint(int budget_tokens, int loop_ngram_tokens,
-                             std::optional<int32_t> think_open_token, int32_t think_close_token,
-                             bool start_in_thinking, std::shared_ptr<TokenConstraint> inner)
+    ThinkingBudgetConstraint(int budget_tokens, int loop_ngram_tokens, int32_t think_open_token,
+                             int32_t think_close_token, bool start_in_thinking,
+                             std::shared_ptr<TokenConstraint> inner)
         : budget_tokens_(budget_tokens),
           loop_ngram_tokens_(loop_ngram_tokens),
           think_open_token_(think_open_token),
           think_close_token_(think_close_token),
           inner_(std::move(inner)),
           phase_(start_in_thinking ? Phase::thinking : Phase::waiting_open) {}
-
-    bool triggered_loop_cut() const noexcept { return is_loop_cut_; }
 
     bool is_active() const noexcept override {
         if (phase_ == Phase::forcing_close) return true;
@@ -380,7 +379,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         if (inner_ != nullptr && !inner_->try_accept(token)) return false;
         history_.push_back(Step{phase_, think_tokens_, inner_mark, is_loop_cut_});
         if (phase_ == Phase::waiting_open) {
-            if (think_open_token_.has_value() && token == *think_open_token_) {
+            if (token == think_open_token_) {
                 phase_ = Phase::thinking;
                 think_tokens_ = 0;
             }
@@ -428,6 +427,14 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         history_.resize(static_cast<std::size_t>(mark));
     }
 
+    void commit() override {
+        if (is_loop_cut_ && !is_loop_cut_noted_) {
+            is_loop_cut_noted_ = true;
+            perf::state().note("thinking_loop_cut", "repeated thinking n-gram forced close");
+        }
+        if (inner_ != nullptr) inner_->commit();
+    }
+
   private:
     enum class Phase : uint8_t {
         waiting_open,
@@ -468,12 +475,13 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
 
     int budget_tokens_ = 0;
     int loop_ngram_tokens_ = 0;
-    std::optional<int32_t> think_open_token_;
+    int32_t think_open_token_ = -1;
     int32_t think_close_token_ = -1;
     std::shared_ptr<TokenConstraint> inner_;
     Phase phase_ = Phase::waiting_open;
     int think_tokens_ = 0;
     bool is_loop_cut_ = false;
+    bool is_loop_cut_noted_ = false;
     std::vector<int32_t> think_tokens_buf_;
     std::vector<uint64_t> ngram_hashes_;
     std::vector<Step> history_;
@@ -667,11 +675,6 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
     return std::make_shared<GrammarConstraint>(compiled, std::move(cfg));
 }
 
-bool triggered_thinking_loop_cut(const TokenConstraint* constraint) noexcept {
-    const auto* guard = dynamic_cast<const ThinkingBudgetConstraint*>(constraint);
-    return guard != nullptr && guard->triggered_loop_cut();
-}
-
 std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_guard(
     const ThinkingGuardOptions& options, std::span<const int32_t> prefill_ids,
     std::shared_ptr<TokenConstraint> inner) {
@@ -684,25 +687,14 @@ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_guard(
     if (budget_tokens == 0 && loop_ngram_tokens == 0) return inner;
 
     const ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
-    if (!spec.think_close_token.has_value()) return inner;
-
-    if (spec.is_inline_tags) {
-        if (contains_token(prefill_ids, *spec.think_close_token)) return inner;
-        const bool start_in_thinking = spec.think_open_token.has_value() &&
-                                       contains_token(prefill_ids, *spec.think_open_token);
-        return std::make_shared<ThinkingBudgetConstraint>(
-            budget_tokens, loop_ngram_tokens, spec.think_open_token, *spec.think_close_token,
-            start_in_thinking, std::move(inner));
-    }
-
-    if (!spec.think_open_token.has_value() ||
-        (spec.trigger_token.has_value() && contains_token(prefill_ids, *spec.trigger_token))) {
+    if (!spec.think_open_token.has_value() || !spec.think_close_token.has_value()) return inner;
+    if (spec.trigger_token.has_value() && contains_token(prefill_ids, *spec.trigger_token)) {
         return inner;
     }
     const bool start_in_thinking = contains_token(prefill_ids, *spec.think_open_token) &&
                                    !contains_token(prefill_ids, *spec.think_close_token);
     return std::make_shared<ThinkingBudgetConstraint>(
-        budget_tokens, loop_ngram_tokens, spec.think_open_token, *spec.think_close_token,
+        budget_tokens, loop_ngram_tokens, *spec.think_open_token, *spec.think_close_token,
         start_in_thinking, std::move(inner));
 }
 

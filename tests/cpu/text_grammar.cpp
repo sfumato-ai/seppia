@@ -6,11 +6,13 @@
 #include "test_support.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -211,6 +213,18 @@ std::size_t thinking_loop_cut_note_count() {
     return it == seppia::perf::state().notes.end() ? std::size_t{0} : it->second.first;
 }
 
+bool finish_and_check_loop_cut(seppia::TokenConstraint& c) {
+    seppia::perf::state().reset_request();
+    c.commit();
+    const std::size_t first = thinking_loop_cut_note_count();
+    c.commit();
+    SEPPIA_TEST_EQ(thinking_loop_cut_note_count(), first);
+    const std::string warns = seppia::perf::state().format_warnings();
+    const bool has_warn = warns.find("thinking_loop_cut") != std::string::npos;
+    SEPPIA_TEST_EQ(has_warn, first == std::size_t{1});
+    return first == std::size_t{1};
+}
+
 ChatFormat make_non_thinking_format() {
     constexpr std::array<std::string_view, 2> k_specials = {"<|eos|>", "<|pad|>"};
     ChatDialect d{};
@@ -257,13 +271,13 @@ void test_thinking_guard_budget_and_loop_exact() {
         }
         SEPPIA_TEST_CHECK(c->try_accept(pool[3]));
         SEPPIA_TEST_CHECK(c->is_active());
-        SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c.get()));
         SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(!bit_allowed(mask, pool[0]));
         SEPPIA_TEST_CHECK(!c->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(c->try_accept(think_close));
         SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c));
     }
 
     {
@@ -278,16 +292,14 @@ void test_thinking_guard_budget_and_loop_exact() {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
             SEPPIA_TEST_CHECK(!c->is_active());
         }
-        SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c.get()));
         SEPPIA_TEST_CHECK(c->try_accept(pool[k_n - 1]));
         SEPPIA_TEST_CHECK(c->is_active());
-        SEPPIA_TEST_CHECK(triggered_thinking_loop_cut(c.get()));
         SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(!bit_allowed(mask, pool[0]));
         SEPPIA_TEST_CHECK(c->try_accept(think_close));
         SEPPIA_TEST_CHECK(!c->is_active());
-        SEPPIA_TEST_CHECK(triggered_thinking_loop_cut(c.get()));
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*c));
     }
 
     {
@@ -297,14 +309,14 @@ void test_thinking_guard_budget_and_loop_exact() {
         SEPPIA_TEST_CHECK(c0->try_accept(pool[20]));
         for (int i = 1; i < k_n; ++i) SEPPIA_TEST_CHECK(c0->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(!c0->is_active());
-        SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c0.get()));
+        SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c0));
 
         auto c1 = engine.wrap_thinking_guard(ThinkingGuardOptions{0, k_n}, open_prefill, nullptr);
         for (int i = 0; i < k_n; ++i) SEPPIA_TEST_CHECK(c1->try_accept(pool[static_cast<std::size_t>(i)]));
         for (int i = 0; i < k_n - 1; ++i) SEPPIA_TEST_CHECK(c1->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(c1->try_accept(pool[21]));
         SEPPIA_TEST_CHECK(!c1->is_active());
-        SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c1.get()));
+        SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c1));
     }
 
     {
@@ -316,7 +328,7 @@ void test_thinking_guard_budget_and_loop_exact() {
         }
         SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(c->is_active());
-        SEPPIA_TEST_CHECK(triggered_thinking_loop_cut(c.get()));
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*c));
     }
 
     {
@@ -343,7 +355,7 @@ void test_thinking_guard_budget_and_loop_exact() {
                 SEPPIA_TEST_CHECK(!c->is_active());
             }
             SEPPIA_TEST_CHECK(c->try_accept(pool[k_n - 1]));
-            return c->is_active() && triggered_thinking_loop_cut(c.get());
+            return c->is_active() && finish_and_check_loop_cut(*c);
         };
         SEPPIA_TEST_CHECK(run_distance(2048));
         SEPPIA_TEST_CHECK(!run_distance(2049));
@@ -356,7 +368,7 @@ void test_thinking_guard_budget_and_loop_exact() {
             SEPPIA_TEST_CHECK(c_budget_first->try_accept(pool[static_cast<std::size_t>(i)]));
         }
         SEPPIA_TEST_CHECK(c_budget_first->is_active());
-        SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c_budget_first.get()));
+        SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c_budget_first));
 
         auto c_loop_first =
             engine.wrap_thinking_guard(ThinkingGuardOptions{100, 8}, open_prefill, nullptr);
@@ -366,7 +378,7 @@ void test_thinking_guard_budget_and_loop_exact() {
             }
         }
         SEPPIA_TEST_CHECK(c_loop_first->is_active());
-        SEPPIA_TEST_CHECK(triggered_thinking_loop_cut(c_loop_first.get()));
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*c_loop_first));
     }
 
     SEPPIA_TEST_THROWS(
@@ -395,7 +407,6 @@ void test_thinking_guard_rollback_and_zero_false_latch() {
     for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
     c->rollback_to(waiting_mark);
     SEPPIA_TEST_CHECK(!c->is_active());
-    SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c.get()));
 
     SEPPIA_TEST_CHECK(c->try_accept(think_open));
     for (int i = 0; i < 5; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
@@ -404,32 +415,29 @@ void test_thinking_guard_rollback_and_zero_false_latch() {
     for (int i = 0; i < k_n - 1; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
     const int pre_trigger_mark = c->checkpoint();
     SEPPIA_TEST_CHECK(!c->is_active());
-    SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c.get()));
 
     SEPPIA_TEST_CHECK(c->try_accept(pool[k_n - 1]));
     SEPPIA_TEST_CHECK(c->is_active());
-    SEPPIA_TEST_CHECK(triggered_thinking_loop_cut(c.get()));
     SEPPIA_TEST_CHECK(c->try_accept(think_close));
     SEPPIA_TEST_CHECK(!c->is_active());
-    SEPPIA_TEST_CHECK(triggered_thinking_loop_cut(c.get()));
     SEPPIA_TEST_EQ(thinking_loop_cut_note_count(), std::size_t{0});
 
     c->rollback_to(pre_trigger_mark);
     SEPPIA_TEST_CHECK(!c->is_active());
-    SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c.get()));
     SEPPIA_TEST_EQ(thinking_loop_cut_note_count(), std::size_t{0});
 
     SEPPIA_TEST_CHECK(c->try_accept(pool[20]));
     SEPPIA_TEST_CHECK(!c->is_active());
-    SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(c.get()));
+    SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c));
 
     c->rollback_to(before_n_mark);
     SEPPIA_TEST_CHECK(!c->is_active());
     for (int i = 5; i < k_n; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
     for (int i = 0; i < k_n; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
     SEPPIA_TEST_CHECK(c->is_active());
-    SEPPIA_TEST_CHECK(triggered_thinking_loop_cut(c.get()));
     SEPPIA_TEST_EQ(thinking_loop_cut_note_count(), std::size_t{0});
+    SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*c));
+    seppia::perf::state().reset();
 }
 
 void test_thinking_guard_composition_and_non_thinking_noop() {
@@ -460,12 +468,13 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(q_json->try_accept(pool[static_cast<std::size_t>(i)]));
         }
-        SEPPIA_TEST_CHECK(q_json->is_active() && triggered_thinking_loop_cut(q_json.get()));
+        SEPPIA_TEST_CHECK(q_json->is_active());
         SEPPIA_TEST_CHECK(!q_json->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(q_json->try_accept(think_close));
         SEPPIA_TEST_CHECK(q_json->is_active());
         SEPPIA_TEST_CHECK(accept_sequence(*q_json, qfmt.tokenizer(), "{\"ok\":true}<|im_end|>"));
         SEPPIA_TEST_CHECK(!q_json->is_active());
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*q_json));
 
         ToolChoice tc{ToolChoiceKind::required, ""};
         auto tool_inner = engine.create_tool_constraint(
@@ -475,13 +484,14 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(q_tool->try_accept(pool[static_cast<std::size_t>(i)]));
         }
-        SEPPIA_TEST_CHECK(q_tool->is_active() && triggered_thinking_loop_cut(q_tool.get()));
+        SEPPIA_TEST_CHECK(q_tool->is_active());
         SEPPIA_TEST_CHECK(q_tool->try_accept(think_close));
         SEPPIA_TEST_CHECK(q_tool->is_active());
         SEPPIA_TEST_CHECK(accept_sequence(
             *q_tool, qfmt.tokenizer(),
             "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call><|im_end|>"));
         SEPPIA_TEST_CHECK(!q_tool->is_active());
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*q_tool));
     }
 
     {
@@ -504,10 +514,10 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
                 SEPPIA_TEST_CHECK(prefilled_think->try_accept(pool[static_cast<std::size_t>(i)]));
             }
         }
-        SEPPIA_TEST_CHECK(prefilled_think->is_active() &&
-                          triggered_thinking_loop_cut(prefilled_think.get()));
+        SEPPIA_TEST_CHECK(prefilled_think->is_active());
         SEPPIA_TEST_CHECK(prefilled_think->try_accept(think_close));
         SEPPIA_TEST_CHECK(!prefilled_think->is_active());
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*prefilled_think));
 
         auto json_inner = engine.create_constraint(rf, {});
         auto i_json = engine.wrap_thinking_guard(ThinkingGuardOptions{0, 8}, {}, std::move(json_inner));
@@ -516,7 +526,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(i_json->try_accept(pool[static_cast<std::size_t>(i)]));
         }
-        SEPPIA_TEST_CHECK(i_json->is_active() && triggered_thinking_loop_cut(i_json.get()));
+        SEPPIA_TEST_CHECK(i_json->is_active());
         SEPPIA_TEST_CHECK(!i_json->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(i_json->try_accept(think_close));
         SEPPIA_TEST_CHECK(accept_sequence(
@@ -524,6 +534,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
             std::string(k_message_model) + std::string(k_content_text) + "{\"ok\":true}" +
                 std::string(k_end_message) + std::string(k_end_sampling)));
         SEPPIA_TEST_CHECK(!i_json->is_active());
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*i_json));
 
         ToolChoice tc{ToolChoiceKind::named, "read"};
         auto tool_inner = engine.create_tool_constraint(tc, tools, false, true, {});
@@ -533,7 +544,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         for (int rep = 0; rep < 2; ++rep) {
             for (int i = 0; i < 8; ++i) SEPPIA_TEST_CHECK(i_tool->try_accept(pool[static_cast<std::size_t>(i)]));
         }
-        SEPPIA_TEST_CHECK(i_tool->is_active() && triggered_thinking_loop_cut(i_tool.get()));
+        SEPPIA_TEST_CHECK(i_tool->is_active());
         SEPPIA_TEST_CHECK(i_tool->try_accept(think_close));
         SEPPIA_TEST_CHECK(accept_sequence(
             *i_tool, ifmt.tokenizer(),
@@ -541,6 +552,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
                 R"({"name":"read","args":{"path":"x"}})" + std::string(k_end_message) +
                 std::string(k_end_sampling)));
         SEPPIA_TEST_CHECK(!i_tool->is_active());
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*i_tool));
     }
 
     {
@@ -551,8 +563,9 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         auto inner = engine.create_constraint(rf, {});
         auto wrapped = engine.wrap_thinking_guard(ThinkingGuardOptions{16, 16}, {}, inner);
         SEPPIA_TEST_CHECK(wrapped.get() == inner.get());
-        SEPPIA_TEST_CHECK(!triggered_thinking_loop_cut(wrapped.get()));
+        SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*wrapped));
     }
+    seppia::perf::state().reset();
 }
 
 }  // namespace

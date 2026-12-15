@@ -56,8 +56,6 @@ struct ThinkingGuardOptions {
     int loop_ngram_tokens = 0;
 };
 
-bool triggered_thinking_loop_cut(const TokenConstraint* constraint) noexcept;
-
 class GrammarEngine {
   public:
     explicit GrammarEngine(const ChatFormat& fmt);

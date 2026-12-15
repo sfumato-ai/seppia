@@ -262,6 +262,9 @@ void Scheduler::run_job(Job& job) {
                 pending_lp.clear();
             }
         }
+        if (!batch.empty() && job.sampling.constraint != nullptr) {
+            job.sampling.constraint->commit();
+        }
         job.push(std::move(batch), std::move(lp_batch));
         return keep_going;
     };

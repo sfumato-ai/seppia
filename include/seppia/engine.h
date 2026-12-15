@@ -42,6 +42,7 @@ class TokenConstraint {
     virtual void accept(int32_t token) = 0;
     virtual int checkpoint() const = 0;
     virtual void rollback_to(int mark) = 0;
+    virtual void commit() {}
 };
 
 inline constexpr int k_max_logit_bias = 1024;

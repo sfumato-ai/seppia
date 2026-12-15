@@ -1,7 +1,6 @@
 #include "serve/chat.h"
 
 #include "core/log.h"
-#include "core/perf.h"
 
 #include <httplib.h>
 
@@ -187,12 +186,6 @@ void log_disconnect(const Exchange& x) {
     std::snprintf(fields, sizeof(fields), "id=%s tokens=%d reason=client_disconnected",
                   x.job->id.c_str(), x.parser.num_tokens());
     log::emit("cancel", fields);
-}
-
-void note_thinking_loop_cut(const Job& job) {
-    if (text::triggered_thinking_loop_cut(job.sampling.constraint.get())) {
-        perf::state().note("thinking_loop_cut", "repeated thinking n-gram forced close");
-    }
 }
 
 }  // namespace
@@ -414,7 +407,6 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
             return;
         }
         const GenerateStats stats = x->job->wait_stats();
-        note_thinking_loop_cut(*x->job);
         const text::Completion result = x->parser.result();
         const int input_tokens = static_cast<int>(x->job->prompt_ids.size());
         const int output_tokens = x->parser.num_tokens();
@@ -466,7 +458,6 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                     } else {
                         if (!ex.lp_rows.empty()) writer->push_logprobs(ex.lp_rows);
                         const GenerateStats stats = ex.job->wait_stats();
-                        note_thinking_loop_cut(*ex.job);
                         writer->finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
                                        ex.parser.num_tokens(), stats.reused_tokens,
                                        ex.parser.reasoning_tokens(), stats);

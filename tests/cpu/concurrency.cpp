@@ -967,26 +967,32 @@ void test_thinking_guard_concurrent_stress() {
                     }
                     const int pre_cut = c->checkpoint();
                     if (!c->try_accept(pool[static_cast<std::size_t>(ngram - 1)]) ||
-                        !text::triggered_thinking_loop_cut(c.get())) {
+                        !c->is_active()) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }
                     c->rollback_to(pre_cut);
-                    if (text::triggered_thinking_loop_cut(c.get())) {
-                        failures.fetch_add(1, std::memory_order_relaxed);
-                        return;
-                    }
-                    if (!c->try_accept(pool[static_cast<std::size_t>(ngram - 1)]) ||
-                        !c->try_accept(close_tok) || !text::triggered_thinking_loop_cut(c.get())) {
+                    if (c->is_active()) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }
                     if ((iter & 3) == 0) {
-                        perf::state().note("thinking_loop_cut",
-                                           "repeated thinking n-gram forced close");
+                        if (!c->try_accept(pool[static_cast<std::size_t>(ngram - 1)]) ||
+                            !c->is_active() || !c->try_accept(close_tok) || c->is_active()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        c->commit();
+                    } else {
+                        if (!c->try_accept(pool[static_cast<std::size_t>(15)]) ||
+                            c->is_active() || !c->try_accept(close_tok)) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        c->commit();
                     }
                     c->rollback_to(start_mark);
-                    if (text::triggered_thinking_loop_cut(c.get())) {
+                    if (c->is_active()) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }

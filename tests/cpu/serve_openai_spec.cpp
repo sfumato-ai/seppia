@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -1519,11 +1520,17 @@ class ConstraintDrivingEngine final : public Engine {
     bool has_vision() const noexcept override { return false; }
     LiveStats live_stats() const override { return {}; }
 
+    std::string last_warnings() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_warnings_;
+    }
+
     GenerateStats generate(
         const Prompt& prompt, int, const Sampling& sampling, std::span<const int32_t>,
         const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
         const std::function<void(int)>&,
         const std::function<void(std::span<const TokenLogprob>)>&) override {
+        perf::state().reset_request();
         const text::Tokenizer& tok = fmt_.tokenizer();
         const int32_t think_close = *tok.token_id("</think>");
         const int32_t im_end = *tok.token_id("<|im_end|>");
@@ -1569,6 +1576,10 @@ class ConstraintDrivingEngine final : public Engine {
         }
 
         if (on_tokens) (void)on_tokens(out);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_warnings_ = perf::state().format_warnings();
+        }
         GenerateStats st{};
         st.prompt_tokens = static_cast<int>(prompt.ids.size());
         st.generated_tokens = static_cast<int>(out.size());
@@ -1579,6 +1590,8 @@ class ConstraintDrivingEngine final : public Engine {
     const text::ChatFormat& fmt_;
     bool rollback_before_commit_ = false;
     bool commit_loop_ = false;
+    mutable std::mutex mu_;
+    std::string last_warnings_;
 };
 
 void test_thinking_answer_reserve_and_loop_guard() {
@@ -1622,7 +1635,14 @@ void test_thinking_answer_reserve_and_loop_guard() {
         if (!tok.is_special(id) && !tok.is_added(id)) pool.push_back(id);
     }
 
+    auto note_count = []() -> std::size_t {
+        std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+        const auto it = perf::state().notes.find("thinking_loop_cut");
+        return it == perf::state().notes.end() ? std::size_t{0} : it->second.first;
+    };
+
     auto measure_budget = [&](TokenConstraint& c, int expected_budget) {
+        perf::state().reset_request();
         for (int i = 0; i < expected_budget - 1; ++i) {
             const int blk = i / 4;
             const int lane = i % 4;
@@ -1636,7 +1656,8 @@ void test_thinking_answer_reserve_and_loop_guard() {
         }
         SEPPIA_TEST_CHECK(c.try_accept(pool[17]));
         SEPPIA_TEST_CHECK(c.is_active());
-        SEPPIA_TEST_CHECK(!text::triggered_thinking_loop_cut(&c));
+        c.commit();
+        SEPPIA_TEST_EQ(note_count(), std::size_t{0});
     };
 
     {
@@ -1695,7 +1716,10 @@ void test_thinking_answer_reserve_and_loop_guard() {
                     SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
                 }
             }
-            SEPPIA_TEST_CHECK(c->is_active() && text::triggered_thinking_loop_cut(c.get()));
+            perf::state().reset_request();
+            c->commit();
+            SEPPIA_TEST_CHECK(c->is_active());
+            SEPPIA_TEST_EQ(note_count(), std::size_t{1});
         }
 
         {
@@ -1757,12 +1781,6 @@ void test_thinking_answer_reserve_and_loop_guard() {
         }
     }
 
-    auto note_count = []() -> std::size_t {
-        std::lock_guard<std::mutex> lk(perf::state().notes_mu);
-        const auto it = perf::state().notes.find("thinking_loop_cut");
-        return it == perf::state().notes.end() ? std::size_t{0} : it->second.first;
-    };
-
     for (const bool stream : {false, true}) {
         {
             perf::state().reset();
@@ -1782,6 +1800,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
             SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
             server.stop();
             SEPPIA_TEST_EQ(note_count(), std::size_t{0});
+            SEPPIA_TEST_CHECK(eng.last_warnings().find("thinking_loop_cut") == std::string::npos);
         }
         {
             perf::state().reset();
@@ -1801,6 +1820,7 @@ void test_thinking_answer_reserve_and_loop_guard() {
             SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
             server.stop();
             SEPPIA_TEST_EQ(note_count(), std::size_t{1});
+            SEPPIA_TEST_CHECK(eng.last_warnings().find("thinking_loop_cut") != std::string::npos);
         }
     }
     perf::state().reset();
