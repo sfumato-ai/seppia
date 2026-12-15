@@ -72,7 +72,7 @@ Review requirement enforced by runtime `[seppia:perf]` and code review:
 Printed automatically to `stderr` at the end of every generation request:
 
 ```text
-[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
+[seppia:perf] decode_graph=ON(replays=128) spec_graph=ON(replays=34) l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s vram=20.48/23.52GiB
 ```
 
 Red flags to investigate immediately:

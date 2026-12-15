@@ -16,18 +16,20 @@
 Every generation request writes one structured summary line to `stderr`:
 
 ```text
-[seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s
+[seppia:perf] decode_graph=ON(replays=128) spec_graph=ON(replays=34) l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=ON moe_mma=ON kv_format=k8v4 reuse=extend reused=4096 prefilled=128 generated=256 accept=4.20/rnd prefill=0.040s decode=0.880s ttft=0.050s total=0.920s vram=20.48/23.52GiB
 ```
 
 ### Fields
 
 | Field | Meaning |
 |---|---|
-| `decode_graph`, `spec_graph`, `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
+| `decode_graph`, `spec_graph` | CUDA Graph replay gates: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `ON`, `OFF(<reason>)`, or `N/A`. |
+| `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
 | `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2`). |
 | `reuse`, `reused`, `prefilled` | Prefix cache hit mode (`extend`, `checkpoint`, `parked`, `none`) and token counts. |
 | `generated`, `accept` | Output tokens and average accepted tokens per speculative round. |
 | `prefill`, `decode`, `ttft`, `total` | Wall-clock stage durations in seconds (lower is better). |
+| `vram` | Live GPU VRAM usage over total device VRAM (`vram=X.XX/Y.YYGiB`, omitted when total is unavailable). |
 
 Whenever any fast-path gate unexpectedly drops to `OFF` or a fallback note fires, `seppia` emits a `[seppia:perf:warn]` line explaining why.
 
@@ -80,9 +82,9 @@ Do not annotate routine cold-path syncs or pinned allocations with inline `// pe
 - **`Event` drains (`src/core/stream.h`):** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, `cuda::drain_teardown(const Event&)`.
 - **Budget-checked pinning (`src/core/memory.h`):** `cuda::try_pin()`, `cuda::try_map()`.
 
-Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (`src/core/heap.cpp` VMM teardown and `src/cli/bench.cpp` timing fence).
+Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/core/heap.cpp:373`.
 
-GitHub Actions runs `python3 scripts/premerge_gate.py --step lint` (including `style_scan.py --strict`, `perf_lint.py --strict`, and Python linter self-tests) automatically on every PR via `.github/workflows/ci.yml`.
+GitHub Actions runs `python3 scripts/premerge_gate.py --mode lint` (including `style_scan.py --strict`, `perf_lint.py --strict`, and Python linter self-tests) automatically on every PR via `.github/workflows/ci.yml`.
 
 ---
 

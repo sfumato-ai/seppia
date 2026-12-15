@@ -79,3 +79,15 @@ Measured apples-to-apples on RTX 4090 with `Inkling-2-Mini`, `dense=int8`, `--dr
 | `seal2` plain `--ctx auto:2000000` | 1,381,328 | 23,831 MiB | 733 MiB | 12,703.3 tok/s prefill, 187.5 tok/s @ 4K |
 | `seal2` plain `--ctx 1400000` | 1,400,000 | 23,911 MiB | 653 MiB | 12,762.5 tok/s prefill, 187.5 tok/s @ 4K |
 | `seal3` plain `--ctx 1000256` | 1,000,256 | 23,975 MiB | 589 MiB | 12,761.9 tok/s prefill, 187.8 tok/s @ 4K |
+
+## Qwen4-35B-A3B SealKV
+
+Qwen4-35B-A3B is a 40-layer hybrid architecture with **10 full GQA+QSA attention layers** (`2` KV heads × `256` head dim) and **30 Gated DeltaNet (GDN) linear-attention layers** that carry fixed-size recurrent state rather than growing KV caches. Only the 10 full-attention layers allocate SealKV storage, keeping long-context VRAM growth small even at 224K+ tokens.
+
+- **Unified tail-ring backup/restore:** Wide speculative verification and rollback share a single templated `gqa_seal_win_copy_kernel` (`src/kernels/attn/gqa_decode.cu`) to snapshot and restore the rotated BF16 SealKV tail window across all 10 full layers inside captured CUDA graphs with zero host synchronization.
+- **Measured `v0.7.0` `UD-IQ4_XS` with `kv=seal2`:**
+
+| GPU | Context | Peak VRAM | Plain Decode @ 224K | DFlash2 Code | Warm TTFT |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090 | 224K | 20.48 GiB | 233.2 tok/s | 883.7 tok/s | 35 ms |
+| RTX PRO 6000 Blackwell | 224K | 21.09 GiB | 308.8 tok/s | 1,088.9 tok/s | — |

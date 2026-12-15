@@ -6,7 +6,7 @@ Complete reference for all `seppia` subcommands, CLI flags, aliases, profiles, w
 > **Help output:** `seppia <command> --help` shows common flags; `seppia <command> --help-all` lists every flag including advanced options.
 > **Parsing conventions:**
 > - **Options** accept `--flag VALUE` or `--flag=VALUE`. Use `--` to end option parsing and treat remaining tokens as positional arguments.
-> - **Byte sizes** (`SIZE`) accept decimal numbers with binary suffixes: `b`, `k`/`kb`/`kib` ($2^{10}$), `m`/`mb`/`mib` ($2^{20}$), `g`/`gb`/`gib` ($2^{30}$), `t`/`tb`/`tib` ($2^{40}$), case-insensitive (e.g. `512m`, `16gb`, `1.5gib`).
+> - **Byte sizes** (`SIZE`) accept decimal numbers with binary suffixes: `b`, `k`/`kb`/`kib` (`1024`), `m`/`mb`/`mib` (`1024^2`), `g`/`gb`/`gib` (`1024^3`), `t`/`tb`/`tib` (`1024^4`), case-insensitive (e.g. `512m`, `16gb`, `1.5gib`).
 > - **Boolean env vars** accept `1`/`0`, `true`/`false`, `on`/`off`, `yes`/`no` (or any non-zero/zero integer).
 
 ---
@@ -49,7 +49,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, and `warmup`. Flags marked *(adva
 | `--profile {auto,3090,4090,5090,none}` *(advanced)* | `SEPPIA_PROFILE` | `auto` | GPU serving profile preset (see [Section 7](#7-profiles--warmup-presets)) |
 | `--quant COMP=FMT[,...]` | `SEPPIA_DENSE`, `SEPPIA_DRAFT_QUANT`, `SEPPIA_KV`, `SEPPIA_VISION_QUANT` | Profile default | Repeatable quantization spec; components: `dense`, `exl3_dense`, `draft`, `kv`, `vision` (details below) |
 | `--ctx N\|auto\|auto:CAP` | `SEPPIA_CTX` | Profile default | Fixed context tokens (`>= 16`), `auto` (fits free VRAM up to `512000`), or `auto:CAP` (auto-fit capped at `CAP`) |
-| `--prefill-chunk N` *(advanced)* | `SEPPIA_PREFILL_CHUNK` | Profile default (`2048` / `3072`) | Prompt tokens processed per prefill chunk (`> 0`) |
+| `--prefill-chunk N` *(advanced)* | `SEPPIA_PREFILL_CHUNK` | Profile default (`2048` / `3072` / `4096`) | Prompt tokens processed per prefill chunk (`> 0`) |
 | `--vram-budget SIZE\|auto` | `SEPPIA_VRAM_BUDGET` | `auto` | Hard VRAM cap (`0 < SIZE <= 1024gb`, unit suffix required, e.g. `8gb`, `12gb`, `16gb`, `12288mb`), or `auto`/`off`/`none`/`0` for all free VRAM minus 512 MiB margin. Budgets `< 20 GiB` automatically default to `--embed-host on` and `kv=seal2` unless explicitly overridden. Excess MoE experts spill to pinned host RAM via the on-device LRU cache |
 | `--moe-host-mb MiB\|SIZE\|auto\|off` *(advanced)* | `SEPPIA_MOE_HOST_MB` | `auto` | MoE expert bytes kept in pinned host RAM (`auto` fits `--vram-budget`, `off`/`none` disables, bare integer is MiB, or specify a unit like `6gb`) |
 | `--embed-host [auto\|on\|off]`, `--no-embed-host` | `SEPPIA_EMBED_HOST` | Profile default | Keep BF16 embedding table in pinned host RAM (bare `--embed-host` sets `on`; `--no-embed-host` aliases `--embed-host off`) |
@@ -74,6 +74,8 @@ Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable):
 | `draft` | `int4`, `int8`, `bf16` | `SEPPIA_DRAFT_QUANT` |
 | `kv` | `bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2` | `SEPPIA_KV` |
 | `vision` | `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` *(alias for `int4`)* | `SEPPIA_VISION_QUANT` |
+
+*Native Hugging Face block-128 FP8 checkpoints (such as `Qwen/Qwen4-35B-A3B-FP8`) auto-detect native `fp8_block` MoE experts, FP8 UVA PLE tables, and `tiktoken.model` automatically; set `--quant dense=fp8` or `--quant dense=bf16` to select dense projection precision.*
 
 ### `--layer-policy` Syntax
 
@@ -155,7 +157,7 @@ When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86
 | `3090` | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
 | `4090` | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
 | `5090` | `fp8` | `fp8` | `262144` | `3072` | `dspark` | `off` | `on` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
-| `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `65536` | `2048` | `dspark` | `off` | `on` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
+| `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `65536` | `2048` on `30–47 GiB` / `4096` on `>= 48 GiB` | `dspark` | `off` | `on` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
 | `auto` (`< 30 GiB`) | `int8` | `k8v4` | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | Auto-selected from GPU `Facts` |
 | `none` | `bf16` | `fp8` *(or `int8`)* | `65536` | `2048` | `none` | `off` | `on` | Unoptimized baseline (`gates_router=non_coop`, `l2_hints` if supported) |
 
