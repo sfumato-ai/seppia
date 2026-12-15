@@ -1458,7 +1458,8 @@ bool test_q8_split_plane(const GpuContext& ctx, Rng& rng, int m, int rows, int k
     return ok;
 }
 
-bool test_router_softmax_fused(const GpuContext& ctx, Rng& rng, int m, bool ties, bool with_extra) {
+bool test_router_softmax_fused(const GpuContext& ctx, Rng& rng, int m, bool ties, bool with_extra,
+                               int sms_override = 0) {
     constexpr int k_hidden = 2048;
     constexpr int k_experts = 256;
     constexpr int k_topk = 8;
@@ -1476,7 +1477,9 @@ bool test_router_softmax_fused(const GpuContext& ctx, Rng& rng, int m, bool ties
     DeviceArray<float> wts(static_cast<std::size_t>(m) * k_topk);
     DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * k_topk);
 
-    const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, ctx.paths, m, k_experts);
+    gpu::Facts facts = ctx.facts;
+    if (sms_override > 0) facts.sms = sms_override;
+    const dense::WorkspaceBytes wb = dense::workspace_bytes(facts, ctx.paths, m, k_experts);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
     DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
     CUDA_CHECK(cudaMemsetAsync(counters.get(), 0, counters.bytes(), ctx.stream.get()));
@@ -1497,8 +1500,13 @@ bool test_router_softmax_fused(const GpuContext& ctx, Rng& rng, int m, bool ties
         args.extra_row_w_bf16 = dew.get();
         args.extra_row_out_bf16 = dex.get();
     }
-    dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
-    dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+    dense::router(args, facts, ctx.paths, ctx.stream.get());
+    if (m > 1) {
+        dense::Router m1_args = args;
+        m1_args.m = 1;
+        dense::router(m1_args, facts, ctx.paths, ctx.stream.get());
+    }
+    dense::router(args, facts, ctx.paths, ctx.stream.get());
     ctx.sync();
 
     const auto gi = idx.download();
@@ -2081,8 +2089,72 @@ void run_s8tc_bench(const GpuContext& ctx) {
         gemv_case("s8tc gemv q8_0 [64,2048]", F::q8_0, 64, 2048, m);
         gemv_case("s8tc gemv q8_0 [2048,512]", F::q8_0, 2048, 512, m);
         gemv_case("s8tc gemv q8_0 [2048,4096]", F::q8_0, 2048, 4096, m);
+        gemv_case("s8tc gemv q8_0 [2304,3072]", F::q8_0, 2304, 3072, m);
         gemv_case("s8tc gemv q8_0 [12288,2048]", F::q8_0, 12288, 2048, m);
         gemv_case("s8tc gemv q5_k [12288,2048]", F::q5_k, 12288, 2048, m);
+        {
+            const std::size_t wb = static_cast<std::size_t>(257) * 2048 * sizeof(uint16_t);
+            BenchPool pool(wb, 0, cold_pool);
+            const dense::WorkspaceBytes rwb = dense::workspace_bytes(ctx.facts, ctx.paths, m, 256);
+            DeviceArray<uint8_t> rscr(
+                std::max(rwb.scratch_bytes, static_cast<std::size_t>(m) * 256 * sizeof(float)));
+            DeviceArray<uint32_t> rcnt(std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 16));
+            CUDA_CHECK(cudaMemsetAsync(rcnt.get(), 0, rcnt.bytes(), s));
+            DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * 8);
+            DeviceArray<float> wts(static_cast<std::size_t>(m) * 8);
+            DeviceArray<uint16_t> ex_out(static_cast<std::size_t>(m));
+            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                const uint8_t* wptr =
+                    pool.buf.get() + static_cast<std::size_t>(it % pool.slots) * pool.slot_bytes;
+                dense::Router rargs{};
+                rargs.x_bf16 = x.get();
+                rargs.m = m;
+                rargs.w_bf16 = wptr;
+                rargs.idx = idx.get();
+                rargs.wts = wts.get();
+                rargs.hidden = 2048;
+                rargs.experts = 256;
+                rargs.top_k = 8;
+                rargs.use_softmax = true;
+                rargs.extra_row_w_bf16 = wptr + static_cast<std::size_t>(256) * 2048 * sizeof(uint16_t);
+                rargs.extra_row_out_bf16 = ex_out.get();
+                rargs.workspace = {rscr.get(), rscr.bytes(), rcnt.get(), rcnt.bytes()};
+                dense::router(rargs, ctx.facts, ctx.paths, s);
+            });
+            report("router_256+extra [257,2048]", m, wb, us);
+        }
+        {
+            const std::size_t wb = static_cast<std::size_t>(128) * 2304 * sizeof(uint16_t);
+            BenchPool pool(wb, 0, cold_pool);
+            gpu::Paths np = ctx.paths;
+            np.gates_router = gpu::GatesRouterPath::non_coop;
+            const dense::WorkspaceBytes rwb = dense::workspace_bytes(ctx.facts, np, m, 128);
+            DeviceArray<uint8_t> rscr(
+                std::max(rwb.scratch_bytes, static_cast<std::size_t>(m) * 128 * sizeof(float)));
+            DeviceArray<uint32_t> rcnt(std::max<std::size_t>(rwb.counter_bytes / sizeof(uint32_t), 16));
+            CUDA_CHECK(cudaMemsetAsync(rcnt.get(), 0, rcnt.bytes(), s));
+            DeviceArray<float> bias(128);
+            CUDA_CHECK(cudaMemsetAsync(bias.get(), 0, bias.bytes(), s));
+            DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * 8);
+            DeviceArray<float> wts(static_cast<std::size_t>(m) * 8);
+            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                dense::Router rargs{};
+                rargs.x_bf16 = x.get();
+                rargs.m = m;
+                rargs.w_bf16 =
+                    pool.buf.get() + static_cast<std::size_t>(it % pool.slots) * pool.slot_bytes;
+                rargs.bias = bias.get();
+                rargs.idx = idx.get();
+                rargs.wts = wts.get();
+                rargs.hidden = 2304;
+                rargs.experts = 128;
+                rargs.top_k = 8;
+                rargs.use_softmax = false;
+                rargs.workspace = {rscr.get(), rscr.bytes(), rcnt.get(), rcnt.bytes()};
+                dense::router(rargs, ctx.facts, np, s);
+            });
+            report("router_fast [128,2304]", m, wb, us);
+        }
     }
 }
 
@@ -2343,14 +2415,17 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
     {
         const DenseMat raw_ba = make_dense(rng, 64, 2048, weights::DenseFormat::q8_0, 0.04);
         const DenseMat raw_oo = make_dense(rng, 2048, 4096, weights::DenseFormat::q8_0, 0.02);
+        const DenseMat raw_wo = make_dense(rng, 2304, 3072, weights::DenseFormat::q8_0, 0.02);
         const DenseMat raw_tail = make_dense(rng, 2035, 512, weights::DenseFormat::q8_0, 0.04);
-        DeviceArray<uint8_t> t_ba, t_oo, t_tail;
+        DeviceArray<uint8_t> t_ba, t_oo, t_wo, t_tail;
         const weights::Dense w_ba = repack(raw_ba, t_ba);
         const weights::Dense w_oo = repack(raw_oo, t_oo);
+        const weights::Dense w_wo = repack(raw_wo, t_wo);
         const weights::Dense w_tail = repack(raw_tail, t_tail);
         for (const auto& [name, raw, w] : std::vector<std::tuple<const char*, const DenseMat*, weights::Dense>>{
                  {"s8tc gdn.ba [64,2048]", &raw_ba, w_ba},
                  {"s8tc ssm_out [2048,4096]", &raw_oo, w_oo},
+                 {"s8tc attn_wo [2304,3072]", &raw_wo, w_wo},
                  {"s8tc q8 tail [2035,512]", &raw_tail, w_tail}}) {
             for (int m : {1, 8}) {
                 const std::vector<float> x = randn_bf16(
@@ -2368,7 +2443,7 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                                            static_cast<std::size_t>(w.cols)]);
                     }
                 }
-                for (int test_sms : {82, 188}) {
+                for (int test_sms : {82, 128, 170}) {
                     gpu::Facts f_sms = ctx.facts;
                     f_sms.sms = test_sms;
                     y_s8.poison_nan(ctx.stream.get());
@@ -2385,6 +2460,18 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                         ctx.sync();
                         ok &= check_dp4a_parity(name, y_f32.download(), ref);
                     }
+                }
+                if (m == 8 && (w.rows == 2048 || w.rows == 2304)) {
+                    gpu::Facts f_wave = ctx.facts;
+                    f_wave.sms = (w.rows == 2048) ? 82 : 128;
+                    verify_graph_capture_parity(
+                        ctx.stream.get(),
+                        [&] {
+                            dense::prepare_q8_1(dx.get(), m, w.cols, false, ctx.stream.get(), 0);
+                            dense::gemv_bf16_prepared(dx.get(), m, w.cols, w, y_s8.get(), f_wave,
+                                                      ctx.paths, ctx.stream.get(), 0);
+                        },
+                        y_s8, [&] { y_s8.poison_nan(ctx.stream.get()); });
                 }
             }
         }
@@ -2956,6 +3043,15 @@ int main() {
                 ok &= test_gemv_gated_mix(ctx, r2a_rng, m, 4, 2048, 256, fmt, true, false, false);
                 ok &= test_gemv_gated_mix(ctx, r2a_rng, m, 4, 2048, 256, fmt, false, false, false);
             }
+        }
+
+        Rng wave_rng(20261215);
+        for (int test_sms : {82, 128, 170}) {
+            for (int m : {1, 2, 4, 8}) {
+                ok &= test_router_softmax_fused(ctx, wave_rng, m, false, false, test_sms);
+                ok &= test_router_softmax_fused(ctx, wave_rng, m, false, true, test_sms);
+            }
+            ok &= test_router_softmax_fused(ctx, wave_rng, 2, true, true, test_sms);
         }
 
         SEPPIA_TEST_CHECK(ok);

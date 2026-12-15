@@ -1804,9 +1804,8 @@ void launch_router_fast_l2_impl(const RouterL2Args& rt, uint32_t* counters, int 
         launch_dense(router_fast_kernel<k_cl, M, Evict>, dim3(static_cast<unsigned>(k_cl)), k_l2_nt,
                      0, 1, false, use_pdl, stream, rt, counters + router_counter_slot<k_cl>());
     };
-    if (sms >= 160) go(std::integral_constant<int, 128>{});
-    else if (sms >= 112) go(std::integral_constant<int, 64>{});
-    else go(std::integral_constant<int, 32>{});
+    if (sms > k_experts) go(std::integral_constant<int, 128>{});
+    else go(std::integral_constant<int, 64>{});
 }
 
 void launch_router_fast_l2(const Router& args, int sms, bool use_pdl, bool use_l2, Stream stream) {
