@@ -7,11 +7,17 @@
 #include "seppia/weights.h"
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -123,6 +129,49 @@ class PleHostTable {
     bool is_unbuffered_direct_ = false;
     std::unique_ptr<RamCache> ram_cache_;
     os::AsyncPrefaulter prefaulter_;
+};
+
+struct PlePrefetchJob {
+    int slot = 0;
+    const PleHostTable* table = nullptr;
+    std::vector<int32_t> row_ids;
+    std::byte* host_dst = nullptr;
+    std::function<void()> before_gather;
+    std::function<void()> after_gather;
+};
+
+class PlePrefetchWorker {
+  public:
+    PlePrefetchWorker() = default;
+    ~PlePrefetchWorker() noexcept { shutdown(); }
+    PlePrefetchWorker(const PlePrefetchWorker&) = delete;
+    PlePrefetchWorker& operator=(const PlePrefetchWorker&) = delete;
+
+    uint64_t submit(PlePrefetchJob job);
+    void wait_slot(int slot);
+    void cancel_pending();
+    void drain();
+    void drain_noexcept() noexcept;
+    void shutdown() noexcept;
+
+  private:
+    struct QueueItem {
+        uint64_t seq = 0;
+        PlePrefetchJob job{};
+    };
+
+    void run_loop() noexcept;
+
+    std::thread thread_;
+    std::mutex mu_;
+    std::condition_variable work_cv_;
+    std::condition_variable done_cv_;
+    std::deque<QueueItem> queue_;
+    std::array<uint64_t, 2> submitted_seq_{0, 0};
+    std::array<uint64_t, 2> completed_seq_{0, 0};
+    uint64_t next_seq_ = 0;
+    bool stop_ = false;
+    std::exception_ptr err_;
 };
 
 }  // namespace seppia::models::qwen4

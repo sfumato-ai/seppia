@@ -264,8 +264,8 @@ bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int f
 }
 
 bool qualifies_for_sm120_fp8_tile(const Gemm& g, int cc) noexcept {
-    return cc >= 120 && g.trans_w && g.ab_type == CUDA_R_8F_E4M3 && g.k >= k_pinned_min_k &&
-           g.m >= 128 && g.n >= 256;
+    return cc >= 120 && !g.fast_accum && g.trans_w && g.ab_type == CUDA_R_8F_E4M3 &&
+           g.k >= k_pinned_min_k && g.m >= 128 && g.n >= 256;
 }
 
 CachedAlgo select_algo(const Gemm& g, Descs& d, std::size_t ws_bytes, bool want_pinned,

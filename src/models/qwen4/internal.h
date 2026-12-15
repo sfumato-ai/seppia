@@ -366,40 +366,19 @@ struct State {
     bool prefill_draft_pending = false;
 
     cuda::OwnedStream ple_copy_stream;
-    cuda::Event ple_ready_event;
-    cuda::Event ple_consumed_event;
+    std::array<cuda::Event, 2> ple_ready_event;
+    std::array<cuda::Event, 2> ple_consumed_event;
     std::array<cuda::Event, 2> ple_host_done;
     std::array<bool, 2> ple_host_in_flight = {false, false};
-    bool ple_dev_in_use = false;
+    std::array<bool, 2> ple_dev_in_use = {false, false};
     std::array<cuda::PinnedHost, 2> ple_host_ring;
-    cuda::DeviceBuffer ple_dev_raw;
+    std::array<cuda::DeviceBuffer, 2> ple_dev_raw;
     int ple_ring_slot = 0;
+    int ple_active_slot = 0;
+    int ple_device_id = 0;
     int ple_max_stage_tokens = 0;
     std::size_t ple_row_bytes = 0;
-    std::vector<int32_t> ple_row_ids;
-    std::vector<int32_t> ple_pretouch_ids;
-    bool ple_pretouch_checked = false;
-    bool ple_pretouch_enabled = true;
-
-    struct PlePretouchWorker {
-        std::thread thread;
-        std::mutex mu;
-        std::condition_variable cv;
-        std::vector<int32_t> rows;
-        const PleHostTable* table = nullptr;
-        uint64_t pending_seq = 0;
-        uint64_t done_seq = 0;
-        bool stop = false;
-        std::exception_ptr err;
-
-        PlePretouchWorker() = default;
-        ~PlePretouchWorker() noexcept { shutdown(); }
-        PlePretouchWorker(const PlePretouchWorker&) = delete;
-        PlePretouchWorker& operator=(const PlePretouchWorker&) = delete;
-
-        void submit(const PleHostTable* tbl, std::span<const int32_t> ids);
-        void shutdown() noexcept;
-    } ple_pretouch;
+    PlePrefetchWorker ple_prefetch;
 
     cuda::PinnedHost io_pinned;
     int32_t* host_tokens_pinned = nullptr;
@@ -558,11 +537,12 @@ class Qwen4Runtime final : public ModelRuntime {
     void set_kv_mapped_tokens(int target_tokens);
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
-    void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
-    void stage_ple_from_history(std::span<const int32_t> tokens);
+    void stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
+                             std::span<const int32_t> prev_tokens);
+    void stage_ple_from_history(int slot, std::span<const int32_t> tokens);
+    void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
+                             std::span<const int32_t> prev_tokens);
     void upload_ple_prev_from_history();
-    void pretouch_ple_async(std::span<const int32_t> tokens,
-                            std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);
 
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,

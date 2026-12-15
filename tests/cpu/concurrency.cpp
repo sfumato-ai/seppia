@@ -5,6 +5,7 @@
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
 #include "models/common/model.h"
+#include "models/qwen4/ple.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
 #include "serve/telemetry.h"
@@ -1013,6 +1014,57 @@ void test_thinking_guard_concurrent_stress() {
     perf::state().reset();
 }
 
+void test_ple_prefetch_worker_concurrent_stress() {
+    namespace q4 = seppia::models::qwen4;
+    constexpr int k_workers = 8;
+    StartGate gate(k_workers);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_workers);
+    for (int t = 0; t < k_workers; ++t) {
+        threads.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            try {
+                q4::PlePrefetchWorker worker;
+                std::array<int, 2> slot_val{0, 0};
+                bool prev_canceled = false;
+                for (int step = 0; step < 64; ++step) {
+                    const int s = step & 1;
+                    const int expect = t * 1000 + step + 1;
+                    q4::PlePrefetchJob job{};
+                    job.slot = s;
+                    job.before_gather = [&slot_val, s] {
+                        slot_val[static_cast<std::size_t>(s)] = -1;
+                    };
+                    job.after_gather = [&slot_val, s, expect] {
+                        slot_val[static_cast<std::size_t>(s)] = expect;
+                    };
+                    worker.submit(std::move(job));
+                    if (step > 0) {
+                        const int prev_s = (step - 1) & 1;
+                        worker.wait_slot(prev_s);
+                        if (!prev_canceled &&
+                            slot_val[static_cast<std::size_t>(prev_s)] != t * 1000 + step) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    prev_canceled = false;
+                    if ((step & 15) == 15) {
+                        worker.cancel_pending();
+                        prev_canceled = true;
+                    }
+                }
+                worker.drain();
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(threads);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1025,5 +1077,6 @@ int main() {
         test_log_and_telemetry_stress();
         test_resolve_seed_stress();
         test_disk_tier_concurrent_stress();
+        test_ple_prefetch_worker_concurrent_stress();
     });
 }

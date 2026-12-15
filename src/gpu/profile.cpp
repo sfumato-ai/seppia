@@ -67,6 +67,7 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     paths.gates_router = GatesRouterPath::non_coop;
     paths.l2_hints = facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
     paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
+    paths.fp8_fast_accum = false;
     return paths;
 }
 
@@ -123,7 +124,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             break;
 
         case Preset::rtx_5090:
-            p.precision.dense = weights::DenseFormat::fp8;
+            p.precision.dense = weights::DenseFormat::int8;
             p.precision.kv = kv::Format::fp8;
             p.precision.paths.moe_down_nvfp4 = MoeDownPath::fused_persistent;
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
@@ -133,7 +134,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::fixed, 262144};
-            p.prefill_chunk_tokens = 3072;
+            p.prefill_chunk_tokens = 4096;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
             p.has_vision = true;
@@ -145,7 +146,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit{CtxMode::fixed, 65536};
-                p.prefill_chunk_tokens = (facts.vram_bytes >= 48 * k_gib) ? 4096 : 2048;
+                p.prefill_chunk_tokens = (facts.vram_bytes >= 48 * k_gib)
+                                             ? (facts.cc() >= 120 ? 8192 : 4096)
+                                             : 2048;
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;
                 p.has_vision = true;
@@ -184,6 +187,9 @@ const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noex
     }
     if (paths.pdl == PdlMode::on && !facts.has_pdl) {
         return "gpu::pick: pdl=on requires sm_90+";
+    }
+    if (paths.fp8_fast_accum && !facts.has_fp8) {
+        return "gpu::pick: fp8_fast_accum requires hardware FP8";
     }
     return nullptr;
 }
@@ -282,6 +288,7 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     if (po.gates_router) p.precision.paths.gates_router = *po.gates_router;
     if (po.l2_hints) p.precision.paths.l2_hints = *po.l2_hints;
     if (po.pdl) p.precision.paths.pdl = *po.pdl;
+    if (po.fp8_fast_accum) p.precision.paths.fp8_fast_accum = *po.fp8_fast_accum;
 
     if (p.precision.paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
         throw std::invalid_argument("gpu::pick: l2_hints=evict_first is unsupported (" +

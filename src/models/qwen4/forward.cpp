@@ -91,7 +91,7 @@ bool can_prefill_native_int8(const weights::Dense& w, int m) noexcept {
     return w.format == weights::DenseFormat::int8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
            w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 128 &&
-           w.rows >= 512 && w.cols >= 1024 && (w.cols % 32) == 0 &&
+           w.rows >= 512 && w.cols >= 512 && (w.cols % 32) == 0 &&
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 }
 
@@ -101,10 +101,11 @@ bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
 }
 
 bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
-    if (facts.cc_major < 8 || m < 128 || w.rows < 512 || w.cols < 1024 || (w.cols % 32) != 0) {
+    if (facts.cc_major < 8 || m < 128 || w.rows < 512 || (w.cols % 32) != 0) {
         return false;
     }
-    return can_prefill_native_int8(w, m) || (!facts.has_fp8 && can_prefill_quant_dense(w, m));
+    if (can_prefill_native_int8(w, m)) return true;
+    return !facts.has_fp8 && w.cols >= 1024 && can_prefill_quant_dense(w, m);
 }
 
 kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
@@ -176,60 +177,57 @@ Qwen4Runtime::QuantAct Qwen4Runtime::prepare_prefill_act(
     std::initializer_list<const weights::Dense*> ws) const {
     QuantAct act{};
     if (x.rows <= kernels::dense::k_max_decode_m || x.cols < 256 || (x.cols % 16) != 0) return act;
-    if (cfg_.facts.has_fp8 && x.rows >= 64) {
-        int fp8_eligible = 0;
-        for (const weights::Dense* w : ws) {
-            if (w == nullptr || w->data == nullptr) continue;
-            if (can_prefill_quant_dense(*w, x.rows) || can_prefill_native_fp8(*w, x.rows)) {
-                ++fp8_eligible;
-            }
-        }
-        if (fp8_eligible >= 2) {
-            const int m_pad = math::align_up(x.rows, 16);
-            act.rows = x.rows;
-            act.m_pad = m_pad;
-            act.cols = x.cols;
-            act.is_fp8 = true;
-            act.active = true;
-            auto x_fp8 = c.alloc<uint8_t>(m_pad, x.cols);
-            auto x_scales = c.alloc<float>(m_pad, 1);
-            act.data = x_fp8.data;
-            act.scales = x_scales.data;
-            if (!c.is_measuring()) {
-                kernels::dense::quantize_act_fp8(x.data, x.rows, x.cols, x_fp8.data,
-                                                 x_scales.data, c.stream);
-                if (m_pad != x.rows) {
-                    CUDA_CHECK(cudaMemsetAsync(
-                        x_fp8.data + static_cast<std::size_t>(x.rows) * x.cols, 0,
-                        static_cast<std::size_t>(m_pad - x.rows) * x.cols, c.stream));
-                }
-            }
-            return act;
+    int fp8_eligible = 0;
+    int i8_eligible = 0;
+    for (const weights::Dense* w : ws) {
+        if (w == nullptr || w->data == nullptr) continue;
+        if (cfg_.facts.has_fp8 && x.rows >= 64 &&
+            (can_prefill_quant_dense(*w, x.rows) || can_prefill_native_fp8(*w, x.rows))) {
+            ++fp8_eligible;
+        } else if (cfg_.facts.cc_major >= 8 && x.rows >= 128 && (x.cols % 32) == 0 &&
+                   use_prefill_w8a8(*w, x.rows, cfg_.facts)) {
+            ++i8_eligible;
         }
     }
-
-    if (cfg_.facts.cc_major >= 8 && x.rows >= 128 && (x.cols % 32) == 0) {
-        int i8_eligible = 0;
-        for (const weights::Dense* w : ws) {
-            if (w == nullptr || w->data == nullptr) continue;
-            if (use_prefill_w8a8(*w, x.rows, cfg_.facts)) ++i8_eligible;
-        }
-        if (i8_eligible >= 2) {
-            act.rows = x.rows;
-            act.m_pad = x.rows;
-            act.cols = x.cols;
-            act.is_fp8 = false;
-            act.active = true;
-            auto x_i8 = c.alloc<int8_t>(x.rows, x.cols);
-            auto x_scales = c.alloc<float>(x.rows, 1);
-            act.data = x_i8.data;
-            act.scales = x_scales.data;
-            if (!c.is_measuring()) {
-                kernels::dense::quantize_act_int8(x.data, 1, x.rows, x.rows, x.cols, x_i8.data,
-                                                  x_scales.data, c.stream);
+    const bool do_i8 = i8_eligible >= 2 && i8_eligible >= fp8_eligible;
+    const bool do_fp8 = !do_i8 && fp8_eligible >= 2;
+    if (do_fp8) {
+        const int m_pad = math::align_up(x.rows, 16);
+        act.rows = x.rows;
+        act.m_pad = m_pad;
+        act.cols = x.cols;
+        act.is_fp8 = true;
+        act.active = true;
+        auto x_fp8 = c.alloc<uint8_t>(m_pad, x.cols);
+        auto x_scales = c.alloc<float>(m_pad, 1);
+        act.data = x_fp8.data;
+        act.scales = x_scales.data;
+        if (!c.is_measuring()) {
+            kernels::dense::quantize_act_fp8(x.data, x.rows, x.cols, x_fp8.data, x_scales.data,
+                                             c.stream);
+            if (m_pad != x.rows) {
+                CUDA_CHECK(cudaMemsetAsync(
+                    x_fp8.data + static_cast<std::size_t>(x.rows) * x.cols, 0,
+                    static_cast<std::size_t>(m_pad - x.rows) * x.cols, c.stream));
             }
-            return act;
         }
+        return act;
+    }
+    if (do_i8) {
+        act.rows = x.rows;
+        act.m_pad = x.rows;
+        act.cols = x.cols;
+        act.is_fp8 = false;
+        act.active = true;
+        auto x_i8 = c.alloc<int8_t>(x.rows, x.cols);
+        auto x_scales = c.alloc<float>(x.rows, 1);
+        act.data = x_i8.data;
+        act.scales = x_scales.data;
+        if (!c.is_measuring()) {
+            kernels::dense::quantize_act_int8(x.data, 1, x.rows, x.rows, x.cols, x_i8.data,
+                                              x_scales.data, c.stream);
+        }
+        return act;
     }
 
     if (cfg_.facts.cc_major >= 8 && x.rows <= kernels::dense::k_small_gemm_max_m &&
@@ -358,8 +356,8 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         }
         const bool ok = kernels::blas::fp8_gemm(
             x_q_ptr, w.cols, w_q_ptr, w.cols, y_pad.data, n_pad, false, m_pad, n_pad, w.cols,
-            false, blas_ws.data, blas_ws.bytes, c.stream, cfg_.profile.precision.paths.prefill_gemm,
-            cfg_.facts.sms);
+            cfg_.profile.precision.paths.fp8_fast_accum, blas_ws.data, blas_ws.bytes, c.stream,
+            cfg_.profile.precision.paths.prefill_gemm, cfg_.facts.sms);
         if (ok) {
             if (!need_y_pad && (w.rows % 8) == 0) {
                 kernels::dense::scale_bf16_rows_cols(out.data, w.rows, x_s_ptr, w_s_ptr, x.rows,
@@ -373,21 +371,23 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         perf::state().note("fp8_gemm_fallback", "fp8_gemm unsupported; using bf16 linear");
     } else if (use_prefill_w8a8(w, x.rows, cfg_.facts)) {
         auto sc = c.scope();
-        const bool zero_copy_w = can_prefill_native_int8(w, x.rows);
+        const bool is_native_i8 = can_prefill_native_int8(w, x.rows);
+        const bool unpack_native_i8 = is_native_i8 && x.rows >= 1024;
+        const bool zero_copy_w = is_native_i8 && !unpack_native_i8;
         const bool reuse_x = prefill_act != nullptr && prefill_act->valid() &&
                              !prefill_act->is_fp8 && !prefill_act->is_q8_small &&
                              prefill_act->rows == x.rows && prefill_act->cols == w.cols;
         nn::Tensor<int8_t> w_i8 =
             zero_copy_w ? nn::Tensor<int8_t>{} : c.alloc<int8_t>(w.rows, w.cols);
         nn::Tensor<float> w_scales =
-            zero_copy_w ? nn::Tensor<float>{} : c.alloc<float>(w.rows, 1);
+            is_native_i8 ? nn::Tensor<float>{} : c.alloc<float>(w.rows, 1);
         nn::Tensor<int8_t> x_i8_local{};
         nn::Tensor<float> x_scales_local{};
         if (!reuse_x) {
             x_i8_local = c.alloc<int8_t>(x.rows, w.cols);
             x_scales_local = c.alloc<float>(x.rows, 1);
         }
-        if (!zero_copy_w) {
+        if (!is_native_i8) {
             if (w.format == weights::DenseFormat::exl3) {
                 auto dq_sc = c.scope();
                 auto stage = c.alloc_ws(kernels::dense::exl3_dequant_fp8_stage_bytes(w));
@@ -398,6 +398,8 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             } else if (!c.is_measuring()) {
                 kernels::dense::dequant_int8_rows(w, w_i8.data, w_scales.data, c.stream);
             }
+        } else if (unpack_native_i8 && !c.is_measuring()) {
+            kernels::dense::unpack_int8_rows(w, w_i8.data, w.rows, c.stream);
         }
         if (c.is_measuring()) return;
         const auto* x_q_ptr =
@@ -409,7 +411,7 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
         }
         const void* w_q_ptr = zero_copy_w ? w.data : w_i8.data;
         const float* w_s_ptr =
-            zero_copy_w ? static_cast<const float*>(w.scales) : w_scales.data;
+            is_native_i8 ? static_cast<const float*>(w.scales) : w_scales.data;
         kernels::dense::w8a8_gemm(
             kernels::dense::W8A8Gemm{
                 .x_i8 = x_q_ptr,
@@ -507,106 +509,91 @@ bool Qwen4Runtime::next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fus
     return false;
 }
 
-void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const int32_t> ids) {
-    if (tbl == nullptr || ids.empty()) return;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        if (err) std::rethrow_exception(std::exchange(err, nullptr));
-        if (stop) return;
-        if (!thread.joinable()) {
-            thread = std::thread([this] {
-                std::vector<int32_t> local_rows;
-                for (;;) {
-                    const PleHostTable* cur_tbl = nullptr;
-                    uint64_t seq = 0;
-                    {
-                        std::unique_lock<std::mutex> lk(mu);
-                        cv.wait(lk, [&] { return stop || pending_seq != done_seq; });
-                        if (stop) return;
-                        seq = pending_seq;
-                        cur_tbl = table;
-                        local_rows.swap(rows);
-                    }
-                    std::exception_ptr step_err;
-                    try {
-                        if (cur_tbl != nullptr && !local_rows.empty()) {
-                            cur_tbl->gather_rows_raw(local_rows, nullptr);
-                        }
-                    } catch (...) {
-                        step_err = std::current_exception();
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        if (step_err && !err) err = step_err;
-                        done_seq = seq;
-                    }
-                }
-            });
-        }
-        table = tbl;
-        rows.assign(ids.begin(), ids.end());
-        ++pending_seq;
-    }
-    cv.notify_one();
-}
-
-void State::PlePretouchWorker::shutdown() noexcept {
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        stop = true;
-    }
-    cv.notify_one();
-    if (thread.joinable()) thread.join();
-}
-
-void Qwen4Runtime::stage_ple_async(std::span<const int32_t> tokens,
-                                   std::span<const int32_t> prev_tokens) {
+void Qwen4Runtime::stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
+                                       std::span<const int32_t> prev_tokens) {
     if (!state_->has_ple || tokens.empty()) return;
+    SEPPIA_CHECK(slot == 0 || slot == 1, "qwen4: invalid PLE staging slot");
+    state_->ple_prefetch.wait_slot(slot);
     const PleParams& pp = weights_->ple_table.params();
     const int n_tokens = static_cast<int>(tokens.size());
     SEPPIA_CHECK(n_tokens <= state_->ple_max_stage_tokens,
                  "qwen4: PLE token chunk exceeds staging capacity");
     const std::size_t n_rows = static_cast<std::size_t>(n_tokens) * pp.n_heads;
-    state_->ple_row_ids.resize(n_rows);
-    hash_tokens(pp, tokens, prev_tokens, state_->ple_row_ids);
-
-    const std::size_t slot = static_cast<std::size_t>(state_->ple_ring_slot);
-    state_->ple_ring_slot ^= 1;
-    if (state_->ple_host_in_flight[slot]) {
-        cuda::sync_stage(state_->ple_host_done[slot]);
-        state_->ple_host_in_flight[slot] = false;
+    const auto idx = static_cast<std::size_t>(slot);
+    if (state_->ple_host_in_flight[idx]) {
+        cuda::sync_stage(state_->ple_host_done[idx]);
+        state_->ple_host_in_flight[idx] = false;
     }
-    std::byte* host_dst = state_->ple_host_ring[slot].data();
-    weights_->ple_table.gather_rows_raw(state_->ple_row_ids, host_dst);
-
-    if (state_->ple_dev_in_use) {
-        state_->ple_consumed_event.wait(state_->ple_copy_stream.get());
-        state_->ple_dev_in_use = false;
+    std::byte* host_dst = state_->ple_host_ring[idx].data();
+    constexpr std::size_t k_stack_rows =
+        static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(k_max_ple_heads);
+    if (n_rows <= k_stack_rows) {
+        std::array<int32_t, k_stack_rows> stack_ids{};
+        const std::span<int32_t> id_span(stack_ids.data(), n_rows);
+        hash_tokens(pp, tokens, prev_tokens, id_span);
+        weights_->ple_table.gather_rows_raw(id_span, host_dst);
+    } else {
+        std::vector<int32_t> row_ids(n_rows);
+        hash_tokens(pp, tokens, prev_tokens, row_ids);
+        weights_->ple_table.gather_rows_raw(row_ids, host_dst);
+    }
+    if (state_->ple_dev_in_use[idx]) {
+        state_->ple_consumed_event[idx].wait(state_->ple_copy_stream.get());
+        state_->ple_dev_in_use[idx] = false;
     }
     const std::size_t copy_bytes = n_rows * state_->ple_row_bytes;
-    state_->ple_dev_raw.copy_from_host_async(host_dst, copy_bytes, state_->ple_copy_stream.get());
-    state_->ple_ready_event.record(state_->ple_copy_stream.get());
-    state_->ple_host_done[slot].record(state_->ple_copy_stream.get());
-    state_->ple_host_in_flight[slot] = true;
+    state_->ple_dev_raw[idx].copy_from_host_async(host_dst, copy_bytes,
+                                                  state_->ple_copy_stream.get());
+    state_->ple_ready_event[idx].record(state_->ple_copy_stream.get());
+    state_->ple_host_done[idx].record(state_->ple_copy_stream.get());
+    state_->ple_host_in_flight[idx] = true;
+    state_->ple_active_slot = slot;
 }
 
-void Qwen4Runtime::pretouch_ple_async(std::span<const int32_t> tokens,
-                                      std::span<const int32_t> prev_tokens) {
-    if (!state_->has_ple || tokens.empty() ||
-        (weights_->ple_table.io_mode() == PleIoMode::direct &&
-         !weights_->ple_table.has_ram_cache())) {
-        return;
-    }
-    if (!state_->ple_pretouch_checked) {
-        state_->ple_pretouch_enabled = env::flag("SEPPIA_PLE_PRETOUCH").value_or(true);
-        state_->ple_pretouch_checked = true;
-    }
-    if (!state_->ple_pretouch_enabled) return;
+void Qwen4Runtime::submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
+                                       std::span<const int32_t> prev_tokens) {
+    if (!state_->has_ple || tokens.empty()) return;
+    SEPPIA_CHECK(slot == 0 || slot == 1, "qwen4: invalid PLE prefetch slot");
     const PleParams& pp = weights_->ple_table.params();
-    const std::size_t n_rows = tokens.size() * static_cast<std::size_t>(pp.n_heads);
-    state_->ple_pretouch_ids.resize(n_rows);
-    hash_tokens(pp, tokens, prev_tokens, state_->ple_pretouch_ids);
-    state_->ple_pretouch.submit(&weights_->ple_table, state_->ple_pretouch_ids);
+    const int n_tokens = static_cast<int>(tokens.size());
+    SEPPIA_CHECK(n_tokens <= state_->ple_max_stage_tokens,
+                 "qwen4: PLE token chunk exceeds staging capacity");
+    const std::size_t n_rows = static_cast<std::size_t>(n_tokens) * pp.n_heads;
+    const auto idx = static_cast<std::size_t>(slot);
+
+    std::vector<int32_t> row_ids(n_rows);
+    hash_tokens(pp, tokens, prev_tokens, row_ids);
+
+    const int dev_id = state_->ple_device_id;
+    const bool wait_host = state_->ple_host_in_flight[idx];
+    const bool wait_dev = state_->ple_dev_in_use[idx];
+    const std::size_t copy_bytes = n_rows * state_->ple_row_bytes;
+    std::byte* const host_dst = state_->ple_host_ring[idx].data();
+    cuda::DeviceBuffer* const dev_dst = &state_->ple_dev_raw[idx];
+    const Stream copy_stream = state_->ple_copy_stream.get();
+    cuda::Event* const host_done = &state_->ple_host_done[idx];
+    cuda::Event* const consumed_ev = &state_->ple_consumed_event[idx];
+    cuda::Event* const ready_ev = &state_->ple_ready_event[idx];
+
+    state_->ple_host_in_flight[idx] = true;
+
+    PlePrefetchJob job{};
+    job.slot = slot;
+    job.table = &weights_->ple_table;
+    job.row_ids = std::move(row_ids);
+    job.host_dst = host_dst;
+    job.before_gather = [dev_id, wait_host, host_done] {
+        CUDA_CHECK(cudaSetDevice(dev_id));
+        if (wait_host) cuda::sync_stage(*host_done);
+    };
+    job.after_gather = [wait_dev, consumed_ev, dev_dst, host_dst, copy_bytes, copy_stream, ready_ev,
+                        host_done] {
+        if (wait_dev) consumed_ev->wait(copy_stream);
+        dev_dst->copy_from_host_async(host_dst, copy_bytes, copy_stream);
+        ready_ev->record(copy_stream);
+        host_done->record(copy_stream);
+    };
+    state_->ple_prefetch.submit(std::move(job));
 }
 
 void Qwen4Runtime::stage_embed_if_host(std::span<const int32_t> tokens) {
@@ -793,13 +780,14 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
                 tokens, ple_emb.data, c.stream);
         } else {
             const weights::Storage st = weights_->ple_table.storage();
+            void* const raw_dev =
+                state_->ple_dev_raw[static_cast<std::size_t>(state_->ple_active_slot)].data();
             if (const auto dfmt = model::storage_to_dense(st); dfmt.has_value()) {
-                weights::Dense raw_d{state_->ple_dev_raw.data(), nullptr, nullptr, nullptr,
-                                     tokens * pp.n_heads,        pp.head_dim, 0,   *dfmt};
+                weights::Dense raw_d{raw_dev, nullptr, nullptr, nullptr,
+                                     tokens * pp.n_heads, pp.head_dim, 0, *dfmt};
                 kernels::dense::dequant_rows(raw_d, ple_emb.data, c.stream);
             } else {
-                kernels_q4::dequant_ple_scalar(state_->ple_dev_raw.data(), st,
-                                               weights_->ple_table.fp8_scale(),
+                kernels_q4::dequant_ple_scalar(raw_dev, st, weights_->ple_table.fp8_scale(),
                                                tokens * pp.embed_dim, ple_emb.data, c.stream);
             }
         }
@@ -1940,8 +1928,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
         if (ple_uva) {
             upload_ple_prev_from_history();
         } else if (state_->has_ple) {
-            stage_ple_from_history(tok_span);
-            state_->ple_ready_event.wait(stream_.get());
+            stage_ple_from_history(0, tok_span);
+            state_->ple_ready_event[0].wait(stream_.get());
         }
     } else if (ple_uva) {
         upload_ple_prev_from_history();
@@ -1986,8 +1974,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     }
 
     if (state_->has_ple && !ple_uva && !is_tree) {
-        state_->ple_consumed_event.record(stream_.get());
-        state_->ple_dev_in_use = true;
+        state_->ple_consumed_event[0].record(stream_.get());
+        state_->ple_dev_in_use[0] = true;
     }
 
     return state_->dev_logits;
@@ -2011,14 +1999,14 @@ void Qwen4Runtime::upload_ple_prev_from_history() {
                                cudaMemcpyHostToDevice, stream_.get()));
 }
 
-void Qwen4Runtime::stage_ple_from_history(std::span<const int32_t> tokens) {
+void Qwen4Runtime::stage_ple_from_history(int slot, std::span<const int32_t> tokens) {
     const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
     const int hist_len = static_cast<int>(state_->token_history.size());
     const int take = std::min(n_prev, hist_len);
     const std::span<const int32_t> prev_span(
         take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
         static_cast<std::size_t>(take));
-    stage_ple_async(tokens, prev_span);
+    stage_ple_sync_slot(slot, tokens, prev_span);
 }
 
 void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree,
@@ -2313,7 +2301,7 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
     if (ple_uva) {
         upload_ple_prev_from_history();
     } else if (state_->has_ple && ple_layer == 0) {
-        stage_ple_from_history(tokens);
+        stage_ple_from_history(0, tokens);
     }
 
     nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
@@ -2398,16 +2386,17 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
         bool hc_q8_valid = false;
         for (int il = 0; il < model_.num_layers; ++il) {
             if (il == ple_layer && !ple_uva) {
-                if (ple_layer > 0) stage_ple_from_history(tokens);
-                state_->ple_ready_event.wait(stream_.get());
+                if (ple_layer > 0) stage_ple_from_history(0, tokens);
+                state_->ple_ready_event[0].wait(stream_.get());
+                state_->ple_active_slot = 0;
             }
             run_layer(body_c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                       next_layer_norm_w(il, model_.num_layers, false), false,
                       pos_dev_arg ? 0 : pos0, pos_dev_arg, nullptr, true, sparse_wide, &def,
                       record_taps ? taps.data : nullptr, ple_uva ? ple_tok_dev.data : nullptr);
             if (state_->has_ple && !ple_uva && il == ple_layer) {
-                state_->ple_consumed_event.record(stream_.get());
-                state_->ple_dev_in_use = true;
+                state_->ple_consumed_event[0].record(stream_.get());
+                state_->ple_dev_in_use[0] = true;
             }
         }
 
@@ -2537,10 +2526,29 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         draft::sanitize_tokens(req.tokens, all_sanitized, img_pad_id);
     }
 
+    struct PlePrefetchGuard {
+        State* st = nullptr;
+        ~PlePrefetchGuard() noexcept {
+            if (st != nullptr && st->has_ple) st->ple_prefetch.drain_noexcept();
+        }
+    } ple_guard{state_.get()};
+
+    constexpr int k_ple_async_min_tokens = 256;
+    const bool has_ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    auto wants_ple_async = [&](int chunk_n) noexcept {
+        return state_->has_ple && (!has_ple_uva || chunk_n >= k_ple_async_min_tokens);
+    };
+    int prefetched_slot = -1;
+    int prefetched_done = -1;
+
     int done = 0;
     log::progress("prefill", "done=0 total=" + std::to_string(total));
     while (done < total) {
         if (req.cancel.is_requested()) {
+            if (prefetched_slot >= 0) {
+                state_->ple_prefetch.cancel_pending();
+                prefetched_slot = -1;
+            }
             return PrefillResult{nullptr, done, true};
         }
         const int n = std::min(chunk_cap, total - done);
@@ -2553,25 +2561,27 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 ? chunk_toks
                 : std::span<const int32_t>(all_sanitized.data() + done, static_cast<std::size_t>(n));
 
-        const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
-        auto stage_chunk_ple = [&] {
-            stage_ple_from_history(chunk_toks);
-            if (done + n < total) {
+        const bool use_ple_async = wants_ple_async(n);
+        const bool ple_uva = state_->has_ple && has_ple_uva && !use_ple_async;
+        int chunk_ple_slot = 0;
+        if (use_ple_async) {
+            if (prefetched_slot >= 0 && prefetched_done == done) {
+                chunk_ple_slot = prefetched_slot;
+                prefetched_slot = -1;
+                prefetched_done = -1;
+            } else {
+                chunk_ple_slot = state_->ple_ring_slot;
+                state_->ple_ring_slot ^= 1;
                 const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-                const int next_n = std::min(chunk_cap, total - (done + n));
-                const std::span<const int32_t> next_toks = req.tokens.subspan(
-                    static_cast<std::size_t>(done + n), static_cast<std::size_t>(next_n));
-                const int next_prev = std::min(n_prev, n);
-                const std::span<const int32_t> next_prev_span(
-                    next_prev > 0 ? (chunk_toks.data() + (n - next_prev)) : nullptr,
-                    static_cast<std::size_t>(next_prev));
-                pretouch_ple_async(next_toks, next_prev_span);
+                const int hist_len = static_cast<int>(state_->token_history.size());
+                const int take = std::min(n_prev, hist_len);
+                const std::span<const int32_t> prev_span(
+                    take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
+                    static_cast<std::size_t>(take));
+                submit_ple_prefetch(chunk_ple_slot, chunk_toks, prev_span);
             }
-        };
-        if (ple_uva) {
+        } else if (ple_uva) {
             upload_ple_prev_from_history();
-        } else if (state_->has_ple && ple_layer == 0) {
-            stage_chunk_ple();
         }
 
         nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
@@ -2650,18 +2660,51 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         bool hc_norm_valid = false;
         bool hc_q8_valid = false;
         for (int il = 0; il < model_.num_layers; ++il) {
-            if (il == ple_layer && !ple_uva) {
-                if (ple_layer > 0) stage_chunk_ple();
-                state_->ple_ready_event.wait(stream_.get());
+            if (il == ple_layer && use_ple_async) {
+                const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
+                state_->ple_prefetch.wait_slot(chunk_ple_slot);
+                state_->ple_ready_event[slot_idx].wait(stream_.get());
+                state_->ple_active_slot = chunk_ple_slot;
             }
             run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                       next_layer_norm_w(il, model_.num_layers, false), false, pos0, nullptr,
                       has_images ? mrope_dev.data : nullptr, true, false, nullptr,
                       record_taps ? taps.data : nullptr,
                       ple_uva ? ple_tok_dev.data : nullptr);
-            if (state_->has_ple && !ple_uva && il == ple_layer) {
-                state_->ple_consumed_event.record(stream_.get());
-                state_->ple_dev_in_use = true;
+            if (il == ple_layer && use_ple_async) {
+                const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
+                state_->ple_consumed_event[slot_idx].record(stream_.get());
+                state_->ple_dev_in_use[slot_idx] = true;
+                if (done + n < total) {
+                    const int next_done = done + n;
+                    const int next_n = std::min(chunk_cap, total - next_done);
+                    if (wants_ple_async(next_n)) {
+                        const int next_slot = state_->ple_ring_slot;
+                        state_->ple_ring_slot ^= 1;
+                        const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
+                        std::array<int32_t, k_max_ple_ngram> next_prev_buf{};
+                        const int from_chunk = std::min(n_prev, n);
+                        const int hist_len = static_cast<int>(state_->token_history.size());
+                        const int from_hist = std::min(n_prev - from_chunk, hist_len);
+                        int prev_count = 0;
+                        for (int i = 0; i < from_hist; ++i) {
+                            next_prev_buf[static_cast<std::size_t>(prev_count++)] =
+                                state_->token_history[static_cast<std::size_t>(
+                                    hist_len - from_hist + i)];
+                        }
+                        for (int i = 0; i < from_chunk; ++i) {
+                            next_prev_buf[static_cast<std::size_t>(prev_count++)] =
+                                chunk_toks[static_cast<std::size_t>(n - from_chunk + i)];
+                        }
+                        const std::span<const int32_t> next_toks = req.tokens.subspan(
+                            static_cast<std::size_t>(next_done), static_cast<std::size_t>(next_n));
+                        submit_ple_prefetch(next_slot, next_toks,
+                                            std::span<const int32_t>(next_prev_buf.data(),
+                                                                     static_cast<std::size_t>(prev_count)));
+                        prefetched_slot = next_slot;
+                        prefetched_done = next_done;
+                    }
+                }
             }
         }
 

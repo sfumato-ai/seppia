@@ -815,6 +815,103 @@ void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
     }
 }
 
+void test_fp8_fast_accum_and_large_int8_linear(Rng& rng, const GpuContext& gpu) {
+    if (gpu.facts.has_fp8) {
+        cuda::DeviceBuffer workspace(kernels::blas::k_default_workspace_bytes);
+        struct Shape {
+            int m;
+            int n;
+            int k;
+        };
+        for (const Shape s : {Shape{256, 512, 2048}, Shape{256, 2048, 512},
+                              Shape{256, 2048, 2048}}) {
+            const auto x = rand_bf16(rng, std::size_t(s.m) * s.k, 0.2);
+            const auto w = rand_bf16(rng, std::size_t(s.n) * s.k, 0.2);
+            DeviceArray<__nv_bfloat16> d_x(x), d_w(w);
+            DeviceArray<uint8_t> d_x_fp8(std::size_t(s.m) * s.k), d_w_fp8(std::size_t(s.n) * s.k);
+            DeviceArray<float> d_xs(s.m), d_ws(s.n);
+            kernels::dense::quantize_act_fp8(d_x.get(), s.m, s.k, d_x_fp8.get(), d_xs.get(),
+                                             gpu.stream.get());
+            kernels::dense::quantize_fp8_rows(d_w.get(), s.n, s.k, d_w_fp8.get(), d_ws.get(),
+                                              gpu.stream.get());
+
+            DeviceArray<__nv_bfloat16> d_y0(std::size_t(s.m) * s.n);
+            DeviceArray<__nv_bfloat16> d_y1(std::size_t(s.m) * s.n);
+            SEPPIA_TEST_CHECK(kernels::blas::fp8_gemm(
+                d_x_fp8.get(), s.k, d_w_fp8.get(), s.k, d_y0.get(), s.n, false, s.m, s.n, s.k,
+                false, workspace.data(), workspace.bytes(), gpu.stream.get(),
+                gpu.paths.prefill_gemm, gpu.facts.sms));
+            kernels::dense::scale_bf16_rows_cols(d_y0.get(), s.n, d_xs.get(), d_ws.get(), s.m, s.n,
+                                                 gpu.stream.get());
+            SEPPIA_TEST_CHECK(kernels::blas::fp8_gemm(
+                d_x_fp8.get(), s.k, d_w_fp8.get(), s.k, d_y1.get(), s.n, false, s.m, s.n, s.k,
+                true, workspace.data(), workspace.bytes(), gpu.stream.get(),
+                gpu.paths.prefill_gemm, gpu.facts.sms));
+            kernels::dense::scale_bf16_rows_cols(d_y1.get(), s.n, d_xs.get(), d_ws.get(), s.m, s.n,
+                                                 gpu.stream.get());
+            gpu.sync();
+
+            const auto ref = cpu_gemm_ref(x, w, s.m, s.n, s.k);
+            SEPPIA_TEST_CHECK(rel_l2(d_y0.download(), ref) < 6e-2);
+            SEPPIA_TEST_CHECK(rel_l2(d_y1.download(), ref) < 6e-2);
+
+            gpu::Paths paths_fa = gpu.paths;
+            paths_fa.fp8_fast_accum = true;
+            nn::Linear lin_fa{};
+            lin_fa.w = {.data = d_w_fp8.get(),
+                        .scales = d_ws.get(),
+                        .rows = s.n,
+                        .cols = s.k,
+                        .format = weights::DenseFormat::fp8};
+            lin_fa.facts = &gpu.facts;
+            lin_fa.paths = &paths_fa;
+            lin_fa.blas_workspace_bytes = std::size_t{4} << 20;
+
+            nn::Ctx mc = nn::Ctx::measure();
+            lin_fa.forward(mc, {nullptr, s.m, s.k}, {nullptr, s.m, s.n});
+            cuda::Arena scratch(mc.total_bytes());
+            DeviceArray<__nv_bfloat16> d_ylin(std::size_t(s.m) * s.n);
+            nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+            lin_fa.forward(c, {d_x.get(), s.m, s.k}, {d_ylin.get(), s.m, s.n});
+            gpu.sync();
+            SEPPIA_TEST_CHECK(rel_l2(d_ylin.download(), ref) < 6e-2);
+        }
+    }
+
+    if (gpu.facts.cc_major >= 8) {
+        constexpr int k_m = 1024;
+        constexpr int k_n = 512;
+        constexpr int k_k = 512;
+        const auto x = rand_bf16(rng, std::size_t(k_m) * k_k, 0.25);
+        const auto w = rand_bf16(rng, std::size_t(k_n) * k_k, 0.2);
+        DeviceArray<__nv_bfloat16> d_x(x), d_w_bf16(w), d_y(std::size_t(k_m) * k_n);
+        DeviceArray<uint8_t> d_w_i8(std::size_t(k_n) * k_k);
+        DeviceArray<float> d_w_scales(k_n);
+        kernels::dense::quantize_int8_rows(d_w_bf16.get(), k_n, k_k, d_w_i8.get(),
+                                           d_w_scales.get(), gpu.stream.get());
+        gpu.sync();
+
+        nn::Linear lin_i8{};
+        lin_i8.w = {.data = d_w_i8.get(),
+                    .scales = d_w_scales.get(),
+                    .rows = k_n,
+                    .cols = k_k,
+                    .format = weights::DenseFormat::int8};
+        lin_i8.facts = &gpu.facts;
+        lin_i8.paths = &gpu.paths;
+
+        nn::Ctx mc = nn::Ctx::measure();
+        lin_i8.forward(mc, {nullptr, k_m, k_k}, {nullptr, k_m, k_n});
+        cuda::Arena scratch(mc.total_bytes());
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+        lin_i8.forward(c, {d_x.get(), k_m, k_k}, {d_y.get(), k_m, k_n});
+        gpu.sync();
+
+        const auto ref = cpu_gemm_ref(x, w, k_m, k_n, k_k);
+        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < 2e-2);
+    }
+}
+
 }
 
 int main() {
@@ -827,6 +924,7 @@ int main() {
         test_linear(rng, gpu);
         test_dense_quant_and_scale_prefill_shapes(rng, gpu);
         test_bf16_gemm_odd_m_shapes(rng, gpu);
+        test_fp8_fast_accum_and_large_int8_linear(rng, gpu);
         test_mlp(rng, gpu);
         test_embedding(rng, gpu);
         test_ctx_and_graph_cache(rng, gpu);

@@ -26,7 +26,7 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
-constexpr std::size_t k_max_ple_ring_bytes = std::size_t{24} << 20;
+constexpr std::size_t k_max_ple_ring_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
 constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
 constexpr int k_min_vram_clamped_chunk = 2048;
@@ -283,6 +283,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 }
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
+    if (state_) state_->ple_prefetch.shutdown();
     clear_all_graphs();
     vision_.reset();
     if (state_ && state_->ple_copy_stream) {
@@ -812,33 +813,47 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         bind_penalty_host(p + pen_host_off, state_->penalty_buf);
     }
 
-    if (state_->has_ple && weights_->ple_uva_dev_ptr == nullptr) {
+    if (state_->has_ple) {
+        state_->ple_prefetch.drain();
+        if (state_->ple_copy_stream) {
+            cuda::sync_setup(state_->ple_copy_stream.get());
+        }
+        CUDA_CHECK(cudaGetDevice(&state_->ple_device_id));
         state_->ple_copy_stream = cuda::OwnedStream::create(false);
-        state_->ple_ready_event = cuda::Event::create();
-        state_->ple_consumed_event = cuda::Event::create();
-        state_->ple_host_done[0] = cuda::Event::create();
-        state_->ple_host_done[1] = cuda::Event::create();
+        for (int s = 0; s < 2; ++s) {
+            const auto idx = static_cast<std::size_t>(s);
+            state_->ple_ready_event[idx] = cuda::Event::create();
+            state_->ple_consumed_event[idx] = cuda::Event::create();
+            state_->ple_host_done[idx] = cuda::Event::create();
+        }
         state_->ple_host_in_flight = {false, false};
-        state_->ple_dev_in_use = false;
+        state_->ple_dev_in_use = {false, false};
+        state_->ple_ring_slot = 0;
+        state_->ple_active_slot = 0;
         state_->ple_row_bytes = weights_->ple_table.row_bytes();
         const int n_heads = weights_->ple_table.params().n_heads;
         const int chunk_cap = std::max(k_max_decode_m, cfg_.profile.prefill_chunk_tokens);
         const std::size_t per_tok_bytes = static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
+        std::size_t max_ring_bytes = k_max_ple_ring_bytes;
+        if (!os::has_ram_headroom(max_ring_bytes * 2u, os::host_pin_headroom_bytes())) {
+            max_ring_bytes = std::min(max_ring_bytes, std::size_t{8} << 20);
+        }
         const std::size_t want_bytes =
-            std::min(k_max_ple_ring_bytes, static_cast<std::size_t>(chunk_cap) * per_tok_bytes);
+            std::min(max_ring_bytes, static_cast<std::size_t>(chunk_cap) * per_tok_bytes);
         const std::size_t stage_bytes =
             math::align_up(std::max(want_bytes, static_cast<std::size_t>(k_max_decode_m) * per_tok_bytes),
                            k_align_bytes);
         state_->ple_max_stage_tokens = static_cast<int>(stage_bytes / per_tok_bytes);
         for (int s = 0; s < 2; ++s) {
+            const auto idx = static_cast<std::size_t>(s);
             auto pinned = cuda::try_pin(stage_bytes);
             if (!pinned) {
                 perf::state().note("unpinned_host", "qwen4: PLE staging ring fell back to pageable");
             }
-            state_->ple_host_ring[static_cast<std::size_t>(s)] =
+            state_->ple_host_ring[idx] =
                 pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(stage_bytes);
+            state_->ple_dev_raw[idx] = cuda::DeviceBuffer(stage_bytes);
         }
-        state_->ple_dev_raw = cuda::DeviceBuffer(stage_bytes);
     }
 }
 
@@ -974,7 +989,7 @@ void Qwen4Runtime::allocate_scratch() {
     }
     state_->prefill_chunk_cap = cap;
     const int chunk_cap = cap;
-    for (int tail_m : {255, 128, 63, 17, 16}) {
+    for (int tail_m : {255, 128, 127, 63, 17, 16}) {
         if (tail_m > 0 && tail_m < chunk_cap) {
             peak_prefill = std::max(peak_prefill, measure_prefill(tail_m));
         }
@@ -1171,6 +1186,9 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
 
 void Qwen4Runtime::reset_state() {
     sync_pending_draft_prompt();
+    if (state_->has_ple) {
+        state_->ple_prefetch.drain();
+    }
     if (state_->gdn_arena) {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0,
                                    state_->gdn_arena.capacity_bytes(), stream_.get()));

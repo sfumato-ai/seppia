@@ -353,6 +353,9 @@ Options options_from_env(Options base) {
     apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_hints, k_l2_hint_names);
     apply_env_named("SEPPIA_PDL", base.overrides.paths.pdl, k_pdl_names);
     apply_env_named("SEPPIA_MOE_MMA", base.overrides.paths.moe_mma, k_moe_mma_names);
+    if (!env::str("SEPPIA_FP8_FAST_ACCUM").empty()) {
+        base.overrides.paths.fp8_fast_accum = parse_env_bool("SEPPIA_FP8_FAST_ACCUM");
+    }
     return base;
 }
 
