@@ -246,13 +246,36 @@ void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
     }
 
     const std::size_t old_n = hist_.size();
-    hist_.reserve(old_n + tokens.size());
-    prev_.reserve(old_n + tokens.size());
-    for (int32_t id : tokens) {
-        const int idx = static_cast<int>(hist_.size());
-        hist_.push_back(sanitize_token_id(id, placeholder_id_));
-        prev_.push_back(-1);
-        index_pos(idx);
+    const std::size_t need = old_n + tokens.size();
+    if (need > hist_.capacity() || need > prev_.capacity()) {
+        const std::size_t base_cap = std::max(hist_.capacity(), prev_.capacity());
+        const std::size_t grown =
+            std::max(need, std::max<std::size_t>(base_cap * 2, std::size_t{4096}));
+        const std::size_t max_cap = static_cast<std::size_t>(cap_tokens_) + tokens.size();
+        const std::size_t cap = std::min(grown, std::max(need, max_cap));
+        hist_.reserve(cap);
+        prev_.reserve(cap);
+    }
+    hist_.resize(need);
+    prev_.resize(need);
+    int32_t* const hist_p = hist_.data();
+    int32_t* const prev_p = prev_.data();
+    int32_t* const head_p = head_.data();
+    uint32_t* const gen_p = head_gen_.data();
+    const uint32_t cur_gen = gen_;
+    constexpr uint32_t k_mask = static_cast<uint32_t>(k_suffix_buckets - 1);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::size_t idx = old_n + i;
+        const int32_t tok = sanitize_token_id(tokens[i], placeholder_id_);
+        hist_p[idx] = tok;
+        if (idx >= 2) {
+            const uint32_t h = hash3(hist_p[idx - 2], hist_p[idx - 1], tok) & k_mask;
+            prev_p[idx] = (gen_p[h] == cur_gen) ? head_p[h] : -1;
+            head_p[h] = static_cast<int32_t>(idx);
+            gen_p[h] = cur_gen;
+        } else {
+            prev_p[idx] = -1;
+        }
     }
 
     if (static_cast<int>(hist_.size()) > cap_tokens_) {

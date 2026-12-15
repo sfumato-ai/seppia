@@ -5,6 +5,7 @@
 #include "test_support.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -341,6 +342,61 @@ void test_lookup_latency_budget() {
         hits += idx.lookup().match_len;
     }
     SEPPIA_TEST_CHECK(hits >= 16000);
+}
+
+void test_suffix_128k_append_lookup_budget() {
+    constexpr int k_prefill = 129114;
+    constexpr int k_chunk = 2048;
+    constexpr int k_rounds = 200;
+    constexpr int k_round_toks = 5;
+
+    std::vector<int32_t> prompt(static_cast<std::size_t>(k_prefill));
+    for (int i = 0; i < k_prefill; ++i) {
+        prompt[static_cast<std::size_t>(i)] =
+            static_cast<int32_t>((static_cast<uint32_t>(i) * 2654435761u) % 32768u);
+    }
+
+    draft::SuffixIndex idx(262144, 0);
+    for (int off = 0; off < k_prefill; off += k_chunk) {
+        const int n = std::min(k_chunk, k_prefill - off);
+        idx.append(off, std::span<const int32_t>(prompt.data() + off, static_cast<std::size_t>(n)));
+    }
+    SEPPIA_TEST_EQ(idx.size(), static_cast<std::size_t>(k_prefill));
+
+    std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_out{};
+    std::array<int32_t, k_round_toks> round_toks{};
+    int pos = k_prefill;
+    int match_sum = 0;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < k_rounds; ++r) {
+        for (int j = 0; j < k_round_toks; ++j) {
+            round_toks[static_cast<std::size_t>(j)] =
+                static_cast<int32_t>(50000 + r * k_round_toks + j);
+        }
+        idx.append(pos, round_toks);
+        pos += k_round_toks;
+        const draft::SuffixWideMatch m = idx.lookup_wide(wide_out);
+        match_sum += m.match_len;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double us_per_round =
+        std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(k_rounds);
+    SEPPIA_TEST_EQ(idx.size(), static_cast<std::size_t>(k_prefill + k_rounds * k_round_toks));
+    SEPPIA_TEST_CHECK(match_sum >= 0);
+
+    std::vector<int32_t> tail_copy(prompt.begin() + 4096, prompt.begin() + 4096 + 16);
+    idx.append(pos, tail_copy);
+    const draft::SuffixWideMatch hit = idx.lookup_wide(wide_out);
+    SEPPIA_TEST_CHECK(hit.match_len >= 16);
+    SEPPIA_TEST_CHECK(hit.count >= 16);
+    SEPPIA_TEST_EQ(wide_out[0], prompt[4096 + 16]);
+
+#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    SEPPIA_TEST_CHECK(us_per_round < 50.0);
+#else
+    SEPPIA_TEST_CHECK(us_per_round < 500.0);
+#endif
 }
 
 bool redacted(const std::string& input, const std::string& secret) {
@@ -744,6 +800,7 @@ int main() {
         test_bind_verify_proposal();
         test_tree_graft_topology();
         test_lookup_latency_budget();
+        test_suffix_128k_append_lookup_budget();
         test_history_scrub();
         test_history_parsers();
         test_history_claude_line();

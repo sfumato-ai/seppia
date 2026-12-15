@@ -1041,6 +1041,47 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         SEPPIA_TEST_EQ(fb.cnt, vram_int8_out.cnt);
         SEPPIA_TEST_CHECK(fb.toks == vram_int8_out.toks);
     }
+
+    {
+        draft::Settings hs{};
+        hs.weights_path = tmp.path();
+        hs.weight_format = weights::DenseFormat::bf16;
+        hs.host_codebooks = false;
+        auto hybrid = make_hybrid_dflash2(hs, ctx.facts, true, tmp.path(), shared, 256,
+                                          ctx.stream.get());
+        hybrid->reset(ctx.stream.get());
+        hybrid->set_tree_mode(true, 1.25f, 0.95f, 4);
+
+        std::vector<int32_t> rep_prompt;
+        for (int i = 0; i < 40; ++i) rep_prompt.push_back(100 + i);
+        for (int i = 0; i < 12; ++i) rep_prompt.push_back(100 + i);
+        DeviceArray<uint16_t> rep_taps(
+            to_bf16(randn(rng, rep_prompt.size() * static_cast<std::size_t>(k_hidden), 0.2)));
+        hybrid->note_prompt(rep_prompt, rep_taps.get(), 0, ctx.stream.get());
+
+        const draft::Proposal p_wide = hybrid->propose(
+            100 + 12, static_cast<int>(rep_prompt.size()), 0.0f, 7ULL, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_CHECK(p_wide.tree_spec_dev == nullptr);
+        SEPPIA_TEST_CHECK(p_wide.count_dev == nullptr);
+        SEPPIA_TEST_EQ(p_wide.host_count, hybrid->max_tokens());
+        std::vector<int32_t> got_toks(static_cast<std::size_t>(p_wide.host_count));
+        CUDA_CHECK(cudaMemcpy(got_toks.data(), p_wide.tokens_dev,
+                              got_toks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < p_wide.host_count; ++i) {
+            SEPPIA_TEST_EQ(got_toks[static_cast<std::size_t>(i)], 100 + 13 + i);
+        }
+
+        const std::array<int32_t, 2> non_match = {3001, 3002};
+        const draft::Proposal p_tree = hybrid->advance(
+            non_match, nullptr, rep_taps.get(), static_cast<int>(rep_prompt.size()) + 1, 0.0f,
+            8ULL, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_CHECK(p_tree.tree_spec_dev != nullptr);
+        seppia::kernels::TreeSpec ts{};
+        CUDA_CHECK(cudaMemcpy(&ts, p_tree.tree_spec_dev, sizeof(ts), cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(ts.tokens[0], non_match.back());
+    }
 }
 
 void test_int4_quant_and_gemv(GpuContext& ctx) {

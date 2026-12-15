@@ -1627,6 +1627,190 @@ void test_qsa_deferred_partial_accept(const GpuContext& gpu, int compress_ratio,
                 compress_ratio, layers, cur_pos);
 }
 
+void test_qsa_speculative_append_save_tail_false(const GpuContext& gpu, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_r = 4;
+    constexpr int k_rotary = 64;
+    constexpr float k_theta = 10000000.0f;
+    constexpr float k_eps = 1e-6f;
+    constexpr int k_budget = 256;
+    constexpr int k_top_blocks = k_budget / k_r;
+    constexpr int k_wide = 16;
+
+    for (bool use_pos_dev : {false, true}) {
+        for (int prefix : {303, 302}) {
+            constexpr int k_acc = 5;
+            constexpr int k_next = 6;
+            const int total_real = prefix + k_acc + k_next;
+            const int max_blocks = (prefix + k_wide + k_next + k_r - 1) / k_r + 2;
+
+            const auto k_real =
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(total_real) * k_qsa_d, 0.7));
+            const auto k_junk =
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_wide - k_acc) * k_qsa_d, 2.5));
+            const auto q_wide = to_bf16(
+                randn_bf16(rng, static_cast<std::size_t>(k_wide) * k_qsa_hq * k_qsa_d, 0.7));
+            const auto norm_w = randn(rng, k_qsa_d, 0.25, 1.0);
+
+            std::vector<uint16_t> k_spec(static_cast<std::size_t>(k_wide) * k_qsa_d);
+            std::copy_n(k_real.data() + static_cast<std::size_t>(prefix) * k_qsa_d,
+                        static_cast<std::size_t>(k_acc) * k_qsa_d, k_spec.data());
+            std::copy_n(k_junk.data(), k_junk.size(),
+                        k_spec.data() + static_cast<std::size_t>(k_acc) * k_qsa_d);
+
+            DeviceArray<uint16_t> d_k_real(k_real);
+            DeviceArray<uint16_t> d_k_spec(k_spec);
+            DeviceArray<uint16_t> d_q_wide(q_wide);
+            DeviceArray<float> d_norm_w(norm_w);
+            DeviceArray<float> d_tail_ref(static_cast<std::size_t>(k_r) * k_qsa_d);
+            DeviceArray<float> d_tail_def(static_cast<std::size_t>(k_r) * k_qsa_d);
+            DeviceArray<uint8_t> d_pool_ref(static_cast<std::size_t>(max_blocks) * k_qsa_d);
+            DeviceArray<uint8_t> d_pool_def(static_cast<std::size_t>(max_blocks) * k_qsa_d);
+            DeviceArray<int64_t> d_pos(std::vector<int64_t>{prefix});
+            CUDA_CHECK(cudaMemset(d_pool_ref.get(), 0, d_pool_ref.bytes()));
+            CUDA_CHECK(cudaMemset(d_pool_def.get(), 0, d_pool_def.bytes()));
+
+            attn::QsaIndexAppend pre_app{};
+            pre_app.k_raw = d_k_real.get();
+            pre_app.k_norm_weight = d_norm_w.get();
+            pre_app.norm_eps = k_eps;
+            pre_app.rotary_dim = k_rotary;
+            pre_app.rope_theta = k_theta;
+            pre_app.head_dim = k_qsa_d;
+            pre_app.compress_ratio = k_r;
+            pre_app.tokens = prefix;
+            pre_app.pos0 = 0;
+            pre_app.k_raw_tail = d_tail_ref.get();
+            pre_app.k_pool_fp8 = d_pool_ref.get();
+            attn::qsa_index_append(pre_app, gpu.stream.get());
+
+            pre_app.k_raw_tail = d_tail_def.get();
+            pre_app.k_pool_fp8 = d_pool_def.get();
+            attn::qsa_index_append(pre_app, gpu.stream.get());
+            gpu.sync();
+
+            const auto tail_before = d_tail_def.download();
+
+            attn::QsaIndexAppend spec_app = pre_app;
+            spec_app.k_raw = d_k_spec.get();
+            spec_app.tokens = k_wide;
+            spec_app.pos0 = use_pos_dev ? 0 : prefix;
+            spec_app.pos_dev = use_pos_dev ? d_pos.get() : nullptr;
+            spec_app.k_raw_tail = d_tail_def.get();
+            spec_app.k_pool_fp8 = d_pool_def.get();
+            spec_app.save_tail = false;
+            attn::qsa_index_append(spec_app, gpu.stream.get());
+
+            for (int t = 0; t < k_acc; ++t) {
+                attn::QsaIndexAppend r_app = pre_app;
+                r_app.k_raw = d_k_real.get() + static_cast<std::size_t>(prefix + t) * k_qsa_d;
+                r_app.tokens = 1;
+                r_app.pos0 = prefix + t;
+                r_app.k_raw_tail = d_tail_ref.get();
+                r_app.k_pool_fp8 = d_pool_ref.get();
+                r_app.save_tail = true;
+                attn::qsa_index_append(r_app, gpu.stream.get());
+            }
+
+            const std::size_t sel_ws_bytes =
+                attn::qsa_index_select_scratch_bytes(k_wide, max_blocks);
+            DeviceArray<uint8_t> d_sel_ws(sel_ws_bytes);
+            DeviceArray<int32_t> d_sel_spec(static_cast<std::size_t>(k_wide) * k_top_blocks);
+            DeviceArray<int32_t> d_sel_ref(static_cast<std::size_t>(k_acc) * k_top_blocks);
+
+            attn::QsaIndexSelect sel_spec{};
+            sel_spec.q_idx = d_q_wide.get();
+            sel_spec.k_pool_fp8 = d_pool_def.get();
+            sel_spec.m = k_wide;
+            sel_spec.q_heads = k_qsa_hq;
+            sel_spec.head_dim = k_qsa_d;
+            sel_spec.compress_ratio = k_r;
+            sel_spec.budget_tokens = k_budget;
+            sel_spec.pos0 = use_pos_dev ? 0 : prefix;
+            sel_spec.pos_dev = use_pos_dev ? d_pos.get() : nullptr;
+            sel_spec.max_blocks = max_blocks;
+            sel_spec.scratch = d_sel_ws.get();
+            sel_spec.scratch_bytes = sel_ws_bytes;
+            sel_spec.selected_blocks = d_sel_spec.get();
+            sel_spec.sort_output = true;
+            attn::qsa_index_select(sel_spec, gpu.stream.get());
+
+            for (int t = 0; t < k_acc; ++t) {
+                attn::QsaIndexSelect sel_r = sel_spec;
+                sel_r.q_idx =
+                    d_q_wide.get() + static_cast<std::size_t>(t) * k_qsa_hq * k_qsa_d;
+                sel_r.k_pool_fp8 = d_pool_ref.get();
+                sel_r.m = 1;
+                sel_r.pos0 = prefix + t;
+                sel_r.pos_dev = nullptr;
+                sel_r.selected_blocks =
+                    d_sel_ref.get() + static_cast<std::size_t>(t) * k_top_blocks;
+                attn::qsa_index_select(sel_r, gpu.stream.get());
+            }
+            gpu.sync();
+
+            SEPPIA_TEST_CHECK(d_tail_def.download() == tail_before);
+            const auto p_ref_mid = d_pool_ref.download();
+            const auto p_def_mid = d_pool_def.download();
+            const int mid_blocks = (prefix + k_acc) / k_r;
+            for (int i = 0; i < mid_blocks * k_qsa_d; ++i) {
+                SEPPIA_TEST_EQ(p_def_mid[static_cast<std::size_t>(i)],
+                               p_ref_mid[static_cast<std::size_t>(i)]);
+            }
+            const auto h_sel_spec = d_sel_spec.download();
+            const auto h_sel_ref = d_sel_ref.download();
+            for (int i = 0; i < k_acc * k_top_blocks; ++i) {
+                SEPPIA_TEST_EQ(h_sel_spec[static_cast<std::size_t>(i)],
+                               h_sel_ref[static_cast<std::size_t>(i)]);
+            }
+
+            attn::QsaIndexAppendBatch commit{};
+            commit.layers = 1;
+            commit.k_raw[0] = d_k_spec.get();
+            commit.k_norm_weight[0] = d_norm_w.get();
+            commit.k_raw_tail[0] = d_tail_def.get();
+            commit.k_pool_fp8[0] = d_pool_def.get();
+            commit.norm_eps = k_eps;
+            commit.rotary_dim = k_rotary;
+            commit.rope_theta = k_theta;
+            commit.head_dim = k_qsa_d;
+            commit.compress_ratio = k_r;
+            commit.tokens = k_acc;
+            commit.pos0 = prefix;
+            attn::qsa_index_append_batch(commit, gpu.stream.get());
+
+            attn::QsaIndexAppend next_app = pre_app;
+            next_app.k_raw = d_k_real.get() + static_cast<std::size_t>(prefix + k_acc) * k_qsa_d;
+            next_app.tokens = k_next;
+            next_app.pos0 = prefix + k_acc;
+            next_app.k_raw_tail = d_tail_ref.get();
+            next_app.k_pool_fp8 = d_pool_ref.get();
+            attn::qsa_index_append(next_app, gpu.stream.get());
+
+            next_app.k_raw_tail = d_tail_def.get();
+            next_app.k_pool_fp8 = d_pool_def.get();
+            attn::qsa_index_append(next_app, gpu.stream.get());
+            gpu.sync();
+
+            const int end_blocks = total_real / k_r;
+            const int end_tail = total_real % k_r;
+            const auto p_ref_end = d_pool_ref.download();
+            const auto p_def_end = d_pool_def.download();
+            for (int i = 0; i < end_blocks * k_qsa_d; ++i) {
+                SEPPIA_TEST_EQ(p_def_end[static_cast<std::size_t>(i)],
+                               p_ref_end[static_cast<std::size_t>(i)]);
+            }
+            const auto t_ref_end = d_tail_ref.download();
+            const auto t_def_end = d_tail_def.download();
+            for (int i = 0; i < end_tail * k_qsa_d; ++i) {
+                SEPPIA_TEST_EQ(t_def_end[static_cast<std::size_t>(i)],
+                               t_ref_end[static_cast<std::size_t>(i)]);
+            }
+        }
+    }
+    std::printf("  qsa_speculative_append_save_tail_false: bit-exact PASS\n");
+}
+
 void test_gqa_compact_and_restore_seal(const GpuContext& gpu, kv::Format fmt, uint64_t seed) {
     Rng rng(seed);
     const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
@@ -2359,5 +2543,6 @@ int main(int argc, char** argv) {
         test_gqa_decode_188sm_and_pdl(gpu, 443);
         test_gqa_seal_win_copy_backup_restore(gpu, 444);
         test_qsa_index_append_batch_dev_and_full_accept(gpu, 445);
+        test_qsa_speculative_append_save_tail_false(gpu, 446);
     });
 }
