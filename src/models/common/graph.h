@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda_check.h"
+#include "core/perf.h"
 
 #include <cuda_runtime.h>
 
@@ -23,6 +24,16 @@ struct GraphCaptureResult {
     GraphReplay status = GraphReplay::fallback;
     const char* error = nullptr;
 };
+
+inline void record_graph_result(perf::GraphStats& stats, const GraphCaptureResult& r,
+                                const char* fallback_reason = "capture_fallback") {
+    if (r.status == GraphReplay::fallback) {
+        stats.record_off(r.error ? r.error : fallback_reason, true);
+        return;
+    }
+    if (r.status == GraphReplay::captured) stats.record_capture();
+    stats.record_replay();
+}
 
 namespace detail {
 

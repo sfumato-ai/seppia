@@ -327,6 +327,8 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
         };
         const model::GraphCaptureResult res =
             model::capture_or_replay(dflash_tree_.graphs, key, s, emit);
+        model::record_graph_result(perf::state().spec_graph, res,
+                                   "dflash2 tree graph capture failed");
         if (res.status == model::GraphReplay::fallback) {
             perf::state().note("dflash_tree_graph_fallback",
                                res.error ? res.error : "dflash2 tree graph capture failed");
@@ -693,6 +695,7 @@ void Inkling2Runtime::verify_linear_round(
 
     if (can_switch) {
         verify_switch_graph_.launch(s);
+        perf::state().spec_graph.record_replay();
         chain_done_[0].record(s);
         cuda::sync_download(chain_done_[0]);
         m = static_cast<const volatile int32_t&>(host_blk->selected_width);
@@ -1088,6 +1091,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
             } else if (can_switch && round_tree_active) {
                 tree_spec_.verify_graph.launch(s);
                 tree_spec_.accept_graph.launch(s);
+                perf::state().spec_graph.record_replay();
                 chain_done_[0].record(s);
                 if (overlap) prop = drafter.advance_device(pos, s);
                 cuda::sync_download(chain_done_[0]);
@@ -1106,6 +1110,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
             } else if (can_switch && use_greedy_switch) {
                 verify_switch_graph_.launch(s);
                 scratch_->greedy_accept_graph.launch(s);
+                perf::state().spec_graph.record_replay();
                 chain_done_[0].record(s);
                 if (overlap) prop = drafter.advance_device(pos, s);
                 cuda::sync_download(chain_done_[0]);

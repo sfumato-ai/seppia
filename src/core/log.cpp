@@ -126,6 +126,8 @@ void error(std::string_view msg) {
     spdlog::error("{}", msg);
 }
 
+void record(std::string_view level, std::string_view msg) { push_entry(level, msg); }
+
 std::vector<Entry> recent(std::size_t max_entries) {
     auto& st = ring_state();
     std::lock_guard lock(st.mu);

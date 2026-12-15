@@ -2,8 +2,10 @@
 #include "cli/doctor.h"
 #include "cli/opencode.h"
 #include "cli/warm.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "engine/options.h"
 #include "models/qwen4/placement.h"
 #include "text/chat.h"
@@ -20,6 +22,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -781,6 +784,235 @@ void test_doctor_build_info() {
                       "disabled at build time (SEPPIA_L2_HINTS=0)");
 }
 
+void test_doctor_report_and_format() {
+    cli::DoctorReport r{};
+    r.version = "0.1.0";
+    r.build = cli::BuildInfo::from(13040, true);
+    r.cuda_ok = true;
+    r.device = 0;
+    r.gpu_name = "RTX 4090";
+    r.cc = 89;
+    r.sms = 128;
+    r.support_status = "supported";
+    r.vram_free_bytes = std::uint64_t{20} << 30;
+    r.vram_total_bytes = std::uint64_t{24} << 30;
+    r.driver_version = 13040;
+    r.runtime_version = 13040;
+    r.has_fp8 = true;
+    r.has_pdl = false;
+    r.has_sm120a = false;
+    r.has_l2_evict_first = true;
+    r.l2_bytes = std::uint64_t{72} << 20;
+    r.mem_bw_gbps = 1008;
+    r.ram_total_bytes = std::uint64_t{64} << 30;
+    r.ram_avail_bytes = std::uint64_t{48} << 30;
+    r.caches.push_back({
+        .key = "kv_disk",
+        .label = "kv disk",
+        .dir = std::filesystem::path("/tmp/seppia\"cache\\kv"),
+        .exists = true,
+        .writable = true,
+        .total_bytes = std::uint64_t{2} << 30,
+        .free_bytes = std::uint64_t{100} << 30,
+        .files = {{"slot_a.kv", std::uint64_t{1} << 30}, {"slot_b.kv", std::uint64_t{1} << 30}},
+    });
+    r.history.opencode_dir = std::filesystem::path("/tmp/opencode");
+    r.history.has_opencode_db = true;
+    r.history.sqlite_ok = true;
+    r.history.claude_dir = std::filesystem::path("/tmp/claude");
+    r.history.has_claude = false;
+
+    SEPPIA_TEST_CHECK(r.is_healthy());
+    {
+        cli::DoctorReport no_gpu = r;
+        no_gpu.cuda_ok = false;
+        no_gpu.gpu_error = "no CUDA device";
+        SEPPIA_TEST_CHECK(!no_gpu.is_healthy());
+        const auto j = cli::to_json(no_gpu);
+        SEPPIA_TEST_CHECK(j["ok"] == false);
+        SEPPIA_TEST_CHECK(j["gpu"]["ok"] == false);
+        SEPPIA_TEST_CHECK(j["gpu"]["error"] == "no CUDA device");
+        const std::string txt = cli::format_doctor_text(no_gpu, false);
+        SEPPIA_TEST_CHECK(txt.find("not detected (no CUDA device)") != std::string::npos);
+    }
+    {
+        cli::DoctorReport bad_model = r;
+        bad_model.model.requested = true;
+        bad_model.model.exists = false;
+        bad_model.model.ok = false;
+        bad_model.model.requested_path = std::filesystem::path("/no/such/model");
+        bad_model.model.error = "not found";
+        SEPPIA_TEST_CHECK(!bad_model.is_healthy());
+        const auto j = cli::to_json(bad_model);
+        SEPPIA_TEST_CHECK(j["ok"] == false);
+        SEPPIA_TEST_CHECK(j["model"]["ok"] == false);
+        SEPPIA_TEST_CHECK(j["model"]["exists"] == false);
+        const std::string txt = cli::format_doctor_text(bad_model, false);
+        SEPPIA_TEST_CHECK(txt.find("/no/such/model (not found)") != std::string::npos);
+    }
+    {
+        r.model.requested = true;
+        r.model.exists = true;
+        r.model.ok = true;
+        r.model.is_gguf = false;
+        r.model.resolved_path = std::filesystem::path("/models/Inkling-2-Mini");
+        r.model.family = "inkling2";
+        r.model.has_config = true;
+        r.model.has_tokenizer = true;
+        r.model.tokenizer = "tokenizer.json";
+        r.model.chat_template = "chat_template.jinja";
+        r.model.has_mtp = true;
+        r.model.mtp = "mtp.safetensors";
+        r.model.dflash2_path = std::filesystem::path("/models/Inkling-2-Mini-DFlash2");
+        SEPPIA_TEST_CHECK(r.is_healthy());
+    }
+
+    const auto doc = cli::to_json(r);
+    const auto reparsed = nlohmann::json::parse(doc.dump());
+    SEPPIA_TEST_CHECK(reparsed["ok"] == true);
+    SEPPIA_TEST_CHECK(reparsed["version"] == "0.1.0");
+    SEPPIA_TEST_CHECK(reparsed["build"]["cuda_toolkit"] == "13.4");
+    SEPPIA_TEST_CHECK(reparsed["build"]["l2_hints"] == true);
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["ok"] == true);
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["name"] == "RTX 4090");
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["cc"] == 89);
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["support"] == "supported");
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["vram_free_mb"] == (std::uint64_t{20} << 10));
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["vram_total_mb"] == (std::uint64_t{24} << 10));
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["vram_free_bytes"] == (std::uint64_t{20} << 30));
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["vram_total_bytes"] == (std::uint64_t{24} << 30));
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["cuda_driver"] == "13.4");
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["cuda_runtime"] == "13.4");
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["fp8"] == true);
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["pdl"] == false);
+    SEPPIA_TEST_CHECK(reparsed["gpu"]["mem_bw_gbps"] == 1008);
+    SEPPIA_TEST_CHECK(reparsed["host"]["ram_total_mb"] == (std::uint64_t{64} << 10));
+    SEPPIA_TEST_CHECK(reparsed["host"]["ram_avail_mb"] == (std::uint64_t{48} << 10));
+    SEPPIA_TEST_CHECK(reparsed["model"]["ok"] == true);
+    SEPPIA_TEST_CHECK(reparsed["model"]["family"] == "inkling2");
+    SEPPIA_TEST_CHECK(reparsed["caches"]["kv_disk"]["dir"] == "/tmp/seppia\"cache\\kv");
+    SEPPIA_TEST_CHECK(reparsed["caches"]["kv_disk"]["writable"] == true);
+    SEPPIA_TEST_CHECK(reparsed["caches"]["kv_disk"]["free_bytes"] == (std::uint64_t{100} << 30));
+    SEPPIA_TEST_CHECK(reparsed["history"]["opencode"]["db"] == true);
+    SEPPIA_TEST_CHECK(reparsed["history"]["claude"]["exists"] == false);
+
+    const std::string plain = cli::format_doctor_text(r, false);
+    SEPPIA_TEST_CHECK(plain.find("  .:=#  sfumato - seppia doctor  v0.1.0\n") != std::string::npos);
+    SEPPIA_TEST_CHECK(plain.find("RTX 4090 (sm_89) | 20.0 GB / 24.0 GB free | supported") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(plain.find("CUDA 13.4 | l2_hints=on | driver 13.4") != std::string::npos);
+    SEPPIA_TEST_CHECK(plain.find("48.0 GB / 64.0 GB free RAM") != std::string::npos);
+    SEPPIA_TEST_CHECK(plain.find("writable | 2 files (2.0 GB) | 100.0 GB free [slot_a.kv, slot_b.kv]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(plain.find("opencode=ok (db) | claude=none") != std::string::npos);
+    SEPPIA_TEST_CHECK(plain.find('\x1b') == std::string::npos);
+
+    const std::string colour = cli::format_doctor_text(r, true);
+    SEPPIA_TEST_CHECK(colour.find(cli::palette::sfumato_mark) != std::string::npos);
+    SEPPIA_TEST_CHECK(colour.find("sfumato \xc2\xb7 seppia doctor") != std::string::npos);
+    SEPPIA_TEST_CHECK(colour.find(" \xc2\xb7 ") != std::string::npos);
+    SEPPIA_TEST_CHECK(colour.find(cli::palette::bone100) != std::string::npos);
+}
+
+void test_perf_state_and_graph_stats() {
+    perf::State ps{};
+    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("N/A"));
+    SEPPIA_TEST_EQ(ps.l2_hints.format(), std::string("N/A"));
+
+    ps.l2_hints.hit(true);
+    ps.prefill_gemm_pin.hit(true);
+    ps.sliding_l2_split.hit(false, "whole chunk", false);
+    ps.moe_mma.hit(false, "bf16 dequant MMA", false);
+    ps.decode_graph.hit(true);
+    ps.spec_graph.hit(false, "disabled by config", false);
+
+    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("OFF(disabled by config)"));
+
+    ps.decode_graph.record_capture();
+    for (int i = 0; i < 12; ++i) ps.decode_graph.record_replay();
+    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON(replays=12)"));
+
+    ps.decode_graph.record_off("capture_error", true);
+    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON(replays=12,partial=capture_error)"));
+    ps.note("logprobs_no_spec", "bypassing spec");
+    SEPPIA_TEST_CHECK(ps.format_warnings().find("decode_graph=OFF(capture_error)") != std::string::npos);
+    SEPPIA_TEST_CHECK(ps.format_warnings().find("logprobs_no_spec(x1: bypassing spec)") !=
+                      std::string::npos);
+
+    ps.reset_request();
+    SEPPIA_TEST_EQ(ps.decode_graph.replays.load(), 0);
+    SEPPIA_TEST_EQ(ps.decode_graph.captures.load(), 0);
+    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.spec_graph.format(), std::string("OFF(disabled by config)"));
+    SEPPIA_TEST_EQ(ps.l2_hints.format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.prefill_gemm_pin.format(), std::string("ON"));
+    SEPPIA_TEST_EQ(ps.sliding_l2_split.format(), std::string("OFF(whole chunk)"));
+    SEPPIA_TEST_EQ(ps.moe_mma.format(), std::string("OFF(bf16 dequant MMA)"));
+    SEPPIA_TEST_CHECK(ps.format_warnings().empty());
+
+    const std::string long_reason(640, 'x');
+    ps.sliding_l2_split.reset();
+    ps.sliding_l2_split.hit(false, long_reason, false);
+    perf::Summary sum{};
+    sum.kv_format = "k8v4";
+    sum.reuse_mode = "extend";
+    sum.prompt_tokens = 128;
+    sum.reused_tokens = 64;
+    sum.generated_tokens = 32;
+    sum.prefill_s = 0.05;
+    sum.decode_s = 0.25;
+    sum.ttft_s = 0.05;
+    sum.vram_used_bytes = std::size_t{12} << 30;
+    sum.vram_total_bytes = std::size_t{24} << 30;
+    const std::string line = ps.format_summary(sum);
+    SEPPIA_TEST_CHECK(line.size() > 700);
+    SEPPIA_TEST_CHECK(line.find(long_reason) != std::string::npos);
+    SEPPIA_TEST_CHECK(line.find("vram=12.00/24.00GiB") != std::string::npos);
+
+    log::clear_recent();
+    log::set_console_echo(false);
+    perf::set_console_echo(false);
+    ps.note("hud_warn_probe", "pageable_stage");
+    ps.emit(sum);
+    perf::set_console_echo(true);
+    log::set_console_echo(true);
+    const auto entries = log::recent(16);
+    bool found_warn = false;
+    for (const log::Entry& e : entries) {
+        if (e.level == "warn" && e.message.find("[seppia:perf:warn]") != std::string::npos &&
+            e.message.find("hud_warn_probe") != std::string::npos) {
+            found_warn = true;
+        }
+    }
+    SEPPIA_TEST_CHECK(found_warn);
+
+    ps.reset();
+    std::vector<std::thread> workers;
+    std::exception_ptr thread_err;
+    std::mutex err_mu;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                for (int i = 0; i < 200; ++i) {
+                    ps.decode_graph.record_replay();
+                    ps.l2_hints.hit(true);
+                    if ((i & 31) == 0) ps.note(t % 2 == 0 ? "tag_a" : "tag_b", "reason");
+                    (void)ps.decode_graph.format();
+                    (void)ps.format_warnings();
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!thread_err) thread_err = std::current_exception();
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+    if (thread_err) std::rethrow_exception(thread_err);
+    SEPPIA_TEST_EQ(ps.decode_graph.replays.load(), 800);
+    SEPPIA_TEST_EQ(ps.decode_graph.format(), std::string("ON(replays=800)"));
+}
+
 void test_cli_flag_fixes_and_subcommands() {
     auto parse_argv = [](cli::ArgParser& ap, const std::vector<const char*>& args) {
         parse_argv_with(ap, args);
@@ -1164,6 +1396,8 @@ int main() {
         test_warm_prefix();
         test_vram_budget_and_moe_host();
         test_doctor_build_info();
+        test_doctor_report_and_format();
+        test_perf_state_and_graph_stats();
         test_cli_flag_fixes_and_subcommands();
         test_control_vector_cli_and_env();
         test_ple_io_and_cache_cli_and_env();

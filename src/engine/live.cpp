@@ -371,6 +371,7 @@ class LiveEngine final : public Engine {
         }
         validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
         CUDA_CHECK(cudaSetDevice(device_index_));
+        perf::state().reset_request();
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();
@@ -537,6 +538,15 @@ class LiveEngine final : public Engine {
     }
 
     void finalize_request_metrics(const GenerateStats& stats) {
+        refresh_vram_cache();
+        std::size_t vram_used_bytes = 0;
+        std::size_t vram_total_bytes = 0;
+        {
+            std::lock_guard lock(stats_mu_);
+            cached_stats_.last_request = stats;
+            vram_used_bytes = cached_stats_.vram_used_bytes;
+            vram_total_bytes = cached_stats_.vram_total_bytes;
+        }
         perf::state().emit(perf::Summary{
             .kv_format = kv::name_of(kv_format_),
             .reuse_mode = name_of(stats.reuse),
@@ -548,11 +558,9 @@ class LiveEngine final : public Engine {
             .prefill_s = stats.prefill_s,
             .decode_s = stats.decode_s,
             .ttft_s = stats.ttft_s,
+            .vram_used_bytes = vram_used_bytes,
+            .vram_total_bytes = vram_total_bytes,
         });
-
-        refresh_vram_cache();
-        std::lock_guard lock(stats_mu_);
-        cached_stats_.last_request = stats;
     }
 
     int device_index_ = 0;

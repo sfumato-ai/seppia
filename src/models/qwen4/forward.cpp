@@ -1964,13 +1964,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             emit_decode_full(c, m, record_snapshots, sparse_qsa, head_mode, pruned_top_k,
                              tree_spec_dev);
         }
-        const bool ok = (r.status != model::GraphReplay::fallback);
-        const char* err = r.error ? r.error : "capture_fallback";
-        if (record_snapshots) {
-            perf::state().spec_graph.hit(ok, err);
-        } else {
-            perf::state().decode_graph.hit(ok, err);
-        }
+        model::record_graph_result(
+            record_snapshots ? perf::state().spec_graph : perf::state().decode_graph, r);
     } else {
         if (!graphs_enabled_) {
             if (record_snapshots) {

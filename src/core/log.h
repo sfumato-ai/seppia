@@ -37,6 +37,7 @@ void emit(std::string_view word, std::string_view fields = {});
 void info(std::string_view msg);
 void warn(std::string_view msg);
 void error(std::string_view msg);
+void record(std::string_view level, std::string_view msg);
 
 std::vector<Entry> recent(std::size_t max_entries = 200);
 void clear_recent();

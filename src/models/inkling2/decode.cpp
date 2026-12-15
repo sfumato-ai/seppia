@@ -76,6 +76,7 @@ const float* Inkling2Runtime::run_step(int m) {
     const auto su = static_cast<std::size_t>(slot);
     SEPPIA_CHECK(step_graphs_[su].is_ready(), "Inkling2Runtime::run_step: graph not captured");
     step_graphs_[su].launch(stream_.get());
+    perf::state().decode_graph.record_replay();
     return scratch_->out(m).logits;
 }
 
@@ -94,6 +95,7 @@ void Inkling2Runtime::run_greedy_step1() {
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
     if (cfg_.use_cuda_graphs && greedy_step1_graph_.is_ready()) {
         greedy_step1_graph_.launch(stream_.get());
+        perf::state().decode_graph.record_replay();
         return;
     }
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
@@ -148,6 +150,8 @@ void Inkling2Runtime::run_topk_step1(int top_k, bool use_pruned, const head::Sam
         const model::GraphCaptureResult res = model::capture_or_replay(
             topk_step1_graphs_, key, s, emit,
             [&] { return TopkGraphPayload{ids_dev, vals_dev}; }, &entry);
+        model::record_graph_result(perf::state().decode_graph, res,
+                                   "topk step1 graph capture failed");
         if (res.status != model::GraphReplay::fallback && entry != nullptr) {
             ids_dev = entry->payload.ids_dev;
             vals_dev = entry->payload.vals_dev;

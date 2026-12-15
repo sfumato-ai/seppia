@@ -3,13 +3,16 @@
 #include "cli/args.h"
 #include "cli/commands.h"
 #include "cli/history.h"
+#include "cli/sfumato_ui.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/common/l2.h"
 #include "models/common/qcache.h"
+#include "models/common/registry.h"
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 
+#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -19,128 +22,78 @@
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <vector>
+#include <string_view>
 
 namespace seppia::cli {
 namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::size_t k_listed_files = 5;
-
-std::string format_gib(std::uintmax_t bytes) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / static_cast<double>(1ull << 30));
-    return buf;
-}
-
-void print_row(const char* label, const std::string& value, bool ok = true) {
-    std::printf("  %-14s %s %s\n", label, ok ? "ok  " : "--  ", value.c_str());
-}
-
-struct Listing {
-    std::vector<std::pair<fs::path, std::uintmax_t>> files;
-    std::uintmax_t bytes = 0;
-};
-
-Listing list_files(const fs::path& dir, std::string_view extension) {
-    Listing out;
+fs::path nearest_existing_dir(const fs::path& dir) {
     std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return out;
-    auto visit = [&](const fs::directory_entry& e) {
-        if (!e.is_regular_file(ec) || e.path().extension() != extension) return;
-        const std::uintmax_t sz = e.file_size(ec);
-        out.files.emplace_back(e.path(), sz);
-        out.bytes += sz;
-    };
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) visit(*it);
-    std::sort(out.files.begin(), out.files.end());
-    return out;
+    fs::path probe = dir;
+    while (!probe.empty() && !fs::exists(probe, ec) && probe != probe.parent_path()) {
+        probe = probe.parent_path();
+    }
+    return (!probe.empty() && fs::is_directory(probe, ec)) ? probe : fs::path{};
 }
 
-void print_listing(const char* label, const fs::path& dir, const Listing& l) {
-    print_row(label, dir.string() + "  " + std::to_string(l.files.size()) + " files, " + format_gib(l.bytes),
-        !l.files.empty());
-    for (std::size_t i = 0; i < l.files.size() && i < k_listed_files; ++i) {
-        std::printf("  %-14s      %s (%.1f MiB)\n", "", l.files[i].first.filename().string().c_str(),
-                    static_cast<double>(l.files[i].second) / (1024.0 * 1024.0));
+bool probe_dir_writable(const fs::path& dir) {
+    const fs::path target = nearest_existing_dir(dir);
+    if (target.empty()) return false;
+    std::error_code ec;
+    const fs::path probe = target / (".seppia_probe_" + std::to_string(os::process_id()));
+    if (std::FILE* out = os::open_file_write(probe)) {
+        std::fclose(out);
+        fs::remove(probe, ec);
+        return true;
     }
+    return false;
+}
+
+std::uint64_t probe_dir_free_bytes(const fs::path& dir) {
+    const fs::path target = nearest_existing_dir(dir);
+    if (target.empty()) return 0;
+    std::error_code ec;
+    const fs::space_info sp = fs::space(target, ec);
+    return ec ? 0ull : static_cast<std::uint64_t>(sp.available);
+}
+
+DoctorCacheEntry scan_cache(std::string key, std::string label, const fs::path& dir,
+                            std::string_view extension) {
+    DoctorCacheEntry out{};
+    out.key = std::move(key);
+    out.label = std::move(label);
+    out.dir = dir;
+    std::error_code ec;
+    out.exists = fs::is_directory(dir, ec);
+    out.writable = probe_dir_writable(dir);
+    out.free_bytes = probe_dir_free_bytes(dir);
+    if (!out.exists) return out;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec) || it->path().extension() != extension) continue;
+        const std::uint64_t sz = f_ec ? 0ull : static_cast<std::uint64_t>(it->file_size(f_ec));
+        out.files.push_back({os::path_utf8(it->path().filename()), sz});
+        out.total_bytes += sz;
+    }
+    std::sort(out.files.begin(), out.files.end(),
+              [](const DoctorCacheFile& a, const DoctorCacheFile& b) { return a.name < b.name; });
+    return out;
 }
 
 std::optional<fs::path> find_mmproj(const fs::path& model) {
     std::error_code ec;
     const fs::path dir = fs::is_directory(model, ec) ? model : model.parent_path();
     for (const fs::path& root : {dir, dir.parent_path()}) {
+        if (root.empty()) continue;
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            const std::string name = parse::ascii_lower(it->path().filename().string());
+            const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
             if (name.starts_with("mmproj") && name.ends_with(".gguf")) return it->path();
         }
         ec.clear();
     }
     return std::nullopt;
-}
-
-struct GpuProbe {
-    bool ok = false;
-    gpu::Facts facts{};
-    std::string error;
-};
-
-GpuProbe probe_gpu(int device) {
-    GpuProbe out;
-    try {
-        out.facts = gpu::read(device);
-        out.ok = true;
-    } catch (const std::exception& e) {
-        out.error = e.what();
-    }
-    return out;
-}
-
-void print_build(const BuildInfo& build) {
-    std::printf("build\n");
-    print_row("cuda_toolkit", build.cuda_toolkit.empty() ? "unknown" : build.cuda_toolkit, !build.cuda_toolkit.empty());
-    print_row("l2_hints", build.l2_status(), build.l2_hints);
-}
-
-void print_gpu(int device, const GpuProbe& probe) {
-    std::printf("gpu\n");
-    if (!probe.ok) {
-        print_row("device", probe.error, false);
-        return;
-    }
-    const gpu::Facts& f = probe.facts;
-    print_row("device", std::to_string(device) + "  " + std::string(f.name.data()) + "  sm_" +
-                      std::to_string(f.cc_major) + std::to_string(f.cc_minor) + "  " +
-                      std::to_string(f.sms) + " SMs  " + format_gib(f.vram_bytes));
-    print_row("cuda", "runtime " + std::to_string(f.cuda_runtime_version) + "  driver " +
-                    std::to_string(f.cuda_driver_version));
-    print_row("l2_hints", f.has_l2_evict_first ? "on" : ("off (" + gpu::l2_hints_off_reason(f) + ")"),
-              f.has_l2_evict_first);
-}
-
-nlohmann::ordered_json gpu_probe_json(int device, const GpuProbe& probe) {
-    if (!probe.ok) {
-        return {
-            {"ok", false},
-            {"device", device},
-            {"error", probe.error},
-        };
-    }
-    const gpu::Facts& f = probe.facts;
-    nlohmann::ordered_json out = {
-        {"ok", true},
-        {"device", device},
-        {"name", std::string(f.name.data())},
-        {"cc", f.cc()},
-        {"sms", f.sms},
-        {"vram_bytes", f.vram_bytes},
-        {"cuda_runtime_version", f.cuda_runtime_version},
-        {"cuda_driver_version", f.cuda_driver_version},
-        {"has_l2_evict_first", f.has_l2_evict_first},
-    };
-    if (!f.has_l2_evict_first) out["l2_evict_first_reason"] = gpu::l2_hints_off_reason(f);
-    return out;
 }
 
 bool has_shard_mtp(const fs::path& dir) {
@@ -160,84 +113,152 @@ bool has_shard_mtp(const fs::path& dir) {
     return false;
 }
 
-void check_model(const std::string& model) {
-    std::printf("model\n");
+bool has_any_gguf(const fs::path& dir) {
     std::error_code ec;
-    const fs::path path(model);
-    if (!fs::exists(path, ec)) {
-        print_row("path", model + " not found", false);
-        return;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec)) continue;
+        if (parse::ascii_lower(os::path_utf8(it->path().extension())) == ".gguf") return true;
     }
-    const bool gguf = parse::ascii_lower(path.extension().string()) == ".gguf";
-    print_row("path", fs::absolute(path, ec).string() + (gguf ? "  (gguf)" : "  (safetensors)"));
-    if (!gguf) {
-        print_row("config", "config.json", fs::is_regular_file(path / "config.json", ec));
+    return false;
+}
+
+std::string detect_chat_template(const fs::path& dir) {
+    std::error_code ec;
+    if (fs::is_regular_file(dir / "chat_template.jinja", ec)) return "chat_template.jinja";
+    if (fs::is_regular_file(dir / "tokenizer_config.json", ec)) {
+        try {
+            const auto j = nlohmann::json::parse(os::read_text(dir / "tokenizer_config.json"));
+            if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string() &&
+                !j["chat_template"].get_ref<const std::string&>().empty()) {
+                return "tokenizer_config.json";
+            }
+        } catch (...) {
+        }
+    }
+    return "builtin";
+}
+
+void probe_gpu_into(DoctorReport& r, int device) {
+    r.device = device;
+    try {
+        const gpu::Facts f = gpu::read(device);
+        r.cuda_ok = true;
+        r.gpu_name = short_gpu_name(f.name.data());
+        r.cc = f.cc();
+        r.sms = f.sms;
+        r.vram_total_bytes = f.vram_bytes;
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            r.vram_free_bytes = free_bytes;
+            if (total_bytes > 0) r.vram_total_bytes = total_bytes;
+        }
+        r.driver_version = f.cuda_driver_version;
+        r.runtime_version = f.cuda_runtime_version;
+        r.has_fp8 = f.has_fp8;
+        r.has_pdl = f.has_pdl;
+        r.has_sm120a = f.has_block_scaled_mma;
+        r.has_l2_evict_first = f.has_l2_evict_first;
+        if (!f.has_l2_evict_first) r.l2_evict_first_reason = gpu::l2_hints_off_reason(f);
+        r.l2_bytes = f.l2_bytes;
+        r.mem_bw_gbps = f.mem_bw_gbps;
+        r.support_status = gpu::pick(f, gpu::Preset::auto_pick).support == gpu::Support::tested
+                               ? "supported"
+                               : "untested";
+    } catch (const std::exception& e) {
+        r.cuda_ok = false;
+        r.gpu_error = e.what();
+    }
+}
+
+DoctorModelReport probe_model_path(const fs::path& path) {
+    DoctorModelReport m{};
+    m.requested = true;
+    m.requested_path = path;
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+        m.error = "not found";
+        return m;
+    }
+    m.exists = true;
+    const fs::path abs_path = fs::absolute(path, ec);
+    m.resolved_path = ec ? path : abs_path;
+    const bool is_dir = fs::is_directory(path, ec);
+    const bool is_gguf_file =
+        fs::is_regular_file(path, ec) && parse::ascii_lower(os::path_utf8(path.extension())) == ".gguf";
+    if (!is_dir && !is_gguf_file) {
+        m.error = "expected model directory or .gguf file";
+        return m;
+    }
+    m.is_gguf = is_gguf_file || (is_dir && !fs::is_regular_file(path / "config.json", ec) && has_any_gguf(path));
+    if (!m.is_gguf) {
+        m.has_config = fs::is_regular_file(path / "config.json", ec);
         const bool has_tok_json = fs::is_regular_file(path / "tokenizer.json", ec);
         const bool has_tiktoken = fs::is_regular_file(path / "tiktoken.model", ec);
-        print_row("tokenizer",
-                  has_tok_json ? "tokenizer.json"
-                               : (has_tiktoken ? "tiktoken.model" : "tokenizer.json / tiktoken.model"),
-                  has_tok_json || has_tiktoken);
-        const bool has_jinja = fs::is_regular_file(path / "chat_template.jinja", ec);
-        bool has_cfg_template = false;
-        if (!has_jinja && fs::is_regular_file(path / "tokenizer_config.json", ec)) {
-            try {
-                const auto j = nlohmann::json::parse(os::read_text(path / "tokenizer_config.json"));
-                has_cfg_template = j.is_object() && j.contains("chat_template") &&
-                                   j["chat_template"].is_string() &&
-                                   !j["chat_template"].get_ref<const std::string&>().empty();
-            } catch (...) {
-            }
-        }
-        print_row("template",
-                  has_jinja ? "chat_template.jinja"
-                            : (has_cfg_template ? "tokenizer_config.json"
-                                                : "builtin dialect fallback (no chat_template.jinja)"),
-                  true);
+        m.has_tokenizer = has_tok_json || has_tiktoken;
+        m.tokenizer = has_tok_json ? "tokenizer.json" : (has_tiktoken ? "tiktoken.model" : "missing");
+        m.chat_template = detect_chat_template(path);
         const bool mtp_sidecar = fs::is_regular_file(path / "mtp.safetensors", ec);
         const bool mtp_inline = !mtp_sidecar && has_shard_mtp(path);
-        print_row("mtp",
-                  mtp_sidecar ? "mtp.safetensors"
-                              : (mtp_inline ? "in main shards (native MTP)"
-                                            : "none (optional; mtp.safetensors or main shards)"),
-                  mtp_sidecar || mtp_inline);
+        m.has_mtp = mtp_sidecar || mtp_inline;
+        m.mtp = mtp_sidecar ? "mtp.safetensors" : (mtp_inline ? "native" : "none");
+        if (!m.has_config) {
+            m.error = "missing config.json";
+        } else if (!m.has_tokenizer) {
+            m.error = "missing tokenizer.json / tiktoken.model";
+        }
     }
-    const std::optional<fs::path> dflash2 = find_dflash2(path);
-    print_row("dflash2", dflash2 ? dflash2->string() : "none (looked for <MODEL>/dflash2 and <MODEL>-DFlash2)",
-        dflash2.has_value());
-    const std::optional<fs::path> mmproj = find_mmproj(path);
-    print_row("mmproj", mmproj ? mmproj->string() : "none (vision sidecar optional)", mmproj.has_value());
-    const std::string ple = os::env_var("SEPPIA_PLE_PATH");
-    print_row("ple", ple.empty() ? "built into checkpoint (override with --ple-path)" : ple);
+    if (m.error.empty()) {
+        try {
+            const models::DetectedModel det = models::detect_model(path);
+            const models::Family* fam = models::find_family(det.family);
+            m.family = fam != nullptr ? std::string(fam->name) : det.arch_name;
+            m.ok = true;
+        } catch (const std::exception& e) {
+            m.error = e.what();
+        }
+    }
+    if (const auto dflash2 = find_dflash2(path)) m.dflash2_path = *dflash2;
+    if (const auto mmproj = find_mmproj(path)) m.mmproj_path = *mmproj;
+    m.ple_env = os::env_var("SEPPIA_PLE_PATH");
+    return m;
 }
 
-void check_caches() {
-    std::printf("caches\n");
-    const fs::path kv_dir = default_kv_disk_dir();
-    print_listing("kv disk", kv_dir, list_files(kv_dir, ".kv"));
-    const fs::path qdir = qcache::default_dir();
-    print_listing("qcache", qdir, list_files(qdir, ".qcache"));
-    const fs::path suffix_dir = os::home_dir() / ".cache" / "seppia";
-    print_listing("suffix", suffix_dir, list_files(suffix_dir, ".bin"));
-    if (const std::string corpus = os::env_var("SEPPIA_SUFFIX_CORPUS"); !corpus.empty()) {
-        std::error_code ec;
-        print_row("corpus env", corpus, fs::is_regular_file(corpus, ec));
-    }
-}
-
-void check_history() {
-    std::printf("agent history (seppia suffix-build --from ...)\n");
+DoctorHistoryReport probe_history() {
+    DoctorHistoryReport h{};
     std::error_code ec;
-    const fs::path oc = history::opencode_root();
-    const bool has_db = fs::is_regular_file(oc / "opencode.db", ec);
-    const bool has_storage = fs::is_directory(oc / "storage" / "part", ec);
-    print_row("opencode", oc.string() + (has_db ? "  opencode.db" : "") + (has_storage ? "  storage/" : "") +
-                        (has_db && !history::sqlite_available() ? "  (libsqlite3 not loadable)" : ""),
-        has_db || has_storage);
-    const fs::path claude = history::claude_root();
-    print_row("claude", claude.string(), fs::is_directory(claude, ec));
+    h.opencode_dir = history::opencode_root();
+    h.has_opencode_db = fs::is_regular_file(h.opencode_dir / "opencode.db", ec);
+    h.has_opencode_storage = fs::is_directory(h.opencode_dir / "storage" / "part", ec);
+    h.sqlite_ok = history::sqlite_available();
+    h.claude_dir = history::claude_root();
+    h.has_claude = fs::is_directory(h.claude_dir, ec);
+    if (const std::string corpus = os::env_var("SEPPIA_SUFFIX_CORPUS"); !corpus.empty()) {
+        h.suffix_corpus_env = os::path_from_utf8(corpus);
+        h.has_suffix_corpus_env = fs::is_regular_file(h.suffix_corpus_env, ec);
+    }
+    return h;
 }
 
+}
+
+DoctorReport collect_doctor_report(int device, const fs::path& model_path) {
+    DoctorReport r{};
+    r.version = std::string(k_version);
+    r.build = BuildInfo::from(kernels::l2::cuda_toolkit_version(), kernels::l2::hints_enabled());
+#if defined(SEPPIA_HAS_SM120A) || defined(SEPPIA_HAS_SM120F)
+    r.has_sm120a_build = true;
+#endif
+    probe_gpu_into(r, device);
+    r.ram_total_bytes = os::ram_total_bytes();
+    r.ram_avail_bytes = os::ram_available_bytes();
+    if (!model_path.empty()) r.model = probe_model_path(model_path);
+    r.caches.push_back(scan_cache("kv_disk", "kv disk", default_kv_disk_dir(), ".kv"));
+    r.caches.push_back(scan_cache("qcache", "qcache", qcache::default_dir(), ".qcache"));
+    r.caches.push_back(scan_cache("suffix", "suffix", os::home_dir() / ".cache" / "seppia", ".bin"));
+    r.history = probe_history();
+    return r;
 }
 
 int doctor(int argc, char** argv) {
@@ -253,27 +274,12 @@ int doctor(int argc, char** argv) {
         return 2;
     }
 
-    const BuildInfo build = BuildInfo::from(kernels::l2::cuda_toolkit_version(), kernels::l2::hints_enabled());
-    const GpuProbe gpu = probe_gpu(f.device);
-
-    if (f.json_out) {
-        nlohmann::ordered_json doc = {
-            {"version", std::string(k_version)},
-            {"build", build.to_json()},
-            {"gpu", gpu_probe_json(f.device, gpu)},
-        };
-        const std::string dumped = doc.dump(2);
-        std::printf("%s\n", dumped.c_str());
-        return 0;
-    }
-
-    std::printf("seppia v%s\n", std::string(k_version).c_str());
-    print_build(build);
-    print_gpu(f.device, gpu);
-    if (!f.model.empty()) check_model(f.model);
-    check_caches();
-    check_history();
-    return 0;
+    const DoctorReport report =
+        collect_doctor_report(f.device, f.model.empty() ? fs::path{} : os::path_from_utf8(f.model));
+    const std::string out =
+        f.json_out ? (to_json(report).dump(2) + "\n") : format_doctor_text(report, has_colour());
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    return report.is_healthy() ? 0 : 1;
 }
 
 }
