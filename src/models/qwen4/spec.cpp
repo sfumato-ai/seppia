@@ -626,11 +626,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_emitted_pinned[i];
             }
         } else {
-            const int max_k =
-                std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
-            const bool have_host_suffix =
-                !is_wide && wide_raw >= k_max_decode_m && prop.tree_spec_dev == nullptr &&
-                prop.tokens_dev != nullptr && max_k > 0;
+            const int max_k_bound = std::min({k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+            const bool have_host_suffix = !is_wide && wide_raw >= k_max_decode_m &&
+                                          prop.tree_spec_dev == nullptr && max_k_bound > 0;
+            const int max_k = have_host_suffix
+                                  ? max_k_bound
+                                  : std::min(prop.max_tokens, max_k_bound);
             if (have_host_suffix) {
                 k_draft = std::min(max_k, wide_raw);
                 std::memcpy(state_->host_draft_tokens_pinned, batch_tokens.data() + 1,
@@ -718,10 +719,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
             set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                        round_pos);
-            draft::Proposal clipped = prop;
-            clipped.max_tokens = k_draft;
-            clipped.host_count = k_draft;
-            clipped.count_dev = nullptr;
+            const draft::Proposal clipped =
+                draft::bind_verify_proposal(prop, state_->dev_tokens + 1, k_draft, have_host_suffix);
 
             if (use_fast_greedy) {
                 (void)run_decode_impl(m, true, true, HeadMode::pruned_argmax, 0);

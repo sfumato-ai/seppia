@@ -6,6 +6,7 @@
 #include "core/stream.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "gpu_support.h"
 #include "seppia/gpu.h"
 #include "test_support.h"
 
@@ -26,21 +27,8 @@
 
 namespace seppia::test::l0 {
 
-inline bool skip_without_gpu() noexcept {
-    int count = 0;
-    const cudaError_t err = cudaGetDeviceCount(&count);
-    if (err != cudaSuccess || count <= 0) {
-        (void)cudaGetLastError();
-        std::printf("SKIP: no CUDA GPU available (%s)\n", cudaGetErrorString(err));
-        return true;
-    }
-    if (cudaSetDevice(0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        std::printf("SKIP: cudaSetDevice(0) failed\n");
-        return true;
-    }
-    return false;
-}
+using seppia::test::VramScope;
+using seppia::test::skip_without_gpu;
 
 template <class T>
 class DeviceArray {
@@ -268,6 +256,21 @@ inline double rms(const std::vector<double>& v) noexcept {
     double ss = 0.0;
     for (double x : v) ss += x * x;
     return std::sqrt(ss / static_cast<double>(std::max<std::size_t>(1, v.size())));
+}
+
+template <class T>
+inline double rms_ratio(const std::vector<T>& got, const std::vector<double>& ref) {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
+    double got2 = 0.0;
+    double ref2 = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double g = to_f64(got[i]);
+        SEPPIA_TEST_CHECK(std::isfinite(g));
+        got2 += g * g;
+        ref2 += ref[i] * ref[i];
+    }
+    if (ref2 > 1e-24) return std::sqrt(got2 / ref2);
+    return got2 <= 1e-24 ? 1.0 : std::numeric_limits<double>::infinity();
 }
 
 inline float round_bf16_f32(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }

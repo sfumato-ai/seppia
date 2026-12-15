@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "core/os.h"
+#include "gpu_support.h"
 #include "seppia/engine.h"
 #include "test_support.h"
 
@@ -17,21 +18,8 @@
 
 namespace seppia::test::l1 {
 
-inline bool skip_without_gpu() noexcept {
-    int count = 0;
-    const cudaError_t err = cudaGetDeviceCount(&count);
-    if (err != cudaSuccess || count <= 0) {
-        (void)cudaGetLastError();
-        std::printf("SKIP: no CUDA GPU available (%s)\n", cudaGetErrorString(err));
-        return true;
-    }
-    if (cudaSetDevice(0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        std::printf("SKIP: cudaSetDevice(0) failed\n");
-        return true;
-    }
-    return false;
-}
+using seppia::test::VramScope;
+using seppia::test::skip_without_gpu;
 
 inline std::optional<std::filesystem::path> skip_unless_gpu_and_model() {
     if (skip_without_gpu()) return std::nullopt;

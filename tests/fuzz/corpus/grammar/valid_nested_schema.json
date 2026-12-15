@@ -1,0 +1,1 @@
+{"type": "object", "properties": {"status": {"type": "string", "enum": ["ok", "err"]}, "items": {"type": "array", "items": {"type": "integer"}}}, "required": ["status", "items"], "additionalProperties": false}

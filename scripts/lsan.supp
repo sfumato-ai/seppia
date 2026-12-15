@@ -1,0 +1,4 @@
+# Narrow LeakSanitizer suppressions for third-party one-time library init only.
+# Never suppress seppia:: symbols here.
+leak:libcudart.so
+leak:libcuda.so

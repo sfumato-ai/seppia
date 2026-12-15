@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "seppia/draft.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -192,6 +193,16 @@ inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd,
         (!m.from_corpus && m.match_len >= 8 && m.count >= 32) ? fast_win : base_win;
     const int cap = std::min(probe_cap, std::min(max_tokens, eff_win));
     return std::min(m.count, cap);
+}
+
+constexpr Proposal bind_verify_proposal(const Proposal& prop, const int32_t* dev_draft_tokens,
+                                        int draft_tokens, bool from_host_suffix) noexcept {
+    Proposal out = from_host_suffix ? Proposal{} : prop;
+    out.tokens_dev = dev_draft_tokens;
+    out.max_tokens = draft_tokens;
+    out.host_count = draft_tokens;
+    out.count_dev = nullptr;
+    return out;
 }
 
 }

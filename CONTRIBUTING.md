@@ -5,7 +5,7 @@ Thank you for contributing to **Seppia**! Both **human contributors and AI codin
 ## Read First
 
 1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — single source of truth for C++20/CUDA architecture, Code Judo, layer boundaries, RAII, comments, and Windows invariants.
-2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — required for kernel, memory, or performance changes (`[seppia:perf]`, `perf_lint.py`, `nsys`, `ncu`, `check_spills.py`, `racecheck.sh`, `profile_mem.py`).
+2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — required for kernel, memory, or performance changes (`[seppia:perf]`, `perf_lint.py`, `nsys`, `ncu`, `check_spills.py`, `check_cuda_sanitizers.py`, `profile_mem.py`).
 3. **[AGENTS.md](AGENTS.md)** — House personas and verification workflow index.
 4. **[DESIGN.md](DESIGN.md)** & **[docs/MODULES.md](docs/MODULES.md)** — public seams, module dependency DAG, and test layout.
 
@@ -49,7 +49,7 @@ ctest --test-dir build/dev -L l0 --output-on-failure
 
 # 4. CUDA spill, racecheck & memory gates (when touching CUDA, loaders, or tiers)
 python3 scripts/check_spills.py build/dev --strict-hot
-bash scripts/racecheck.sh build/dev
+python3 scripts/check_cuda_sanitizers.py build/dev
 python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- <cmd>
 ```
 
@@ -60,7 +60,7 @@ python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- <cmd>
 When triggered (`>= 250` changed lines, `>= 5` touched source files, or any architectural/API change — see **[BIG_CHIEF_UNSLOP.md](docs/HOUSE/BIG_CHIEF_UNSLOP.md)**), run `BIG_CHIEF_UNSLOP` on your branch and resolve all `BUG`, `CUT`, and structural blockers before opening or finalizing the PR.
 
 ### Step 4 — `ROOFLINE_WARLORD` (Mandatory for `.cu`/`.cuh` Kernels)
-When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** alongside Step 2's CUDA gates: verify `0` hot spills across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on CUDA `12.8` and `13.4`, audit `ld.cs`/`st.cs` L2 eviction hints, register new multi-warp L0 tests in `scripts/racecheck.sh`, and measure apples-to-apples timings + `seppia validate --compare-logits` parity on the exact target GPU.
+When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** alongside Step 2's CUDA gates: verify `0` hot spills across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on CUDA `12.8` and `13.4`, audit `ld.cs`/`st.cs` L2 eviction hints, register new L0 tests in CTest `-L l0` (auto-discovered by `scripts/check_cuda_sanitizers.py`), and measure apples-to-apples timings + `seppia validate --compare-logits` parity on the exact target GPU.
 
 ## Open PR & Land
 

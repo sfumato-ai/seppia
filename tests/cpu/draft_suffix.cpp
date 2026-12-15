@@ -685,6 +685,54 @@ void test_suffix_aimd() {
                    64);
 }
 
+void test_bind_verify_proposal() {
+    const int32_t stale_dflash_tokens[4] = {10, 20, 30, 40};
+    const int32_t actual_input_tokens[4] = {91, 92, 93, 94};
+    const float fake_logits[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const int32_t fake_count = 4;
+    const int32_t fake_sparse_ids[2] = {1, 2};
+    const float fake_sparse_probs[2] = {0.6f, 0.4f};
+
+    draft::Proposal prop{};
+    prop.mode = draft::Mode::distribution;
+    prop.tokens_dev = stale_dflash_tokens;
+    prop.logits_dev = fake_logits;
+    prop.confidences_dev = fake_logits;
+    prop.count_dev = &fake_count;
+    prop.logits_stride_elems = 16;
+    prop.max_tokens = 7;
+    prop.host_count = -1;
+    prop.sparse_ids_dev = fake_sparse_ids;
+    prop.sparse_probs_dev = fake_sparse_probs;
+    prop.sparse_stride_elems = 2;
+    prop.sparse_k_elems = 2;
+
+    const draft::Proposal host_bound =
+        draft::bind_verify_proposal(prop, actual_input_tokens, 4, true);
+    SEPPIA_TEST_CHECK(host_bound.mode == draft::Mode::greedy_only);
+    SEPPIA_TEST_CHECK(host_bound.tokens_dev == actual_input_tokens);
+    SEPPIA_TEST_EQ(host_bound.max_tokens, 4);
+    SEPPIA_TEST_EQ(host_bound.host_count, 4);
+    SEPPIA_TEST_CHECK(host_bound.count_dev == nullptr);
+    SEPPIA_TEST_CHECK(host_bound.logits_dev == nullptr);
+    SEPPIA_TEST_CHECK(host_bound.confidences_dev == nullptr);
+    SEPPIA_TEST_CHECK(host_bound.sparse_ids_dev == nullptr);
+    SEPPIA_TEST_CHECK(host_bound.sparse_probs_dev == nullptr);
+    SEPPIA_TEST_EQ(host_bound.sparse_k_elems, 0);
+    SEPPIA_TEST_CHECK(host_bound.tree_spec_dev == nullptr);
+
+    const draft::Proposal dev_bound =
+        draft::bind_verify_proposal(prop, actual_input_tokens, 3, false);
+    SEPPIA_TEST_CHECK(dev_bound.mode == draft::Mode::distribution);
+    SEPPIA_TEST_CHECK(dev_bound.tokens_dev == actual_input_tokens);
+    SEPPIA_TEST_EQ(dev_bound.max_tokens, 3);
+    SEPPIA_TEST_EQ(dev_bound.host_count, 3);
+    SEPPIA_TEST_CHECK(dev_bound.count_dev == nullptr);
+    SEPPIA_TEST_CHECK(dev_bound.logits_dev == fake_logits);
+    SEPPIA_TEST_CHECK(dev_bound.sparse_ids_dev == fake_sparse_ids);
+    SEPPIA_TEST_CHECK(dev_bound.sparse_probs_dev == fake_sparse_probs);
+}
+
 }  // namespace
 
 int main() {
@@ -693,6 +741,7 @@ int main() {
         test_tier2_mmap_and_validation();
         test_wide_lookup_tier1_and_tier2();
         test_suffix_aimd();
+        test_bind_verify_proposal();
         test_tree_graft_topology();
         test_lookup_latency_budget();
         test_history_scrub();

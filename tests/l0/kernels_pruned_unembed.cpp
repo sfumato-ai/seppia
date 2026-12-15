@@ -292,6 +292,10 @@ void run_synthetic_suite(const GpuContext& ctx) {
 }
 
 void run_real_inkling_suite(const GpuContext& ctx) {
+    const char* run_bench = std::getenv("SEPPIA_PRUNED_BENCH");
+    if (run_bench == nullptr || std::string_view(run_bench) != "1") {
+        return;
+    }
     const std::filesystem::path model_st = find_model_safetensors();
     if (model_st.empty() || !std::filesystem::exists(model_st)) {
         std::printf("SKIP real Inkling-2-Mini bench (SEPPIA_MODEL_PATH not set or missing safetensors)\n");

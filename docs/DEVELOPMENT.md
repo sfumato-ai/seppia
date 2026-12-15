@@ -92,5 +92,5 @@ ctest --test-dir build/dev --output-on-failure -L l1
 
 # 5. Law 4 zero-spill audit & multi-warp CUDA sanitizer
 python3 scripts/check_spills.py build/dev --strict-hot
-bash scripts/racecheck.sh build/dev
+python3 scripts/check_cuda_sanitizers.py build/dev
 ```

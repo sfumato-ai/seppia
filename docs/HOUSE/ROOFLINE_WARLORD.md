@@ -36,7 +36,7 @@ Violating any of these five laws is an immediate rejection.
 
 ### Law 4 — Dual-CUDA (`12.8` + `13.4`) 0-Spill & Lint Gate (`sm_86`, `sm_89`, `sm_120`, `sm_120a`)
 - Every modified `.cu` kernel MUST compile with `STACK:0 LOCAL:0` and `0` SASS `STL`/`LDL` (`python3 scripts/check_spills.py <build_dir> --strict-hot`) across Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120` / `sm_120a`) on **both CUDA `12.8` and CUDA `13.4`**.
-- Zero `-Wall -Wextra -Werror` warnings, zero `scripts/perf_lint.py --strict` violations (including `pdl-missing-wait` and `hot-event-sync`), zero `scripts/racecheck.sh` hazards, and 100% CUDA Graph capture safety.
+- Zero `-Wall -Wextra -Werror` warnings, zero `scripts/perf_lint.py --strict` violations (including `pdl-missing-wait` and `hot-event-sync`), zero `scripts/check_cuda_sanitizers.py` hazards, and 100% CUDA Graph capture safety.
 
 ### Law 5 — Target-Silicon Iron Law, Amdahl Triage & No-Blind-Bundle
 - **Amdahl + `ncu` Pipe-Ceiling Triage FIRST:** Before editing a single kernel, compute its exact E2E wall-time share from `scripts/profile_nsys.sh` AND run `scripts/profile_ncu.sh` on the target GPU. Never chase a kernel whose bottleneck pipe (`DRAM%`, `TC%`, `FMA%`, or `XU%`) is already `>= 93%`, and never tune `< 2%` E2E wall-time kernels expecting meaningful E2E speedup.

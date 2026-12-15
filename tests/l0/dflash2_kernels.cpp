@@ -1502,7 +1502,7 @@ void run_dflash2_bench(GpuContext& ctx) {
 }
 
 int main() {
-    if (skip_without_gpu()) return 77;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     if (const char* env = std::getenv("SEPPIA_DFLASH2_BENCH");
         env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {

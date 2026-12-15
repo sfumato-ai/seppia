@@ -62,7 +62,7 @@ Implement the fix under [FUCKING_BIG_DICK_BUILDER.md](FUCKING_BIG_DICK_BUILDER.m
    - `python3 scripts/style_scan.py . --include-tests --strict` (`0` violations)
    - `python3 scripts/perf_lint.py --strict` (`0` violations)
    - `python3 scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills on `.cu`/`.cuh` edits)
-   - `bash scripts/racecheck.sh <build_dir>` (`0` hazards on GPU kernel edits)
+   - `python3 scripts/check_cuda_sanitizers.py <build_dir>` (`0` hazards on GPU kernel edits)
    - `python3 scripts/profile_mem.py --repeat 2 -- <cmd>` (RAM/VRAM/warm-disk proof on memory/loader/tier edits)
    - `cmake --workflow --preset cpu-tests` (+ `cpu-asan` / `cpu-tsan` on host/concurrency edits, and `ctest --test-dir <build_dir> -L l0 --output-on-failure` on GPU edits)
 4. **MANDATORY Draft PR (`gh pr create --draft`) until ALL real-hardware proofs are attached** (zero paper-only bug fixes):

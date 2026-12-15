@@ -6,7 +6,7 @@
 
 Before editing `src/`, `include/`, or `tests/`, follow the core engineering guides plus [DESIGN.md](DESIGN.md):
 - [docs/CODING_STYLE.md](docs/CODING_STYLE.md): single source of truth for C++20/CUDA architecture, Code Judo, layer boundaries, `nn::Ctx` single-source scratch sizing, Rewrite Never Wrap, RAII GPU resources, Windows MSVC `/W4` + CUDA 12.8 rules, and zero prose comments.
-- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[seppia:perf]` telemetry, static `perf_lint.py` CI rules, `nsys`, `ncu`, `check_spills.py`, `racecheck.sh`, and `profile_mem.py`.
+- [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[seppia:perf]` telemetry, static `perf_lint.py` CI rules, `nsys`, `ncu`, `check_spills.py`, `check_cuda_sanitizers.py`, and `profile_mem.py`.
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): layer architecture, adding a new LLM family under `src/models/<family>/`, and `CMakePresets.json` build/test/spill commands.
 - [docs/MODULES.md](docs/MODULES.md) & [docs/CLI.md](docs/CLI.md): module map, public seams, test inventory, and complete CLI flag reference.
 
@@ -23,7 +23,7 @@ Before editing `src/`, `include/`, or `tests/`, follow the core engineering guid
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Spec/architecture panel (run in parallel with the other 3 Auditors before coding). |
 | **[AUDITOR_CODE_MAINTAINABILITY](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)** | Single source of truth, RAII, atomic commits, CUDA/thread safety. |
 | **[AUDITOR_CODE_EXTENSIBILITY](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)** | Multi-model boundaries, Rule of Two, public seams, Windows/arch portability. |
-| **[AUDITOR_TEST_RIGOR](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** | Real production tests, `cpu-tsan`/`cpu-asan`, `racecheck.sh`, unhappy paths & caps. |
+| **[AUDITOR_TEST_RIGOR](docs/HOUSE/AUDITOR_TEST_RIGOR.md)** | Real production tests, `cpu-tsan`/`cpu-asan`, `check_cuda_sanitizers.py`, unhappy paths & caps. |
 
 ## Canonical `src/` Layout
 
@@ -38,7 +38,7 @@ Keep the layer dependency DAG strictly acyclic:
 
 ## Performance Engineering and Verification Tools
 
-Every PR touching `src/` or `include/` must pass CPU tests (`cmake --workflow --preset cpu-tests`), verify runtime `[seppia:perf]` telemetry on GPU, and pass static gates (`perf_lint.py --strict`, `style_scan.py . --include-tests --strict`, plus `check_spills.py --strict-hot`, `racecheck.sh`, and `profile_mem.py` where applicable).
+Every PR touching `src/` or `include/` must pass CPU tests (`cmake --workflow --preset cpu-tests`), verify runtime `[seppia:perf]` telemetry on GPU, and pass static gates (`perf_lint.py --strict`, `style_scan.py . --include-tests --strict`, plus `check_spills.py --strict-hot`, `check_cuda_sanitizers.py`, and `profile_mem.py` where applicable).
 
 ### 1. Static Perf-Lint & Style Scan
 
@@ -91,7 +91,7 @@ Red flags to investigate immediately:
   ./build/sm89/test_kernels_moe_experts
 
 python3 scripts/check_spills.py build/dev --strict-hot
-bash scripts/racecheck.sh build/sm89
+python3 scripts/check_cuda_sanitizers.py build/sm89
 python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- ./build/sm89/seppia bench ...
 ```
 

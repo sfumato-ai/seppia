@@ -918,7 +918,7 @@ bool test_seal_lut_exact(GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return 77;
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_attn_seal", [] {
         GpuContext ctx;
         Rng rng(261202036ULL);

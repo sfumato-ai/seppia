@@ -1,5 +1,8 @@
 #include "l1_common.h"
 
+#include "core/perf.h"
+
+#include <atomic>
 #include <cstdio>
 #include <vector>
 
@@ -23,6 +26,7 @@ int main() {
             eager2 = run_generate(*engine, p2, 32, greedy);
         }
 
+        perf::state().decode_graph.reset();
         GenOut graph1, graph2;
         {
             Options opt = make_base_options(*model_path, 4096, true, false);
@@ -31,11 +35,26 @@ int main() {
             graph2 = run_generate(*engine, p2, 32, greedy);
         }
 
+        // Steady-state VRAM leak check after CUDA Graph driver pool is warmed.
+        VramScope vram;
+        {
+            Options opt = make_base_options(*model_path, 4096, true, false);
+            auto engine = open_engine(opt);
+            const GenOut graph_repeat = run_generate(*engine, p1, 32, greedy);
+            SEPPIA_TEST_CHECK(graph_repeat.tokens == graph1.tokens);
+        }
+        vram.check_clean("model_decode_graph");
+
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(!perf::state().decode_graph.off.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.replays.load(std::memory_order_acquire) > 0);
         SEPPIA_TEST_EQ(eager1.tokens.size(), std::size_t{32});
         SEPPIA_TEST_EQ(eager2.tokens.size(), std::size_t{32});
         SEPPIA_TEST_CHECK(eager1.tokens == graph1.tokens);
         SEPPIA_TEST_CHECK(eager2.tokens == graph2.tokens);
-        std::printf("PASS model_decode_graph: eager == CUDA graph bit-identical (%zu + %zu tokens)\n",
-                    graph1.tokens.size(), graph2.tokens.size());
+        std::printf("PASS model_decode_graph: eager == CUDA graph bit-identical (%zu + %zu tokens, captures=%d replays=%d)\n",
+                    graph1.tokens.size(), graph2.tokens.size(),
+                    perf::state().decode_graph.captures.load(std::memory_order_relaxed),
+                    perf::state().decode_graph.replays.load(std::memory_order_relaxed));
     });
 }

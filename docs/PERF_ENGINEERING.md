@@ -7,7 +7,7 @@
 3. **1-command `scripts/profile_nsys.sh`** — NVIDIA Nsight Systems timeline capture + plain-English summary tables + CUDA Graph & Sync Sanity Check.
 4. **1-command `scripts/profile_ncu.sh`** — NVIDIA Nsight Compute single-pass kernel roofline & warp-stall table.
 5. **Static `scripts/check_spills.py`** — Law 4 zero-spill gate via `cuobjdump --dump-resource-usage` + `--dump-sass` (`STACK`, `LOCAL`, `STL`, `LDL`).
-6. **`scripts/racecheck.sh` & `scripts/profile_mem.py`** — multi-warp CUDA `synccheck`/`racecheck` runner and Linux host-RAM/disk-I/O/VRAM leak scorecard with cgroup & `vram_balloon` stress caps.
+6. **`scripts/check_cuda_sanitizers.py` & `scripts/profile_mem.py`** — CTest-discovered CUDA `memcheck`/`synccheck`/`racecheck`/`initcheck` runner and Linux host-RAM/disk-I/O/VRAM leak scorecard with cgroup & `vram_balloon` stress caps.
 
 ---
 
@@ -162,19 +162,18 @@ python3 scripts/check_spills.py build/dev --arch sm_120a --filter moe --all --js
 
 ---
 
-## 6. GPU Race/Sync Sanitizer (`scripts/racecheck.sh`) & Memory Profiler (`scripts/profile_mem.py`)
+## 6. GPU Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`) & Memory Profiler (`scripts/profile_mem.py`)
 
-### Multi-Warp CUDA Sanitizer (`scripts/racecheck.sh`)
+### CUDA Compute-Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`)
 
-Runs `compute-sanitizer --tool synccheck --error-exitcode 1` and `--tool racecheck --error-exitcode 1` across Seppia's 17 multi-warp L0 kernel test binaries (`test_nn_primitives`, `test_kernels_dense_gemv`, `test_kernels_moe_experts`, `test_kernels_moe_cache`, `test_kernels_attn_{decode,lb,seal,prefill}`, `test_kernels_gqa_qsa`, `test_kernels_head_sample`, `test_kernels_pruned_unembed`, `test_dflash2_kernels`, `test_kernels_draft_block`, `test_kernels_vision_vit`, `test_kernels_qwen4_vision`, `test_kernels_gdn`, `test_kernels_exl3`):
+Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, honors exit-77 skips, passes `--fast` to `sanitizer_fast`-labeled tests, and runs `compute-sanitizer --error-exitcode 1` across `memcheck`, `synccheck`, and `racecheck` by default (`--full` adds `initcheck` and `--leak-check full`):
 
 ```bash
-# Auto-detects build/sm89, build/sm86, or build; or pass an explicit directory
-bash scripts/racecheck.sh build/sm89
-bash scripts/racecheck.sh --build-dir build/dev
+# Auto-detects build/sm89, build/sm86, build/dev, or build; or pass an explicit directory
+python3 scripts/check_cuda_sanitizers.py build/sm89
+python3 scripts/check_cuda_sanitizers.py --build build/dev --filter "moe|attn"
+python3 scripts/check_cuda_sanitizers.py --build build/sm89 --full
 ```
-
-Run `compute-sanitizer --tool memcheck --error-exitcode 1` separately on lifecycle tests (`test_tier_disk_pinned`, `test_model_*`).
 
 ### Host RAM, Disk I/O & VRAM Leak Scorecard (`scripts/profile_mem.py`)
 

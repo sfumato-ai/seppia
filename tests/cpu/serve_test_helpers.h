@@ -8,7 +8,9 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -57,5 +59,51 @@ struct TestServer {
         return server.port();
     }
 };
+
+struct SocketGuard {
+    socket_t fd = INVALID_SOCKET;
+    ~SocketGuard() noexcept { close(); }
+    void close() noexcept {
+        if (fd != INVALID_SOCKET) {
+            httplib::detail::close_socket(fd);
+            fd = INVALID_SOCKET;
+        }
+    }
+    SocketGuard() = default;
+    explicit SocketGuard(socket_t s) noexcept : fd(s) {}
+    SocketGuard(const SocketGuard&) = delete;
+    SocketGuard& operator=(const SocketGuard&) = delete;
+    SocketGuard(SocketGuard&& o) noexcept : fd(std::exchange(o.fd, INVALID_SOCKET)) {}
+    SocketGuard& operator=(SocketGuard&& o) noexcept {
+        if (this != &o) {
+            close();
+            fd = std::exchange(o.fd, INVALID_SOCKET);
+        }
+        return *this;
+    }
+};
+
+inline socket_t connect_raw(int port) {
+    httplib::Error err = httplib::Error::Success;
+    const socket_t fd = httplib::detail::create_client_socket(
+        "127.0.0.1", "", port, AF_INET, false, false, nullptr, 5, 0, 5, 0, 5, 0, "", err);
+    SEPPIA_TEST_CHECK(fd != INVALID_SOCKET);
+    return fd;
+}
+
+inline void send_all(socket_t fd, std::string_view data) {
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const auto n = ::send(fd, data.data() + off, static_cast<int>(data.size() - off), 0);
+        if (n <= 0) break;
+        off += static_cast<std::size_t>(n);
+    }
+}
+
+inline void raw_send_and_close(int port, std::string_view raw) {
+    const socket_t fd = connect_raw(port);
+    send_all(fd, raw);
+    httplib::detail::drain_and_close_socket(fd);
+}
 
 }  // namespace seppia::test

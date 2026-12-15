@@ -127,7 +127,7 @@ Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD he
 - **Web UI embedding:** `web/index.html` is converted at build time via `${CMAKE_COMMAND} -P` (`add_custom_command` attached to `seppia_serve`'s `SOURCES`) into `${CMAKE_BINARY_DIR}/generated/serve/web_ui.h` (zero Python/xxd dependency; Ninja-parallel safe).
 - **Testing tiers** (see [docs/MODULES.md](docs/MODULES.md) §4 — **38 `cpu` / 24 `l0` / 7 `l1` = 69 tests**):
   - **CPU (`ctest -L cpu`, 35 pure CPU-only + 3 CUDA-enabled):** zero CUDA in `--preset cpu-tests`, runs on Linux & Windows MSVC plus `cpu-asan` / `cpu-tsan`.
-  - **L0 (`ctest -L l0`, 24 tests, `RESOURCE_LOCK gpu`, `SKIP_RETURN_CODE 77`):** GPU <2 GB synthetic, FP64 CPU oracles (`-fno-fast-math -ffp-contract=off` scoped to oracle TUs) + bit-lock hashes per `gpu::Precision`, plus `scripts/racecheck.sh`.
+  - **L0 (`ctest -L l0`, `RESOURCE_LOCK gpu`, `SKIP_RETURN_CODE 77`):** GPU <2 GB synthetic, FP64 CPU oracles (`-fno-fast-math -ffp-contract=off` scoped to oracle TUs) + bit-lock hashes per `gpu::Precision`, plus `scripts/check_cuda_sanitizers.py`.
   - **L1 (`ctest -L l1`, 7 tests, `RESOURCE_LOCK gpu`, `SKIP_RETURN_CODE 77`):** GPU + model weights, teacher-forced parity + **eager vs CUDA-graph bit-identity** (`Options::use_cuda_graphs`).
   - **L2 (`seppia validate` & `seppia ppl`):** full-model golden KL/top-1 + greedy + long-path gap check via `src/engine/validate.{h,cpp}` and exact teacher-forced cross-entropy NLL/perplexity via `src/cli/ppl.cpp`.
   - **Static Gates (`scripts/perf_lint.py --strict`, `scripts/style_scan.py . --include-tests --strict`, `scripts/check_spills.py <build_dir> --strict-hot`):** zero baseline debt across `src/` & `include/`.

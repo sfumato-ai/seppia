@@ -1113,7 +1113,7 @@ int main() {
                             "cold=%.2f ms warm=%.2f ms cos_vs_bf16=%.6f\n",
                             label, static_cast<double>(enc.host_bytes()) / (1024.0 * 1024.0),
                             idle_mib, after_mib, cold_ms, warm_ms, cos);
-                return is_ref ? true : (cos > 0.96);
+                return after_mib <= 4.0 && (is_ref ? true : (cos > 0.96));
             };
             ok &= run_fmt(gpu::VisionFormat::bf16, "bf16", true);
             ok &= run_fmt(gpu::VisionFormat::int8, "int8", false);

@@ -33,6 +33,6 @@ seppia validate /path/to/MODEL --quant dense=int8,kv=k8v4 --compare-logits
 - [ ] `python3 scripts/perf_lint.py --strict` passes (`0` violations)
 - [ ] `python3 scripts/style_scan.py . --include-tests --strict` passes (`0` violations)
 - [ ] `python3 scripts/check_spills.py <build_dir> --strict-hot` passes (`0` hot spills — required for `.cu`/`.cuh` changes)
-- [ ] `cmake --workflow --preset cpu-tests` passes (+ `cpu-asan`/`cpu-tsan` for host/concurrency changes, `-L l0` & `scripts/racecheck.sh` for CUDA changes)
+- [ ] `cmake --workflow --preset cpu-tests` passes (+ `cpu-asan`/`cpu-tsan` for host/concurrency changes, `-L l0` & `scripts/check_cuda_sanitizers.py` for CUDA changes)
 - [ ] Audited with [BIG_CHIEF_UNSLOP](https://github.com/sfumato-ai/seppia/blob/main/docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](https://github.com/sfumato-ai/seppia/blob/main/docs/CODING_STYLE.md) when triggered (`>= 250` lines, `>= 5` files, or arch/API change)
 - [ ] Third-party dependencies remain permissively licensed and documented in [THIRD_PARTY_NOTICES.txt](https://github.com/sfumato-ai/seppia/blob/main/THIRD_PARTY_NOTICES.txt) (if applicable)

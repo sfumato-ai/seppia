@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function"}], "tool_choice": "required"}
