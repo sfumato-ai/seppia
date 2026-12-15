@@ -22,10 +22,6 @@ namespace {
 using exl3::finish_had_out;
 using exl3::k_had_scale;
 using exl3::ldg_decode_mcg;
-using exl3::load_bf16x4;
-using exl3::load_f16x4;
-using exl3::store_bf16x4;
-using exl3::store_f16x4;
 using exl3::store_f32x4;
 using exl3::tile_words;
 

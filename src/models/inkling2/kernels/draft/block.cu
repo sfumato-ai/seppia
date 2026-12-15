@@ -23,7 +23,7 @@ __device__ __forceinline__ float rms_scale(const float (&x)[8], float* scratch) 
     float ss = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) ss += x[j] * x[j];
-    const float total = block_reduce_sum(ss, scratch);
+    const float total = block_reduce_sum_dyn(ss, scratch);
     return rsqrtf(total / static_cast<float>(k_hidden) + k_eps);
 }
 
@@ -58,7 +58,7 @@ __device__ __forceinline__ uint4 mix_row(const uint16_t* taps, int col, const fl
 }
 
 __device__ __forceinline__ void load_alpha_row(const uint16_t* alpha, int part, float (&a)[4]) {
-    const uint4 v = ld_weight_cg(alpha + 8 * (part >> 1));
+    const uint4 v = pdl_load_dep_u4<true>(alpha + 8 * (part >> 1));
     float f[8];
     unpack_bf16x8(v, f);
     const bool hi = (part & 1) != 0;
@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(k_row_threads)
     pdl_trigger();
     const int row = blockIdx.x;
     const int col = 8 * threadIdx.x;
-    const uint4 wv = ld_weight_cg(weight + col);
+    const uint4 wv = pdl_load_dep_u4<true>(weight + col);
     const float a[4] = {bf16_bits_to_f32(alpha[0]), bf16_bits_to_f32(alpha[1]),
                         bf16_bits_to_f32(alpha[2]), bf16_bits_to_f32(alpha[3])};
     pdl_wait();
@@ -189,15 +189,15 @@ __global__ void __launch_bounds__(k_row_threads)
                            : part == 2 ? layers.ctx_norm_bf16[2]
                            : part == 3 ? w.f_norm
                                        : w.in_norm;
-    const uint4 wv = ld_weight_cg(norm + col);
+    const uint4 wv = pdl_load_dep_u4<true>(norm + col);
     uint4 aux[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (part == 4) {
         if (r == 0) {
-            aux[0] = ld_weight_cg(w.embed_norm + col);
-            aux[1] = ld_weight_cg(w.embed_norm + col + 4);
+            aux[0] = pdl_load_dep_u4<true>(w.embed_norm + col);
+            aux[1] = pdl_load_dep_u4<true>(w.embed_norm + col + 4);
         } else {
-            aux[0] = ld_weight_cg(w.mask_embed + col);
+            aux[0] = pdl_load_dep_u4<true>(w.mask_embed + col);
         }
     } else {
         load_alpha_row(w.alpha, part, a);
@@ -349,7 +349,7 @@ __global__ void __launch_bounds__(k_row_threads)
     __shared__ float scratch[33];
     pdl_trigger();
     const std::size_t at = std::size_t(blockIdx.x) * k_hidden + 8 * threadIdx.x;
-    const uint4 wv = ld_weight_cg(weight + 8 * threadIdx.x);
+    const uint4 wv = pdl_load_dep_u4<true>(weight + 8 * threadIdx.x);
     pdl_wait();
     float x[8];
     unpack_bf16x8(*reinterpret_cast<const uint4*>(res + at), x);
@@ -397,7 +397,7 @@ __global__ void clear_tok_rows_kernel(const int32_t* __restrict__ ids, int count
 }
 
 // 4-bit offset-binary nibbles masked into BF16 [128..143]; adding -136 yields exact [-8..+7] BF16x2.
-__device__ __forceinline__ uint32_t i4_pair_to_bf16x2(uint32_t word, int shift) {
+__device__ __forceinline__ uint32_t i4_strided_pair_to_bf16x2(uint32_t word, int shift) {
     const uint32_t u = lop3_and_or(word >> shift, 0x000F000Fu, 0x43004300u);
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(u), "r"(0x3F803F80u), "r"(0xC308C308u));
@@ -408,17 +408,17 @@ __device__ __forceinline__ void mma_i4_group64(float (&c)[4], uint32_t ax, uint3
                                                uint32_t bx, uint32_t by, const uint4& x0,
                                                const uint4& x1, float sa, float sb) {
     float gc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint32_t af0[4] = {i4_pair_to_bf16x2(ax, 0), i4_pair_to_bf16x2(bx, 0),
-                             i4_pair_to_bf16x2(ax, 4), i4_pair_to_bf16x2(bx, 4)};
+    const uint32_t af0[4] = {i4_strided_pair_to_bf16x2(ax, 0), i4_strided_pair_to_bf16x2(bx, 0),
+                             i4_strided_pair_to_bf16x2(ax, 4), i4_strided_pair_to_bf16x2(bx, 4)};
     mma_m16n8k16_bf16(gc, af0, x0.x, x0.y);
-    const uint32_t af1[4] = {i4_pair_to_bf16x2(ax, 8), i4_pair_to_bf16x2(bx, 8),
-                             i4_pair_to_bf16x2(ax, 12), i4_pair_to_bf16x2(bx, 12)};
+    const uint32_t af1[4] = {i4_strided_pair_to_bf16x2(ax, 8), i4_strided_pair_to_bf16x2(bx, 8),
+                             i4_strided_pair_to_bf16x2(ax, 12), i4_strided_pair_to_bf16x2(bx, 12)};
     mma_m16n8k16_bf16(gc, af1, x0.z, x0.w);
-    const uint32_t af2[4] = {i4_pair_to_bf16x2(ay, 0), i4_pair_to_bf16x2(by, 0),
-                             i4_pair_to_bf16x2(ay, 4), i4_pair_to_bf16x2(by, 4)};
+    const uint32_t af2[4] = {i4_strided_pair_to_bf16x2(ay, 0), i4_strided_pair_to_bf16x2(by, 0),
+                             i4_strided_pair_to_bf16x2(ay, 4), i4_strided_pair_to_bf16x2(by, 4)};
     mma_m16n8k16_bf16(gc, af2, x1.x, x1.y);
-    const uint32_t af3[4] = {i4_pair_to_bf16x2(ay, 8), i4_pair_to_bf16x2(by, 8),
-                             i4_pair_to_bf16x2(ay, 12), i4_pair_to_bf16x2(by, 12)};
+    const uint32_t af3[4] = {i4_strided_pair_to_bf16x2(ay, 8), i4_strided_pair_to_bf16x2(by, 8),
+                             i4_strided_pair_to_bf16x2(ay, 12), i4_strided_pair_to_bf16x2(by, 12)};
     mma_m16n8k16_bf16(gc, af3, x1.z, x1.w);
     c[0] = fmaf(sa, gc[0], c[0]);
     c[1] = fmaf(sa, gc[1], c[1]);

@@ -54,6 +54,14 @@ __device__ __forceinline__ float4 load_bf16x4(const __nv_bfloat16* p) {
                        bf16_hi_to_f32(u.y));
 }
 
+__device__ __forceinline__ void load_bf16x4(const __nv_bfloat16* p, float (&v)[4]) {
+    const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
+    v[0] = bf16_lo_to_f32(u.x);
+    v[1] = bf16_hi_to_f32(u.x);
+    v[2] = bf16_lo_to_f32(u.y);
+    v[3] = bf16_hi_to_f32(u.y);
+}
+
 __device__ __forceinline__ void store_bf16x4(uint16_t* p, const float (&f)[4]) {
     *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]));
 }
@@ -64,6 +72,10 @@ __device__ __forceinline__ void store_bf16x4(uint16_t* p, float a, float b, floa
 
 __device__ __forceinline__ void store_bf16x4(__nv_bfloat16* p, float4 v) {
     *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w));
+}
+
+__device__ __forceinline__ void store_bf16x4(__nv_bfloat16* p, const float (&v)[4]) {
+    *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]));
 }
 
 __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
@@ -84,6 +96,20 @@ __device__ __forceinline__ uint32_t pack_f16x2(float lo, float hi) {
 
 __device__ __forceinline__ float2 unpack_f16x2(uint32_t u) {
     return __half22float2(*reinterpret_cast<const __half2*>(&u));
+}
+
+__device__ __forceinline__ void load_f16x4(const __half* p, float (&v)[4]) {
+    const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
+    const float2 a = unpack_f16x2(u.x);
+    const float2 b = unpack_f16x2(u.y);
+    v[0] = a.x;
+    v[1] = a.y;
+    v[2] = b.x;
+    v[3] = b.y;
+}
+
+__device__ __forceinline__ void store_f16x4(__half* p, const float (&v)[4]) {
+    *reinterpret_cast<uint2*>(p) = make_uint2(pack_f16x2(v[0], v[1]), pack_f16x2(v[2], v[3]));
 }
 
 __device__ __forceinline__ uint32_t clamped_f16x2(float lo, float hi) {
@@ -176,6 +202,16 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float gelu_tanh_f32(float x) {
+    constexpr float k_sqrt_2_over_pi = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + tanhf(k_sqrt_2_over_pi * fmaf(0.044715f, x * x * x, x)));
+}
+
+__device__ __forceinline__ float gelu_exact_f32(float x) {
+    constexpr float k_inv_sqrt2 = 0.70710678118654752440f;
+    return 0.5f * x * (1.0f + erff(x * k_inv_sqrt2));
+}
+
 __device__ __forceinline__ float softplus_f32(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
@@ -219,6 +255,30 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 
 __device__ __forceinline__ float half_warp_reduce_sum(float v) {
     return group_reduce_sum<16>(v);
+}
+
+template <int k_n_threads = 256>
+__device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float acc = (lane < (k_n_threads >> 5)) ? smem[lane] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+        }
+        if (lane == 0) smem[0] = acc;
+    }
+    __syncthreads();
+    const float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 __device__ __forceinline__ float block_reduce_sum_256(float v, float* sm8) {

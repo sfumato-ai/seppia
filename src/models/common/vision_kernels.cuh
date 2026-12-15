@@ -16,7 +16,6 @@ inline constexpr int k_fa_nw = 4;
 inline constexpr int k_fa_nt = k_fa_nw * 32;
 inline constexpr int k_fa_br = k_fa_nw * 16;
 inline constexpr int k_fa_bc = 64;
-inline constexpr float k_inv_sqrt2 = 0.70710678118654752440f;
 
 struct FloatDD {
     float hi;

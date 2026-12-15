@@ -9,6 +9,7 @@
 #include "core/perf.h"
 #include "kernels/blas/blas.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -26,10 +27,6 @@ namespace {
 
 constexpr int k_threads = 256;
 constexpr std::size_t k_default_scratch_bytes = std::size_t{64} << 20;
-
-unsigned blocks_for(std::size_t n, int threads = k_threads) noexcept {
-    return static_cast<unsigned>(math::ceil_div(n, static_cast<std::size_t>(threads)));
-}
 
 template <class WeightT>
 __device__ __forceinline__ float load_weight(const WeightT* p, std::size_t i) {
@@ -300,14 +297,14 @@ const __nv_bfloat16* materialize_strip(const Factors& f, int r0, int m, int eff_
             bf16_gemm_nt(w1_a, w1_b, d1, m, cols, f.loha.r1, blas_ws, blas_ws_bytes, stream);
             bf16_gemm_nt(w2_a, w2_b, d2, m, cols, f.loha.r2, blas_ws, blas_ws_bytes, stream);
             const std::size_t n = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols);
-            mul_bf16_inplace_kernel<<<blocks_for(n), k_threads, 0, stream>>>(d1, d2, n);
+            mul_bf16_inplace_kernel<<<kernels::blocks_for(n, k_threads), k_threads, 0, stream>>>(d1, d2, n);
             CUDA_CHECK(cudaGetLastError());
             return d1;
         }
         case AdapterKind::kron: {
             const int row_shift = f.kron.swap_halves ? (eff_rows / 2) : 0;
             const std::size_t n = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols);
-            kron_strip_kernel<<<blocks_for(n), k_threads, 0, stream>>>(
+            kron_strip_kernel<<<kernels::blocks_for(n, k_threads), k_threads, 0, stream>>>(
                 d1, reinterpret_cast<const __nv_bfloat16*>(f.kron.w1),
                 reinterpret_cast<const __nv_bfloat16*>(f.kron.w2), r0, m, eff_rows, cols,
                 f.kron.c1, f.kron.r2, f.kron.c2, row_shift);
@@ -426,7 +423,7 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
                 const __nv_bfloat16* delta = materialize_strip(f, r0, m, eff_rows, cols, d1, d2,
                                                                blas_ws, blas_ws_bytes, stream);
                 const std::size_t n = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols);
-                apply_dora_col_kernel<WeightT><<<blocks_for(n), k_threads, 0, stream>>>(
+                apply_dora_col_kernel<WeightT><<<kernels::blocks_for(n, k_threads), k_threads, 0, stream>>>(
                     dst + static_cast<std::size_t>(r0) * cols, delta, col_sq, f.dora_scale, m, cols,
                     f.alpha_scale, f.strength);
                 CUDA_CHECK(cudaGetLastError());
@@ -447,7 +444,7 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
                 const bool vec4 = ((reinterpret_cast<std::uintptr_t>(dst_r) & k_w_vec_mask) == 0) &&
                                   ((reinterpret_cast<std::uintptr_t>(delta) & 7u) == 0);
                 const std::size_t count = vec4 ? math::ceil_div(n, std::size_t{4}) : n;
-                apply_delta_kernel<WeightT><<<blocks_for(count), k_threads, 0, stream>>>(
+                apply_delta_kernel<WeightT><<<kernels::blocks_for(count, k_threads), k_threads, 0, stream>>>(
                     dst_r, delta, n, f.scale, vec4);
             }
             CUDA_CHECK(cudaGetLastError());

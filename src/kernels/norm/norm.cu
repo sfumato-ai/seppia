@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/dispatch.cuh"
 
 #include <cstdint>
 #include <limits>
@@ -107,13 +108,11 @@ add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restr
 enum class ActKind : int { gelu_tanh, gelu_exact, silu };
 
 template <ActKind Kind>
-__device__ __forceinline__ float apply_act(float x) {
+__device__ __forceinline__ float eval_act(float x) {
     if constexpr (Kind == ActKind::gelu_tanh) {
-        constexpr float k_gelu_coeff = 0.7978845608028654f;
-        return 0.5f * x * (1.0f + tanhf(k_gelu_coeff * (x + 0.044715f * x * x * x)));
+        return gelu_tanh_f32(x);
     } else if constexpr (Kind == ActKind::gelu_exact) {
-        constexpr float k_inv_sqrt2 = 0.7071067811865475f;
-        return 0.5f * x * (1.0f + erff(x * k_inv_sqrt2));
+        return gelu_exact_f32(x);
     } else {
         return silu_f32(x);
     }
@@ -123,7 +122,7 @@ template <class T, ActKind Kind>
 __global__ void __launch_bounds__(k_block_threads)
 act_inplace_kernel(T* __restrict__ x, std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
-    if (i < count) x[i] = from_f32<T>(apply_act<Kind>(to_f32(x[i])));
+    if (i < count) x[i] = from_f32<T>(eval_act<Kind>(to_f32(x[i])));
 }
 
 template <class T>
@@ -146,12 +145,6 @@ swiglu_split_kernel(const T* gate, const T* __restrict__ up, T* out, std::size_t
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * k_block_threads + threadIdx.x;
     if (i >= count) return;
     out[i] = from_f32<T>(silu_f32(to_f32(gate[i])) * to_f32(up[i]));
-}
-
-unsigned blocks_for(std::size_t items, int per_block) {
-    const std::size_t n = math::ceil_div(items, static_cast<std::size_t>(per_block));
-    SEPPIA_CHECK(n <= std::numeric_limits<unsigned>::max(), "norm: grid size exceeds UINT_MAX");
-    return static_cast<unsigned>(n);
 }
 
 template <bool CenterMean, class ActT, class WeightT>

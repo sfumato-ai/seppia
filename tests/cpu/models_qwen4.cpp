@@ -698,14 +698,9 @@ void test_mtp_window() {
     SEPPIA_TEST_EQ(restored.reanchor_for_prompt(119124, 24), 0);
     SEPPIA_TEST_EQ(restored.pos_base, 119100);
 
-    const std::array<int32_t, 1> legacy_ok{5000};
-    SEPPIA_TEST_CHECK(restored.can_adopt_meta(legacy_ok));
-    SEPPIA_TEST_CHECK(restored.decode_meta(legacy_ok, pos, base));
-    SEPPIA_TEST_EQ(pos, 5000);
-    SEPPIA_TEST_EQ(base, 0);
-
-    const std::array<int32_t, 1> legacy_oob{623974};
-    SEPPIA_TEST_CHECK(!restored.can_adopt_meta(legacy_oob));
+    const std::array<int32_t, 1> short_meta{5000};
+    SEPPIA_TEST_CHECK(!restored.can_adopt_meta(short_meta));
+    SEPPIA_TEST_CHECK(!restored.decode_meta(short_meta, pos, base));
 
     const std::array<int32_t, 2> bad_span{119123, 50000};
     SEPPIA_TEST_CHECK(!restored.can_adopt_meta(bad_span));

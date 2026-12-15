@@ -101,6 +101,9 @@ constexpr bool is_sealed(Format fmt) noexcept {
            fmt == Format::seal3 || fmt == Format::seal2;
 }
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
 constexpr int seal_boundary(int tokens) noexcept {
     if (tokens < k_seal_sink_tokens + k_seal_eff_tail_tokens) {
         return tokens < k_seal_sink_tokens ? (tokens > 0 ? tokens : 0) : k_seal_sink_tokens;

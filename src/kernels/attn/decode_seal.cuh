@@ -202,7 +202,7 @@ seal_decode_kernel(const SealDecodeParams p) {
     };
 
     const int nb_sink = min(8, nb_total);
-    const int m_cut = seal_boundary_dev(p0);
+    const int m_cut = kv::seal_boundary(p0);
     const int nb_seal_end = max(nb_sink, m_cut / k_seal_blk);
     const int nb_far_raw =
         (p0 > k_rel_extent + k_seal_blk - 1) ? ((p0 - k_rel_extent) / k_seal_blk) : 0;

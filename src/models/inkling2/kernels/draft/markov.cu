@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(k_pre_threads)
     const uint16_t* wr = rnn_w + std::size_t(row) * k_rnn_in + 2 * k_rank;
     uint4 wv[k_pre_per_lane];
 #pragma unroll
-    for (int j = 0; j < k_pre_per_lane; ++j) wv[j] = ld_weight_cg(wr + 8 * (lane + 32 * j));
+    for (int j = 0; j < k_pre_per_lane; ++j) wv[j] = pdl_load_dep_u4<true>(wr + 8 * (lane + 32 * j));
     pdl_wait();
     float acc[k_gamma];
 #pragma unroll
@@ -448,8 +448,8 @@ __device__ __forceinline__ void markov_load_rnn_row(
     for (int g = 0; g < 3; ++g) {
         const int row = g * k_rank + rnn_row;
         const uint16_t* wr = rnn_w + std::size_t(row) * k_rnn_in;
-        wa_reg[g] = ld_weight_cg(wr + 8 * lane);
-        wb_reg[g] = ld_weight_cg(wr + k_rank + 8 * lane);
+        wa_reg[g] = pdl_load_dep_u4<true>(wr + 8 * lane);
+        wb_reg[g] = pdl_load_dep_u4<true>(wr + k_rank + 8 * lane);
         rb_reg[g] = bf16_bits_to_f32(rnn_b[row]);
     }
 }
@@ -919,7 +919,7 @@ __global__ void __launch_bounds__(256, 2)
                 const int at = (k_gamma - 1) * k_candidates + m * 256 + t;
                 sum_e += __expf(cand_logits[at] - m_last);
             }
-            const float s_last = block_reduce_sum(sum_e, scratch);
+            const float s_last = block_reduce_sum_dyn(sum_e, scratch);
             if (t < k_gamma) {
                 const float s_all = t < k_gamma - 1 ? sum_buf[t] : s_last;
                 confidences[t] = threshold_conf(1.0f / s_all, min_confidence);
@@ -978,11 +978,11 @@ __global__ void __launch_bounds__(256, 2)
             lv[m] = l;
             max_l = fmaxf(max_l, l);
         }
-        const float m_all = block_reduce_max(max_l, scratch);
+        const float m_all = block_reduce_max_dyn(max_l, scratch);
         float sum_e = 0.0f;
 #pragma unroll
         for (int m = 0; m < k_per; ++m) sum_e += expf(lv[m] - m_all);
-        const float s_all = block_reduce_sum(sum_e, scratch);
+        const float s_all = block_reduce_sum_dyn(sum_e, scratch);
         float qmax = -INFINITY;
         float xv[k_per];
 #pragma unroll
@@ -990,11 +990,11 @@ __global__ void __launch_bounds__(256, 2)
             xv[m] = __fdiv_rn(lv[m], temp);
             qmax = fmaxf(qmax, xv[m]);
         }
-        const float qm = block_reduce_max(qmax, scratch);
+        const float qm = block_reduce_max_dyn(qmax, scratch);
         float qsum = 0.0f;
 #pragma unroll
         for (int m = 0; m < k_per; ++m) qsum += expf(__fsub_rn(xv[m], qm));
-        const float qs = block_reduce_sum(qsum, scratch);
+        const float qs = block_reduce_sum_dyn(qsum, scratch);
         if (t == 0) {
             confidences[i] = threshold_conf(1.0f / s_all, min_confidence);
             qstats[2 * i] = qm;

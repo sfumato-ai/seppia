@@ -35,7 +35,7 @@ using seppia::kernels::common::warp_bitonic_merge32_desc;
 using seppia::kernels::common::warp_bitonic_sort32_asc;
 
 // 0x4300|q encodes exact bf16 (128+q) for q in [0..15]; subtracting 136 (0x4308) yields exact (q-8).
-__device__ __forceinline__ uint32_t i4_pair_to_bf16x2(uint32_t byte_pair) {
+__device__ __forceinline__ uint32_t i4_byte_to_bf16x2(uint32_t byte_pair) {
     const uint32_t packed =
         (byte_pair & 0x000Fu) | ((byte_pair & 0x00F0u) << 12) | 0x43004300u;
     const uint32_t bias_bits = 0x43084308u;
@@ -256,13 +256,13 @@ int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                                     : make_uint4(0u, 0u, 0u, 0u);
                 float gacc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 const uint32_t af0[4] = {
-                    i4_pair_to_bf16x2(aw[s]), i4_pair_to_bf16x2(bw[s]),
-                    i4_pair_to_bf16x2(aw[s] >> 8), i4_pair_to_bf16x2(bw[s] >> 8),
+                    i4_byte_to_bf16x2(aw[s]), i4_byte_to_bf16x2(bw[s]),
+                    i4_byte_to_bf16x2(aw[s] >> 8), i4_byte_to_bf16x2(bw[s] >> 8),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af0, xv.x, xv.y);
                 const uint32_t af1[4] = {
-                    i4_pair_to_bf16x2(aw[s] >> 16), i4_pair_to_bf16x2(bw[s] >> 16),
-                    i4_pair_to_bf16x2(aw[s] >> 24), i4_pair_to_bf16x2(bw[s] >> 24),
+                    i4_byte_to_bf16x2(aw[s] >> 16), i4_byte_to_bf16x2(bw[s] >> 16),
+                    i4_byte_to_bf16x2(aw[s] >> 24), i4_byte_to_bf16x2(bw[s] >> 24),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af1, xv.z, xv.w);
                 if (valid_a) {
@@ -371,13 +371,13 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                 const uint4 xv = lx ? __ldg(reinterpret_cast<const uint4*>(x_grp + s * 8))
                                     : make_uint4(0u, 0u, 0u, 0u);
                 const uint32_t af0[4] = {
-                    i4_pair_to_bf16x2(aw[s]), i4_pair_to_bf16x2(bw[s]),
-                    i4_pair_to_bf16x2(aw[s] >> 8), i4_pair_to_bf16x2(bw[s] >> 8),
+                    i4_byte_to_bf16x2(aw[s]), i4_byte_to_bf16x2(bw[s]),
+                    i4_byte_to_bf16x2(aw[s] >> 8), i4_byte_to_bf16x2(bw[s] >> 8),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af0, xv.x, xv.y);
                 const uint32_t af1[4] = {
-                    i4_pair_to_bf16x2(aw[s] >> 16), i4_pair_to_bf16x2(bw[s] >> 16),
-                    i4_pair_to_bf16x2(aw[s] >> 24), i4_pair_to_bf16x2(bw[s] >> 24),
+                    i4_byte_to_bf16x2(aw[s] >> 16), i4_byte_to_bf16x2(bw[s] >> 16),
+                    i4_byte_to_bf16x2(aw[s] >> 24), i4_byte_to_bf16x2(bw[s] >> 24),
                 };
                 seppia::kernels::mma_m16n8k16_bf16(gacc, af1, xv.z, xv.w);
             }

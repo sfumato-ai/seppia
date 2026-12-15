@@ -58,14 +58,6 @@ __device__ __forceinline__ void unrotate_seal(float (&x)[4], int lane) {
     for (int e = 0; e < 4; ++e) x[e] *= seal_sign(4 * lane + e) * k_rsqrt_d;
 }
 
-__device__ __forceinline__ int seal_boundary_dev(int tokens) {
-    if (tokens < k_seal_sink + k_seal_eff_tail) {
-        return tokens < k_seal_sink ? (tokens > 0 ? tokens : 0) : k_seal_sink;
-    }
-    const int stage = ((tokens + k_seal_blk - 1) / k_seal_blk) * k_seal_blk;
-    return stage - k_seal_eff_tail;
-}
-
 template <int B_K, int B_V>
 struct SealTag {
     static constexpr int k_bk = B_K;

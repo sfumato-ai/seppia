@@ -1065,7 +1065,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     const int eff_splits = (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
     if (sp >= eff_splits) return;
 
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(cache_len) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(cache_len) : 0;
 
     for (int step = 0; step < 2; ++step) {
         const int r = step * k_tc_nw + warp;
@@ -1512,7 +1512,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         }
     }
 
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(max_ctx) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(max_ctx) : 0;
 
     const int eff_splits =
         (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
@@ -1688,7 +1688,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int ctx_len = static_cast<int>(p0 + mi + 1);
     const int cache_len = static_cast<int>(p0 + m);
-    const int boundary = Tag::k_is_seal ? seal_boundary_dev(cache_len) : 0;
+    const int boundary = Tag::k_is_seal ? kv::seal_boundary(cache_len) : 0;
 
     const int n_pool_blocks =
         (tree_attn_mask != nullptr ? static_cast<int>(p0) : ctx_len) / compress_ratio;

@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/math.h"
 #include "kernels/common/attr_cache.h"
 
 #include <cuda_runtime.h>
@@ -66,6 +67,12 @@ inline void bool_pack_step(Fn&& fn, std::tuple<Cs...>, bool b, Rest... rest) {
 }
 
 }  // namespace detail
+
+inline unsigned blocks_for(std::size_t items, int per_block) {
+    const std::size_t n = math::ceil_div(items, static_cast<std::size_t>(per_block));
+    SEPPIA_CHECK(n <= std::numeric_limits<unsigned>::max(), "kernels: grid size exceeds UINT_MAX");
+    return static_cast<unsigned>(n);
+}
 
 template <class Fn>
 inline void dispatch_bool(bool flag, Fn&& fn) {
