@@ -27,6 +27,8 @@ struct ServerOptions {
     bool structured_outputs = true;
     int thinking_answer_reserve_tokens = 0;
     int thinking_loop_ngram_tokens = 0;
+    std::string thinking_close_note{text::k_default_thinking_close_note};
+    std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string cors_origin = "*";
 };
@@ -70,6 +72,8 @@ class ChatService {
     const bool structured_outputs_;
     const int thinking_answer_reserve_tokens_;
     const int thinking_loop_ngram_tokens_;
+    const std::string thinking_close_note_;
+    const std::string thinking_loop_note_;
     const int64_t created_;
     text::GrammarEngine grammar_;
     Scheduler scheduler_;

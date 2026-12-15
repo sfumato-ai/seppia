@@ -225,6 +225,8 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
       structured_outputs_(options.structured_outputs),
       thinking_answer_reserve_tokens_(options.thinking_answer_reserve_tokens),
       thinking_loop_ngram_tokens_(options.thinking_loop_ngram_tokens),
+      thinking_close_note_(std::move(options.thinking_close_note)),
+      thinking_loop_note_(std::move(options.thinking_loop_note)),
       created_(static_cast<int64_t>(std::time(nullptr))),
       grammar_(fmt),
       scheduler_(engine, fmt.stop_ids(), options.max_queue) {
@@ -335,6 +337,9 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
             const text::ThinkingGuardOptions guard_opts{
                 .budget_tokens = budget_tokens,
                 .loop_ngram_tokens = thinking_loop_ngram_tokens_,
+                .max_new_tokens = parsed.max_new_tokens,
+                .close_note = thinking_close_note_,
+                .loop_note = thinking_loop_note_,
             };
             parsed.sampling.constraint = grammar_.wrap_thinking_guard(
                 guard_opts, parsed.prefill_ids, std::move(inner_constraint));

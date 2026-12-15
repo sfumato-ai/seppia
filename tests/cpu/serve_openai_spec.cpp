@@ -343,16 +343,20 @@ void test_responses_and_anthropic_extensions() {
 
         const int32_t tok_a = fmt.tokenizer().encode("a", false)[0];
         const int32_t think_close = *fmt.tokenizer().token_id("</think>");
+        std::vector<int32_t> close_seq =
+            fmt.tokenizer().encode("\n\n" + std::string(text::k_default_thinking_close_note), false);
+        close_seq.push_back(think_close);
         const int words = static_cast<int>((fmt.tokenizer().vocab_size() + 31) / 32);
         std::vector<uint32_t> mask(static_cast<std::size_t>(words), 0u);
 
         SEPPIA_TEST_CHECK(!c->is_active() && c->try_accept(tok_a) && c->try_accept(tok_a));
         const int mark = c->checkpoint();
         SEPPIA_TEST_CHECK(c->try_accept(tok_a) && c->is_active() && c->fill_bitmask(mask.data(), words));
-        SEPPIA_TEST_CHECK(bitmask_allows(mask, think_close) && !bitmask_allows(mask, tok_a) && !c->try_accept(tok_a));
+        SEPPIA_TEST_CHECK(bitmask_allows(mask, close_seq[0]) && !bitmask_allows(mask, tok_a) &&
+                          !c->try_accept(tok_a));
         c->rollback_to(mark);
         SEPPIA_TEST_CHECK(!c->is_active() && c->try_accept(tok_a) && c->is_active());
-        SEPPIA_TEST_CHECK(c->try_accept(think_close) && c->is_active());
+        SEPPIA_TEST_CHECK(accepts_all(*c, close_seq) && c->is_active());
         SEPPIA_TEST_CHECK(accepts_all(*c, fmt.tokenizer().encode("{\"ok\":true}<|im_end|>", true)));
 
         Json sreq = req;
@@ -893,15 +897,23 @@ class ConstraintDrivingEngine final : public Engine {
         if (sampling.constraint != nullptr) {
             TokenConstraint& c = *sampling.constraint;
             auto push = [&](int32_t id) { SEPPIA_TEST_CHECK(c.try_accept(id)); out.push_back(id); };
+            std::vector<int32_t> close_seq =
+                tok.encode("\n\n" + std::string(text::k_default_thinking_loop_note), false);
+            close_seq.push_back(think_close);
             for (int i = 0; i < 8; ++i) push(pool[static_cast<std::size_t>(i)]);
             for (int i = 0; i < 7; ++i) push(pool[static_cast<std::size_t>(i)]);
             if (rollback_before_commit_) {
                 const int mark = c.checkpoint();
-                SEPPIA_TEST_CHECK(c.try_accept(pool[7]) && c.try_accept(think_close));
+                SEPPIA_TEST_CHECK(c.try_accept(pool[7]));
+                for (int32_t id : close_seq) SEPPIA_TEST_CHECK(c.try_accept(id));
                 c.rollback_to(mark);
             }
             push(commit_loop_ ? pool[7] : pool[12]);
-            push(think_close);
+            if (commit_loop_) {
+                for (int32_t id : close_seq) push(id);
+            } else {
+                push(think_close);
+            }
             for (int32_t id : tok.encode("done", false)) push(id);
             out.push_back(im_end);
         } else {
@@ -1023,6 +1035,20 @@ void test_thinking_answer_reserve_and_loop_guard() {
         c->commit();
         SEPPIA_TEST_CHECK(c->is_active());
         SEPPIA_TEST_EQ(note_count(), std::size_t{1});
+    }
+
+    {
+        serve::ServerOptions opts;
+        opts.max_model_len = 32768;
+        opts.thinking_answer_reserve_tokens = 512;
+        opts.thinking_close_note.clear();
+        TestServer ts(make_reply_cfg("qwen4-raw", fmt, "ok</think>answer<|im_end|>", 32768), fmt, opts);
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-raw", "hi", {{"max_completion_tokens", 128}, {"thinking_budget_tokens", 4}}));
+        const auto c = ts.engine.calls().back().sampling.constraint;
+        SEPPIA_TEST_CHECK(c != nullptr);
+        for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
+        SEPPIA_TEST_CHECK(c->is_active() && c->try_accept(*tok.token_id("</think>")) && !c->is_active());
     }
 
     for (bool stream : {false, true}) {

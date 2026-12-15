@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/engine.h"
+#include "text/grammar.h"
 
 #include <functional>
 #include <optional>
@@ -159,7 +160,9 @@ struct ServeFlags {
     std::string model_id;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
-    std::string thinking_loop_guard_opt = "off";
+    std::string thinking_loop_guard_opt = "on";
+    std::string thinking_close_note{text::k_default_thinking_close_note};
+    std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string api_key_file;
     std::string cors_origin = "*";

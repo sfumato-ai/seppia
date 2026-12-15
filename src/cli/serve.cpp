@@ -153,6 +153,8 @@ int serve(int argc, char** argv) {
         srv_opts.structured_outputs = (so_lower == "on");
         srv_opts.thinking_answer_reserve_tokens = f.thinking_answer_reserve_tokens;
         srv_opts.thinking_loop_ngram_tokens = thinking_loop_ngram_tokens;
+        srv_opts.thinking_close_note = f.thinking_close_note;
+        srv_opts.thinking_loop_note = f.thinking_loop_note;
         srv_opts.api_key = api_key;
         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));
         srv_opts.cors_origin =
