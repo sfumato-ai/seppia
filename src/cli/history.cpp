@@ -508,7 +508,7 @@ std::optional<Snippet> parse_opencode_part(std::string_view part_json, const Fil
 
 fs::path opencode_root() {
     if (const std::string xdg = os::env_var("XDG_DATA_HOME"); !xdg.empty()) {
-        return fs::path(xdg) / "opencode";
+        return os::path_from_utf8(xdg) / "opencode";
     }
     return os::home_dir() / ".local" / "share" / "opencode";
 }

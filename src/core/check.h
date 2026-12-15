@@ -23,6 +23,8 @@ namespace seppia::detail {
     throw std::runtime_error(std::move(out));
 }
 
+inline bool as_bool(bool v) noexcept { return v; }
+
 [[noreturn]] inline void unreachable_hit(const char* file, int line) noexcept {
     std::fprintf(stderr, "%s:%d: unreachable\n", file, line);
     std::abort();
@@ -30,9 +32,10 @@ namespace seppia::detail {
 
 }  // namespace seppia::detail
 
-#define SEPPIA_CHECK(cond, msg)                                                           \
-    do {                                                                                  \
-        if (!(cond)) ::seppia::detail::check_failed(#cond, (msg), __FILE__, __LINE__);    \
+#define SEPPIA_CHECK(cond, msg)                                                                   \
+    do {                                                                                          \
+        if (!::seppia::detail::as_bool(static_cast<bool>(cond)))                                  \
+            ::seppia::detail::check_failed(#cond, (msg), __FILE__, __LINE__);                     \
     } while (false)
 
 #define SEPPIA_UNREACHABLE() ::seppia::detail::unreachable_hit(__FILE__, __LINE__)

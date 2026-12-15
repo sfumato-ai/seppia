@@ -1159,8 +1159,8 @@ Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream = nullptr) {
                 CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
                                            k_done_bytes, zstream));
             } else {
-                CUDA_CHECK(
-                    cudaMemset(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0, k_done_bytes));
+                CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
+                                           k_done_bytes, nullptr));
                 cuda::sync_setup(nullptr);
             }
             ptrs[d].store(base, std::memory_order_release);

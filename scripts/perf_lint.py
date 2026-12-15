@@ -48,14 +48,49 @@ COMMON_MODELS_DIR = "src/models/common/"
 REGISTRY_FILE = "src/models/common/registry.cpp"
 GETENV_ALLOWED_PREFIXES = ("src/cli/", "src/engine/options.cpp", "src/core/os.", "src/core/os/")
 LT_ALLOWED_FILES = {"src/kernels/blas/blas.cpp"}
+RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
+PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
+
+PERF_SHADOW_FIELDS = (
+    "decode_graph",
+    "spec_graph",
+    "l2_hints",
+    "prefill_gemm_pin",
+    "sliding_l2_split",
+    "moe_mma",
+    "kv_format",
+    "reuse",
+    "reused",
+    "prefilled",
+    "generated",
+    "accept",
+    "prefill",
+    "decode",
+    "ttft",
+    "total",
+    "vram",
+)
+NOTE_SHADOW_RE = re.compile(
+    r'\bnote\s*\(\s*"(' + "|".join(re.escape(f) for f in PERF_SHADOW_FIELDS) + r')"'
+)
+RAW_PERF_LOG_RE = re.compile(
+    r'\b(?:log::(?:info|warn|error|debug|record)|std::(?:fprintf|printf|fwrite)|fprintf|printf|fwrite)\s*\([^;\n]*"\[seppia:perf(?::warn)?\]'
+)
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
-INLINE_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/")
-STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"')
-
 DEVICE_SYNC_RE = re.compile(r"\bcudaDeviceSynchronize\s*\(")
 HOT_SYNC_ALLOC_RE = re.compile(
-    r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree|cudaMallocAsync|cudaFreeAsync|cudaMallocManaged)\s*\("
+    r"\b(cudaStreamSynchronize|cudaMalloc|cudaFree|cudaMallocAsync|cudaFreeAsync|cudaMallocManaged"
+    r"|cudaMemcpy|cudaMemset|cudaMemcpy2D|cudaMemset2D)\s*\("
+)
+UNCHECKED_CUDA_CALL_RE = re.compile(
+    r"\b(cudaEventRecord|cudaStreamWaitEvent|cudaGraphLaunch|cudaGraphInstantiate\w*"
+    r"|cudaLaunchHostFunc|cublasLtMatmul)\s*\("
+)
+NULL_STREAM_ARG_RE = re.compile(
+    r"^(?:nullptr|NULL|0(?:u|ul|ull|l|ll)?|cudaStreamDefault"
+    r"|(?:static_cast|reinterpret_cast)\s*<\s*cudaStream_t\s*>\s*\(\s*(?:nullptr|NULL|0)\s*\))$",
+    re.IGNORECASE,
 )
 HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
@@ -85,17 +120,28 @@ CUDA_SIG_SKIP = frozenset(
         "return",
     }
 )
+RAW_HOST_PIN_RE = re.compile(r"\b(cudaHostAlloc|cudaMallocHost)\s*\(")
+STICKY_CUDA_ERR_RE = re.compile(r"(?:!=\s*cudaSuccess\b|\bcudaSuccess\s*!=)")
 LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
 STATIC_DEV_MAILBOX_RE = re.compile(
-    r"(?:\bstatic\s+__device__\s+(?!const\b|constexpr\b|__constant__\b)"
-    r"|\b__device__\s+static\s+(?!const\b|constexpr\b|__constant__\b)"
-    r"|\b__device__\s+(?!const\b|constexpr\b|__constant__\b|inline\b|__forceinline__\b|__host__\b)(?:alignas\s*\([^)]*\)\s*)?[^(;]*\[)"
+    r"(?:\bstatic\s+(?:void|char|int|unsigned|float|double|std::(?:byte|u?int\d+_t)|__nv_bfloat16|__half)\s*\*\s*(?:d_|dev_)\w*"
+    r"|\bstatic\s+__device__\s+(?!const\b|constexpr\b|__constant__\b|__forceinline__|__noinline__)"
+    r"|\b__device__\s+static\s+(?!const\b|constexpr\b|__constant__\b|__forceinline__|__noinline__)"
+    r"|\b__device__\s+(?!const\b|constexpr\b|__constant__\b|inline\b|__forceinline__\b|__noinline__\b|__host__\b)(?:alignas\s*\([^)]*\)\s*)?[^(;]*\[)"
 )
 UNBOUNDED_PIN_RE = re.compile(
     r"(?:\b(?:PinnedHost|MappedHost)(?:\s+\w+)?\s*[({](?!\s*[)}])"
     r"|\bmake_unique\s*<\s*(?:[\w:]+::)?(?:PinnedHost|MappedHost)\s*>\s*[({](?!\s*[)}])"
     r"|\bcuda(?:HostRegister|HostAlloc|MallocHost)\s*\()"
+)
+ZERO_HEADROOM_CALL_RE = re.compile(
+    r"\b(try_pin|try_map|PinnedHost(?:\s+[A-Za-z_]\w*)?|make_unique\s*<\s*(?:[\w:]+::)?PinnedHost\s*>)\s*\("
+)
+WIN32_NARROW_IO_RE = re.compile(r"(?:(?:\bstd::|(?<!\w)::)\s*fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
+OPT_DATA_MEMCPY_RE = re.compile(
+    r"\b(?:std::memcpy|memcpy|cudaMemcpy(?:Async)?)\s*\([^;\n]*"
+    r"\b([A-Za-z_]\w*)(?:\.value\s*\(\s*\)\s*\.\s*data|->\s*data)\s*\(\s*\)"
 )
 
 LAYER_INCLUDE_LEAK_RE = {
@@ -353,7 +399,6 @@ def _parse_lambdas(masked: str) -> list[tuple[int, int, int, bool]]:
         if cap_end <= cap_start + 1 or cap_end > n:
             i += 1
             continue
-        # Reject C++ attributes [[...]]
         if cap_start + 1 < n and masked[cap_start + 1] == "[":
             i = cap_end
             continue
@@ -418,7 +463,6 @@ def find_msvc_nested_lambda_captures(
         ]
         if not children:
             continue
-        # Extract constexpr locals declared in the outer lambda outside any child lambda
         outer_chars = list(masked[o_start:o_end])
         for i_cap, _, i_end in children:
             for k in range(max(0, i_cap - o_start), min(len(outer_chars), i_end - o_start)):
@@ -485,26 +529,54 @@ def resolve_pdl_waits(
     return by_file, by_name
 
 
-def strip_line_comment(raw: str) -> str:
-    in_str = False
-    esc = False
-    i = 0
-    n = len(raw)
-    while i < n:
-        ch = raw[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
-            return raw[:i]
-        i += 1
-    return raw
+def has_zero_headroom_pin(code: str) -> bool:
+    for m in ZERO_HEADROOM_CALL_RE.finditer(code):
+        callee = m.group(1).strip()
+        prefix = code[: m.start()].rstrip()
+        if callee == "PinnedHost" and (
+            prefix.endswith(("explicit", "~", "::"))
+            or re.search(r"(?:^|[;{}])\s*(?:explicit\s+)?$", prefix)
+        ):
+            continue
+        if callee.startswith("PinnedHost ") and re.search(r"\b(?:struct|class|using|return)\s*$", prefix):
+            continue
+        i = m.end()
+        depth = 1
+        args: list[str] = []
+        start = i
+        while i < len(code) and depth > 0:
+            ch = code[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    args.append(code[start:i].strip())
+            elif ch == "," and depth == 1:
+                args.append(code[start:i].strip())
+                start = i + 1
+            i += 1
+        if depth != 0:
+            continue
+        after_close = code[i:].lstrip()
+        if callee.startswith("PinnedHost ") and (
+            after_close.startswith(("{", "const", "noexcept", "->"))
+            or (
+                args
+                and re.match(
+                    r"^(?:const\s+)?(?:[\w:]+(?:<[^>]*>)?\s*[*&]?\s+)[A-Za-z_]\w*(?:\s*=.*)?$",
+                    args[0],
+                )
+            )
+        ):
+            continue
+        # PinnedHost(bytes) defaults headroom_bytes = 0; try_pin/try_map default to 512 MiB.
+        if callee != "try_pin" and callee != "try_map":
+            if len(args) == 1 and args[0] and not args[0].startswith(("const ", "PinnedHost", "std::move")):
+                return True
+        if len(args) >= 2 and re.fullmatch(r"0(?:u|ul|ull|l|ll)?", args[1], re.IGNORECASE):
+            return True
+    return False
 
 
 def is_allowed(lines: list[str], idx: int) -> bool:
@@ -519,6 +591,112 @@ def is_allowed(lines: list[str], idx: int) -> bool:
 
 def has_nearby(lines: list[str], idx: int, tokens: tuple[str, ...], window: int) -> bool:
     return any(any(t in lines[j] for t in tokens) for j in range(max(0, idx - window), min(len(lines), idx + window + 1)))
+
+
+def has_sticky_clear(lines: list[str], idx: int) -> bool:
+    for j in range(idx, min(len(lines), idx + 9)):
+        if "cudaGetLastError" in lines[j]:
+            return True
+    for j in range(idx, min(len(lines), idx + 3)):
+        if "CUDA_CHECK(" in lines[j] or "throw " in lines[j]:
+            return True
+    return False
+
+
+def _first_call_arg(masked: str, open_paren_pos: int) -> str:
+    n = len(masked)
+    i = open_paren_pos + 1
+    paren = 1
+    brace = bracket = angle = 0
+    start = i
+    while i < n and paren > 0:
+        ch = masked[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+            if paren == 0:
+                return masked[start:i].strip()
+        elif ch == "{":
+            brace += 1
+        elif ch == "}" and brace > 0:
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]" and bracket > 0:
+            bracket -= 1
+        elif ch == "<" and paren == 1 and brace == 0 and bracket == 0:
+            angle += 1
+        elif ch == ">" and angle > 0 and paren == 1 and brace == 0 and bracket == 0:
+            angle -= 1
+        elif ch == "," and paren == 1 and brace == 0 and bracket == 0 and angle == 0:
+            return masked[start:i].strip()
+        i += 1
+    return ""
+
+
+def _is_cuda_call_checked(masked: str, call_start: int, open_paren_pos: int) -> bool:
+    stmt_start = max(
+        masked.rfind(";", 0, call_start),
+        masked.rfind("{", 0, call_start),
+        masked.rfind("}", 0, call_start),
+    ) + 1
+    prefix = masked[stmt_start:call_start]
+    open_stack: list[int] = []
+    for pos, ch in enumerate(prefix):
+        if ch == "(":
+            open_stack.append(pos)
+        elif ch == ")" and open_stack:
+            open_stack.pop()
+    if open_stack:
+        before_paren = prefix[: open_stack[-1]].rstrip()
+        if re.search(r"\bstatic_cast\s*<\s*void\s*>$", before_paren):
+            return False
+        return True
+
+    trimmed = prefix.rstrip()
+    if re.search(r"(?:cudaError_t|cublasStatus_t)\s*$", trimmed):
+        return True
+    if re.search(r"(?:=|return|&&|\|\||!|==|!=|\?|:)\s*$", trimmed):
+        return True
+
+    call_end = _skip_balanced(masked, open_paren_pos, "(", ")")
+    tail = masked[call_end:].lstrip()
+    if tail.startswith(("==", "!=")):
+        return True
+    return False
+
+
+def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
+    """Detect unchecked critical CUDA/cuBLASLt calls and literal null-stream cudaLaunchHostFunc()."""
+    findings: list[Finding] = []
+    for m in UNCHECKED_CUDA_CALL_RE.finditer(masked):
+        fn = m.group(1)
+        open_pos = m.end() - 1
+        ln = masked.count("\n", 0, m.start()) + 1
+        if is_allowed(raw_lines, ln - 1):
+            continue
+        if fn == "cudaLaunchHostFunc":
+            arg0 = _first_call_arg(masked, open_pos)
+            if NULL_STREAM_ARG_RE.fullmatch(arg0):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "default-stream-host-func",
+                        "cudaLaunchHostFunc() on literal null/default stream serializes all legacy streams; pass an explicit stream",
+                    )
+                )
+        if not _is_cuda_call_checked(masked, m.start(), open_pos):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "unchecked-cuda-error",
+                    f"unchecked {fn}() return value; wrap in CUDA_CHECK()/kernels::blas::check() or inspect cudaError_t",
+                )
+            )
+    return findings
 
 
 def layer_of(rel: str) -> str | None:
@@ -540,12 +718,19 @@ def scan_file(
     root: Path = ROOT,
     device_ranges: list[tuple[int, int]] | None = None,
     lines: list[str] | None = None,
+    comment_free: str | None = None,
+    masked: str | None = None,
 ) -> list[Finding]:
     rel = path.relative_to(root).as_posix()
-    if lines is None:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if lines is None or comment_free is None or masked is None:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if lines is None:
+            lines = text.splitlines()
+        if comment_free is None or masked is None:
+            comment_free, masked = strip_comments_and_mask(text)
+    cf_lines = comment_free.split("\n")
+    mk_lines = masked.split("\n")
     out: list[Finding] = []
-    in_block = False
     is_hot = rel.startswith(HOT_DIRS)
     is_pin = rel.startswith(PIN_DIRS)
     is_getenv_forbidden = not rel.startswith(GETENV_ALLOWED_PREFIXES)
@@ -559,17 +744,8 @@ def scan_file(
         return any(lo <= line_no <= hi for lo, hi in dev_spans)
 
     for idx, raw in enumerate(lines):
-        s = raw.strip()
-        if in_block:
-            in_block = "*/" not in s
-            continue
-        if s.startswith("/*"):
-            in_block = "*/" not in s
-            continue
-        if not s or s.startswith("//"):
-            continue
-        no_comment = INLINE_BLOCK_COMMENT_RE.sub("", strip_line_comment(raw))
-        code = STRING_RE.sub('""', no_comment)
+        no_comment = cf_lines[idx] if idx < len(cf_lines) else ""
+        code = mk_lines[idx] if idx < len(mk_lines) else ""
         if not code.strip():
             continue
         if is_allowed(lines, idx):
@@ -594,6 +770,10 @@ def scan_file(
                     )
         if DEVICE_SYNC_RE.search(code):
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
+        if rel not in RAW_HOST_PIN_ALLOWED_FILES and (m := RAW_HOST_PIN_RE.search(code)):
+            out.append(Finding(rel, ln, "raw-host-pin", f"{m.group(1)}() bypasses cuda::PinnedHost/MappedHost budget/headroom"))
+        if STICKY_CUDA_ERR_RE.search(code) and not has_sticky_clear(lines, idx):
+            out.append(Finding(rel, ln, "sticky-cuda-error", "!= cudaSuccess without cudaGetLastError() within 8 lines leaks sticky CUDA error"))
         if is_hot:
             if m := HOT_SYNC_ALLOC_RE.search(code):
                 out.append(Finding(rel, ln, "hot-path-sync-alloc", f"{m.group(1)}() in hot-path file (use core/ semantic helpers)"))
@@ -608,8 +788,50 @@ def scan_file(
         if is_kernel and STATIC_DEV_MAILBOX_RE.search(code):
             out.append(Finding(rel, ln, "static-device-mailbox", "mutable __device__ global mailbox (use caller Arena workspace)"))
         if is_pin and UNBOUNDED_PIN_RE.search(code):
-            if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "budget", "try_pin"), 25):
+            if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "host_mem_info", "budget", "try_pin", "try_map"), 25):
                 out.append(Finding(rel, ln, "unbounded-pin", "Pinned/mapped host alloc without host-RAM budget check or cuda::try_pin()"))
+        if is_pin and has_zero_headroom_pin(code):
+            out.append(Finding(rel, ln, "zero-headroom-pin", "PinnedHost/try_pin/try_map with 0 headroom (use cuda::k_default_pin_headroom_bytes)"))
+        if not rel.startswith("src/core/os/") and WIN32_NARROW_IO_RE.search(code):
+            out.append(Finding(rel, ln, "win32-narrow-fopen-or-rename", "use os::open_file_write() / os::atomic_replace() instead of raw fopen/fs::rename"))
+        if is_hot and (m := OPT_DATA_MEMCPY_RE.search(code)):
+            ident = m.group(1)
+            if ident != "this":
+                guard = re.compile(
+                    rf"(?:\bif\s*\(\s*!?\s*{re.escape(ident)}\b"
+                    rf"|\b{re.escape(ident)}\s*\?"
+                    rf"|\b{re.escape(ident)}\s*(?:\.|->)\s*(?:has_value|empty|size)\s*\("
+                    rf"|\b{re.escape(ident)}\s*(?:==|!=)\s*(?:nullptr|std::nullopt)\b"
+                    rf"|\bSEPPIA_CHECK\s*\([^;\n]*\b{re.escape(ident)}\b)"
+                )
+                if not any(guard.search(mk_lines[j]) for j in range(max(0, idx - 15), idx + 1)):
+                    out.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "unguarded-optional-data",
+                            f"{ident}->data()/.value().data() read in memcpy/cudaMemcpy without nearby empty/null/has_value guard",
+                        )
+                    )
+        if m := NOTE_SHADOW_RE.search(no_comment):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "note-shadowing-perf-field",
+                    f'perf note("{m.group(1)}", ...) shadows top-level [seppia:perf] field; use a typed recorder or suffixed tag (e.g. "{m.group(1)}_error")',
+                )
+            )
+        if rel not in PERF_LOG_ALLOWED_FILES and RAW_PERF_LOG_RE.search(no_comment):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-seppia-perf-log",
+                    "raw [seppia:perf] log outside src/core/perf.cpp; route through perf::state()",
+                )
+            )
+    out.extend(find_unchecked_cuda_calls(rel, masked, lines))
     return out
 
 
@@ -625,6 +847,7 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
     scan_roots = (root / "src", root / "include")
     files: list[tuple[Path, str]] = []
     funcs_by_file: dict[str, list[CudaFunc]] = {}
+    cf_by_file: dict[str, str] = {}
     masked_by_file: dict[str, str] = {}
     raw_lines_by_file: dict[str, list[str]] = {}
 
@@ -636,12 +859,13 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                 continue
             rel = path.relative_to(root).as_posix()
             files.append((path, rel))
+            text = path.read_text(encoding="utf-8", errors="replace")
+            cf, mk = strip_comments_and_mask(text)
+            cf_by_file[rel] = cf
+            masked_by_file[rel] = mk
+            raw_lines_by_file[rel] = text.splitlines()
             if path.suffix in {".cu", ".cuh"}:
-                text = path.read_text(encoding="utf-8", errors="replace")
-                cf, mk = strip_comments_and_mask(text)
                 funcs_by_file[rel] = index_cuda_functions(cf, mk)
-                masked_by_file[rel] = mk
-                raw_lines_by_file[rel] = text.splitlines()
 
     wait_by_file, wait_global = resolve_pdl_waits(funcs_by_file)
 
@@ -661,9 +885,18 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
             counts["pin_files"] += 1
 
         dev_spans = [(fn.start_line, fn.end_line) for fn in funcs_by_file.get(rel, ())]
-        findings.extend(scan_file(path, root=root, device_ranges=dev_spans, lines=raw_lines_by_file.get(rel)))
+        findings.extend(
+            scan_file(
+                path,
+                root=root,
+                device_ranges=dev_spans,
+                lines=raw_lines_by_file.get(rel),
+                comment_free=cf_by_file.get(rel),
+                masked=masked_by_file.get(rel),
+            )
+        )
 
-        if rel in masked_by_file:
+        if path.suffix in {".cu", ".cuh"}:
             findings.extend(
                 find_msvc_nested_lambda_captures(
                     rel, masked_by_file[rel], raw_lines_by_file[rel], device_ranges=dev_spans
@@ -671,7 +904,7 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
             )
 
         if (
-            rel in masked_by_file
+            path.suffix in {".cu", ".cuh"}
             and rel not in {"src/kernels/common/pdl.cuh", "src/models/inkling2/kernels/draft/device.cuh"}
             and ("pdl_launch" in masked_by_file[rel] or "launch_pdl" in masked_by_file[rel])
         ):

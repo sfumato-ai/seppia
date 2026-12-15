@@ -301,6 +301,7 @@ MappedHost::MappedHost(std::size_t bytes) {
     if (dev_err != cudaSuccess) {
         (void)cudaFreeHost(ptr);
         g_pinned_bytes.fetch_sub(reserved_bytes, std::memory_order_acq_rel);
+        (void)cudaGetLastError();
         CUDA_CHECK(dev_err);
     }
     std::memset(ptr, 0, bytes);

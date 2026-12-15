@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -14,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -975,7 +977,18 @@ SpecStats Inkling2Runtime::run_spec_decode(
         bool* pending;
         ~PendingTreeCommitGuard() noexcept {
             if (*pending && rt->join_event) {
-                (void)cudaStreamWaitEvent(main_s, rt->join_event.get(), 0);
+                const cudaError_t err = cudaStreamWaitEvent(main_s, rt->join_event.get(), 0);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "inkling2: PendingTreeCommitGuard cudaStreamWaitEvent failed: %s",
+                                  cudaGetErrorString(err));
+                    try {
+                        log::warn(msg);
+                    } catch (...) {
+                    }
+                }
             }
             *pending = false;
         }
@@ -1225,6 +1238,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
         pos = next_pos;
         state_->length = pos;
         anchor = round_tokens[static_cast<std::size_t>(round_len - 1)];
+    }
+
+    if (tree_commit_pending && dflash_tree_.join_event) {
+        dflash_tree_.join_event.wait(s);
+        tree_commit_pending = false;
     }
 
     return stats;

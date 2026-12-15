@@ -127,7 +127,9 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
         if (lane == 0) smem[0] = acc;
     }
     __syncthreads();
-    return smem[0];
+    const float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 template <bool HasShared, bool AccumSs, bool HasCvec = false>

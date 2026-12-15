@@ -710,12 +710,12 @@ std::filesystem::path resolve_adapter_path(const std::filesystem::path& path) {
 
 double read_gguf_alpha(const gguf::File& gf, const std::filesystem::path& path) {
     double alpha = 0.0;
-    if (const auto v = gf.kv_f64("adapter.lora.alpha")) {
-        alpha = *v;
-    } else if (const auto v = gf.kv_i64("adapter.lora.alpha")) {
-        alpha = static_cast<double>(*v);
-    } else if (const auto v = gf.kv_u64("adapter.lora.alpha")) {
-        alpha = static_cast<double>(*v);
+    if (const auto v_f64 = gf.kv_f64("adapter.lora.alpha")) {
+        alpha = *v_f64;
+    } else if (const auto v_i64 = gf.kv_i64("adapter.lora.alpha")) {
+        alpha = static_cast<double>(*v_i64);
+    } else if (const auto v_u64 = gf.kv_u64("adapter.lora.alpha")) {
+        alpha = static_cast<double>(*v_u64);
     }
     if (!std::isfinite(alpha) || alpha < 0.0) {
         throw std::runtime_error(os::path_utf8(path) + ": invalid adapter.lora.alpha");

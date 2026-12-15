@@ -817,9 +817,9 @@ bool test_prefill_moe_quant(const GpuContext& ctx, Rng& rng, const ExpertMatrix&
                     out_q[c] = v;
                 } else {
                     const uint32_t b = codes[i];
-                    const uint32_t e = (b >> 3) & 0xFu;
+                    const uint32_t exp = (b >> 3) & 0xFu;
                     const uint32_t m = ((b & 7u) | 8u) << 3;
-                    const uint32_t sh = 15u - e;
+                    const uint32_t sh = 15u - exp;
                     const int mag = static_cast<int>((m + ((1u << sh) >> 1)) >> sh);
                     const int s8 = (b & 0x80u) ? -mag : mag;
                     out_q[c] = static_cast<double>(s8) * 4.0 * sc;

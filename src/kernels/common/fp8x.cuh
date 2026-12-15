@@ -11,7 +11,7 @@
 namespace seppia::kernels::fp8x {
 
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t r;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
@@ -67,7 +67,7 @@ __device__ __forceinline__ uint8_t f32_to_e4m3(float x) {
 }
 
 __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     // PTX packs 2nd source (%1=lo) into bits [7:0] and 1st source (%2=hi) into bits [15:8].
     unsigned short r;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(lo), "f"(hi));

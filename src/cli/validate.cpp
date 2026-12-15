@@ -1,6 +1,7 @@
 #include "cli/args.h"
 #include "cli/bench_suite.h"
 #include "cli/commands.h"
+#include "core/os.h"
 #include "core/parse.h"
 #include "engine/validate.h"
 #include "seppia/engine.h"
@@ -638,7 +639,7 @@ int validate(int argc, char** argv) {
             return run_gen_prompts(base, f.prompts_path, f.gen_tokens, f.effort, f.temperature, f.json_out);
         }
 
-        const std::filesystem::path golden_dir(f.golden);
+        const std::filesystem::path golden_dir = os::path_from_utf8(f.golden);
         if (!base.edit.ablation_path.has_value()) {
             const std::filesystem::path fallback_ablation = golden_dir / "ablation.safetensors";
             if (std::filesystem::exists(fallback_ablation)) base.edit.ablation_path = fallback_ablation;

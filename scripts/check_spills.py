@@ -1,9 +1,29 @@
 #!/usr/bin/env python3
-"""Law 4 Zero-Spill Gate (cuobjdump --dump-resource-usage + --dump-sass)."""
+"""Law 4 Zero-Spill Gate (cuobjdump --dump-resource-usage + --dump-sass + --dump-elf).
+
+A spill means a value moved through local memory, so the gate keys on `STL`/`LDL` (plus static
+`LOCAL` bytes). A non-zero `STACK` that no SASS instruction ever touches is a ptxas reservation —
+it is reported in its own section instead of being counted as a spill.
+
+Each hot row is annotated with the register budget ptxas was held to (`EIATTR_MAXREG_COUNT` from
+`--dump-elf`), so a reviewer can tell "ptxas left registers unused" from "this kernel is already at
+its `__launch_bounds__` ceiling, so only fewer live values can clear it".
+
+`--baseline FILE` turns the report into a ratchet: the spills listed in the file are reported as
+`BASELINE` and `--strict-hot` then fails only on spills that are new or that got worse, so CI can
+block new debt while a set of known, hardware-blocked spills is still being cleaned up.
+"""
 
 from __future__ import annotations
 
-import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 ARCH_RE = re.compile(r"^\s*(?:arch\s*=\s*|code for\s+)(sm_\w+)\s*$")
@@ -11,6 +31,13 @@ RES_FUNC_RE = re.compile(r"^\s*Function\s+([^\s:]+)\s*:\s*$")
 RES_LINE_RE = re.compile(r"REG:(\d+).*?STACK:(\d+).*?SHARED:(\d+).*?LOCAL:(\d+)")
 SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)\s*$")
 SASS_OP_RE = re.compile(r"/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]+)")
+ELF_SECTION_RE = re.compile(r"^\.nv\.info\.(\S+)$")
+ELF_ATTR_RE = re.compile(r"^Attribute:\s+(EIATTR_[A-Z0-9_]+)$")
+ELF_VALUE_RE = re.compile(r"^Value:\s+(.*)$")
+# `EIATTR_MAXREG_COUNT` is the budget ptxas was held to (255 when the kernel has none) and
+# `EIATTR_MAX_THREADS` the launch-block shape it was compiled for.
+ELF_REG_BUDGET = "EIATTR_MAXREG_COUNT"
+ELF_BLOCK_SHAPE = "EIATTR_MAX_THREADS"
 
 COLD_ALLOWLIST = (
     "calibrate_", "hessian_", "gptq", "quantize_weight", "dequantize_weight",
@@ -31,13 +58,25 @@ def find_tool(name: str, explicit: str | None = None) -> str:
     raise FileNotFoundError(f"Required tool '{name}' not found in PATH or /usr/local/cuda/bin")
 
 
+# MSVC/Ninja (Windows) names CUDA objects `*.cu.obj`; POSIX toolchains use `*.cu.o`.
+CU_OBJECT_GLOBS = ("*.cu.o", "*.cu.obj")
+
+
+def _discover_cuda_objects(root: Path) -> list[Path]:
+    found: dict[Path, None] = {}
+    for pattern in CU_OBJECT_GLOBS:
+        for c in root.rglob(pattern):
+            found[c] = None
+    return sorted(found)
+
+
 def discover_targets(paths: list[str], include_tests: bool) -> list[Path]:
     out: dict[Path, None] = {}
     for raw in paths:
         p = Path(raw)
         if not p.exists():
             raise FileNotFoundError(f"Path not found: {raw}")
-        for c in ([p] if p.is_file() else sorted(p.rglob("*.cu.o"))):
+        for c in ([p] if p.is_file() else _discover_cuda_objects(p)):
             if not p.is_file() and not include_tests and ("/test_" in c.as_posix() or "CMakeFiles/test_" in c.as_posix()):
                 continue
             out[c.resolve()] = None
@@ -73,23 +112,155 @@ def parse_sass_spills(text: str) -> dict[tuple[str, str], tuple[int, int]]:
     return {k: (v[0], v[1]) for k, v in counts.items()}
 
 
-def inspect_file(cuobjdump: str, path: Path, base_dir: Path | None) -> list[tuple]:
-    rel = str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else path.name
+def _first_stderr_line(p: subprocess.CompletedProcess[str]) -> str:
+    """First non-empty stderr line, so the gate can report cuobjdump's own reason."""
+    return next((line.strip() for line in (p.stderr or "").splitlines() if line.strip()), "")
+
+
+def rel_name(path: Path, base_dir: Path | None) -> str:
+    return str(path.relative_to(base_dir)) if base_dir and path.is_relative_to(base_dir) else path.name
+
+
+def parse_elf_caps(text: str) -> dict[tuple[str | None, str], tuple[int | None, int | None]]:
+    """Per-kernel `(register budget, launch-block threads)` from `cuobjdump --dump-elf`."""
+    caps: dict[tuple[str | None, str], dict[str, int]] = {}
+    arch: str | None = None
+    sym: str | None = None
+    attr: str | None = None
+    for line in text.splitlines():
+        s = line.strip()
+        if m := ARCH_RE.match(s):
+            arch, sym, attr = m.group(1), None, None
+        elif m := ELF_SECTION_RE.match(s):
+            sym, attr = m.group(1), None
+        elif m := ELF_ATTR_RE.match(s):
+            attr = m.group(1)
+        elif attr is not None and sym is not None and (m := ELF_VALUE_RE.match(s)):
+            if attr in (ELF_REG_BUDGET, ELF_BLOCK_SHAPE):
+                value = m.group(1).split()
+                if value:
+                    key = "regs" if attr == ELF_REG_BUDGET else "threads"
+                    caps.setdefault((arch, sym), {})[key] = int(value[0], 16)
+            attr = None
+    return {k: (v.get("regs"), v.get("threads")) for k, v in caps.items()}
+
+
+def lookup_caps(caps: dict[tuple[str | None, str], tuple[int | None, int | None]],
+                arch: str, mangled: str) -> tuple[int | None, int | None]:
+    """Caps for one row, falling back to the arch-less key of a dump that never named its cubin."""
+    return caps.get((arch, mangled)) or caps.get((None, mangled)) or (None, None)
+
+
+def elf_caps_of(cuobjdump: str, path: Path) -> dict[tuple[str | None, str], tuple[int | None, int | None]]:
+    """Best-effort `--dump-elf` caps; an unreadable dump leaves the annotation off, never fails the gate."""
+    p = subprocess.run([cuobjdump, "--dump-elf", str(path)], capture_output=True, text=True)
+    return parse_elf_caps(p.stdout) if p.returncode == 0 and p.stdout else {}
+
+
+def at_register_ceiling(r: dict) -> bool:
+    """True when a spilling kernel already spends its ptxas register budget (one slot of slack)."""
+    budget = r.get("max_regs")
+    return budget is not None and r["regs"] >= budget - 1
+
+
+BASELINE_ROW_FIELDS = ("stl", "ldl", "stack", "local")
+ANON_NS_TAG_RE = re.compile(r"_GLOBAL__N__[0-9a-f]+_\d+_[A-Za-z0-9_.]*?_[0-9a-f]{8}")
+
+
+def mangled_stem(mangled: str) -> str:
+    """Mangled identifier without the volatile anonymous-namespace TU tag."""
+    out, i = "", 0
+    while (k := mangled.find("_GLOBAL__N__", i)) != -1:
+        tag = ANON_NS_TAG_RE.match(mangled, k)
+        if tag is None:
+            out, i = out + mangled[i:k + len("_GLOBAL__N__")], k + len("_GLOBAL__N__")
+            continue
+        j = k
+        while j > i and mangled[j - 1].isdigit():
+            j -= 1
+        cut = j
+        for c in range(j, k):
+            if mangled[c:k].isdigit() and int(mangled[c:k]) == len(tag.group(0)):
+                cut = c
+                break
+        out, i = out + mangled[i:cut], tag.end()
+    return out + mangled[i:]
+
+
+def source_of(file: str) -> str:
+    """The source path a baseline entry is keyed on, from the object path a report prints."""
+    path = file.replace("\\", "/")
+    if ".dir/" in path:
+        path = path.split(".dir/", 1)[1]
+    for suffix in (".cu.o", ".cu.obj"):
+        if path.endswith(suffix):
+            return path[: -len(suffix)] + ".cu"
+    return path
+
+
+def load_baseline(path: str) -> list[dict]:
+    """Read `--baseline`, raising ValueError on anything that is not a usable entry list."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("no 'entries' list")
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or "arch" not in entry or "source" not in entry:
+            raise ValueError(f"entry {i} is missing 'arch' or 'source'")
+        if not (entry.get("name") or entry.get("mangled_stem")):
+            raise ValueError(f"entry {i} has neither 'name' nor 'mangled_stem'")
+        for field in BASELINE_ROW_FIELDS:
+            if not isinstance(entry.get(field), int):
+                raise ValueError(f"entry {i} field '{field}' must be an integer")
+    return entries
+
+
+def match_baseline(row: dict, entries: list[dict]) -> dict | None:
+    """The baseline entry that owns this row, keyed on (arch, source) + name or mangled stem."""
+    src, stem = source_of(row["file"]), mangled_stem(row["mangled"])
+    for entry in entries:
+        if entry["arch"] == row["arch"] and entry["source"] == src and (
+            entry.get("name") == row["name"] or entry.get("mangled_stem") == stem
+        ):
+            return entry
+    return None
+
+
+def regresses(row: dict, entry: dict) -> bool:
+    """True when a baselined row spills more than the baseline recorded for it."""
+    return any(row[field] > entry[field] for field in BASELINE_ROW_FIELDS)
+
+
+def inspect_file(cuobjdump: str, path: Path, base_dir: Path | None) -> tuple[list[tuple], str, str]:
+    """Return (rows, rel, error). A non-empty error means cuobjdump produced no usable dump."""
+    rel = rel_name(path, base_dir)
     res_p = subprocess.run([cuobjdump, "--dump-resource-usage", str(path)], capture_output=True, text=True)
-    if res_p.returncode != 0 and not res_p.stdout:
-        return []
+    if res_p.returncode != 0:
+        detail = _first_stderr_line(res_p)
+        err = f"--dump-resource-usage failed (rc={res_p.returncode})"
+        return [], rel, err + (f": {detail}" if detail else "")
     res_map = parse_resource_usage(res_p.stdout)
     sass_p = subprocess.run([cuobjdump, "--dump-sass", str(path)], capture_output=True, text=True)
     sass_map = parse_sass_spills(sass_p.stdout) if sass_p.stdout else {}
-    return [
+    rows = [
         (rel, arch, fn, *res_map.get((arch, fn), (0, 0, 0, 0)), *sass_map.get((arch, fn), (0, 0)))
         for arch, fn in sorted(res_map.keys() | sass_map.keys())
     ]
+    if sass_p.returncode != 0:
+        detail = _first_stderr_line(sass_p)
+        err = f"--dump-sass failed (rc={sass_p.returncode})"
+        return rows, rel, err + (f": {detail}" if detail else "")
+    return rows, rel, ""
 
 
 def demangle_batch(symbols: list[str]) -> dict[str, str]:
-    unique, cppfilt = sorted(set(symbols)), shutil.which("c++filt")
-    if not unique or not cppfilt:
+    unique = sorted(set(symbols))
+    if not unique:
+        return {}
+    cppfilt = next((p for name in ("c++filt", "llvm-cxxfilt") if (p := shutil.which(name))), None)
+    if cppfilt is None:
+        print("check_spills: no c++filt/llvm-cxxfilt on PATH; cold-spill allowlist is matched against mangled identifiers",
+              file=sys.stderr)
         return {s: s for s in unique}
     p = subprocess.run([cppfilt], input="\n".join(unique) + "\n", capture_output=True, text=True)
     lines = p.stdout.splitlines() if p.returncode == 0 else []
@@ -107,23 +278,60 @@ def shorten_symbol(name: str) -> str:
     return re.sub(r"^void\s+", "", clean.strip())
 
 
+def is_cold_allowlisted(low: str, allowlist: tuple[str, ...] = COLD_ALLOWLIST) -> bool:
+    """Match a COLD_ALLOWLIST token against demangled or, without a demangler, mangled identifiers."""
+    low = low.lower()
+    for tok in allowlist:
+        tok = tok.lower()
+        if tok in low:
+            return True
+        if "::" in tok and all(part in low for part in tok.split("::")):
+            return True
+    return False
+
+
 def has_spill(r: dict) -> bool:
-    return (r["stack"] | r["local"] | r["stl"] | r["ldl"]) > 0
+    """True only when a value actually moves through local memory."""
+    if r.get("sass_unknown"):
+        return (r["stack"] | r["local"]) > 0
+    return (r["local"] | r["stl"] | r["ldl"]) > 0
+
+
+def has_frame(r: dict) -> bool:
+    """A reserved ABI stack slice with no local-memory traffic and no static LOCAL bytes."""
+    return r["stack"] > 0 and not has_spill(r)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Law 4 zero-spill gate (cuobjdump resource usage + SASS STL/LDL).")
     ap.add_argument("paths", nargs="+", help=".cu.o files, binaries, or build directories to scan")
     ap.add_argument("--strict-hot", action="store_true", help="Exit 1 if any hot kernel spills")
-    ap.add_argument("--strict-all", action="store_true", help="Exit 1 if any kernel (including cold) spills")
+    ap.add_argument("--strict-all", action="store_true",
+                    help="Exit 1 if any kernel (including cold) spills, or reserves an unused stack frame")
+    ap.add_argument("--allow-unparsed", action="store_true", help="With --strict-*, do not fail when cuobjdump cannot inspect a target")
     ap.add_argument("--include-tests", action="store_true", help="Include test_*.cu.o when scanning build directories")
     ap.add_argument("--arch", action="append", default=[], help="Filter to specific arch (e.g. sm_89); repeatable")
     ap.add_argument("--filter", default="", help="Substring filter on demangled kernel name or file")
     ap.add_argument("--all", action="store_true", help="Print all inspected kernels, not just spilling ones")
     ap.add_argument("--json", dest="json_path", default="", help="Write JSON report to path")
+    ap.add_argument("--baseline", default="", metavar="FILE",
+                    help="Ratchet against known hot spills: entries that match are reported as BASELINE and "
+                         "only unbaselined spills or rows that got worse fail --strict-hot")
     ap.add_argument("--cuobjdump", default=None, help="Explicit path to cuobjdump")
     ap.add_argument("--jobs", type=int, default=min(16, max(1, os.cpu_count() or 4)), help="Parallel workers")
     args = ap.parse_args(argv)
+
+    baseline_entries: list[dict] = []
+    if args.baseline:
+        try:
+            loaded = load_baseline(args.baseline)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"check_spills: cannot use --baseline {args.baseline}: {exc}", file=sys.stderr)
+            return 1
+        if args.strict_all:
+            print("check_spills: --strict-all ignores --baseline (it rejects every spill)", file=sys.stderr)
+        else:
+            baseline_entries = loaded
 
     cuobjdump, targets = find_tool("cuobjdump", args.cuobjdump), discover_targets(args.paths, args.include_tests)
     if not targets:
@@ -132,7 +340,11 @@ def main(argv: list[str] | None = None) -> int:
 
     base = Path(args.paths[0]).resolve() if len(args.paths) == 1 and Path(args.paths[0]).is_dir() else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        raw = [row for rows in ex.map(lambda t: inspect_file(cuobjdump, t, base), targets) for row in rows]
+        inspected = list(ex.map(lambda t: inspect_file(cuobjdump, t, base), targets))
+    raw = [row for rows, _rel, _err in inspected for row in rows]
+    uninspected = [(rel, err) for rows, rel, err in inspected if err]
+    uninspected_files = {rel for rel, _err in uninspected}
+    empty_targets = [rel for rows, rel, err in inspected if not err and not rows]
 
     demangled, arches_want, filt = demangle_batch([r[2] for r in raw]), set(args.arch), args.filter.lower()
     records: list[dict] = []
@@ -143,30 +355,104 @@ def main(argv: list[str] | None = None) -> int:
         low = f"{short} {rel}".lower()
         if filt and filt not in low:
             continue
-        allow = any(tok in low for tok in COLD_ALLOWLIST)
+        allow = is_cold_allowlisted(low)
         records.append({
             "file": rel, "arch": arch, "mangled": mangled, "name": short,
+            "mangled_stem": mangled_stem(mangled),
             "regs": regs, "smem": smem, "stack": stack, "local": local, "stl": stl, "ldl": ldl,
-            "hot": not allow, "allowlisted": allow,
+            "hot": not allow, "allowlisted": allow, "sass_unknown": rel in uninspected_files,
         })
 
     records.sort(key=lambda r: (-(r["stack"] + r["local"]), -(r["stl"] + r["ldl"]), r["arch"], r["name"]))
     spilling = [r for r in records if has_spill(r)]
     hot_spills = [r for r in spilling if r["hot"]]
+    frames = [r for r in records if has_frame(r)]
     arches = sorted({r["arch"] for r in records})
+
+    capped: dict[str, dict[tuple[str | None, str], tuple[int | None, int | None]]] = {}
+    need = {r["file"] for r in spilling} | ({r["file"] for r in records} if args.all else set())
+    if need:
+        picked = [(rel, t) for rel, t in ((rel_name(t, base), t) for t in targets) if rel in need]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            picked_caps = list(ex.map(lambda item: elf_caps_of(cuobjdump, item[1]), picked))
+        capped = {rel: caps for (rel, _t), caps in zip(picked, picked_caps)}
+
+    matched_baseline: set[int] = set()
+    for r in records:
+        r["max_regs"], r["threads"] = lookup_caps(capped.get(r["file"], {}), r["arch"], r["mangled"])
+        r["at_cap"] = r["max_regs"] is not None and at_register_ceiling(r)
+        spills = has_spill(r)
+        entry = match_baseline(r, baseline_entries) if baseline_entries and spills else None
+        r["baselined"] = entry is not None
+        r["regression"] = bool(entry is not None and regresses(r, entry))
+        if entry is not None:
+            matched_baseline.add(id(entry))
+    ceiling = [r for r in hot_spills if r["at_cap"]]
+    new_debt = [r for r in hot_spills if not r["baselined"]]
+    regressions = [r for r in hot_spills if r["regression"]]
 
     print(f"## Law 4 Zero-Spill Audit (`cuobjdump`) — {len(targets)} target(s), {len(records)} kernel-arch entries ({', '.join(arches) or 'none'})\n")
     shown = records if args.all else spilling
     if shown:
-        print("| Status | Arch | Kernel | File | REGS | SMEM (B) | STACK (B) | LOCAL (B) | STL | LDL |")
+        print("| Status | Arch | Kernel | File | REGS/cap | SMEM (B) | STACK (B) | LOCAL (B) | STL | LDL |")
         print("|---|---|---|---|---:|---:|---:|---:|---:|---:|")
         for r in shown:
-            st = "PASS" if not has_spill(r) else ("FAIL(hot)" if r["hot"] else "ALLOWLIST(cold)")
-            print(f"| {st} | `{r['arch']}` | `{r['name']}` | `{r['file']}` | {r['regs']} | {r['smem']} | **{r['stack']}** | **{r['local']}** | **{r['stl']}** | **{r['ldl']}** |")
+            if r["regression"]:
+                st = "FAIL(regression)"
+            elif r["baselined"] and has_spill(r):
+                st = "BASELINE(ceiling)" if r["at_cap"] else "BASELINE"
+            elif has_spill(r):
+                st = "FAIL(hot)" if r["hot"] else "ALLOWLIST(cold)"
+            else:
+                st = "PASS(frame)" if r["stack"] else "PASS"
+            cap = r["regs"] if r["max_regs"] is None else f"{r['regs']}/{r['max_regs']}"
+            print(f"| {st} | `{r['arch']}` | `{r['name']}` | `{r['file']}` | {cap} | {r['smem']} | **{r['stack']}** | **{r['local']}** | **{r['stl']}** | **{r['ldl']}** |")
         print("")
     else:
-        print("All inspected kernels compiled with `STACK:0 LOCAL:0 0 STL/LDL`.\n")
-    print(f"Summary: **{len(hot_spills)}** hot spill(s), **{len(spilling) - len(hot_spills)}** allowlisted cold spill(s), **{len(records)}** total kernel-arch entries checked.")
+        if uninspected:
+            print(f"No spills in the inspected kernels, but **{len(uninspected)}** target(s) could not be fully inspected.\n")
+        elif frames:
+            print(f"No kernel moves a value through local memory; **{len(frames)}** reserves an unused stack frame (listed below).\n")
+        else:
+            print("All inspected kernels compiled with `STACK:0 LOCAL:0 0 STL/LDL`.\n")
+    if frames and not args.all:
+        print(f"### Reserved stack frames — `0` STL and `0` LDL, so no value was ever spilled ({len(frames)})\n")
+        print("| Arch | Kernel | File | REGS | STACK (B) |")
+        print("|---|---|---|---:|---:|")
+        for r in frames:
+            print(f"| `{r['arch']}` | `{r['name']}` | `{r['file']}` | {r['regs']} | **{r['stack']}** |")
+        print("")
+    ceiling_new = [r for r in ceiling if not r["baselined"]]
+    if ceiling_new:
+        print(f"### Hot spills already at their register budget — no free registers left to spill less ({len(ceiling_new)})\n")
+        print("| Arch | Kernel | File | REGS/cap | Threads/block |")
+        print("|---|---|---|---:|---:|")
+        for r in ceiling_new:
+            print(f"| `{r['arch']}` | `{r['name']}` | `{r['file']}` | {r['regs']}/{r['max_regs']} | {r['threads'] if r['threads'] is not None else '?'} |")
+        print("")
+    known = f" (**{len(hot_spills) - len(new_debt)}** baselined, **{len(new_debt)}** new, **{len(regressions)}** regressed)" if baseline_entries else ""
+    print(f"Summary: **{len(hot_spills)}** hot spill(s){known}, **{len(spilling) - len(hot_spills)}** allowlisted cold spill(s), "
+          f"**{len(frames)}** reserved stack frame(s) without local traffic, **{len(records)}** total kernel-arch entries checked.")
+    if ceiling:
+        print(f"**{len(ceiling)}** hot spill(s) sit on their `EIATTR_MAXREG_COUNT` budget, so only fewer live values "
+              "or a wider `__launch_bounds__` (fewer blocks per SM) can clear them.")
+    if baseline_entries:
+        stale = [e for e in baseline_entries if id(e) not in matched_baseline and e["arch"] in arches]
+        if stale and not args.filter:
+            print(f"\n**{len(stale)}** baseline entr{'y' if len(stale) == 1 else 'ies'} no longer spills — "
+                  f"prune them from `{args.baseline}`:")
+            for e in stale:
+                print(f"- `{e['arch']}` `{e.get('name') or e['mangled_stem']}` ({e['source']})")
+        skipped = [e for e in baseline_entries if e["arch"] not in arches]
+        if skipped:
+            print(f"\n{len(skipped)} baseline entr{'y' if len(skipped) == 1 else 'ies'} not covered by this run "
+                  f"({', '.join(sorted({e['arch'] for e in skipped}))}); they were left untouched.")
+    if uninspected:
+        print(f"\n**{len(uninspected)} target(s) could not be inspected** — this gate cannot vouch for them:")
+        for rel, err in uninspected:
+            print(f"- `{rel}`: {err}")
+    if empty_targets:
+        print(f"\n{len(empty_targets)} target(s) parsed with zero kernel entries (host-only, empty, or stripped object): " + ", ".join(f"`{e}`" for e in empty_targets))
 
     if args.json_path:
         out_p = Path(args.json_path)
@@ -174,10 +460,25 @@ def main(argv: list[str] | None = None) -> int:
         out_p.write_text(json.dumps({
             "targets": len(targets), "arches": arches, "total_entries": len(records),
             "hot_spill_count": len(hot_spills), "cold_spill_count": len(spilling) - len(hot_spills),
-            "spills": spilling, "all": records if args.all else None,
+            "frame_count": len(frames), "register_ceiling_count": len(ceiling),
+            "baseline": args.baseline or None,
+            "baselined_count": sum(1 for r in hot_spills if r["baselined"]),
+            "new_hot_spill_count": len(new_debt), "regression_count": len(regressions),
+            "baseline_stale": [{"arch": e["arch"], "source": e["source"],
+                                "name": e.get("name") or e.get("mangled_stem")}
+                               for e in baseline_entries
+                               if id(e) not in matched_baseline and e["arch"] in arches],
+            "uninspected": [{"file": rel, "error": err} for rel, err in uninspected],
+            "empty_targets": empty_targets,
+            "spills": spilling, "frames": frames, "all": records if args.all else None,
         }, indent=2) + "\n", encoding="utf-8")
 
-    return 1 if (args.strict_all and spilling) or (args.strict_hot and hot_spills) else 0
+    strict = args.strict_all or args.strict_hot
+    if uninspected and strict and not args.allow_unparsed:
+        return 1
+    if args.strict_all:
+        return 1 if (spilling or frames) else 0
+    return 1 if (args.strict_hot and (new_debt or regressions)) else 0
 
 
 if __name__ == "__main__":

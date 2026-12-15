@@ -607,8 +607,8 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
     {
         constexpr int k_sv = 4096;
         constexpr int k_sk = 16;
-        constexpr int k_m = 3;
-        std::vector<float> t_logits(static_cast<std::size_t>(k_m) * k_sv, -20.0f);
+        constexpr int k_sm = 3;
+        std::vector<float> t_logits(static_cast<std::size_t>(k_sm) * k_sv, -20.0f);
         const int32_t s0_ids[6] = {12, 513, 1025, 2049, 3073, 4090};
         const float s0_t[6] = {2.4f, 2.1f, 1.5f, 1.0f, 0.4f, -0.2f};
         const float s0_q[6] = {0.42f, 0.28f, 0.14f, 0.09f, 0.05f, 0.02f};
@@ -637,12 +637,12 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         DeviceArray<int32_t> d_sp_ids(sp_ids);
         DeviceArray<float> d_sp_probs(sp_probs);
         DeviceArray<int32_t> d_draft(2);
-        DeviceArray<float> d_probs(static_cast<std::size_t>(k_m) * k_sv);
+        DeviceArray<float> d_probs(static_cast<std::size_t>(k_sm) * k_sv);
         DeviceArray<float> d_resid(k_sv);
         DeviceArray<head::AcceptResult> d_acc(1);
         DeviceArray<uint8_t> d_ws2;
         DeviceArray<uint32_t> d_cnt2;
-        const head::Workspace ws2 = alloc_ws(k_m, d_ws2, d_cnt2);
+        const head::Workspace ws2 = alloc_ws(k_sm, d_ws2, d_cnt2);
         const head::VerifyScratch vsc2{d_probs.get(), d_resid.get(), nullptr, nullptr};
 
         draft::Proposal prop{};
@@ -673,7 +673,7 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
                 }
             }
             d_draft.upload(std::vector<int32_t>{d0, s1_ids[0]});
-            head::verify_accept(d_tlog.get(), k_m, k_sv, k_sv, prop, sp, sr, vsc2, d_acc.get(),
+            head::verify_accept(d_tlog.get(), k_sm, k_sv, k_sv, prop, sp, sr, vsc2, d_acc.get(),
                                 ws2, ctx.stream.get());
             ctx.sync();
             const head::AcceptResult r = d_acc.download()[0];

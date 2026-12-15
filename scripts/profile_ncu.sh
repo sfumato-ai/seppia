@@ -2,13 +2,14 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [-o <report_prefix>] [-k <kernel_regex>] [-n <launch_count>] [-s <launch_skip>] [--] <cmd> [args...]" >&2
+  echo "Usage: $0 [-o <report_prefix>] [-k <kernel_regex>] [-n <launch_count>] [-s <launch_skip>] [-c <base|none|reset>] [--] <cmd> [args...]" >&2
 }
 
 OUT="ncu_profile"
 KERNEL_REGEX=""
 LAUNCH_COUNT=10
 LAUNCH_SKIP=0
+CLOCK_CONTROL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -24,6 +25,9 @@ while [[ $# -gt 0 ]]; do
     -s|--launch-skip)
       [[ $# -ge 2 ]] || { usage; exit 2; }
       LAUNCH_SKIP="$2"; shift 2 ;;
+    -c|--clock-control)
+      [[ $# -ge 2 ]] || { usage; exit 2; }
+      CLOCK_CONTROL="$2"; shift 2 ;;
     -h|--help)
       usage
       exit 0 ;;
@@ -49,6 +53,18 @@ OUT="${OUT%.ncu-rep}"
 if ! [[ "$LAUNCH_COUNT" =~ ^[0-9]+$ && "$LAUNCH_SKIP" =~ ^[0-9]+$ ]]; then
   echo "error: -n/--launch-count and -s/--launch-skip must be non-negative integers" >&2
   exit 2
+fi
+
+if [[ -n "$CLOCK_CONTROL" && ! "$CLOCK_CONTROL" =~ ^(base|none|reset)$ ]]; then
+  echo "error: -c/--clock-control must be one of: base, none, reset" >&2
+  exit 2
+fi
+
+if [[ -z "$CLOCK_CONTROL" ]]; then
+  if [[ -f /.dockerenv || -n "${container:-}" || -n "${MODAL_TASK_ID:-}" ]] ||
+     grep -qaE 'docker|containerd|kubepods|lxc|modal' /proc/1/cgroup 2>/dev/null; then
+    CLOCK_CONTROL="none"
+  fi
 fi
 
 NCU="$(command -v ncu || true)"
@@ -105,6 +121,9 @@ NCU_ARGS=(
   --replay-mode kernel
   --metrics "$METRICS"
 )
+if [[ -n "$CLOCK_CONTROL" ]]; then
+  NCU_ARGS+=(--clock-control "$CLOCK_CONTROL")
+fi
 if [[ -n "$KERNEL_REGEX" ]]; then
   NCU_ARGS+=(--kernel-name-base demangled --kernel-name "regex:${KERNEL_REGEX}")
 fi

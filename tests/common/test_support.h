@@ -55,6 +55,10 @@ std::string format_value(const T& val) {
     return oss.str();
 }
 
+inline void check_true(bool ok, const char* expr, const char* file, int line) {
+    if (!ok) fail_at(file, line, expr);
+}
+
 template <class A, class B>
 void check_eq(const A& lhs, const B& rhs, const char* lhs_expr, const char* rhs_expr,
               const char* file, int line) {
@@ -184,9 +188,7 @@ int run(const char* suite_name, Fn&& fn) {
 }  // namespace seppia::test
 
 #define SEPPIA_TEST_CHECK(...)                                                                \
-    do {                                                                                      \
-        if (!(__VA_ARGS__)) ::seppia::test::fail_at(__FILE__, __LINE__, #__VA_ARGS__);        \
-    } while (false)
+    ::seppia::test::check_true(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
 
 #define SEPPIA_TEST_EQ(lhs, rhs)                                                              \
     ::seppia::test::check_eq((lhs), (rhs), #lhs, #rhs, __FILE__, __LINE__)

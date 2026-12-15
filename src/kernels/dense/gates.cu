@@ -48,7 +48,7 @@ gates_fused_kernel(gate::Args a) {
     __shared__ __align__(16) float part[M][2][C::k_rpc];
     __shared__ __align__(16) float ssall[Cl][4 * k_mq];
     __shared__ float red[C::k_nw * 32], red2[C::k_nw * 32];
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     __shared__ __align__(8) uint64_t mbar[2];
 #endif
 
@@ -62,7 +62,7 @@ gates_fused_kernel(gate::Args a) {
     const float* hg = a.h + (a.h_shared ? std::size_t{0} : static_cast<std::size_t>(g) * M * k_h);
     const float* mg = a.msg + static_cast<std::size_t>(g) * M * k_h;
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const uint32_t mb_g = smem_addr(&mbar[0]);
     const uint32_t mb_s = smem_addr(&mbar[1]);
     if constexpr (UseCluster) {
@@ -181,7 +181,7 @@ gates_fused_kernel(gate::Args a) {
     };
 
     if constexpr (UseCluster) {
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         cluster_wait();
         if (t < M * Cl) {
             const int m = t % M;
@@ -219,7 +219,7 @@ gates_fused_kernel(gate::Args a) {
     cp_async_wait_all();
 
     if constexpr (UseCluster) {
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         __syncthreads();
         dsmem_mb_wait(mb_g);
 #endif
@@ -274,7 +274,7 @@ gates_fused_kernel(gate::Args a) {
 
     block_sum_bcast<M, C::k_nw>(sq, red);
     if constexpr (UseCluster) {
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (t < Cl) {
             float r[4 * k_mq] = {};
 #pragma unroll

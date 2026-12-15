@@ -487,7 +487,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               &f.vision, "on", [](std::string_view v) {
                   if (one_of(v, {"auto", "on", "off"})) return true;
                   std::error_code ec;
-                  const std::filesystem::path p(v);
+                  const std::filesystem::path p = os::path_from_utf8(v);
                   return parse::ascii_lower(v).ends_with(".gguf") ||
                          std::filesystem::is_regular_file(p, ec) ||
                          std::filesystem::is_directory(p, ec);
@@ -701,7 +701,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             opt.tier.disk_dir.reset();
             opt.tier.disk_budget_bytes.reset();
         } else {
-            opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : std::filesystem::path(f.kv_disk);
+            opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : os::path_from_utf8(f.kv_disk);
         }
     }
     if (default_kv_disk && !kv_disk_disabled && !opt.tier.disk_dir.has_value()) {

@@ -13,6 +13,7 @@ jobs:
   build:
     name: Build (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg libsqlite3-0
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
@@ -70,8 +71,14 @@ jobs:
             sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
               g++-13 gcc-13 \
               "cuda-nvcc-${{ matrix.cuda_pkg }}" \
+              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
+              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
               "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
               "libcublas-dev-${{ matrix.cuda_pkg }}" && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
@@ -132,6 +139,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
@@ -142,11 +150,19 @@ jobs:
           set -euo pipefail
           cmake --build build --parallel
 
-      - name: Run CPU unit tests
+      - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          ctest --test-dir build --output-on-failure -L cpu
+          python3 scripts/check_spills.py build --strict-hot --json build/spills.json
+
+      - name: Run CPU unit tests (zero skips allowed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if python3 -c "import sys" >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
 
       - name: Install and verify portable Linux artifacts (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
@@ -231,6 +247,7 @@ jobs:
     name: Package SHA256SUMS & Publish Release
     needs: build
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

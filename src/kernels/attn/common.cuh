@@ -350,7 +350,7 @@ __device__ __forceinline__ bool split_barrier_last(uint32_t* counter, int splits
     return true;
 }
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 template <int Rows>
 __device__ __forceinline__ void cluster_reduce_decode(const float* part, const float* s_sink,
                                                       const float* s_gate, __nv_bfloat16* out,

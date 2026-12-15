@@ -71,7 +71,7 @@ const EntryView* Archive::find(uint32_t role, int32_t layer) const noexcept {
 
 std::filesystem::path default_dir() {
     if (const std::string custom = env::str("SEPPIA_QCACHE_DIR"); !custom.empty()) {
-        return std::filesystem::path(custom);
+        return os::path_from_utf8(custom);
     }
     if (const std::filesystem::path home = os::home_dir(); !home.empty()) {
         return home / ".cache" / "seppia" / "qcache";

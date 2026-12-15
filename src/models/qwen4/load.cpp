@@ -505,8 +505,9 @@ class Loader {
     uint32_t read_exl3_bad_count() const {
         if (!exl3_bad_cnt_) return 0u;
         uint32_t host_cnt = 0u;
-        CUDA_CHECK(
-            cudaMemcpy(&host_cnt, exl3_bad_cnt_.data(), sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(&host_cnt, exl3_bad_cnt_.data(), sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, stream_));
+        cuda::sync_download(stream_);
         return host_cnt;
     }
 

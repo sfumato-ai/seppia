@@ -18,6 +18,7 @@ int cached_device_sms() {
     static std::array<std::atomic<int>, k_max_cuda_devices> cache{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= static_cast<int>(cache.size())) {
+        (void)cudaGetLastError();
         return 128;
     }
     int sms = cache[static_cast<std::size_t>(dev)].load(std::memory_order_relaxed);
@@ -25,6 +26,7 @@ int cached_device_sms() {
     int queried = 0;
     if (cudaDeviceGetAttribute(&queried, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         queried <= 0) {
+        (void)cudaGetLastError();
         queried = 128;
     }
     cache[static_cast<std::size_t>(dev)].store(queried, std::memory_order_relaxed);

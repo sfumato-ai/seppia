@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
 
     pdl_wait_fenced(p.zero_opaque);
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
         for (int i = tid; i < k_gqa * k_od / 4; i += k_m1_nt) {
             const int row = i / (k_od / 4);
@@ -441,7 +441,7 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
         if (d4 == 0) __stcg(reinterpret_cast<float2*>(part + row * k_pstr + k_d), make_float2(mx, l));
     }
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
         asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
         cluster_reduce_decode<k_gqa>(p.part, sm + L::k_sink, sm + L::k_gate, p.out, g, rank, cs, tid);

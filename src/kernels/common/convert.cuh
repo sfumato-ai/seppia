@@ -220,7 +220,9 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* sm8) {
         if (lane == 0) sm8[0] = total;
     }
     __syncthreads();
-    return sm8[0];
+    const float out = sm8[0];
+    __syncthreads();
+    return out;
 }
 
 __device__ __forceinline__ float block_reduce_max_256(float v, float* sm8,
@@ -239,7 +241,9 @@ __device__ __forceinline__ float block_reduce_max_256(float v, float* sm8,
         if (lane == 0) sm8[0] = best;
     }
     __syncthreads();
-    return sm8[0];
+    const float out = sm8[0];
+    __syncthreads();
+    return out;
 }
 
 __device__ __forceinline__ uint32_t float_order_key(float f) {

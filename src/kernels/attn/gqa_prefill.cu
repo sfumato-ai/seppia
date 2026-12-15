@@ -1566,6 +1566,7 @@ UnpackScratchView seal_unpack_scratch_ex(std::size_t min_bytes, std::size_t want
     std::size_t free_b = 0;
     std::size_t total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
         if (bufs[d] && cur_cap >= min_bytes) return {bufs[d].data(), cur_cap};
         return {};
     }

@@ -82,7 +82,7 @@ Do not annotate routine cold-path syncs or pinned allocations with inline `// pe
 
 Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (`src/core/heap.cpp` VMM teardown and `src/cli/bench.cpp` timing fence).
 
-GitHub Actions runs `python3 scripts/perf_lint.py` automatically on every PR touching `src/` or `include/` via `.github/workflows/perf-lint.yml` and `.github/workflows/ci.yml`.
+GitHub Actions runs `python3 scripts/premerge_gate.py --step lint` (including `style_scan.py --strict`, `perf_lint.py --strict`, and Python linter self-tests) automatically on every PR via `.github/workflows/ci.yml`.
 
 ---
 

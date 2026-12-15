@@ -52,16 +52,16 @@ inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_
     std::vector<uint64_t> out;
     const gguf::Array* arr = file.kv_array(key);
     if (arr == nullptr) return out;
-    if (const auto* v = std::get_if<std::vector<uint64_t>>(&arr->data)) {
-        out = *v;
-    } else if (const auto* v = std::get_if<std::vector<int64_t>>(&arr->data)) {
-        out.reserve(v->size());
-        for (int64_t x : *v) out.push_back(static_cast<uint64_t>(x));
-    } else if (const auto* v = std::get_if<std::vector<uint32_t>>(&arr->data)) {
-        out.assign(v->begin(), v->end());
-    } else if (const auto* v = std::get_if<std::vector<int32_t>>(&arr->data)) {
-        out.reserve(v->size());
-        for (int32_t x : *v) out.push_back(static_cast<uint64_t>(x));
+    if (const auto* v_u64 = std::get_if<std::vector<uint64_t>>(&arr->data)) {
+        out = *v_u64;
+    } else if (const auto* v_i64 = std::get_if<std::vector<int64_t>>(&arr->data)) {
+        out.reserve(v_i64->size());
+        for (int64_t x : *v_i64) out.push_back(static_cast<uint64_t>(x));
+    } else if (const auto* v_u32 = std::get_if<std::vector<uint32_t>>(&arr->data)) {
+        out.assign(v_u32->begin(), v_u32->end());
+    } else if (const auto* v_i32 = std::get_if<std::vector<int32_t>>(&arr->data)) {
+        out.reserve(v_i32->size());
+        for (int32_t x : *v_i32) out.push_back(static_cast<uint64_t>(x));
     }
     return out;
 }

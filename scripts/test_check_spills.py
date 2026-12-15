@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Regression tests for scripts/check_spills.py; no CUDA toolkit or GPU required."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+GATE = Path(__file__).resolve().parent / "check_spills.py"
+sys.path.insert(0, str(GATE.parent))
+import check_spills as gate
+
+RES_CLEAN = ("arch = sm_89", "Function _Z6kernelPf:", "  REG:40 STACK:0 SHARED:1024 LOCAL:0")
+RES_SPILL = ("arch = sm_89", "Function _Z6kernelPf:", "  REG:40 STACK:24 SHARED:1024 LOCAL:0")
+RES_FRAME = ("arch = sm_89", "Function _Z6kernelPf:", "  REG:40 STACK:8 SHARED:1024 LOCAL:0")
+SASS_CLEAN = ("arch = sm_89", "Function : _Z6kernelPf",
+              "        /*0000*/       MOV R1, c[0x0][0x28] ;")
+SASS_FRAME = ("arch = sm_89", "Function : _Z6kernelPf",
+              "        /*0000*/       LDC R1, c[0x0][0x37c] ;",
+              "        /*0060*/       IADD3 R1, PT, PT, R1, -0x8, RZ ;",
+              "        /*02a0*/       R2UR UR4, R1 ;",
+              "        /*0070*/       CALL.REL.NOINC 0xc0 ;")
+SASS_SPILL = ("arch = sm_89", "Function : _Z6kernelPf",
+              "        /*0000*/       MOV R1, c[0x0][0x28] ;",
+              "        /*fff0*/       STL [R1+0x8], R44 ;",
+              "        /*ffe0*/       LDL R16, [R1+0x8] ;")
+ELF_AT_CAP = (".nv.info._Z6kernelPf", "    Attribute: EIATTR_MAXREG_COUNT", "    Format: EIFMT_HVAL",
+              "    Value: 0x28", ".nv.info._Z6kernelPf", "    Attribute: EIATTR_MAX_THREADS",
+              "    Format: EIFMT_SVAL", "    Value: 0x100 0x1 0x1")
+ELF_HEAD_ROOM = (".nv.info._Z6kernelPf", "    Attribute: EIATTR_MAXREG_COUNT", "    Format: EIFMT_HVAL",
+                 "    Value: 0xff")
+
+
+@dataclass(frozen=True)
+class Case:
+    cid: str
+    dumper: str
+    flags: tuple[str, ...]
+    rc: int
+    expect: tuple[str, ...]
+    absent: tuple[str, ...] = ()
+
+
+CASES = (
+    Case("clean-strict-all", "clean", ("--strict-all",), 0, ("All inspected kernels compiled",)),
+    Case("spill-strict-hot", "spill", ("--strict-hot",), 1, ("FAIL(hot)", "**24**")),
+    Case("frame-strict-hot", "frame", ("--strict-hot",), 0,
+         ("No kernel moves a value through local memory", "reserved stack frame(s) without local traffic")),
+    Case("frame-strict-all", "frame", ("--strict-all",), 1,
+         ("Reserved stack frames", "reserved stack frame(s) without local traffic")),
+    Case("unparsed-strict-all", "fail", ("--strict-all",), 1, ("could not be inspected", "rc=1")),
+    Case("unparsed-strict-hot", "fail", ("--strict-hot",), 1, ("could not be inspected", "rc=1")),
+    Case("unparsed-opt-out", "fail", ("--strict-all", "--allow-unparsed"), 0, ("could not be inspected",)),
+    Case("unparsed-informational", "fail", (), 0, ("could not be inspected",)),
+    Case("resdump-rc1-strict-all", "resfail", ("--strict-all",), 1,
+         ("could not be inspected", "--dump-resource-usage failed (rc=1)")),
+    Case("sassdump-rc1-strict-all", "sassfail", ("--strict-all",), 1,
+         ("could not be inspected", "--dump-sass failed (rc=1)", "**24**")),
+    Case("sassdump-clean-strict-all", "sassfail_clean", ("--strict-all",), 1,
+         ("could not be inspected", "--dump-sass failed (rc=1)", "cuobjdump: error: sass dump failed")),
+    Case("sassdump-clean-strict-hot", "sassfail_clean", ("--strict-hot",), 1,
+         ("could not be inspected", "--dump-sass failed (rc=1)", "cuobjdump: error: sass dump failed")),
+    Case("empty-strict-all", "empty", ("--strict-all",), 0, ("All inspected kernels",)),
+    Case("ceiling-strict-hot", "ceiling", ("--strict-hot",), 1,
+         ("FAIL(hot)", "40/40", "256", "at their register budget")),
+    Case("headroom-strict-hot", "headroom", ("--strict-hot",), 1,
+         ("FAIL(hot)", "40/255"), ("register budget",)),
+    Case("elfdump-fail-strict-hot", "elffail", ("--strict-hot",), 1,
+         ("FAIL(hot)", "| 40 |"), ("register budget",)),
+)
+
+
+def write_stub(work: Path, name: str, res: tuple[str, ...], sass: tuple[str, ...],
+               res_rc: int = 0, sass_rc: int = 0, stderr_line: str = "",
+               elf: tuple[str, ...] = (), elf_rc: int = 0) -> str:
+    if os.name == "nt":
+        path = work / f"{name}.cmd"
+        body = ["@echo off", 'if "%1"=="--dump-resource-usage" (']
+        body += [f"  echo {line}" for line in res]
+        if stderr_line and res_rc != 0:
+            body += [f"  echo {stderr_line} 1>&2"]
+        body += [f"  exit /b {res_rc}", ")"]
+        body += ['if "%1"=="--dump-sass" (']
+        body += [f"  echo {line}" for line in sass]
+        if stderr_line and sass_rc != 0:
+            body += [f"  echo {stderr_line} 1>&2"]
+        body += [f"  exit /b {sass_rc}", ")"]
+        body += ['if "%1"=="--dump-elf" (']
+        body += [f"  echo {line}" for line in elf]
+        body += [f"  exit /b {elf_rc}", ")"]
+        body += ["exit /b 1"]
+        path.write_text("\r\n".join(body) + "\r\n", encoding="ascii", newline="")
+        return str(path)
+    path = work / f"{name}.sh"
+    script = ['#!/bin/sh', 'case "$1" in']
+    script.append("--dump-resource-usage)")
+    if res:
+        script.append("  printf -- '%s\\n' " + " ".join(shlex.quote(x) for x in res))
+    if stderr_line and res_rc != 0:
+        script.append("  printf -- '%s\\n' " + shlex.quote(stderr_line) + " >&2")
+    script += [f"  exit {res_rc}", "  ;;", "--dump-sass)"]
+    if sass:
+        script.append("  printf -- '%s\\n' " + " ".join(shlex.quote(x) for x in sass))
+    if stderr_line and sass_rc != 0:
+        script.append("  printf -- '%s\\n' " + shlex.quote(stderr_line) + " >&2")
+    script += [f"  exit {sass_rc}", "  ;;", "--dump-elf)"]
+    if elf:
+        script.append("  printf -- '%s\\n' " + " ".join(shlex.quote(x) for x in elf))
+    script += [f"  exit {elf_rc}", "  ;;", "esac", "exit 1"]
+    path.write_text("\n".join(script) + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def run_gate(dumper: str, flags: tuple[str, ...], work: Path) -> tuple[int, str]:
+    target = work / "fake.cu.o"
+    target.write_bytes(b"\x7fELF")
+    cmd = [sys.executable, str(GATE), str(target), "--cuobjdump", dumper, *flags]
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=work)
+    return p.returncode, p.stdout + p.stderr
+
+
+def baseline_entry(**over) -> dict:
+    entry = {"arch": "sm_89", "source": "fake.cu", "mangled_stem": "_Z6kernelPf",
+             "stl": 1, "ldl": 1, "stack": 24, "local": 0, "regs": 40, "max_regs": 40}
+    entry.update(over)
+    return entry
+
+
+def write_baseline(work: Path, name: str, entries: list[dict] | None = None, text: str | None = None) -> str:
+    path = work / f"{name}.json"
+    path.write_text(text if text is not None else json.dumps({"entries": entries}),
+                    encoding="utf-8", newline="")
+    return str(path)
+
+
+def main() -> int:
+    failures = 0
+    checks = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        stubs = {
+            "clean": write_stub(work, "clean", RES_CLEAN, SASS_CLEAN),
+            "spill": write_stub(work, "spill", RES_SPILL, SASS_SPILL),
+            "frame": write_stub(work, "frame", RES_FRAME, SASS_FRAME),
+            "fail": write_stub(work, "fail", (), (), res_rc=1, sass_rc=1),
+            "resfail": write_stub(work, "resfail", RES_CLEAN, SASS_CLEAN, res_rc=1),
+            "sassfail": write_stub(work, "sassfail", RES_SPILL, SASS_CLEAN, sass_rc=1),
+            "sassfail_clean": write_stub(work, "sassfail_clean", RES_CLEAN, SASS_CLEAN, sass_rc=1,
+                                         stderr_line="cuobjdump: error: sass dump failed"),
+            "empty": write_stub(work, "empty", (), (), 0, 0),
+            "ceiling": write_stub(work, "ceiling", RES_SPILL, SASS_SPILL, elf=ELF_AT_CAP),
+            "headroom": write_stub(work, "headroom", RES_SPILL, SASS_SPILL, elf=ELF_HEAD_ROOM),
+            "elffail": write_stub(work, "elffail", RES_SPILL, SASS_SPILL, elf_rc=1),
+        }
+        for case in CASES:
+            checks += 1
+            rc, out = run_gate(stubs[case.dumper], case.flags, work)
+            missing = [e for e in case.expect if e not in out]
+            leaked = [e for e in case.absent if e in out]
+            ok = rc == case.rc and not missing and not leaked
+            print(f"{'PASS' if ok else 'FAIL'} {case.cid}: rc={rc} expected={case.rc}")
+            if not ok:
+                failures += 1
+                print(f"  missing={missing} leaked={leaked}")
+                print("\n".join("  | " + line for line in out.strip().splitlines()))
+
+        def run_json(cid: str, dumper: str, path: Path, predicate) -> None:
+            nonlocal failures, checks
+            checks += 1
+            rc, _ = run_gate(stubs[dumper], ("--strict-all", "--json", str(path)), work)
+            report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            ok, why = predicate(rc, report)
+            print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} uninspected={len(report.get('uninspected') or [])} "
+                  f"empty={len(report.get('empty_targets') or [])}")
+            if not ok:
+                failures += 1
+                print(f"  {why}\n  report={json.dumps(report, indent=None)[:400]}")
+
+        run_json("json-report-clean", "clean", work / "report.json",
+                 lambda rc, r: (rc == 0 and r.get("uninspected") == [] and r.get("empty_targets") == [],
+                                "expected rc=0 with empty uninspected/empty_targets"))
+        run_json("json-report-empty", "empty", work / "report_empty.json",
+                 lambda rc, r: (rc == 0 and r.get("uninspected") == [] and len(r.get("empty_targets") or []) == 1,
+                                "expected rc=0, uninspected empty, empty_targets of length 1"))
+        run_json("json-report-sassfail", "sassfail", work / "report_bad.json",
+                 lambda rc, r: (rc == 1 and len(r.get("uninspected") or []) == 1
+                                and "dump-sass" in ((r.get("uninspected") or [{}])[0].get("error") or ""),
+                                "expected rc=1 and one uninspected entry mentioning dump-sass"))
+        run_json("json-report-sassfail-clean", "sassfail_clean", work / "report_bad_clean.json",
+                 lambda rc, r: (rc == 1 and len(r.get("uninspected") or []) == 1
+                                and "dump-sass" in ((r.get("uninspected") or [{}])[0].get("error") or "")
+                                and all((x.get("stack") or 0) == 0 for x in (r.get("spills") or [])),
+                                "expected rc=1, one uninspected entry mentioning dump-sass, no spill rows"))
+        run_json("json-report-register-ceiling", "ceiling", work / "report_ceiling.json",
+                 lambda rc, r: (rc == 1 and r.get("register_ceiling_count") == 1
+                                and any(x.get("at_cap") and x.get("max_regs") == 40 and x.get("threads") == 256
+                                        for x in (r.get("spills") or [])),
+                                "expected one row at its 40-register ceiling with 256 threads/block"))
+        run_json("json-report-register-headroom", "headroom", work / "report_headroom.json",
+                 lambda rc, r: (rc == 1 and r.get("register_ceiling_count") == 0
+                                and all(not x.get("at_cap") for x in (r.get("spills") or [])),
+                                "expected an uncapped (0xff) budget to clear at_cap"))
+
+        checks += 1
+        scan = work / "scan"
+        scan.mkdir()
+        (scan / "posix.cu.o").write_bytes(b"\x7fELF")
+        (scan / "msvc.cu.obj").write_bytes(b"\x7fELF")
+        (scan / "test_ignored.cu.obj").write_bytes(b"\x7fELF")
+        p = subprocess.run([sys.executable, str(GATE), str(scan), "--cuobjdump", stubs["clean"]],
+                           capture_output=True, text=True, cwd=work)
+        out = p.stdout + p.stderr
+        ok = p.returncode == 0 and "2 target(s)" in out and "test_ignored" not in out
+        print(f"{'PASS' if ok else 'FAIL'} dir-discovery-both-suffixes: rc={p.returncode}")
+        if not ok:
+            failures += 1
+            print("\n".join("  | " + line for line in out.strip().splitlines()))
+
+        checks += 1
+        ok = (gate.is_cold_allowlisted("_ZN6seppia7kernels15quantize_weightEPKf")
+              and gate.is_cold_allowlisted("seppia::kernels::build_rope")
+              and not gate.is_cold_allowlisted("_ZN6seppia7kernels4dense12gemv_q4_kernEPf")
+              and gate.is_cold_allowlisted("_ZN6seppia4rope11rope_kernelEPKf", allowlist=("rope::rope_kernel",))
+              and gate.is_cold_allowlisted("seppia::rope::rope_kernel", allowlist=("rope::rope_kernel",))
+              and not gate.is_cold_allowlisted("_ZN6seppia4rope4copyEPf", allowlist=("rope::rope_kernel",))
+              and gate.is_cold_allowlisted("MIXED_CASE_Build_RoPe_Kernel"))
+        print(f"{'PASS' if ok else 'FAIL'} allowlist-mangled-fallback")
+        if not ok:
+            failures += 1
+
+        checks += 1
+        ok = (not gate.has_spill({"stack": 8, "local": 0, "stl": 0, "ldl": 0})
+              and gate.has_frame({"stack": 8, "local": 0, "stl": 0, "ldl": 0})
+              and gate.has_spill({"stack": 0, "local": 0, "stl": 1, "ldl": 0})
+              and gate.has_spill({"stack": 0, "local": 16, "stl": 0, "ldl": 0})
+              and gate.has_spill({"stack": 8, "local": 0, "stl": 0, "ldl": 0, "sass_unknown": True}))
+        print(f"{'PASS' if ok else 'FAIL'} spill-vs-frame-semantics")
+        if not ok:
+            failures += 1
+
+        checks += 1
+        caps = gate.parse_elf_caps("\n".join(ELF_AT_CAP))
+        two_archs = gate.parse_elf_caps("\n".join((
+            ".nv.info._Za", "Attribute: EIATTR_MAXREG_COUNT", "Format: EIFMT_HVAL", "Value: 0x20",
+            "Fatbin elf code:", "arch = sm_120",
+            ".nv.info._Za", "Attribute: EIATTR_MAXREG_COUNT", "Format: EIFMT_HVAL", "Value: 0x40")))
+        ok = (caps == {(None, "_Z6kernelPf"): (40, 256)}
+              and gate.parse_elf_caps("\n".join(ELF_HEAD_ROOM)) == {(None, "_Z6kernelPf"): (255, None)}
+              and two_archs == {(None, "_Za"): (32, None), ("sm_120", "_Za"): (64, None)}
+              and gate.lookup_caps(two_archs, "sm_120", "_Za") == (64, None)
+              and gate.lookup_caps(two_archs, "sm_89", "_Za") == (32, None)
+              and gate.lookup_caps({}, "sm_89", "_Za") == (None, None)
+              and gate.at_register_ceiling({"regs": 40, "max_regs": 40})
+              and gate.at_register_ceiling({"regs": 55, "max_regs": 56})
+              and not gate.at_register_ceiling({"regs": 40, "max_regs": 255})
+              and not gate.at_register_ceiling({"regs": 40, "max_regs": None}))
+        print(f"{'PASS' if ok else 'FAIL'} elf-register-budget-parsing caps={caps}")
+        if not ok:
+            failures += 1
+
+        def run_base(cid: str, entries: list[dict] | None, flags: tuple[str, ...], want_rc: int,
+                     expect: tuple[str, ...] = (), absent: tuple[str, ...] = (),
+                     text: str | None = None, dumper: str = "spill", delete: bool = False) -> None:
+            nonlocal failures, checks
+            checks += 1
+            path = write_baseline(work, f"bl_{cid}", entries, text=text)
+            if delete:
+                Path(path).unlink()
+            rc, out = run_gate(stubs[dumper], flags + ("--baseline", path), work)
+            missing = [e for e in expect if e not in out]
+            leaked = [e for e in absent if e in out]
+            ok = rc == want_rc and not missing and not leaked
+            print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} expected={want_rc}")
+            if not ok:
+                failures += 1
+                print(f"  missing={missing} leaked={leaked}")
+                print("\n".join("  | " + line for line in out.strip().splitlines()))
+
+        run_base("baseline-match", [baseline_entry()], ("--strict-hot",), 0,
+                 ("BASELINE", "**1** baselined", "**0** new"))
+        run_base("baseline-new-debt", [baseline_entry(mangled_stem="_Zother")], ("--strict-hot",), 1,
+                 ("FAIL(hot)", "**1** new"))
+        run_base("baseline-regression", [baseline_entry(stl=0)], ("--strict-hot",), 1,
+                 ("FAIL(regression)", "**1** regressed"))
+        run_base("baseline-fail-closed-missing", None, ("--strict-hot",), 1,
+                 ("cannot use --baseline",), delete=True)
+        run_base("baseline-fail-closed-malformed", None, ("--strict-hot",), 1,
+                 ("cannot use --baseline",), text="{not json")
+        run_base("baseline-fail-closed-bare-list", None, ("--strict-hot",), 1,
+                 ("cannot use --baseline",), text='[{"arch": "sm_89"}]')
+        run_base("baseline-stale-arch-scoped",
+                 [baseline_entry(), baseline_entry(arch="sm_120", mangled_stem="_Zfar")],
+                 ("--strict-hot",), 0, ("not covered by this run",), absent=("no longer spills",))
+        run_base("baseline-stale-prune",
+                 [baseline_entry(), baseline_entry(mangled_stem="_Zgone")],
+                 ("--strict-hot",), 0, ("no longer spills", "prune"))
+        run_base("baseline-stale-after-fix", [baseline_entry()], ("--strict-hot",), 0,
+                 ("no longer spills", "prune"), absent=("BASELINE",), dumper="clean")
+        run_base("baseline-strict-all-ignores", [baseline_entry()], ("--strict-all",), 1,
+                 ("FAIL(hot)", "ignores --baseline"), absent=("BASELINE",))
+
+        checks += 1
+        path = write_baseline(work, "bl_json", [baseline_entry()])
+        report_path = work / "report_baseline.json"
+        p = subprocess.run([sys.executable, str(GATE), str(work / "fake.cu.o"), "--cuobjdump", stubs["spill"],
+                            "--strict-hot", "--baseline", path, "--json", str(report_path)],
+                           capture_output=True, text=True, cwd=work)
+        rep = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+        ok = (p.returncode == 0 and rep.get("baselined_count") == 1 and rep.get("new_hot_spill_count") == 0
+              and rep.get("regression_count") == 0 and (rep.get("baseline") or "").endswith("bl_json.json")
+              and all(x.get("baselined") for x in (rep.get("spills") or [])))
+        print(f"{'PASS' if ok else 'FAIL'} json-report-baseline: rc={p.returncode} "
+              f"baselined={rep.get('baselined_count')} new={rep.get('new_hot_spill_count')}")
+        if not ok:
+            failures += 1
+            print(f"  report={json.dumps(rep, indent=None)[:400]}")
+
+        checks += 1
+        anon = "_ZN6seppia7kernels5dense6detail52_GLOBAL__N__87f4764b_19_nvfp4_quant_120a_cu_fdd10ba730quantize"
+        ok = (gate.source_of("CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/decode_tc.cu.o") == "src/kernels/attn/decode_tc.cu"
+              and gate.source_of("CMakeFiles\\seppia_kernels_attn.dir\\src\\kernels\\attn\\decode_tc.cu.obj") == "src/kernels/attn/decode_tc.cu"
+              and gate.source_of("probe_120a.obj") == "probe_120a.obj"
+              and gate.mangled_stem(anon) == "_ZN6seppia7kernels5dense6detail30quantize"
+              and gate.regresses({"stl": 2, "ldl": 2, "stack": 8, "local": 0},
+                                 {"stl": 2, "ldl": 2, "stack": 8, "local": 0}) is False
+              and gate.regresses({"stl": 3, "ldl": 2, "stack": 8, "local": 0},
+                                 {"stl": 2, "ldl": 2, "stack": 8, "local": 0}) is True)
+        print(f"{'PASS' if ok else 'FAIL'} baseline-helpers")
+        if not ok:
+            failures += 1
+
+    print(f"\n{checks - failures}/{checks} checks passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

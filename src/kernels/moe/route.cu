@@ -231,12 +231,16 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
 int max_coop_route_ctas() {
     static const int max_ctas = []() {
         int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
         int coop = 0;
         int sms = 0;
         if (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
             coop == 0 ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
             return 0;
         }
         int bpsm = 0;

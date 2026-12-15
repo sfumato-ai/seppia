@@ -29,7 +29,7 @@ inline bool pdl_device_enabled() {
 }
 
 __device__ __forceinline__ void pdl_launch_dependents() {
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
@@ -39,14 +39,14 @@ __device__ __forceinline__ void pdl_trigger() {
 }
 
 __device__ __forceinline__ void pdl_wait() {
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 
 // Opaque zero trip bound prevents ptxas from sinking independent weight LDGs past griddepcontrol.wait.
 __device__ __forceinline__ void pdl_wait_fenced(uint32_t zero_opaque) {
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #pragma unroll 1
     for (uint32_t i = 0; i <= zero_opaque; ++i) {
         asm volatile("griddepcontrol.wait;" ::: "memory");

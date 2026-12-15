@@ -24,10 +24,7 @@ void test_refused_parking_pins_leave_no_pageable_note() {
 
     test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "1024");
     test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
-    if (os::host_mem_info().effective_available_bytes() != 1024 * k_mib) {
-        std::printf("SKIP: needs 1 GiB of available memory\n");
-        return;
-    }
+    SEPPIA_TEST_EQ(os::host_mem_info().effective_available_bytes(), 1024 * k_mib);
 
     perf::state().reset();
     tier::Settings settings{};

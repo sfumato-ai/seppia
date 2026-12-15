@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
 
     stage_decode_inputs<M, Full>(p, proj_cols, g, tid, owner, sm + L::k_q, sm + L::k_rel,
                                  sm + L::k_sink, sm + L::k_st, sm + L::k_x, sm + L::k_dyn);
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
         for (int i = tid; i < k_rows * k_od / 4; i += k_nt) {
             const int row = i / (k_od / 4);
@@ -318,7 +318,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const uint32_t pr = (w[2 * h + e / 2] >> (16 * (e % 2))) & 0xFFFFu;
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
                     const float2 f = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(pr));
                     o[e] = clamped_half2(f.x, f.y);
 #else
@@ -690,7 +690,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
                reinterpret_cast<const float4*>(sm + row * k_d)[d4]);
     }
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (p.use_cluster) {
         asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
         if (!Full && owner && tid == k_nt - 1) commit_ring_kpos();

@@ -50,28 +50,47 @@ function(seppia_apply_warnings target)
     return()
   endif()
   if(MSVC)
-    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324)
+    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324 /we4715)
     if(SEPPIA_WARNINGS_AS_ERRORS)
       list(APPEND _msvc_flags /WX)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_msvc_flags}>")
   else()
-    set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers)
+    set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers -Werror=switch -Werror=return-type -Wformat -Wformat-security -Woverloaded-virtual)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       list(APPEND _cxx_flags -Wno-dangling-reference)
+      if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=" OR CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+        list(APPEND _cxx_flags -Wno-maybe-uninitialized)
+      endif()
     endif()
     if(SEPPIA_WARNINGS_AS_ERRORS)
       list(APPEND _cxx_flags -Werror)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_cxx_flags}>")
+    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=" AND NOT CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+      if(target MATCHES "^test_")
+        set(_frame_limit 65536)
+      else()
+        set(_frame_limit 32768)
+      endif()
+      target_compile_options(${target} PRIVATE
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-Wframe-larger-than=${_frame_limit}>"
+      )
+    endif()
   endif()
   if(SEPPIA_ENABLE_CUDA)
     target_compile_options(${target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:--Werror=cross-execution-space-call>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:RelWithDebInfo>>:-lineinfo>"
       "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:--ptxas-options=--warn-on-local-memory-usage>"
     )
     if(MSVC)
       target_compile_options(${target} PRIVATE
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj>"
+      )
+    else()
+      target_compile_options(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=return-type,-Werror=switch>"
       )
     endif()
   endif()
@@ -541,12 +560,17 @@ if(SEPPIA_BUILD_TESTS)
     if(label STREQUAL "l0" AND NOT MSVC)
       target_compile_options(test_${name} PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-fast-math,-ffp-contract=off>"
       )
     endif()
     add_test(NAME ${name} COMMAND test_${name})
-    set_tests_properties(${name} PROPERTIES LABELS "${label}")
-    if(label STREQUAL "l0" OR label STREQUAL "l1")
-      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu SKIP_RETURN_CODE 77)
+    set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77)
+    if(label STREQUAL "cpu")
+      set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+    elseif(label STREQUAL "l0")
+      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 120)
+    elseif(label STREQUAL "l1")
+      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
     endif()
   endfunction()
 
@@ -603,6 +627,15 @@ if(SEPPIA_BUILD_TESTS)
     "${PROJECT_SOURCE_DIR}/src/cli/hud.cpp"
   )
   target_sources(test_cli_ppl PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp")
+
+  set_tests_properties(
+    concurrency
+    serve_stats_http
+    serve_openai_spec
+    models_qwen4
+    engine_options
+    PROPERTIES LABELS "cpu;mt"
+  )
 
   if(SEPPIA_ENABLE_CUDA)
     if(NOT WIN32)

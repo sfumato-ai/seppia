@@ -38,7 +38,7 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
 
     __shared__ __align__(16) __nv_bfloat16 xs[M][k_h];
     __shared__ __align__(16) float logits[k_experts];
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     __shared__ __align__(8) uint64_t mbar;
 #endif
     __shared__ __align__(16) float part[M][k_rpc];
@@ -49,7 +49,7 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
     const int lane = t & 31;
     const int row = rank * k_rpc + warp;
 
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const uint32_t logits_u = smem_addr(logits);
     const uint32_t mb = smem_addr(&mbar);
     if constexpr (Mode == RouterSync::cluster_reduce) {
@@ -102,7 +102,7 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
     __syncthreads();
 
     if constexpr (Mode == RouterSync::cluster_reduce) {
-#if __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         cluster_wait();
         if (t < M * (k_rpc / 4)) {
             const int tok = t % M;

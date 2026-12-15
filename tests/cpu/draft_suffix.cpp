@@ -511,10 +511,8 @@ void test_history_opencode_storage() {
 void test_history_opencode_db() {
     void* lib = seppia::os::open_library({"libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib",
                                           "/usr/lib/libsqlite3.dylib", "winsqlite3.dll", "sqlite3.dll"});
-    if (!lib || !history::sqlite_available()) {
-        std::printf("draft_suffix: libsqlite3 not loadable, skipping opencode db test\n");
-        return;
-    }
+    SEPPIA_TEST_CHECK(lib != nullptr);
+    SEPPIA_TEST_CHECK(history::sqlite_available());
     using open_fn = int (*)(const char*, void**, int, const char*);
     using exec_fn = int (*)(void*, const char*, void*, void*, char**);
     using close_fn = int (*)(void*);

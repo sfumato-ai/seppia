@@ -5,18 +5,24 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  perf-lint:
-    name: Perf Lint
-    runs-on: ubuntu-22.04
+  lint:
+    name: Static Lint & Python Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Run static perf-lint
-        run: python3 scripts/perf_lint.py
+      - name: Run premerge_gate --step lint (style_scan + perf_lint + self-tests)
+        run: python3 scripts/premerge_gate.py --step lint
 
   cpu-tests:
     name: CPU Tests (${{ matrix.os_label }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -30,16 +36,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (g++-13, Ninja)
+      - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build libsqlite3-0
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update &&               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 && break
+            sudo apt-get -o Acquire::Retries=10 update && \
+              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
@@ -62,39 +73,85 @@ jobs:
           "CXX=cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Run CMake CPU test workflow
+      - name: Configure and build CPU tests (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
         run: |
           set -euo pipefail
-          cmake --workflow --preset cpu-tests
+          cmake --preset cpu-tests -DSEPPIA_WARNINGS_AS_ERRORS=ON
+          cmake --build --preset cpu-tests --parallel
 
-  cpu-sanitizers:
-    name: CPU Tests (${{ matrix.label }})
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - preset: cpu-asan
-            label: ASan + UBSan + LSan
-            concurrency_loops: 0
-          - preset: cpu-tsan
-            label: TSan
-            concurrency_loops: 5
+      - name: Run CPU tests (zero skips allowed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if python3 -c "import sys" >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/premerge_gate.py --step ctest-cpu --build build-cpu
+
+  linux-cpu-asan:
+    name: Linux CPU Tests (Clang 18 · ASan + LSan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux C++20 toolchain (g++-13, Ninja)
+      - name: Install Linux C++20 toolchain (clang-18, Ninja, libsqlite3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && \
+              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+                clang-18 libstdc++-14-dev ninja-build libsqlite3-0 && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
+            sleep 15
+          done
+          clang++-18 --version
+          echo "CC=clang-18" >> "$GITHUB_ENV"
+          echo "CXX=clang++-18" >> "$GITHUB_ENV"
+
+      - name: Configure and build CPU ASan + UBSan + LSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset cpu-asan -DSEPPIA_WARNINGS_AS_ERRORS=ON
+          cmake --build --preset cpu-asan --parallel
+
+      - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-asan
+
+  linux-cpu-tsan:
+    name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux C++20 toolchain (g++-13, Ninja, libsqlite3)
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build libsqlite3-0
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
@@ -102,16 +159,18 @@ jobs:
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
 
-      - name: Run CMake sanitizer workflow (${{ matrix.preset }})
+      - name: Configure and build CPU TSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset cpu-tsan -DSEPPIA_WARNINGS_AS_ERRORS=ON
+          cmake --build --preset cpu-tsan --parallel
+
+      - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash
         env:
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          cmake --workflow --preset "${{ matrix.preset }}"
-          for ((run = 1; run <= ${{ matrix.concurrency_loops }}; ++run)); do
-            echo "=== TSan concurrency stress loop ${run}/${{ matrix.concurrency_loops }} ==="
-            "./build/${{ matrix.preset }}/test_concurrency"
-          done
+          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-tsan
+          python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5

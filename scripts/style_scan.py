@@ -6,18 +6,20 @@ import collections
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
-CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu"}
+CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"}
 TEXT_EXTS = {".md", ".txt", ".py", ".sh", ".cmake", ".yml", ".yaml", ".json"}
 
 INVARIANT_KEYWORDS = re.compile(
-    r"\b(ptx|ptxas|spills?|swizzle|mma\.sync|m16n8k\d+|cp\.async|bar\.sync|mbarrier|smem|bank|lane|"
-    r"warp|__CUDA_ARCH__|sm_\d+|perf-lint-ok|NOLINT|clang-format|SPDX|Copyright|License|ABI|"
-    r"endian|aliasing|alignas|ub|race|fence|barrier|ldmatrix|stmatrix|tma|cvt\.|xor|bits?\b|"
-    r"permutation|layout|register|occupancy|cta|ieee|ulp|nan|inf|utf-?8|win32|posix|pdl(?:_\w+)?|"
-    r"griddepcontrol|thp|iommu|wddm|sfence|fma|subnormals?|cody-waite|movmatrix|prmt|evict_first|"
-    r"acq-rel|acquire|release|(?:ld|st)\.global|ldg|stg)\b",
+    r"\b(ptx|ptxas|spills?|spilling|swizzle|unswizzles?|mma\.sync|m16n8k\d+|cp\.async|cp_async|"
+    r"bar\.sync|__syncthreads|mbarrier|smem|banks?|lane|warp|__CUDA_ARCH__|sm_\d+|perf-lint-ok|"
+    r"NOLINT|clang-format|SPDX|Copyright|License|ABI|endian|aliasing|alignas|ub|race|fence|"
+    r"barrier|ldmatrix|stmatrix|tma|cvt\.|xor|bits?\b|permutation|layout|register|occupancy|cta|"
+    r"ieee|ulp|nan|inf|utf-?8|win32|posix|pdl(?:_\w+)?|griddepcontrol|thp|iommu|wddm|sfence|fma|"
+    r"subnormals?|cody-waite|movmatrix|prmt|evict_first|acq-rel|acquire|release|(?:ld|st)\.global|"
+    r"ldg|stg|__byte_perm|bf16|f16|sign-exten\w*|rounding)\b",
     re.I,
 )
 BANNER_RE = re.compile(r"^\s*//\s*[-=*#_~]{4,}")
@@ -28,9 +30,17 @@ NARROW_IO_RE = re.compile(
     r"|\b(?:std::)?ofstream\s*(?:[A-Za-z_]\w*\s*)?[({][^;)]*(?:\.c_str\s*\(\s*\)|\.string\s*\(\s*\))"
     r"|\b(?:std::filesystem|fs)::rename\s*\("
 )
+NARROW_PATH_CAST_RE = re.compile(
+    r"\b(?:std::filesystem|fs)::path\s*\(\s*(?!\)|\"\"|std::u8string|\*)"
+)
+NARROW_PATH_VAR_RE = re.compile(
+    r"(?:^|\s)(?:const\s+)?(?:std::filesystem|fs)::path\s+[A-Za-z_]\w*\s*\(\s*(?!\)|\"\"|std::u8string)[^),;{}\n]+\)\s*;"
+)
 UNCHECKED_CUDA_RE = re.compile(
     r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\("
 )
+BARE_CUDA_ARCH_RE = re.compile(r"^\s*#\s*(?:if|elif)\b[^\n]*\b__CUDA_ARCH__\b")
+DEFINED_CUDA_ARCH_RE = re.compile(r"\bdefined\s*(?:\(\s*__CUDA_ARCH__\s*\)|__CUDA_ARCH__\b)")
 MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b|#\s*\[Agent\]|//\s*\[Agent\]")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 CONSTEXPR_VAR_RE = re.compile(
@@ -71,7 +81,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
     return [
         ("1_kernels", (f"{pfx}src/kernels/",)),
-        ("2_models_nn_text", (f"{pfx}src/models/", f"{pfx}src/nn/", f"{pfx}src/text/")),
+        ("2_models_nn_text", (f"{pfx}src/models/", f"{pfx}src/nn/", f"{pfx}src/lora/", f"{pfx}src/text/")),
         (
             "3_core_engine_cli",
             (
@@ -123,12 +133,13 @@ def is_public_c_header(rel: str) -> bool:
 
 def is_allowed_win32_file(rel: str) -> bool:
     name = Path(rel).name
+    norm = f"/{rel}"
     return (
         is_public_c_header(rel)
         or name in ("os.h", "os.cpp", "check.cpp", "http.cpp")
-        or "/core/os/" in f"/{rel}"
-        or "/cli/" in f"/{rel}"
-        or "/apps/" in f"/{rel}"
+        or "/core/os/" in norm
+        or "/cli/" in norm
+        or "/apps/" in norm
     )
 
 
@@ -257,13 +268,17 @@ def scan_cpp_file(
         inc_m = INCLUDE_RE.match(line)
         if inc_m and not is_test_or_tool:
             inc = inc_m.group(1)
-            if "/src/core/" in norm_rel and inc.startswith(("kernels/", "nn/", "models/", "engine/", "serve/", "cli/", "text/")):
+            if "/src/core/" in norm_rel and inc.startswith(("kernels/", "lora/", "nn/", "edit/", "models/", "engine/", "serve/", "cli/", "text/")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"core includes {inc}"})
-            if "/src/kernels/" in norm_rel and inc.startswith(("nn/", "models/", "engine/", "serve/", "cli/", "text/")):
+            if "/src/kernels/" in norm_rel and inc.startswith(("lora/", "nn/", "edit/", "models/", "engine/", "serve/", "cli/", "text/")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"kernels includes {inc}"})
+            if "/src/lora/" in norm_rel and inc.startswith(("nn/", "models/", "engine/", "serve/", "cli/", "text/")):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"lora includes {inc}"})
             if "/src/nn/" in norm_rel and inc.startswith(("models/", "engine/", "serve/", "cli/", "text/")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"nn includes {inc}"})
-            if "/src/text/" in norm_rel and inc.startswith(("kernels/", "nn/", "models/", "engine/", "serve/", "cli/")):
+            if "/src/edit/" in norm_rel and inc.startswith(("models/", "engine/", "serve/", "cli/", "text/")):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"edit includes {inc}"})
+            if "/src/text/" in norm_rel and inc.startswith(("kernels/", "lora/", "nn/", "models/", "engine/", "serve/", "cli/")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"text includes {inc}"})
             if "/src/models/common/" in norm_rel and not norm_rel.endswith("/src/models/common/registry.cpp"):
                 if (inc.startswith("models/") and not inc.startswith("models/common/")) or inc.startswith(("engine/", "serve/", "cli/")):
@@ -275,12 +290,19 @@ def scan_cpp_file(
         if not is_test_or_tool and NARROW_IO_RE.search(code_part) and Path(rel).name != "os.cpp" and "/core/os/" not in norm_rel:
             hits.append({"line": idx, "rule": "narrow_io", "detail": stripped[:90]})
 
+        if not is_test_or_tool and "/core/os/" not in norm_rel and Path(rel).name not in ("parse.h", "os.h"):
+            if NARROW_PATH_CAST_RE.search(code_part) or (in_func_name is not None and NARROW_PATH_VAR_RE.search(code_part)):
+                hits.append({"line": idx, "rule": "narrow_path", "detail": stripped[:90]})
+
         if (
             not is_test_or_tool
             and UNCHECKED_CUDA_RE.match(code_part)
             and not prev_code.endswith(("CUDA_CHECK(", "(", "="))
         ):
             hits.append({"line": idx, "rule": "unchecked_cuda", "detail": stripped[:90]})
+
+        if BARE_CUDA_ARCH_RE.match(code_part) and not DEFINED_CUDA_ARCH_RE.search(code_part):
+            hits.append({"line": idx, "rule": "bare_cuda_arch", "detail": stripped[:90]})
 
         in_ns_scope = all(s == "ns" for s in scope_stack)
         if not is_test_or_tool:
@@ -380,8 +402,149 @@ def git_changed_files(root: Path, base: str) -> set[str]:
     return files
 
 
+def find_dead_headers(root: Path, pfx: str, changed: set[str] | None) -> list[str]:
+    base_dir = root / pfx if pfx else root
+    cand_dirs = [base_dir / "src", base_dir / "apps"]
+    candidates: list[str] = []
+    for d in cand_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or p.suffix not in {".h", ".cuh"}:
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel.startswith("third_party/") or "/third_party/" in rel:
+                continue
+            candidates.append(rel)
+    if not candidates:
+        return []
+
+    search_roots = [
+        base_dir / "src",
+        base_dir / "include",
+        base_dir / "apps",
+        base_dir / "tests",
+        base_dir / "tests" / "common",
+        base_dir / "tools",
+    ]
+    inc_re = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]', re.M)
+    included: set[str] = set()
+    scan_dirs = [base_dir / "src", base_dir / "apps", base_dir / "include", base_dir / "tests", base_dir / "tools"]
+    for d in scan_dirs:
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*"):
+            if not p.is_file() or p.suffix not in CPP_EXTS:
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel.startswith("third_party/") or "/third_party/" in rel:
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in inc_re.finditer(txt):
+                inc = m.group(1)
+                for origin in (p.parent, *search_roots):
+                    cand = origin / inc
+                    if cand.is_file():
+                        try:
+                            included.add(cand.resolve().relative_to(root).as_posix())
+                        except ValueError:
+                            pass
+                        break
+    return [rel for rel in candidates if rel not in included and (changed is None or rel in changed)]
+
+
+def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[str] | None) -> list[str]:
+    base_dir = root / pfx if pfx else root
+    cmake_path = base_dir / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return []
+    cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+    cmake_text = re.sub(r"#[^\n]*", "", cmake_raw)
+    cmake_norm = re.sub(r"\$\{(?:PROJECT|CMAKE)_SOURCE_DIR\}/", "", cmake_text)
+
+    compiled: set[str] = set()
+
+    def mark(p: Path) -> None:
+        if p.is_file():
+            try:
+                compiled.add(p.resolve().relative_to(root).as_posix())
+            except ValueError:
+                pass
+
+    for m in re.finditer(r'([A-Za-z0-9_./-]+\.(?:cpp|cc|cu|c))\b', cmake_norm):
+        mark(base_dir / m.group(1))
+
+    def add_glob(pattern: str, recursive: bool) -> None:
+        pat = pattern.strip().strip('"')
+        if not any(pat.endswith(ext) for ext in (".cpp", ".cc", ".cu", ".c")):
+            return
+        if recursive:
+            parent_str, _, leaf = pat.rpartition("/")
+            start = (base_dir / parent_str) if parent_str else base_dir
+            if start.is_dir():
+                for p in start.rglob(leaf):
+                    mark(p)
+        else:
+            for p in base_dir.glob(pat):
+                mark(p)
+
+    def add_dir_sources(rel_dir: str) -> None:
+        d = base_dir / rel_dir.strip().strip('"')
+        if d.is_dir():
+            for ext in ("*.cpp", "*.cc", "*.cu", "*.c"):
+                for p in d.glob(ext):
+                    mark(p)
+
+    for m in re.finditer(r"\bfile\s*\(\s*(GLOB_RECURSE|GLOB)\b([^)]*)\)", cmake_norm, re.S):
+        recursive = m.group(1) == "GLOB_RECURSE"
+        for tok in m.group(2).split():
+            add_glob(tok, recursive)
+
+    # Expand `foreach(var a b c) ... seppia_library(... src/.../${var}) ... endforeach()`.
+    for fm in re.finditer(r"\bforeach\s*\(\s*(\w+)\s+([^)]+)\)(.*?)\bendforeach\s*\(", cmake_norm, re.S):
+        var_name = fm.group(1)
+        items = [t for t in fm.group(2).split() if t not in ("IN", "LISTS", "ITEMS")]
+        body = fm.group(3)
+        for lm in re.finditer(r"\bseppia_library\s*\(([^)]*)\)", body, re.S):
+            toks = lm.group(1).split()
+            if len(toks) >= 2 and f"${{{var_name}}}" in toks[1]:
+                for item in items:
+                    add_dir_sources(toks[1].replace(f"${{{var_name}}}", item))
+
+    for m in re.finditer(r"\bseppia_library\s*\(([^)]*)\)", cmake_norm, re.S):
+        toks = m.group(1).split()
+        if len(toks) >= 2 and "${" not in toks[1]:
+            add_dir_sources(toks[1])
+
+    for m in re.finditer(r"\btela_library\s*\(([^)]*)\)", cmake_norm, re.S):
+        toks = m.group(1).split()
+        for tok in toks[1:]:
+            add_glob(tok, recursive=True)
+
+    cand_dirs = [base_dir / "src", base_dir / "apps"]
+    if include_tests:
+        cand_dirs.append(base_dir / "tests")
+    dead: list[str] = []
+    for d in cand_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or p.suffix not in {".cpp", ".cc", ".cu", ".c"}:
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel.startswith("third_party/") or "/third_party/" in rel:
+                continue
+            if rel not in compiled and (changed is None or rel in changed):
+                dead.append(rel)
+    return dead
+
+
 def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = False, diff_base: str | None = None) -> dict:
     slices = build_slices(root)
+    pfx = "native/" if (root / "native" / "src").is_dir() else ""
     changed = git_changed_files(root, diff_base) if diff_base else None
     slice_files: dict[str, list[dict]] = collections.defaultdict(list)
     totals: dict[str, int] = collections.Counter()
@@ -398,9 +561,10 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
     for p in sorted(root.rglob("*")):
         if not p.is_file():
             continue
-        if any(part.startswith(".git") or part.startswith("build") or part == ".agents" for part in p.parts):
+        rel_path = p.relative_to(root)
+        if any(part.startswith(".git") or part.startswith("build") or part == ".agents" for part in rel_path.parts):
             continue
-        rel = p.relative_to(root).as_posix()
+        rel = rel_path.as_posix()
         sl = classify_slice(rel, slices)
         if sl is None:
             continue
@@ -410,16 +574,16 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
             continue
         if p.suffix == ".json" and "/golden/" in f"/{rel}":
             candidate_assets.append(rel)
+        if sl == "4_tests_build_docs" and is_cpp and not include_tests:
+            continue
+
+        totals[f"{sl}_total_files"] += 1
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         if p.suffix != ".json":
             all_text_corpus.append(text)
-        if sl == "4_tests_build_docs" and is_cpp and not include_tests:
-            continue
-
-        totals[f"{sl}_total_files"] += 1
         lines = text.splitlines()
 
         hits: list[dict] = []
@@ -443,7 +607,7 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
     if repo_is_2space:
         drop_rules.add("indent_2space")
     if not strict_cosmetic:
-        drop_rules.update({"constexpr_camel", "constexpr_naming", "long_func"})
+        drop_rules.update({"constexpr_camel", "constexpr_naming", "long_func", "stutter_name"})
 
     for sl in list(slice_files.keys()):
         kept = []
@@ -465,6 +629,8 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
     corpus = "\n".join(all_text_corpus)
     dead_goldens = [rel for rel in candidate_assets if Path(rel).name not in corpus and (changed is None or rel in changed)]
+    dead_headers = find_dead_headers(root, pfx, changed)
+    dead_sources = find_dead_sources(root, pfx, include_tests, changed)
 
     def touches_changed(files_iter) -> bool:
         return changed is None or any(f in changed for f in files_iter)
@@ -506,6 +672,8 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
         "dup_luts": dup_luts[:25],
         "dup_bodies": dup_bodies[:25],
         "dead_goldens": dead_goldens,
+        "dead_headers": dead_headers,
+        "dead_sources": dead_sources,
         "dup_blocks": [
             {"pair": list(pair), "samples": samples}
             for pair, samples in sorted(dup_blocks_by_pair.items(), key=lambda kv: -len(kv[1]))[:25]
@@ -522,6 +690,8 @@ def format_markdown(report: dict) -> str:
         + len(report["dup_bodies"])
         + len(report["dup_blocks"])
         + len(report["dead_goldens"])
+        + len(report["dead_headers"])
+        + len(report["dead_sources"])
     )
     if total_hits == 0 and total_dups == 0:
         lines.append("Clean — 0 style, bug-pattern, or cross-repo duplicate hits in changed files.")
@@ -565,6 +735,14 @@ def format_markdown(report: dict) -> str:
         lines.append("**Unreferenced golden JSON fixtures**")
         for g in report["dead_goldens"][:8]:
             lines.append(f"- `{g}`")
+    if report["dead_headers"]:
+        lines.append("**Unincluded internal headers**")
+        for h in report["dead_headers"][:12]:
+            lines.append(f"- `{h}`")
+    if report["dead_sources"]:
+        lines.append("**Uncompiled source files**")
+        for s in report["dead_sources"][:12]:
+            lines.append(f"- `{s}`")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -573,10 +751,11 @@ def main() -> int:
     ap.add_argument("repo", nargs="?", default=".", help="Path to repo root")
     ap.add_argument("--include-tests", action="store_true")
     ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming / long_func hits")
-    ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead golden fixture is found")
+    ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead fixture/header/source is found")
     ap.add_argument("--diff", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (still indexes whole repo for duplicates)")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub PR comment markdown")
     ap.add_argument("--json", dest="json_out")
+    ap.add_argument("--top", type=int, default=6)
     args = ap.parse_args()
 
     report = scan_repo(
@@ -585,11 +764,25 @@ def main() -> int:
         strict_cosmetic=args.strict_cosmetic,
         diff_base=args.diff_base,
     )
+    scanned = sum(v for k, v in report["totals"].items() if k.endswith("_total_files"))
+    if not scanned:
+        print(
+            f"style-scan SELF-CHECK FAILED: scanned 0 files under '{report['repo']}' "
+            f"(no file matched slices {report['slices_order']}); refusing to report this as clean.",
+            file=sys.stderr,
+        )
+        return 1
+    strict_fail = (
+        sum(report["rule_counts"].values()) > 0
+        or bool(report["dead_goldens"])
+        or bool(report["dead_headers"])
+        or bool(report["dead_sources"])
+    )
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
     if args.markdown:
         print(format_markdown(report))
-        return 1 if args.strict and (sum(report["rule_counts"].values()) > 0 or bool(report["dead_goldens"])) else 0
+        return 1 if args.strict and strict_fail else 0
 
     print(f"=== {report['repo'].upper()} 0-TOKEN STYLE & DUPLICATE PRE-SCAN ===")
     for sl in report["slices_order"]:
@@ -604,6 +797,14 @@ def main() -> int:
         print(f"\nDead golden JSON fixtures (0 references): {len(report['dead_goldens'])}")
         for g in report["dead_goldens"]:
             print(f"  {g}")
+    if report["dead_headers"]:
+        print(f"\nUnincluded internal headers (0 includes): {len(report['dead_headers'])}")
+        for h in report["dead_headers"]:
+            print(f"  {h}")
+    if report["dead_sources"]:
+        print(f"\nUncompiled source files (not in CMakeLists.txt): {len(report['dead_sources'])}")
+        for s in report["dead_sources"]:
+            print(f"  {s}")
 
     if report["dup_luts"]:
         print(f"\nDuplicate lookup tables / constexpr arrays: {len(report['dup_luts'])}")
@@ -622,9 +823,17 @@ def main() -> int:
     print(f"\nCross-file 7-line copy-paste pairs: {len(report['dup_blocks'])}")
     for b in report["dup_blocks"][:10]:
         print(f"  {b['pair'][0]} <-> {b['pair'][1]}")
-    if args.strict and (sum(report["rule_counts"].values()) > 0 or bool(report["dead_goldens"])):
-        return 1
-    return 0
+
+    for sl, files in report["slices"].items():
+        if not files:
+            continue
+        print(f"\n--- {sl} (top {args.top}) ---")
+        for f in files[: args.top]:
+            print(f"  {f['file']} ({f['hit_count']} hits)")
+            for h in f["hits"][:6]:
+                print(f"    L{h['line']}: [{h['rule']}] {h['detail']}")
+
+    return 1 if args.strict and strict_fail else 0
 
 
 if __name__ == "__main__":

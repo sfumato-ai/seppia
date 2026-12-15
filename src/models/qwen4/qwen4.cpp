@@ -71,15 +71,19 @@ std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan 
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
 }
 
-void report_cache(const Weights& w) noexcept {
+void report_cache(const Weights& w, Stream stream) noexcept {
+    if (stream == nullptr) return;
     kernels::moe::cache::Stats sum{};
     int layers = 0;
     for (const LayerWeights& lw : w.layers) {
         if (!lw.moe.cache.is_backed()) continue;
         kernels::moe::cache::Stats s{};
-        if (cudaMemcpy(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (cudaMemcpyAsync(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost, stream) !=
+            cudaSuccess) {
+            (void)cudaGetLastError();
             return;
         }
+        cuda::drain_teardown(stream);
         sum.hits += s.hits;
         sum.misses += s.misses;
         ++layers;
@@ -91,7 +95,10 @@ void report_cache(const Weights& w) noexcept {
                   "qwen4: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)",
                   100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
                   sum.misses, layers);
-    log::info(msg);
+    try {
+        log::info(msg);
+    } catch (...) {
+    }
 }
 
 }  // namespace
@@ -245,7 +252,7 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
         cuda::drain_teardown(state_->aux_stream.get());
     }
     cuda::drain_teardown(stream_.get());
-    if (weights_ != nullptr) report_cache(*weights_);
+    if (weights_ != nullptr) report_cache(*weights_, stream_.get());
 }
 
 draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
@@ -586,7 +593,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     }
 
     {
-        const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
         const std::size_t qsa_tail_total = static_cast<std::size_t>(state_->num_full) *
                                            static_cast<std::size_t>(ratio) *
                                            static_cast<std::size_t>(idx_hd) * sizeof(float);

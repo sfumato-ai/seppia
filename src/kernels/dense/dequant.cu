@@ -188,7 +188,7 @@ __device__ __forceinline__ uint32_t i8_sm_word_to_i8x4(uint32_t word) {
 }
 
 __device__ __forceinline__ uint32_t i8_sm_word_to_e4m3x4(uint32_t word) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     // fma by 64.0 (+ +0.0) rescales i8_sm q*2^-6 to exact BF16 integers and canonicalizes -0 to +0.
     uint32_t lo = i8_sm_lo_to_bf16x2(word);
     uint32_t hi = i8_sm_hi_to_bf16x2(word);
