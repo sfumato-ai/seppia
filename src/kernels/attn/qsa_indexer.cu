@@ -1910,7 +1910,7 @@ qsa_select_single_kernel(const float* __restrict__ scores, int compress_ratio, i
 
 }  // namespace
 
-void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
+static void qsa_index_append_impl(const QsaIndexAppend& args, Stream stream, bool update_tail) {
     if (args.tokens <= 0) return;
     SEPPIA_CHECK(args.head_dim == k_qsa_head_dim, "qsa_index_append: head_dim must be 128");
     SEPPIA_CHECK(args.compress_ratio >= 1 && args.compress_ratio <= 16,
@@ -1934,7 +1934,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
         args.pos_dev != nullptr
             ? (static_cast<int64_t>(args.tokens + args.compress_ratio - 1) / args.compress_ratio + 1)
             : ((args.pos0 + args.tokens) / args.compress_ratio - args.pos0 / args.compress_ratio);
-    if (max_new_blocks > 0 && max_new_blocks <= k_append_nw) {
+    if (update_tail && max_new_blocks > 0 && max_new_blocks <= k_append_nw) {
         qsa_append_blocks_kernel<true><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.norm_eps,
             args.rotary_dim, neg_2_log_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
@@ -1952,10 +1952,19 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
         CUDA_CHECK(cudaGetLastError());
     }
 
+    if (!update_tail) return;
     qsa_save_tail_kernel<<<1, 32, 0, s>>>(static_cast<const uint16_t*>(args.k_raw),
                                           args.compress_ratio, args.tokens, args.pos0, args.pos_dev,
                                           args.k_raw_tail);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
+    qsa_index_append_impl(args, stream, true);
+}
+
+void qsa_stage_index_blocks(const QsaIndexAppend& args, Stream stream) {
+    qsa_index_append_impl(args, stream, false);
 }
 
 void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream) {

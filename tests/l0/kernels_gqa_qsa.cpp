@@ -1,5 +1,6 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "l0_common.h"
+#include "models/qwen4/qsa_verify.h"
 #include "seppia/kv.h"
 
 #include <algorithm>
@@ -1500,6 +1501,178 @@ void test_qsa_fused_topk_exact(const GpuContext& gpu, const char* tag, int m, in
                 n_blocks, m, top_blocks, sort_output ? 1 : 0);
 }
 
+void test_qsa_verify_pool_only(const GpuContext& gpu, int pos, int width, bool device_pos,
+                               bool use_graph = false) {
+    constexpr int k_ratio = 4;
+    constexpr int k_keep = 1;
+    const int blocks = (pos + width + k_keep + k_ratio - 1) / k_ratio;
+    const auto row = static_cast<std::size_t>(k_qsa_d);
+    const auto pool_size = static_cast<std::size_t>(blocks) * row;
+    const std::vector<float> zeros(k_ratio * row, 0.0f);
+    const std::vector<uint8_t> poison(pool_size, 0);
+    DeviceArray<float> tail(zeros), committed_tail(zeros), verify_tail(zeros);
+    DeviceArray<uint8_t> pool(poison), committed_pool(poison), verify_pool(poison);
+    std::vector<float> keys(static_cast<std::size_t>(pos + width + k_keep) * row);
+    for (int t = 0; t < pos + width + k_keep; ++t) {
+        std::fill_n(keys.data() + static_cast<std::size_t>(t) * row, row,
+                    std::ldexp(1.0f + 0.125f * static_cast<float>((t / k_ratio) % 8),
+                               (t / k_ratio) / 8 - 4));
+    }
+    DeviceArray<uint16_t> original(to_bf16(keys));
+    for (int t = pos + k_keep; t < pos + width + k_keep; ++t) {
+        std::fill_n(keys.data() + static_cast<std::size_t>(t) * row, row,
+                    keys[static_cast<std::size_t>(t) * row] * 8.0f);
+    }
+    DeviceArray<uint16_t> replacement(to_bf16(keys));
+    DeviceArray<uint16_t> q(to_bf16(std::vector<float>(static_cast<std::size_t>(width) *
+                                                    k_qsa_hq * row, 1.0f)));
+    DeviceArray<int32_t> selected(width), serial_selected(width), counts(width), serial_counts(width);
+    const auto ws_bytes = attn::qsa_index_select_scratch_bytes(width, blocks);
+    DeviceArray<uint8_t> ws(ws_bytes);
+    DeviceArray<int64_t> d_pos(1);
+    DeviceArray<uint16_t> graph_raw(static_cast<std::size_t>(width) * row);
+    cuda::Graph graph;
+    SEPPIA_TEST_EQ(!use_graph || device_pos, true);
+    attn::QsaIndexAppend app{};
+    app.rotary_dim = 0;
+    app.compress_ratio = k_ratio;
+    app.tokens = pos;
+    app.k_raw = original.get();
+    app.k_raw_tail = tail.get();
+    app.k_pool_fp8 = pool.get();
+    attn::qsa_index_append(app, gpu.stream.get());
+    app.k_raw_tail = committed_tail.get();
+    app.k_pool_fp8 = committed_pool.get();
+    attn::qsa_index_append(app, gpu.stream.get());
+    for (int phase = 0; phase < 2; ++phase, pos += k_keep) {
+        gpu.sync();
+        const auto before_tail = tail.download();
+        const auto before_pool = pool.download();
+        CUDA_CHECK(cudaMemcpyAsync(verify_tail.get(), committed_tail.get(), zeros.size() * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, gpu.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(verify_pool.get(), committed_pool.get(), pool_size,
+                                   cudaMemcpyDeviceToDevice, gpu.stream.get()));
+        const int64_t graph_pos = pos;
+        if (device_pos) {
+            CUDA_CHECK(cudaMemcpyAsync(d_pos.get(), &graph_pos, sizeof(graph_pos),
+                                       cudaMemcpyHostToDevice, gpu.stream.get()));
+        }
+        const auto* raw = (phase == 0 ? original.get() : replacement.get()) +
+                          static_cast<std::size_t>(pos) * row;
+        if (use_graph) {
+            CUDA_CHECK(cudaMemcpyAsync(graph_raw.get(), raw, graph_raw.bytes(),
+                                       cudaMemcpyDeviceToDevice, gpu.stream.get()));
+        }
+        app.k_raw = use_graph ? graph_raw.get() : raw;
+        app.tokens = width;
+        app.pos0 = device_pos ? 0 : pos;
+        app.pos_dev = device_pos ? d_pos.get() : nullptr;
+        app.k_raw_tail = tail.get();
+        app.k_pool_fp8 = pool.get();
+        auto serial = app;
+        serial.tokens = 1;
+        serial.pos_dev = nullptr;
+        serial.k_raw_tail = verify_tail.get();
+        serial.k_pool_fp8 = verify_pool.get();
+        for (int i = 0; i < width; ++i) {
+            serial.k_raw = raw + static_cast<std::size_t>(i) * row;
+            serial.pos0 = pos + i;
+            attn::qsa_index_append(serial, gpu.stream.get());
+        }
+        attn::QsaIndexSelect sel{};
+        sel.q_idx = q.get();
+        sel.k_pool_fp8 = pool.get();
+        sel.m = width;
+        sel.q_heads = k_qsa_hq;
+        sel.compress_ratio = k_ratio;
+        sel.budget_tokens = k_ratio;
+        sel.pos0 = app.pos0;
+        sel.pos_dev = app.pos_dev;
+        sel.max_blocks = blocks;
+        sel.scratch = ws.get();
+        sel.scratch_bytes = ws_bytes;
+        sel.selected_blocks = selected.get();
+        sel.selected_counts = counts.get();
+        if (phase == 0 && width == 8 && !use_graph) {
+            models::qwen4::select_qsa_for_verify(sel, nullptr, gpu.stream.get());
+            gpu.sync();
+            SEPPIA_TEST_EQ(pool.download() == before_pool, true);
+            SEPPIA_TEST_EQ(tail.download() == before_tail, true);
+            sel.tree_mode = true;
+            models::qwen4::select_qsa_for_verify(sel, &app, gpu.stream.get());
+            gpu.sync();
+            SEPPIA_TEST_EQ(pool.download() == before_pool, true);
+            SEPPIA_TEST_EQ(tail.download() == before_tail, true);
+            sel.tree_mode = false;
+        }
+        if (use_graph) {
+            if (phase == 0) {
+                graph.capture(gpu.stream.get(), [&] {
+                    models::qwen4::select_qsa_for_verify(sel, &app, gpu.stream.get());
+                });
+                graph.instantiate();
+            }
+            graph.launch(gpu.stream.get());
+        } else {
+            models::qwen4::select_qsa_for_verify(sel, &app, gpu.stream.get());
+        }
+        sel.k_pool_fp8 = verify_pool.get();
+        sel.m = 1;
+        sel.pos_dev = nullptr;
+        for (int i = 0; i < width; ++i) {
+            sel.pos0 = pos + i;
+            sel.q_idx = q.get() + static_cast<std::size_t>(i) * k_qsa_hq * row;
+            sel.selected_blocks = serial_selected.get() + i;
+            sel.selected_counts = serial_counts.get() + i;
+            attn::qsa_index_select(sel, gpu.stream.get());
+        }
+        gpu.sync();
+        const auto after_tail = tail.download();
+        const auto after_pool = pool.download();
+        const auto serial_pool = verify_pool.download();
+        const auto end = static_cast<std::size_t>((pos + width) / k_ratio) * row;
+        SEPPIA_TEST_EQ(after_tail == before_tail, true);
+        SEPPIA_TEST_EQ(std::equal(after_pool.begin(), after_pool.begin() + end, serial_pool.begin()), true);
+        SEPPIA_TEST_EQ(std::equal(after_pool.begin() + end, after_pool.end(), before_pool.begin() + end),
+                       true);
+        const auto got_count = counts.download();
+        const auto ref_count = serial_counts.download();
+        const auto got_selection = selected.download();
+        const auto ref_selection = serial_selected.download();
+        for (int i = 0; i < width; ++i) {
+            const int complete = (pos + i + 1) / k_ratio;
+            SEPPIA_TEST_EQ(ref_count[i], std::min(complete, 1));
+            SEPPIA_TEST_EQ(got_count[i], ref_count[i]);
+            if (complete > 0) {
+                SEPPIA_TEST_EQ(ref_selection[i], complete - 1);
+                SEPPIA_TEST_EQ(got_selection[i], ref_selection[i]);
+            }
+        }
+
+        attn::QsaIndexAppendBatch commit{};
+        commit.layers = 1;
+        commit.k_raw[0] = raw;
+        commit.k_raw_tail[0] = tail.get();
+        commit.k_pool_fp8[0] = pool.get();
+        commit.rotary_dim = 0;
+        commit.compress_ratio = k_ratio;
+        commit.tokens = k_keep;
+        commit.pos0 = pos;
+        attn::qsa_index_append_batch(commit, gpu.stream.get());
+        serial.k_raw = raw;
+        serial.pos0 = pos;
+        serial.k_raw_tail = committed_tail.get();
+        serial.k_pool_fp8 = committed_pool.get();
+        attn::qsa_index_append(serial, gpu.stream.get());
+        gpu.sync();
+        const auto got = pool.download();
+        const auto want = committed_pool.download();
+        const auto kept = static_cast<std::size_t>((pos + k_keep) / k_ratio) * row;
+        SEPPIA_TEST_EQ(tail.download() == committed_tail.download(), true);
+        SEPPIA_TEST_EQ(std::equal(got.begin(), got.begin() + kept, want.begin()), true);
+    }
+}
+
 void test_qsa_deferred_partial_accept(const GpuContext& gpu, int compress_ratio, int layers,
                                       uint64_t seed) {
     Rng rng(seed);
@@ -2351,6 +2524,11 @@ int main(int argc, char** argv) {
             test_gqa_short_ctx_decode(gpu, c.fmt, c.ctx, c.m, c.pos_dev, c.seed);
         }
 
+        test_qsa_verify_pool_only(gpu, 5, 1, false);
+        test_qsa_verify_pool_only(gpu, 7, 8, true);
+        test_qsa_verify_pool_only(gpu, 7, 16, false);
+        test_qsa_verify_pool_only(gpu, 7, 128, true);
+        test_qsa_verify_pool_only(gpu, 7, 8, true, true);
         test_qsa_deferred_partial_accept(gpu, 2, 4, 430);
         test_qsa_deferred_partial_accept(gpu, 4, 4, 431);
         test_gqa_compact_and_restore_seal(gpu, kv::Format::seal2, 440);

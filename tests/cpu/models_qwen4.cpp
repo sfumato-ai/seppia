@@ -4,6 +4,7 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/mtp_window.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/qsa_verify.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "gguf_writer.h"
@@ -892,6 +893,16 @@ void test_ple_fp8_sharded_and_planes() {
     }
 }
 
+void test_qsa_staging_policy() {
+    const kernels::attn::QsaIndexAppend pending{};
+    kernels::attn::QsaIndexSelect select{};
+    SEPPIA_TEST_EQ(q4::should_stage_qsa_blocks(select, &pending), true);
+    SEPPIA_TEST_EQ(q4::should_stage_qsa_blocks(select, nullptr), false);
+    select.tree_mode = true;
+    SEPPIA_TEST_EQ(q4::should_stage_qsa_blocks(select, &pending), false);
+    SEPPIA_TEST_EQ(q4::should_stage_qsa_blocks(select, nullptr), false);
+}
+
 }  // namespace
 
 int main() {
@@ -905,5 +916,6 @@ int main() {
         test_ple_fp8_sharded_and_planes();
         test_memory_math_and_profiles();
         test_mtp_window();
+        test_qsa_staging_policy();
     });
 }

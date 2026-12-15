@@ -18,6 +18,7 @@
 #include "kernels/rope/rope.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/qsa_verify.h"
 
 #include <cuda_runtime.h>
 
@@ -1147,6 +1148,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     const int qg_dim = q_heads * head_dim * 2;
     const int kv_dim = kv_heads * head_dim;
     const bool merged_qkv = (lw.qsa.qkv.data != nullptr);
+    const bool is_tree = (deferred != nullptr && deferred->tree_spec != nullptr);
     const bool stash_k_idx = (deferred != nullptr && deferred->qsa_k_idx != nullptr);
     const bool fork_idx =
         !is_prefill && !c.is_measuring() && state_->aux_stream && merged_qkv &&
@@ -1235,11 +1237,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     }
 
     auto q = c.alloc<__nv_bfloat16>(tokens, q_heads * head_dim);
+    kernels::attn::QsaIndexAppend app{};
     if (!c.is_measuring()) {
         const int64_t rope_pos0 = static_cast<int64_t>(pos0) + state_->rope_pos_delta;
         const int8_t* tree_depth =
-            (deferred != nullptr && deferred->tree_spec != nullptr) ? deferred->tree_spec->depth
-                                                                    : nullptr;
+            is_tree ? deferred->tree_spec->depth : nullptr;
         if (head_dim <= 256) {
             kernels_q4::qsa_qkv_prep_bf16(
                 qg_ptr, qg_row_stride, k_src_ptr, k_src_stride, v_src_ptr, v_src_stride,
@@ -1335,22 +1337,21 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         pk.v_win = state_->kv_v_win[full_idx];
         pk.shape = shape;
 
+        app.k_raw = k_idx.data;
+        app.k_norm_weight = lw.qsa.idx_k_norm;
+        app.norm_eps = model_.rms_norm_eps;
+        app.rotary_dim = rotary_dim;
+        app.rope_theta = model_.rope_theta;
+        app.head_dim = idx_hd;
+        app.compress_ratio = idx_ratio;
+        app.tokens = tokens;
+        app.pos0 = pos_dev ? 0 : pos0;
+        app.pos_dev = pos_dev;
+        app.k_raw_tail = state_->qsa_k_tail[full_idx];
+        app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
         if (stash_k_idx) {
             kernels::attn::gqa_pack_kv(pk, c.stream);
         } else {
-            kernels::attn::QsaIndexAppend app{};
-            app.k_raw = k_idx.data;
-            app.k_norm_weight = lw.qsa.idx_k_norm;
-            app.norm_eps = model_.rms_norm_eps;
-            app.rotary_dim = rotary_dim;
-            app.rope_theta = model_.rope_theta;
-            app.head_dim = idx_hd;
-            app.compress_ratio = idx_ratio;
-            app.tokens = tokens;
-            app.pos0 = pos_dev ? 0 : pos0;
-            app.pos_dev = pos_dev;
-            app.k_raw_tail = state_->qsa_k_tail[full_idx];
-            app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
             kernels::attn::gqa_pack_and_index_append(pk, app, c.stream);
         }
     }
@@ -1373,7 +1374,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         auto dec_ws = c.alloc_ws(kernels::attn::gqa_decode_scratch_bytes(tokens, shape));
 
         if (!c.is_measuring()) {
-            const bool is_tree = (deferred != nullptr && deferred->tree_spec != nullptr);
             if (use_sparse) {
                 kernels::attn::QsaIndexSelect sel{};
                 sel.q_idx = q_idx.data;
@@ -1392,7 +1392,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                 sel.selected_counts = sel_counts.data;
                 sel.tree_mode = is_tree;
                 sel.sort_output = false;
-                kernels::attn::qsa_index_select(sel, c.stream);
+                select_qsa_for_verify(sel, stash_k_idx ? &app : nullptr, c.stream);
             }
 
             kernels::attn::GqaDecode dec{};

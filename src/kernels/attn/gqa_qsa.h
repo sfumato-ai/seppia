@@ -151,6 +151,7 @@ static_assert(std::is_trivially_copyable_v<QsaIndexAppendBatch>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppendBatch>);
 
 void qsa_index_append(const QsaIndexAppend& args, Stream stream);
+void qsa_stage_index_blocks(const QsaIndexAppend& args, Stream stream);
 void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream);
 void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& append, Stream stream);
 
