@@ -1934,7 +1934,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
         args.pos_dev != nullptr
             ? (static_cast<int64_t>(args.tokens + args.compress_ratio - 1) / args.compress_ratio + 1)
             : ((args.pos0 + args.tokens) / args.compress_ratio - args.pos0 / args.compress_ratio);
-    if (max_new_blocks > 0 && max_new_blocks <= k_append_nw) {
+    if (args.save_tail && max_new_blocks > 0 && max_new_blocks <= k_append_nw) {
         qsa_append_blocks_kernel<true><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.norm_eps,
             args.rotary_dim, neg_2_log_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
@@ -1952,10 +1952,12 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
         CUDA_CHECK(cudaGetLastError());
     }
 
-    qsa_save_tail_kernel<<<1, 32, 0, s>>>(static_cast<const uint16_t*>(args.k_raw),
-                                          args.compress_ratio, args.tokens, args.pos0, args.pos_dev,
-                                          args.k_raw_tail);
-    CUDA_CHECK(cudaGetLastError());
+    if (args.save_tail) {
+        qsa_save_tail_kernel<<<1, 32, 0, s>>>(static_cast<const uint16_t*>(args.k_raw),
+                                              args.compress_ratio, args.tokens, args.pos0,
+                                              args.pos_dev, args.k_raw_tail);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 void qsa_index_append_batch(const QsaIndexAppendBatch& args, Stream stream) {
@@ -2044,7 +2046,8 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
         append.rotary_dim <= append.head_dim && (append.rotary_dim % 2) == 0 &&
         (append.rotary_dim == 0 || append.rope_theta > 1.0f) && pack.k != nullptr &&
         pack.v != nullptr && append.k_raw != nullptr && append.k_raw_tail != nullptr &&
-        append.k_pool_fp8 != nullptr && max_new_blocks <= k_append_nw && pack.tokens <= 16;
+        append.k_pool_fp8 != nullptr && append.save_tail && max_new_blocks <= k_append_nw &&
+        pack.tokens <= 16;
     if (!can_fuse) {
         gqa_pack_kv(pack, stream);
         qsa_index_append(append, stream);

@@ -1335,7 +1335,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         pk.v_win = state_->kv_v_win[full_idx];
         pk.shape = shape;
 
-        if (stash_k_idx) {
+        const bool is_tree = (!is_prefill && deferred != nullptr && deferred->tree_spec != nullptr);
+        if (stash_k_idx && (is_tree || !use_sparse)) {
             kernels::attn::gqa_pack_kv(pk, c.stream);
         } else {
             kernels::attn::QsaIndexAppend app{};
@@ -1351,6 +1352,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
             app.pos_dev = pos_dev;
             app.k_raw_tail = state_->qsa_k_tail[full_idx];
             app.k_pool_fp8 = state_->qsa_k_pool[full_idx];
+            app.save_tail = !stash_k_idx;
             kernels::attn::gqa_pack_and_index_append(pk, app, c.stream);
         }
     }
