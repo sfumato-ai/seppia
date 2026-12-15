@@ -893,10 +893,10 @@ bool test_prefill_moe_quant(const GpuContext& ctx, Rng& rng, const ExpertMatrix&
 bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                          const ExpertMatrix& w2, weights::GateUpLayout layout, int tokens) {
     constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
-    if (!moe::wgemm_q8_supported(w13.fmt, layout, true, nn::moe_policy(ctx.facts), k_sh) ||
-        !moe::wgemm_q8_supported(w2.fmt, weights::GateUpLayout::interleaved, false, nn::moe_policy(ctx.facts), k_sh)) {
-        return true;
-    }
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts);
+    const bool q8_up = moe::wgemm_q8_supported(w13.fmt, layout, true, pol, k_sh);
+    const bool q8_dn =
+        moe::wgemm_q8_supported(w2.fmt, weights::GateUpLayout::interleaved, false, pol, k_sh);
     const bool split = (layout == weights::GateUpLayout::split);
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
     std::vector<float> logits(static_cast<std::size_t>(tokens) * k_sh.experts);
@@ -928,13 +928,22 @@ bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_counts.get(),
               ctx.stream.get(), k_sh, true);
     moe::route(d_idx.get(), tokens, work, ctx.stream.get());
-    moe::quantize_q8(d_x.get(), tokens, k_sh.hidden, d_x_i8.get(), d_x_ds.get(), ctx.stream.get());
-    moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act.get(),
-                          nn::moe_policy(ctx.facts), ctx.stream.get());
-    moe::quantize_q8(d_act.get(), tokens * k_sh.top_k, k_sh.inter, d_act_i8.get(), d_act_ds.get(),
-                     ctx.stream.get());
-    moe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, work, d_down.get(),
-                       nn::moe_policy(ctx.facts), ctx.stream.get());
+    if (q8_up) {
+        moe::quantize_q8(d_x.get(), tokens, k_sh.hidden, d_x_i8.get(), d_x_ds.get(),
+                         ctx.stream.get());
+        moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act.get(), pol,
+                              ctx.stream.get());
+    } else {
+        moe::wgemm_gate_up(ex, d_x.get(), tokens, work, d_act.get(), pol, ctx.stream.get());
+    }
+    if (q8_dn) {
+        moe::quantize_q8(d_act.get(), tokens * k_sh.top_k, k_sh.inter, d_act_i8.get(),
+                         d_act_ds.get(), ctx.stream.get());
+        moe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, work, d_down.get(), pol,
+                           ctx.stream.get());
+    } else {
+        moe::wgemm_down(ex, d_act.get(), tokens, work, d_down.get(), pol, ctx.stream.get());
+    }
     ctx.sync();
 
     const auto idx = d_idx.download();
@@ -1873,68 +1882,195 @@ void run_moe_bench(const GpuContext& ctx) {
                weights::ExpertFormat::mxfp8, weights::GateUpLayout::interleaved, 35);
 }
 
-void run_prefill_q8_bench(const GpuContext& ctx) {
-    constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
-    const weights::GateUpLayout layout = weights::GateUpLayout::split;
-    if (!moe::wgemm_q8_supported(weights::ExpertFormat::iq4_xs, layout, true, nn::moe_policy(ctx.facts), k_sh)) return;
-    const std::size_t up_bytes = static_cast<std::size_t>(k_sh.experts) * 2 * k_sh.inter * (k_sh.hidden / 256) * 136;
-    const std::size_t dn_bytes = static_cast<std::size_t>(k_sh.experts) * k_sh.hidden * (k_sh.inter / 256) * 144;
-    DeviceArray<uint8_t> w13(up_bytes), w2(dn_bytes);
-    CUDA_CHECK(cudaMemsetAsync(w13.get(), 0x3c, w13.bytes(), ctx.stream.get()));
-    CUDA_CHECK(cudaMemsetAsync(w2.get(), 0x3c, w2.bytes(), ctx.stream.get()));
-    weights::Expert ex{};
-    ex.w13 = w13.get();
-    ex.w2 = w2.get();
-    ex.w13_format = weights::ExpertFormat::iq4_xs;
-    ex.w2_format = weights::ExpertFormat::q4_k;
-    ex.gate_up = layout;
+void run_prefill_wgemm_bench(const GpuContext& ctx) {
+    constexpr moe::Shape k_q4 = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
+    constexpr moe::Shape k_i2{};
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    std::printf("%-28s | %9s | %9s | %8s | %8s | %7s | %7s\n", "prefill wgemm", "up us", "down us",
+                "up TOPS", "dn TOPS", "up GB/s", "dn GB/s");
 
-    Rng rng(4096);
-    std::vector<float> bias(static_cast<std::size_t>(k_sh.experts));
-    for (float& b : bias) b = static_cast<float>(rng.normal() * 0.7);
-    std::printf("%-26s | %9s | %9s | %8s | %8s\n", "prefill wgemm_q8", "up us", "down us", "up TOPS", "dn TOPS");
-    for (int tokens : {512, 1024, 2048}) {
-        std::vector<float> logits(static_cast<std::size_t>(tokens) * k_sh.experts);
-        for (std::size_t i = 0; i < logits.size(); ++i) {
-            logits[i] = static_cast<float>(rng.normal()) + bias[i % bias.size()];
+    auto bench_tokens = [&](const char* name, const moe::Shape& sh, std::size_t up_w_bytes,
+                            std::size_t dn_w_bytes, std::initializer_list<int> tok_list,
+                            auto&& run_case) {
+        Rng rng(4096);
+        std::vector<float> bias(static_cast<std::size_t>(sh.experts));
+        for (float& b : bias) b = static_cast<float>(rng.normal() * 0.7);
+        for (int tokens : tok_list) {
+            std::vector<float> logits(static_cast<std::size_t>(tokens) * sh.experts);
+            for (std::size_t i = 0; i < logits.size(); ++i) {
+                logits[i] = static_cast<float>(rng.normal()) + bias[i % bias.size()];
+            }
+            DeviceArray<float> d_logits(logits), d_wts(static_cast<std::size_t>(tokens) * sh.top_k);
+            DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * sh.top_k),
+                d_counts(sh.experts);
+            DeviceArray<uint16_t> d_x(static_cast<std::size_t>(tokens) * sh.hidden),
+                d_act(static_cast<std::size_t>(tokens) * sh.top_k * sh.inter),
+                d_down(static_cast<std::size_t>(tokens) * sh.top_k * sh.hidden);
+            CUDA_CHECK(cudaMemsetAsync(d_x.get(), 0x3c, d_x.bytes(), ctx.stream.get()));
+            const moe::WorkspaceBytes wb = moe::workspace_bytes(pol, 8, tokens, sh);
+            DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+            DeviceArray<uint32_t> counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+            moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+            const moe::RouteWork work = moe::bind_route_work(ws, tokens, sh);
+            moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_counts.get(),
+                      ctx.stream.get(), sh, true);
+            moe::route(d_idx.get(), tokens, work, ctx.stream.get());
+            const auto [up_us, dn_us] = run_case(tokens, work, d_x, d_act, d_down);
+            const double macs = static_cast<double>(tokens) * sh.top_k * 2.0 * sh.inter * sh.hidden;
+            const double up_gb = static_cast<double>(up_w_bytes + d_act.bytes()) / 1e9;
+            const double dn_gb = static_cast<double>(dn_w_bytes + d_down.bytes()) / 1e9;
+            char label[64];
+            std::snprintf(label, sizeof(label), "%s T=%d", name, tokens);
+            std::printf("%-28s | %9.1f | %9.1f | %8.1f | %8.1f | %7.0f | %7.0f\n", label, up_us,
+                        dn_us, 2.0 * macs / (up_us * 1e6), macs / (dn_us * 1e6),
+                        up_gb / (up_us * 1e-6), dn_gb / (dn_us * 1e-6));
         }
-        DeviceArray<float> d_logits(logits), d_wts(static_cast<std::size_t>(tokens) * k_sh.top_k);
-        DeviceArray<int32_t> d_idx(static_cast<std::size_t>(tokens) * k_sh.top_k), d_counts(k_sh.experts);
-        DeviceArray<uint16_t> d_x(static_cast<std::size_t>(tokens) * k_sh.hidden),
-            d_act(static_cast<std::size_t>(tokens) * k_sh.top_k * k_sh.inter),
-            d_down(static_cast<std::size_t>(tokens) * k_sh.top_k * k_sh.hidden);
-        DeviceArray<int8_t> d_x_i8(static_cast<std::size_t>(tokens) * k_sh.hidden),
-            d_act_i8(static_cast<std::size_t>(tokens) * k_sh.top_k * k_sh.inter);
-        DeviceArray<float> d_x_ds(static_cast<std::size_t>(tokens) * (k_sh.hidden / 32) * 2),
-            d_act_ds(static_cast<std::size_t>(tokens) * k_sh.top_k * (k_sh.inter / 32) * 2);
-        CUDA_CHECK(cudaMemsetAsync(d_x.get(), 0x3c, d_x.bytes(), ctx.stream.get()));
-        const moe::WorkspaceBytes wb = moe::workspace_bytes(nn::moe_policy(ctx.facts, ctx.paths), 8, tokens, k_sh);
-        DeviceArray<uint8_t> scratch(wb.scratch_bytes);
-        DeviceArray<uint32_t> counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
-        moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
-        const moe::RouteWork work = moe::bind_route_work(ws, tokens, k_sh);
-        moe::topk(d_logits.get(), nullptr, tokens, d_idx.get(), d_wts.get(), d_counts.get(),
-                  ctx.stream.get(), k_sh, true);
-        moe::route(d_idx.get(), tokens, work, ctx.stream.get());
-        moe::quantize_q8(d_x.get(), tokens, k_sh.hidden, d_x_i8.get(), d_x_ds.get(), ctx.stream.get());
-        moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act.get(),
-                              nn::moe_policy(ctx.facts), ctx.stream.get());
-        moe::quantize_q8(d_act.get(), tokens * k_sh.top_k, k_sh.inter, d_act_i8.get(), d_act_ds.get(),
-                         ctx.stream.get());
-        const double up_us = bench_stream_avg_us(ctx.stream.get(), 3, 20, [&](int) {
-            moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act.get(),
-                                  nn::moe_policy(ctx.facts), ctx.stream.get());
-        }, true);
-        const double dn_us = bench_stream_avg_us(ctx.stream.get(), 3, 20, [&](int) {
-            moe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, work, d_down.get(),
-                               nn::moe_policy(ctx.facts), ctx.stream.get());
-        }, true);
-        const double macs = static_cast<double>(tokens) * k_sh.top_k * 2.0 * k_sh.inter * k_sh.hidden;
-        char label[64];
-        std::snprintf(label, sizeof(label), "iq4_xs/q4_k T=%d", tokens);
-        std::printf("%-26s | %9.1f | %9.1f | %8.1f | %8.1f\n", label, up_us, dn_us,
-                    2.0 * macs / (up_us * 1e6), macs / (dn_us * 1e6));
-    }
+    };
+
+    auto run_fp8_case = [&](const char* name, const moe::Shape& sh, weights::ExpertFormat fmt,
+                            weights::GateUpLayout layout, std::initializer_list<int> tok_list) {
+        if (!moe::wgemm_fp8_supported(fmt, layout, true, pol, sh) ||
+            !moe::wgemm_fp8_supported(fmt, weights::GateUpLayout::interleaved, false, pol, sh)) {
+            return;
+        }
+        const bool is_nv4 = fmt == weights::ExpertFormat::nvfp4;
+        const bool is_fb = fmt == weights::ExpertFormat::fp8_block;
+        const std::size_t up_code_bytes = static_cast<std::size_t>(sh.experts) * 2 * sh.inter *
+                                          static_cast<std::size_t>(is_nv4 ? sh.hidden / 2 : sh.hidden);
+        const std::size_t dn_code_bytes = static_cast<std::size_t>(sh.experts) * sh.hidden *
+                                          static_cast<std::size_t>(is_nv4 ? sh.inter / 2 : sh.inter);
+        const std::size_t up_sc_bytes =
+            is_fb ? static_cast<std::size_t>(sh.experts) * (2 * sh.inter / 128) * (sh.hidden / 128) * 4
+                  : static_cast<std::size_t>(sh.experts) * 2 * sh.inter * (sh.hidden / (is_nv4 ? 16 : 32));
+        const std::size_t dn_sc_bytes =
+            is_fb ? static_cast<std::size_t>(sh.experts) * (sh.hidden / 128) * (sh.inter / 128) * 4
+                  : static_cast<std::size_t>(sh.experts) * sh.hidden * (sh.inter / (is_nv4 ? 16 : 32));
+
+        DeviceArray<uint8_t> w13(up_code_bytes), w2(dn_code_bytes);
+        DeviceArray<uint8_t> w13_sc(up_sc_bytes), w2_sc(dn_sc_bytes);
+        DeviceArray<float> w13_f(std::vector<float>(static_cast<std::size_t>(sh.experts), 0.01f));
+        DeviceArray<float> w2_f(std::vector<float>(static_cast<std::size_t>(sh.experts), 0.01f));
+        CUDA_CHECK(cudaMemsetAsync(w13.get(), 0x3c, w13.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(w2.get(), 0x3c, w2.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(w13_sc.get(), 0x3c, w13_sc.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(w2_sc.get(), 0x3c, w2_sc.bytes(), ctx.stream.get()));
+        weights::Expert ex{};
+        ex.w13 = w13.get();
+        ex.w13_scale = w13_sc.get();
+        ex.w13_factor = is_nv4 ? w13_f.get() : nullptr;
+        ex.w2 = w2.get();
+        ex.w2_scale = w2_sc.get();
+        ex.w2_factor = is_nv4 ? w2_f.get() : nullptr;
+        ex.w13_format = fmt;
+        ex.w2_format = fmt;
+        ex.gate_up = layout;
+
+        bench_tokens(name, sh, up_code_bytes + up_sc_bytes, dn_code_bytes + dn_sc_bytes, tok_list,
+                     [&](int tokens, const moe::RouteWork& work, const DeviceArray<uint16_t>& d_x,
+                         DeviceArray<uint16_t>& d_act, DeviceArray<uint16_t>& d_down) {
+                         DeviceArray<uint8_t> d_x_q(static_cast<std::size_t>(tokens) * sh.hidden),
+                             d_act_q(static_cast<std::size_t>(tokens) * sh.top_k * sh.inter);
+                         DeviceArray<float> d_x_sc(static_cast<std::size_t>(tokens)),
+                             d_act_sc(static_cast<std::size_t>(tokens) * sh.top_k);
+                         moe::quantize_fp8(d_x.get(), tokens, sh.hidden, d_x_q.get(), d_x_sc.get(),
+                                           ctx.stream.get());
+                         moe::wgemm_gate_up_fp8(ex, d_x_q.get(), d_x_sc.get(), tokens, work,
+                                                d_act.get(), pol, ctx.stream.get());
+                         moe::quantize_fp8(d_act.get(), tokens * sh.top_k, sh.inter, d_act_q.get(),
+                                           d_act_sc.get(), ctx.stream.get());
+                         const double up_us = bench_stream_avg_us(ctx.stream.get(), 3, 15, [&](int) {
+                             moe::wgemm_gate_up_fp8(ex, d_x_q.get(), d_x_sc.get(), tokens, work,
+                                                    d_act.get(), pol, ctx.stream.get());
+                         }, true);
+                         const double dn_us = bench_stream_avg_us(ctx.stream.get(), 3, 15, [&](int) {
+                             moe::wgemm_down_fp8(ex, d_act_q.get(), d_act_sc.get(), tokens, work,
+                                                 d_down.get(), pol, ctx.stream.get());
+                         }, true);
+                         return std::pair{up_us, dn_us};
+                     });
+    };
+
+    auto run_q8_case = [&](const char* name, weights::ExpertFormat f_up, weights::ExpertFormat f_dn,
+                           std::initializer_list<int> tok_list) {
+        const weights::GateUpLayout layout = weights::GateUpLayout::split;
+        const bool q8_up = moe::wgemm_q8_supported(f_up, layout, true, pol, k_q4);
+        const bool q8_dn =
+            moe::wgemm_q8_supported(f_dn, weights::GateUpLayout::interleaved, false, pol, k_q4);
+        auto row_bytes = [](weights::ExpertFormat f, int cols) -> std::size_t {
+            const auto st = f == weights::ExpertFormat::iq4_xs ? weights::Storage::iq4_xs
+                          : (f == weights::ExpertFormat::q4_k  ? weights::Storage::q4_k
+                          : (f == weights::ExpertFormat::q5_k  ? weights::Storage::q5_k
+                                                               : weights::Storage::q6_k));
+            return weights::storage_bytes(st, static_cast<std::size_t>(cols)).value();
+        };
+        const std::size_t up_bytes =
+            static_cast<std::size_t>(k_q4.experts) * 2 * k_q4.inter * row_bytes(f_up, k_q4.hidden);
+        const std::size_t dn_bytes =
+            static_cast<std::size_t>(k_q4.experts) * k_q4.hidden * row_bytes(f_dn, k_q4.inter);
+        DeviceArray<uint8_t> w13(up_bytes), w2(dn_bytes);
+        CUDA_CHECK(cudaMemsetAsync(w13.get(), 0x3c, w13.bytes(), ctx.stream.get()));
+        CUDA_CHECK(cudaMemsetAsync(w2.get(), 0x3c, w2.bytes(), ctx.stream.get()));
+        weights::Expert ex{};
+        ex.w13 = w13.get();
+        ex.w2 = w2.get();
+        ex.w13_format = f_up;
+        ex.w2_format = f_dn;
+        ex.gate_up = layout;
+
+        bench_tokens(name, k_q4, up_bytes, dn_bytes, tok_list,
+                     [&](int tokens, const moe::RouteWork& work, const DeviceArray<uint16_t>& d_x,
+                         DeviceArray<uint16_t>& d_act, DeviceArray<uint16_t>& d_down) {
+                         DeviceArray<int8_t> d_x_i8(static_cast<std::size_t>(tokens) * k_q4.hidden),
+                             d_act_i8(static_cast<std::size_t>(tokens) * k_q4.top_k * k_q4.inter);
+                         DeviceArray<float> d_x_ds(static_cast<std::size_t>(tokens) * (k_q4.hidden / 32) * 2),
+                             d_act_ds(static_cast<std::size_t>(tokens) * k_q4.top_k * (k_q4.inter / 32) * 2);
+                         if (q8_up) {
+                             moe::quantize_q8(d_x.get(), tokens, k_q4.hidden, d_x_i8.get(),
+                                              d_x_ds.get(), ctx.stream.get());
+                             moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work,
+                                                   d_act.get(), pol, ctx.stream.get());
+                         } else {
+                             moe::wgemm_gate_up(ex, d_x.get(), tokens, work, d_act.get(), pol,
+                                                ctx.stream.get());
+                         }
+                         if (q8_dn) {
+                             moe::quantize_q8(d_act.get(), tokens * k_q4.top_k, k_q4.inter,
+                                              d_act_i8.get(), d_act_ds.get(), ctx.stream.get());
+                         }
+                         const double up_us = bench_stream_avg_us(ctx.stream.get(), 3, 15, [&](int) {
+                             if (q8_up) {
+                                 moe::wgemm_gate_up_q8(ex, d_x_i8.get(), d_x_ds.get(), tokens, work,
+                                                       d_act.get(), pol, ctx.stream.get());
+                             } else {
+                                 moe::wgemm_gate_up(ex, d_x.get(), tokens, work, d_act.get(), pol,
+                                                    ctx.stream.get());
+                             }
+                         }, true);
+                         const double dn_us = bench_stream_avg_us(ctx.stream.get(), 3, 15, [&](int) {
+                             if (q8_dn) {
+                                 moe::wgemm_down_q8(ex, d_act_i8.get(), d_act_ds.get(), tokens, work,
+                                                    d_down.get(), pol, ctx.stream.get());
+                             } else {
+                                 moe::wgemm_down(ex, d_act.get(), tokens, work, d_down.get(), pol,
+                                                 ctx.stream.get());
+                             }
+                         }, true);
+                         return std::pair{up_us, dn_us};
+                     });
+    };
+
+    run_fp8_case("qwen4 fp8_block", k_q4, weights::ExpertFormat::fp8_block,
+                 weights::GateUpLayout::split, {512, 2048, 4096});
+    run_q8_case("qwen4 q4_k/q6_k", weights::ExpertFormat::q4_k, weights::ExpertFormat::q6_k,
+                {512, 2048, 4096});
+    run_q8_case("qwen4 q5_k/q5_k", weights::ExpertFormat::q5_k, weights::ExpertFormat::q5_k,
+                {512, 2048, 4096});
+    run_q8_case("qwen4 iq4_xs/q4_k", weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k,
+                {512, 2048, 4096});
+    run_fp8_case("inkling2 nvfp4", k_i2, weights::ExpertFormat::nvfp4,
+                 weights::GateUpLayout::interleaved, {512, 2048});
+    run_fp8_case("inkling2 mxfp8", k_i2, weights::ExpertFormat::mxfp8,
+                 weights::GateUpLayout::interleaved, {512, 2048});
 }
 
 bool test_arbitrary_route_topk_combine(const GpuContext& ctx, Rng& rng) {
@@ -2350,7 +2486,7 @@ int main() {
         GpuContext ctx;
         if (const char* env = std::getenv("SEPPIA_MOE_PREFILL_BENCH");
             env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
-            run_prefill_q8_bench(ctx);
+            run_prefill_wgemm_bench(ctx);
             return;
         }
         if (const char* env = std::getenv("SEPPIA_MOE_BENCH");
@@ -2498,7 +2634,7 @@ int main() {
                 make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::q6_k, 0.03);
             const ExpertMatrix q4_w2_q6k =
                 make_expert_matrix(q8_rng, k_q4.hidden, k_q4.inter, weights::ExpertFormat::q6_k, 0.03);
-            for (int tokens : {16, 64, 200}) {
+            for (int tokens : {16, 64, 200, 600}) {
                 ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_q5k, q4_w2_q6k,
                                           weights::GateUpLayout::split, tokens);
                 ok &= test_prefill_moe_q8(ctx, q8_rng, q4_w13_q6k, q4_w2_q5k,
