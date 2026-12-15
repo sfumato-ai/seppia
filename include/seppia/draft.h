@@ -5,6 +5,7 @@
 #include "seppia/weights.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>

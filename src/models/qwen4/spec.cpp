@@ -424,7 +424,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                 on_tokens, cancel, prompt_ids);
     }
 
-    sync_pending_draft_prompt();
+    struct DraftPromptSyncGuard {
+        Qwen4Runtime* rt;
+        ~DraftPromptSyncGuard() noexcept { rt->sync_pending_draft_prompt(); }
+    } draft_prompt_guard{this};
+
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
@@ -456,6 +460,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             return stats;
         }
     }
+    sync_pending_draft_prompt();
     if (is_stop_token(anchor, stop_ids)) {
         stats.finish = FinishReason::stop;
         return stats;
@@ -704,6 +709,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
                 if (on_tokens && !on_tokens(verified)) {
+                    stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     break;
                 }
@@ -861,6 +867,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             stream_.get());
 
         if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
         }

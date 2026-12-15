@@ -492,7 +492,7 @@ class LiveEngine final : public Engine {
 
             const std::size_t materialized = generated.empty() ? 0 : generated.size() - 1;
             const bool drafter_synced =
-                drafter_ == nullptr || use_spec || materialized == 0;
+                drafter_ == nullptr || (use_spec && dec.drafter_synced) || materialized == 0;
             session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
                                    drafter_synced);
             finalize_request_metrics(stats);

@@ -24,12 +24,6 @@
 namespace seppia::serve {
 namespace {
 
-template <class T>
-void set_sockopt(socket_t sock, int level, int opt, const T& val) noexcept {
-    (void)::setsockopt(sock, level, opt, reinterpret_cast<const char*>(&val),
-                       static_cast<socklen_t>(sizeof(val)));
-}
-
 #if defined(__linux__)
 constexpr int k_keepalive_idle_s = 10;
 constexpr int k_keepalive_interval_s = 3;
@@ -67,14 +61,14 @@ std::string route_path(const httplib::Request& req) {
 void configure_socket(std::intptr_t raw_sock) noexcept {
     const auto sock = static_cast<socket_t>(raw_sock);
     httplib::default_socket_options(sock);
-    const int enabled = 1;
-    set_sockopt(sock, IPPROTO_TCP, TCP_NODELAY, enabled);
+    (void)httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1);
 #if defined(__linux__)
-    set_sockopt(sock, SOL_SOCKET, SO_KEEPALIVE, enabled);
-    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, k_keepalive_idle_s);
-    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, k_keepalive_interval_s);
-    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, k_keepalive_probes);
-    set_sockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, k_tcp_user_timeout_ms);
+    (void)httplib::set_socket_opt(sock, SOL_SOCKET, SO_KEEPALIVE, 1);
+    (void)httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_KEEPIDLE, k_keepalive_idle_s);
+    (void)httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_KEEPINTVL, k_keepalive_interval_s);
+    (void)httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_KEEPCNT, k_keepalive_probes);
+    (void)::setsockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, &k_tcp_user_timeout_ms,
+                       sizeof(k_tcp_user_timeout_ms));
 #endif
 }
 

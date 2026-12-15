@@ -261,10 +261,10 @@ void Scheduler::run_job(Job& job) {
             if (keep_going) {
                 pending_lp.erase(pending_lp.begin(),
                                  pending_lp.begin() + static_cast<std::ptrdiff_t>(lp_idx));
-                lp_idx = 0;
             } else {
                 pending_lp.clear();
             }
+            lp_idx = 0;
         }
         if (!batch.empty() && job.sampling.constraint != nullptr) {
             job.sampling.constraint->commit();

@@ -1242,6 +1242,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
         anchor = round_tokens[static_cast<std::size_t>(round_len - 1)];
 
         if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
         }

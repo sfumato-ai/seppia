@@ -95,6 +95,7 @@ struct SpecStats {
     int rounds = 0;
     int accepted_tokens = 0;
     FinishReason finish = FinishReason::stop;
+    bool drafter_synced = true;
 };
 
 class ModelRuntime {
