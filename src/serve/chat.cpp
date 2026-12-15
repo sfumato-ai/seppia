@@ -439,6 +439,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                     pump(
                         ex, [&transport] { return transport.poll(); },
                         [&writer, &ex](std::vector<text::Delta>& deltas) {
+                            writer->set_cached_tokens(ex.job->reused_tokens());
                             if (!ex.lp_rows.empty()) {
                                 writer->push_logprobs(ex.lp_rows);
                                 ex.lp_rows.clear();

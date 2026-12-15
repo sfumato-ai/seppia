@@ -29,6 +29,7 @@ class SseWriter {
   public:
     virtual ~SseWriter() = default;
     virtual void write_delta(const text::Delta& delta, int output_tokens) = 0;
+    virtual void set_cached_tokens(int cached_tokens) { (void)cached_tokens; }
     virtual void push_logprobs(const std::vector<TokenLogprob>& rows) {
         (void)rows;
     }

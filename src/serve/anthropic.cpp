@@ -129,26 +129,27 @@ void convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages) 
     out_messages.push_back(std::move(msg));
 }
 
+struct AnthropicInputUsage {
+    int input_tokens = 0;
+    int cache_read_input_tokens = 0;
+};
+
+AnthropicInputUsage split_anthropic_input(int prompt_tokens, int cached_tokens) noexcept {
+    const int total = std::max(0, prompt_tokens);
+    const int cache_read = std::clamp(cached_tokens, 0, total);
+    return {total - cache_read, cache_read};
+}
+
 class AnthropicSseWriter final : public SseWriter {
   public:
     AnthropicSseWriter(SseSink& sink, std::string_view job_id, std::string_view model_id,
                        int input_tokens)
-        : sink_(sink), job_id_(job_id), model_id_(model_id), input_tokens_(input_tokens) {
-        sink_.write(sse_event_frame(
-            "message_start",
-            Json{{"type", "message_start"},
-                 {"message",
-                  {{"id", "msg_" + job_id_},
-                   {"type", "message"},
-                   {"role", "assistant"},
-                   {"model", model_id_},
-                   {"content", Json::array()},
-                   {"stop_reason", nullptr},
-                   {"stop_sequence", nullptr},
-                   {"usage", {{"input_tokens", input_tokens_}, {"output_tokens", 0}}}}}}));
-    }
+        : sink_(sink), job_id_(job_id), model_id_(model_id), prompt_tokens_(input_tokens) {}
+
+    void set_cached_tokens(int cached_tokens) override { cached_tokens_ = cached_tokens; }
 
     void write_delta(const text::Delta& d, int) override {
+        ensure_started(cached_tokens_);
         if (!d.reasoning_content.empty()) {
             if (block_ != Block::thinking) {
                 close_block();
@@ -217,6 +218,7 @@ class AnthropicSseWriter final : public SseWriter {
     void finish(const std::optional<std::string>& finish_reason,
                 const std::optional<std::string>& stop_sequence, int output_tokens,
                 int cached_tokens, int, const std::optional<GenerateStats>&) override {
+        ensure_started(cached_tokens);
         if (!emitted_any_block_) {
             ++block_index_;
             block_ = Block::text;
@@ -228,6 +230,7 @@ class AnthropicSseWriter final : public SseWriter {
                      {"content_block", {{"type", "text"}, {"text", ""}}}}));
         }
         close_block();
+        const AnthropicInputUsage u = split_anthropic_input(prompt_tokens_, cached_tokens);
         sink_.write(sse_event_frame(
             "message_delta",
             Json{{"type", "message_delta"},
@@ -236,9 +239,9 @@ class AnthropicSseWriter final : public SseWriter {
                     anthropic_stop_reason(finish_reason, stop_sequence.has_value())},
                    {"stop_sequence", stop_sequence ? Json(*stop_sequence) : Json(nullptr)}}},
                  {"usage",
-                  {{"output_tokens", output_tokens},
-                   {"cache_read_input_tokens",
-                    std::clamp(cached_tokens, 0, std::max(0, input_tokens_))}}}}));
+                  {{"input_tokens", u.input_tokens},
+                   {"output_tokens", output_tokens},
+                   {"cache_read_input_tokens", u.cache_read_input_tokens}}}}));
         sink_.write(sse_event_frame("message_stop", Json{{"type", "message_stop"}}));
     }
 
@@ -250,6 +253,27 @@ class AnthropicSseWriter final : public SseWriter {
   private:
     enum class Block { none, thinking, text, tool };
 
+    void ensure_started(int cached_tokens) {
+        if (started_) return;
+        started_ = true;
+        const AnthropicInputUsage u = split_anthropic_input(prompt_tokens_, cached_tokens);
+        sink_.write(sse_event_frame(
+            "message_start",
+            Json{{"type", "message_start"},
+                 {"message",
+                  {{"id", "msg_" + job_id_},
+                   {"type", "message"},
+                   {"role", "assistant"},
+                   {"model", model_id_},
+                   {"content", Json::array()},
+                   {"stop_reason", nullptr},
+                   {"stop_sequence", nullptr},
+                   {"usage",
+                    {{"input_tokens", u.input_tokens},
+                     {"output_tokens", 0},
+                     {"cache_read_input_tokens", u.cache_read_input_tokens}}}}}}));
+    }
+
     void close_block() {
         if (block_ == Block::none) return;
         sink_.write(sse_event_frame(
@@ -260,7 +284,9 @@ class AnthropicSseWriter final : public SseWriter {
     SseSink& sink_;
     std::string job_id_;
     std::string model_id_;
-    int input_tokens_ = 0;
+    int prompt_tokens_ = 0;
+    int cached_tokens_ = 0;
+    bool started_ = false;
     Block block_ = Block::none;
     bool emitted_any_block_ = false;
     int block_index_ = -1;
@@ -455,6 +481,7 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                                {"input", std::move(parsed_input)}});
     }
 
+    const AnthropicInputUsage u = split_anthropic_input(input_tokens, cached_tokens);
     return Json{{"id", std::string("msg_") + std::string(id)},
                 {"type", "message"},
                 {"role", "assistant"},
@@ -465,10 +492,9 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
                 {"stop_sequence",
                  result.stop_sequence ? Json(*result.stop_sequence) : Json(nullptr)},
                 {"usage",
-                 {{"input_tokens", input_tokens},
+                 {{"input_tokens", u.input_tokens},
                   {"output_tokens", output_tokens},
-                  {"cache_read_input_tokens",
-                   std::clamp(cached_tokens, 0, std::max(0, input_tokens))}}}};
+                  {"cache_read_input_tokens", u.cache_read_input_tokens}}}};
 }
 
 Json anthropic_error_body(int status, std::string_view message) {
