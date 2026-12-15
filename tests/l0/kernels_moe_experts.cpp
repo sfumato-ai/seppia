@@ -3375,7 +3375,25 @@ bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
     }
 
     bool ok = true;
-    for (int cols : {512, 1152, 1536, 2048, 2304, 4096, 8192, 9216}) {
+    {
+        moe::quantize_nvfp4(nullptr, 0, 16, nullptr, nullptr, nullptr, ctx.stream.get());
+        DeviceArray<uint16_t> tiny_x(32);
+        DeviceArray<uint8_t> tiny_c(32), tiny_s(16);
+        DeviceArray<float> tiny_f(4);
+        SEPPIA_TEST_THROWS(
+            moe::quantize_nvfp4(tiny_x.get(), 1, 24, tiny_c.get(), tiny_s.get(), tiny_f.get(),
+                                ctx.stream.get());,
+            std::runtime_error);
+        SEPPIA_TEST_THROWS(
+            moe::quantize_nvfp4(tiny_x.get() + 1, 1, 16, tiny_c.get(), tiny_s.get(), tiny_f.get(),
+                                ctx.stream.get());,
+            std::runtime_error);
+        SEPPIA_TEST_THROWS(
+            moe::quantize_nvfp4(tiny_x.get(), 1, 16, tiny_c.get() + 4, tiny_s.get(), tiny_f.get(),
+                                ctx.stream.get());,
+            std::runtime_error);
+    }
+    for (int cols : {16, 512, 1152, 1536, 2048, 2304, 4096, 8192, 9216}) {
         const int rows = 12;
         std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(rows) * cols, 1.0);
         x[static_cast<std::size_t>(1) * cols + 7] = 1024.0f;
@@ -3388,6 +3406,11 @@ bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
             x[static_cast<std::size_t>(5) * cols + c] =
                 (c & 1) ? std::numeric_limits<float>::quiet_NaN()
                         : std::numeric_limits<float>::infinity();
+        }
+        if (cols >= 32) {
+            for (int c = 0; c < cols; ++c) x[static_cast<std::size_t>(7) * cols + c] = 0.0f;
+            x[static_cast<std::size_t>(7) * cols + 0] = 1.1754944e-38f;
+            x[static_cast<std::size_t>(7) * cols + 16] = 1e-34f;
         }
 
         std::vector<uint16_t> x_bf(x.size());
@@ -3423,6 +3446,12 @@ bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
         }
         bool special_ok = (factors[2] == 0.0f && factors[3] == 0.0f && factors[5] == 0.0f &&
                            factors[4] > 0.0f && std::isfinite(factors[4]));
+        if (cols >= 32) {
+            special_ok &= (factors[7] > 0.0f && std::isfinite(factors[7]));
+            for (int b = 0; b < 8; ++b) {
+                special_ok &= (codes[static_cast<std::size_t>(7) * (cols / 2) + b] == 0u);
+            }
+        }
 
         std::vector<float> deq(static_cast<std::size_t>(cols));
         double max_rel = 0.0;
@@ -3462,6 +3491,14 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
     }
 
     bool ok = true;
+    {
+        weights::Expert empty_ex{};
+        moe::RouteWork empty_rw{};
+        moe::wgemm_gate_up_nvfp4(empty_ex, nullptr, nullptr, nullptr, 0, empty_rw, nullptr, pol,
+                                 ctx.stream.get());
+        moe::wgemm_down_nvfp4(empty_ex, nullptr, nullptr, nullptr, 0, empty_rw, nullptr, pol,
+                              ctx.stream.get());
+    }
     auto run_shape = [&](const char* label, const moe::Shape& sh,
                          std::initializer_list<int> tok_list) {
         const ExpertMatrix w13 =
@@ -3636,6 +3673,31 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
                     scratch_ok ? "PASS" : "FAIL", m_nv.total_bytes(), m_fp8.total_bytes());
         ok &= scratch_ok;
 
+        moe::ExpertLora dummy_lora{};
+        dummy_lora.n_w1 = 1;
+        dummy_lora.w1[0].rank = 16;
+        nn::MoE moe_nv_lora = moe_layer;
+        moe_nv_lora.lora = &dummy_lora;
+        nn::MoE moe_fp8_lora = moe_fp8;
+        moe_fp8_lora.lora = &dummy_lora;
+        nn::Ctx m_nv_lora = nn::Ctx::measure();
+        moe_nv_lora.prefill(m_nv_lora,
+                            nn::Tensor<const __nv_bfloat16>{nullptr, measure_tok, k_q4.hidden},
+                            &dummy_logit,
+                            nn::Tensor<__nv_bfloat16>{nullptr, measure_tok, k_q4.hidden}, {},
+                            nullptr, true);
+        nn::Ctx m_fp8_lora = nn::Ctx::measure();
+        moe_fp8_lora.prefill(m_fp8_lora,
+                             nn::Tensor<const __nv_bfloat16>{nullptr, measure_tok, k_q4.hidden},
+                             &dummy_logit,
+                             nn::Tensor<__nv_bfloat16>{nullptr, measure_tok, k_q4.hidden}, {},
+                             nullptr, true);
+        const bool lora_measure_ok = m_nv_lora.total_bytes() == m_fp8_lora.total_bytes();
+        std::printf("%s nn::MoE::prefill lora measure: nv_lora=%zu B == fp8_lora=%zu B\n",
+                    lora_measure_ok ? "PASS" : "FAIL", m_nv_lora.total_bytes(),
+                    m_fp8_lora.total_bytes());
+        ok &= lora_measure_ok;
+
         DeviceArray<uint8_t> scratch_buf(m_nv.total_bytes());
         DeviceArray<uint8_t> scratch_ref(m_fp8.total_bytes());
         for (int tokens : {8, 64}) {
@@ -3736,24 +3798,21 @@ int main() {
             run_moe_bench(ctx);
             return;
         }
+        auto run_nvfp4_suite = [&]() {
+            Rng nv_rng(20261215);
+            bool nv_ok = true;
+            nv_ok &= test_nvfp4_mma_atom_120a(ctx);
+            nv_ok &= test_quantize_nvfp4_120a(ctx, nv_rng);
+            nv_ok &= test_prefill_moe_nvfp4_120a(ctx, nv_rng);
+            return nv_ok;
+        };
         if (const char* env = std::getenv("SEPPIA_MOE_NVFP4_ONLY");
             env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
-            Rng nv_rng(20261215);
-            bool ok = true;
-            ok &= test_nvfp4_mma_atom_120a(ctx);
-            ok &= test_quantize_nvfp4_120a(ctx, nv_rng);
-            ok &= test_prefill_moe_nvfp4_120a(ctx, nv_rng);
-            SEPPIA_TEST_CHECK(ok);
+            SEPPIA_TEST_CHECK(run_nvfp4_suite());
             return;
         }
         Rng rng(1152);
-        bool ok = true;
-        {
-            Rng nv_rng(20261215);
-            ok &= test_nvfp4_mma_atom_120a(ctx);
-            ok &= test_quantize_nvfp4_120a(ctx, nv_rng);
-            ok &= test_prefill_moe_nvfp4_120a(ctx, nv_rng);
-        }
+        bool ok = run_nvfp4_suite();
 
         const ExpertMatrix w13_nv = make_expert_matrix(rng, 2 * k_i, k_h, weights::ExpertFormat::nvfp4, 0.03);
         const ExpertMatrix w2_nv = make_expert_matrix(rng, k_h, k_i, weights::ExpertFormat::nvfp4, 0.03);

@@ -55,6 +55,7 @@ struct WgemmNvfp4Cfg {
     static_assert(k_tm == 32 || k_tm == 128);
     static_assert((k_stage_bytes % 256) == 0);
     static_assert(k_smem_bytes <= 81920);
+    static_assert(k_tm * 136 * static_cast<int>(sizeof(uint16_t)) <= k_smem_bytes);
 };
 
 __device__ __forceinline__ float bf16x8_finite_amax(const uint4& v) {
@@ -97,8 +98,8 @@ __device__ __forceinline__ void emit_nvfp4_block16(const uint4& v0, const uint4&
     const float raw_sc = (blk_amax * inv_row_factor) * (1.0f / k_nvfp4_e2m1_max);
     const uint8_t sc = f32_to_ue4m3_rn(raw_sc);
     const float denom = e4m3_pos_to_f32(sc) * row_factor;
-    const float inv_q =
-        (sc > 0u && denom > 0.0f && isfinite(denom)) ? __frcp_rn(denom) : 0.0f;
+    const float raw_inv_q = (sc > 0u && denom > 0.0f) ? __frcp_rn(denom) : 0.0f;
+    const float inv_q = isfinite(raw_inv_q) ? raw_inv_q : 0.0f;
     *dst_code = make_uint2(quantize_bf16x8_to_e2m1x8(v0, inv_q),
                            quantize_bf16x8_to_e2m1x8(v1, inv_q));
     *dst_scale = sc;
@@ -496,6 +497,17 @@ wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
                                                            warp_n, lane, w_factor, g);
 }
 
+template <WgemmMode k_mode, bool k_softcap>
+void launch_wgemm_nvfp4_tile(int tr, int grid, cudaStream_t stream, const WgemmNvfp4Args& g) {
+    if (tr == 32) {
+        launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 32, k_softcap>, grid,
+                        WgemmNvfp4Cfg<32>::k_smem_bytes, stream, g);
+    } else {
+        launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 128, k_softcap>, grid,
+                        WgemmNvfp4Cfg<128>::k_smem_bytes, stream, g);
+    }
+}
+
 template <WgemmMode k_mode>
 void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors,
                      ExpertFormat fmt, GateUpLayout layout, ExpertLayout exp_layout,
@@ -534,15 +546,15 @@ void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors
                            work.shape.inter,
                            k_val};
 
-    const bool softcap = k_is_up && work.shape.softcap_act;
-    dispatch_bool(softcap, [&](auto soft_c) {
-        dispatch_bool(tr == 32, [&](auto tr32_c) {
-            constexpr bool k_sc = k_is_up && std::decay_t<decltype(soft_c)>::value;
-            constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-            launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, k_tm, k_sc>, grid,
-                            WgemmNvfp4Cfg<k_tm>::k_smem_bytes, stream, g);
-        });
-    });
+    if constexpr (k_is_up) {
+        if (work.shape.softcap_act) {
+            launch_wgemm_nvfp4_tile<k_mode, true>(tr, grid, stream, g);
+        } else {
+            launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, stream, g);
+        }
+    } else {
+        launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, stream, g);
+    }
 }
 
 }  // namespace

@@ -94,8 +94,8 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        int q_rows, int q_cols, int tokens, const kernels::moe::RouteWork& work,
                        const MissContext* miss, std::uint16_t* out_bf16,
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
-                       const float2* delta_gu = nullptr) {
-    const bool force_bf16 = (delta_gu != nullptr);
+                       bool force_bf16 = false, const float2* delta_gu = nullptr) {
+    force_bf16 = force_bf16 || (delta_gu != nullptr);
     const PrefillGemmKind kind =
         pick_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
     if (!c.is_measuring() && fmt == weights::ExpertFormat::nvfp4 &&
@@ -403,7 +403,8 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
             }
             const float2* dgu = has_lora_up ? delta_gu.data : nullptr;
             run_prefill_stage(c, experts, experts.w13_format, experts.gate_up, true, x_u16, tokens,
-                              shape.hidden, tokens, hit_work, miss_ptr, act_u16, pol, shape, dgu);
+                              shape.hidden, tokens, hit_work, miss_ptr, act_u16, pol, shape,
+                              has_lora_up, dgu);
         }
         run_prefill_stage(c, experts, experts.w2_format, weights::GateUpLayout::interleaved, false,
                           act_u16, tokens * shape.top_k, shape.inter, tokens, hit_work, miss_ptr,
