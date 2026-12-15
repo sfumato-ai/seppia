@@ -271,6 +271,27 @@ void test_logprob_stop_token_never_pops_prior_row() {
     }
 }
 
+void test_multi_batch_emit_and_buffer_reuse() {
+    FakeConfig cfg;
+    cfg.chunk_tokens = 24;
+    cfg.default_tokens.clear();
+    for (int32_t i = 1; i <= 70; ++i) cfg.default_tokens.push_back(i);
+    cfg.default_tokens.push_back(999);
+    cfg.default_tokens.push_back(71);
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {999}, 1);
+
+    auto job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 100, Sampling{});
+    SEPPIA_TEST_CHECK(sched.submit(job));
+
+    const std::vector<int32_t> out = drain_job(*job);
+    SEPPIA_TEST_EQ(out.size(), std::size_t{71});
+    for (std::size_t i = 0; i < 70; ++i) {
+        SEPPIA_TEST_EQ(out[i], static_cast<int32_t>(i + 1));
+    }
+    SEPPIA_TEST_EQ(out[70], 999);
+}
+
 }  // namespace
 
 int main() {
@@ -281,5 +302,6 @@ int main() {
         test_close_fails_waiting_jobs();
         test_logprob_batch_atomicity_and_stop_filter();
         test_logprob_stop_token_never_pops_prior_row();
+        test_multi_batch_emit_and_buffer_reuse();
     });
 }

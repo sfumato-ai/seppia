@@ -24,28 +24,21 @@
 namespace seppia::serve {
 namespace {
 
+template <class T>
+void set_sockopt(socket_t sock, int level, int opt, const T& val) noexcept {
+    (void)::setsockopt(sock, level, opt, reinterpret_cast<const char*>(&val),
+                       static_cast<socklen_t>(sizeof(val)));
+}
+
 #if defined(__linux__)
 constexpr int k_keepalive_idle_s = 10;
 constexpr int k_keepalive_interval_s = 3;
 constexpr int k_keepalive_probes = 3;
 constexpr unsigned int k_tcp_user_timeout_ms = 15000;
-
-template <class T>
-void set_sockopt(socket_t sock, int level, int opt, const T& val) noexcept {
-    (void)::setsockopt(sock, level, opt, &val, sizeof(val));
-}
 #endif
 
-void configure_socket(socket_t sock) noexcept {
-    httplib::default_socket_options(sock);
-#if defined(__linux__)
-    const int enabled = 1;
-    set_sockopt(sock, SOL_SOCKET, SO_KEEPALIVE, enabled);
-    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, k_keepalive_idle_s);
-    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, k_keepalive_interval_s);
-    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, k_keepalive_probes);
-    set_sockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, k_tcp_user_timeout_ms);
-#endif
+void configure_httplib_socket(socket_t sock) noexcept {
+    configure_socket(static_cast<std::intptr_t>(sock));
 }
 
 void warm_ctype_cache() {
@@ -71,6 +64,20 @@ std::string route_path(const httplib::Request& req) {
 
 }  // namespace
 
+void configure_socket(std::intptr_t raw_sock) noexcept {
+    const auto sock = static_cast<socket_t>(raw_sock);
+    httplib::default_socket_options(sock);
+    const int enabled = 1;
+    set_sockopt(sock, IPPROTO_TCP, TCP_NODELAY, enabled);
+#if defined(__linux__)
+    set_sockopt(sock, SOL_SOCKET, SO_KEEPALIVE, enabled);
+    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, k_keepalive_idle_s);
+    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, k_keepalive_interval_s);
+    set_sockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, k_keepalive_probes);
+    set_sockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, k_tcp_user_timeout_ms);
+#endif
+}
+
 struct Server::Impl {
     Impl(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
         : api_key(std::move(options.api_key)),
@@ -81,7 +88,8 @@ struct Server::Impl {
         }
         warm_ctype_cache();
         http.new_task_queue = [] { return new httplib::ThreadPool(8, 1024); };
-        http.set_socket_options(configure_socket);
+        http.set_tcp_nodelay(true);
+        http.set_socket_options(configure_httplib_socket);
         http.set_exception_handler([this](const httplib::Request&, httplib::Response& res,
                                           std::exception_ptr ep) {
             std::string msg = "internal server error";

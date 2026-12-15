@@ -205,7 +205,8 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
 
         const bool record_taps = drafter_ != nullptr && drafter_->has_taps();
         if (use_split && start < split) {
-            if (reuse == ReuseMode::checkpoint && has_checkpoint_ && !checkpoint_parked_) {
+            if (reuse == ReuseMode::checkpoint && has_checkpoint_ && !checkpoint_parked_ &&
+                (split - start) >= min_park_tokens_) {
                 park_checkpoint();
             }
             const models::PrefillRequest head_req{

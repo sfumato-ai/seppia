@@ -532,6 +532,27 @@ void test_torture_concurrent_backpressure_and_mixed_endpoints() {
                    k_post_threads);
 }
 
+void test_configure_socket_sets_tcp_nodelay() {
+    test::SocketGuard sock(::socket(AF_INET, SOCK_STREAM, 0));
+    SEPPIA_TEST_CHECK(sock.fd != INVALID_SOCKET);
+
+    int nodelay = -1;
+    socklen_t len = static_cast<socklen_t>(sizeof(nodelay));
+    SEPPIA_TEST_EQ(::getsockopt(sock.fd, IPPROTO_TCP, TCP_NODELAY,
+                                reinterpret_cast<char*>(&nodelay), &len),
+                   0);
+    SEPPIA_TEST_EQ(nodelay, 0);
+
+    serve::configure_socket(static_cast<std::intptr_t>(sock.fd));
+
+    nodelay = 0;
+    len = static_cast<socklen_t>(sizeof(nodelay));
+    SEPPIA_TEST_EQ(::getsockopt(sock.fd, IPPROTO_TCP, TCP_NODELAY,
+                                reinterpret_cast<char*>(&nodelay), &len),
+                   0);
+    SEPPIA_TEST_CHECK(nodelay != 0);
+}
+
 }  // namespace
 
 int main() {
@@ -540,5 +561,6 @@ int main() {
         test_torture_abrupt_sse_disconnects();
         test_torture_stop_with_active_sse_and_queued_jobs();
         test_torture_concurrent_backpressure_and_mixed_endpoints();
+        test_configure_socket_sets_tcp_nodelay();
     });
 }

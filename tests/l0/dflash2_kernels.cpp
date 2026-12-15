@@ -1041,6 +1041,30 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         SEPPIA_TEST_EQ(fb.cnt, vram_int8_out.cnt);
         SEPPIA_TEST_CHECK(fb.toks == vram_int8_out.toks);
     }
+
+    {
+        perf::state().reset();
+        draft::Settings auto_s{};
+        auto_s.weights_path = tmp.path();
+        auto_s.weight_format = weights::DenseFormat::int8;
+        DFlash2 auto_df(auto_s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
+        SEPPIA_TEST_CHECK(!auto_df.codebooks_on_host());
+        SEPPIA_TEST_EQ(auto_df.heap_bytes(), vram_int8_heap_bytes);
+        SEPPIA_TEST_EQ(test::perf_note_count("dflash2_host_codebooks"), std::size_t{0});
+
+        std::size_t free_b = 0;
+        std::size_t total_b = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+        draft::Settings tight_s = auto_s;
+        tight_s.vram_reserve_bytes = free_b;
+        DFlash2 tight_df(tight_s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
+        SEPPIA_TEST_CHECK(tight_df.codebooks_on_host());
+        SEPPIA_TEST_EQ(test::perf_note_count("dflash2_host_codebooks"), std::size_t{1});
+
+        const ProposeOut tight_out = run_propose(tight_df, false);
+        SEPPIA_TEST_EQ(tight_out.cnt, vram_int8_out.cnt);
+        SEPPIA_TEST_CHECK(tight_out.toks == vram_int8_out.toks);
+    }
 }
 
 void test_int4_quant_and_gemv(GpuContext& ctx) {

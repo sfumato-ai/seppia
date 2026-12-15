@@ -1,7 +1,9 @@
 #include "models/common/dflash2.h"
 
 #include "core/check.h"
+#include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 
 #include <nlohmann/json.hpp>
 
@@ -153,6 +155,78 @@ bool is_dflash2_checkpoint(const std::filesystem::path& path) {
         return false;
     }
     return false;
+}
+
+CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt) {
+    SEPPIA_CHECK(rows > 0 && cols > 0, "dflash2: invalid codebook dimensions");
+    constexpr std::size_t k_align_bytes = 256;
+    const std::size_t r = static_cast<std::size_t>(rows);
+    const std::size_t c = static_cast<std::size_t>(cols);
+    std::size_t data_bytes = 0;
+    std::size_t scale_bytes = 0;
+    if (fmt == weights::DenseFormat::bf16) {
+        data_bytes = r * c * sizeof(uint16_t);
+    } else if (fmt == weights::DenseFormat::int8) {
+        data_bytes = r * c;
+        scale_bytes = r * sizeof(float);
+    } else if (fmt == weights::DenseFormat::int4) {
+        SEPPIA_CHECK((cols % 128) == 0, "dflash2: int4 codebooks require cols % 128 == 0");
+        data_bytes = r * (c / 2u);
+        scale_bytes = r * (c / 128u) * sizeof(uint16_t);
+    } else {
+        throw std::invalid_argument("dflash2: only bf16, int8, and int4 codebooks supported");
+    }
+
+    CodebookLayout out{};
+    out.scale_bytes = scale_bytes;
+    std::size_t cur = 0;
+    auto advance_off = [&](std::size_t bytes) {
+        const std::size_t off = cur;
+        cur = math::align_up(cur + bytes, k_align_bytes);
+        return off;
+    };
+    out.pred_data_off_bytes = advance_off(data_bytes);
+    if (scale_bytes > 0) out.pred_scale_off_bytes = advance_off(scale_bytes);
+    out.succ_data_off_bytes = advance_off(data_bytes);
+    if (scale_bytes > 0) out.succ_scale_off_bytes = advance_off(scale_bytes);
+    out.total_bytes = cur;
+    return out;
+}
+
+std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    if (model_path.empty()) return std::nullopt;
+    std::error_code ec;
+    const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
+    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
+    if (dir.filename().empty()) dir = dir.parent_path();
+    const std::string stem = parse::ascii_lower(os::path_utf8(dir.filename()));
+    const std::array<std::pair<fs::path, std::string>, 4> wanted{{
+        {dir, "dflash2"},
+        {dir.parent_path(), stem + "-dflash2"},
+        {dir.parent_path(), stem + "_dflash2"},
+        {dir.parent_path(), "dflash2"},
+    }};
+    for (const auto& [root, name] : wanted) {
+        if (root.empty()) continue;
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_directory(ec)) continue;
+            if (parse::ascii_lower(os::path_utf8(it->path().filename())) != name) continue;
+            if (is_dflash2_checkpoint(it->path())) return it->path();
+        }
+        ec.clear();
+    }
+    return std::nullopt;
+}
+
+bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
+                          const std::filesystem::path& model_path) {
+    if (kind == draft::Kind::dflash2) return settings.has_dflash2_suffix;
+    if (kind != draft::Kind::hybrid) return false;
+    if (settings.weights_path.has_value()) {
+        return is_dflash2_checkpoint(*settings.weights_path);
+    }
+    return discover_checkpoint(model_path).has_value() || is_dflash2_checkpoint(model_path);
 }
 
 }

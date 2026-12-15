@@ -675,32 +675,37 @@ weights::Dense load_dense_matrix(const safetensors::Entry& e, int rows, int cols
                               int4_group_elems);
 }
 
-struct CodebookHostLayout {
-    std::size_t pred_data_off_bytes = 0;
-    std::size_t pred_scale_off_bytes = 0;
-    std::size_t succ_data_off_bytes = 0;
-    std::size_t succ_scale_off_bytes = 0;
-    std::size_t scale_bytes = 0;
-    std::size_t total_bytes = 0;
-};
-
-CodebookHostLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt) {
-    constexpr std::size_t k_align_bytes = 256;
-    const DenseSliceBytes s = dense_slice_bytes(rows, cols, fmt);
-    CodebookHostLayout out{};
-    out.scale_bytes = s.scale_bytes;
-    std::size_t cur = 0;
-    auto place = [&](std::size_t bytes) {
-        const std::size_t off = cur;
-        cur = math::align_up(cur + bytes, k_align_bytes);
-        return off;
+std::size_t estimate_non_codebook_vram_bytes(const Config& cfg, weights::DenseFormat weight_format,
+                                             std::size_t kv_ring_bytes,
+                                             std::size_t scratch_bytes) {
+    auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) {
+        const DenseSliceBytes s = dense_slice_bytes(rows, cols, fmt, group_elems);
+        return math::align_up(s.data_bytes, 256) + math::align_up(s.scale_bytes, 256);
     };
-    out.pred_data_off_bytes = place(s.data_bytes);
-    if (s.scale_bytes > 0) out.pred_scale_off_bytes = place(s.scale_bytes);
-    out.succ_data_off_bytes = place(s.data_bytes);
-    if (s.scale_bytes > 0) out.succ_scale_off_bytes = place(s.scale_bytes);
-    out.total_bytes = cur;
-    return out;
+    const int hidden = cfg.hidden_size;
+    const int inter = cfg.intermediate_size;
+    const int q_dim = cfg.q_dim();
+    const int kv_dim = cfg.kv_dim();
+    const int tap_cols = cfg.num_taps() * hidden;
+    const bool use_int4_g32_heavy =
+        weight_format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        (inter % 128) == 0;
+    const weights::DenseFormat heavy_fmt =
+        use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format;
+    const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
+
+    std::size_t total = 2u * kv_ring_bytes + scratch_bytes;
+    total += mat_bytes(hidden, tap_cols, weight_format);
+    total += mat_bytes(cfg.selector_rank, hidden, weight_format);
+    std::size_t per_layer = mat_bytes(q_dim + 2 * kv_dim, hidden, weight_format);
+    per_layer += mat_bytes(hidden, q_dim, heavy_fmt, heavy_grp);
+    per_layer += mat_bytes(2 * inter, hidden, heavy_fmt, heavy_grp);
+    per_layer += mat_bytes(hidden, inter, heavy_fmt, heavy_grp);
+    if (cfg.conv_kernel_size > 0) {
+        per_layer += 2u * mat_bytes(cfg.conv_proj_out(), hidden, weight_format);
+    }
+    total += static_cast<std::size_t>(cfg.num_layers) * per_layer;
+    return total;
 }
 
 std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat fmt) {
@@ -819,10 +824,9 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
         throw std::runtime_error("dflash2: invalid checkpoint path " +
                                  settings.weights_path->string());
     }
-    for (const auto& candidate : {model_path / "dflash2", model_path}) {
-        if (is_dflash2_checkpoint(candidate)) {
-            if (auto dir = resolve_checkpoint_dir(candidate)) return *dir;
-        }
+    if (auto discovered = discover_checkpoint(model_path)) return *discovered;
+    if (is_dflash2_checkpoint(model_path)) {
+        if (auto dir = resolve_checkpoint_dir(model_path)) return *dir;
     }
     throw std::runtime_error(
         "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-dir>");
@@ -1215,12 +1219,22 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
                                                             : weights::DenseFormat::int8);
 
-    const CodebookHostLayout cb_layout =
+    const CodebookLayout cb_layout =
         plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
     codebook_bytes_ = cb_layout.total_bytes;
 
+    std::size_t free_vram_bytes = 0;
+    std::size_t total_vram_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_vram_bytes, &total_vram_bytes));
+    const std::size_t dflash_base_bytes =
+        estimate_non_codebook_vram_bytes(cfg_, weight_format_, kv_ring_bytes_, scratch_bytes_);
+    const bool want_host_codebooks = should_use_host_codebooks(
+        settings.host_codebooks, free_vram_bytes, settings.vram_reserve_bytes, dflash_base_bytes,
+        cb_layout.total_bytes);
+    const bool is_auto_host_fallback = !settings.host_codebooks.has_value() && want_host_codebooks;
+
     void* cb_dev_base = nullptr;
-    if (settings.host_codebooks) {
+    if (want_host_codebooks) {
         std::string pin_err;
         auto pinned =
             cuda::try_pin(cb_layout.total_bytes, os::host_pin_headroom_bytes(), &pin_err, nullptr);
@@ -1230,6 +1244,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         if (pinned.has_value() && cb_dev_base != nullptr) {
             codebooks_host_ = std::move(*pinned);
             codebooks_on_host_ = true;
+            if (is_auto_host_fallback) {
+                perf::state().note(
+                    "dflash2_host_codebooks",
+                    "tight VRAM headroom (<512 MiB); using pinned host UVA codebooks");
+                log::info("dflash2: codebooks placed on pinned host UVA (tight VRAM headroom)");
+            }
         } else {
             const std::string reason = pin_err.empty() ? "host pin unavailable" : pin_err;
             perf::state().note("dflash2_codebook_vram", reason.c_str());

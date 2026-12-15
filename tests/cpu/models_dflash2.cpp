@@ -200,6 +200,71 @@ void test_checkpoint_detection() {
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.child("nonexistent")));
 }
 
+void test_codebook_layout_and_vram_policy() {
+    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::DenseFormat::int4);
+    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::DenseFormat::int8);
+    SEPPIA_TEST_EQ(i4.total_bytes, std::size_t{65556480});
+    SEPPIA_TEST_EQ(i8.total_bytes, std::size_t{129126400});
+    const double i4_mib = static_cast<double>(i4.total_bytes) / (1024.0 * 1024.0);
+    const double i8_mib = static_cast<double>(i8.total_bytes) / (1024.0 * 1024.0);
+    SEPPIA_TEST_NEAR(i4_mib, 62.52, 0.05);
+    SEPPIA_TEST_NEAR(i8_mib, 123.14, 0.05);
+
+    constexpr std::size_t k_base = std::size_t{500} << 20;
+    constexpr std::size_t k_reserve = std::size_t{256} << 20;
+    const std::size_t exact_fit =
+        k_reserve + k_base + i4.total_bytes + k_codebook_vram_headroom_bytes;
+
+    SEPPIA_TEST_CHECK(!should_use_host_codebooks(false, 0, k_reserve, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(
+        should_use_host_codebooks(true, std::size_t{24} << 30, 0, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(
+        !should_use_host_codebooks(std::nullopt, exact_fit, k_reserve, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(
+        should_use_host_codebooks(std::nullopt, exact_fit - 1, k_reserve, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(should_use_host_codebooks(std::nullopt, std::size_t{1} << 30,
+                                                std::size_t{2} << 30, k_base, i4.total_bytes));
+}
+
+void test_dflash2_discovery_and_suffix_policy() {
+    test::TempDir tmp("dflash2_discover");
+    const std::filesystem::path model_dir = tmp.child("Qwen4-35B");
+    const std::filesystem::path upper_df = model_dir / "DFlash2";
+    test::write_text_file(model_dir / "config.json", R"({"architectures":["Qwen4ForCausalLM"]})");
+    test::write_text_file(upper_df / "config.json", k_qwen4_dflash2_json);
+
+    const auto found = discover_checkpoint(model_dir);
+    SEPPIA_TEST_CHECK(found.has_value());
+    SEPPIA_TEST_EQ(found->filename().string(), std::string("DFlash2"));
+
+    const std::filesystem::path sib_model = tmp.child("Inkling-2-Mini");
+    const std::filesystem::path sib_df = tmp.child("Inkling-2-Mini-DFlash2");
+    test::write_text_file(sib_model / "config.json", R"({"architectures":["Inkling2ForCausalLM"]})");
+    test::write_text_file(sib_df / "config.json", k_inkling_dflash2_json);
+    const auto found_sib = discover_checkpoint(sib_model);
+    SEPPIA_TEST_CHECK(found_sib.has_value());
+    SEPPIA_TEST_EQ(found_sib->filename().string(), std::string("Inkling-2-Mini-DFlash2"));
+
+    const std::filesystem::path plain_model = tmp.child("PlainModel");
+    test::write_text_file(plain_model / "config.json", R"({"architectures":["Other"]})");
+    SEPPIA_TEST_CHECK(!discover_checkpoint(plain_model).has_value());
+
+    draft::Settings default_s{};
+    SEPPIA_TEST_CHECK(default_s.has_dflash2_suffix);
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::dflash2, default_s, model_dir));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, default_s, model_dir));
+    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(draft::Kind::hybrid, default_s, plain_model));
+
+    draft::Settings no_suf{};
+    no_suf.has_dflash2_suffix = false;
+    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(draft::Kind::dflash2, no_suf, model_dir));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, no_suf, model_dir));
+
+    draft::Settings explicit_path{};
+    explicit_path.weights_path = upper_df;
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, explicit_path, plain_model));
+}
+
 #ifdef SEPPIA_HAS_CUDA
 void test_nn_ctx_measure_sizing() {
     const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
@@ -314,6 +379,8 @@ int main() {
     return seppia::test::run("models_dflash2", [] {
         test_enum_and_config();
         test_checkpoint_detection();
+        test_codebook_layout_and_vram_policy();
+        test_dflash2_discovery_and_suffix_policy();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
 #endif

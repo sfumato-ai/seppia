@@ -371,6 +371,48 @@ void test_checkpoint_split_and_metadata_rejection() {
     SEPPIA_TEST_EQ(sess.used_ctx_tokens(), 0);
 }
 
+void test_checkpoint_split_short_advance_skips_sync_park() {
+    StubRuntime rt(8192);
+    SpyStore store;
+    constexpr int k_min_park = 256;
+    Session sess(rt, nullptr, &store, k_min_park);
+
+    const int split1 = 512;
+    const std::vector<int32_t> turn1 = make_seq(100, split1 + 24);
+    Prompt p1{turn1, {}};
+    p1.checkpoint_split = split1;
+    const auto o1 = sess.prepare_and_prefill(p1, {});
+    SEPPIA_TEST_EQ(o1.reuse, ReuseMode::none);
+    SEPPIA_TEST_EQ(store.park_calls, 0);
+    SEPPIA_TEST_EQ(rt.ckpt_tokens.size(), static_cast<std::size_t>(split1));
+
+    sess.note_decoded(std::array<int32_t, 4>{9001, 9002, 9003, 9004}, true);
+
+    std::vector<int32_t> turn2(turn1.begin(), turn1.begin() + split1);
+    const std::vector<int32_t> short_delta = make_seq(5000, 48);
+    turn2.insert(turn2.end(), short_delta.begin(), short_delta.end());
+    Prompt p2{turn2, {}};
+    p2.checkpoint_split = split1 + 30;
+    const auto o2 = sess.prepare_and_prefill(p2, {});
+    SEPPIA_TEST_EQ(o2.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(o2.reused_tokens, split1);
+    SEPPIA_TEST_EQ(store.park_calls, 0);
+    SEPPIA_TEST_EQ(rt.ckpt_tokens.size(), static_cast<std::size_t>(split1 + 30));
+
+    sess.note_decoded(std::array<int32_t, 2>{9101, 9102}, true);
+
+    std::vector<int32_t> turn3(turn2.begin(), turn2.begin() + split1 + 30);
+    const std::vector<int32_t> large_delta = make_seq(6000, k_min_park + 40);
+    turn3.insert(turn3.end(), large_delta.begin(), large_delta.end());
+    Prompt p3{turn3, {}};
+    p3.checkpoint_split = split1 + 30 + k_min_park;
+    const auto o3 = sess.prepare_and_prefill(p3, {});
+    SEPPIA_TEST_EQ(o3.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(o3.reused_tokens, split1 + 30);
+    SEPPIA_TEST_EQ(store.park_calls, 1);
+    SEPPIA_TEST_EQ(rt.ckpt_tokens.size(), static_cast<std::size_t>(split1 + 30 + k_min_park));
+}
+
 void test_select_head_path_crossover() {
     using models::HeadPath;
     using models::HeadQuery;
@@ -441,6 +483,7 @@ int main() {
         test_single_session_never_parks_or_blocks_teardown();
         test_multi_agent_switch_parks_and_restores();
         test_checkpoint_split_and_metadata_rejection();
+        test_checkpoint_split_short_advance_skips_sync_park();
         test_select_head_path_crossover();
     });
 }

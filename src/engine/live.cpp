@@ -196,11 +196,13 @@ class LiveEngine final : public Engine {
         const bool has_native_mtp = runtime_->has_native_mtp();
         draft::Kind drafter_kind = resolved.profile.drafter;
         if (!requested && has_dflash2_path && drafter_kind != draft::Kind::none) {
-            drafter_kind = draft::Kind::hybrid;
+            drafter_kind =
+                draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
         }
         if (runtime_->family_name() != "inkling2" && !requested) {
             if (has_dflash2_path) {
-                drafter_kind = draft::Kind::hybrid;
+                drafter_kind =
+                    draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
             } else if (has_native_mtp) {
                 drafter_kind = draft::Kind::mtp;
             } else if (drafter_kind == draft::Kind::dspark ||
@@ -242,6 +244,21 @@ class LiveEngine final : public Engine {
         const int draft_ctx =
             fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", runtime_->config(),
                              runtime_->kv_format());
+        std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
+        if (resolved.profile.ctx.mode == gpu::CtxMode::fixed) {
+            draft_reserve_bytes +=
+                kv::total_bytes(runtime_->kv_format(), draft_ctx, runtime_->config());
+        }
+        if (resolved.options.vram_budget_bytes > 0) {
+            const std::size_t free_now = free_vram_bytes();
+            if (resolved.free_vram_bytes >= free_now) {
+                const std::size_t used = resolved.free_vram_bytes - free_now;
+                const std::size_t left =
+                    resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
+                if (free_now > left) draft_reserve_bytes += (free_now - left);
+            }
+        }
+        draft_settings.vram_reserve_bytes = draft_reserve_bytes;
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");
@@ -267,11 +284,7 @@ class LiveEngine final : public Engine {
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
         if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
-        const bool is_exl3_model = (precision.w13_expert == weights::ExpertFormat::exl3) ||
-                                   (resolved_policy.head == weights::DenseFormat::exl3);
-        if (is_exl3_model && !resolved_policy.wproj.empty()) {
-            precision.dense = resolved_policy.wproj[0];
-        }
+        if (!resolved_policy.wproj.empty()) precision.dense = resolved_policy.wproj[0];
         precision.kv = runtime_->kv_format();
         if (resolved.options.overrides.kv == kv::Format::k8v4 &&
             precision.kv == kv::Format::fp8) {
@@ -582,28 +595,7 @@ class LiveEngine final : public Engine {
 }  // namespace
 
 std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
-    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
-    if (dir.filename().empty()) dir = dir.parent_path();
-    const std::string stem = parse::ascii_lower(os::path_utf8(dir.filename()));
-    const std::array<std::pair<fs::path, std::string>, 4> wanted{{
-        {dir, "dflash2"},
-        {dir.parent_path(), stem + "-dflash2"},
-        {dir.parent_path(), stem + "_dflash2"},
-        {dir.parent_path(), "dflash2"},
-    }};
-    for (const auto& [root, name] : wanted) {
-        if (root.empty()) continue;
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_directory(ec)) continue;
-            if (parse::ascii_lower(os::path_utf8(it->path().filename())) != name) continue;
-            if (dflash2::is_dflash2_checkpoint(it->path())) return it->path();
-        }
-        ec.clear();
-    }
-    return std::nullopt;
+    return dflash2::discover_checkpoint(model_path);
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {

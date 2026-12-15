@@ -130,6 +130,7 @@ void test_env_parsing() {
     test::ScopedEnv e_park("SEPPIA_MIN_PARK_TOKENS", "512");
     test::ScopedEnv e_graphs("SEPPIA_CUDA_GRAPHS", "0");
     test::ScopedEnv e_cb_unset("SEPPIA_DFLASH2_HOST_CODEBOOKS", nullptr);
+    test::ScopedEnv e_suf_unset("SEPPIA_DFLASH2_SUFFIX", nullptr);
 
     const Options opt = options_from_env();
     SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/inkling-test"));
@@ -155,18 +156,39 @@ void test_env_parsing() {
     SEPPIA_TEST_EQ(opt.tier.disk_budget_bytes.value_or(0), std::size_t{64} << 30);
     SEPPIA_TEST_EQ(opt.tier.min_park_tokens, 512);
     SEPPIA_TEST_CHECK(!opt.use_cuda_graphs);
-    SEPPIA_TEST_CHECK(opt.drafter.host_codebooks);
+    SEPPIA_TEST_CHECK(!opt.drafter.host_codebooks.has_value());
+    SEPPIA_TEST_CHECK(opt.drafter.has_dflash2_suffix);
 
     {
         test::ScopedEnv e_cb0("SEPPIA_DFLASH2_HOST_CODEBOOKS", "0");
-        SEPPIA_TEST_CHECK(!options_from_env().drafter.host_codebooks);
+        const auto cb = options_from_env().drafter.host_codebooks;
+        SEPPIA_TEST_CHECK(cb.has_value() && !*cb);
     }
     {
         test::ScopedEnv e_cb1("SEPPIA_DFLASH2_HOST_CODEBOOKS", "1");
-        SEPPIA_TEST_CHECK(options_from_env().drafter.host_codebooks);
+        const auto cb = options_from_env().drafter.host_codebooks;
+        SEPPIA_TEST_CHECK(cb.has_value() && *cb);
+    }
+    {
+        test::ScopedEnv e_cb_auto("SEPPIA_DFLASH2_HOST_CODEBOOKS", "auto");
+        Options base;
+        base.drafter.host_codebooks = true;
+        SEPPIA_TEST_CHECK(!options_from_env(base).drafter.host_codebooks.has_value());
     }
     {
         test::ScopedEnv e_cb_bad("SEPPIA_DFLASH2_HOST_CODEBOOKS", "bogus");
+        SEPPIA_TEST_THROWS(options_from_env(), std::invalid_argument);
+    }
+    {
+        test::ScopedEnv e_suf0("SEPPIA_DFLASH2_SUFFIX", "0");
+        SEPPIA_TEST_CHECK(!options_from_env().drafter.has_dflash2_suffix);
+    }
+    {
+        test::ScopedEnv e_suf1("SEPPIA_DFLASH2_SUFFIX", "1");
+        SEPPIA_TEST_CHECK(options_from_env().drafter.has_dflash2_suffix);
+    }
+    {
+        test::ScopedEnv e_suf_bad("SEPPIA_DFLASH2_SUFFIX", "bogus");
         SEPPIA_TEST_THROWS(options_from_env(), std::invalid_argument);
     }
 

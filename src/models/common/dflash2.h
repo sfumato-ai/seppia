@@ -121,10 +121,42 @@ struct Config {
     void validate() const;
 };
 
+inline constexpr std::size_t k_codebook_vram_headroom_bytes = std::size_t{512} << 20;
+
+struct CodebookLayout {
+    std::size_t pred_data_off_bytes = 0;
+    std::size_t pred_scale_off_bytes = 0;
+    std::size_t succ_data_off_bytes = 0;
+    std::size_t succ_scale_off_bytes = 0;
+    std::size_t scale_bytes = 0;
+    std::size_t total_bytes = 0;
+};
+
+CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt);
+
+constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
+                                         std::size_t avail_vram_bytes,
+                                         std::size_t vram_reserve_bytes,
+                                         std::size_t dflash_base_vram_bytes,
+                                         std::size_t codebook_bytes) noexcept {
+    if (explicit_pref.has_value()) return *explicit_pref;
+    std::size_t rem = avail_vram_bytes;
+    for (const std::size_t need :
+         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes,
+          k_codebook_vram_headroom_bytes}) {
+        if (rem < need) return true;
+        rem -= need;
+    }
+    return false;
+}
+
 Config parse_config_json(std::string_view json_text);
 Config load_config(const std::filesystem::path& checkpoint_dir);
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
+std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path);
+bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
+                          const std::filesystem::path& model_path);
 
 #ifdef SEPPIA_HAS_CUDA
 

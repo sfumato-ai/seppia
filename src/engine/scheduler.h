@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -63,7 +64,7 @@ class Job {
         reused_tokens_.store(reused > 0 ? reused : 0, std::memory_order_release);
     }
     void record_stats(const GenerateStats& stats);
-    void push(std::vector<int32_t> tokens, std::vector<TokenLogprob> logprobs = {});
+    void push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs = {});
     void fail(std::string message);
     void finish();
 

@@ -2,10 +2,13 @@
 
 #include "serve/chat.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
 namespace seppia::serve {
+
+void configure_socket(std::intptr_t sock) noexcept;
 
 class Server {
   public:

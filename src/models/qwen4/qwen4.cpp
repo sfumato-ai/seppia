@@ -267,7 +267,13 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
     ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
                             "heuristic cuBLASLt", false);
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
+    const bool has_s8tc_moe = std::any_of(
+        weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
+            return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
+                   lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
+        });
+    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
+                   "bf16 dequant MMA", false);
     if (weights_->exl3_lru_disabled) {
         ps.note("exl3_no_lru", "EXL3 experts bypass GPU LRU cache and run resident/mapped");
     }

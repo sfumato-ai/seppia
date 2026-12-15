@@ -424,6 +424,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                 on_tokens, cancel, prompt_ids);
     }
 
+    sync_pending_draft_prompt();
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
@@ -447,10 +448,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
     if (constraint != nullptr) constraint->accept(anchor);
     modifier.commit(std::span<const int32_t>(&anchor, 1), stream_.get());
     ++stats.generated_tokens;
-    struct DraftPromptSyncGuard {
-        Qwen4Runtime* rt;
-        ~DraftPromptSyncGuard() noexcept { rt->sync_pending_draft_prompt(); }
-    } draft_prompt_guard{this};
 
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
@@ -459,7 +456,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
             return stats;
         }
     }
-    sync_pending_draft_prompt();
     if (is_stop_token(anchor, stop_ids)) {
         stats.finish = FinishReason::stop;
         return stats;
@@ -686,18 +682,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
                 ++stats.generated_tokens;
                 ++stats.rounds;
-                bool hit_cancel = false;
-                if (on_tokens) {
-                    const std::array<int32_t, 1> emitted{single_tok};
-                    if (!on_tokens(emitted)) hit_cancel = true;
-                }
                 const bool hit_stop = is_stop_token(single_tok, stop_ids);
                 const bool hit_len = stats.generated_tokens >= max_new_tokens;
                 const bool hit_ctx = pos >= state_->max_ctx;
-                if (hit_cancel || hit_stop || hit_len || hit_ctx || cancel.is_requested()) {
+                const bool pre_cancel = cancel.is_requested();
+                if (pre_cancel || hit_stop || hit_len || hit_ctx) {
                     drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, stream_.get());
-                    stats.finish =
-                        finish_reason_of(hit_cancel || cancel.is_requested(), hit_stop, hit_len);
+                    bool hit_cancel = pre_cancel;
+                    if (on_tokens) {
+                        const std::array<int32_t, 1> emitted{single_tok};
+                        if (!on_tokens(emitted)) hit_cancel = true;
+                    }
+                    stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
                     break;
                 }
                 const std::array<int32_t, 1> verified{single_tok};
@@ -707,6 +703,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
+                if (on_tokens && !on_tokens(verified)) {
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
                 continue;
             }
 
@@ -794,14 +794,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.generated_tokens += emit_n;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
-        bool hit_cancel = cancel.is_requested();
-        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
-            hit_cancel = true;
-        }
+        const bool pre_cancel = cancel.is_requested();
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
-        const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
-        const int keep_acc = terminal ? std::max(0, emit_n - 1) : keep_round_acc;
+        const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
+        const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : keep_round_acc;
 
         if (is_wide) {
             commit_wide_deferred(k_draft + 1, keep_acc + 1, round_pos);
@@ -812,7 +809,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            state_->host_commit_count_pinned, sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_.get()));
             }
-            if (!terminal && state_->aux_stream) {
+            if (!pre_terminal && state_->aux_stream) {
                 if (need_dflash_taps && state_->dev_taps != nullptr && keep_acc + 1 > 1) {
                     kernels_q4::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
                                                  state_->dev_tree_commit, stream_.get());
@@ -835,10 +832,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         pos = round_pos + keep_acc + 1;
         state_->cur_pos = pos;
 
-        if (terminal) {
+        if (pre_terminal) {
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, round_taps_ptr, round_pos + 1, stream_.get());
+            bool hit_cancel = pre_cancel;
+            if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+                hit_cancel = true;
+            }
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
         }
@@ -858,6 +859,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, round_taps_ptr, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
+
+        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
     }
 
     return stats;

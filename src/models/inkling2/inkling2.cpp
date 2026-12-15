@@ -102,7 +102,13 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
                             "heuristic cuBLASLt", false);
     ps.sliding_l2_split.hit(false, "whole chunk", false);
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
+    const bool has_s8tc_moe = std::any_of(
+        weights_->layers.begin(), weights_->layers.end(), [](const Layer& lw) noexcept {
+            return lw.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
+                   lw.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
+        });
+    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
+                   "bf16 dequant MMA", false);
 
     cuda::sync_setup(stream_.get());
 }

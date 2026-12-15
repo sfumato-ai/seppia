@@ -1564,6 +1564,10 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
         case Kind::dflash2:
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: DFlash2 requires shared target weights");
+            if (dflash2::wants_hybrid_dflash2(kind, settings, model_path)) {
+                return dflash2::make_hybrid_dflash2(settings, facts, use_cuda_graphs, model_path,
+                                                    *shared_weights, max_ctx_tokens, stream);
+            }
             return dflash2::make_dflash2(settings, facts, use_cuda_graphs, model_path,
                                          *shared_weights, max_ctx_tokens, stream);
         case Kind::mtp:
@@ -1573,8 +1577,7 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
         case Kind::hybrid:
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: hybrid requires shared target weights");
-            if (settings.weights_path.has_value() &&
-                dflash2::is_dflash2_checkpoint(*settings.weights_path)) {
+            if (dflash2::wants_hybrid_dflash2(kind, settings, model_path)) {
                 return dflash2::make_hybrid_dflash2(settings, facts, use_cuda_graphs, model_path,
                                                     *shared_weights, max_ctx_tokens, stream);
             }

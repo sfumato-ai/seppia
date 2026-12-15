@@ -13,7 +13,7 @@
 
 namespace seppia::cli {
 
-inline constexpr std::string_view k_version = "0.6.4";
+inline constexpr std::string_view k_version = "0.7.0";
 
 struct ArgError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
