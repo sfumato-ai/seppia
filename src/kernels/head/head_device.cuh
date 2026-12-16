@@ -92,6 +92,16 @@ __device__ __forceinline__ float transform_logit(float x, float softcap, float i
     return __fmul_rn(x, inv_t);
 }
 
+__device__ __forceinline__ unsigned long long fixed_mass(float p) {
+    return static_cast<unsigned long long>(static_cast<double>(p) * k_mass_one);
+}
+
+__device__ __forceinline__ uint32_t min_p_order_key(float zmax, float min_p) {
+    if (min_p <= 0.0f) return 0u;
+    const float min_z = min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax);
+    return float_order_key(min_z);
+}
+
 __device__ __forceinline__ bool better(float value, int index, float best_value, int best_index) {
     return value > best_value || (value == best_value && index < best_index);
 }

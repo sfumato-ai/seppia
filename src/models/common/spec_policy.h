@@ -10,12 +10,12 @@
 
 namespace seppia::draft {
 
-struct DraftCostObs {
+struct VerifyCostSample {
     int verify_rows = 0;
     double step_ms = 0.0;
 };
-static_assert(std::is_trivially_copyable_v<DraftCostObs>);
-static_assert(!std::is_polymorphic_v<DraftCostObs>);
+static_assert(std::is_trivially_copyable_v<VerifyCostSample>);
+static_assert(!std::is_polymorphic_v<VerifyCostSample>);
 
 class DraftCostModel {
   public:
@@ -29,22 +29,22 @@ class DraftCostModel {
     double predict_verify_ms(int rows) const noexcept;
     double draft_ms() const noexcept { return draft_ms_; }
     bool is_fitted() const noexcept { return fitted_; }
-    int sample_count() const noexcept { return hist_count_; }
+    int sample_count() const noexcept { return sample_count_; }
 
   private:
-    static constexpr int k_hist_cap = 24;
+    static constexpr int k_sample_capacity = 24;
     void refit_nnls() noexcept;
 
     int experts_ = 256;
     int top_k_ = 8;
-    double a_ms_ = 0.0;
-    double b_ms_ = 0.0;
-    double c_ms_ = 0.0;
+    double base_ms_ = 0.0;
+    double per_row_ms_ = 0.0;
+    double per_expert_ms_ = 0.0;
     double draft_ms_ = 0.0;
-    bool has_draft_obs_ = false;
-    std::array<DraftCostObs, k_hist_cap> hist_{};
-    int hist_count_ = 0;
-    int hist_cursor_ = 0;
+    bool has_draft_sample_ = false;
+    std::array<VerifyCostSample, k_sample_capacity> samples_{};
+    int sample_count_ = 0;
+    int sample_cursor_ = 0;
     bool fitted_ = false;
 };
 

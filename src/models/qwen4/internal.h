@@ -80,6 +80,39 @@ struct HcWeights {
     bool has_inject() const noexcept { return down_inject.data != nullptr || inject.data != nullptr; }
 };
 
+inline bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
+    if (tokens <= 0 || tokens > kernels::dense::k_max_decode_m) return false;
+    const weights::Dense& w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
+    return kernels::dense::can_prepare_q8_1(w, tokens);
+}
+
+inline bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Dense*> ws) noexcept {
+    if (tokens <= 0 || tokens > kernels::dense::k_max_decode_m) return false;
+    for (const weights::Dense* w : ws) {
+        if (w != nullptr && w->data != nullptr && kernels::dense::can_prepare_q8_1(*w, tokens)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
+                                          std::size_t l2_bytes,
+                                          kernels::gdn::HeadMap head_map) noexcept {
+    kernels::gdn::Shape shape{
+        .k_heads = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads,
+        .v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads,
+        .head_dim = model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim,
+        .conv_k = model.gdn_conv_k > 0 ? model.gdn_conv_k : k_gdn_conv_k,
+        .rms_eps = model.rms_norm_eps,
+        .head_map = head_map,
+    };
+    const std::size_t total_gdn_state_bytes =
+        num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
+    shape.persist_state_l2 = l2_bytes > 0 && total_gdn_state_bytes * 10u <= l2_bytes * 9u;
+    return shape;
+}
+
 struct GdnWeights {
     weights::Dense qkv{};
     weights::Dense z{};

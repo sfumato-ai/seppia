@@ -47,14 +47,6 @@ bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
     return true;
 }
 
-bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Dense*> ws) noexcept {
-    if (tokens <= 0 || tokens > kernels::dense::k_max_decode_m) return false;
-    for (const weights::Dense* w : ws) {
-        if (w != nullptr && kernels::dense::can_prepare_q8_1(*w, tokens)) return true;
-    }
-    return false;
-}
-
 bool can_prefill_quant_dense(const weights::Dense& w, int m) noexcept {
     if (m < 64 || w.rows < 64 || w.cols < 256 || (w.cols % 16) != 0) {
         return false;
@@ -97,33 +89,12 @@ bool can_prefill_native_int8(const weights::Dense& w, int m) noexcept {
            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 }
 
-bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
-    const weights::Dense& w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
-    return kernels::dense::can_prepare_q8_1(w, tokens);
-}
-
 bool use_prefill_w8a8(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
     if (facts.cc_major < 8 || m < 128 || w.rows < 512 || (w.cols % 32) != 0) {
         return false;
     }
     if (can_prefill_native_int8(w, m)) return true;
     return !facts.has_fp8 && w.cols >= 1024 && can_prefill_quant_dense(w, m);
-}
-
-kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
-                                   std::size_t l2_bytes, kernels::gdn::HeadMap head_map) noexcept {
-    kernels::gdn::Shape shape{
-        .k_heads = model.gdn_k_heads > 0 ? model.gdn_k_heads : k_gdn_k_heads,
-        .v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads,
-        .head_dim = model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim,
-        .conv_k = model.gdn_conv_k > 0 ? model.gdn_conv_k : k_gdn_conv_k,
-        .rms_eps = model.rms_norm_eps,
-        .head_map = head_map,
-    };
-    const std::size_t total_gdn_state_bytes =
-        num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
-    shape.persist_state_l2 = l2_bytes > 0 && total_gdn_state_bytes * 10u <= l2_bytes * 9u;
-    return shape;
 }
 
 kernels::attn::GqaSealWinCopy make_seal_win_copy(const ModelConfig& model, const State& state,

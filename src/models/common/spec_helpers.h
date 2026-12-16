@@ -289,23 +289,12 @@ class SuffixHybridMixin : public Base {
         if (source == draft::Source::neural) {
             return inner_.propose_slots_begin(source, slots, verify_row_cap, stream);
         }
-        if (source == draft::Source::suffix) {
-            pending_suffix_slots_.assign(slots.begin(), slots.end());
-            return draft::BatchProposeHandle{static_cast<int32_t>(slots.size()),
-                                             draft::k_suffix_max_tokens, !slots.empty()};
-        }
         return {};
     }
 
     void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
                            std::span<float> out_confs, std::span<int32_t> out_counts,
                            int slot_stride_tokens, Stream stream) override {
-        if (!pending_suffix_slots_.empty()) {
-            suffix_pool_.propose_slots(pending_suffix_slots_, out_tokens, out_confs, out_counts,
-                                       slot_stride_tokens);
-            pending_suffix_slots_.clear();
-            return;
-        }
         inner_.propose_slots_end(handle, out_tokens, out_confs, out_counts, slot_stride_tokens,
                                  stream);
     }
@@ -358,7 +347,6 @@ class SuffixHybridMixin : public Base {
 
     Inner inner_;
     draft::SuffixSlotPool suffix_pool_;
-    std::vector<draft::ProposeSlot> pending_suffix_slots_;
     draft::SuffixAimd aimd_{};
     int32_t placeholder_id_ = 0;
     int wide_max_tokens_ = draft::k_suffix_wide_max_tokens;

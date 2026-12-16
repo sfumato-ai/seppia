@@ -9,15 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <numeric>
 
 namespace seppia::dflash2 {
-
-namespace {
-
-constexpr float k_batch_draft_temp_scale = 0.80f;
-
-}
 
 std::byte* DFlash2::slot_ring_base(int32_t slot_id) const noexcept {
     if (slot_id == 0) return kv_ring_base_;
@@ -27,15 +20,16 @@ std::byte* DFlash2::slot_ring_base(int32_t slot_id) const noexcept {
 __nv_bfloat16* DFlash2::slot_layer_k_ring(int32_t slot_id, int layer) const noexcept {
     const std::size_t layer_kv_bytes =
         kv_ring_bytes_ / (2u * static_cast<std::size_t>(std::max(1, cfg_.num_layers)));
-    const std::size_t off = static_cast<std::size_t>(layer) * 2u * layer_kv_bytes;
-    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + off);
+    const std::size_t offset_bytes = static_cast<std::size_t>(layer) * 2u * layer_kv_bytes;
+    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + offset_bytes);
 }
 
 __nv_bfloat16* DFlash2::slot_layer_v_ring(int32_t slot_id, int layer) const noexcept {
     const std::size_t layer_kv_bytes =
         kv_ring_bytes_ / (2u * static_cast<std::size_t>(std::max(1, cfg_.num_layers)));
-    const std::size_t off = static_cast<std::size_t>(layer) * 2u * layer_kv_bytes + layer_kv_bytes;
-    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + off);
+    const std::size_t offset_bytes =
+        static_cast<std::size_t>(layer) * 2u * layer_kv_bytes + layer_kv_bytes;
+    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + offset_bytes);
 }
 
 draft::SlotCaps DFlash2::slot_caps() const noexcept {
@@ -51,59 +45,28 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     last_stream_ = stream;
     batch_draft_graphs_.clear(stream);
     extra_kv_rings_.clear();
-    const int target = std::clamp(neural_slots, 1, k_max_batch_draft_slots);
-    slot_count_ = target;
+    slot_count_ = std::clamp(neural_slots, 1, k_max_batch_draft_slots);
     slots_initialized_ = true;
-    slot_lengths_.assign(static_cast<std::size_t>(slot_count_), 0);
     batch_pending_slots_ = 0;
-    batch_pending_block_size_ = 0;
-    batch_embed_last_blk_ = 0;
-    batch_embed_last_count_ = 0;
+    reset_staged_embed_anchors(stream);
 
     if (slot_count_ > 1) {
         extra_kv_rings_.reserve(static_cast<std::size_t>(slot_count_ - 1));
-        for (int s = 1; s < slot_count_; ++s) {
-            cuda::DeviceBuffer buf(kv_ring_bytes_);
-            buf.zero_async(stream);
-            extra_kv_rings_.push_back(std::move(buf));
+        for (int slot_idx = 1; slot_idx < slot_count_; ++slot_idx) {
+            cuda::DeviceBuffer ring_buf(kv_ring_bytes_);
+            ring_buf.zero_async(stream);
+            extra_kv_rings_.push_back(std::move(ring_buf));
         }
     }
 
-    auto pin_in = cuda::try_pin(sizeof(BatchDeviceInputs));
-    if (!pin_in) {
-        perf::state().note("unpinned_host", "dflash2: batch input buffer fell back to pageable");
+    auto pinned = cuda::try_pin(sizeof(BatchDeviceParams));
+    if (!pinned) {
+        perf::state().note("unpinned_host", "dflash2: batch params buffer fell back to pageable");
     }
-    batch_in_pinned_ =
-        pin_in ? std::move(*pin_in) : cuda::PinnedHost::unpinned(sizeof(BatchDeviceInputs));
-
-    auto pin_out = cuda::try_pin(sizeof(BatchDeviceOutputs));
-    if (!pin_out) {
-        perf::state().note("unpinned_host", "dflash2: batch output buffer fell back to pageable");
-    }
-    batch_out_pinned_ =
-        pin_out ? std::move(*pin_out) : cuda::PinnedHost::unpinned(sizeof(BatchDeviceOutputs));
+    batch_io_pinned_ =
+        pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(sizeof(BatchDeviceParams));
 
     if (!batch_draft_done_) batch_draft_done_ = cuda::Event::create();
-
-    const std::size_t tap_row_bytes =
-        static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size) *
-        sizeof(__nv_bfloat16);
-    batch_commit_taps_buf_ =
-        cuda::DeviceBuffer(static_cast<std::size_t>(k_max_batch_draft_rows) * tap_row_bytes);
-
-    if (embed_on_host_) {
-        const std::size_t row_bytes =
-            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
-        batch_embed_stage_buf_ =
-            cuda::DeviceBuffer(static_cast<std::size_t>(k_max_batch_draft_rows) * row_bytes);
-        const auto* mask_row = static_cast<const std::byte*>(shared_.embed.data) +
-                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
-        auto* dst_base = static_cast<std::byte*>(batch_embed_stage_buf_.data());
-        for (int r = 0; r < k_max_batch_draft_rows; ++r) {
-            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(r) * row_bytes, mask_row,
-                                       row_bytes, cudaMemcpyHostToDevice, stream));
-        }
-    }
 }
 
 void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
@@ -111,23 +74,14 @@ void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
     if (slot_id < 0 || slot_id >= slot_count_) return;
     if (slot_id == 0) {
         reset(stream);
-        if (!slot_lengths_.empty()) slot_lengths_[0] = 0;
         return;
     }
     extra_kv_rings_[static_cast<std::size_t>(slot_id - 1)].zero_async(stream);
-    if (slot_id < static_cast<int>(slot_lengths_.size())) {
-        slot_lengths_[static_cast<std::size_t>(slot_id)] = 0;
-    }
 }
 
 void DFlash2::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) {
     last_stream_ = stream;
-    if (slot_id < 0 || slot_id >= slot_count_) return;
-    const int clamped = std::max(0, prefix_tokens);
-    if (slot_id == 0) length_ = clamped;
-    if (slot_id < static_cast<int>(slot_lengths_.size())) {
-        slot_lengths_[static_cast<std::size_t>(slot_id)] = clamped;
-    }
+    if (slot_id == 0) length_ = std::max(0, prefix_tokens);
 }
 
 void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
@@ -136,24 +90,21 @@ void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const
     if (slot_id < 0 || slot_id >= slot_count_ || tokens.empty() || taps_bf16_dev == nullptr) return;
     if (slot_id == 0) {
         note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
-        if (!slot_lengths_.empty()) slot_lengths_[0] = length_;
         return;
     }
     observe_tokens(tokens);
-    const int rows = static_cast<int>(tokens.size());
-    int skip = 0;
-    if (rows > ring_slots_) skip = rows - ring_slots_;
-    const std::size_t tap_stride =
+    const int total_rows = static_cast<int>(tokens.size());
+    const int skip_rows = total_rows > ring_slots_ ? (total_rows - ring_slots_) : 0;
+    const std::size_t tap_stride_elems =
         static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size);
-    const auto* base = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
-    for (int off = skip; off < rows; off += k_ctx_chunk_rows) {
-        const int n = std::min(k_ctx_chunk_rows, rows - off);
-        const BatchCommitSeg seg{slot_id, 0, n, static_cast<int64_t>(start_token_pos + off)};
-        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_commit_segs(c, base + static_cast<std::size_t>(off) * tap_stride, n, &seg, 1);
-    }
-    if (slot_id < static_cast<int>(slot_lengths_.size())) {
-        slot_lengths_[static_cast<std::size_t>(slot_id)] = start_token_pos + rows;
+    const auto* taps_base = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
+    for (int row_offset = skip_rows; row_offset < total_rows; row_offset += k_ctx_chunk_rows) {
+        const int chunk_rows = std::min(k_ctx_chunk_rows, total_rows - row_offset);
+        const BatchCommitSegment segment{
+            slot_id, 0, chunk_rows, static_cast<int64_t>(start_token_pos + row_offset)};
+        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        run_commit(ctx, taps_base + static_cast<std::size_t>(row_offset) * tap_stride_elems,
+                   chunk_rows, &segment, 1);
     }
 }
 
@@ -165,88 +116,93 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
     if (slots.empty() || taps_bf16_dev == nullptr || tap_row_stride_elems <= 0) return;
 
     const int tap_cols = cfg_.num_taps() * cfg_.hidden_size;
-    std::array<BatchCommitSeg, k_max_batch_draft_slots> segs{};
-    std::array<int, k_max_batch_draft_slots> src_row_offs{};
-    int num_segs = 0;
+    std::array<BatchCommitSegment, k_max_batch_draft_slots> segments{};
+    std::array<int, k_max_batch_draft_slots> source_row_offsets{};
+    int segment_count = 0;
     int total_rows = 0;
-    bool contiguous = (tap_row_stride_elems == tap_cols);
+    bool is_contiguous = (tap_row_stride_elems == tap_cols);
     bool overflow = false;
 
-    for (const auto& s : slots) {
-        if (s.slot_id < 0 || s.slot_id >= slot_count_ || s.accepted_tokens <= 0) continue;
-        const auto off = static_cast<std::size_t>(s.offset_rows);
-        const auto cnt = static_cast<std::size_t>(s.accepted_tokens);
-        if (off + cnt > accepted_token_ids.size()) continue;
-        observe_tokens(accepted_token_ids.subspan(off, cnt));
-        if (num_segs >= k_max_batch_draft_slots) {
+    for (const draft::ObserveSlot& slot : slots) {
+        if (slot.slot_id < 0 || slot.slot_id >= slot_count_ || slot.accepted_tokens <= 0) continue;
+        const auto row_offset = static_cast<std::size_t>(slot.offset_rows);
+        const auto token_count = static_cast<std::size_t>(slot.accepted_tokens);
+        if (row_offset + token_count > accepted_token_ids.size()) continue;
+        if (segment_count >= k_max_batch_draft_slots) {
             overflow = true;
             break;
         }
-        if (s.offset_rows != total_rows) contiguous = false;
-        segs[static_cast<std::size_t>(num_segs)] =
-            BatchCommitSeg{s.slot_id, total_rows, s.accepted_tokens,
-                           static_cast<int64_t>(std::max(0, s.start_pos - 1))};
-        src_row_offs[static_cast<std::size_t>(num_segs)] = s.offset_rows;
-        total_rows += s.accepted_tokens;
-        ++num_segs;
+        if (slot.offset_rows != total_rows) is_contiguous = false;
+        segments[static_cast<std::size_t>(segment_count)] =
+            BatchCommitSegment{slot.slot_id, total_rows, slot.accepted_tokens,
+                               static_cast<int64_t>(std::max(0, slot.start_pos - 1))};
+        source_row_offsets[static_cast<std::size_t>(segment_count)] = slot.offset_rows;
+        total_rows += slot.accepted_tokens;
+        ++segment_count;
     }
+    if (segment_count == 0 || total_rows == 0) return;
 
-    if (num_segs == 0 || total_rows == 0) return;
-
+    const int stage_rows = std::max(cfg_.block_size, k_max_batch_draft_rows);
     const bool can_pack =
         !overflow && total_rows <= k_ctx_chunk_rows &&
-        (contiguous || (total_rows <= k_max_batch_draft_rows && batch_commit_taps_buf_.data() != nullptr));
+        (is_contiguous || (total_rows <= stage_rows && commit_taps_stage_dev_ != nullptr));
     if (!can_pack) {
-        for (const auto& s : slots) {
-            if (s.slot_id < 0 || s.slot_id >= slot_count_ || s.accepted_tokens <= 0) continue;
-            const auto off = static_cast<std::size_t>(s.offset_rows);
-            const auto cnt = static_cast<std::size_t>(s.accepted_tokens);
-            if (off + cnt > accepted_token_ids.size()) continue;
-            const uint16_t* ptr =
-                taps_bf16_dev + static_cast<int64_t>(s.offset_rows) * tap_row_stride_elems;
-            observe_slot(s.slot_id, std::max(0, s.start_pos - 1),
-                         accepted_token_ids.subspan(off, cnt), ptr, stream);
+        for (const draft::ObserveSlot& slot : slots) {
+            if (slot.slot_id < 0 || slot.slot_id >= slot_count_ || slot.accepted_tokens <= 0) {
+                continue;
+            }
+            const auto row_offset = static_cast<std::size_t>(slot.offset_rows);
+            const auto token_count = static_cast<std::size_t>(slot.accepted_tokens);
+            if (row_offset + token_count > accepted_token_ids.size()) continue;
+            const uint16_t* slot_taps =
+                taps_bf16_dev + static_cast<int64_t>(slot.offset_rows) * tap_row_stride_elems;
+            observe_slot(slot.slot_id, std::max(0, slot.start_pos - 1),
+                         accepted_token_ids.subspan(row_offset, token_count), slot_taps, stream);
         }
         return;
     }
 
-    const __nv_bfloat16* commit_ptr = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
-    if (!contiguous) {
-        auto* dst = static_cast<__nv_bfloat16*>(batch_commit_taps_buf_.data());
-        const auto* src = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
-        const std::size_t row_bytes = static_cast<std::size_t>(tap_cols) * sizeof(__nv_bfloat16);
-        for (int i = 0; i < num_segs; ++i) {
-            const BatchCommitSeg& seg = segs[static_cast<std::size_t>(i)];
-            const int src_row = src_row_offs[static_cast<std::size_t>(i)];
-            if (tap_row_stride_elems == tap_cols) {
-                CUDA_CHECK(cudaMemcpyAsync(
-                    dst + static_cast<std::size_t>(seg.row_offset) * static_cast<std::size_t>(tap_cols),
-                    src + static_cast<std::size_t>(src_row) * static_cast<std::size_t>(tap_cols),
-                    static_cast<std::size_t>(seg.row_count) * row_bytes, cudaMemcpyDeviceToDevice,
-                    stream));
-            } else {
-                CUDA_CHECK(cudaMemcpy2DAsync(
-                    dst + static_cast<std::size_t>(seg.row_offset) * static_cast<std::size_t>(tap_cols),
-                    row_bytes,
-                    src + static_cast<std::size_t>(src_row) *
-                              static_cast<std::size_t>(tap_row_stride_elems),
-                    static_cast<std::size_t>(tap_row_stride_elems) * sizeof(__nv_bfloat16),
-                    row_bytes, static_cast<std::size_t>(seg.row_count), cudaMemcpyDeviceToDevice,
-                    stream));
-            }
-        }
-        commit_ptr = dst;
+    for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
+        const BatchCommitSegment& segment = segments[static_cast<std::size_t>(seg_idx)];
+        observe_tokens(accepted_token_ids.subspan(
+            static_cast<std::size_t>(source_row_offsets[static_cast<std::size_t>(seg_idx)]),
+            static_cast<std::size_t>(segment.row_count)));
     }
 
-    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-    run_commit_segs(c, commit_ptr, total_rows, segs.data(), num_segs);
-    for (int i = 0; i < num_segs; ++i) {
-        const BatchCommitSeg& seg = segs[static_cast<std::size_t>(i)];
-        const int end_len = static_cast<int>(seg.start_pos) + seg.row_count;
-        if (seg.slot_id == 0) length_ = end_len;
-        if (seg.slot_id < static_cast<int>(slot_lengths_.size())) {
-            slot_lengths_[static_cast<std::size_t>(seg.slot_id)] = end_len;
+    const __nv_bfloat16* commit_ptr = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
+    if (!is_contiguous) {
+        const auto* src_taps = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
+        const std::size_t row_bytes = static_cast<std::size_t>(tap_cols) * sizeof(__nv_bfloat16);
+        for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
+            const BatchCommitSegment& segment = segments[static_cast<std::size_t>(seg_idx)];
+            const int src_row = source_row_offsets[static_cast<std::size_t>(seg_idx)];
+            __nv_bfloat16* dst_ptr = commit_taps_stage_dev_ +
+                                     static_cast<std::size_t>(segment.row_offset) *
+                                         static_cast<std::size_t>(tap_cols);
+            if (tap_row_stride_elems == tap_cols) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    dst_ptr,
+                    src_taps + static_cast<std::size_t>(src_row) * static_cast<std::size_t>(tap_cols),
+                    static_cast<std::size_t>(segment.row_count) * row_bytes,
+                    cudaMemcpyDeviceToDevice, stream));
+            } else {
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    dst_ptr, row_bytes,
+                    src_taps + static_cast<std::size_t>(src_row) *
+                                   static_cast<std::size_t>(tap_row_stride_elems),
+                    static_cast<std::size_t>(tap_row_stride_elems) * sizeof(__nv_bfloat16),
+                    row_bytes, static_cast<std::size_t>(segment.row_count),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
         }
+        commit_ptr = commit_taps_stage_dev_;
+    }
+
+    nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+    run_commit(ctx, commit_ptr, total_rows, segments.data(), segment_count);
+    for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
+        const BatchCommitSegment& segment = segments[static_cast<std::size_t>(seg_idx)];
+        if (segment.slot_id == 0) length_ = static_cast<int>(segment.start_pos) + segment.row_count;
     }
 }
 
@@ -255,124 +211,109 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
                                                        int verify_row_cap, Stream stream) {
     last_stream_ = stream;
     batch_pending_slots_ = 0;
-    batch_pending_block_size_ = 0;
     if (source != draft::Source::neural || slots.empty() || cfg_.num_layers > k_max_batch_layers) {
         return {};
     }
-
-    if (batch_in_pinned_.data() == nullptr || batch_out_pinned_.data() == nullptr ||
-        !batch_draft_done_) {
+    if (batch_io_pinned_.data() == nullptr || !batch_draft_done_) {
         init_slots(slot_count_, 0, stream);
     }
 
-    std::array<int, k_max_batch_draft_slots> valid_idx{};
-    int count = 0;
-    for (std::size_t i = 0; i < slots.size() && count < k_max_batch_draft_slots; ++i) {
-        const auto& req = slots[i];
+    std::array<int, k_max_batch_draft_slots> valid_indices{};
+    int active_slot_count = 0;
+    for (std::size_t i = 0; i < slots.size() && active_slot_count < k_max_batch_draft_slots; ++i) {
+        const draft::ProposeSlot& req = slots[i];
         if (req.slot_id < 0 || req.slot_id >= slot_count_ || req.max_draft_tokens <= 0) continue;
-        valid_idx[static_cast<std::size_t>(count++)] = static_cast<int>(i);
+        valid_indices[static_cast<std::size_t>(active_slot_count++)] = static_cast<int>(i);
     }
-    if (count == 0) return {};
+    if (active_slot_count == 0) return {};
 
-    std::sort(valid_idx.begin(), valid_idx.begin() + count, [&](int a, int b) {
-        return slots[static_cast<std::size_t>(a)].slot_id <
-               slots[static_cast<std::size_t>(b)].slot_id;
-    });
+    std::sort(valid_indices.begin(), valid_indices.begin() + active_slot_count,
+              [&](int lhs, int rhs) {
+                  return slots[static_cast<std::size_t>(lhs)].slot_id <
+                         slots[static_cast<std::size_t>(rhs)].slot_id;
+              });
 
-    const int blk = batch_block_size(count, verify_row_cap, cfg_.block_size);
-    auto* host_in = reinterpret_cast<BatchDeviceInputs*>(batch_in_pinned_.data());
-    host_in->num_slots = count;
-    host_in->block_size = blk;
+    const int block_tokens = batch_block_size(active_slot_count, verify_row_cap, cfg_.block_size);
+    auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
+    BatchDeviceInputs& host_in = host_params->in;
+    host_in.num_slots = active_slot_count;
+    host_in.block_size = block_tokens;
 
-    for (int bi = 0; bi < count; ++bi) {
-        const int orig = valid_idx[static_cast<std::size_t>(bi)];
-        const auto& req = slots[static_cast<std::size_t>(orig)];
+    for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
+        const int request_idx = valid_indices[static_cast<std::size_t>(batch_idx)];
+        const draft::ProposeSlot& req = slots[static_cast<std::size_t>(request_idx)];
         const int32_t safe_anchor = draft::sanitize_token_id(req.anchor_token_id, cfg_.mask_token_id);
-        const std::array<int32_t, 1> anchor_arr{safe_anchor};
-        observe_tokens(anchor_arr);
+        const std::array<int32_t, 1> anchor_token_arr{safe_anchor};
+        observe_tokens(anchor_token_arr);
 
-        host_in->anchor_tokens[bi] = safe_anchor;
-        host_in->prefix_lens[bi] = static_cast<int64_t>(req.token_pos);
+        host_in.anchor_tokens[batch_idx] = safe_anchor;
+        host_in.prefix_lens[batch_idx] = static_cast<int64_t>(req.token_pos);
         const bool use_gumbel = req.has_gumbel_coupling && (req.temperature > 0.0f);
-        const float draft_temp =
+        host_in.temperatures[batch_idx] =
             use_gumbel ? req.temperature
-                       : (req.temperature > 0.0f ? (req.temperature * k_batch_draft_temp_scale) : 0.0f);
-        host_in->temperatures[bi] = draft_temp;
-        host_in->rng_seeds[bi] = req.rng_seed;
-        host_in->rng_counters[bi] = req.rng_counter;
-        host_in->has_gumbel[bi] = use_gumbel ? uint8_t{1} : uint8_t{0};
-        host_in->block_ids[bi * blk] = safe_anchor;
-        for (int j = 1; j < blk; ++j) host_in->block_ids[bi * blk + j] = cfg_.mask_token_id;
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            host_in->k_rings[l][bi] = slot_layer_k_ring(req.slot_id, l);
-            host_in->v_rings[l][bi] = slot_layer_v_ring(req.slot_id, l);
+                       : (req.temperature > 0.0f ? (req.temperature * k_draft_temp_scale) : 0.0f);
+        host_in.rng_seeds[batch_idx] = req.rng_seed;
+        host_in.rng_counters[batch_idx] = req.rng_counter;
+        host_in.has_gumbel[batch_idx] = use_gumbel ? uint8_t{1} : uint8_t{0};
+        host_in.block_ids[batch_idx * block_tokens] = safe_anchor;
+        for (int pos = 1; pos < block_tokens; ++pos) {
+            host_in.block_ids[batch_idx * block_tokens + pos] = cfg_.mask_token_id;
         }
-        batch_orig_idx_[static_cast<std::size_t>(bi)] = orig;
-        batch_max_take_[static_cast<std::size_t>(bi)] =
-            std::min({req.max_draft_tokens, max_tokens_, blk - 1});
+        for (int layer = 0; layer < cfg_.num_layers; ++layer) {
+            host_in.k_rings[layer][batch_idx] = slot_layer_k_ring(req.slot_id, layer);
+            host_in.v_rings[layer][batch_idx] = slot_layer_v_ring(req.slot_id, layer);
+        }
+        batch_request_indices_[static_cast<std::size_t>(batch_idx)] = request_idx;
+        batch_max_draft_tokens_[static_cast<std::size_t>(batch_idx)] =
+            std::min({req.max_draft_tokens, max_tokens_, block_tokens - 1});
     }
 
     if (embed_on_host_) {
+        if (staged_embed_block_tokens_ != block_tokens) reset_staged_embed_anchors(stream);
         const std::size_t row_bytes =
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
-        auto* dst_base = static_cast<std::byte*>(batch_embed_stage_buf_.data());
+        auto* dst_base = reinterpret_cast<std::byte*>(embed_stage_dev_);
         const auto* embed_base = static_cast<const std::byte*>(shared_.embed.data);
-        if (batch_embed_last_blk_ > 0 && batch_embed_last_blk_ != blk) {
-            const std::byte* mask_row =
-                embed_base + static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
-            for (int pi = 0; pi < batch_embed_last_count_; ++pi) {
-                const int old_row = pi * batch_embed_last_blk_;
-                if (old_row < k_max_batch_draft_rows) {
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        dst_base + static_cast<std::size_t>(old_row) * row_bytes, mask_row,
-                        row_bytes, cudaMemcpyHostToDevice, stream));
-                }
-            }
-        }
-        for (int bi = 0; bi < count; ++bi) {
+        for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
             const std::byte* anchor_row =
-                embed_base + static_cast<std::size_t>(host_in->anchor_tokens[bi]) * row_bytes;
+                embed_base + static_cast<std::size_t>(host_in.anchor_tokens[batch_idx]) * row_bytes;
             CUDA_CHECK(cudaMemcpyAsync(
-                dst_base + static_cast<std::size_t>(bi * blk) * row_bytes, anchor_row, row_bytes,
-                cudaMemcpyHostToDevice, stream));
+                dst_base + static_cast<std::size_t>(batch_idx * block_tokens) * row_bytes,
+                anchor_row, row_bytes, cudaMemcpyHostToDevice, stream));
         }
-        batch_embed_last_blk_ = blk;
-        batch_embed_last_count_ = count;
+        staged_embed_block_tokens_ = block_tokens;
+        staged_embed_slot_count_ = active_slot_count;
     }
 
     sync_active_shortlist(stream);
-    CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, host_in, sizeof(BatchDeviceInputs),
+    CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
                                cudaMemcpyHostToDevice, stream));
 
+    auto run_pass = [&]() {
+        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        run_draft_pass(ctx, active_tier_, false, active_slot_count, block_tokens);
+    };
     if (use_cuda_graphs_) {
-        const BatchGraphKey key{count, blk, active_tier_};
+        const BatchGraphKey key{active_slot_count, block_tokens, active_tier_};
         if (!batch_draft_graphs_.contains(key)) {
-            nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_batch_draft_pass(warm, count, blk, active_tier_);
+            run_pass();
             cuda::sync_setup(stream);
         }
-        const auto res = model::capture_or_replay(
-            batch_draft_graphs_, key, stream, [this, stream, count, blk]() {
-                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                run_batch_draft_pass(c, count, blk, active_tier_);
-            });
-        if (res.status == model::GraphReplay::fallback) {
+        const auto replay = model::capture_or_replay(batch_draft_graphs_, key, stream, run_pass);
+        if (replay.status == model::GraphReplay::fallback) {
             perf::state().note("dflash2_batch_graph_fallback",
-                               res.error ? res.error : "capture_fallback");
-            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_batch_draft_pass(c, count, blk, active_tier_);
+                               replay.error ? replay.error : "capture_fallback");
+            run_pass();
         }
     } else {
-        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_batch_draft_pass(c, count, blk, active_tier_);
+        run_pass();
     }
 
-    CUDA_CHECK(cudaMemcpyAsync(batch_out_pinned_.data(), &batch_params_dev_->out,
+    CUDA_CHECK(cudaMemcpyAsync(&host_params->out, &batch_params_dev_->out,
                                sizeof(BatchDeviceOutputs), cudaMemcpyDeviceToHost, stream));
     batch_draft_done_.record(stream);
-    batch_pending_slots_ = count;
-    batch_pending_block_size_ = blk;
-    return draft::BatchProposeHandle{count, blk - 1, true};
+    batch_pending_slots_ = active_slot_count;
+    return draft::BatchProposeHandle{active_slot_count, block_tokens - 1, true};
 }
 
 void DFlash2::propose_slots_end(const draft::BatchProposeHandle& handle,
@@ -384,30 +325,28 @@ void DFlash2::propose_slots_end(const draft::BatchProposeHandle& handle,
     if (!handle.pending || batch_pending_slots_ <= 0 || slot_stride_tokens <= 0) return;
 
     cuda::sync_download(batch_draft_done_);
-    const auto* host_out = reinterpret_cast<const BatchDeviceOutputs*>(batch_out_pinned_.data());
-    for (int bi = 0; bi < batch_pending_slots_; ++bi) {
-        const auto orig = static_cast<std::size_t>(batch_orig_idx_[static_cast<std::size_t>(bi)]);
-        if (orig >= out_counts.size()) continue;
-        const int raw_count = host_out->draft_counts[bi];
-        const int take =
-            std::clamp(raw_count, 0, std::min(batch_max_take_[static_cast<std::size_t>(bi)],
-                                              slot_stride_tokens));
-        if (take <= 0) continue;
-        const std::size_t dst_off = orig * static_cast<std::size_t>(slot_stride_tokens);
-        const int32_t* toks = host_out->draft_tokens + bi * k_max_block_size;
-        const float* confs = host_out->draft_confidences + bi * k_max_block_size;
-        for (int j = 0; j < take; ++j) {
-            if (dst_off + static_cast<std::size_t>(j) < out_tokens.size()) {
-                out_tokens[dst_off + static_cast<std::size_t>(j)] = toks[j];
-            }
-            if (dst_off + static_cast<std::size_t>(j) < out_confs.size()) {
-                out_confs[dst_off + static_cast<std::size_t>(j)] = confs[j];
-            }
+    const BatchDeviceOutputs& host_out =
+        reinterpret_cast<const BatchDeviceParams*>(batch_io_pinned_.data())->out;
+    for (int batch_idx = 0; batch_idx < batch_pending_slots_; ++batch_idx) {
+        const auto request_idx =
+            static_cast<std::size_t>(batch_request_indices_[static_cast<std::size_t>(batch_idx)]);
+        if (request_idx >= out_counts.size()) continue;
+        const int copy_tokens = std::clamp(
+            host_out.draft_counts[batch_idx], 0,
+            std::min(batch_max_draft_tokens_[static_cast<std::size_t>(batch_idx)],
+                     slot_stride_tokens));
+        if (copy_tokens <= 0) continue;
+        const std::size_t dst_offset = request_idx * static_cast<std::size_t>(slot_stride_tokens);
+        const int32_t* draft_tokens = host_out.draft_tokens + batch_idx * k_max_block_size;
+        const float* draft_confs = host_out.draft_confidences + batch_idx * k_max_block_size;
+        for (int tok_idx = 0; tok_idx < copy_tokens; ++tok_idx) {
+            const std::size_t dst_idx = dst_offset + static_cast<std::size_t>(tok_idx);
+            if (dst_idx < out_tokens.size()) out_tokens[dst_idx] = draft_tokens[tok_idx];
+            if (dst_idx < out_confs.size()) out_confs[dst_idx] = draft_confs[tok_idx];
         }
-        out_counts[orig] = take;
+        out_counts[request_idx] = copy_tokens;
     }
     batch_pending_slots_ = 0;
-    batch_pending_block_size_ = 0;
 }
 
 }

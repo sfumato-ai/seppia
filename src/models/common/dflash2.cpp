@@ -38,7 +38,6 @@ namespace seppia::dflash2 {
 namespace {
 
 constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
-constexpr float k_draft_temp_scale = 0.80f;
 constexpr float k_default_step_cost_ratio = 0.095f;
 constexpr float k_default_c0_ratio = 0.80f;
 constexpr int k_min_selector_top_k = 16;
@@ -256,24 +255,18 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     auto qkv = c.alloc<__nv_bfloat16>(total_rows, q_dim + 2 * kv_dim);
                     linear_forward(ly.qkv_proj, c, h_in, qkv);
                     if (!c.is_measuring()) {
-                        if (batched) {
-                            kernels::fused_qkv_norm_rope_segs(
-                                qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
-                                v_blk.data, num_slots, blk, cfg.num_attention_heads,
-                                cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta,
-                                v.batch_params->in.prefix_lens, c.stream);
-                        } else {
-                            kernels::fused_qkv_norm_rope(
-                                qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
-                                v_blk.data, blk, cfg.num_attention_heads, cfg.num_kv_heads,
-                                cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta,
-                                &v.params->prefix_len, 0, c.stream);
-                        }
+                        const int64_t* prefix_ptr =
+                            batched ? v.batch_params->in.prefix_lens : &v.params->prefix_len;
+                        kernels::fused_qkv_norm_rope(
+                            qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
+                            v_blk.data, blk, cfg.num_attention_heads, cfg.num_kv_heads,
+                            cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, prefix_ptr, 0,
+                            c.stream, num_slots);
                     }
                 }
                 if (!c.is_measuring()) {
                     if (batched) {
-                        kernels::block_attention_segs(
+                        kernels::block_attention(
                             q.data, k.data, v_blk.data, v.batch_params->in.k_rings[l],
                             v.batch_params->in.v_rings[l], attn_out.data, num_slots, blk,
                             cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim,
@@ -344,7 +337,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
         }
     }
     nn::Tensor<__nv_bfloat16> pred_hidden{};
-    if (batched) {
+    if (batched && num_slots > 1) {
         pred_hidden = c.alloc<__nv_bfloat16>(num_pred, hidden);
         if (!c.is_measuring()) {
             kernels::gather_pred_rows_bf16(h.data, pred_hidden.data, num_slots, blk, hidden,
@@ -546,9 +539,9 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                    ? cfg.final_logit_softcapping
                                    : 0.0f;
         if (batched) {
-            kernels::selector_walk_segs(cand_ids.data, unary_logits.data, h_sel.data,
-                                        v.pred_codebook, v.succ_codebook, v.batch_params, num_slots,
-                                        pred_per_slot, top_k, rank, post_cap, c.stream);
+            kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
+                                   v.succ_codebook, v.batch_params, num_slots, pred_per_slot, top_k,
+                                   rank, post_cap, c.stream);
         } else if (v.tree_mode) {
             kernels::selector_tree(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
                                    v.succ_codebook, v.params, num_pred, top_k, rank, post_cap,
@@ -567,9 +560,10 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
 }
 
 template <class FillRingsFn>
-void run_commit_graph_impl(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev,
-                           int rows, const int64_t* start_pos_dev, int64_t start_pos,
-                           const BatchCommitSeg* segs, int num_segs, FillRingsFn&& fill_rings) {
+void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
+                      const int64_t* start_pos_dev, int64_t start_pos,
+                      const BatchCommitSegment* segments, int segment_count,
+                      FillRingsFn&& fill_rings) {
     if (rows <= 0) return;
     const Config& cfg = *v.cfg;
     const int hidden = cfg.hidden_size;
@@ -591,15 +585,14 @@ void run_commit_graph_impl(const CommitView& v, nn::Ctx& c, const __nv_bfloat16*
         auto kv = c.alloc<__nv_bfloat16>(rows, 2 * kv_dim);
         linear_forward(ly.kv_proj, c, ctx_hidden, kv);
         if (!c.is_measuring()) {
-            if (segs != nullptr && num_segs > 0) {
+            if (segments != nullptr && segment_count > 0) {
                 BatchCommitRings rings{};
-                rings.num_segs = num_segs;
-                for (int i = 0; i < num_segs; ++i) rings.segs[i] = segs[i];
+                rings.segment_count = segment_count;
+                for (int i = 0; i < segment_count; ++i) rings.segments[i] = segments[i];
                 fill_rings(l, rings);
-                kernels::fused_kv_norm_rope_store_segs(kv.data, ly.k_norm.weight, rings, rows,
-                                                       cfg.num_kv_heads, cfg.head_dim,
-                                                       cfg.rms_norm_eps, cfg.rope_theta,
-                                                       v.ring_slots, c.stream);
+                kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, rings, rows,
+                                                  cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps,
+                                                  cfg.rope_theta, v.ring_slots, c.stream);
             } else {
                 kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
                                                   rows, cfg.num_kv_heads, cfg.head_dim,
@@ -608,12 +601,6 @@ void run_commit_graph_impl(const CommitView& v, nn::Ctx& c, const __nv_bfloat16*
             }
         }
     }
-}
-
-void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                      const int64_t* start_pos_dev, int64_t start_pos) {
-    run_commit_graph_impl(v, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
-                          [](int, BatchCommitRings&) {});
 }
 
 safetensors::Entry require_tensor(const safetensors::Bundle& bundle, std::string_view name) {
@@ -1229,7 +1216,8 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
     cv.layers = layers;
 
     nn::Ctx c = nn::Ctx::measure();
-    run_commit_graph(cv, c, nullptr, max_chunk_rows, nullptr, 0);
+    run_commit_graph(cv, c, nullptr, max_chunk_rows, nullptr, 0, nullptr, 0,
+                     [](int, BatchCommitRings&) {});
     return c.total_bytes();
 }
 
@@ -1283,38 +1271,30 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     shared_ = shared_weights;
 
 
-    std::size_t draft_ws = measure_draft_scratch_bytes(
-        cfg_, weight_format_, shared_weights.unembed, valid_vocab_, false, 0);
-    const std::array<std::pair<int, int>, 4> k_batch_measure_shapes = {{
+    const std::array<std::pair<int, int>, 5> k_measure_shapes = {{
+        {0, 0},
         {1, std::min(cfg_.block_size, k_max_batch_draft_rows)},
         {4, std::min(cfg_.block_size, k_max_batch_draft_rows / 4)},
         {8, std::min(cfg_.block_size, k_max_batch_draft_rows / 8)},
         {16, std::min(cfg_.block_size, k_max_batch_draft_rows / 16)},
     }};
-    for (const auto& [ns, bs] : k_batch_measure_shapes) {
-        if (bs >= 2) {
-            draft_ws = std::max(
-                draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed,
-                                                      valid_vocab_, false, 0, ns, bs));
+    auto measure_shapes = [&](bool with_strip_map, int map_strips) {
+        std::size_t peak = 0;
+        for (const auto& [slot_count, block_tokens] : k_measure_shapes) {
+            if (slot_count > 0 && block_tokens < 2) continue;
+            peak = std::max(
+                peak, measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed,
+                                                  valid_vocab_, with_strip_map, map_strips,
+                                                  slot_count, block_tokens));
         }
-    }
+        return peak;
+    };
+    std::size_t draft_ws = measure_shapes(false, 0);
     if (shared_weights.unembed.format == weights::DenseFormat::exl3) {
-        for (int ts : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
-                       k_exl3_shortlist_tier2_strips}) {
-            if ((shared_weights.unembed.rows / 128) >= ts) {
-                draft_ws = std::max(
-                    draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_,
-                                                          shared_weights.unembed, valid_vocab_,
-                                                          true, ts));
-                for (const auto& [ns, bs] : k_batch_measure_shapes) {
-                    if (bs >= 2) {
-                        draft_ws = std::max(
-                            draft_ws,
-                            measure_draft_scratch_bytes(cfg_, weight_format_,
-                                                        shared_weights.unembed, valid_vocab_, true,
-                                                        ts, ns, bs));
-                    }
-                }
+        for (int tier_strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
+                                k_exl3_shortlist_tier2_strips}) {
+            if ((shared_weights.unembed.rows / 128) >= tier_strips) {
+                draft_ws = std::max(draft_ws, measure_shapes(true, tier_strips));
             }
         }
     }
@@ -1472,8 +1452,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     params_dev_ = static_cast<DeviceParams*>(heap_.alloc(sizeof(DeviceParams), 256));
     batch_params_dev_ =
         static_cast<BatchDeviceParams*>(heap_.alloc(sizeof(BatchDeviceParams), 256));
+    const int stage_rows = std::max(cfg_.block_size, k_max_batch_draft_rows);
     commit_taps_stage_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
-        static_cast<std::size_t>(cfg_.block_size) * static_cast<std::size_t>(tap_cols) *
+        static_cast<std::size_t>(stage_rows) * static_cast<std::size_t>(tap_cols) *
             sizeof(__nv_bfloat16),
         256));
     embed_on_host_ = shared_weights.embed_on_host;
@@ -1483,13 +1464,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const std::size_t row_bytes =
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
         embed_stage_dev_ = static_cast<__nv_bfloat16*>(
-            heap_.alloc(static_cast<std::size_t>(cfg_.block_size) * row_bytes, 256));
+            heap_.alloc(static_cast<std::size_t>(stage_rows) * row_bytes, 256));
         const auto* mask_row = static_cast<const std::byte*>(shared_weights.embed.data) +
                                static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
-        for (int b = 0; b < cfg_.block_size; ++b) {
+        for (int row = 0; row < stage_rows; ++row) {
             CUDA_CHECK(cudaMemcpyAsync(
                 embed_stage_dev_ +
-                    static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg_.hidden_size),
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(cfg_.hidden_size),
                 mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
         }
     }
@@ -1939,11 +1920,8 @@ void DFlash2::sync_active_shortlist(Stream stream) {
     st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
 }
 
-void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
-    run_batch_draft_pass(c, 0, tree_mode ? 1 : 0, tier_idx);
-}
-
-void DFlash2::run_batch_draft_pass(nn::Ctx& c, int num_slots, int block_size, int tier_idx) const {
+void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_slots,
+                             int block_size) const {
     const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
     const bool batched = (num_slots > 0);
     DraftView dv{};
@@ -1965,17 +1943,14 @@ void DFlash2::run_batch_draft_pass(nn::Ctx& c, int num_slots, int block_size, in
     dv.pred_codebook = pred_codebook_;
     dv.succ_codebook = succ_codebook_;
     dv.layers = layers_;
+    dv.embed_stage_dev = embed_stage_dev_;
     if (batched) {
         dv.batch_params = batch_params_dev_;
         dv.batch_num_slots = num_slots;
         dv.batch_block_size = block_size;
-        dv.embed_stage_dev =
-            embed_on_host_ ? static_cast<const __nv_bfloat16*>(batch_embed_stage_buf_.data())
-                           : nullptr;
     } else {
         dv.params = params_dev_;
-        dv.embed_stage_dev = embed_stage_dev_;
-        dv.tree_mode = (block_size != 0);
+        dv.tree_mode = tree_mode;
     }
     if (compact_q4_buf_.data() != nullptr && st.hot_offset > 0 &&
         st.hot_offset <= compact_q4_vocab_ && st.row_map_dev != nullptr) {
@@ -1989,22 +1964,42 @@ void DFlash2::run_batch_draft_pass(nn::Ctx& c, int num_slots, int block_size, in
     }
 }
 
-void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                               const int64_t* start_pos_dev, int64_t start_pos) const {
+void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
+                         const int64_t* start_pos_dev, int64_t start_pos) const {
     const CommitView cv{&cfg_, ring_slots_, fc_, hidden_norm_, layers_};
-    run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos);
+    run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
+                     [](int, BatchCommitRings&) {});
 }
 
-void DFlash2::run_commit_segs(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
-                              const BatchCommitSeg* segs, int num_segs) const {
+void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
+                         const BatchCommitSegment* segments, int segment_count) const {
     const CommitView cv{&cfg_, ring_slots_, fc_, hidden_norm_, layers_};
-    run_commit_graph_impl(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segs, num_segs,
-                          [this, segs, num_segs](int layer, BatchCommitRings& rings) {
-                              for (int i = 0; i < num_segs; ++i) {
-                                  rings.k_rings[i] = slot_layer_k_ring(segs[i].slot_id, layer);
-                                  rings.v_rings[i] = slot_layer_v_ring(segs[i].slot_id, layer);
-                              }
-                          });
+    run_commit_graph(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segments, segment_count,
+                     [this, segments, segment_count](int layer, BatchCommitRings& rings) {
+                         for (int i = 0; i < segment_count; ++i) {
+                             rings.k_rings[i] = slot_layer_k_ring(segments[i].slot_id, layer);
+                             rings.v_rings[i] = slot_layer_v_ring(segments[i].slot_id, layer);
+                         }
+                     });
+}
+
+void DFlash2::reset_staged_embed_anchors(Stream stream) {
+    if (!embed_on_host_ || staged_embed_slot_count_ <= 0 || staged_embed_block_tokens_ <= 0) return;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+    const auto* mask_row = static_cast<const std::byte*>(shared_.embed.data) +
+                           static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
+    auto* dst_base = reinterpret_cast<std::byte*>(embed_stage_dev_);
+    const int stage_rows = std::max(cfg_.block_size, k_max_batch_draft_rows);
+    for (int prev_index = 1; prev_index < staged_embed_slot_count_; ++prev_index) {
+        const int old_row = prev_index * staged_embed_block_tokens_;
+        if (old_row < stage_rows) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(old_row) * row_bytes,
+                                       mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
+        }
+    }
+    staged_embed_slot_count_ = 0;
+    staged_embed_block_tokens_ = 0;
 }
 
 void DFlash2::ensure_graph(Stream stream) {
@@ -2018,7 +2013,7 @@ void DFlash2::ensure_graph(Stream stream) {
                                 0.0f, stream);
     for (int r = 1; r <= cfg_.block_size; ++r) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_commit_chunk(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
+        run_commit(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
     }
     for (int t = 0; t < num_tiers_; ++t) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
@@ -2029,7 +2024,7 @@ void DFlash2::ensure_graph(Stream stream) {
     for (int r = 1; r <= cfg_.block_size; ++r) {
         commit_graphs_[static_cast<std::size_t>(r - 1)].capture(stream, [this, stream, r]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_commit_chunk(c, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
+            run_commit(c, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
         });
         commit_graphs_[static_cast<std::size_t>(r - 1)].instantiate(stream);
     }
@@ -2106,8 +2101,8 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
             continue;
         }
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_commit_chunk(c, base + static_cast<std::size_t>(off) * tap_stride, n, nullptr,
-                         static_cast<int64_t>(start_pos + off));
+        run_commit(c, base + static_cast<std::size_t>(off) * tap_stride, n, nullptr,
+                   static_cast<int64_t>(start_pos + off));
     }
     length_ = start_pos + rows;
 }
@@ -2118,6 +2113,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
     if (embed_on_host_) {
         SEPPIA_CHECK(anchor_dev == nullptr, "dflash2: host embedding requires host anchor token");
+        reset_staged_embed_anchors(stream);
         const std::size_t row_bytes =
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
         const auto* anchor_row = static_cast<const std::byte*>(shared_.embed.data) +
@@ -2253,6 +2249,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                          "dflash2::advance: anchor out of range");
             if (embed_on_host_) {
+                reset_staged_embed_anchors(stream);
                 const std::size_t row_bytes =
                     static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
                 const auto* anchor_row = static_cast<const std::byte*>(shared_.embed.data) +

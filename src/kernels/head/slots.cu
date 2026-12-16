@@ -23,16 +23,6 @@ __device__ __forceinline__ bool bitmask_allows(const uint32_t* bm_row, int v) {
     return ((bm_row[v >> 5] >> (v & 31)) & 1u) != 0u;
 }
 
-__device__ __forceinline__ unsigned long long slot_fixed_mass(float p) {
-    return static_cast<unsigned long long>(static_cast<double>(p) * k_mass_one);
-}
-
-__device__ __forceinline__ uint32_t slot_min_p_key(float zmax, float min_p) {
-    if (min_p <= 0.0f) return 0u;
-    const float min_z = min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax);
-    return float_order_key(min_z);
-}
-
 __device__ uint32_t slot_kth_key(const float* row, const uint32_t* bm_row, int vocab,
                                  float softcap, float inv_softcap, float inv_t, int k,
                                  SlotSingleSelect& s) {
@@ -79,7 +69,7 @@ __device__ uint32_t slot_top_p_key(const float* row, const uint32_t* bm_row, int
             const float z = transform_logit(x, softcap, inv_softcap, inv_t);
             const uint32_t key = float_order_key(z);
             if (key >= kth && (key & mask) == prefix) {
-                const unsigned long long q = slot_fixed_mass(expf(z - zmax) * inv_sum);
+                const unsigned long long q = fixed_mass(expf(z - zmax) * inv_sum);
                 if (q != 0ULL) atomicAdd(&s.mass[(key >> shift) & 255u], q);
             }
         }
@@ -181,7 +171,7 @@ __device__ void sample_one_row_device(const float* __restrict__ row, const uint3
         (top_k > 0 && top_k < vocab)
             ? slot_kth_key(row, bm_row, vocab, softcap, inv_softcap, inv_t, top_k, sel)
             : 0u;
-    const uint32_t min_thr = slot_min_p_key(zmax, ss.params.min_p);
+    const uint32_t min_thr = min_p_order_key(zmax, ss.params.min_p);
     uint32_t thr = max(kth, min_thr);
 
     if (ss.params.top_p < 1.0f) {
@@ -309,8 +299,10 @@ verify_coupled_rows_kernel(const float* __restrict__ logits, int bucket_slots, i
     }
 }
 
+template <bool FromArgmax>
 __global__ void __launch_bounds__(64)
 verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __restrict__ slots,
+                             const SlotSampling* __restrict__ sampling,
                              const int32_t* __restrict__ draft_tokens,
                              const int32_t* __restrict__ row_tokens,
                              const uint8_t* __restrict__ row_errors,
@@ -327,28 +319,40 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
     }
 
     const int r0 = si.offset_rows;
-    const int d_cnt = si.draft_tokens > 0 ? si.draft_tokens : 0;
+    const int draft_count = si.draft_tokens > 0 ? si.draft_tokens : 0;
     const int draft_base = r0 - b;
+    const int32_t forced_id = FromArgmax ? sampling[b].forced_token_id : -1;
 
-    for (int j = 0; j <= d_cnt; ++j) {
-        if (row_errors[r0 + j] != 0u) {
-            out_errors[b] = SlotError::invalid_logits;
-            out_accepted[b] = 0;
-            out_tokens[r0] = -1;
-            return;
+    if constexpr (!FromArgmax) {
+        for (int j = 0; j <= draft_count; ++j) {
+            if (row_errors[r0 + j] != 0u) {
+                out_errors[b] = SlotError::invalid_logits;
+                out_accepted[b] = 0;
+                out_tokens[r0] = -1;
+                return;
+            }
         }
     }
 
     out_errors[b] = SlotError::none;
     int emitted = 0;
-    for (int j = 0; j <= d_cnt; ++j) {
-        const int32_t tgt = row_tokens[r0 + j];
-        out_tokens[r0 + j] = tgt;
+    for (int j = 0; j <= draft_count; ++j) {
+        const int32_t target_id =
+            (FromArgmax && j == 0 && forced_id >= 0) ? forced_id : row_tokens[r0 + j];
+        if constexpr (FromArgmax) {
+            if (target_id < 0 || target_id >= vocab) {
+                out_errors[b] = SlotError::invalid_logits;
+                out_accepted[b] = 0;
+                out_tokens[r0] = -1;
+                return;
+            }
+        }
+        out_tokens[r0 + j] = target_id;
         emitted = j + 1;
-        if (j < d_cnt) {
+        if (j < draft_count) {
             const int32_t draft_id =
                 draft_tokens != nullptr ? draft_tokens[draft_base + j] : -1;
-            if (draft_id < 0 || draft_id >= vocab || draft_id != tgt) break;
+            if (draft_id < 0 || draft_id >= vocab || draft_id != target_id) break;
         }
     }
     out_accepted[b] = emitted;
@@ -428,48 +432,6 @@ apply_logit_bias_slots_kernel(float* __restrict__ logits, int vocab, int64_t str
     for (int r = 0; r < rows; ++r) {
         atomicAdd(logits + static_cast<int64_t>(si.offset_rows + r) * stride + tok, bias);
     }
-}
-
-__global__ void __launch_bounds__(64)
-verify_coupled_argmax_slots_kernel(const int32_t* __restrict__ target_argmax, int bucket_slots,
-                                   int vocab, const SlotInput* __restrict__ slots,
-                                   const SlotSampling* __restrict__ sampling,
-                                   const int32_t* __restrict__ draft_tokens,
-                                   int32_t* __restrict__ out_tokens,
-                                   int32_t* __restrict__ out_accepted,
-                                   SlotError* __restrict__ out_errors) {
-    const int b = static_cast<int>(threadIdx.x);
-    if (b >= bucket_slots) return;
-    const SlotInput si = slots[b];
-    if (si.slot_id < 0) {
-        out_accepted[b] = 0;
-        out_errors[b] = SlotError::none;
-        return;
-    }
-    const SlotSampling ss = sampling[b];
-    const int r0 = si.offset_rows;
-    const int d_cnt = si.draft_tokens > 0 ? si.draft_tokens : 0;
-    const int draft_base = r0 - b;
-
-    out_errors[b] = SlotError::none;
-    int emitted = 0;
-    for (int j = 0; j <= d_cnt; ++j) {
-        const int32_t tgt =
-            (j == 0 && ss.forced_token_id >= 0) ? ss.forced_token_id : target_argmax[r0 + j];
-        if (tgt < 0 || tgt >= vocab) {
-            out_errors[b] = SlotError::invalid_logits;
-            out_accepted[b] = 0;
-            out_tokens[r0] = -1;
-            return;
-        }
-        out_tokens[r0 + j] = tgt;
-        emitted = j + 1;
-        if (j < d_cnt) {
-            const int32_t draft_id = draft_tokens != nullptr ? draft_tokens[draft_base + j] : -1;
-            if (draft_id < 0 || draft_id >= vocab || draft_id != tgt) break;
-        }
-    }
-    out_accepted[b] = emitted;
 }
 
 __global__ void __launch_bounds__(32)
@@ -557,13 +519,7 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
                 if (!(zmax > -CUDART_INF_F) || !isfinite(zmax)) {
                     row_err = SlotError::invalid_logits;
                 } else {
-                    const float min_z =
-                        ss.params.min_p <= 0.0f
-                            ? -CUDART_INF_F
-                            : (ss.params.min_p >= 1.0f ? zmax
-                                                       : fminf(zmax + logf(ss.params.min_p), zmax));
-                    const uint32_t min_thr =
-                        ss.params.min_p <= 0.0f ? 0u : float_order_key(min_z);
+                    const uint32_t min_thr = min_p_order_key(zmax, ss.params.min_p);
                     uint32_t thr = min_thr;
                     if (ss.params.top_p < 1.0f) {
                         const float w0 = (v0 && z0 > -CUDART_INF_F) ? expf(z0 - zmax) : 0.0f;
@@ -691,8 +647,8 @@ void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_sl
                      out_tokens_dev != nullptr && out_accepted_dev != nullptr &&
                      out_errors_dev != nullptr,
                  "head::verify_coupled_argmax_slots: null pointer");
-    verify_coupled_argmax_slots_kernel<<<1, 64, 0, stream>>>(
-        target_argmax_dev, bucket_slots, vocab, slots_dev, sampling_dev, draft_tokens_dev,
+    verify_coupled_commit_kernel<true><<<1, 64, 0, stream>>>(
+        bucket_slots, vocab, slots_dev, sampling_dev, draft_tokens_dev, target_argmax_dev, nullptr,
         out_tokens_dev, out_accepted_dev, out_errors_dev);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -761,9 +717,9 @@ void verify_coupled(const float* logits_dev, int bucket_slots, int total_rows, i
         bitmask_stride_words, row_tokens, row_errors);
     CUDA_CHECK(cudaGetLastError());
 
-    verify_coupled_commit_kernel<<<1, 64, 0, stream>>>(
-        bucket_slots, vocab, slots_dev, draft_tokens_dev, row_tokens, row_errors, out_tokens_dev,
-        out_accepted_dev, out_errors_dev);
+    verify_coupled_commit_kernel<false><<<1, 64, 0, stream>>>(
+        bucket_slots, vocab, slots_dev, nullptr, draft_tokens_dev, row_tokens, row_errors,
+        out_tokens_dev, out_accepted_dev, out_errors_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -16,18 +16,8 @@ struct SingleSelect {
     int nocut;
 };
 
-__device__ __forceinline__ unsigned long long fixed_mass(float p) {
-    return static_cast<unsigned long long>(static_cast<double>(p) * k_mass_one);
-}
-
 __device__ __forceinline__ uint32_t pass_mask(int shift) {
     return shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
-}
-
-__device__ __forceinline__ uint32_t min_p_order_key(float zmax, float min_p) {
-    if (min_p <= 0.0f) return 0u;
-    const float min_z = min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax);
-    return float_order_key(min_z);
 }
 
 __device__ __forceinline__ void online_merge(float z, float& m, float& s) {

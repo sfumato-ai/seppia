@@ -1805,16 +1805,16 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
     __nv_bfloat16* dst_v_ring = v_ring;
     if constexpr (Segmented) {
         int seg_idx = -1;
-        for (int i = 0; i < rings.num_segs; ++i) {
-            const int off = rings.segs[i].row_offset;
-            if (token >= off && token < off + rings.segs[i].row_count) {
+        for (int i = 0; i < rings.segment_count; ++i) {
+            const int off = rings.segments[i].row_offset;
+            if (token >= off && token < off + rings.segments[i].row_count) {
                 seg_idx = i;
                 break;
             }
         }
         if (seg_idx < 0) return;
-        pos = rings.segs[seg_idx].start_pos +
-              static_cast<int64_t>(token - rings.segs[seg_idx].row_offset);
+        pos = rings.segments[seg_idx].start_pos +
+              static_cast<int64_t>(token - rings.segments[seg_idx].row_offset);
         dst_k_ring = rings.k_rings[seg_idx];
         dst_v_ring = rings.v_rings[seg_idx];
     } else {
@@ -2608,329 +2608,6 @@ __device__ __forceinline__ void bellman_step(float step_prob, int slot, float st
 }
 
 template <CodebookFmt Fmt>
-__global__ void __launch_bounds__(512, 1)
-selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
-                     const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
-                     const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
-                     const void* __restrict__ succ_scales, const int32_t* __restrict__ anchor_dev,
-                     int32_t anchor_scalar, const float* __restrict__ temp_dev, float temp_scalar,
-                     int slots, int top_k, int rank, float post_softcap,
-                     int32_t* __restrict__ draft_tokens_out, int32_t* __restrict__ draft_count_out,
-                     float* __restrict__ draft_confidences_out, float conf_threshold,
-                     const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
-                     const uint64_t* __restrict__ seed_dev,
-                     int32_t* __restrict__ sparse_ids_out,
-                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio) {
-    constexpr int k_warps = 16;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    __shared__ __align__(16) float sm_ph[k_max_selector_rank];
-    __shared__ float sm_scores[k_max_top_k];
-    __shared__ int32_t sm_pred_tok;
-    __shared__ int sm_stop;
-
-    float cum_surv = 1.0f;
-    float exp_toks = 1.0f;
-    const bool adaptive = (step_cost_ratio > 0.0f);
-    int best_k = (adaptive && c0_ratio > 0.0f) ? 0 : slots;
-    float best_rate = (adaptive && c0_ratio > 0.0f) ? (1.0f / c0_ratio) : 0.0f;
-
-    if (tid == 0) {
-        sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
-        sm_stop = 0;
-    }
-
-    const bool vec8 = (rank & 7) == 0;
-
-    for (int slot = 0; slot < slots; ++slot) {
-        __syncthreads();
-        const int32_t pred_tok = sm_pred_tok;
-        const std::size_t h_off = static_cast<std::size_t>(slot) * static_cast<std::size_t>(rank);
-
-        if (vec8) {
-            if constexpr (Fmt == CodebookFmt::int8) {
-                const float ps =
-                    __ldg(static_cast<const float*>(pred_scales) + pred_tok) *
-                    seppia::kernels::k_int8_sm_unit;
-                const auto* prow = static_cast<const uint32_t*>(pred_data) +
-                                   static_cast<std::size_t>(pred_tok) *
-                                       static_cast<std::size_t>(rank >> 2);
-                for (int r = tid * 8; r < rank; r += 512 * 8) {
-                    const uint2 qw = __ldg(reinterpret_cast<const uint2*>(prow + (r >> 2)));
-                    float hf[8];
-                    seppia::kernels::unpack_bf16x8(
-                        __ldg(reinterpret_cast<const uint4*>(h_sel + h_off + r)), hf);
-                    const uint32_t l0 = seppia::kernels::i8_sm_lo_to_bf16x2(qw.x);
-                    const uint32_t h0 = seppia::kernels::i8_sm_hi_to_bf16x2(qw.x);
-                    const uint32_t l1 = seppia::kernels::i8_sm_lo_to_bf16x2(qw.y);
-                    const uint32_t h1 = seppia::kernels::i8_sm_hi_to_bf16x2(qw.y);
-                    *reinterpret_cast<float4*>(sm_ph + r) = make_float4(
-                        seppia::kernels::bf16_lo_to_f32(l0) * ps * hf[0],
-                        seppia::kernels::bf16_hi_to_f32(l0) * ps * hf[1],
-                        seppia::kernels::bf16_lo_to_f32(h0) * ps * hf[2],
-                        seppia::kernels::bf16_hi_to_f32(h0) * ps * hf[3]);
-                    *reinterpret_cast<float4*>(sm_ph + r + 4) = make_float4(
-                        seppia::kernels::bf16_lo_to_f32(l1) * ps * hf[4],
-                        seppia::kernels::bf16_hi_to_f32(l1) * ps * hf[5],
-                        seppia::kernels::bf16_lo_to_f32(h1) * ps * hf[6],
-                        seppia::kernels::bf16_hi_to_f32(h1) * ps * hf[7]);
-                }
-            } else if constexpr (Fmt == CodebookFmt::bf16) {
-                const auto* prow = static_cast<const __nv_bfloat16*>(pred_data) +
-                                   static_cast<std::size_t>(pred_tok) *
-                                       static_cast<std::size_t>(rank);
-                for (int r = tid * 8; r < rank; r += 512 * 8) {
-                    float pf[8], hf[8];
-                    seppia::kernels::unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(prow + r)),
-                                                   pf);
-                    seppia::kernels::unpack_bf16x8(
-                        __ldg(reinterpret_cast<const uint4*>(h_sel + h_off + r)), hf);
-                    *reinterpret_cast<float4*>(sm_ph + r) =
-                        make_float4(pf[0] * hf[0], pf[1] * hf[1], pf[2] * hf[2], pf[3] * hf[3]);
-                    *reinterpret_cast<float4*>(sm_ph + r + 4) =
-                        make_float4(pf[4] * hf[4], pf[5] * hf[5], pf[6] * hf[6], pf[7] * hf[7]);
-                }
-            } else {
-                const auto* prow = static_cast<const uint32_t*>(pred_data) +
-                                   static_cast<std::size_t>(pred_tok) *
-                                       static_cast<std::size_t>(rank >> 3);
-                const auto* psc = static_cast<const uint16_t*>(pred_scales) +
-                                  static_cast<std::size_t>(pred_tok) *
-                                      static_cast<std::size_t>(rank >> 7);
-                for (int r = tid * 8; r < rank; r += 512 * 8) {
-                    const uint32_t w = __ldg(prow + (r >> 3));
-                    const float ps = __half2float(__ushort_as_half(__ldg(psc + (r >> 7))));
-                    float hf[8];
-                    seppia::kernels::unpack_bf16x8(
-                        __ldg(reinterpret_cast<const uint4*>(h_sel + h_off + r)), hf);
-                    *reinterpret_cast<float4*>(sm_ph + r) = make_float4(
-                        static_cast<float>(static_cast<int>(w & 0xFu) - 8) * ps * hf[0],
-                        static_cast<float>(static_cast<int>((w >> 4) & 0xFu) - 8) * ps * hf[1],
-                        static_cast<float>(static_cast<int>((w >> 8) & 0xFu) - 8) * ps * hf[2],
-                        static_cast<float>(static_cast<int>((w >> 12) & 0xFu) - 8) * ps * hf[3]);
-                    *reinterpret_cast<float4*>(sm_ph + r + 4) = make_float4(
-                        static_cast<float>(static_cast<int>((w >> 16) & 0xFu) - 8) * ps * hf[4],
-                        static_cast<float>(static_cast<int>((w >> 20) & 0xFu) - 8) * ps * hf[5],
-                        static_cast<float>(static_cast<int>((w >> 24) & 0xFu) - 8) * ps * hf[6],
-                        static_cast<float>(static_cast<int>((w >> 28) & 0xFu) - 8) * ps * hf[7]);
-                }
-            }
-        } else {
-            for (int r = tid; r < rank; r += 512) {
-                const float pv = read_codebook<Fmt>(pred_data, pred_scales, pred_tok, r, rank);
-                const float hv = __bfloat162float(__ldg(h_sel + h_off + static_cast<std::size_t>(r)));
-                sm_ph[r] = pv * hv;
-            }
-        }
-        __syncthreads();
-
-        const std::size_t c_base = static_cast<std::size_t>(slot) * static_cast<std::size_t>(top_k);
-        for (int c = warp; c < top_k; c += k_warps) {
-            const int32_t cand_tok = __ldg(cand_ids + c_base + static_cast<std::size_t>(c));
-            float acc = 0.0f;
-            if (vec8) {
-                if constexpr (Fmt == CodebookFmt::int8) {
-                    const float ss =
-                        __ldg(static_cast<const float*>(succ_scales) + cand_tok) *
-                        seppia::kernels::k_int8_sm_unit;
-                    const auto* srow = static_cast<const uint32_t*>(succ_data) +
-                                       static_cast<std::size_t>(cand_tok) *
-                                           static_cast<std::size_t>(rank >> 2);
-                    for (int r = lane * 8; r < rank; r += 256) {
-                        const uint2 qw = __ldg(reinterpret_cast<const uint2*>(srow + (r >> 2)));
-                        const float4 ph0 = *reinterpret_cast<const float4*>(sm_ph + r);
-                        const float4 ph1 = *reinterpret_cast<const float4*>(sm_ph + r + 4);
-                        const uint32_t l0 = seppia::kernels::i8_sm_lo_to_bf16x2(qw.x);
-                        const uint32_t h0 = seppia::kernels::i8_sm_hi_to_bf16x2(qw.x);
-                        const uint32_t l1 = seppia::kernels::i8_sm_lo_to_bf16x2(qw.y);
-                        const uint32_t h1 = seppia::kernels::i8_sm_hi_to_bf16x2(qw.y);
-                        acc = fmaf(ph0.x, seppia::kernels::bf16_lo_to_f32(l0), acc);
-                        acc = fmaf(ph0.y, seppia::kernels::bf16_hi_to_f32(l0), acc);
-                        acc = fmaf(ph0.z, seppia::kernels::bf16_lo_to_f32(h0), acc);
-                        acc = fmaf(ph0.w, seppia::kernels::bf16_hi_to_f32(h0), acc);
-                        acc = fmaf(ph1.x, seppia::kernels::bf16_lo_to_f32(l1), acc);
-                        acc = fmaf(ph1.y, seppia::kernels::bf16_hi_to_f32(l1), acc);
-                        acc = fmaf(ph1.z, seppia::kernels::bf16_lo_to_f32(h1), acc);
-                        acc = fmaf(ph1.w, seppia::kernels::bf16_hi_to_f32(h1), acc);
-                    }
-                    acc *= ss;
-                } else if constexpr (Fmt == CodebookFmt::bf16) {
-                    const auto* srow = static_cast<const __nv_bfloat16*>(succ_data) +
-                                       static_cast<std::size_t>(cand_tok) *
-                                           static_cast<std::size_t>(rank);
-                    for (int r = lane * 8; r < rank; r += 256) {
-                        float sf[8];
-                        seppia::kernels::unpack_bf16x8(
-                            __ldg(reinterpret_cast<const uint4*>(srow + r)), sf);
-                        const float4 ph0 = *reinterpret_cast<const float4*>(sm_ph + r);
-                        const float4 ph1 = *reinterpret_cast<const float4*>(sm_ph + r + 4);
-                        acc = fmaf(ph0.x, sf[0], acc);
-                        acc = fmaf(ph0.y, sf[1], acc);
-                        acc = fmaf(ph0.z, sf[2], acc);
-                        acc = fmaf(ph0.w, sf[3], acc);
-                        acc = fmaf(ph1.x, sf[4], acc);
-                        acc = fmaf(ph1.y, sf[5], acc);
-                        acc = fmaf(ph1.z, sf[6], acc);
-                        acc = fmaf(ph1.w, sf[7], acc);
-                    }
-                } else {
-                    const auto* srow = static_cast<const uint32_t*>(succ_data) +
-                                       static_cast<std::size_t>(cand_tok) *
-                                           static_cast<std::size_t>(rank >> 3);
-                    const auto* ssc = static_cast<const uint16_t*>(succ_scales) +
-                                      static_cast<std::size_t>(cand_tok) *
-                                          static_cast<std::size_t>(rank >> 7);
-                    for (int r = lane * 8; r < rank; r += 256) {
-                        const uint32_t w = __ldg(srow + (r >> 3));
-                        const float ss = __half2float(__ushort_as_half(__ldg(ssc + (r >> 7))));
-                        const float4 ph0 = *reinterpret_cast<const float4*>(sm_ph + r);
-                        const float4 ph1 = *reinterpret_cast<const float4*>(sm_ph + r + 4);
-                        float gacc = ph0.x * static_cast<float>(static_cast<int>(w & 0xFu) - 8);
-                        gacc = fmaf(ph0.y, static_cast<float>(static_cast<int>((w >> 4) & 0xFu) - 8),
-                                    gacc);
-                        gacc = fmaf(ph0.z, static_cast<float>(static_cast<int>((w >> 8) & 0xFu) - 8),
-                                    gacc);
-                        gacc = fmaf(ph0.w,
-                                    static_cast<float>(static_cast<int>((w >> 12) & 0xFu) - 8),
-                                    gacc);
-                        gacc = fmaf(ph1.x,
-                                    static_cast<float>(static_cast<int>((w >> 16) & 0xFu) - 8),
-                                    gacc);
-                        gacc = fmaf(ph1.y,
-                                    static_cast<float>(static_cast<int>((w >> 20) & 0xFu) - 8),
-                                    gacc);
-                        gacc = fmaf(ph1.z,
-                                    static_cast<float>(static_cast<int>((w >> 24) & 0xFu) - 8),
-                                    gacc);
-                        gacc = fmaf(ph1.w,
-                                    static_cast<float>(static_cast<int>((w >> 28) & 0xFu) - 8),
-                                    gacc);
-                        acc = fmaf(gacc, ss, acc);
-                    }
-                }
-            } else {
-                for (int r = lane; r < rank; r += 32) {
-                    acc = fmaf(sm_ph[r],
-                               read_codebook<Fmt>(succ_data, succ_scales, cand_tok, r, rank), acc);
-                }
-            }
-            const float dot = warp_reduce_sum(acc);
-            if (lane == 0) {
-                float s = __ldg(unary_logits + c_base + static_cast<std::size_t>(c)) + dot;
-                if (post_softcap > 0.0f) s = post_softcap * tanhf(s / post_softcap);
-                sm_scores[c] = s;
-            }
-        }
-        __syncthreads();
-
-        if (warp == 0) {
-            const float temperature = temp_dev != nullptr ? __ldg(temp_dev) : temp_scalar;
-            const bool stochastic =
-                (temperature > 0.0f) && (sparse_ids_out != nullptr) && (sparse_probs_out != nullptr);
-            if (stochastic) {
-                const int top_k_req = top_k_dev != nullptr ? __ldg(top_k_dev) : 0;
-                const float top_p = top_p_dev != nullptr ? __ldg(top_p_dev) : 1.0f;
-                const uint64_t seed = seed_dev != nullptr ? __ldg(seed_dev) : 0ULL;
-                const float s_val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
-                const int32_t s_cid =
-                    (lane < top_k) ? cand_ids[c_base + static_cast<std::size_t>(lane)] : INT_MAX;
-                float u = 0.0f;
-                if (lane == 0) {
-                    uint64_t x = seed ^ (static_cast<uint64_t>(slot) * 0xD1B54A32D192ED03ULL);
-                    x += 0x9E3779B97F4A7C15ULL;
-                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-                    x ^= (x >> 31);
-                    u = static_cast<float>(static_cast<uint32_t>(x >> 40)) * (1.0f / 16777216.0f);
-                }
-                u = __shfl_sync(0xFFFFFFFFu, u, 0);
-
-                const std::size_t slot_off =
-                    static_cast<std::size_t>(slot) * static_cast<std::size_t>(k_max_top_k);
-                float top_p0 = 0.0f;
-                const int32_t chosen = seppia::kernels::head::detail::warp_sample_sparse_topk(
-                    s_val, s_cid, top_k, temperature, top_k_req, top_p, u, lane,
-                    sparse_ids_out + slot_off, sparse_probs_out + slot_off, &top_p0);
-                if (lane == 0) {
-                    if (draft_confidences_out != nullptr) {
-                        draft_confidences_out[slot] =
-                            (conf_threshold > 0.0f) ? ((top_p0 > conf_threshold) ? 1.0f : 0.0f)
-                                                    : top_p0;
-                    }
-                    draft_tokens_out[slot] = chosen;
-                    sm_pred_tok = chosen;
-                    if (adaptive) {
-                        bellman_step(0.90f * top_p0, slot, step_cost_ratio, cum_surv, exp_toks,
-                                     best_rate, best_k, sm_stop);
-                    }
-                }
-            } else {
-                const float val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
-                int best_idx = 0;
-                float best_val = -INFINITY;
-                if (__any_sync(0xFFFFFFFFu, (lane < top_k) && (val != val))) {
-                    if (lane == 0) {
-                        for (int c = 0; c < top_k; ++c) {
-                            const float v = sm_scores[c];
-                            if (v != v) {
-                                best_idx = c;
-                                best_val = v;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    best_val = val;
-                    best_idx = lane;
-#pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) {
-                        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_val, off);
-                        const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_idx, off);
-                        if (ov > best_val || (ov == best_val && oi < best_idx)) {
-                            best_val = ov;
-                            best_idx = oi;
-                        }
-                    }
-                }
-                float max_prob = 0.0f;
-                if (draft_confidences_out != nullptr || adaptive) {
-                    const float inv_t =
-                        (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
-                    const float p = (lane < top_k) ? expf((val - best_val) * inv_t) : 0.0f;
-                    const float sum_p = warp_reduce_sum(p);
-                    if (lane == 0) {
-                        max_prob = (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
-                        if (draft_confidences_out != nullptr) {
-                            draft_confidences_out[slot] =
-                                (conf_threshold > 0.0f)
-                                    ? ((max_prob > conf_threshold) ? 1.0f : 0.0f)
-                                    : max_prob;
-                        }
-                    }
-                }
-                if (lane == 0) {
-                    const int32_t chosen = cand_ids[c_base + static_cast<std::size_t>(best_idx)];
-                    draft_tokens_out[slot] = chosen;
-                    sm_pred_tok = chosen;
-                    if (adaptive) {
-                        bellman_step(max_prob, slot, step_cost_ratio, cum_surv, exp_toks, best_rate,
-                                     best_k, sm_stop);
-                    }
-                }
-            }
-        }
-        if (adaptive) {
-            __syncthreads();
-            if (sm_stop != 0) break;
-        }
-    }
-
-    if (tid == 0 && draft_count_out != nullptr) *draft_count_out = adaptive ? best_k : slots;
-}
-
-template <CodebookFmt Fmt>
 __device__ __forceinline__ void load_pred_h_to_smem(const void* __restrict__ pred_data,
                                                     const void* __restrict__ pred_scales,
                                                     const __nv_bfloat16* __restrict__ h_sel,
@@ -3089,6 +2766,174 @@ __device__ __forceinline__ float dot_succ_warp(const void* __restrict__ succ_dat
         }
     }
     return warp_reduce_sum(acc);
+}
+
+__device__ __forceinline__ bool warp_argmax_scores(const float* sm_scores, int top_k, int lane,
+                                                   float val, float& best_val, int& best_idx) {
+    const bool any_nan = (__any_sync(0xFFFFFFFFu, (lane < top_k) && (val != val)) != 0);
+    if (any_nan) {
+        best_idx = 0;
+        best_val = -INFINITY;
+        if (lane == 0) {
+            for (int c = 0; c < top_k; ++c) {
+                const float v = sm_scores[c];
+                if (v != v) {
+                    best_idx = c;
+                    best_val = v;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    best_val = val;
+    best_idx = lane;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_val, off);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_idx, off);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+    return false;
+}
+
+template <CodebookFmt Fmt>
+__global__ void __launch_bounds__(512, 1)
+selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
+                     const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
+                     const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
+                     const void* __restrict__ succ_scales, const int32_t* __restrict__ anchor_dev,
+                     int32_t anchor_scalar, const float* __restrict__ temp_dev, float temp_scalar,
+                     int slots, int top_k, int rank, float post_softcap,
+                     int32_t* __restrict__ draft_tokens_out, int32_t* __restrict__ draft_count_out,
+                     float* __restrict__ draft_confidences_out, float conf_threshold,
+                     const int32_t* __restrict__ top_k_dev, const float* __restrict__ top_p_dev,
+                     const uint64_t* __restrict__ seed_dev,
+                     int32_t* __restrict__ sparse_ids_out,
+                     float* __restrict__ sparse_probs_out, float step_cost_ratio, float c0_ratio) {
+    constexpr int k_warps = 16;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ __align__(16) float sm_ph[k_max_selector_rank];
+    __shared__ float sm_scores[k_max_top_k];
+    __shared__ int32_t sm_pred_tok;
+    __shared__ int sm_stop;
+
+    float cum_surv = 1.0f;
+    float exp_toks = 1.0f;
+    const bool adaptive = (step_cost_ratio > 0.0f);
+    int best_k = (adaptive && c0_ratio > 0.0f) ? 0 : slots;
+    float best_rate = (adaptive && c0_ratio > 0.0f) ? (1.0f / c0_ratio) : 0.0f;
+
+    if (tid == 0) {
+        sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
+        sm_stop = 0;
+    }
+
+    for (int slot = 0; slot < slots; ++slot) {
+        __syncthreads();
+        const int32_t pred_tok = sm_pred_tok;
+        const std::size_t h_off = static_cast<std::size_t>(slot) * static_cast<std::size_t>(rank);
+        load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, h_off, rank, tid, sm_ph);
+        __syncthreads();
+
+        const std::size_t c_base = static_cast<std::size_t>(slot) * static_cast<std::size_t>(top_k);
+        for (int c = warp; c < top_k; c += k_warps) {
+            const int32_t cand_tok = __ldg(cand_ids + c_base + static_cast<std::size_t>(c));
+            const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph, cand_tok, rank, lane);
+            if (lane == 0) {
+                float s = __ldg(unary_logits + c_base + static_cast<std::size_t>(c)) + dot;
+                if (post_softcap > 0.0f) s = post_softcap * tanhf(s / post_softcap);
+                sm_scores[c] = s;
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            const float temperature = temp_dev != nullptr ? __ldg(temp_dev) : temp_scalar;
+            const bool stochastic =
+                (temperature > 0.0f) && (sparse_ids_out != nullptr) && (sparse_probs_out != nullptr);
+            if (stochastic) {
+                const int top_k_req = top_k_dev != nullptr ? __ldg(top_k_dev) : 0;
+                const float top_p = top_p_dev != nullptr ? __ldg(top_p_dev) : 1.0f;
+                const uint64_t seed = seed_dev != nullptr ? __ldg(seed_dev) : 0ULL;
+                const float s_val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
+                const int32_t s_cid =
+                    (lane < top_k) ? cand_ids[c_base + static_cast<std::size_t>(lane)] : INT_MAX;
+                float u = 0.0f;
+                if (lane == 0) {
+                    uint64_t x = seed ^ (static_cast<uint64_t>(slot) * 0xD1B54A32D192ED03ULL);
+                    x += 0x9E3779B97F4A7C15ULL;
+                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+                    x ^= (x >> 31);
+                    u = static_cast<float>(static_cast<uint32_t>(x >> 40)) * (1.0f / 16777216.0f);
+                }
+                u = __shfl_sync(0xFFFFFFFFu, u, 0);
+
+                const std::size_t slot_off =
+                    static_cast<std::size_t>(slot) * static_cast<std::size_t>(k_max_top_k);
+                float top_p0 = 0.0f;
+                const int32_t chosen = seppia::kernels::head::detail::warp_sample_sparse_topk(
+                    s_val, s_cid, top_k, temperature, top_k_req, top_p, u, lane,
+                    sparse_ids_out + slot_off, sparse_probs_out + slot_off, &top_p0);
+                if (lane == 0) {
+                    if (draft_confidences_out != nullptr) {
+                        draft_confidences_out[slot] =
+                            (conf_threshold > 0.0f) ? ((top_p0 > conf_threshold) ? 1.0f : 0.0f)
+                                                    : top_p0;
+                    }
+                    draft_tokens_out[slot] = chosen;
+                    sm_pred_tok = chosen;
+                    if (adaptive) {
+                        bellman_step(0.90f * top_p0, slot, step_cost_ratio, cum_surv, exp_toks,
+                                     best_rate, best_k, sm_stop);
+                    }
+                }
+            } else {
+                const float val = (lane < top_k) ? sm_scores[lane] : -INFINITY;
+                int best_idx = 0;
+                float best_val = -INFINITY;
+                (void)warp_argmax_scores(sm_scores, top_k, lane, val, best_val, best_idx);
+                float max_prob = 0.0f;
+                if (draft_confidences_out != nullptr || adaptive) {
+                    const float inv_t =
+                        (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
+                    const float p = (lane < top_k) ? expf((val - best_val) * inv_t) : 0.0f;
+                    const float sum_p = warp_reduce_sum(p);
+                    if (lane == 0) {
+                        max_prob = (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
+                        if (draft_confidences_out != nullptr) {
+                            draft_confidences_out[slot] =
+                                (conf_threshold > 0.0f)
+                                    ? ((max_prob > conf_threshold) ? 1.0f : 0.0f)
+                                    : max_prob;
+                        }
+                    }
+                }
+                if (lane == 0) {
+                    const int32_t chosen = cand_ids[c_base + static_cast<std::size_t>(best_idx)];
+                    draft_tokens_out[slot] = chosen;
+                    sm_pred_tok = chosen;
+                    if (adaptive) {
+                        bellman_step(max_prob, slot, step_cost_ratio, cum_surv, exp_toks, best_rate,
+                                     best_k, sm_stop);
+                    }
+                }
+            }
+        }
+        if (adaptive) {
+            __syncthreads();
+            if (sm_stop != 0) break;
+        }
+    }
+
+    if (tid == 0 && draft_count_out != nullptr) *draft_count_out = adaptive ? best_k : slots;
 }
 
 template <CodebookFmt Fmt>
@@ -3494,31 +3339,7 @@ selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
             const int32_t my_tok = active_c ? cand_ids[c_base + static_cast<std::size_t>(lane)] : 0;
             int best_idx = 0;
             float best_val = -INFINITY;
-            const bool any_nan = (__any_sync(0xFFFFFFFFu, active_c && (val != val)) != 0);
-            if (any_nan) {
-                if (lane == 0) {
-                    for (int c = 0; c < eff_k; ++c) {
-                        const float v = sm_scores[c];
-                        if (v != v) {
-                            best_idx = c;
-                            best_val = v;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                best_val = val;
-                best_idx = lane;
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_val, off);
-                    const int oi = __shfl_xor_sync(0xFFFFFFFFu, best_idx, off);
-                    if (ov > best_val || (ov == best_val && oi < best_idx)) {
-                        best_val = ov;
-                        best_idx = oi;
-                    }
-                }
-            }
+            const bool any_nan = warp_argmax_scores(sm_scores, eff_k, lane, val, best_val, best_idx);
             const float p = active_c ? expf((val - best_val) * inv_t) : 0.0f;
             const float sum_p = warp_reduce_sum(p);
             int chosen_idx = best_idx;
@@ -3554,18 +3375,25 @@ selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
     if (tid == 0) params->out.draft_counts[bi] = draft_slots_per_req;
 }
 
-template <int SplitK, bool AddToOut, int MBlocks>
-void launch_int4_g32(dim3 grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
-                     const uint16_t* sc, int rows, int cols, __nv_bfloat16* out, Stream stream) {
-    int4_g32_gemv_bf16_kernel<SplitK, AddToOut, MBlocks><<<grid, SplitK * 32, 0, stream>>>(
-        x, m, qw, sc, rows, cols, out);
-}
-
-template <int SplitK, bool AddToOut, int MBlocks>
-void launch_int4_g128(dim3 grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
-                      const uint16_t* sc, int rows, int cols, __nv_bfloat16* out, Stream stream) {
-    int4_gemv_bf16_kernel<SplitK, AddToOut, MBlocks><<<grid, SplitK * 32, 0, stream>>>(
-        x, m, qw, sc, rows, cols, out);
+template <int SplitK, int MBlocks>
+void launch_int4_gemv_split(dim3 grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
+                            const uint16_t* sc, int rows, int cols, __nv_bfloat16* out,
+                            bool is_g32, bool add_to_out, Stream stream) {
+    if (is_g32) {
+        if (add_to_out) {
+            int4_g32_gemv_bf16_kernel<SplitK, true, MBlocks><<<grid, SplitK * 32, 0, stream>>>(
+                x, m, qw, sc, rows, cols, out);
+        } else {
+            int4_g32_gemv_bf16_kernel<SplitK, false, MBlocks><<<grid, SplitK * 32, 0, stream>>>(
+                x, m, qw, sc, rows, cols, out);
+        }
+    } else if (add_to_out) {
+        int4_gemv_bf16_kernel<SplitK, true, MBlocks><<<grid, SplitK * 32, 0, stream>>>(
+            x, m, qw, sc, rows, cols, out);
+    } else {
+        int4_gemv_bf16_kernel<SplitK, false, MBlocks><<<grid, SplitK * 32, 0, stream>>>(
+            x, m, qw, sc, rows, cols, out);
+    }
 }
 
 template <int MBlocks>
@@ -3576,26 +3404,16 @@ void dispatch_int4_gemv_mb(const __nv_bfloat16* x, int m, const weights::Dense& 
     const auto* qw = static_cast<const uint32_t*>(w.data);
     const auto* sc = static_cast<const uint16_t*>(w.scales);
     const int num_groups = w.cols >> 7;
-    if (w.group_elems == 32) {
-        if (w.rows <= 2560 && num_groups == 16) {
-            if (add_to_out) launch_int4_g32<16, true, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-            else launch_int4_g32<16, false, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-        } else if (w.rows <= 2560 && num_groups >= 8) {
-            if (add_to_out) launch_int4_g32<8, true, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-            else launch_int4_g32<8, false, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-        } else {
-            if (add_to_out) launch_int4_g32<4, true, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-            else launch_int4_g32<4, false, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-        }
-    } else if (w.rows <= 2560 && num_groups == 16) {
-        if (add_to_out) launch_int4_g128<16, true, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-        else launch_int4_g128<16, false, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
+    const bool is_g32 = (w.group_elems == 32);
+    if (w.rows <= 2560 && num_groups == 16) {
+        launch_int4_gemv_split<16, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
+                                            add_to_out, stream);
     } else if (w.rows <= 2560 && num_groups >= 8) {
-        if (add_to_out) launch_int4_g128<8, true, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-        else launch_int4_g128<8, false, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
+        launch_int4_gemv_split<8, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
+                                           add_to_out, stream);
     } else {
-        if (add_to_out) launch_int4_g128<4, true, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
-        else launch_int4_g128<4, false, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, stream);
+        launch_int4_gemv_split<4, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
+                                           add_to_out, stream);
     }
 }
 
@@ -3623,6 +3441,66 @@ void launch_block_attention(dim3 grid, dim3 rgrid, int splits, const __nv_bfloat
             v_rings_dev, q_tiles);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool Batched>
+void launch_block_attention_checked(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                                    const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
+                                    const __nv_bfloat16* v_ring,
+                                    const __nv_bfloat16* const* k_rings_dev,
+                                    const __nv_bfloat16* const* v_rings_dev, __nv_bfloat16* out,
+                                    int num_slots, int block_size, int q_heads, int kv_heads,
+                                    int head_dim, const int64_t* prefix_lens_dev,
+                                    int64_t prefix_len, int ring_slots, int sliding_window,
+                                    bool is_causal, Stream stream, float* split_scratch,
+                                    std::size_t split_scratch_bytes) {
+    if constexpr (Batched) {
+        if (num_slots <= 0 || block_size <= 0) return;
+    }
+    SEPPIA_CHECK(q != nullptr && k_blk != nullptr && v_blk != nullptr && out != nullptr &&
+                     (Batched ? (k_rings_dev != nullptr && v_rings_dev != nullptr &&
+                                 prefix_lens_dev != nullptr)
+                              : (k_ring != nullptr && v_ring != nullptr)),
+                 "dflash2::block_attention: null pointer");
+    SEPPIA_CHECK(block_size > 0 && q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 &&
+                     ring_slots > 0,
+                 "dflash2::block_attention: invalid shape");
+    SEPPIA_CHECK(head_dim == 64 || head_dim == 128, "dflash2::block_attention: unsupported head_dim");
+
+    const int gqa = q_heads / kv_heads;
+    const int q_tiles = (gqa * block_size + k_attn_q_tile - 1) / k_attn_q_tile;
+    const std::size_t need_ws =
+        block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim, num_slots);
+    int splits = (split_scratch != nullptr && split_scratch_bytes >= need_ws && need_ws > 0)
+                     ? attn_split_count(block_size, q_heads, kv_heads, num_slots)
+                     : 1;
+    if constexpr (!Batched) {
+        if (splits > 1 && prefix_lens_dev == nullptr) {
+            const int64_t ctx_max = (prefix_len > static_cast<int64_t>(ring_slots))
+                                        ? static_cast<int64_t>(ring_slots)
+                                        : (prefix_len > 0 ? prefix_len : 0);
+            const int64_t total_max = ctx_max + static_cast<int64_t>(block_size);
+            const int max_useful = static_cast<int>((total_max + k_attn_bc - 1) / k_attn_bc);
+            if (max_useful < splits) splits = (max_useful > 1) ? max_useful : 1;
+        }
+    }
+    const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(num_slots * q_tiles),
+                    static_cast<unsigned>(splits));
+    const dim3 rgrid(static_cast<unsigned>(q_heads), static_cast<unsigned>(num_slots * block_size));
+    const int q_tiles_arg = Batched ? q_tiles : 1;
+    if (head_dim == 128) {
+        launch_block_attention<128, Batched>(grid, rgrid, splits, q, k_blk, v_blk, k_ring, v_ring,
+                                             k_rings_dev, v_rings_dev, out, split_scratch,
+                                             block_size, q_heads, kv_heads, prefix_lens_dev,
+                                             prefix_len, ring_slots, sliding_window, is_causal,
+                                             q_tiles_arg, stream);
+    } else {
+        launch_block_attention<64, Batched>(grid, rgrid, splits, q, k_blk, v_blk, k_ring, v_ring,
+                                            k_rings_dev, v_rings_dev, out, split_scratch,
+                                            block_size, q_heads, kv_heads, prefix_lens_dev,
+                                            prefix_len, ring_slots, sliding_window, is_causal,
+                                            q_tiles_arg, stream);
+    }
 }
 
 template <bool Segmented>
@@ -3666,7 +3544,7 @@ void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat1
                      (Segmented || (k_ring != nullptr && v_ring != nullptr)),
                  "dflash2::fused_kv_norm_rope_store: null pointer");
     SEPPIA_CHECK(kv_heads > 0 && ring_slots > 0 && rope_theta > 1.0f &&
-                     (!Segmented || rings.num_segs <= k_max_batch_draft_slots),
+                     (!Segmented || rings.segment_count <= k_max_batch_draft_slots),
                  "dflash2::fused_kv_norm_rope_store: invalid shape");
     const float neg_2_log_theta_over_d =
         static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
@@ -3686,17 +3564,29 @@ void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat1
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <CodebookFmt Fmt>
-void launch_selector_walk_segs(int num_slots, const int32_t* cand_ids, const float* unary_logits,
-                               const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
-                               const weights::Dense& succ_codebook, BatchDeviceParams* params_dev,
-                               int draft_slots_per_req, int top_k, int rank, float post_softcap,
-                               Stream stream) {
-    const void* ps = (Fmt == CodebookFmt::bf16) ? nullptr : pred_codebook.scales;
-    const void* ss = (Fmt == CodebookFmt::bf16) ? nullptr : succ_codebook.scales;
-    selector_walk_segs_kernel<Fmt><<<static_cast<unsigned>(num_slots), 512, 0, stream>>>(
-        cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss, params_dev,
-        draft_slots_per_req, top_k, rank, post_softcap);
+template <class Fn>
+void dispatch_codebook_fmt(const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
+                           int rank, Fn&& launch) {
+    SEPPIA_CHECK(pred_codebook.format == succ_codebook.format,
+                 "dflash2::selector: codebook formats must match");
+    if (pred_codebook.format == weights::DenseFormat::int4) {
+        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
+                         pred_codebook.group_elems == 128 && succ_codebook.group_elems == 128 &&
+                         (rank % 128) == 0,
+                     "dflash2::selector: int4 codebooks require group-128 scales");
+        launch(std::integral_constant<CodebookFmt, CodebookFmt::int4>{}, pred_codebook.scales,
+               succ_codebook.scales);
+    } else if (pred_codebook.format == weights::DenseFormat::int8) {
+        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr,
+                     "dflash2::selector: int8 codebooks require scales");
+        launch(std::integral_constant<CodebookFmt, CodebookFmt::int8>{}, pred_codebook.scales,
+               succ_codebook.scales);
+    } else if (pred_codebook.format == weights::DenseFormat::bf16) {
+        launch(std::integral_constant<CodebookFmt, CodebookFmt::bf16>{}, nullptr, nullptr);
+    } else {
+        throw std::invalid_argument("dflash2::selector: unsupported codebook format");
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }
@@ -4014,24 +3904,19 @@ void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
 
 void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                          const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
-                         __nv_bfloat16* v, int tokens, int q_heads, int kv_heads, int head_dim,
-                         float rms_norm_eps, float rope_theta, const int64_t* prefix_len_dev,
-                         int64_t prefix_len, Stream stream) {
-    if (tokens <= 0) return;
-    launch_fused_qkv_norm_rope<false>(qkv, q_norm_w, k_norm_w, q, k, v, tokens, 0, q_heads,
-                                      kv_heads, head_dim, rms_norm_eps, rope_theta, prefix_len_dev,
-                                      prefix_len, stream);
-}
-
-void fused_qkv_norm_rope_segs(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
-                              const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
-                              __nv_bfloat16* v, int num_slots, int block_size, int q_heads,
-                              int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
-                              const int64_t* prefix_lens_dev, Stream stream) {
+                         __nv_bfloat16* v, int block_size, int q_heads, int kv_heads, int head_dim,
+                         float rms_norm_eps, float rope_theta, const int64_t* prefix_lens_dev,
+                         int64_t prefix_len, Stream stream, int num_slots) {
     if (num_slots <= 0 || block_size <= 0) return;
-    launch_fused_qkv_norm_rope<true>(qkv, q_norm_w, k_norm_w, q, k, v, num_slots * block_size,
-                                     block_size, q_heads, kv_heads, head_dim, rms_norm_eps,
-                                     rope_theta, prefix_lens_dev, 0, stream);
+    if (num_slots > 1) {
+        launch_fused_qkv_norm_rope<true>(qkv, q_norm_w, k_norm_w, q, k, v, num_slots * block_size,
+                                         block_size, q_heads, kv_heads, head_dim, rms_norm_eps,
+                                         rope_theta, prefix_lens_dev, 0, stream);
+    } else {
+        launch_fused_qkv_norm_rope<false>(qkv, q_norm_w, k_norm_w, q, k, v, block_size, 0, q_heads,
+                                          kv_heads, head_dim, rms_norm_eps, rope_theta,
+                                          prefix_lens_dev, prefix_len, stream);
+    }
 }
 
 void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
@@ -4046,11 +3931,11 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                                            start_pos_dev, start_pos, ring_slots, stream);
 }
 
-void fused_kv_norm_rope_store_segs(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
-                                   const BatchCommitRings& rings, int total_rows, int kv_heads,
-                                   int head_dim, float rms_norm_eps, float rope_theta,
-                                   int ring_slots, Stream stream) {
-    if (total_rows <= 0 || rings.num_segs <= 0) return;
+void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
+                              const BatchCommitRings& rings, int total_rows, int kv_heads,
+                              int head_dim, float rms_norm_eps, float rope_theta, int ring_slots,
+                              Stream stream) {
+    if (total_rows <= 0 || rings.segment_count <= 0) return;
     launch_fused_kv_norm_rope_store<true>(kv, k_norm_w, nullptr, nullptr, rings, total_rows,
                                           kv_heads, head_dim, rms_norm_eps, rope_theta, nullptr, 0,
                                           ring_slots, stream);
@@ -4115,82 +4000,23 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
                      int ring_slots, int sliding_window, bool is_causal, Stream stream,
                      float* split_scratch, std::size_t split_scratch_bytes) {
-    SEPPIA_CHECK(q != nullptr && k_blk != nullptr && v_blk != nullptr && k_ring != nullptr &&
-                     v_ring != nullptr && out != nullptr,
-                 "dflash2::block_attention: null pointer");
-    SEPPIA_CHECK(block_size > 0 && q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 &&
-                     ring_slots > 0,
-                 "dflash2::block_attention: invalid shape");
-    SEPPIA_CHECK(head_dim == 64 || head_dim == 128, "dflash2::block_attention: unsupported head_dim");
-
-    const int gqa = q_heads / kv_heads;
-    const int q_tiles = (gqa * block_size + k_attn_q_tile - 1) / k_attn_q_tile;
-    const std::size_t need_ws = block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim);
-    int splits = (split_scratch != nullptr && split_scratch_bytes >= need_ws && need_ws > 0)
-                     ? attn_split_count(block_size, q_heads, kv_heads)
-                     : 1;
-    if (splits > 1 && prefix_len_dev == nullptr) {
-        const int64_t ctx_max = (prefix_len > static_cast<int64_t>(ring_slots))
-                                    ? static_cast<int64_t>(ring_slots)
-                                    : (prefix_len > 0 ? prefix_len : 0);
-        const int64_t total_max = ctx_max + static_cast<int64_t>(block_size);
-        const int max_useful = static_cast<int>((total_max + k_attn_bc - 1) / k_attn_bc);
-        if (max_useful < splits) splits = (max_useful > 1) ? max_useful : 1;
-    }
-
-    const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(q_tiles),
-                    static_cast<unsigned>(splits));
-    const dim3 rgrid(static_cast<unsigned>(q_heads), static_cast<unsigned>(block_size));
-    if (head_dim == 128) {
-        launch_block_attention<128, false>(grid, rgrid, splits, q, k_blk, v_blk, k_ring, v_ring,
-                                           nullptr, nullptr, out, split_scratch, block_size,
-                                           q_heads, kv_heads, prefix_len_dev, prefix_len,
-                                           ring_slots, sliding_window, is_causal, 1, stream);
-    } else {
-        launch_block_attention<64, false>(grid, rgrid, splits, q, k_blk, v_blk, k_ring, v_ring,
-                                          nullptr, nullptr, out, split_scratch, block_size,
-                                          q_heads, kv_heads, prefix_len_dev, prefix_len, ring_slots,
-                                          sliding_window, is_causal, 1, stream);
-    }
+    launch_block_attention_checked<false>(q, k_blk, v_blk, k_ring, v_ring, nullptr, nullptr, out, 1,
+                                          block_size, q_heads, kv_heads, head_dim, prefix_len_dev,
+                                          prefix_len, ring_slots, sliding_window, is_causal, stream,
+                                          split_scratch, split_scratch_bytes);
 }
 
-void block_attention_segs(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
-                          const __nv_bfloat16* v_blk, const __nv_bfloat16* const* k_rings_dev,
-                          const __nv_bfloat16* const* v_rings_dev, __nv_bfloat16* out,
-                          int num_slots, int block_size, int q_heads, int kv_heads, int head_dim,
-                          const int64_t* prefix_lens_dev, int ring_slots, int sliding_window,
-                          bool is_causal, Stream stream, float* split_scratch,
-                          std::size_t split_scratch_bytes) {
-    if (num_slots <= 0 || block_size <= 0) return;
-    SEPPIA_CHECK(q != nullptr && k_blk != nullptr && v_blk != nullptr && k_rings_dev != nullptr &&
-                     v_rings_dev != nullptr && out != nullptr && prefix_lens_dev != nullptr,
-                 "dflash2::block_attention_segs: null pointer");
-    SEPPIA_CHECK(q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 && ring_slots > 0,
-                 "dflash2::block_attention_segs: invalid shape");
-    SEPPIA_CHECK(head_dim == 64 || head_dim == 128,
-                 "dflash2::block_attention_segs: unsupported head_dim");
-
-    const int gqa = q_heads / kv_heads;
-    const int q_tiles = (gqa * block_size + k_attn_q_tile - 1) / k_attn_q_tile;
-    const std::size_t need_ws =
-        block_attention_scratch_bytes(block_size, q_heads, kv_heads, head_dim, num_slots);
-    const int splits = (split_scratch != nullptr && split_scratch_bytes >= need_ws && need_ws > 0)
-                           ? attn_split_count(block_size, q_heads, kv_heads, num_slots)
-                           : 1;
-    const dim3 grid(static_cast<unsigned>(kv_heads), static_cast<unsigned>(num_slots * q_tiles),
-                    static_cast<unsigned>(splits));
-    const dim3 rgrid(static_cast<unsigned>(q_heads), static_cast<unsigned>(num_slots * block_size));
-    if (head_dim == 128) {
-        launch_block_attention<128, true>(grid, rgrid, splits, q, k_blk, v_blk, nullptr, nullptr,
-                                          k_rings_dev, v_rings_dev, out, split_scratch, block_size,
-                                          q_heads, kv_heads, prefix_lens_dev, 0, ring_slots,
-                                          sliding_window, is_causal, q_tiles, stream);
-    } else {
-        launch_block_attention<64, true>(grid, rgrid, splits, q, k_blk, v_blk, nullptr, nullptr,
-                                         k_rings_dev, v_rings_dev, out, split_scratch, block_size,
-                                         q_heads, kv_heads, prefix_lens_dev, 0, ring_slots,
-                                         sliding_window, is_causal, q_tiles, stream);
-    }
+void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                     const __nv_bfloat16* v_blk, const __nv_bfloat16* const* k_rings_dev,
+                     const __nv_bfloat16* const* v_rings_dev, __nv_bfloat16* out, int num_slots,
+                     int block_size, int q_heads, int kv_heads, int head_dim,
+                     const int64_t* prefix_lens_dev, int ring_slots, int sliding_window,
+                     bool is_causal, Stream stream, float* split_scratch,
+                     std::size_t split_scratch_bytes) {
+    launch_block_attention_checked<true>(q, k_blk, v_blk, nullptr, nullptr, k_rings_dev,
+                                         v_rings_dev, out, num_slots, block_size, q_heads, kv_heads,
+                                         head_dim, prefix_lens_dev, 0, ring_slots, sliding_window,
+                                         is_causal, stream, split_scratch, split_scratch_bytes);
 }
 
 void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
@@ -4243,34 +4069,14 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
     SEPPIA_CHECK(slots >= 1 && top_k >= 1 && top_k <= k_max_top_k && rank >= 1 &&
                      rank <= k_max_selector_rank,
                  "dflash2::selector_walk: invalid shape");
-    SEPPIA_CHECK(pred_codebook.format == succ_codebook.format,
-                 "dflash2::selector_walk: codebook formats must match");
-    auto launch = [&](auto fmt_tag) {
+    dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
         constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
-        const void* ps = (k_fmt == CodebookFmt::bf16) ? nullptr : pred_codebook.scales;
-        const void* ss = (k_fmt == CodebookFmt::bf16) ? nullptr : succ_codebook.scales;
         selector_walk_kernel<k_fmt><<<1, 512, 0, stream>>>(
             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
             anchor_dev, anchor_token, temperature_dev, temperature, slots, top_k, rank, post_softcap,
             draft_tokens_out, draft_count_out, draft_confidences_out, conf_threshold, top_k_dev,
             top_p_dev, seed_dev, sparse_ids_out, sparse_probs_out, step_cost_ratio, c0_ratio);
-    };
-    if (pred_codebook.format == weights::DenseFormat::int4) {
-        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
-                         pred_codebook.group_elems == 128 && succ_codebook.group_elems == 128 &&
-                         (rank % 128) == 0,
-                     "dflash2::selector_walk: int4 codebooks require group-128 scales");
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::int4>{});
-    } else if (pred_codebook.format == weights::DenseFormat::int8) {
-        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr,
-                     "dflash2::selector_walk: int8 codebooks require scales");
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::int8>{});
-    } else if (pred_codebook.format == weights::DenseFormat::bf16) {
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::bf16>{});
-    } else {
-        throw std::invalid_argument("dflash2::selector_walk: unsupported codebook format");
-    }
-    CUDA_CHECK(cudaGetLastError());
+    });
 }
 
 void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
@@ -4284,74 +4090,32 @@ void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __n
     SEPPIA_CHECK(slots == seppia::kernels::k_max_tree_nodes - 1 && top_k >= 1 && top_k <= 16 &&
                      rank >= 1 && rank <= k_max_selector_rank,
                  "dflash2::selector_tree: invalid shape");
-    SEPPIA_CHECK(pred_codebook.format == succ_codebook.format,
-                 "dflash2::selector_tree: codebook formats must match");
-    auto launch = [&](auto fmt_tag) {
+    dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
         constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
-        const void* ps = (k_fmt == CodebookFmt::bf16) ? nullptr : pred_codebook.scales;
-        const void* ss = (k_fmt == CodebookFmt::bf16) ? nullptr : succ_codebook.scales;
         selector_tree_kernel<k_fmt><<<1, 512, 0, stream>>>(
             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
             params_dev, top_k, rank, post_softcap);
-    };
-    if (pred_codebook.format == weights::DenseFormat::int4) {
-        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
-                         pred_codebook.group_elems == 128 && succ_codebook.group_elems == 128 &&
-                         (rank % 128) == 0,
-                     "dflash2::selector_tree: int4 codebooks require group-128 scales");
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::int4>{});
-    } else if (pred_codebook.format == weights::DenseFormat::int8) {
-        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr,
-                     "dflash2::selector_tree: int8 codebooks require scales");
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::int8>{});
-    } else if (pred_codebook.format == weights::DenseFormat::bf16) {
-        launch(std::integral_constant<CodebookFmt, CodebookFmt::bf16>{});
-    } else {
-        throw std::invalid_argument("dflash2::selector_tree: unsupported codebook format");
-    }
-    CUDA_CHECK(cudaGetLastError());
+    });
 }
 
-void selector_walk_segs(const int32_t* cand_ids, const float* unary_logits,
-                        const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
-                        const weights::Dense& succ_codebook, BatchDeviceParams* params_dev,
-                        int num_slots, int draft_slots_per_req, int top_k, int rank,
-                        float post_softcap, Stream stream) {
+void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
+                   const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
+                   BatchDeviceParams* params_dev, int num_slots, int draft_slots_per_req, int top_k,
+                   int rank, float post_softcap, Stream stream) {
     if (num_slots <= 0 || draft_slots_per_req <= 0) return;
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      params_dev != nullptr,
-                 "dflash2::selector_walk_segs: null pointer");
+                 "dflash2::selector_walk: null pointer");
     SEPPIA_CHECK(num_slots <= k_max_batch_draft_slots && draft_slots_per_req <= k_max_block_size &&
                      top_k >= 1 && top_k <= k_max_top_k && rank >= 1 && rank <= k_max_selector_rank,
-                 "dflash2::selector_walk_segs: invalid shape");
-    SEPPIA_CHECK(pred_codebook.format == succ_codebook.format,
-                 "dflash2::selector_walk_segs: codebook formats must match");
-    if (pred_codebook.format == weights::DenseFormat::int4) {
-        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
-                         pred_codebook.group_elems == 128 && succ_codebook.group_elems == 128 &&
-                         (rank % 128) == 0,
-                     "dflash2::selector_walk_segs: int4 codebooks require group-128 scales");
-        launch_selector_walk_segs<CodebookFmt::int4>(num_slots, cand_ids, unary_logits, h_sel,
-                                                     pred_codebook, succ_codebook, params_dev,
-                                                     draft_slots_per_req, top_k, rank, post_softcap,
-                                                     stream);
-    } else if (pred_codebook.format == weights::DenseFormat::int8) {
-        SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr,
-                     "dflash2::selector_walk_segs: int8 codebooks require scales");
-        launch_selector_walk_segs<CodebookFmt::int8>(num_slots, cand_ids, unary_logits, h_sel,
-                                                     pred_codebook, succ_codebook, params_dev,
-                                                     draft_slots_per_req, top_k, rank, post_softcap,
-                                                     stream);
-    } else if (pred_codebook.format == weights::DenseFormat::bf16) {
-        launch_selector_walk_segs<CodebookFmt::bf16>(num_slots, cand_ids, unary_logits, h_sel,
-                                                     pred_codebook, succ_codebook, params_dev,
-                                                     draft_slots_per_req, top_k, rank, post_softcap,
-                                                     stream);
-    } else {
-        throw std::invalid_argument("dflash2::selector_walk_segs: unsupported codebook format");
-    }
-    CUDA_CHECK(cudaGetLastError());
+                 "dflash2::selector_walk: invalid shape");
+    dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
+        constexpr CodebookFmt k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        selector_walk_segs_kernel<k_fmt><<<static_cast<unsigned>(num_slots), 512, 0, stream>>>(
+            cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
+            params_dev, draft_slots_per_req, top_k, rank, post_softcap);
+    });
 }
 
 }

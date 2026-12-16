@@ -205,8 +205,6 @@ class Sampler {
     };
 
     void commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream);
-    void apply_slot_modifiers_device(float* logits_dev, int64_t logits_stride_elems,
-                                     const BatchRequest& req, Stream stream);
     uint32_t* slot_counts_dev(int slot_id) noexcept {
         return dev_penalty_counts_ + static_cast<std::size_t>(slot_id) *
                                          static_cast<std::size_t>(vocab_size_);

@@ -85,23 +85,6 @@ class SuffixDrafter final : public Drafter {
         slot_pool_.observe_slot(slot_id, start_pos, tokens);
     }
 
-    BatchProposeHandle propose_slots_begin(Source source, std::span<const ProposeSlot> slots,
-                                           int /*verify_row_cap*/, Stream stream) override {
-        last_stream_ = stream;
-        if (source != Source::suffix || slots.empty()) return {};
-        pending_slots_.assign(slots.begin(), slots.end());
-        return BatchProposeHandle{static_cast<int32_t>(slots.size()), k_suffix_max_tokens, true};
-    }
-
-    void propose_slots_end(const BatchProposeHandle& /*handle*/, std::span<int32_t> out_tokens,
-                           std::span<float> out_confs, std::span<int32_t> out_counts,
-                           int slot_stride_tokens, Stream stream) override {
-        last_stream_ = stream;
-        slot_pool_.propose_slots(pending_slots_, out_tokens, out_confs, out_counts,
-                                 slot_stride_tokens);
-        pending_slots_.clear();
-    }
-
     void propose_slots(Source source, std::span<const ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens,
@@ -235,7 +218,6 @@ class SuffixDrafter final : public Drafter {
     int wide_max_tokens_ = k_suffix_wide_max_tokens;
     uint64_t fingerprint_hash_ = 0;
     SuffixSlotPool slot_pool_;
-    std::vector<ProposeSlot> pending_slots_;
     SuffixAimd aimd_{};
     cuda::DeviceBuffer buf_dev_;
     std::optional<cuda::PinnedHost> stage_pinned_;

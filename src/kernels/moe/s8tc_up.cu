@@ -35,14 +35,11 @@ s8tc_build_worklist_wide_kernel(const int32_t* __restrict__ idx, int m, int top_
     pdl_trigger();
 }
 
+template <bool Wide>
 __global__ void __launch_bounds__(256)
 s8tc_prep_up_kernel(const uint16_t* __restrict__ x_bf16, const int32_t* __restrict__ idx, int m,
                     int hidden, int top_k, uint32_t* __restrict__ x_qs, float2* __restrict__ x_ds,
                     S8tcWorklist* __restrict__ wl) {
-    __shared__ int s_uexp[k_s8tc_m1_max_slots];
-    __shared__ uint64_t s_umask[k_s8tc_m1_max_slots];
-    __shared__ int s_nuniq;
-
     const int tid = static_cast<int>(threadIdx.x);
     const int bid = static_cast<int>(blockIdx.x);
     const int total_blks = m * (hidden >> 5);
@@ -52,35 +49,21 @@ s8tc_prep_up_kernel(const uint16_t* __restrict__ x_bf16, const int32_t* __restri
     const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
 
     pdl_wait();
-    if (bid == 0 && (tid >> 5) == 0) {
-        build_s8tc_worklist_warp0(idx, m * top_k, top_k, s_uexp, s_umask, &s_nuniq, wl, nullptr);
-    }
-    if (blk < total_blks) {
-        quantize_block32_q8(x_bf16 + static_cast<std::size_t>(blk) * 32u, t, gmask,
-                            x_qs + static_cast<std::size_t>(blk) * 8u, x_ds + blk);
-    }
-    pdl_trigger();
-}
-
-__global__ void __launch_bounds__(256)
-s8tc_prep_up_wide_kernel(const uint16_t* __restrict__ x_bf16, const int32_t* __restrict__ idx,
-                         int m, int hidden, int top_k, uint32_t* __restrict__ x_qs,
-                         float2* __restrict__ x_ds, S8tcWorklist* __restrict__ wl) {
-    __shared__ int s_e[k_s8tc_max_slots];
-    __shared__ int s_rep_cnt[k_s8tc_max_slots];
-    __shared__ int s_start[k_s8tc_max_slots];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int bid = static_cast<int>(blockIdx.x);
-    const int total_blks = m * (hidden >> 5);
-    const int gtid = bid * 256 + tid;
-    const int blk = gtid >> 2;
-    const int t = tid & 3;
-    const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
-
-    pdl_wait();
-    if (bid == 0) {
-        build_s8tc_worklist_cta256(idx, m * top_k, top_k, s_e, s_rep_cnt, s_start, wl);
+    if constexpr (Wide) {
+        __shared__ int s_e[k_s8tc_max_slots];
+        __shared__ int s_rep_cnt[k_s8tc_max_slots];
+        __shared__ int s_start[k_s8tc_max_slots];
+        if (bid == 0) {
+            build_s8tc_worklist_cta256(idx, m * top_k, top_k, s_e, s_rep_cnt, s_start, wl);
+        }
+    } else {
+        __shared__ int s_uexp[k_s8tc_m1_max_slots];
+        __shared__ uint64_t s_umask[k_s8tc_m1_max_slots];
+        __shared__ int s_nuniq;
+        if (bid == 0 && (tid >> 5) == 0) {
+            build_s8tc_worklist_warp0(idx, m * top_k, top_k, s_uexp, s_umask, &s_nuniq, wl,
+                                      nullptr);
+        }
     }
     if (blk < total_blks) {
         quantize_block32_q8(x_bf16 + static_cast<std::size_t>(blk) * 32u, t, gmask,
@@ -424,11 +407,11 @@ void launch_prep_up(const uint16_t* x_bf16, const int32_t* idx, int m, int hidde
     const int total_blks = m * (hidden >> 5);
     const unsigned grid = static_cast<unsigned>(std::max(1, (total_blks + 63) / 64));
     if (wide) {
-        CUDA_CHECK(pdl_launch(s8tc_prep_up_wide_kernel, dim3(grid), dim3(256), 0, stream,
+        CUDA_CHECK(pdl_launch(s8tc_prep_up_kernel<true>, dim3(grid), dim3(256), 0, stream,
                               enable_pdl, x_bf16, idx, m, hidden, top_k, s.x_qs, s.x_ds, s.wl));
     } else {
-        CUDA_CHECK(pdl_launch(s8tc_prep_up_kernel, dim3(grid), dim3(256), 0, stream, enable_pdl,
-                              x_bf16, idx, m, hidden, top_k, s.x_qs, s.x_ds, s.wl));
+        CUDA_CHECK(pdl_launch(s8tc_prep_up_kernel<false>, dim3(grid), dim3(256), 0, stream,
+                              enable_pdl, x_bf16, idx, m, hidden, top_k, s.x_qs, s.x_ds, s.wl));
     }
 }
 
