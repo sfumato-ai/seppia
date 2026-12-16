@@ -1,6 +1,7 @@
 #include "core/safetensors.h"
 #include "kernels/common/iq_grids.h"
 #include "models/common/nvfp4_reorder.h"
+#include "models/common/weight_helpers.h"
 #include "test_support.h"
 
 #include <bit>
@@ -763,6 +764,103 @@ void test_modelopt_nvfp4_pack_roundtrip() {
     }
 }
 
+void test_detect_ct_nvfp4() {
+    SEPPIA_TEST_CHECK(!storage_to_dense(weights::Storage::u8).has_value());
+    SEPPIA_TEST_CHECK(!storage_to_expert(weights::Storage::u8).has_value());
+
+    seppia::test::TempDir tmp("seppia_ct_nvfp4_detect");
+    auto as_bytes = [](const void* p, std::size_t n) {
+        return std::span<const std::byte>(static_cast<const std::byte*>(p), n);
+    };
+
+    const std::vector<uint8_t> codes(16 * 8, 0x21u);
+    const std::vector<uint8_t> scales(16 * 1, 0x38u);
+    const std::vector<uint8_t> e8m0_scales(16 * 1, 127u);
+    const float gs_f32 = 0.0025f;
+    const uint16_t gs_bf16 = 0x3F80u;
+    const uint8_t bad_gs_u8 = 127u;
+    const std::vector<uint16_t> bf16_w(16 * 16, 0x3F80u);
+
+    const std::vector<safetensors::WriteTensor> tensors = {
+        {"model.layers.0.mlp.experts.0.gate_proj.weight_packed",
+         weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
+        {"model.layers.0.mlp.experts.0.gate_proj.weight_scale",
+         weights::Storage::fp8_e4m3, {16, 1}, as_bytes(scales.data(), scales.size())},
+        {"model.layers.0.mlp.experts.0.gate_proj.weight_global_scale",
+         weights::Storage::f32, {1}, as_bytes(&gs_f32, sizeof(gs_f32))},
+        {"model.layers.0.self_attn.q_proj.weight_packed",
+         weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
+        {"model.layers.0.self_attn.q_proj.weight_scale",
+         weights::Storage::fp8_e4m3, {16, 1}, as_bytes(scales.data(), scales.size())},
+        {"model.layers.0.self_attn.q_proj.weight_global_scale",
+         weights::Storage::bf16, {}, as_bytes(&gs_bf16, sizeof(gs_bf16))},
+        {"model.layers.1.mlp.missing_global.weight_packed",
+         weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
+        {"model.layers.1.mlp.missing_global.weight_scale",
+         weights::Storage::fp8_e4m3, {16, 1}, as_bytes(scales.data(), scales.size())},
+        {"model.layers.1.mlp.missing_scale.weight_packed",
+         weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
+        {"model.layers.1.mlp.missing_scale.weight_global_scale",
+         weights::Storage::f32, {1}, as_bytes(&gs_f32, sizeof(gs_f32))},
+        {"model.layers.2.mlp.e8m0_u8.weight_packed",
+         weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
+        {"model.layers.2.mlp.e8m0_u8.weight_scale",
+         weights::Storage::u8, {16, 1}, as_bytes(e8m0_scales.data(), e8m0_scales.size())},
+        {"model.layers.2.mlp.e8m0_u8.weight_global_scale",
+         weights::Storage::f32, {1}, as_bytes(&gs_f32, sizeof(gs_f32))},
+        {"model.layers.2.mlp.e8m0_typed.weight_packed",
+         weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
+        {"model.layers.2.mlp.e8m0_typed.weight_scale",
+         weights::Storage::fp8_e8m0, {16, 1}, as_bytes(e8m0_scales.data(), e8m0_scales.size())},
+        {"model.layers.2.mlp.e8m0_typed.weight_global_scale",
+         weights::Storage::f32, {1}, as_bytes(&gs_f32, sizeof(gs_f32))},
+        {"model.layers.3.mlp.bad_packed.weight_packed",
+         weights::Storage::bf16, {16, 16}, as_bytes(bf16_w.data(), bf16_w.size() * 2u)},
+        {"model.layers.3.mlp.bad_packed.weight_scale",
+         weights::Storage::fp8_e4m3, {16, 1}, as_bytes(scales.data(), scales.size())},
+        {"model.layers.3.mlp.bad_packed.weight_global_scale",
+         weights::Storage::f32, {1}, as_bytes(&gs_f32, sizeof(gs_f32))},
+        {"model.layers.3.mlp.bad_global.weight_packed",
+         weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
+        {"model.layers.3.mlp.bad_global.weight_scale",
+         weights::Storage::fp8_e4m3, {16, 1}, as_bytes(scales.data(), scales.size())},
+        {"model.layers.3.mlp.bad_global.weight_global_scale",
+         weights::Storage::u8, {1}, as_bytes(&bad_gs_u8, sizeof(bad_gs_u8))},
+        {"model.layers.4.mlp.e8m0_only.weight_scale",
+         weights::Storage::u8, {16, 1}, as_bytes(e8m0_scales.data(), e8m0_scales.size())},
+    };
+    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    checkpoint::Bundle bundle(tmp.path());
+
+    const auto hit_no_dot = detect_ct_nvfp4(bundle, "model.layers.0.mlp.experts.0.gate_proj");
+    SEPPIA_TEST_CHECK(hit_no_dot.has_value());
+    SEPPIA_TEST_EQ(hit_no_dot->weight_packed,
+                   std::string("model.layers.0.mlp.experts.0.gate_proj.weight_packed"));
+    SEPPIA_TEST_EQ(hit_no_dot->weight_scale,
+                   std::string("model.layers.0.mlp.experts.0.gate_proj.weight_scale"));
+    SEPPIA_TEST_EQ(hit_no_dot->weight_global_scale,
+                   std::string("model.layers.0.mlp.experts.0.gate_proj.weight_global_scale"));
+
+    const auto hit_dot = detect_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj.");
+    SEPPIA_TEST_CHECK(hit_dot.has_value());
+    SEPPIA_TEST_EQ(hit_dot->weight_packed,
+                   std::string("model.layers.0.self_attn.q_proj.weight_packed"));
+    SEPPIA_TEST_EQ(hit_dot->weight_scale,
+                   std::string("model.layers.0.self_attn.q_proj.weight_scale"));
+    SEPPIA_TEST_EQ(hit_dot->weight_global_scale,
+                   std::string("model.layers.0.self_attn.q_proj.weight_global_scale"));
+
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.99.mlp.down_proj").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.1.mlp.missing_global").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.1.mlp.missing_scale").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.2.mlp.e8m0_u8").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.2.mlp.e8m0_typed").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.3.mlp.bad_packed").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.3.mlp.bad_global").has_value());
+    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.4.mlp.e8m0_only").has_value());
+}
+
 void test_error_paths() {
     uint8_t buf[64]{};
     float out[64]{};
@@ -825,6 +923,7 @@ int main() {
         test_f32_to_fp8_e4m3_exhaustive();
         test_modelopt_nvfp4_planes_and_detection();
         test_modelopt_nvfp4_pack_roundtrip();
+        test_detect_ct_nvfp4();
         test_dequant_q4_0();
         test_dequant_q4_1();
         test_dequant_q5_0();

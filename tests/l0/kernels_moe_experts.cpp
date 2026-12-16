@@ -3,6 +3,7 @@
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "kernels/moe/nvfp4_decode.h"
 #include "models/inkling2/arch.h"
 #include "nn/moe.h"
 #include "weights/repack_moe.h"
@@ -320,12 +321,15 @@ std::vector<double> moe_up_ref(const std::vector<float>& x, const std::vector<in
 template <typename ActT>
 std::vector<double> moe_down_ref(const std::vector<ActT>& act, const std::vector<int32_t>& idx,
                                  const std::vector<float>& wts, const ExpertMatrix& w2, int m,
-                                 const moe::Shape& sh, bool exact_weight = false) {
+                                 const moe::Shape& sh, bool exact_weight = false,
+                                 const std::vector<float>* tie_got = nullptr) {
     std::vector<double> out(sz(m, sh.hidden));
     const auto& w2_ref = (exact_weight && !w2.decoded_exact.empty()) ? w2.decoded_exact : w2.decoded;
     for (int mi = 0; mi < m; ++mi) {
         for (int c = 0; c < sh.hidden; ++c) {
             double sum = 0.0;
+            double sum_lo = 0.0;
+            double sum_hi = 0.0;
             for (int k = 0; k < sh.top_k; ++k) {
                 const int e = idx[sz(mi, sh.top_k) + sz(k)];
                 const float* row = &w2_ref[sz(e * sh.hidden + c, sh.inter)];
@@ -333,9 +337,18 @@ std::vector<double> moe_down_ref(const std::vector<ActT>& act, const std::vector
                 for (int i = 0; i < sh.inter; ++i) {
                     y += static_cast<double>(row[i]) * static_cast<double>(act[sz(mi * sh.top_k + k, sh.inter) + sz(i)]);
                 }
-                sum += static_cast<double>(wts[sz(mi, sh.top_k) + sz(k)]) * rbf(y);
+                const double w = static_cast<double>(wts[sz(mi, sh.top_k) + sz(k)]);
+                sum += w * rbf(y);
+                if (tie_got != nullptr) {
+                    const auto [y0, y1] = bf16_tie_pair(y);
+                    sum_lo += std::min(w * y0, w * y1);
+                    sum_hi += std::max(w * y0, w * y1);
+                }
             }
-            out[sz(mi, sh.hidden) + sz(c)] = rbf(sum);
+            const std::size_t o = sz(mi, sh.hidden) + sz(c);
+            out[o] = (tie_got != nullptr)
+                         ? std::clamp(static_cast<double>((*tie_got)[o]), rbf(sum_lo), rbf(sum_hi))
+                         : rbf(sum);
         }
     }
     return out;
@@ -519,9 +532,10 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     const bool split = (layout == weights::GateUpLayout::split);
     const auto got_act = bf16_download(dact);
     std::vector<double> ref_act(sz(m, k_topk, k_i)), rnd_act(ref_act.size());
-    const auto& w13_ref = (w13.fmt == weights::ExpertFormat::nvfp4 && !w13.decoded_exact.empty() &&
-                           ((m == 1 && !split) || up_policy.block_scaled_mma))
-                              ? w13.decoded_exact : w13.decoded;
+    const auto& w13_ref =
+        (w13.fmt == weights::ExpertFormat::nvfp4 && !w13.decoded_exact.empty())
+            ? w13.decoded_exact
+            : w13.decoded;
     for (int mi = 0; mi < m; ++mi) {
         for (int k = 0; k < k_topk; ++k) {
             const int e = idx[sz(mi, k_topk) + sz(k)];
@@ -579,9 +593,10 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     ctx.sync();
     const auto got_hist = dhist.download(), got_out = dout.download(), got_st = dst.download();
 
-    const auto& w2_ref = (w2.fmt == weights::ExpertFormat::nvfp4 && !w2.decoded_exact.empty() &&
-                          (m == 1 || down_policy.block_scaled_mma))
-                             ? w2.decoded_exact : w2.decoded;
+    const auto& w2_ref =
+        (w2.fmt == weights::ExpertFormat::nvfp4 && !w2.decoded_exact.empty())
+            ? w2.decoded_exact
+            : w2.decoded;
     std::vector<double> ref_hist(got_hist.size()), rnd_hist(got_hist.size());
     for (int mi = 0; mi < m; ++mi) {
         for (int c = 0; c < k_h; ++c) {
@@ -1060,11 +1075,12 @@ bool verify_qwen4_decode_grid(const GpuContext& ctx, Rng& rng, const ExpertMatri
             ctx.sync();
 
             const auto got_act = bf16_download(dact), got_out = dout.download();
-            const bool exact_ref = (w13.fmt == weights::ExpertFormat::fp8_block) || (m == 1);
+            const bool exact_ref = (w13.fmt == weights::ExpertFormat::fp8_block) ||
+                                   (w13.fmt == weights::ExpertFormat::nvfp4) || (m == 1);
             const auto ref_act = moe_up_ref(x, idx, w13, split, m, k_q4, false, exact_ref);
             const auto ref_act_ex = exact_ref ? ref_act : moe_up_ref(x, idx, w13, split, m, k_q4, false, true);
-            const auto ref_out = moe_down_ref(act2, idx, wts, w2, m, k_q4, exact_ref);
-            const auto ref_out_ex = exact_ref ? ref_out : moe_down_ref(act2, idx, wts, w2, m, k_q4, true);
+            const auto ref_out = moe_down_ref(act2, idx, wts, w2, m, k_q4, exact_ref, &got_out);
+            const auto ref_out_ex = exact_ref ? ref_out : moe_down_ref(act2, idx, wts, w2, m, k_q4, true, &got_out);
 
             char what[96];
             std::snprintf(what, sizeof(what), "%s up M=%d sms=%d", tag, m, sms);
@@ -1091,7 +1107,7 @@ bool verify_qwen4_decode_grid(const GpuContext& ctx, Rng& rng, const ExpertMatri
                     moe::up(dx.get(), m, didx.get(), ex_split, dact_sp.get(), pol, ctx.stream.get(), k_q4);
                     ctx.sync();
                     const auto gsp = bf16_download(dact_sp);
-                    const auto rsp = moe_up_ref(x, idx, w13, true, m, k_q4, false, false);
+                    const auto rsp = moe_up_ref(x, idx, w13, true, m, k_q4, false, exact_ref);
                     ok &= OracleCheck{"qwen4_nvfp4 up/split M=4 sms=170", 1.0 / 64.0,
                                       2e-3 + 2e-3 * rms(rsp), 0.02}(gsp, rsp);
                     ok &= (rel_l2(gsp, moe_up_ref(x, idx, w13, true, m, k_q4, false, true)) <= l2_bar);
@@ -1723,7 +1739,8 @@ bool test_arbitrary_decode(const GpuContext& ctx, Rng& rng, const moe::Shape& sh
                   sh.experts, sh.top_k, static_cast<int>(fn13.size()), fn13.data(), split ? "split" : "inter", m);
     std::snprintf(lbl_dn, sizeof(lbl_dn), "arb down H%d/I%d/E%d/K%d %.*s M=%d", sh.hidden, sh.inter,
                   sh.experts, sh.top_k, static_cast<int>(fn2.size()), fn2.data(), m);
-    bool ok = OracleCheck{lbl_up, 2e-2, 5e-2, 1.0}(got_act, moe_up_ref(x, idx, w13, split, m, sh, true)) &&
+    const bool exact_up = (w13.fmt == weights::ExpertFormat::nvfp4 && m > 1);
+    bool ok = OracleCheck{lbl_up, 2e-2, 5e-2, 1.0}(got_act, moe_up_ref(x, idx, w13, split, m, sh, true, exact_up)) &&
               OracleCheck{lbl_dn, 2e-2, 5e-2, 1.0}(got_out, moe_down_ref(got_act, idx, wts, w2, m, sh));
     if (test_conv && m == 4) {
         const auto cw = randn(rng, sz(sh.hidden, 4), 0.25), cst = randn(rng, sz(3, sh.hidden), 0.5);
@@ -2413,6 +2430,181 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
 
 }  // namespace
 
+bool test_moe_nvfp4_fp16tc_outlier_and_spills(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    const moe::Shape shapes[] = {
+        nn::moe_shape(ModelConfig::qwen4_35b_a3b()),
+        moe::Shape{},
+    };
+    const char* labels[] = {"qwen4", "inkling2"};
+    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+
+    for (int si = 0; si < 2; ++si) {
+        const moe::Shape& sh = shapes[si];
+        const ExpertMatrix w13 =
+            make_expert_matrix(rng, 2 * sh.inter, sh.hidden, weights::ExpertFormat::nvfp4, 0.03);
+        const ExpertMatrix w2 =
+            make_expert_matrix(rng, sh.hidden, sh.inter, weights::ExpertFormat::nvfp4, 0.03);
+
+        for (weights::GateUpLayout layout :
+             {weights::GateUpLayout::interleaved, weights::GateUpLayout::split}) {
+            if (si == 1 && layout == weights::GateUpLayout::split) continue;
+            const bool split = (layout == weights::GateUpLayout::split);
+            const weights::Expert ex = make_expert_desc(w13, w2, layout);
+
+            for (int r : {1, 8, 16, 24, 32}) {
+                SEPPIA_TEST_CHECK(moe::supports_nvfp4_fp16tc_decode(ex, r, sh));
+                const std::vector<int32_t> idx = make_routing(rng, r, sh.top_k, k_e_alloc);
+                const std::vector<float> wts = rand_uniform_vec(rng, sz(r, sh.top_k), 0.2, 1.5);
+                std::vector<float> x = randn_bf16(rng, sz(r, sh.hidden), 0.5);
+                std::vector<float> act_ext = randn_bf16(rng, sz(r, sh.top_k, sh.inter), 0.5);
+
+                for (int mi = 0; mi < r; ++mi) {
+                    const std::size_t xb = sz(mi, sh.hidden);
+                    x[xb + sz((mi * 17) % sh.hidden)] =
+                        round_bf16_f32((mi & 1) ? -100000.0f : 120000.0f);
+                    for (int k = 0; k < sh.top_k; ++k) {
+                        const std::size_t ab = sz(mi * sh.top_k + k, sh.inter);
+                        act_ext[ab + 0] = round_bf16_f32(((mi + k) & 1) ? -100000.0f : 150000.0f);
+                        act_ext[ab + 131] = round_bf16_f32(250000.0f);
+                        act_ext[ab + 257] = round_bf16_f32(1e-6f);
+                    }
+                }
+
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<uint16_t> dact_up(sz(r, sh.top_k, sh.inter));
+                DeviceArray<uint16_t> dact_ext(to_bf16(act_ext));
+                DeviceArray<int32_t> didx(idx);
+                DeviceArray<float> dwts(wts);
+                DeviceArray<float> dout_down(sz(r, sh.hidden));
+                DeviceArray<float> dslots(sz(r, sh.top_k, sh.hidden));
+
+                const std::size_t ws_bytes = moe::nvfp4_fp16tc_scratch_bytes(r, sh);
+                DeviceArray<uint8_t> dws(ws_bytes);
+                moe::Workspace ws{dws.get(), dws.bytes(), nullptr, 0};
+
+                dact_up.poison_nan(ctx.stream.get());
+                dout_down.poison_nan(ctx.stream.get());
+                dslots.poison_nan(ctx.stream.get());
+                dws.poison(0xA5, ctx.stream.get());
+
+                moe::up(dx.get(), r, didx.get(), ex, dact_up.get(), pol, ctx.stream.get(), sh,
+                        nullptr, &ws);
+                moe::down(dact_ext.get(), r, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                          dout_down.get(), nullptr, ws, pol, ctx.stream.get(), sh);
+                moe::down_nvfp4_fp16tc_slots(dact_ext.get(), r, didx.get(), dwts.get(), ex,
+                                             dslots.get(), ws, pol, ctx.stream.get(), sh);
+                ctx.sync();
+
+                const auto got_up = bf16_download(dact_up);
+                const auto got_down = dout_down.download();
+                const auto got_slots = dslots.download();
+
+                for (float v : got_up) {
+                    if (!std::isfinite(v)) ok = false;
+                }
+                for (float v : got_down) {
+                    if (!std::isfinite(v)) ok = false;
+                }
+                for (float v : got_slots) {
+                    if (!std::isfinite(v)) ok = false;
+                }
+
+                const auto ref_up = moe_up_ref(x, idx, w13, split, r, sh, false, true);
+                const auto ref_down = moe_down_ref(act_ext, idx, wts, w2, r, sh, true);
+                const double up_err = rel_l2(got_up, ref_up);
+                const double dn_err = rel_l2(got_down, ref_down);
+
+                std::vector<float> reduced_from_slots(sz(r, sh.hidden), 0.0f);
+                for (int mi = 0; mi < r; ++mi) {
+                    for (int c = 0; c < sh.hidden; ++c) {
+                        float acc = 0.0f;
+                        for (int k = 0; k < sh.top_k; ++k) {
+                            acc += got_slots[sz(mi * sh.top_k + k, sh.hidden) + sz(c)];
+                        }
+                        reduced_from_slots[sz(mi, sh.hidden) + sz(c)] = round_bf16_f32(acc);
+                    }
+                }
+                const double slots_err = rel_l2(reduced_from_slots, ref_down);
+
+                const float* fused_slots_dev =
+                    moe::up_down_nvfp4_slots(dx.get(), r, didx.get(), dwts.get(), ex, ws, pol,
+                                             ctx.stream.get(), sh);
+                ctx.sync();
+                const auto got_fused_slots =
+                    download_vec<float>(fused_slots_dev, sz(r, sh.top_k, sh.hidden));
+                for (float v : got_fused_slots) {
+                    if (!std::isfinite(v)) ok = false;
+                }
+                std::vector<float> got_fused_sum(sz(r, sh.hidden), 0.0f);
+                for (int mi = 0; mi < r; ++mi) {
+                    for (int c = 0; c < sh.hidden; ++c) {
+                        float acc = 0.0f;
+                        for (int k = 0; k < sh.top_k; ++k) {
+                            acc += got_fused_slots[sz(mi * sh.top_k + k, sh.hidden) + sz(c)];
+                        }
+                        got_fused_sum[sz(mi, sh.hidden) + sz(c)] = round_bf16_f32(acc);
+                    }
+                }
+                const auto ref_fused_down = moe_down_ref(got_up, idx, wts, w2, r, sh, true);
+                const double fused_err = rel_l2(got_fused_sum, ref_fused_down);
+
+                const bool step_ok =
+                    (up_err <= 0.005 && dn_err <= 0.005 && slots_err <= 0.005 &&
+                     fused_err <= 0.005);
+                ok &= step_ok;
+                std::printf(
+                    "%s nvfp4_fp16tc_outlier %s/%s R=%d: up=%.5f down=%.5f slots=%.5f fused=%.5f\n",
+                    step_ok ? "PASS" : "FAIL", labels[si], split ? "split" : "interleaved", r,
+                    up_err, dn_err, slots_err, fused_err);
+
+                if (r == 32) {
+                    const auto x_norm = randn_bf16(rng, sz(r, sh.hidden), 0.5);
+                    const auto act_norm = randn_bf16(rng, sz(r, sh.top_k, sh.inter), 0.5);
+                    DeviceArray<uint16_t> dxn(to_bf16(x_norm));
+                    DeviceArray<uint16_t> dan(to_bf16(act_norm));
+                    dact_up.poison_nan(ctx.stream.get());
+                    dout_down.poison_nan(ctx.stream.get());
+                    moe::up(dxn.get(), r, didx.get(), ex, dact_up.get(), pol, ctx.stream.get(), sh,
+                            nullptr, &ws);
+                    moe::down(dan.get(), r, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                              dout_down.get(), nullptr, ws, pol, ctx.stream.get(), sh);
+                    ctx.sync();
+                    const auto gun = bf16_download(dact_up);
+                    const auto gdn = dout_down.download();
+                    const auto run = moe_up_ref(x_norm, idx, w13, split, r, sh, false, true);
+                    const auto rdn = moe_down_ref(act_norm, idx, wts, w2, r, sh, true, &gdn);
+                    char tag_u[96];
+                    char tag_d[96];
+                    std::snprintf(tag_u, sizeof(tag_u), "nvfp4_fp16tc_norm %s/%s up R=32",
+                                  labels[si], split ? "split" : "interleaved");
+                    std::snprintf(tag_d, sizeof(tag_d), "nvfp4_fp16tc_norm %s/%s down R=32",
+                                  labels[si], split ? "split" : "interleaved");
+                    ok &= OracleCheck{tag_u, 1.0 / 64.0, 2e-3 + 2e-3 * rms(run), 0.02}(gun, run);
+                    ok &= OracleCheck{tag_d, 1.0 / 64.0, 1e-4 + 2e-3 * rms(rdn), 0.02}(gdn, rdn);
+                }
+
+                if (si == 0 && !split && r == 32) {
+                    DeviceArray<float> dslots_g(sz(r, sh.top_k, sh.hidden));
+                    dslots_g.poison_nan(ctx.stream.get());
+                    capture_and_run_once(ctx.stream.get(), [&] {
+                        const float* p = moe::up_down_nvfp4_slots(dx.get(), r, didx.get(),
+                                                                  dwts.get(), ex, ws, pol,
+                                                                  ctx.stream.get(), sh);
+                        CUDA_CHECK(cudaMemcpyAsync(dslots_g.get(), p, dslots_g.bytes(),
+                                                   cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                    });
+                    const bool graph_ok = (dslots_g.download() == got_fused_slots);
+                    ok &= graph_ok;
+                    std::printf("%s nvfp4_fp16tc graph bit-identity R=32\n",
+                                graph_ok ? "PASS" : "FAIL");
+                }
+            }
+        }
+    }
+    return ok;
+}
+
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_experts", [] {
@@ -2424,7 +2616,8 @@ int main() {
         auto run_nvfp4_suite = [&]() {
             Rng nv_rng(20261215);
             return test_nvfp4_mma_atom_120a(ctx) && test_quantize_nvfp4_120a(ctx, nv_rng) &&
-                   test_prefill_moe_nvfp4_120a(ctx, nv_rng);
+                   test_prefill_moe_nvfp4_120a(ctx, nv_rng) &&
+                   test_moe_nvfp4_fp16tc_outlier_and_spills(ctx, nv_rng);
         };
         if (env_enabled("SEPPIA_MOE_NVFP4_ONLY")) { SEPPIA_TEST_CHECK(run_nvfp4_suite()); return; }
         if (env_enabled("SEPPIA_MOE_S8TC_ONLY")) {

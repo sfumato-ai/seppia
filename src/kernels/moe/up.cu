@@ -68,13 +68,17 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
 
 void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
                       const uint16_t* out_bf16, const Shape& shape) {
-    SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
     SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
                  "moe::up: invalid MoE shape");
+    const ExpertFormat fmt = expert.w13_format;
+    const bool wide_nvfp4 = (fmt == ExpertFormat::nvfp4) &&
+                            (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
+                             static_cast<std::size_t>(k_nvfp4_max_slots));
+    SEPPIA_CHECK(m >= 1 && m <= (wide_nvfp4 ? k_nvfp4_max_decode_m : k_max_m),
+                 "moe::up: m out of range");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr &&
                      out_bf16 != nullptr,
                  "moe::up: null argument");
-    const ExpertFormat fmt = expert.w13_format;
     SEPPIA_CHECK(fmt != ExpertFormat::exl3, "moe::up: exl3 requires exl3_up_down_slots");
     if (fmt == ExpertFormat::nvfp4) {
         SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
@@ -354,7 +358,59 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
     });
 }
 
+__global__ void __launch_bounds__(128)
+nvfp4_build_worklist_kernel(const int32_t* __restrict__ idx, int nslots, int top_k,
+                            Nvfp4Worklist* __restrict__ wl) {
+    pdl_wait();
+    build_nvfp4_worklist_cta128(idx, nslots, top_k, wl);
+    pdl_trigger();
+}
+
 }  // namespace
+
+namespace detail {
+
+void launch_nvfp4_build_worklist(const int32_t* idx, int m, int top_k, Nvfp4Worklist* wl,
+                                 bool enable_pdl, cudaStream_t stream) {
+    CUDA_CHECK(pdl_launch(nvfp4_build_worklist_kernel, dim3(1), dim3(128), 0, stream, enable_pdl,
+                          idx, m * top_k, top_k, wl));
+}
+
+void launch_up_nvfp4_with_wl(const uint16_t* x_bf16, int m, const int32_t* idx,
+                             const Expert& expert, uint16_t* out_bf16, const Nvfp4Worklist* wl,
+                             const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
+                             const float2* delta_gu) {
+    const bool split = expert.gate_up == GateUpLayout::split;
+#ifdef SEPPIA_HAS_SM120A
+    if (policy.block_scaled_mma) {
+        up_nvfp4_fp16tc_120a(x_bf16, m, idx, expert, out_bf16, wl, policy, split,
+                             policy.l2_evict_first, policy.pdl, shape, stream, delta_gu);
+        return;
+    }
+#endif
+    launch_up_nvfp4_fp16tc_impl(x_bf16, m, idx, expert, out_bf16, wl, policy, split,
+                                policy.l2_evict_first, policy.pdl, shape, stream, delta_gu);
+}
+
+}  // namespace detail
+
+void up_nvfp4_fp16tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+                     uint16_t* out_bf16, const Workspace* ws, const LaunchPolicy& policy,
+                     cudaStream_t stream, const Shape& shape, const float2* delta_gu) {
+    validate_up_args(x_bf16, m, idx, expert, out_bf16, shape);
+    SEPPIA_CHECK(expert.w13_format == ExpertFormat::nvfp4,
+                 "moe::up_nvfp4_fp16tc: requires nvfp4 format");
+    SEPPIA_CHECK(m >= 1 && m <= k_nvfp4_max_decode_m && m * shape.top_k <= k_nvfp4_max_slots,
+                 "moe::up_nvfp4_fp16tc: m or slot count exceeds limit");
+    const Nvfp4Worklist* wl = nullptr;
+    if (ws != nullptr && ws->scratch != nullptr && ws->scratch_bytes >= k_nvfp4_wl_bytes) {
+        auto* wl_mut = static_cast<Nvfp4Worklist*>(ws->scratch);
+        detail::launch_nvfp4_build_worklist(idx, m, shape.top_k, wl_mut, policy.pdl, stream);
+        wl = wl_mut;
+    }
+    detail::launch_up_nvfp4_with_wl(x_bf16, m, idx, expert, out_bf16, wl, policy, stream, shape,
+                                    delta_gu);
+}
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
@@ -366,6 +422,11 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
         } else {
             up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
         }
+        return;
+    }
+    if (expert.w13_format == ExpertFormat::nvfp4 && m > 1 &&
+        m * shape.top_k <= k_nvfp4_max_slots) {
+        up_nvfp4_fp16tc(x_bf16, m, idx, expert, out_bf16, ws, policy, stream, shape, delta_gu);
         return;
     }
     if (shape.has_fast_tile()) {

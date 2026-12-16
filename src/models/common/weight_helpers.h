@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/bump.h"
+#include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/math.h"
 #include "seppia/weights.h"
@@ -8,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -70,6 +72,34 @@ constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storag
         case weights::Storage::mxfp4: return weights::ExpertFormat::mxfp4;
         default: return std::nullopt;
     }
+}
+
+struct CtNvfp4Names {
+    std::string weight_packed;
+    std::string weight_scale;
+    std::string weight_global_scale;
+};
+
+inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bundle,
+                                                   std::string_view module_prefix) {
+    if (module_prefix.empty()) return std::nullopt;
+    std::string base(module_prefix);
+    if (base.back() != '.') base.push_back('.');
+    CtNvfp4Names names{
+        base + "weight_packed",
+        base + "weight_scale",
+        base + "weight_global_scale",
+    };
+    const checkpoint::TensorInfo* packed = bundle.find(names.weight_packed);
+    const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
+    const checkpoint::TensorInfo* global_scale = bundle.find(names.weight_global_scale);
+    if (packed == nullptr || scale == nullptr || global_scale == nullptr) return std::nullopt;
+    if (packed->storage != weights::Storage::u8 ||
+        scale->storage != weights::Storage::fp8_e4m3 ||
+        !weights::is_float_storage(global_scale->storage)) {
+        return std::nullopt;
+    }
+    return names;
 }
 
 inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view key) {

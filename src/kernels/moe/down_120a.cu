@@ -32,4 +32,12 @@ void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     });
 }
 
+void down_nvfp4_fp16tc_slots_120a(const uint16_t* act_bf16, int m, const Nvfp4Worklist* wl,
+                                  const float* wts, const Expert& expert, float* slots_f32,
+                                  const LaunchPolicy& policy, bool evict_first, bool enable_pdl,
+                                  const Shape& shape, cudaStream_t stream) {
+    launch_down_nvfp4_fp16tc_slots_impl(act_bf16, m, wl, wts, expert, slots_f32, policy,
+                                        evict_first, enable_pdl, shape, stream);
+}
+
 }  // namespace seppia::kernels::moe::detail
