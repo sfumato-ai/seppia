@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,10 @@ CASES = (
     Case("dead-header-strict", "dead_header", ("--strict",), 1, ("Unincluded internal headers", "orphan.cuh")),
     Case("dead-source-strict", "dead_source", ("--strict",), 1, ("Uncompiled source files", "orphan.cpp")),
     Case("reachable-all-ok", "reachable_all", ("--strict",), 0, ("1_kernels", "0 /   2 dirty files")),
+    Case("canonical-filenames-ok", "canonical_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   7 dirty files")),
+    Case("canonical-model-bad", "canonical_model_bad", ("--strict",), 1, ("canonical_filename",)),
+    Case("canonical-serve-bad", "canonical_serve_bad", ("--strict",), 1, ("canonical_filename",)),
+    Case("canonical-native-bad", "canonical_native_bad", ("--strict",), 1, ("canonical_filename",)),
 )
 
 
@@ -109,6 +114,59 @@ def make_repo(root: Path, layout: str) -> Path:
         (kernels / "ok.cu").write_text('#include "kernels/helper.cuh"\n' + CLEAN_CU, encoding="utf-8")
         (root / "CMakeLists.txt").write_text("seppia_library(seppia_k src/kernels)\n", encoding="utf-8")
         return root
+    if layout == "canonical_ok":
+        fam = root / "src" / "models" / "alpha"
+        srv = root / "src" / "serve"
+        fam.mkdir(parents=True, exist_ok=True)
+        srv.mkdir(parents=True, exist_ok=True)
+        (fam / "load_host.h").write_text("#pragma once\n", encoding="utf-8")
+        (fam / "engram_host.h").write_text("#pragma once\n", encoding="utf-8")
+        (fam / "mtp_window.h").write_text("#pragma once\n", encoding="utf-8")
+        (fam / "load_host.cpp").write_text('#include "models/alpha/load_host.h"\n' + CLEAN_CU, encoding="utf-8")
+        (fam / "engram_host.cpp").write_text(
+            '#include "models/alpha/engram_host.h"\n#include "models/alpha/mtp_window.h"\n' + CLEAN_CU,
+            encoding="utf-8",
+        )
+        (fam / "load.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (fam / "state.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (srv / "reactor.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (srv / "history.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (root / "CMakeLists.txt").write_text(
+            "add_library(t STATIC\n"
+            "  src/models/alpha/load_host.cpp\n"
+            "  src/models/alpha/engram_host.cpp\n"
+            "  src/models/alpha/load.cpp\n"
+            "  src/models/alpha/state.cpp\n"
+            "  src/serve/reactor.cpp\n"
+            "  src/serve/history.cpp\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "canonical_model_bad":
+        fam = root / "src" / "models" / "alpha"
+        fam.mkdir(parents=True, exist_ok=True)
+        for fname in (
+            "weights.h", "weights.cpp", "gguf_load.h", "gguf_load.cpp",
+            "batch_pool.h", "batch_pool.cpp", "runtime_internal.h",
+            "prompt_format.h", "prompt_format.cpp", "name_map.h", "name_map.cpp",
+            "dspark_load.h", "dspark_load.cpp",
+        ):
+            body = "#pragma once\n" if fname.endswith(".h") else CLEAN_CU
+            (fam / fname).write_text(body, encoding="utf-8")
+        return root
+    if layout == "canonical_serve_bad":
+        srv = root / "src" / "serve"
+        srv.mkdir(parents=True, exist_ok=True)
+        for fname in ("async_server.h", "async_server.cpp", "stats_history.h", "stats_history.cpp"):
+            body = "#pragma once\n" if fname.endswith(".h") else CLEAN_CU
+            (srv / fname).write_text(body, encoding="utf-8")
+        return root
+    if layout == "canonical_native_bad":
+        fam = root / "native" / "src" / "models" / "alpha"
+        fam.mkdir(parents=True, exist_ok=True)
+        (fam / "weights.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -137,6 +195,22 @@ def main() -> int:
             if not ok:
                 failures += 1
                 print(f"  missing={missing} json_ok={json_ok}\n  out={out[:400]}")
+
+        for cid, layout, expected_hits in (
+            ("canonical-model-bad-count", "canonical_model_bad", 13),
+            ("canonical-serve-bad-count", "canonical_serve_bad", 4),
+        ):
+            checks += 1
+            repo = make_repo(base / cid, layout)
+            json_path = base / f"{cid}.json"
+            rc, out = run_gate(repo, ("--strict", "--json", "{json}"), json_path)
+            report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
+            got = report.get("rule_counts", {}).get("canonical_filename", 0)
+            ok = rc == 1 and got == expected_hits
+            print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} canonical_filename={got} expected={expected_hits}")
+            if not ok:
+                failures += 1
+                print(f"  out={out[:400]}")
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

@@ -77,6 +77,52 @@ CPP_KEYWORDS = {
 }
 
 
+CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
+    "weights.h": "load.h",
+    "weights.cpp": "load.cpp",
+    "gguf_load.h": "load_host.h",
+    "gguf_load.cpp": "load_host.cpp",
+    "batch_pool.h": "state.h",
+    "batch_pool.cpp": "state.cpp",
+    "runtime_internal.h": "internal.h",
+    "prompt_format.h": "prompt.h",
+    "prompt_format.cpp": "prompt.cpp",
+    "name_map.h": "names.h",
+    "name_map.cpp": "names.cpp",
+    "dspark_load.h": "fold into dspark.h",
+    "dspark_load.cpp": "fold into dspark.cpp",
+}
+CANONICAL_SERVE_FILENAME_DENYLIST: dict[str, str] = {
+    "async_server.h": "reactor.h",
+    "async_server.cpp": "reactor.cpp",
+    "stats_history.h": "history.h",
+    "stats_history.cpp": "history.cpp",
+}
+
+
+def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
+    trimmed = rel[len(pfx):] if pfx and rel.startswith(pfx) else rel
+    parts = Path(trimmed).parts
+    if len(parts) == 4 and parts[0:2] == ("src", "models") and parts[2] != "common":
+        replacement = CANONICAL_MODEL_FILENAME_DENYLIST.get(parts[3])
+        if replacement:
+            action = replacement if replacement.startswith("fold into ") else f"use '{replacement}'"
+            return {
+                "line": 1,
+                "rule": "canonical_filename",
+                "detail": f"non-canonical model family filename '{parts[3]}' ({action})",
+            }
+    if len(parts) == 3 and parts[0:2] == ("src", "serve"):
+        replacement = CANONICAL_SERVE_FILENAME_DENYLIST.get(parts[2])
+        if replacement:
+            return {
+                "line": 1,
+                "rule": "canonical_filename",
+                "detail": f"non-canonical serve filename '{parts[2]}' (use '{replacement}')",
+            }
+    return None
+
+
 def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
     return [
@@ -594,6 +640,9 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
             elif style == 4:
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
+            fn_hit = check_canonical_filename(rel, pfx)
+            if fn_hit is not None:
+                hits.append(fn_hit)
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):

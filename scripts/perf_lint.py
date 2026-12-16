@@ -30,6 +30,8 @@ HOT_DIRS = (
     "src/edit/",
     "src/engine/live.cpp",
     "src/engine/loop.",
+    "src/engine/loop_",
+    "src/engine/loop/",
     "src/engine/validate.",
 )
 PIN_DIRS = (
@@ -40,6 +42,8 @@ PIN_DIRS = (
     "src/edit/",
     "src/engine/live.cpp",
     "src/engine/loop.",
+    "src/engine/loop_",
+    "src/engine/loop/",
     "src/engine/validate.",
 )
 KERNEL_NN_DIRS = ("src/kernels/", "src/nn/")
@@ -734,11 +738,27 @@ def scan_file(
     is_hot = rel.startswith(HOT_DIRS)
     is_pin = rel.startswith(PIN_DIRS)
     is_getenv_forbidden = not rel.startswith(GETENV_ALLOWED_PREFIXES)
-    is_kernel = rel.startswith("src/kernels/") or "/kernels/" in rel
+    is_kernel = rel.startswith("src/kernels/") or "/kernels/" in rel or path.suffix in {".cu", ".cuh"}
     is_kernel_nn = rel.startswith(KERNEL_NN_DIRS)
     is_text = rel.startswith(TEXT_DIRS)
     layer = layer_of(rel)
     dev_spans = device_ranges or []
+    parts = Path(rel).parts
+    if (
+        len(parts) >= 4
+        and parts[0:2] == ("src", "models")
+        and parts[2] != "common"
+        and path.suffix in {".cu", ".cuh"}
+        and parts[3] != "kernels"
+    ):
+        out.append(
+            Finding(
+                rel,
+                1,
+                "family-kernel-dir",
+                f"family CUDA file '{rel}' must live under src/models/{parts[2]}/kernels/",
+            )
+        )
 
     def in_device_body(line_no: int) -> bool:
         return any(lo <= line_no <= hi for lo, hi in dev_spans)
@@ -841,6 +861,7 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
         "nn_files": 0,
         "text_files": 0,
         "common_files": 0,
+        "family_files": 0,
         "hot_files": 0,
         "pin_files": 0,
     }
@@ -879,6 +900,9 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
             counts["text_files"] += 1
         if rel.startswith(COMMON_MODELS_DIR):
             counts["common_files"] += 1
+        parts = Path(rel).parts
+        if len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common":
+            counts["family_files"] += 1
         if rel.startswith(HOT_DIRS):
             counts["hot_files"] += 1
         if rel.startswith(PIN_DIRS):

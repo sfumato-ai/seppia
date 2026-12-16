@@ -16,8 +16,11 @@ Do not accept messy code merely because it works. Always prioritize structural s
    | Case | Decision | Why |
    | :--- | :--- | :--- |
    | `core/os.h` + `core/os/{fs,mem,proc,term}.cpp` | **Split** | 4 unrelated OS domains sharing near-zero state; each subfile implements pure functions from `core/os.h` with zero `internal.h`. |
-   | `models/inkling2/{decode,prefill,spec,state,weights}.cpp` | **Split** | Distinct execution/lifecycle phases (weight loading, KV state, chunked prefill, decode loop, speculative verify). |
+   | `models/inkling2/{decode,prefill,spec,state,load}.cpp` | **Split** | Distinct execution/lifecycle phases (weight loading, KV state, chunked prefill, decode loop, speculative verify). |
    | `models/qwen4/forward.cpp`, `kernels/attn/decode_seal.cu`, `kernels/moe/up.cu` | **Keep one file** | Cohesive neural forward pass or tightly coupled PTX/CUDA `__device__` kernels; cross-TU splits break inlining and risk register spills. |
+
+   - **Never split mechanically:** Never create artificial compound files (`batch_pool.cpp`, `dspark_load.cpp`) just to push a cohesive file under `1,000` LOC, and never fold across a `_host` vs CUDA CMake target boundary (`load_host.{h,cpp}`, `engram_host.{h,cpp}`, `logprob_math`/`logprob_capture`, `cli/{plan_core,warm,ppl_eval,serve_args}`, `dflash2_config.cpp`) or an NVCC template-instantiation compile split (`decode_seal.cu`/`decode_seal_low.cu`).
+   - **4-File Folder Graduation Rule:** When a component root (`src/<comp>/`, `src/kernels/<cat>/`, `src/models/<dir>/` — max 1 subfolder level, `>= 10` files) accumulates `>= 4` implementation files (`.cpp`/`.cu`, excluding mandatory target/arch splits `*_host.cpp`, `*_120a.cu`, and CPU-test helper splits `*_core`/`*_eval`/`*_args`/`*_math`) sharing a first `_` token (counting `<prefix>.{cpp,cu}` + `<prefix>_*.{cpp,cu}`), graduate them into ONE `<prefix>/` subfolder with zero-stutter leaves (`dispatch.cu`, `run.cpp` — never `<dir>/<dir>.{cu,cpp,h}`), keeping the public `.h` at the parent root (`core/os.h` + `core/os/*.cpp` pattern). Keep sibling subfolders on a single orthogonal axis (e.g., `{sdpa,gqa,qsa,mla,kv}/`).
 
 3. **Zero scattered special-case `if`s (and honest enums vs. bools):** Never bolt ad-hoc conditionals, multi-boolean flag soup, or model-specific checks (`if (is_qwen4)`) onto shared layers. Push policy into one typed plan/policy struct, state machine, or dedicated module (`gpu::Paths`, `weights::Policy`, `models::Family`). Use `enum class` for 3+ mutually exclusive states (`ReuseMode`, `FinishReason`, `ArchFamily`, `AdapterKind`) where booleans allow impossible combinations — never wrap a plain 2-state yes/no (`bool use_cuda_graphs`) in a ceremony `enum class`.
 4. **Direct, boring code & the 3-Question Wrapper Bar:** Reject brittle "magic" abstractions, `utils/` dumps, and pass-through wrappers. A wrapper earns its place **only** if it:
@@ -51,10 +54,25 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> ser
   5. `edit/` — Activation ablation & steering parser (`parse.cpp`, CPU-only) and GPU uploader (`upload.cpp`). Model-agnostic.
   6. `models/`:
      - `models/common/` — Shared, 100% model-agnostic runtime (`model.h`, `registry.{h,cpp}`, header-only `graph.h` / `stage.h` / `head_policy.h` / `probe_helpers.h` / `spec_helpers.h` / `weight_helpers.h`, `dflash2*`, `logprob_{capture,math}.{h,cpp}`, `nvfp4_reorder.{h,cpp}`, `qcache.{h,cpp}`, `suffix.{h,cpp}`, `vision.{h,cpp}`, `vision_kernels.cuh`). **Only `models/common/registry.cpp` includes `models/<family>/` headers.**
-     - `models/<family>/` — One self-contained folder per LLM family (`models/inkling2/`, `models/qwen4/`). Family-only `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
+     - `models/<family>/` — One self-contained folder per LLM family (`models/inkling2/`, `models/qwen4/`, `models/deepseek/`). **All** family-only `.cu`/`.cuh` kernels live inside `models/<family>/kernels/` (enforced by `scripts/perf_lint.py` `family-kernel-dir`); an optional NVCC-free `kernels.h` stays at family root. Every family uses the **Canonical `src/models/<family>/` File Map** (omit unused optional slots; drifted synonyms blocked by `scripts/style_scan.py` `canonical_filename`):
+
+       | Canonical Slot | Purpose & CMake Target |
+       | :--- | :--- |
+       | `<family>.{h,cpp}` | Public `ModelRuntime` factory & lifecycle (CUDA) |
+       | `arch.h` | Architecture constants & config structs (`_host`) |
+       | `internal.h` | Private runtime/state header shared across family TUs |
+       | `probe.{h,cpp}` | Checkpoint / config probe (`_host`, CPU-only) |
+       | `prompt.{h,cpp}` | Chat / prompt formatter (`_host`, CPU-only) |
+       | `names.{h,cpp}` | Tensor key / alias mapper (`_host`, CPU-only) |
+       | `load.{h,cpp}` + `load_host.{h,cpp}` | Weight loading (CUDA `load.{h,cpp}` + optional CPU-only `load_host.{h,cpp}` in `_host`) |
+       | `state.{h,cpp}` | KV / recurrent / VMM pool, `init_batch_pool`, `pack_pages`, `copy_slot` |
+       | `forward.{h,cpp}` **or** `decode.cpp` + `prefill.cpp` | Forward pass (one `forward.cpp` by default; `decode.cpp` + `prefill.cpp` when phases are cleanly separate) |
+       | `batch.cpp`, `spec.cpp`, `vision.{h,cpp}` | Optional batched decode (`C > 1`), speculative drafter wiring, vision encoder |
+       | `<feature>.{h,cpp}` + `<feature>_host.{h,cpp}` | Family-unique blocks (single-word; `_host` split only for CPU-tested boundaries, e.g., `ple`, `mtp`, `dspark`, `engram` + `engram_host`) |
+       | `kernels/` | **All** family-only `.cu`/`.cuh` kernels (`ops.cu`, `slots.cu`, `vision/`, `draft/`; zero `.cu`/`.cuh` outside `kernels/`) |
   7. `weights/`, `gpu/`, `tier/`, `text/`, `image/` — Focused seam & utility libraries (`seppia_weights`, `seppia_gpu_{host,cuda}`, `seppia_tier_{host,cuda}`, `seppia_text`, `seppia_image`). `text/` never includes model families or hardcodes family special token strings.
   8. `engine/`, `serve/`, `cli/` — Session scheduling, prefix reuse, OpenAI-compatible HTTP/SSE serving, and CLI commands. **Zero `argc`/`argv` parsing outside `src/cli/`.**
-- **Explicit CMake targets:** List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core_{host,cuda}`, `seppia_edit_{host,}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_{inkling2,qwen4}{_host,}`). Zero `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
+- **Explicit CMake targets:** List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core_{host,cuda}`, `seppia_edit_{host,}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_{inkling2,qwen4,deepseek}{_host,}`). Zero `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
 - **Rewrite, never wrap:** When `nn::Ctx`, `nn::Linear`, `nn::Mlp`, `cuda::Arena`, `cuda::Heap`, or `models/common/` replaces manual scratch structs or raw CUDA handles, delete the legacy allocator, buffers, and shims in the same change. Never pass a fake 0-byte `nn::Ctx::over(ptr, 0, stream)`.
 - **Single-source-of-truth scratch sizing:** Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` LIFO lifetimes.
 - **Complete cache keys:** Every topology, precision, pointer, stride, LoRA/edit hash, and device property that affects output MUST be a member of the owning cache key (`model::GraphCache`, `kernels::blas` plan cache, `tier::Fingerprint`, `weights::Policy::hash`) — zero `memcmp` on padded structs.
@@ -79,6 +97,8 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> ser
 - **Units last, descending significance (`TIGER_STYLE`).** Attach `_bytes`, `_s`, `_ms`, `_rows`, `_elems`, `_px`, `_tokens`, or `_tok_s` when units are non-obvious, with qualifiers before the unit (`vram_max_bytes`, `step_ms`, `stride_bytes`, `workspace_bytes`, `max_ctx_tokens`).
 - **Signed dims, 64-bit byte math.** Use `int` for tensor dimensions, sequence positions, and loop indices. Promote to `std::size_t` before multiplying for byte offsets (`std::size_t(rows) * cols * sizeof(T)`) to prevent 32-bit overflow on 512K-context KV caches or padded vocab tables.
 - **Casing:** `PascalCase` types/enums/aliases, `snake_case` functions/variables/enum values, `member_` trailing underscore for private fields, `k_snake_case` for `constexpr` constants, `is_`/`has_` for booleans, `supports_*` for capability predicates.
+- **Single-Word Sibling Law:** Inside `src/models/<family>/`, the main entry carries the family name (`<family>.{h,cpp}`); every sibling file drops the prefix and stays a crisp single word (`load.cpp`, `state.cpp`, `batch.cpp`, `forward.cpp`, `prompt.cpp`, `names.cpp`; and `reactor.{h,cpp}`, `history.{h,cpp}` in `src/serve/`). Compound `foo_bar.{h,cpp}` is permitted **only** for a hard CUDA-free `_host` CMake target boundary (`<slot>_host.{h,cpp}`, `mtp_window.h`) or until a subsystem reaches graduation into a zero-stutter subfolder.
+- **Cryptic-Abbreviation Ban (Review Rule):** Outside standard 1-letter loop/tensor indices (`i, j, k, m, n, r, c, h, l, b, t, d, q, v, s, p, x, y, w`), math constants (`pi`), and CUDA thread/warp coords (`tid, wid, bid, lane, cta, warp`), ban vowel-stripped or opaque host locals (`di`, `si`, `sid`, `cnt`, `p_cnts`, `src_t`, `dst_t`, `n_dec`, `rem_gen`, `rem_ctx`). Use crisp nouns with units (`slot_id`, `draft_count`, `active_slots`, `remaining_tokens`).
 
 ```cpp
 // BAD

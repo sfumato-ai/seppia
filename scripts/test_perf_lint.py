@@ -188,6 +188,67 @@ def test_sticky_pin_narrow_io_and_opt_data() -> None:
         assert by_rule.get("unguarded-optional-data") == [10], f"unguarded-optional-data: {by_rule}"
 
 
+def test_family_kernel_dir() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_family_k_") as td:
+        root = Path(td)
+        ok_cases = (
+            "src/models/common/dflash2_kernels.cu",
+            "src/models/common/vision_kernels.cuh",
+            "src/models/qwen4/kernels/ops.cu",
+            "src/models/qwen4/kernels/vision/vision.cu",
+        )
+        for rel in ok_cases:
+            p = write_case(root, rel, "__global__ void k() {}\n")
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "family-kernel-dir"]
+            assert not hits, f"{rel} should pass family-kernel-dir, got {hits}"
+
+        bad_cases = (
+            "src/models/qwen4/kernels.cu",
+            "src/models/qwen4/sub/foo.cu",
+            "src/models/deepseek/helper.cuh",
+        )
+        for rel in bad_cases:
+            p = write_case(root, rel, "__global__ void k() {}\n")
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "family-kernel-dir"]
+            assert len(hits) == 1, f"{rel} must fail family-kernel-dir, got {hits}"
+
+
+def test_engine_loop_and_is_kernel_coverage() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_loop_") as td:
+        root = Path(td)
+        loop_body = "void f(cudaStream_t s, std::size_t n) {\n  cudaStreamSynchronize(s);\n  cuda::PinnedHost p(n);\n}\n"
+        for rel in ("src/engine/loop_decode.cpp", "src/engine/loop_tier.cpp", "src/engine/loop/decode.cpp"):
+            p = write_case(root, rel, loop_body)
+            rules = {f.rule for f in perf_lint.scan_file(p, root=root)}
+            assert "hot-path-sync-alloc" in rules, f"{rel} must hit HOT_DIRS, got {rules}"
+            assert "unbounded-pin" in rules, f"{rel} must hit PIN_DIRS, got {rules}"
+
+        loopback = write_case(root, "src/engine/loopback.cpp", loop_body)
+        lb_rules = {f.rule for f in perf_lint.scan_file(loopback, root=root)}
+        assert "hot-path-sync-alloc" not in lb_rules, f"loopback.cpp must not match loop prefix, got {lb_rules}"
+        assert "unbounded-pin" not in lb_rules, f"loopback.cpp must not match PIN_DIRS, got {lb_rules}"
+
+        dflash = write_case(root, "src/models/common/dflash2_kernels.cu", "__device__ int g_mailbox[64];\n")
+        dflash_rules = {f.rule for f in perf_lint.scan_file(dflash, root=root)}
+        assert "static-device-mailbox" in dflash_rules, f"dflash2_kernels.cu must hit is_kernel, got {dflash_rules}"
+
+        nested = write_case(
+            root,
+            "src/kernels/attn/gqa/decode.cu",
+            (
+                '#include "nn/ctx.h"\n'
+                "__device__ int g_box[64];\n"
+                "__global__ void bad_k() {}\n"
+                "void launch(cudaStream_t s) { launch_pdl(bad_k, 1, 1, 0, true, s); }\n"
+            ),
+        )
+        nested_findings, _ = perf_lint.scan_tree(root)
+        nested_rules = {f.rule for f in nested_findings if f.file == "src/kernels/attn/gqa/decode.cu"}
+        assert "layer-include-leak" in nested_rules, f"nested kernel must hit layer-include-leak, got {nested_rules}"
+        assert "static-device-mailbox" in nested_rules, f"nested kernel must hit static-device-mailbox, got {nested_rules}"
+        assert "pdl-missing-wait" in nested_rules, f"nested kernel must hit pdl-missing-wait, got {nested_rules}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -208,9 +269,11 @@ def main() -> int:
     test_hot_sync_memcpy_and_memset()
     test_unchecked_cuda_and_null_host_func()
     test_sticky_pin_narrow_io_and_opt_data()
+    test_family_kernel_dir()
+    test_engine_loop_and_is_kernel_coverage()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (8/8)")
+    print("PASS test_perf_lint (10/10)")
     return 0
 
 
