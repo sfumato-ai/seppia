@@ -9,6 +9,7 @@ Before tuning or signing off on a single kernel:
 2. Verify `nvidia-smi` reports `0%` GPU utilization and zero competing compute processes on the target device (wrap local runs in `sfumato-guard gpu`, and serialize RTX 3090 runs via `flock /tmp/seppia_3090_gpu.lock`).
 3. Measure live silicon ceilings on the exact target GPU and run `scripts/profile_nsys.sh` (verifying `cudaGraphLaunch > 0`, `decode_graph=ON`, `spec_graph=ON`, and zero `cudaDeviceSynchronize` stalls).
 4. Whenever any hot kernel sits below the **`90–95%` Empirical SOL** target, run `scripts/profile_ncu.sh -k <kernel_regex> -n 10 -- <cmd>` to inspect exact pipe saturation (`SM%`, `DRAM%`, `L2%`, `L1%`, `TC%`, `FMA%`, `XU%`, `LSU%`), occupancy, registers, and Top-2 warp stalls before rewriting PTX/tiles.
+5. **Rivals + Roofline + Paper Gate BEFORE Coding:** Before writing code for any performance or architecture rewrite, audit top public/leaderboard competing engines alongside live `nsys`/`ncu` roofline numbers so the design closes real structural gaps rather than guessing, and pass the parallel 3-Auditor paper gate (`AUDITOR_CODE_SIMPLICITY`, `AUDITOR_CODE_MAINTAINABILITY`, `AUDITOR_CODE_EXTENSIBILITY` all `>= 9.0 / 10`) before editing production files.
 
 ---
 
@@ -46,4 +47,5 @@ Violating any of these five laws is an immediate rejection.
   1. Higher Cold-L2 CUDA Graph SOL (or lower DRAM bytes moved via fusion).
   2. Measurable end-to-end `seppia bench` tok/s or TTFT gain (or zero regression when enabling a structural win) across all affected production workloads with `[seppia:perf]` gates green.
   3. Verified numerical parity via `seppia validate --compare-logits` (`top1 = 1.0`, `KL = 0` where algebraic, or strict KL/cos parity vs `main` BF16 baseline) and `tests/l0/kernels_bitlock.cpp`.
+- **Full-Workload Live Verification Proof:** Before merge, prove every production workload on idle target silicon — solo decode, concurrent batching, and long-context prefill/warm-TTFT — with **`0` `[seppia:perf:warn]` lines** (ensuring any disabled fast-path emits a loud warning rather than degrading silently), **`< 5 ms` post-decode stall**, and **zero quality loss** (`seppia validate --compare-logits` / perplexity parity).
 - Never keep clever PTX, extra template instantiations, or complex launch heuristics that fail to beat baseline empirically. Revert immediately.
