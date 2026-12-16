@@ -426,6 +426,7 @@ struct State {
     int64_t* host_pos_pinned = nullptr;
     int32_t* host_ple_prev_ring = nullptr;
     int ple_prev_ring_slot = 0;
+    kernels::TreeSpec* host_tree_spec_pinned = nullptr;
     int32_t* host_out_token_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
@@ -589,8 +590,11 @@ class Qwen4Runtime final : public ModelRuntime {
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
-                             std::span<const int32_t> prev_tokens);
+                             std::span<const int32_t> prev_tokens,
+                             std::span<const int8_t> tree_parents = {});
     void stage_ple_from_history(int slot, std::span<const int32_t> tokens);
+    void stage_ple_tree_from_history(int slot, std::span<const int32_t> tokens,
+                                     std::span<const int8_t> tree_parents);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
     void upload_ple_prev_from_history();

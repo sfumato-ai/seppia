@@ -57,7 +57,7 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
 
 struct WideVerifyPolicy {
     int max_decode_m = 8;
-    int min_wide_draft_tokens = 15;
+    int min_wide_draft_tokens = draft::k_suffix_wide_min_tokens;
     int max_wide_draft_tokens = draft::k_suffix_wide_max_tokens;
     bool allow_sampled = true;
 
@@ -319,8 +319,8 @@ class SuffixHybridMixin : public Base {
           suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id),
           suffix_pool_(placeholder_id),
           placeholder_id_(placeholder_id),
-          wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
-                                                  settings.max_tokens)) {
+          wide_max_tokens_(draft::hybrid_wide_max_tokens(settings.max_tokens_explicit,
+                                                         settings.max_tokens)) {
         if (settings.suffix_corpus_path.has_value()) {
             suffix_.load_corpus(*settings.suffix_corpus_path);
         }

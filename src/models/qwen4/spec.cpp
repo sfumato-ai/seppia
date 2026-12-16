@@ -350,7 +350,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     const bool supports_tree_verify =
         drafter.supports_tree_mode() && !weights_->embed_on_host &&
-        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
          kv::is_sealed(state_->kv_fmt)) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
@@ -413,8 +412,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int wide_raw = 0;
         int wide_k = 0;
         if (can_wide_verify) {
-            const WideVerifyPolicy wide_policy{k_max_decode_m, 15, draft::k_suffix_wide_max_tokens,
-                                               true};
+            const WideVerifyPolicy wide_policy{k_max_decode_m, draft::k_suffix_wide_min_tokens,
+                                               draft::k_suffix_wide_max_tokens, true};
             wide_k = wide_policy.plan(
                 drafter,
                 std::span<int32_t>(batch_tokens.data() + 1,

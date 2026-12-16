@@ -16,6 +16,7 @@ namespace seppia::draft {
 
 inline constexpr int k_suffix_max_tokens = 7;
 inline constexpr int k_suffix_wide_max_tokens = 127;
+inline constexpr int k_suffix_wide_min_tokens = 15;
 inline constexpr int k_suffix_aimd_min_tokens = 8;
 inline constexpr int k_suffix_aimd_init_tokens = 16;
 inline constexpr int k_suffix_max_match = 64;
@@ -197,6 +198,13 @@ inline void sanitize_tokens(std::span<const int32_t> src, std::vector<int32_t>& 
 
 constexpr int wide_max_tokens(bool max_tokens_explicit, int max_tokens) noexcept {
     if (!max_tokens_explicit) return k_suffix_wide_max_tokens;
+    return std::min(max_tokens, k_suffix_wide_max_tokens);
+}
+
+constexpr int hybrid_wide_max_tokens(bool max_tokens_explicit, int max_tokens) noexcept {
+    if (!max_tokens_explicit || max_tokens < k_suffix_wide_min_tokens) {
+        return k_suffix_wide_max_tokens;
+    }
     return std::min(max_tokens, k_suffix_wide_max_tokens);
 }
 

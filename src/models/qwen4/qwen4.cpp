@@ -796,9 +796,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         constexpr std::size_t k_ple_prev_ring_off = 2048;
         constexpr std::size_t k_ple_prev_ring_bytes =
             64u * static_cast<std::size_t>(k_max_ple_ngram) * sizeof(int32_t);
+        constexpr std::size_t k_tree_spec_off = k_ple_prev_ring_off + k_ple_prev_ring_bytes;
         static_assert(512 + 2 * k_wide_slot_bytes <= k_wide_args_off);
         static_assert(k_wide_args_off + sizeof(WideCommitArgs) <= k_ple_prev_ring_off);
-        static_assert(k_ple_prev_ring_off + k_ple_prev_ring_bytes <= 4096);
+        static_assert(k_tree_spec_off % alignof(kernels::TreeSpec) == 0);
+        static_assert(k_tree_spec_off + sizeof(kernels::TreeSpec) <= 4096);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
         state_->host_emitted_pinned = reinterpret_cast<int32_t*>(p + 384);
         state_->host_commit_count_pinned = reinterpret_cast<int32_t*>(p + 448);
@@ -807,6 +809,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->host_wide_commit_args_pinned = reinterpret_cast<WideCommitArgs*>(p + k_wide_args_off);
         state_->host_ple_prev_ring = reinterpret_cast<int32_t*>(p + k_ple_prev_ring_off);
         state_->ple_prev_ring_slot = 0;
+        state_->host_tree_spec_pinned = reinterpret_cast<kernels::TreeSpec*>(p + k_tree_spec_off);
         state_->host_bitmask_pinned = reinterpret_cast<uint32_t*>(p + 4096);
         bind_penalty_host(p + pen_host_off, state_->penalty_buf);
     }

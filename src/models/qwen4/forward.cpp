@@ -521,7 +521,8 @@ bool Qwen4Runtime::next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fus
 }
 
 void Qwen4Runtime::stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
-                                       std::span<const int32_t> prev_tokens) {
+                                       std::span<const int32_t> prev_tokens,
+                                       std::span<const int8_t> tree_parents) {
     if (!state_->has_ple || tokens.empty()) return;
     SEPPIA_CHECK(slot == 0 || slot == 1, "qwen4: invalid PLE staging slot");
     state_->ple_prefetch.wait_slot(slot);
@@ -541,11 +542,11 @@ void Qwen4Runtime::stage_ple_sync_slot(int slot, std::span<const int32_t> tokens
     if (n_rows <= k_stack_rows) {
         std::array<int32_t, k_stack_rows> stack_ids{};
         const std::span<int32_t> id_span(stack_ids.data(), n_rows);
-        hash_tokens(pp, tokens, prev_tokens, id_span);
+        hash_tree_tokens(pp, tokens, tree_parents, prev_tokens, id_span);
         weights_->ple_table.gather_rows_raw(id_span, host_dst);
     } else {
         std::vector<int32_t> row_ids(n_rows);
-        hash_tokens(pp, tokens, prev_tokens, row_ids);
+        hash_tree_tokens(pp, tokens, tree_parents, prev_tokens, row_ids);
         weights_->ple_table.gather_rows_raw(row_ids, host_dst);
     }
     if (state_->ple_dev_in_use[idx]) {
@@ -2051,6 +2052,19 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
         }
     } else if (ple_uva) {
         upload_ple_prev_from_history();
+    } else if (state_->has_ple) {
+        static_assert(k_max_decode_m <= kernels::k_max_tree_nodes);
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_tree_spec_pinned, tree_spec_dev,
+                                   sizeof(kernels::TreeSpec), cudaMemcpyDeviceToHost,
+                                   stream_.get()));
+        cuda::sync_download(stream_.get());
+        stage_ple_tree_from_history(
+            0,
+            std::span<const int32_t>(state_->host_tree_spec_pinned->tokens,
+                                     static_cast<std::size_t>(m)),
+            std::span<const int8_t>(state_->host_tree_spec_pinned->parent,
+                                    static_cast<std::size_t>(m)));
+        state_->ple_ready_event[0].wait(stream_.get());
     }
 
     const bool use_graph = allow_graph && graphs_enabled_;
@@ -2091,7 +2105,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                          tree_spec_dev);
     }
 
-    if (state_->has_ple && !ple_uva && !is_tree) {
+    if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
         state_->ple_dev_in_use[0] = true;
     }
@@ -2141,6 +2155,14 @@ void Qwen4Runtime::stage_ple_from_history(int slot, std::span<const int32_t> tok
     stage_ple_sync_slot(
         slot, tokens,
         ple_history_prev(state_->token_history, weights_->ple_table.params().ngram_size));
+}
+
+void Qwen4Runtime::stage_ple_tree_from_history(int slot, std::span<const int32_t> tokens,
+                                               std::span<const int8_t> tree_parents) {
+    stage_ple_sync_slot(
+        slot, tokens,
+        ple_history_prev(state_->token_history, weights_->ple_table.params().ngram_size),
+        tree_parents);
 }
 
 void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree,

@@ -204,6 +204,63 @@ void test_ple_hash_parity() {
     SEPPIA_TEST_CHECK(step_rows == rows);
 }
 
+void test_ple_tree_hash_parity() {
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    const q4::PleParams pp = q4::PleParams::from_config(cfg, 42);
+    const std::array<int32_t, 3> prev{11, 22, 33};
+
+    // Linear parent links must match sequential hash_tokens identically.
+    const std::array<int32_t, 6> lin_toks{100, 200, 300, 248044, 400, 500};
+    const std::array<int8_t, 6> lin_parents{-1, 0, 1, 2, 3, 4};
+    std::array<int32_t, 6 * 16> lin_expected{};
+    std::array<int32_t, 6 * 16> lin_actual{};
+    q4::hash_tokens(pp, lin_toks, {}, lin_expected);
+    q4::hash_tree_tokens(pp, lin_toks, lin_parents, {}, lin_actual);
+    SEPPIA_TEST_CHECK(lin_actual == lin_expected);
+
+    q4::hash_tokens(pp, lin_toks, prev, lin_expected);
+    q4::hash_tree_tokens(pp, lin_toks, lin_parents, prev, lin_actual);
+    SEPPIA_TEST_CHECK(lin_actual == lin_expected);
+
+    // Branching 8-node tree covering cross-prev boundary, side branches, and EOS cut (node 3).
+    const std::array<int32_t, 8> tree_toks{100, 200, 300, 248044, 400, 500, 600, 700};
+    const std::array<int8_t, 8> tree_parents{-1, 0, 1, 2, 1, 4, 0, 3};
+    std::array<int32_t, 8 * 16> tree_rows{};
+    q4::hash_tree_tokens(pp, tree_toks, tree_parents, prev, tree_rows);
+
+    for (std::size_t i = 0; i < tree_toks.size(); ++i) {
+        std::vector<int32_t> ancestors_rev;
+        int p = tree_parents[i];
+        while (p >= 0) {
+            ancestors_rev.push_back(tree_toks[static_cast<std::size_t>(p)]);
+            p = tree_parents[static_cast<std::size_t>(p)];
+        }
+        std::vector<int32_t> path_prev(prev.begin(), prev.end());
+        for (auto it = ancestors_rev.rbegin(); it != ancestors_rev.rend(); ++it) {
+            path_prev.push_back(*it);
+        }
+        std::array<int32_t, 16> expected_node{};
+        const std::span<const int32_t> cur(&tree_toks[i], 1);
+        q4::hash_tokens(pp, cur, path_prev, expected_node);
+        for (std::size_t h = 0; h < 16; ++h) {
+            SEPPIA_TEST_EQ(tree_rows[i * 16 + h], expected_node[h]);
+        }
+    }
+
+    // Malformed parent indices (self-loop / OOB) fall back cleanly to prev_tokens.
+    const std::array<int32_t, 3> bad_toks{41, 42, 43};
+    const std::array<int8_t, 3> bad_parents{-1, 1, 99};
+    std::array<int32_t, 3 * 16> bad_rows{};
+    q4::hash_tree_tokens(pp, bad_toks, bad_parents, prev, bad_rows);
+    for (std::size_t i = 0; i < bad_toks.size(); ++i) {
+        std::array<int32_t, 16> expected_root{};
+        q4::hash_tokens(pp, std::span<const int32_t>(&bad_toks[i], 1), prev, expected_root);
+        for (std::size_t h = 0; h < 16; ++h) {
+            SEPPIA_TEST_EQ(bad_rows[i * 16 + h], expected_root[h]);
+        }
+    }
+}
+
 void test_memory_math_and_profiles() {
     const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
     const std::size_t gdn_b = q4::gdn_state_bytes(cfg);
@@ -1044,6 +1101,7 @@ int main() {
         test_classify_and_detect();
         test_layer_pattern();
         test_ple_hash_parity();
+        test_ple_tree_hash_parity();
         test_ple_host_table_gather_and_pretouch();
         test_ple_direct_io_parity();
         test_ple_direct_cache_dedup_collision_and_concurrency();

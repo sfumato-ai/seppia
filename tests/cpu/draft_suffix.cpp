@@ -719,6 +719,13 @@ void test_suffix_aimd() {
     SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 24), 24);
     SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 256), draft::k_suffix_wide_max_tokens);
 
+    SEPPIA_TEST_EQ(draft::hybrid_wide_max_tokens(false, 7), draft::k_suffix_wide_max_tokens);
+    SEPPIA_TEST_EQ(draft::hybrid_wide_max_tokens(true, 6), draft::k_suffix_wide_max_tokens);
+    SEPPIA_TEST_EQ(draft::hybrid_wide_max_tokens(true, 14), draft::k_suffix_wide_max_tokens);
+    SEPPIA_TEST_EQ(draft::hybrid_wide_max_tokens(true, 15), 15);
+    SEPPIA_TEST_EQ(draft::hybrid_wide_max_tokens(true, 24), 24);
+    SEPPIA_TEST_EQ(draft::hybrid_wide_max_tokens(true, 256), draft::k_suffix_wide_max_tokens);
+
     draft::SuffixIndex idx;
     std::vector<int32_t> stream;
     for (int i = 0; i < 8; ++i) stream.push_back(300 + i);

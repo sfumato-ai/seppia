@@ -870,7 +870,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
             std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(wide_max_tokens_)));
         const int hint_cap = seppia::kernels::k_max_tree_nodes - 1;
         const int probe_cap =
-            (wide_cap >= 15)
+            (wide_cap >= draft::k_suffix_wide_min_tokens)
                 ? std::min(wide_cap, draft::k_suffix_wide_max_tokens)
                 : (out_match != nullptr
                        ? std::min(static_cast<int>(out_tokens.size()), hint_cap)
@@ -879,7 +879,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         const draft::SuffixWideMatch m =
             suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
         if (out_match != nullptr) *out_match = m;
-        if (wide_cap < 15) return 0;
+        if (wide_cap < draft::k_suffix_wide_min_tokens) return 0;
         const bool trigger =
             (m.count >= 8) &&
             (m.from_corpus ? (m.match_len >= 12)
