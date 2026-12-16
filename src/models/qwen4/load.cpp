@@ -2612,18 +2612,35 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
             }
         };
-        if (auto mapped = cuda::try_map(host_bytes)) {
-            copy_embed_host(mapped->data());
-            w->embed = weights::Dense{mapped->device_ptr(), nullptr, nullptr, nullptr, vocab,
-                                      hidden, 0, efmt};
-            w->embed_mapped = std::move(*mapped);
-            w->embed_on_host = false;
-        } else {
-            perf::state().note("embed_host_bf16",
-                               "qwen4 load: embedding table fell back from zero-copy to host BF16");
+        const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
+        bool embed_uva_ok = false;
+        if (os::has_ram_headroom(host_bytes, headroom_bytes)) {
+            if (auto mapped = cuda::try_map(host_bytes, headroom_bytes)) {
+                copy_embed_host(mapped->data());
+                w->embed = weights::Dense{mapped->device_ptr(), nullptr, nullptr, nullptr, vocab,
+                                          hidden, 0, efmt};
+                w->embed_mapped = std::move(*mapped);
+                w->embed_on_host = false;
+                embed_uva_ok = true;
+            } else if (auto pinned = cuda::try_pin(host_bytes, headroom_bytes)) {
+                if (void* dev_ptr = pinned->device_ptr(); dev_ptr != nullptr) {
+                    copy_embed_host(pinned->data());
+                    w->embed = weights::Dense{dev_ptr, nullptr, nullptr, nullptr, vocab, hidden, 0,
+                                              efmt};
+                    w->embed_pinned = std::move(*pinned);
+                    w->embed_on_host = false;
+                    embed_uva_ok = true;
+                }
+            }
+        }
+        if (!embed_uva_ok) {
+            perf::state().note("embed_host_unmapped",
+                               "qwen4 load: embedding table fell back from UVA to host staging");
             const std::size_t bf_bytes =
                 static_cast<std::size_t>(vocab) * hidden * sizeof(uint16_t);
-            auto pinned = cuda::try_pin(bf_bytes);
+            auto pinned = os::has_ram_headroom(bf_bytes, headroom_bytes)
+                              ? cuda::try_pin(bf_bytes, headroom_bytes)
+                              : std::nullopt;
             if (!pinned) {
                 perf::state().note("unpinned_host",
                                    "qwen4 load: host embedding table fell back to pageable");

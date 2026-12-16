@@ -252,6 +252,11 @@ class SuffixHybridMixin : public Base {
         (void)suffix_pool_.init(suffix_slots);
     }
 
+    void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                    std::size_t vram_floor_bytes = 0) override {
+        inner_.warm_slots(slot_counts, verify_row_cap, stream, vram_floor_bytes);
+    }
+
     void reset_slot(int32_t slot_id, Stream stream) override {
         inner_.reset_slot(slot_id, stream);
         if (slot_id == 0) aimd_.reset();

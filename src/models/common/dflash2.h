@@ -33,7 +33,7 @@ namespace seppia::dflash2 {
 inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 16;
 inline constexpr int k_max_batch_draft_rows = 64;
-inline constexpr int k_max_batch_draft_graphs = 16;
+inline constexpr int k_max_batch_draft_graphs = 32;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
 inline constexpr int k_max_top_k = 32;
@@ -83,16 +83,21 @@ constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
     return blocks < 128 ? blocks : 128;
 }
 
-constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block) noexcept {
+constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
+                               bool has_offloaded_experts = false) noexcept {
     if (active_slots <= 1) return max_block;
-    const int cap_rows = (verify_row_cap > 0 && verify_row_cap < 32) ? verify_row_cap : 32;
-    const int slot_cap = active_slots >= 9 ? 3
-                       : active_slots >= 5 ? 4
-                       : active_slots == 4 ? 5
-                       : active_slots == 3 ? 6
-                                           : 7;
-    int want = cap_rows / active_slots;
-    if (want > slot_cap) want = slot_cap;
+    const int eff_cap_rows =
+        (verify_row_cap > 0) ? verify_row_cap
+                             : (has_offloaded_experts ? 32 : k_max_batch_draft_rows);
+    int want = eff_cap_rows / active_slots;
+    if (has_offloaded_experts) {
+        const int offloaded_slot_cap = active_slots >= 9 ? 3
+                                     : active_slots >= 5 ? 4
+                                     : active_slots == 4 ? 5
+                                     : active_slots == 3 ? 6
+                                                         : 7;
+        if (want > offloaded_slot_cap) want = offloaded_slot_cap;
+    }
     const int row_cap = k_max_batch_draft_rows / active_slots;
     if (want > row_cap) want = row_cap;
     if (want < 2) want = 2;
@@ -334,6 +339,8 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
 void repack_q6k_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tiles,
                             Stream stream);
 
+void prewarm_topk_attributes();
+
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
                      const weights::Dense& hot_q6k_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
                      float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream);
@@ -492,6 +499,8 @@ class DFlash2 final : public draft::Drafter {
 
     draft::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+    void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                    std::size_t vram_floor_bytes = 0) override;
     void reset_slot(int32_t slot_id, Stream stream) override;
     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
@@ -634,6 +643,7 @@ class DFlash2 final : public draft::Drafter {
     std::vector<cuda::DeviceBuffer> extra_kv_rings_;
     BatchDeviceParams* batch_params_dev_ = nullptr;
     cuda::PinnedHost batch_io_pinned_{};
+    cuda::PinnedHost batch_embed_host_stage_{};
     cuda::Event batch_draft_done_{};
     model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;
     std::array<int, k_max_batch_draft_slots> batch_request_indices_{};

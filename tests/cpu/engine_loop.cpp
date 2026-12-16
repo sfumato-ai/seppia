@@ -202,6 +202,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
             st.accepted_tokens += step - 1;
             ++st.rounds;
             if (hook != nullptr && hook->after_round && !hook->after_round(pos, batch)) {
+                st.finish = FinishReason::cancelled;
                 break;
             }
             if (!keep) {
@@ -1152,6 +1153,257 @@ void test_loop_host_ram_demotion_and_no_periodic_thrash() {
     SEPPIA_TEST_EQ(park_calls, 5);
 }
 
+class OverlapTestDrafter final : public draft::Drafter {
+  public:
+    explicit OverlapTestDrafter(int max_neural_slots, int max_suffix_slots, int max_tokens = 7)
+        : max_neural_slots_(max_neural_slots),
+          max_suffix_slots_(max_suffix_slots),
+          max_tokens_(max_tokens) {}
+
+    draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
+    bool has_taps() const noexcept override { return true; }
+    int max_tokens() const noexcept override { return max_tokens_; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xCAFEBABEULL; }
+    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return false; }
+
+    draft::SlotCaps slot_caps() const noexcept override {
+        return draft::SlotCaps{max_neural_slots_, max_suffix_slots_, 0};
+    }
+
+    void reset_slot(int32_t slot_id, Stream) override {
+        std::lock_guard lock(mu_);
+        reset_slot_calls.push_back(slot_id);
+        if (slot_id >= 0 && slot_id < 64) slot_tag_[static_cast<std::size_t>(slot_id)] = 0;
+    }
+
+    void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
+                      const uint16_t*, Stream) override {
+        std::lock_guard lock(mu_);
+        if (slot_id >= 0 && slot_id < 64 && start_pos == 0 && !tokens.empty()) {
+            slot_tag_[static_cast<std::size_t>(slot_id)] = tokens[0];
+        }
+    }
+
+    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
+                                                  std::span<const draft::ProposeSlot> slots,
+                                                  int verify_row_cap, Stream) override {
+        std::lock_guard lock(mu_);
+        if (source != draft::Source::neural) return {};
+        ++neural_begin_calls;
+        last_neural_slot_count = static_cast<int>(slots.size());
+        last_verify_row_cap = verify_row_cap;
+        pending_slots_.assign(slots.begin(), slots.end());
+        return draft::BatchProposeHandle{static_cast<int32_t>(slots.size()), max_tokens_, true};
+    }
+
+    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+                           std::span<float> out_confs, std::span<int32_t> out_counts,
+                           int slot_stride_tokens, Stream) override {
+        std::lock_guard lock(mu_);
+        std::fill(out_counts.begin(), out_counts.end(), 0);
+        if (!handle.pending) return;
+        ++neural_end_calls;
+        for (std::size_t i = 0; i < pending_slots_.size() && i < out_counts.size(); ++i) {
+            const draft::ProposeSlot& req = pending_slots_[i];
+            const int32_t tag = (req.slot_id >= 0 && req.slot_id < 64)
+                                    ? slot_tag_[static_cast<std::size_t>(req.slot_id)]
+                                    : 0;
+            const int take = std::min({req.max_draft_tokens, max_tokens_, slot_stride_tokens});
+            const std::size_t base = i * static_cast<std::size_t>(slot_stride_tokens);
+            for (int k = 0; k < take; ++k) {
+                out_tokens[base + static_cast<std::size_t>(k)] =
+                    (tag * 10 + req.token_pos + 1 + k) % 900 + 1;
+                out_confs[base + static_cast<std::size_t>(k)] = 0.92f;
+            }
+            out_counts[i] = take;
+        }
+        pending_slots_.clear();
+    }
+
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+                       std::span<int32_t> out_tokens, std::span<float> out_confs,
+                       std::span<int32_t> out_counts, int slot_stride_tokens, Stream) override {
+        std::lock_guard lock(mu_);
+        std::fill(out_counts.begin(), out_counts.end(), 0);
+        if (source != draft::Source::suffix) return;
+        for (std::size_t i = 0; i < slots.size() && i < out_counts.size(); ++i) {
+            const draft::ProposeSlot& req = slots[i];
+            const int32_t tag = (req.slot_id >= 0 && req.slot_id < 64)
+                                    ? slot_tag_[static_cast<std::size_t>(req.slot_id)]
+                                    : 0;
+            if (!strong_suffix_all && tag != strong_suffix_tag) continue;
+            const int take = std::min({req.max_draft_tokens, max_tokens_, slot_stride_tokens});
+            const std::size_t base = i * static_cast<std::size_t>(slot_stride_tokens);
+            for (int k = 0; k < take; ++k) {
+                out_tokens[base + static_cast<std::size_t>(k)] =
+                    (tag * 10 + req.token_pos + 1 + k) % 900 + 1;
+                out_confs[base + static_cast<std::size_t>(k)] = 0.90f;
+            }
+            out_counts[i] = take;
+        }
+    }
+
+    std::mutex mu_;
+    int max_neural_slots_ = 4;
+    int max_suffix_slots_ = 4;
+    int max_tokens_ = 7;
+    int32_t strong_suffix_tag = -1;
+    bool strong_suffix_all = false;
+    int neural_begin_calls = 0;
+    int neural_end_calls = 0;
+    int last_neural_slot_count = 0;
+    int last_verify_row_cap = 0;
+    std::vector<int32_t> reset_slot_calls;
+    std::array<int32_t, 64> slot_tag_{};
+    std::vector<draft::ProposeSlot> pending_slots_;
+};
+
+void test_batch_draft_overlap_cancel_safety() {
+    auto expected_tokens = [](int32_t tag, int prompt_len, int count) {
+        std::vector<int32_t> out;
+        out.reserve(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            out.push_back((tag * 10 + prompt_len + i) % 900 + 1);
+        }
+        return out;
+    };
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 4,
+                                     .recommended_max_slots = 4,
+                                     .max_kv_pages = 256,
+                                     .mapped_kv_pages = 256,
+                                     .checkpoint_slots = 0,
+                                     .max_neural_spec_slots = 4,
+                                     .max_suffix_spec_slots = 4,
+                                     .max_spec_verify_rows = 32,
+                                     .has_offloaded_experts = false};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({4, 256, 256, 0, 32});
+        runtime.poison_tag = 44;
+        runtime.poison_at_pos = 18;
+        OverlapTestDrafter drafter(4, 4, 7);
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 128;
+        cfg.use_multi_slot_spec = true;
+        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+        constexpr int k_prompt_len = 16;
+        constexpr int k_gen_tokens = 24;
+        const std::array<int32_t, 4> tags = {11, 22, 33, 44};
+        std::array<std::vector<int32_t>, 4> emitted{};
+        std::array<GenerateStats, 4> stats{};
+        std::array<bool, 4> threw{};
+        std::atomic<int> ready{0};
+        std::vector<std::thread> workers;
+
+        for (int idx = 0; idx < 4; ++idx) {
+            workers.emplace_back([&, idx] {
+                std::vector<int32_t> prompt(static_cast<std::size_t>(k_prompt_len), tags[static_cast<std::size_t>(idx)]);
+                std::vector<int32_t> stop_ids;
+                if (idx == 2) {
+                    const auto ref = expected_tokens(tags[2], k_prompt_len, k_gen_tokens);
+                    stop_ids.push_back(ref[5]);
+                }
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+                try {
+                    stats[static_cast<std::size_t>(idx)] = loop.generate(
+                        Prompt{.ids = prompt}, k_gen_tokens, Sampling{}, stop_ids,
+                        [&, idx](std::span<const int32_t> chunk) -> bool {
+                            auto& dst = emitted[static_cast<std::size_t>(idx)];
+                            dst.insert(dst.end(), chunk.begin(), chunk.end());
+                            if (idx == 1 && dst.size() >= 4) return false;
+                            return true;
+                        });
+                } catch (...) {
+                    threw[static_cast<std::size_t>(idx)] = true;
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+
+        SEPPIA_TEST_CHECK(!threw[0]);
+        SEPPIA_TEST_CHECK(!threw[1]);
+        SEPPIA_TEST_CHECK(!threw[2]);
+        SEPPIA_TEST_CHECK(threw[3]);
+
+        SEPPIA_TEST_CHECK(emitted[0] == expected_tokens(tags[0], k_prompt_len, k_gen_tokens));
+        SEPPIA_TEST_EQ(stats[0].finish, FinishReason::length);
+        SEPPIA_TEST_EQ(stats[1].finish, FinishReason::cancelled);
+        SEPPIA_TEST_CHECK(emitted[1].size() >= 4 && emitted[1].size() < static_cast<std::size_t>(k_gen_tokens));
+        SEPPIA_TEST_EQ(stats[2].finish, FinishReason::stop);
+        SEPPIA_TEST_EQ(emitted[2].size(), std::size_t{6});
+        SEPPIA_TEST_CHECK(emitted[2] == expected_tokens(tags[2], k_prompt_len, 6));
+        SEPPIA_TEST_CHECK(runtime.spec_verify_steps > 0);
+        SEPPIA_TEST_CHECK(drafter.neural_begin_calls > 0);
+        SEPPIA_TEST_CHECK(!drafter.reset_slot_calls.empty());
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 4,
+                                     .recommended_max_slots = 4,
+                                     .max_kv_pages = 256,
+                                     .mapped_kv_pages = 256,
+                                     .checkpoint_slots = 0,
+                                     .max_neural_spec_slots = 4,
+                                     .max_suffix_spec_slots = 4,
+                                     .max_spec_verify_rows = 32,
+                                     .has_offloaded_experts = false};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({4, 256, 256, 0, 32});
+        OverlapTestDrafter drafter(4, 4, 7);
+        drafter.strong_suffix_all = true;
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 128;
+        cfg.use_multi_slot_spec = true;
+        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+        std::array<std::vector<int32_t>, 2> emitted{};
+        std::atomic<int> ready{0};
+        std::vector<std::thread> workers;
+        for (int idx = 0; idx < 2; ++idx) {
+            workers.emplace_back([&, idx] {
+                std::vector<int32_t> prompt(16, 60 + idx);
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+                (void)loop.generate(Prompt{.ids = prompt}, 16, Sampling{}, {},
+                                    [&, idx](std::span<const int32_t> chunk) {
+                                        auto& dst = emitted[static_cast<std::size_t>(idx)];
+                                        dst.insert(dst.end(), chunk.begin(), chunk.end());
+                                        return true;
+                                    });
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        SEPPIA_TEST_EQ(drafter.neural_begin_calls, 0);
+        SEPPIA_TEST_CHECK(runtime.spec_verify_steps > 0);
+        SEPPIA_TEST_CHECK(emitted[0] == expected_tokens(60, 16, 16));
+        SEPPIA_TEST_CHECK(emitted[1] == expected_tokens(61, 16, 16));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1168,5 +1420,6 @@ int main() {
         test_loop_3tier_warm_bg_park_force_park_and_restart();
         test_loop_min_checkpoint_gate();
         test_loop_host_ram_demotion_and_no_periodic_thrash();
+        test_batch_draft_overlap_cancel_safety();
     });
 }

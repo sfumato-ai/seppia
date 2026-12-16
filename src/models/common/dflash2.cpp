@@ -433,13 +433,14 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                              c.stream, nullptr);
                 }
             }
-        } else if (seppia::kernels::dense::supports_gemv_topk(hw, strip_max, top_k)) {
+        } else if (seppia::kernels::dense::supports_gemv_topk(hw, std::min(num_pred, 32), top_k)) {
+            constexpr int k_gemv_topk_chunk_rows = 32;
             const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(v.valid_vocab);
             auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
             auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
             if (!c.is_measuring()) {
-                for (int m_off = 0; m_off < num_pred; m_off += 8) {
-                    const int chunk = std::min(8, num_pred - m_off);
+                for (int m_off = 0; m_off < num_pred; m_off += k_gemv_topk_chunk_rows) {
+                    const int chunk = std::min(k_gemv_topk_chunk_rows, num_pred - m_off);
                     seppia::kernels::dense::gemv_topk(
                         pred_hidden.data +
                             static_cast<std::size_t>(m_off) * static_cast<std::size_t>(hidden),

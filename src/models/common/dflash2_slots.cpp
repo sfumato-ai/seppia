@@ -66,12 +66,108 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     batch_io_pinned_ =
         pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(sizeof(BatchDeviceParams));
 
+    if (embed_on_host_) {
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+        const std::size_t stage_bytes = static_cast<std::size_t>(k_max_batch_draft_rows) * row_bytes;
+        auto embed_pinned = cuda::try_pin(stage_bytes);
+        if (!embed_pinned) {
+            perf::state().note("unpinned_host",
+                               "dflash2: batch embed stage fell back to pageable host RAM");
+        }
+        batch_embed_host_stage_ = embed_pinned ? std::move(*embed_pinned)
+                                               : cuda::PinnedHost::unpinned(stage_bytes);
+        const auto* mask_row = static_cast<const std::byte*>(shared_.embed.data) +
+                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
+        auto* host_stage = batch_embed_host_stage_.data();
+        for (int row = 0; row < k_max_batch_draft_rows; ++row) {
+            std::memcpy(host_stage + static_cast<std::size_t>(row) * row_bytes, mask_row,
+                        row_bytes);
+        }
+    } else {
+        batch_embed_host_stage_.reset();
+    }
+
     if (!batch_draft_done_) batch_draft_done_ = cuda::Event::create();
+}
+
+void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                         std::size_t vram_floor_bytes) {
+    last_stream_ = stream;
+    if (!use_cuda_graphs_ || cfg_.num_layers > k_max_batch_layers || slot_counts.empty()) return;
+    if (batch_io_pinned_.data() == nullptr || !batch_draft_done_) {
+        init_slots(slot_count_, 0, stream);
+    }
+
+    kernels::prewarm_topk_attributes();
+    sync_active_shortlist(stream);
+
+    constexpr std::size_t k_graph_warm_headroom_bytes = std::size_t{256} << 20;
+    auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
+    bool warmed_any = false;
+
+    for (int active_slot_count : slot_counts) {
+        if (active_slot_count <= 0 || active_slot_count > slot_count_) continue;
+        const int block_tokens = batch_block_size(active_slot_count, verify_row_cap, cfg_.block_size);
+        const BatchGraphKey key{active_slot_count, block_tokens, active_tier_};
+        if (batch_draft_graphs_.contains(key)) continue;
+
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            break;
+        }
+        if (free_bytes < vram_floor_bytes + k_graph_warm_headroom_bytes) {
+            perf::state().note("graph_warm_clamped",
+                               "dflash2: stopped boot slot graph pre-warm at VRAM floor");
+            break;
+        }
+
+        BatchDeviceInputs& host_in = host_params->in;
+        host_in = {};
+        host_in.num_slots = active_slot_count;
+        host_in.block_size = block_tokens;
+        for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
+            host_in.anchor_tokens[batch_idx] = cfg_.mask_token_id;
+            host_in.prefix_lens[batch_idx] = 0;
+            host_in.temperatures[batch_idx] = 0.0f;
+            host_in.rng_seeds[batch_idx] = 0;
+            host_in.rng_counters[batch_idx] = 0;
+            host_in.has_gumbel[batch_idx] = 0;
+            for (int pos = 0; pos < block_tokens; ++pos) {
+                host_in.block_ids[batch_idx * block_tokens + pos] = cfg_.mask_token_id;
+            }
+            for (int layer = 0; layer < cfg_.num_layers; ++layer) {
+                host_in.k_rings[layer][batch_idx] = slot_layer_k_ring(batch_idx, layer);
+                host_in.v_rings[layer][batch_idx] = slot_layer_v_ring(batch_idx, layer);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
+                                   cudaMemcpyHostToDevice, stream));
+
+        auto run_pass = [&]() {
+            nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            run_draft_pass(ctx, active_tier_, false, active_slot_count, block_tokens);
+        };
+        run_pass();
+        cuda::sync_setup(stream);
+        (void)model::capture_only(batch_draft_graphs_, key, stream, run_pass);
+        warmed_any = true;
+    }
+
+    if (warmed_any) {
+        CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
+        cuda::sync_setup(stream);
+    }
 }
 
 void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
     last_stream_ = stream;
     if (slot_id < 0 || slot_id >= slot_count_) return;
+    if (batch_pending_slots_ > 0 && batch_draft_done_) {
+        batch_draft_done_.wait(stream);
+    }
     if (slot_id == 0) {
         reset(stream);
         return;
@@ -210,6 +306,9 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
                                                        std::span<const draft::ProposeSlot> slots,
                                                        int verify_row_cap, Stream stream) {
     last_stream_ = stream;
+    if (batch_pending_slots_ > 0 && batch_draft_done_) {
+        cuda::sync_download(batch_draft_done_);
+    }
     batch_pending_slots_ = 0;
     if (source != draft::Source::neural || slots.empty() || cfg_.num_layers > k_max_batch_layers) {
         return {};
@@ -269,17 +368,39 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
     }
 
     if (embed_on_host_) {
-        if (staged_embed_block_tokens_ != block_tokens) reset_staged_embed_anchors(stream);
         const std::size_t row_bytes =
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
-        auto* dst_base = reinterpret_cast<std::byte*>(embed_stage_dev_);
         const auto* embed_base = static_cast<const std::byte*>(shared_.embed.data);
-        for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
-            const std::byte* anchor_row =
-                embed_base + static_cast<std::size_t>(host_in.anchor_tokens[batch_idx]) * row_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(
-                dst_base + static_cast<std::size_t>(batch_idx * block_tokens) * row_bytes,
-                anchor_row, row_bytes, cudaMemcpyHostToDevice, stream));
+        const auto* mask_row = embed_base + static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
+        const int total_rows = active_slot_count * block_tokens;
+        auto* host_stage = batch_embed_host_stage_.data();
+        if (host_stage != nullptr && total_rows <= k_max_batch_draft_rows) {
+            for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
+                const int row_base = batch_idx * block_tokens;
+                const std::byte* anchor_row =
+                    embed_base +
+                    static_cast<std::size_t>(host_in.anchor_tokens[batch_idx]) * row_bytes;
+                std::memcpy(host_stage + static_cast<std::size_t>(row_base) * row_bytes, anchor_row,
+                            row_bytes);
+                for (int pos = 1; pos < block_tokens; ++pos) {
+                    std::memcpy(host_stage + static_cast<std::size_t>(row_base + pos) * row_bytes,
+                                mask_row, row_bytes);
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_, host_stage,
+                                       static_cast<std::size_t>(total_rows) * row_bytes,
+                                       cudaMemcpyHostToDevice, stream));
+        } else {
+            if (staged_embed_block_tokens_ != block_tokens) reset_staged_embed_anchors(stream);
+            auto* dst_base = reinterpret_cast<std::byte*>(embed_stage_dev_);
+            for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
+                const std::byte* anchor_row =
+                    embed_base +
+                    static_cast<std::size_t>(host_in.anchor_tokens[batch_idx]) * row_bytes;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    dst_base + static_cast<std::size_t>(batch_idx * block_tokens) * row_bytes,
+                    anchor_row, row_bytes, cudaMemcpyHostToDevice, stream));
+            }
         }
         staged_embed_block_tokens_ = block_tokens;
         staged_embed_slot_count_ = active_slot_count;
@@ -294,11 +415,8 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
         run_draft_pass(ctx, active_tier_, false, active_slot_count, block_tokens);
     };
     if (use_cuda_graphs_) {
+        kernels::prewarm_topk_attributes();
         const BatchGraphKey key{active_slot_count, block_tokens, active_tier_};
-        if (!batch_draft_graphs_.contains(key)) {
-            run_pass();
-            cuda::sync_setup(stream);
-        }
         const auto replay = model::capture_or_replay(batch_draft_graphs_, key, stream, run_pass);
         if (replay.status == model::GraphReplay::fallback) {
             perf::state().note("dflash2_batch_graph_fallback",

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 namespace seppia::dflash2::kernels {
@@ -1550,6 +1551,191 @@ q4_topk_mma_kernel(const Q4RowTile64* __restrict__ q4_tiles, int cols, int prefi
 
     __syncthreads();
     for (int i = tid; i < M * top_k; i += k_threads) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        const std::size_t off =
+            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(total_chunks) +
+             static_cast<std::size_t>(blockIdx.x)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        stage_vals[off] = sm_vals[pm][pk];
+        stage_ids[off] = sm_ids[pm][pk];
+    }
+}
+
+template <int MB>
+__global__ void __launch_bounds__(128, (MB == 4) ? 2 : 4)
+q4_topk_mma_batched_kernel(const Q4RowTile64* __restrict__ q4_tiles, int cols, int prefix_vocab,
+                           int m, int top_k, const int32_t* __restrict__ q8_qs,
+                           const float* __restrict__ q8_d, float* __restrict__ stage_vals,
+                           int32_t* __restrict__ stage_ids, int total_chunks) {
+    constexpr int k_warps = 4;
+    constexpr int k_threads = k_warps * 32;
+    constexpr int k_m_cap = MB * 8;
+    __shared__ float sm_red[k_warps][8][17];
+    __shared__ float sm_vals[k_m_cap][k_q4_max_top_k];
+    __shared__ int32_t sm_ids[k_m_cap][k_q4_max_top_k];
+    __shared__ float sm_kth_v[k_m_cap];
+    __shared__ int32_t sm_kth_i[k_m_cap];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nblocks = cols >> 5;
+    for (int i = tid; i < m * top_k; i += k_threads) {
+        const int pm = i / top_k;
+        const int pk = i - pm * top_k;
+        sm_vals[pm][pk] = -INFINITY;
+        sm_ids[pm][pk] = 0x7FFFFFFF;
+    }
+    if (tid < m) {
+        sm_kth_v[tid] = -INFINITY;
+        sm_kth_i[tid] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int col0 = 2 * t;
+    const int col1 = col0 + 1;
+    const int blk0 = (warp * nblocks) >> 2;
+    const int blk1 = ((warp + 1) * nblocks) >> 2;
+    const int n_tiles = (prefix_vocab + 15) >> 4;
+    const int tile_stride = static_cast<int>(gridDim.x);
+    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
+    const int mi = tid >> 4;
+    const int ri = tid & 15;
+    const int half_w = (tid >> 4) & 1;
+
+    for (int tile_idx = static_cast<int>(blockIdx.x); tile_idx < n_tiles; tile_idx += tile_stride) {
+        const Q4RowTile64* rt = q4_tiles + tile_idx;
+        float acc[MB][4];
+#pragma unroll
+        for (int mb = 0; mb < MB; ++mb) {
+            acc[mb][0] = 0.0f;
+            acc[mb][1] = 0.0f;
+            acc[mb][2] = 0.0f;
+            acc[mb][3] = 0.0f;
+        }
+
+        auto load_q_vec = [&](int blk) -> uint2 {
+            uint2 q;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if constexpr (seppia::kernels::l2::k_hinted<seppia::kernels::l2::Evict::first>) {
+                asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                             : "=r"(q.x), "=r"(q.y)
+                             : "l"(&rt->q[blk][lane]), "l"(wpol));
+            } else {
+                q = __ldg(&rt->q[blk][lane]);
+            }
+#else
+            (void)wpol;
+            q = __ldg(&rt->q[blk][lane]);
+#endif
+            return q;
+        };
+
+        if (blk0 < blk1) {
+            uint2 q_cur = load_q_vec(blk0);
+            uint32_t d_cur = __ldg(&rt->d[blk0][rg]);
+#pragma unroll 2
+            for (int blk = blk0; blk < blk1; ++blk) {
+                uint2 q_next{};
+                uint32_t d_next = 0u;
+                if (blk + 1 < blk1) {
+                    q_next = load_q_vec(blk + 1);
+                    d_next = __ldg(&rt->d[blk + 1][rg]);
+                }
+                const uint32_t a[4] = {
+                    static_cast<uint32_t>(
+                        __vsub4(static_cast<int>((q_cur.x >> 0) & 0x0F0F0F0Fu), 0x08080808)),
+                    static_cast<uint32_t>(
+                        __vsub4(static_cast<int>((q_cur.y >> 0) & 0x0F0F0F0Fu), 0x08080808)),
+                    static_cast<uint32_t>(
+                        __vsub4(static_cast<int>((q_cur.x >> 4) & 0x0F0F0F0Fu), 0x08080808)),
+                    static_cast<uint32_t>(
+                        __vsub4(static_cast<int>((q_cur.y >> 4) & 0x0F0F0F0Fu), 0x08080808)),
+                };
+                const float2 dw = __half22float2(*reinterpret_cast<const __half2*>(&d_cur));
+#pragma unroll
+                for (int mb = 0; mb < MB; ++mb) {
+                    const int row_x = mb * 8 + rg;
+                    const std::size_t q_off =
+                        (static_cast<std::size_t>(row_x) * static_cast<std::size_t>(nblocks) +
+                         static_cast<std::size_t>(blk)) *
+                        8u;
+                    const uint32_t b0 =
+                        (row_x < m) ? static_cast<uint32_t>(__ldg(q8_qs + q_off + t)) : 0u;
+                    const uint32_t b1 =
+                        (row_x < m) ? static_cast<uint32_t>(__ldg(q8_qs + q_off + 4 + t)) : 0u;
+                    int32_t d_int[4] = {0, 0, 0, 0};
+                    seppia::kernels::mma_m16n8k32_s8(d_int, a, b0, b1);
+
+                    const int c0 = mb * 8 + col0;
+                    const int c1 = mb * 8 + col1;
+                    const float xd0 =
+                        (c0 < m) ? __ldg(q8_d + static_cast<std::size_t>(c0) * nblocks + blk)
+                                 : 0.0f;
+                    const float xd1 =
+                        (c1 < m) ? __ldg(q8_d + static_cast<std::size_t>(c1) * nblocks + blk)
+                                 : 0.0f;
+                    acc[mb][0] = fmaf(dw.x * xd0, static_cast<float>(d_int[0]), acc[mb][0]);
+                    acc[mb][1] = fmaf(dw.x * xd1, static_cast<float>(d_int[1]), acc[mb][1]);
+                    acc[mb][2] = fmaf(dw.y * xd0, static_cast<float>(d_int[2]), acc[mb][2]);
+                    acc[mb][3] = fmaf(dw.y * xd1, static_cast<float>(d_int[3]), acc[mb][3]);
+                }
+                q_cur = q_next;
+                d_cur = d_next;
+            }
+        }
+
+        const int r0 = tile_idx * 16;
+        const int row_id = r0 + ri;
+#pragma unroll
+        for (int mb = 0; mb < MB; ++mb) {
+            const int c0 = mb * 8 + col0;
+            const int c1 = mb * 8 + col1;
+            if (c0 < m) {
+                sm_red[warp][col0][rg] = acc[mb][0];
+                sm_red[warp][col0][rg + 8] = acc[mb][2];
+            }
+            if (c1 < m) {
+                sm_red[warp][col1][rg] = acc[mb][1];
+                sm_red[warp][col1][rg + 8] = acc[mb][3];
+            }
+            __syncthreads();
+
+            const int row_m = mb * 8 + mi;
+            const bool active = (row_m < m) && (row_id < prefix_vocab);
+            const float sum =
+                active ? ((sm_red[0][mi][ri] + sm_red[1][mi][ri]) +
+                          (sm_red[2][mi][ri] + sm_red[3][mi][ri]))
+                       : -INFINITY;
+            const bool beat = active && seppia::kernels::common::topk_better(
+                                            sum, row_id, sm_kth_v[row_m], sm_kth_i[row_m]);
+            const uint32_t hit = __ballot_sync(0xFFFFFFFFu, beat);
+            if (hit != 0u) {
+                if (active) sm_red[0][mi][ri] = sum;
+                __syncwarp();
+                const uint32_t m_bits = (hit >> (half_w * 16)) & 0xFFFFu;
+                if (ri == 0 && m_bits != 0u) {
+                    uint32_t bits = m_bits;
+                    while (bits != 0u) {
+                        const int k_idx = __ffs(static_cast<int>(bits)) - 1;
+                        bits &= (bits - 1u);
+                        seppia::kernels::common::insert_topk_smem(
+                            sm_vals[row_m], sm_ids[row_m], top_k, sm_red[0][mi][k_idx],
+                            r0 + k_idx);
+                    }
+                    sm_kth_v[row_m] = sm_vals[row_m][top_k - 1];
+                    sm_kth_i[row_m] = sm_ids[row_m][top_k - 1];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = tid; i < m * top_k; i += k_threads) {
         const int pm = i / top_k;
         const int pk = i - pm * top_k;
         const std::size_t off =
@@ -3736,13 +3922,51 @@ void repack_q6k_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_
 }
 
 template <int MM>
+void launch_q4_hot_tail_m(int k, int prefix_vocab, const weights::Dense& hot_w, int total_vocab,
+                          int top_k, int q4_blocks, int hot_blocks, int total_chunks,
+                          const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
+                          int32_t* stage_ids, Stream stream) {
+    if (hot_blocks <= 0) return;
+    const int hot_count = total_vocab - prefix_vocab;
+    if (hot_w.layout == weights::DenseLayout::s8tc_16x32) {
+        if (hot_count <= hot_blocks * 4 && top_k >= 4) {
+            s8tc_q6k_hot_tail_fast_kernel<MM><<<static_cast<unsigned>(hot_blocks), 128, 0, stream>>>(
+                static_cast<const S8tcQ6KTileView*>(hot_w.data), hot_w.row_map, k, total_vocab,
+                top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, prefix_vocab, q4_blocks,
+                total_chunks);
+        } else {
+            auto hfn = s8tc_q6k_hot_tail_topk_kernel<MM>;
+            static const cudaError_t hcarve =
+                cudaFuncSetAttribute(hfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            CUDA_CHECK(hcarve);
+            hfn<<<static_cast<unsigned>(hot_blocks), 256, 0, stream>>>(
+                static_cast<const S8tcQ6KTileView*>(hot_w.data), hot_w.row_map, k, total_vocab,
+                top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, prefix_vocab, q4_blocks,
+                total_chunks);
+        }
+    } else if constexpr (MM >= 2) {
+        const auto* w_bytes = static_cast<const uint8_t*>(hot_w.data);
+        launch_q6k_topk_cpasync<MM, 1>(dim3(static_cast<unsigned>(hot_blocks)), stream, w_bytes,
+                                       hot_w.row_map, k, total_vocab, top_k, q8_qs_ws, q8_d_ws,
+                                       stage_vals, stage_ids, prefix_vocab, q4_blocks,
+                                       total_chunks);
+    } else {
+        const auto* w_bytes = static_cast<const uint8_t*>(hot_w.data);
+        q6k_topk_kernel<1, seppia::kernels::l2::Evict::first>
+            <<<static_cast<unsigned>(hot_blocks), 256, 0, stream>>>(
+                w_bytes, hot_w.row_map, k, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
+                stage_ids);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int MM>
 void launch_q4_topk_m(int k, const Q4RowTile64* q4_tiles, int prefix_vocab,
                       const weights::Dense& hot_w, int total_vocab, int top_k,
                       const int32_t* q8_qs_ws, const float* q8_d_ws, float* stage_vals,
                       int32_t* stage_ids, Stream stream) {
     const int q4_blocks = q4_topk_blocks(prefix_vocab);
-    const int hot_count = total_vocab - prefix_vocab;
-    const int hot_blocks = q4_hot_tail_blocks(hot_count);
+    const int hot_blocks = q4_hot_tail_blocks(total_vocab - prefix_vocab);
     const int total_chunks = q4_blocks + hot_blocks;
     auto fn = q4_topk_mma_kernel<MM, 64>;
     static const cudaError_t carve =
@@ -3751,32 +3975,69 @@ void launch_q4_topk_m(int k, const Q4RowTile64* q4_tiles, int prefix_vocab,
     fn<<<static_cast<unsigned>(q4_blocks), 128, 0, stream>>>(
         q4_tiles, k, prefix_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, total_chunks);
     CUDA_CHECK(cudaGetLastError());
-    if (hot_blocks > 0) {
-        if (hot_w.layout == weights::DenseLayout::s8tc_16x32) {
-            if (hot_count <= hot_blocks * 4 && top_k >= 4) {
-                s8tc_q6k_hot_tail_fast_kernel<MM><<<static_cast<unsigned>(hot_blocks), 128, 0, stream>>>(
-                    static_cast<const S8tcQ6KTileView*>(hot_w.data), hot_w.row_map, k, total_vocab,
-                    top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, prefix_vocab, q4_blocks,
-                    total_chunks);
-            } else {
-                auto hfn = s8tc_q6k_hot_tail_topk_kernel<MM>;
-                static const cudaError_t hcarve =
-                    cudaFuncSetAttribute(hfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                CUDA_CHECK(hcarve);
-                hfn<<<static_cast<unsigned>(hot_blocks), 256, 0, stream>>>(
-                    static_cast<const S8tcQ6KTileView*>(hot_w.data), hot_w.row_map, k, total_vocab,
-                    top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, prefix_vocab, q4_blocks,
-                    total_chunks);
-            }
-        } else {
-            const auto* w_bytes = static_cast<const uint8_t*>(hot_w.data);
-            launch_q6k_topk_cpasync<MM, 1>(dim3(static_cast<unsigned>(hot_blocks)), stream, w_bytes,
-                                           hot_w.row_map, k, total_vocab, top_k, q8_qs_ws, q8_d_ws,
-                                           stage_vals, stage_ids, prefix_vocab, q4_blocks,
-                                           total_chunks);
+    launch_q4_hot_tail_m<MM>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks,
+                             total_chunks, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream);
+}
+
+void launch_q4_hot_tail_batched(int m, int k, int prefix_vocab, const weights::Dense& hot_w,
+                                int total_vocab, int top_k, int q4_blocks, int hot_blocks,
+                                int total_chunks, const int32_t* q8_qs_ws, const float* q8_d_ws,
+                                float* stage_vals, int32_t* stage_ids, Stream stream) {
+    if (hot_blocks <= 0) return;
+    const int nblocks = k >> 5;
+    int h_off = 0;
+    while (h_off < m) {
+        const int rem = m - h_off;
+        const int chunk = (rem == 9) ? 5 : std::min(8, rem);
+        const int32_t* qs_p = q8_qs_ws + static_cast<std::size_t>(h_off) * nblocks * 8u;
+        const float* d_p = q8_d_ws + static_cast<std::size_t>(h_off) * nblocks;
+        float* sv_p = stage_vals + static_cast<std::size_t>(h_off) * total_chunks * top_k;
+        int32_t* si_p = stage_ids + static_cast<std::size_t>(h_off) * total_chunks * top_k;
+        switch (chunk) {
+            case 2: launch_q4_hot_tail_m<2>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p, stream); break;
+            case 3: launch_q4_hot_tail_m<3>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p, stream); break;
+            case 4: launch_q4_hot_tail_m<4>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p, stream); break;
+            case 5: launch_q4_hot_tail_m<5>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p, stream); break;
+            case 6: launch_q4_hot_tail_m<6>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p, stream); break;
+            case 7: launch_q4_hot_tail_m<7>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p, stream); break;
+            case 8: launch_q4_hot_tail_m<8>(k, prefix_vocab, hot_w, total_vocab, top_k, q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p, stream); break;
+            default: SEPPIA_CHECK(false, "dflash2::q4_lm_head_topk: hot-tail chunk must be in 2..8");
         }
-        CUDA_CHECK(cudaGetLastError());
+        h_off += chunk;
     }
+}
+
+template <int MM>
+void prewarm_topk_m() noexcept {
+    (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(s8tc_q6k_hot_tail_topk_kernel<MM>),
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if constexpr (MM >= 2) {
+        (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(q4_topk_mma_kernel<MM, 64>),
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(
+            reinterpret_cast<const void*>(
+                q6k_topk_mma_cpasync_kernel<MM, 1, false, seppia::kernels::l2::Evict::first>),
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(
+            reinterpret_cast<const void*>(
+                q6k_topk_mma_cpasync_kernel<MM, 1, true, seppia::kernels::l2::Evict::first>),
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    }
+}
+
+void prewarm_topk_attributes() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        prewarm_topk_m<1>();
+        prewarm_topk_m<2>();
+        prewarm_topk_m<3>();
+        prewarm_topk_m<4>();
+        prewarm_topk_m<5>();
+        prewarm_topk_m<6>();
+        prewarm_topk_m<7>();
+        prewarm_topk_m<8>();
+        (void)cudaGetLastError();
+    });
 }
 
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
@@ -3796,25 +4057,42 @@ void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles,
     CUDA_CHECK(cudaGetLastError());
 
     const auto* tiles = static_cast<const Q4RowTile64*>(q4_tiles);
-    const int total_chunks = q4_topk_blocks(prefix_vocab) + q4_hot_tail_blocks(total_vocab - prefix_vocab);
+    const int q4_blocks = q4_topk_blocks(prefix_vocab);
+    const int hot_blocks = q4_hot_tail_blocks(total_vocab - prefix_vocab);
+    const int total_chunks = q4_blocks + hot_blocks;
+    if (m <= 8) {
+        switch (m) {
+            case 2: launch_q4_topk_m<2>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream); break;
+            case 3: launch_q4_topk_m<3>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream); break;
+            case 4: launch_q4_topk_m<4>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream); break;
+            case 5: launch_q4_topk_m<5>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream); break;
+            case 6: launch_q4_topk_m<6>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream); break;
+            case 7: launch_q4_topk_m<7>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream); break;
+            case 8: launch_q4_topk_m<8>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids, stream); break;
+            default: SEPPIA_CHECK(false, "dflash2::q4_lm_head_topk: chunk must be in 2..8");
+        }
+        return;
+    }
+
     int m_off = 0;
     while (m_off < m) {
         const int rem = m - m_off;
-        const int chunk = (rem == 9) ? 5 : std::min(8, rem);
+        const int chunk = (rem == 33) ? 16 : std::min(32, rem);
         const int32_t* qs_p = q8_qs_ws + static_cast<std::size_t>(m_off) * nblocks * 8u;
         const float* d_p = q8_d_ws + static_cast<std::size_t>(m_off) * nblocks;
         float* sv_p = stage_vals + static_cast<std::size_t>(m_off) * total_chunks * top_k;
         int32_t* si_p = stage_ids + static_cast<std::size_t>(m_off) * total_chunks * top_k;
-        switch (chunk) {
-            case 2: launch_q4_topk_m<2>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, qs_p, d_p, sv_p, si_p, stream); break;
-            case 3: launch_q4_topk_m<3>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, qs_p, d_p, sv_p, si_p, stream); break;
-            case 4: launch_q4_topk_m<4>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, qs_p, d_p, sv_p, si_p, stream); break;
-            case 5: launch_q4_topk_m<5>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, qs_p, d_p, sv_p, si_p, stream); break;
-            case 6: launch_q4_topk_m<6>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, qs_p, d_p, sv_p, si_p, stream); break;
-            case 7: launch_q4_topk_m<7>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, qs_p, d_p, sv_p, si_p, stream); break;
-            case 8: launch_q4_topk_m<8>(k, tiles, prefix_vocab, hot_q6k_w, total_vocab, top_k, qs_p, d_p, sv_p, si_p, stream); break;
-            default: SEPPIA_CHECK(false, "dflash2::q4_lm_head_topk: chunk must be in 2..8");
+        if (chunk <= 16) {
+            q4_topk_mma_batched_kernel<2><<<static_cast<unsigned>(q4_blocks), 128, 0, stream>>>(
+                tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p, total_chunks);
+        } else {
+            q4_topk_mma_batched_kernel<4><<<static_cast<unsigned>(q4_blocks), 128, 0, stream>>>(
+                tiles, k, prefix_vocab, chunk, top_k, qs_p, d_p, sv_p, si_p, total_chunks);
         }
+        CUDA_CHECK(cudaGetLastError());
+        launch_q4_hot_tail_batched(chunk, k, prefix_vocab, hot_q6k_w, total_vocab, top_k,
+                                   q4_blocks, hot_blocks, total_chunks, qs_p, d_p, sv_p, si_p,
+                                   stream);
         m_off += chunk;
     }
 }

@@ -352,12 +352,21 @@ SpecStats Qwen4Runtime::run_spec_decode(
         !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= kernels::head::pruned::k_max_top_k;
 
-    const bool supports_tree_verify =
-        drafter.supports_tree_mode() && !weights_->embed_on_host &&
-        (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
-        (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16 ||
-         kv::is_sealed(state_->kv_fmt)) &&
-        !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
+    const bool tree_kv_ok = state_->kv_fmt == kv::Format::fp8 ||
+                            state_->kv_fmt == kv::Format::bf16 || kv::is_sealed(state_->kv_fmt);
+    const bool tree_ple_ok = !state_->has_ple || weights_->ple_uva_dev_ptr != nullptr;
+    const bool tree_head_ok = supports_fast_greedy || supports_fast_topk;
+    const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
+                                      tree_ple_ok && tree_kv_ok && !modifier.is_active() &&
+                                      tree_head_ok;
+    if (drafter.supports_tree_mode() && !supports_tree_verify) {
+        const char* reason = weights_->embed_on_host ? "embed_on_host (UVA unavailable)"
+                           : !tree_ple_ok            ? "PLE without UVA"
+                           : !tree_kv_ok             ? "unsupported KV format"
+                           : modifier.is_active()    ? "active logit modifiers"
+                                                     : "head path requires dense logits";
+        perf::state().note("tree_verify_disabled", reason);
+    }
     const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;

@@ -389,6 +389,7 @@ struct State {
     cuda::PinnedHost batch_io_pinned;
     int32_t* host_batch_tokens_pinned = nullptr;
     int32_t* host_slot_ple_prev_pinned = nullptr;
+    __nv_bfloat16* host_batch_embed_stage_pinned = nullptr;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;
@@ -541,6 +542,9 @@ class Qwen4Runtime final : public ModelRuntime {
 
     BatchSpec batch_spec() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override;
     int grow_kv_pages(int target_pages) override;
     int shrink_kv_pages(int target_pages) override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;

@@ -336,6 +336,33 @@ class LiveEngine final : public Engine {
         }
 
         const models::BatchSpec bspec = runtime_->batch_spec();
+        if (cfg.use_cuda_graphs) {
+            std::vector<int> warm_slot_buckets;
+            for (int bucket : {1, 2, 4}) {
+                if (bucket <= plan_res.pool.max_slots) warm_slot_buckets.push_back(bucket);
+            }
+            const int warm_verify_cap =
+                bspec.has_offloaded_experts
+                    ? std::min(plan_res.pool.max_spec_verify_rows, 20)
+                    : std::min(plan_res.pool.max_spec_verify_rows, 32);
+            std::vector<int> warm_verify_buckets;
+            for (int rows : {4, 8, 12, 16, 20, 24, 32}) {
+                if (rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
+            }
+            if (!warm_slot_buckets.empty()) {
+                runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
+            }
+            if (drafter_ != nullptr && plan_res.fitted_neural_slots > 0 && warm_verify_cap > 1) {
+                std::vector<int> warm_draft_slots;
+                for (int count : {1, 2, 3, 4}) {
+                    if (count <= plan_res.fitted_neural_slots) warm_draft_slots.push_back(count);
+                }
+                if (!warm_draft_slots.empty()) {
+                    drafter_->warm_slots(warm_draft_slots, warm_verify_cap, runtime_->stream(),
+                                         vram_floor);
+                }
+            }
+        }
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];

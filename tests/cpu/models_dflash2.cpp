@@ -307,8 +307,9 @@ void test_nn_ctx_measure_sizing() {
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_o, 8));
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_d, 8));
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_h, 7, 16));
+        SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_h, 32, 16));
         SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_o, 7, 16));
-        SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_h, 9, 16));
+        SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_h, 33, 16));
     }
     SEPPIA_TEST_EQ(seppia::kernels::dense::gemv_topk_blocks(200064),
                    seppia::kernels::dense::k_gemv_topk_max_blocks);

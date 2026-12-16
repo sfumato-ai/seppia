@@ -166,6 +166,9 @@ class ModelRuntime {
     virtual std::size_t finalize_reserve_bytes() const noexcept { return 0; }
     virtual BatchSpec batch_spec() const noexcept { return {}; }
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;
+    virtual void warm_batch_graphs(std::span<const int> /*slot_buckets*/,
+                                   std::span<const int> /*verify_row_buckets*/,
+                                   std::size_t /*vram_floor_bytes*/ = 0) {}
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) {
         const BatchSpec spec = batch_spec();
         const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;

@@ -147,13 +147,15 @@ struct GraphCache {
     }
 };
 
+namespace detail {
+
 template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
-GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                     cudaStream_t stream, RunFn&& run_capture,
-                                     MakePayloadFn&& make_payload,
-                                     GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+GraphCaptureResult capture_into_cache(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                      cudaStream_t stream, RunFn&& run_capture,
+                                      MakePayloadFn&& make_payload, bool launch_after_capture,
+                                      GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
     if (auto* hit = cache.find(key)) {
-        CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
+        if (launch_after_capture) CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
         if (out_entry) *out_entry = hit;
         return {GraphReplay::hit, nullptr};
     }
@@ -163,17 +165,17 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
         return {GraphReplay::fallback, cudaGetErrorName(begin_err)};
     }
 
-    detail::GraphHandle captured;
+    GraphHandle captured;
     cudaError_t end_err = cudaSuccess;
     {
-        detail::CaptureGuard cap_guard(stream);
+        CaptureGuard cap_guard(stream);
         try {
             run_capture();
-        } catch (const std::exception& e) {
+        } catch (const std::exception& exc) {
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             (void)cudaStreamGetCaptureInfo(stream, &cap_status, nullptr);
             if (cap_status != cudaStreamCaptureStatusInvalidated &&
-                !detail::is_capture_exception(e)) {
+                !is_capture_exception(exc)) {
                 throw;
             }
             cap_guard.disarm();
@@ -192,18 +194,37 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
         return {GraphReplay::fallback, cudaGetErrorName(end_err)};
     }
 
-    detail::GraphExecHandle exec_guard;
+    GraphExecHandle exec_guard;
     const cudaError_t inst_err = cudaGraphInstantiate(&exec_guard.exec, captured.graph, 0);
     if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
         (void)cudaGetLastError();
         return {GraphReplay::fallback, cudaGetErrorName(inst_err)};
     }
 
+    if (!launch_after_capture) {
+        const cudaError_t upload_err = cudaGraphUpload(exec_guard.exec, stream);
+        if (upload_err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return {GraphReplay::fallback, cudaGetErrorName(upload_err)};
+        }
+    }
+
     auto& inserted = cache.insert(key, exec_guard.exec, make_payload(), stream);
     const cudaGraphExec_t exec = exec_guard.release();
-    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    if (launch_after_capture) CUDA_CHECK(cudaGraphLaunch(exec, stream));
     if (out_entry) *out_entry = &inserted;
     return {GraphReplay::captured, nullptr};
+}
+
+}  // namespace detail
+
+template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
+GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                     cudaStream_t stream, RunFn&& run_capture,
+                                     MakePayloadFn&& make_payload,
+                                     GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+    return detail::capture_into_cache(cache, key, stream, std::forward<RunFn>(run_capture),
+                                      std::forward<MakePayloadFn>(make_payload), true, out_entry);
 }
 
 template <class Key, class Payload, std::size_t MaxEntries, class RunFn>
@@ -211,6 +232,22 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
                                      cudaStream_t stream, RunFn&& run_capture) {
     return capture_or_replay(cache, key, stream, std::forward<RunFn>(run_capture),
                              [] { return Payload{}; });
+}
+
+template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
+GraphCaptureResult capture_only(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                cudaStream_t stream, RunFn&& run_capture,
+                                MakePayloadFn&& make_payload,
+                                GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+    return detail::capture_into_cache(cache, key, stream, std::forward<RunFn>(run_capture),
+                                      std::forward<MakePayloadFn>(make_payload), false, out_entry);
+}
+
+template <class Key, class Payload, std::size_t MaxEntries, class RunFn>
+GraphCaptureResult capture_only(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                cudaStream_t stream, RunFn&& run_capture) {
+    return capture_only(cache, key, stream, std::forward<RunFn>(run_capture),
+                        [] { return Payload{}; });
 }
 
 }

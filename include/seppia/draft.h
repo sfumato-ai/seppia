@@ -196,6 +196,8 @@ class Drafter {
 
     virtual SlotCaps slot_caps() const noexcept { return {}; }
     virtual void init_slots(int /*neural_slots*/, int /*suffix_slots*/, Stream /*stream*/) {}
+    virtual void warm_slots(std::span<const int> /*slot_counts*/, int /*verify_row_cap*/,
+                            Stream /*stream*/, std::size_t /*vram_floor_bytes*/ = 0) {}
     virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
     virtual void retain_slot_prefix(int32_t /*slot_id*/, int /*prefix_tokens*/, Stream /*stream*/) {}
     virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,

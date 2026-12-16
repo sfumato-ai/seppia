@@ -721,9 +721,108 @@ void Qwen4Runtime::emit_batch_commit(const BatchCommitGraphKey& key, Stream stre
     }
 }
 
+void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
+                                     std::span<const int> verify_row_buckets,
+                                     std::size_t vram_floor_bytes) {
+    if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
+    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    if (state_->has_ple && !use_uva_ple) return;
+
+    constexpr std::size_t k_graph_warm_headroom_bytes = std::size_t{256} << 20;
+    auto has_warm_headroom = [&]() -> bool {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (free_bytes < vram_floor_bytes + k_graph_warm_headroom_bytes) {
+            perf::state().note("graph_warm_clamped",
+                               "qwen4: stopped boot batch graph pre-warm at VRAM floor");
+            return false;
+        }
+        return true;
+    };
+
+    Stream stream = stream_.get();
+    Stream commit_stream = state_->aux_stream ? state_->aux_stream.get() : stream;
+    const bool record_taps = drafter_ != nullptr && drafter_->has_taps() && num_taps_ > 0;
+
+    std::array<SlotInput, k_max_active_slots> dummy_slots{};
+    std::array<SlotSampling, k_max_active_slots> dummy_sampling{};
+    for (int i = 0; i < k_max_active_slots; ++i) {
+        dummy_slots[static_cast<std::size_t>(i)].slot_id = i;
+    }
+
+    auto warm_one_forward = [&](int bucket_slots, int verify_rows) -> bool {
+        const int batch_rows = verify_rows > 0 ? verify_rows : bucket_slots;
+        if (batch_rows > state_->batch_logits_rows) return true;
+        BatchRequest dummy_req{};
+        dummy_req.bucket_slots = bucket_slots;
+        dummy_req.verify_bucket_rows = verify_rows;
+        dummy_req.active_slots = bucket_slots;
+        dummy_req.total_rows = batch_rows;
+        dummy_req.slots = std::span<const SlotInput>(dummy_slots.data(),
+                                                     static_cast<std::size_t>(bucket_slots));
+        dummy_req.sampling = std::span<const SlotSampling>(dummy_sampling.data(),
+                                                           static_cast<std::size_t>(bucket_slots));
+        dummy_req.record_taps = record_taps;
+        dummy_req.allow_graph = true;
+
+        const bool supports_s8tc_q6k =
+            kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, batch_rows, 1);
+        BatchGraphKey key{};
+        key.sampler = state_->batch_sampler.select_graph_key(
+            dummy_req, state_->pruned_unembed.ready, supports_s8tc_q6k);
+        key.bucket_slots = bucket_slots;
+        key.verify_bucket_rows = verify_rows;
+        key.record_taps = record_taps;
+        key.kv_format = state_->kv_fmt;
+        key.sparse_qsa = false;
+        key.moe_cache_active = weights_->moe_cache_live_slots > 0;
+        key.use_uva_ple = use_uva_ple;
+        if (batch_graphs_.contains(key)) return true;
+        if (!has_warm_headroom()) return false;
+        (void)model::capture_only(batch_graphs_, key, stream, [&] {
+            nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
+                                        state_->decode_scratch.capacity_bytes(), stream);
+            emit_batch_full(ctx, dummy_req, key);
+        });
+        return true;
+    };
+
+    auto warm_one_commit = [&](int bucket_slots, bool is_spec) -> bool {
+        BatchCommitGraphKey commit_key{};
+        commit_key.bucket_slots = bucket_slots;
+        commit_key.is_spec = is_spec;
+        commit_key.kv_format = state_->kv_fmt;
+        commit_key.has_ple = state_->has_ple;
+        if (batch_commit_graphs_.contains(commit_key)) return true;
+        if (!has_warm_headroom()) return false;
+        (void)model::capture_only(batch_commit_graphs_, commit_key, commit_stream,
+                                  [&] { emit_batch_commit(commit_key, commit_stream); });
+        return true;
+    };
+
+    for (int bucket_slots : slot_buckets) {
+        if (bucket_slots < 1 || bucket_slots > state_->max_slots) continue;
+        if (!warm_one_forward(bucket_slots, 0)) return;
+        if (!warm_one_commit(bucket_slots, false)) return;
+        if (state_->fitted_spec_verify_rows > 0) {
+            if (!warm_one_commit(bucket_slots, true)) return;
+            for (int verify_rows : verify_row_buckets) {
+                if (verify_rows < bucket_slots || verify_rows > state_->fitted_spec_verify_rows) {
+                    continue;
+                }
+                if (!warm_one_forward(bucket_slots, verify_rows)) return;
+            }
+        }
+    }
+}
+
 BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized, "qwen4::step_batch: init_batch_pool not called");
-    sync_pending_batch_commit();
+    sync_pending_draft_prompt();
     const int bucket_slots = req.bucket_slots;
     const int batch_rows = req.verify_bucket_rows > 0 ? req.verify_bucket_rows : bucket_slots;
     SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= state_->max_slots &&
@@ -756,13 +855,28 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         const std::size_t embed_row_bytes =
             static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
         const auto* embed_base = static_cast<const std::byte*>(weights_->embed.data);
-        for (int row = 0; row < batch_rows; ++row) {
-            const int32_t token_id = std::clamp(state_->host_batch_tokens_pinned[row], 0,
-                                                model_.vocab_size - 1);
+        if (state_->host_batch_embed_stage_pinned != nullptr) {
+            auto* stage_dst = reinterpret_cast<std::byte*>(state_->host_batch_embed_stage_pinned);
+            for (int row = 0; row < batch_rows; ++row) {
+                const int32_t token_id = std::clamp(state_->host_batch_tokens_pinned[row], 0,
+                                                    model_.vocab_size - 1);
+                std::memcpy(stage_dst + static_cast<std::size_t>(row) * embed_row_bytes,
+                            embed_base + static_cast<std::size_t>(token_id) * embed_row_bytes,
+                            embed_row_bytes);
+            }
             CUDA_CHECK(cudaMemcpyAsync(
-                state_->dev_batch_embed_stage + static_cast<std::size_t>(row) * model_.hidden,
-                embed_base + static_cast<std::size_t>(token_id) * embed_row_bytes, embed_row_bytes,
-                cudaMemcpyHostToDevice, stream));
+                state_->dev_batch_embed_stage, state_->host_batch_embed_stage_pinned,
+                static_cast<std::size_t>(batch_rows) * embed_row_bytes, cudaMemcpyHostToDevice,
+                stream));
+        } else {
+            for (int row = 0; row < batch_rows; ++row) {
+                const int32_t token_id = std::clamp(state_->host_batch_tokens_pinned[row], 0,
+                                                    model_.vocab_size - 1);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    state_->dev_batch_embed_stage + static_cast<std::size_t>(row) * model_.hidden,
+                    embed_base + static_cast<std::size_t>(token_id) * embed_row_bytes,
+                    embed_row_bytes, cudaMemcpyHostToDevice, stream));
+            }
         }
     }
 

@@ -88,7 +88,6 @@ class Loop {
 
     LoopStats stats() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
-    const draft::DraftCostModel& cost_model() const noexcept { return cost_model_; }
 
   private:
     struct Request {
@@ -176,7 +175,6 @@ class Loop {
         draft::BatchProposeHandle handle{};
         int slot_count = 0;
         int slot_stride_tokens = 0;
-        std::chrono::steady_clock::time_point started_at{};
         std::array<int32_t, models::k_max_active_slots> slot_ids{};
         std::array<int32_t, models::k_max_active_slots> anchor_tokens{};
         std::array<int32_t, models::k_max_active_slots> seq_tokens{};
@@ -195,6 +193,7 @@ class Loop {
     };
 
     void discard_pending_batch_draft() noexcept;
+    void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
     void release_idle_slot0() noexcept;
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
@@ -218,13 +217,15 @@ class Loop {
                                  std::span<const bool> neural_eligible,
                                  std::span<const bool> suffix_eligible,
                                  std::span<const int> max_allowed_drafts, bool fetch_neural,
-                                 bool fetch_suffix, int max_verify_rows,
+                                 bool fetch_suffix, int verify_row_cap,
                                  BatchDraftProposals& proposals);
     void commit_batch_results(std::span<const std::size_t> decode_indices,
                               std::span<const models::SlotInput> slot_inputs,
                               const models::BatchResult& batch_result, bool used_spec,
-                              bool record_taps);
-    void launch_next_batch_draft(int max_neural_slots, int max_verify_rows,
+                              bool record_taps, int max_neural_slots, int max_suffix_slots,
+                              int max_verify_rows, int drafter_max_tokens, int stride_tokens);
+    void launch_next_batch_draft(std::span<const std::size_t> surviving_active_indices,
+                                 int max_neural_slots, int max_suffix_slots, int max_verify_rows,
                                  int drafter_max_tokens, int stride_tokens);
     void finish_active(std::size_t idx, FinishReason reason, bool allow_seal);
     void fail_active(std::size_t idx, std::exception_ptr ep);
@@ -238,6 +239,11 @@ class Loop {
     static bool is_identity_pages(std::span<const int32_t> pages) noexcept;
     void reset_slot_and_drafter(int32_t slot_id) noexcept;
     models::SlotSampling build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept;
+    bool commit_tokens_state_only(ActiveReq& active_req, std::span<const int32_t> tokens,
+                                  std::span<const TokenLogprob> logprobs,
+                                  std::vector<int32_t>& out_tokens,
+                                  std::vector<TokenLogprob>& out_logprobs,
+                                  FinishReason& out_reason);
     bool commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
                        std::span<const TokenLogprob> logprobs, FinishReason& out_reason);
     void reload_tier_index();
@@ -261,7 +267,6 @@ class Loop {
 
     models::BatchSpec batch_spec_{};
     KvPool kv_pool_;
-    draft::DraftCostModel cost_model_{};
     PendingBatchDraft pending_batch_draft_{};
 
     mutable std::mutex mu_;
@@ -275,6 +280,7 @@ class Loop {
     IdleSlot0 idle_slot0_{};
     double measured_prefill_tok_s_ = 0.0;
     int prefill_chunks_since_decode_ = 0;
+    bool burst_idle_ = true;
 
     std::atomic<int> waiting_count_{0};
     std::atomic<int> active_request_count_{0};

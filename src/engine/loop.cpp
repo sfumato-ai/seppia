@@ -55,7 +55,6 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
     if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
         bg_park_worker_ = std::thread([this] { bg_park_main(); });
     }
-    cost_model_.configure(runtime_.config().experts, runtime_.config().top_k);
     worker_ = std::thread([this] { worker_main(); });
 }
 
@@ -361,7 +360,6 @@ void Loop::handle_control_cmds() {
                 discard_pending_batch_draft();
                 release_idle_slot0();
                 kv_pool_.evict_cached_above(0);
-                cost_model_.reset();
                 runtime_.reset_state();
                 runtime_.clear_caches();
                 if (drafter_ != nullptr) {
@@ -426,7 +424,6 @@ void Loop::try_admit_waiting() {
 }
 
 bool Loop::admit_one(std::shared_ptr<Request> req) {
-    discard_pending_batch_draft();
     std::vector<int32_t> full_tokens = req->prompt_ids;
     if (!req->committed_gen.empty()) {
         full_tokens.insert(full_tokens.end(), req->committed_gen.begin(), req->committed_gen.end());
@@ -491,6 +488,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     const int32_t slot_id =
         kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns, pref_slot);
     if (slot_id < 0) return false;
+    invalidate_pending_batch_draft_slot(slot_id);
 
     int start_pos = l1_reused;
     tier::Location reuse_location = tier::Location::host_ram;
@@ -556,7 +554,6 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 }
 
 void Loop::step_prefill(ActiveReq& ar) {
-    discard_pending_batch_draft();
     if (ar.req->cancel.is_requested()) {
         for (std::size_t i = 0; i < active_.size(); ++i) {
             if (active_[i].get() == &ar) {
@@ -918,6 +915,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         idle_slot0_.drafter_synced =
             (drafter_ != nullptr && ar->neural_synced_pos == ar->seq_tokens);
     } else {
+        invalidate_pending_batch_draft_slot(ar->slot_id);
         kv_pool_.release_slot(ar->slot_id);
         reset_slot_and_drafter(ar->slot_id);
     }
@@ -929,6 +927,7 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
+    invalidate_pending_batch_draft_slot(ar->slot_id);
     kv_pool_.release_slot(ar->slot_id);
     reset_slot_and_drafter(ar->slot_id);
     {
@@ -944,6 +943,7 @@ void Loop::worker_tick() {
     try_admit_waiting();
 
     int decode_count = 0;
+    int prefill_count = 0;
     std::size_t prefill_idx = active_.size();
     int min_prefill_rem = std::numeric_limits<int>::max();
     for (std::size_t i = 0; i < active_.size(); ++i) {
@@ -951,6 +951,7 @@ void Loop::worker_tick() {
             ++decode_count;
             continue;
         }
+        ++prefill_count;
         const int rem = active_[i]->target_prefill_tokens - active_[i]->prefill_pos;
         if (prefill_idx == active_.size()) {
             prefill_idx = i;
@@ -962,13 +963,18 @@ void Loop::worker_tick() {
         }
     }
 
+    if (decode_count == 0) burst_idle_ = true;
+    const bool drain_prefill_burst =
+        burst_idle_ && prefill_count > 0 &&
+        (decode_count == 0 || min_prefill_rem <= cfg_.prefill_chunk_tokens);
     const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 2 : 1;
     if (prefill_idx < active_.size() &&
-        (decode_count == 0 || prefill_chunks_since_decode_ == 0)) {
+        (decode_count == 0 || drain_prefill_burst || prefill_chunks_since_decode_ == 0)) {
         step_prefill(*active_[prefill_idx]);
-        ++prefill_chunks_since_decode_;
+        if (decode_count > 0) ++prefill_chunks_since_decode_;
         return;
     }
+    burst_idle_ = false;
     if (decode_count > 0) {
         for (int d = 0; d < decode_ratio; ++d) {
             step_batched_decode();

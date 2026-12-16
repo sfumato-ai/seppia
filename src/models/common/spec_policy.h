@@ -3,6 +3,7 @@
 #include "models/common/batch.h"
 #include "seppia/draft.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -10,43 +11,31 @@
 
 namespace seppia::draft {
 
-struct VerifyCostSample {
-    int verify_rows = 0;
-    double step_ms = 0.0;
-};
-static_assert(std::is_trivially_copyable_v<VerifyCostSample>);
-static_assert(!std::is_polymorphic_v<VerifyCostSample>);
+inline constexpr int k_spec_min_draft_tokens = 2;
+inline constexpr int k_offloaded_max_verify_rows = 32;
 
-class DraftCostModel {
-  public:
-    void configure(int experts, int top_k) noexcept;
-    void reset() noexcept;
+constexpr int offloaded_slot_block_size(int active_slots) noexcept {
+    return active_slots >= 9 ? 3
+         : active_slots >= 5 ? 4
+         : active_slots == 4 ? 5
+         : active_slots == 3 ? 6
+                             : 7;
+}
 
-    void observe_verify(int rows, double verify_ms, bool was_graph_capture = false) noexcept;
-    void observe_draft(double draft_ms) noexcept;
-
-    double expected_unique_experts(int rows) const noexcept;
-    double predict_verify_ms(int rows) const noexcept;
-    double draft_ms() const noexcept { return draft_ms_; }
-    bool is_fitted() const noexcept { return fitted_; }
-    int sample_count() const noexcept { return sample_count_; }
-
-  private:
-    static constexpr int k_sample_capacity = 24;
-    void refit_nnls() noexcept;
-
-    int experts_ = 256;
-    int top_k_ = 8;
-    double base_ms_ = 0.0;
-    double per_row_ms_ = 0.0;
-    double per_expert_ms_ = 0.0;
-    double draft_ms_ = 0.0;
-    bool has_draft_sample_ = false;
-    std::array<VerifyCostSample, k_sample_capacity> samples_{};
-    int sample_count_ = 0;
-    int sample_cursor_ = 0;
-    bool fitted_ = false;
-};
+constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
+                                       bool has_offloaded_experts) noexcept {
+    if (active_slots <= 0 || max_verify_rows <= active_slots) {
+        return std::max(0, active_slots);
+    }
+    int capped_rows = std::min(max_verify_rows, models::k_max_spec_verify_rows);
+    if (has_offloaded_experts && active_slots > 1) {
+        const int offloaded_cap =
+            std::min(k_offloaded_max_verify_rows,
+                     active_slots * offloaded_slot_block_size(active_slots));
+        capped_rows = std::min(capped_rows, offloaded_cap);
+    }
+    return models::floor_verify_bucket_rows(capped_rows);
+}
 
 struct SlotDraftCandidate {
     int32_t slot_id = -1;
@@ -68,8 +57,8 @@ struct BatchWindowPlan {
 static_assert(std::is_trivially_copyable_v<BatchWindowPlan>);
 static_assert(!std::is_polymorphic_v<BatchWindowPlan>);
 
-BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots,
-                                  const DraftCostModel& cost, int max_verify_rows,
+BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,
+                                  bool has_offloaded_experts = false,
                                   float min_cum_prob = 0.15f) noexcept;
 
 }  // namespace seppia::draft

@@ -22,24 +22,31 @@ inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 
 inline constexpr std::array<int, 7> k_slot_buckets = {1, 2, 4, 8, 16, 32, 64};
-inline constexpr std::array<int, 40> k_verify_bucket_rows = {
-    1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-    21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 40, 48, 56, 64, 80, 96, 112, 128};
+inline constexpr std::array<int, 16> k_verify_bucket_rows = {
+    1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
 
 constexpr int pick_slot_bucket(int active_slots) noexcept {
     if (active_slots <= 1) return 1;
-    for (int b : k_slot_buckets) {
-        if (active_slots <= b) return b;
+    for (int bucket : k_slot_buckets) {
+        if (active_slots <= bucket) return bucket;
     }
     return k_slot_buckets.back();
 }
 
 constexpr int pick_verify_bucket_rows(int total_rows) noexcept {
     if (total_rows <= 0) return 0;
-    for (int r : k_verify_bucket_rows) {
-        if (total_rows <= r) return r;
+    for (int rows : k_verify_bucket_rows) {
+        if (total_rows <= rows) return rows;
     }
     return k_verify_bucket_rows.back();
+}
+
+constexpr int floor_verify_bucket_rows(int cap_rows) noexcept {
+    int best_rows = 0;
+    for (int rows : k_verify_bucket_rows) {
+        if (rows <= cap_rows) best_rows = rows;
+    }
+    return best_rows;
 }
 
 constexpr int slot_bucket_index(int bucket_slots) noexcept {
@@ -84,6 +91,7 @@ struct BatchSpec {
     int max_suffix_spec_slots = 0;
     int max_spec_verify_rows = 0;
     std::size_t spec_verify_row_bytes = 0;
+    bool has_offloaded_experts = false;
 
     constexpr bool supports_batching() const noexcept { return max_slots > 1; }
     constexpr bool supports_spec_verify() const noexcept {

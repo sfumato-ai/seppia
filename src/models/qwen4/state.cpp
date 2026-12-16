@@ -167,6 +167,7 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : k_max_spec_verify_rows;
     s.spec_verify_row_bytes = measure_spec_verify_row_bytes();
+    s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
     return s;
 }
 
@@ -284,6 +285,13 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
             hb, static_cast<std::size_t>(slots) * static_cast<std::size_t>(k_max_ple_ngram) *
                     sizeof(int32_t),
             k_align);
+        const std::size_t ho_emb =
+            weights_->embed_on_host
+                ? model::bump_offset(hb, static_cast<std::size_t>(max_rows) *
+                                             static_cast<std::size_t>(model_.hidden) *
+                                             sizeof(__nv_bfloat16),
+                                     k_align)
+                : 0;
         const std::size_t hbytes = hb.used_bytes(k_align);
         auto pinned = cuda::try_pin(hbytes);
         state_->batch_io_pinned =
@@ -291,6 +299,8 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         auto* hbase = static_cast<std::byte*>(state_->batch_io_pinned.data());
         state_->host_batch_tokens_pinned = reinterpret_cast<int32_t*>(hbase + ho_toks);
         state_->host_slot_ple_prev_pinned = reinterpret_cast<int32_t*>(hbase + ho_ple);
+        state_->host_batch_embed_stage_pinned =
+            weights_->embed_on_host ? reinterpret_cast<__nv_bfloat16*>(hbase + ho_emb) : nullptr;
     }
 
     const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
@@ -598,6 +608,7 @@ SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSam
                                                   int bitmask_stride_words) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
                  "qwen4::sample_slot_logits: slot_id out of range");
+    sync_pending_draft_prompt();
     const float* logits_ptr =
         (state_->dev_batch_logits != nullptr && slot_id < state_->batch_logits_rows)
             ? (state_->dev_batch_logits +
