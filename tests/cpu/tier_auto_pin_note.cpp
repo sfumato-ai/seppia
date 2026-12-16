@@ -25,9 +25,9 @@ void test_refused_parking_pins_leave_no_pageable_note() {
         (void)cudaGetLastError();
     }
 
-    test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "1024");
+    test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "8192");
     test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", nullptr);
-    SEPPIA_TEST_EQ(os::host_mem_info().effective_available_bytes(), 1024 * k_mib);
+    SEPPIA_TEST_EQ(os::host_mem_info().effective_available_bytes(), 8192 * k_mib);
 
     perf::state().reset();
     tier::Settings settings{};
