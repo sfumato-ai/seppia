@@ -7,6 +7,7 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/pdl.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -18,6 +19,57 @@ namespace seppia::kernels::nvfp4 {
 inline constexpr float k_e2m1_max = 6.0f;
 inline constexpr float k_e4m3_max = 448.0f;
 inline constexpr float k_amax_floor = 1e-36f;
+
+__device__ __forceinline__ uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
+    return r;
+}
+
+// 4 packed E2M1 nibbles -> 2 BF16x2 words via 6 prmt.b32 LUT ops (exact, zero subnormal FTZ).
+__device__ __forceinline__ void bf16x2_from_e2m1x2_pair_sw(uint32_t two_bytes, uint32_t& h0,
+                                                           uint32_t& h1) {
+    const uint32_t sel = two_bytes & 0x7777u;
+    const uint32_t lo4 = prmt_b32(0xC0800000u, 0xC0804000u, sel);
+    const uint32_t hi4m = prmt_b32(0x3F3F3F00u, 0x40404040u, sel);
+    const uint32_t s4 = prmt_b32(0x80808080u, 0x80808080u, two_bytes);
+    const uint32_t hi4 = hi4m | ((s4 << 7) & 0x80808080u);
+    h0 = prmt_b32(lo4, hi4, 0x5140u);
+    h1 = prmt_b32(lo4, hi4, 0x7362u);
+}
+
+__device__ __forceinline__ void bf16x2_from_e2m1x4(uint32_t w, uint32_t (&b)[4]) {
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
+        "}"
+        : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+        : "r"(w));
+#else
+    bf16x2_from_e2m1x2_pair_sw(w, b[0], b[1]);
+    bf16x2_from_e2m1x2_pair_sw(w >> 16, b[2], b[3]);
+#endif
+}
+
+// Preserves E4M3 subnormals across sm_86/sm_89/sm_120 (avoids Ampere/Ada BF16 FMA FTZ).
+__device__ __forceinline__ void e4m3x2_to_bf16x2_splat(uint16_t s, __nv_bfloat162& lo,
+                                                       __nv_bfloat162& hi) {
+#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
+    const uint32_t sb = fp8x::e4m3x2_to_bf16x2(s);
+    const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&sb);
+    lo = __low2bfloat162(v);
+    hi = __high2bfloat162(v);
+#else
+    const float2 sf = fp8x::e4m3x2_to_f32x2(s);
+    lo = __float2bfloat162_rn(sf.x);
+    hi = __float2bfloat162_rn(sf.y);
+#endif
+}
 
 #if SEPPIA_HAS_SM120_FAMILY
 // cvt.rn.satfinite.e2m1x2.f32 packs 2nd source into low nibble and 1st source into high nibble.

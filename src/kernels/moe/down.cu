@@ -509,21 +509,6 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
     });
 }
 
-void launch_down_nvfp4_slots_with_wl(const uint16_t* act_bf16, int m, const Nvfp4Worklist* wl,
-                                     const float* wts, const Expert& expert, float* slots_f32,
-                                     const LaunchPolicy& policy, const Shape& shape,
-                                     cudaStream_t stream) {
-#ifdef SEPPIA_HAS_SM120A
-    if (policy.block_scaled_mma) {
-        detail::down_nvfp4_fp16tc_slots_120a(act_bf16, m, wl, wts, expert, slots_f32, policy,
-                                             policy.l2_evict_first, policy.pdl, shape, stream);
-        return;
-    }
-#endif
-    launch_down_nvfp4_fp16tc_slots_impl(act_bf16, m, wl, wts, expert, slots_f32, policy,
-                                        policy.l2_evict_first, policy.pdl, shape, stream);
-}
-
 void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                    const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                    float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
@@ -544,22 +529,18 @@ void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const fl
         }
         return;
     }
-    if (expert.w2_format == ExpertFormat::nvfp4 && m > 1 &&
+    if (expert.w2_format == ExpertFormat::nvfp4 &&
         static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
             static_cast<std::size_t>(k_nvfp4_max_slots) &&
-        ws.scratch != nullptr && ws.scratch_bytes >= nvfp4_down_slots_scratch_bytes(m, shape)) {
-        auto* base = static_cast<uint8_t*>(ws.scratch);
-        auto* wl = reinterpret_cast<Nvfp4Worklist*>(base);
-        const std::size_t wl_off = math::align_up(k_nvfp4_wl_bytes, k_workspace_align_bytes);
-        auto* slots_f32 = reinterpret_cast<float*>(base + wl_off);
-        const bool use_tree = tree_mask != nullptr && m > 1;
-        detail::launch_nvfp4_build_worklist(idx, m, shape.top_k, wl, policy.pdl, stream);
-        launch_down_nvfp4_slots_with_wl(act_bf16, m, wl, wts, expert, slots_f32, policy, shape,
-                                        stream);
-        launch_nvfp4_down_reduce(slots_f32, m, conv_w, conv_state, out_f32, conv_hist_f32,
-                                 use_tree ? tree_mask : nullptr, policy.pdl, use_tree, shape,
-                                 stream);
-        return;
+        (shape.hidden % 32) == 0 && (shape.inter % 32) == 0) {
+        const bool need_ws = (m > k_max_m || shape.top_k > 8);
+        if (!need_ws ||
+            (ws.scratch != nullptr &&
+             ws.scratch_bytes >= nvfp4_down_slots_scratch_bytes(m, shape))) {
+            down_nvfp4_bf16tc(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                              conv_hist_f32, tree_mask, ws, policy, stream, shape);
+            return;
+        }
     }
     if (shape.has_fast_tile()) {
         SEPPIA_CHECK(m <= k_max_m, "moe::down: m > 8 requires nvfp4 workspace scratch");
@@ -577,75 +558,6 @@ void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const fl
 }
 
 }  // namespace
-
-bool supports_nvfp4_fp16tc_decode(const Expert& expert, int m, const Shape& shape) noexcept {
-    if (m < 1 || m > k_nvfp4_max_decode_m) return false;
-    if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
-        return false;
-    }
-    if (static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) >
-        static_cast<std::size_t>(k_nvfp4_max_slots)) {
-        return false;
-    }
-    if ((shape.hidden % 32) != 0 || (shape.inter % 32) != 0) return false;
-    if (expert.w13 == nullptr || expert.w13_scale == nullptr || expert.w13_factor == nullptr ||
-        expert.w2 == nullptr || expert.w2_scale == nullptr || expert.w2_factor == nullptr) {
-        return false;
-    }
-    return expert.w13_format == ExpertFormat::nvfp4 && expert.w2_format == ExpertFormat::nvfp4;
-}
-
-void down_nvfp4_fp16tc_slots(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-                             const Expert& expert, float* slots_f32, const Workspace& ws,
-                             const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
-    SEPPIA_CHECK(shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0,
-                 "moe::down_nvfp4_fp16tc_slots: invalid shape");
-    SEPPIA_CHECK(m >= 1 && m <= k_nvfp4_max_decode_m &&
-                     static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
-                         static_cast<std::size_t>(k_nvfp4_max_slots),
-                 "moe::down_nvfp4_fp16tc_slots: m or slot count out of range");
-    SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.inter % 32) == 0,
-                 "moe::down_nvfp4_fp16tc_slots: hidden and inter must be divisible by 32");
-    SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr && slots_f32 != nullptr &&
-                     expert.w2 != nullptr && expert.w2_scale != nullptr &&
-                     expert.w2_factor != nullptr,
-                 "moe::down_nvfp4_fp16tc_slots: null argument");
-    SEPPIA_CHECK(expert.w2_format == ExpertFormat::nvfp4,
-                 "moe::down_nvfp4_fp16tc_slots: requires nvfp4 format");
-    SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= k_nvfp4_wl_bytes,
-                 "moe::down_nvfp4_fp16tc_slots: insufficient workspace scratch");
-    auto* wl = static_cast<Nvfp4Worklist*>(ws.scratch);
-    detail::launch_nvfp4_build_worklist(idx, m, shape.top_k, wl, policy.pdl, stream);
-    launch_down_nvfp4_slots_with_wl(act_bf16, m, wl, wts, expert, slots_f32, policy, shape, stream);
-}
-
-const float* up_down_nvfp4_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
-                                 const float* wts, const Expert& expert, const Workspace& ws,
-                                 const LaunchPolicy& policy, cudaStream_t stream,
-                                 const Shape& shape, const float2* delta_gu) {
-    SEPPIA_CHECK(supports_nvfp4_fp16tc_decode(expert, m, shape),
-                 "moe::up_down_nvfp4_slots: unsupported format or shape");
-    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && wts != nullptr,
-                 "moe::up_down_nvfp4_slots: null argument");
-    const std::size_t need = nvfp4_fp16tc_scratch_bytes(m, shape);
-    SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= need,
-                 "moe::up_down_nvfp4_slots: insufficient workspace scratch");
-
-    auto* base = static_cast<uint8_t*>(ws.scratch);
-    auto* wl = reinterpret_cast<Nvfp4Worklist*>(base);
-    std::size_t off = math::align_up(k_nvfp4_wl_bytes, k_workspace_align_bytes);
-    const std::size_t nslots = static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k);
-    auto* slots_f32 = reinterpret_cast<float*>(base + off);
-    off += math::align_up(nslots * static_cast<std::size_t>(shape.hidden) * sizeof(float),
-                          k_workspace_align_bytes);
-    auto* act_bf16 = reinterpret_cast<uint16_t*>(base + off);
-
-    detail::launch_nvfp4_build_worklist(idx, m, shape.top_k, wl, policy.pdl, stream);
-    detail::launch_up_nvfp4_with_wl(x_bf16, m, idx, expert, act_bf16, wl, policy, stream, shape,
-                                    delta_gu);
-    launch_down_nvfp4_slots_with_wl(act_bf16, m, wl, wts, expert, slots_f32, policy, shape, stream);
-    return slots_f32;
-}
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,

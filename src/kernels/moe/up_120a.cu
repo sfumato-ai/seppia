@@ -30,12 +30,4 @@ void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
     });
 }
 
-void up_nvfp4_fp16tc_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                          uint16_t* out_bf16, const Nvfp4Worklist* wl, const LaunchPolicy& policy,
-                          bool split, bool evict_first, bool enable_pdl, const Shape& shape,
-                          cudaStream_t stream, const float2* delta_gu) {
-    launch_up_nvfp4_fp16tc_impl(x_bf16, m, idx, expert, out_bf16, wl, policy, split, evict_first,
-                                enable_pdl, shape, stream, delta_gu);
-}
-
 }  // namespace seppia::kernels::moe::detail

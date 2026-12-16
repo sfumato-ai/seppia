@@ -466,6 +466,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/exl3_decode.cu
     src/kernels/moe/exl3_prefill.cu
     src/kernels/moe/lora.cu
+    src/kernels/moe/nvfp4_bf16tc.cu
+    src/kernels/moe/nvfp4_bf16tc_120a.cu
     src/kernels/moe/repack.cu
     src/kernels/moe/route.cu
     src/kernels/moe/s8tc_down.cu
