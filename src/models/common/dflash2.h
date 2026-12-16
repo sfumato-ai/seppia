@@ -135,6 +135,18 @@ constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
     return true;
 }
 
+constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
+    if (active_slots <= 0 || max_slots <= 0) return 0;
+    int b = 1;
+    if (active_slots <= 1) b = 1;
+    else if (active_slots <= 2) b = 2;
+    else if (active_slots <= 4) b = 4;
+    else if (active_slots <= 8) b = 8;
+    else b = k_max_batch_draft_slots;
+    if (b > max_slots) b = max_slots;
+    return b < active_slots ? active_slots : b;
+}
+
 constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
                                bool has_offloaded_experts = false) noexcept {
     if (active_slots <= 1) return max_block;
@@ -509,6 +521,9 @@ class DFlash2 final : public draft::Drafter {
     std::span<const int> requested_tap_layers() const noexcept override {
         return cfg_.target_layer_ids;
     }
+    int last_tap_layer() const noexcept override;
+    void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override;
+    bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override;
     int max_tokens() const noexcept override { return max_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
@@ -646,6 +661,9 @@ class DFlash2 final : public draft::Drafter {
     DeviceParams* params_dev_ = nullptr;
     __nv_bfloat16* embed_stage_dev_ = nullptr;
     __nv_bfloat16* commit_taps_stage_dev_ = nullptr;
+    __nv_bfloat16* ctx_kv_proj_dev_ = nullptr;
+    int ctx_kv_proj_layer_stride_elems_ = 0;
+    int ctx_kv_proj_max_rows_ = 0;
     bool embed_on_host_ = false;
 
     std::array<ShortlistTier, k_max_shortlist_tiers> tiers_{};

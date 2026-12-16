@@ -146,6 +146,22 @@ struct RoundBinding {
     const int32_t* next_sampled_dev = nullptr;
 };
 
+struct GraphStepIo {
+    const uint16_t* taps_bf16_dev = nullptr;
+    const int32_t* anchor_token_dev = nullptr;
+    const int32_t* accepted_count_dev = nullptr;
+    const int64_t* commit_start_pos_dev = nullptr;
+    const int64_t* next_pos_dev = nullptr;
+    const void* tree_commit_dev = nullptr;
+    int max_rows = 0;
+    int active_slots = 1;
+    bool tree_mode = false;
+    bool use_preprojected_ctx = false;
+    bool skip_draft = false;
+};
+static_assert(std::is_trivially_copyable_v<GraphStepIo>);
+static_assert(!std::is_polymorphic_v<GraphStepIo>);
+
 class Drafter {
   public:
     virtual ~Drafter() = default;
@@ -154,6 +170,12 @@ class Drafter {
     virtual std::string_view display_name() const noexcept { return {}; }
     virtual bool has_taps() const noexcept = 0;
     virtual std::span<const int> requested_tap_layers() const noexcept { return {}; }
+    virtual int last_tap_layer() const noexcept { return -1; }
+    virtual void emit_graph_context_proj(const uint16_t* /*taps_dev*/, int /*rows*/,
+                                         Stream /*bg_stream*/) {}
+    virtual bool emit_graph_draft_step(const GraphStepIo& /*io*/, Stream /*stream*/) {
+        return false;
+    }
     virtual int max_tokens() const noexcept = 0;
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;

@@ -161,6 +161,22 @@ bool recurrent_step_deferred_norm_gated_q8(
     float* q8_ds, int32_t* head_counters, int tokens, const TreeSpec* tree_spec,
     cudaStream_t stream, int ba_stride = 0);
 
+struct DeferredBanks {
+    float* conv_state[2] = {nullptr, nullptr};
+    __nv_bfloat16* qkv_conv[2] = {nullptr, nullptr};
+    __nv_bfloat16* conv_in[2] = {nullptr, nullptr};
+    __nv_bfloat16* a[2] = {nullptr, nullptr};
+    __nv_bfloat16* b[2] = {nullptr, nullptr};
+    int qkv_stride = 0;
+    int ba_stride = 0;
+    const int32_t* cur_bank_dev = nullptr;
+    const TreeCommit* prev_tree_commit = nullptr;
+    const int32_t* prev_slot_offsets = nullptr;
+    const int32_t* prev_slot_accepted = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<DeferredBanks>);
+static_assert(!std::is_polymorphic_v<DeferredBanks>);
+
 bool conv1d_recurrent_deferred_norm_gated_q8(
     const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
     const float* conv_state_in, __nv_bfloat16* qkv_conv_stash, __nv_bfloat16* conv_in_stash,
@@ -168,6 +184,13 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     bool a_is_neg_exp, const float* rec_state_in, const __nv_bfloat16* z, int z_stride,
     const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     int tokens, const TreeSpec* tree_spec, cudaStream_t stream, int ba_stride = 0);
+
+bool conv1d_recurrent_deferred_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+    bool a_is_neg_exp, float* rec_state, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
+    const TreeSpec* tree_spec, const DeferredBanks& banks, cudaStream_t stream, int ba_stride = 0);
 
 struct CommitLayerDesc {
     const __nv_bfloat16* qkv_conv = nullptr;
@@ -273,6 +296,15 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
     int ba_stride = 0);
+
+bool conv1d_recurrent_deferred_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    int64_t conv_slot_stride_elems, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, const DeferredBanks& banks,
+    cudaStream_t stream, int ba_stride = 0);
 
 void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                                   int conv_k, const SlotInput* slots_dev,

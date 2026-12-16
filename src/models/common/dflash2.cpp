@@ -973,6 +973,13 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     }
 
     std::string_view display_name() const noexcept override { return "DFlash2 + Suffix drafter"; }
+    int last_tap_layer() const noexcept override { return inner_.last_tap_layer(); }
+    void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override {
+        inner_.emit_graph_context_proj(taps_dev, rows, bg_stream);
+    }
+    bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override {
+        return inner_.emit_graph_draft_step(io, stream);
+    }
 
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override {
@@ -1540,6 +1547,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         static_cast<std::size_t>(stage_rows) * static_cast<std::size_t>(tap_cols) *
             sizeof(__nv_bfloat16),
         256));
+    ctx_kv_proj_max_rows_ = stage_rows;
+    ctx_kv_proj_layer_stride_elems_ = stage_rows * (2 * kv_dim);
+    ctx_kv_proj_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
+        static_cast<std::size_t>(cfg_.num_layers) *
+            static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_) * sizeof(__nv_bfloat16),
+        256));
     embed_on_host_ = shared_weights.embed_on_host;
     if (embed_on_host_) {
         SEPPIA_CHECK(shared_weights.embed.format == weights::DenseFormat::bf16,
@@ -2009,6 +2022,76 @@ void DFlash2::sync_active_shortlist(Stream stream) {
                                static_cast<std::size_t>(k_shortlist_hot_slots) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
     st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
+}
+
+int DFlash2::last_tap_layer() const noexcept {
+    int max_layer = -1;
+    for (int l : cfg_.target_layer_ids) {
+        if (l > max_layer) max_layer = l;
+    }
+    return max_layer;
+}
+
+void DFlash2::emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) {
+    if (taps_dev == nullptr || rows <= 0 || ctx_kv_proj_dev_ == nullptr) return;
+    if (rows > ctx_kv_proj_max_rows_) return;
+    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, bg_stream);
+    const int hidden = cfg_.hidden_size;
+    const int kv_dim = cfg_.kv_dim();
+    const int tap_cols = cfg_.num_taps() * hidden;
+    auto ctx_hidden = c.alloc<__nv_bfloat16>(rows, hidden);
+    {
+        auto fc_scope = c.scope();
+        auto proj = c.alloc<__nv_bfloat16>(rows, hidden);
+        nn::Tensor<const __nv_bfloat16> taps_t{
+            reinterpret_cast<const __nv_bfloat16*>(taps_dev), rows, tap_cols};
+        linear_forward(fc_, c, taps_t, proj);
+        hidden_norm_.forward(c, proj, ctx_hidden);
+    }
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        auto layer_scope = c.scope();
+        const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
+        __nv_bfloat16* dst =
+            ctx_kv_proj_dev_ +
+            static_cast<std::size_t>(l) * static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
+        nn::Tensor<__nv_bfloat16> kv_t{dst, rows, 2 * kv_dim};
+        linear_forward(ly.kv_proj, c, ctx_hidden, kv_t);
+    }
+}
+
+bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) {
+    if (io.skip_draft) return true;
+    last_stream_ = stream;
+    if (io.active_slots <= 1) {
+        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        if (io.taps_bf16_dev != nullptr && io.max_rows > 0 && io.max_rows <= ctx_kv_proj_max_rows_) {
+            if (io.use_preprojected_ctx && ctx_kv_proj_dev_ != nullptr &&
+                io.tree_commit_dev == nullptr) {
+                for (int l = 0; l < cfg_.num_layers; ++l) {
+                    const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
+                    const __nv_bfloat16* kv =
+                        ctx_kv_proj_dev_ + static_cast<std::size_t>(l) *
+                                               static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
+                    kernels::fused_kv_norm_rope_store(
+                        kv, ly.k_norm.weight, ly.k_ring, ly.v_ring, io.max_rows, cfg_.num_kv_heads,
+                        cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta, io.commit_start_pos_dev,
+                        0, ring_slots_, stream);
+                }
+            } else {
+                run_commit(c, reinterpret_cast<const __nv_bfloat16*>(io.taps_bf16_dev), io.max_rows,
+                           io.commit_start_pos_dev, 0);
+            }
+        }
+        run_draft_pass(c, active_tier_, io.tree_mode && supports_tree_mode(), 0, 0);
+        return true;
+    }
+    if (cfg_.num_layers > k_max_batch_layers) return false;
+    const int exec_slots = bucket_batch_slots(io.active_slots, slot_count_);
+    if (exec_slots <= 0) return false;
+    const int block_tokens = batch_block_size(exec_slots, io.max_rows, cfg_.block_size);
+    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+    run_draft_pass(c, active_tier_, false, exec_slots, block_tokens);
+    return true;
 }
 
 void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_slots,

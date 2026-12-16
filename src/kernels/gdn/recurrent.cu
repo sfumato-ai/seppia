@@ -896,7 +896,12 @@ recurrent_step_deferred_norm_gated_128_s4_kernel(
     pdl_trigger();
 }
 
-template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state>
+template <class T>
+__device__ __forceinline__ T* pick_bank(T* b0, T* b1, int bank) {
+    return bank ? b1 : b0;
+}
+
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false>
 __global__ void __launch_bounds__(k_s4_threads, 2)
 conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
@@ -904,10 +909,10 @@ conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
     __nv_bfloat16* __restrict__ conv_in_stash, const __nv_bfloat16* __restrict__ a,
     const __nv_bfloat16* __restrict__ b, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, bool a_is_neg_exp, int gate_stride,
-    const float* __restrict__ rec_state_in, const __nv_bfloat16* __restrict__ z, int z_stride,
+    float* rec_state_io, const __nv_bfloat16* __restrict__ z, int z_stride,
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
-    int v_per_k, int tokens, float eps) {
+    int v_per_k, int tokens, float eps, DeferredBanks banks) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -915,6 +920,8 @@ conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
     const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
 
     __shared__ int s_is_last;
+    __shared__ int s_cur_bank;
+    __shared__ int s_prev_n;
     __shared__ __align__(16) float s_q[k_s4_chunk][k_head_dim];
     __shared__ __align__(16) float s_k[k_s4_chunk][k_head_dim];
     __shared__ __align__(16) __nv_bfloat16 s_v[k_s4_chunk][k_s4_cta_rows];
@@ -947,11 +954,6 @@ conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
     } else if (tid < k_conv_threads) {
         conv_ch = 2 * key_dim + h * k_head_dim + j_base + ch_d;
     }
-    if (tid < k_conv_threads) {
-        s_hist[0][tid] = conv_state_in ? conv_state_in[0u * qkv_dim_sz + conv_ch] : 0.0f;
-        s_hist[1][tid] = conv_state_in ? conv_state_in[1u * qkv_dim_sz + conv_ch] : 0.0f;
-        s_hist[2][tid] = conv_state_in ? conv_state_in[2u * qkv_dim_sz + conv_ch] : 0.0f;
-    }
 
     const std::size_t state_head_stride =
         static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
@@ -959,15 +961,111 @@ conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
                              static_cast<std::size_t>(j0) * k_head_dim +
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
-    Vec s0 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off0)
+    Vec s0 = rec_state_io ? V::template load_state<float, k_evict_state>(rec_state_io + off0)
                           : V::zero();
-    Vec s1 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off1)
+    Vec s1 = rec_state_io ? V::template load_state<float, k_evict_state>(rec_state_io + off1)
                           : V::zero();
 
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
 
+    if constexpr (!k_deferred_fold) {
+        if (tid < k_conv_threads) {
+            s_hist[0][tid] = conv_state_in ? conv_state_in[0u * qkv_dim_sz + conv_ch] : 0.0f;
+            s_hist[1][tid] = conv_state_in ? conv_state_in[1u * qkv_dim_sz + conv_ch] : 0.0f;
+            s_hist[2][tid] = conv_state_in ? conv_state_in[2u * qkv_dim_sz + conv_ch] : 0.0f;
+        }
+    }
+
     pdl_wait();
+    if constexpr (k_deferred_fold) {
+        if (tid == 0) {
+            s_cur_bank = banks.cur_bank_dev ? (pdl_load_dep_i32(banks.cur_bank_dev) & 1) : 0;
+            s_prev_n =
+                banks.prev_tree_commit ? pdl_load_dep_i32(&banks.prev_tree_commit->count) : 0;
+        }
+        __syncthreads();
+        const int cur_bank = s_cur_bank;
+        const int prev_bank = cur_bank ^ 1;
+        const int prev_n = s_prev_n;
+        if (tid < k_conv_threads) {
+            const float* const prev_cs =
+                pick_bank(banks.conv_state[0], banks.conv_state[1], prev_bank);
+            float h0 = prev_cs ? prev_cs[0u * qkv_dim_sz + conv_ch] : 0.0f;
+            float h1 = prev_cs ? prev_cs[1u * qkv_dim_sz + conv_ch] : 0.0f;
+            float h2 = prev_cs ? prev_cs[2u * qkv_dim_sz + conv_ch] : 0.0f;
+            if (prev_n > 0) {
+                const __nv_bfloat16* const prev_cin =
+                    pick_bank(banks.conv_in[0], banks.conv_in[1], prev_bank);
+                const int start_step = prev_n > 3 ? (prev_n - 3) : 0;
+                for (int step = start_step; step < prev_n; ++step) {
+                    const int idx = static_cast<int>(banks.prev_tree_commit->path[step]);
+                    h0 = h1;
+                    h1 = h2;
+                    h2 = __bfloat162float(
+                        prev_cin[static_cast<std::size_t>(idx) * banks.qkv_stride + conv_ch]);
+                }
+            }
+            s_hist[0][tid] = h0;
+            s_hist[1][tid] = h1;
+            s_hist[2][tid] = h2;
+            float* const cur_cs = pick_bank(banks.conv_state[0], banks.conv_state[1], cur_bank);
+            if (cur_cs != nullptr && (role == 2 || owns_qk)) {
+                cur_cs[0u * qkv_dim_sz + conv_ch] = h0;
+                cur_cs[1u * qkv_dim_sz + conv_ch] = h1;
+                cur_cs[2u * qkv_dim_sz + conv_ch] = h2;
+            }
+        }
+        if (prev_n > 0) {
+            const __nv_bfloat16* const prev_qkv =
+                pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], prev_bank);
+            const __nv_bfloat16* const prev_a = pick_bank(banks.a[0], banks.a[1], prev_bank);
+            const __nv_bfloat16* const prev_b = pick_bank(banks.b[0], banks.b[1], prev_bank);
+            for (int pbase = 0; pbase < prev_n; pbase += k_s4_chunk) {
+                const int pchunk = min(k_s4_chunk, prev_n - pbase);
+                if (wid < pchunk) {
+                    const int idx = static_cast<int>(banks.prev_tree_commit->path[pbase + wid]);
+                    const std::size_t row_off = static_cast<std::size_t>(idx) * banks.qkv_stride;
+                    Vec kv_p = V::load_bf16(prev_qkv + row_off +
+                                            static_cast<std::size_t>(key_dim + hk * k_head_dim) +
+                                            i0);
+                    const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+                    reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(kv_p, kinv_p);
+                    if (lane < k_s4_cta_rows) {
+                        s_v[wid][lane] = prev_qkv[row_off + static_cast<std::size_t>(
+                                                                2 * key_dim + h * k_head_dim +
+                                                                j_base + lane)];
+                    }
+                    if (lane == 0) {
+                        const std::size_t gh = static_cast<std::size_t>(idx) * banks.ba_stride + h;
+                        s_decay[wid] =
+                            expf(neg_a * softplus_f32(__bfloat162float(prev_a[gh]) + dt_b));
+                        s_beta[wid] = sigmoid_f32(__bfloat162float(prev_b[gh]));
+                    }
+                }
+                __syncthreads();
+                for (int c = 0; c < pchunk; ++c) {
+                    const Vec kv = reinterpret_cast<const Vec*>(s_k[c])[lane];
+                    const float decay = s_decay[c];
+                    const float beta_t = s_beta[c];
+                    const float2 vf = __bfloat1622float2(
+                        *reinterpret_cast<const __nv_bfloat162*>(&s_v[c][wid * k_s4_rows_per_warp]));
+                    s0 = V::scale(s0, decay);
+                    s1 = V::scale(s1, decay);
+                    const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+                    const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+                    s0 = V::fma(kv, (vf.x - kv_mem0) * beta_t, s0);
+                    s1 = V::fma(kv, (vf.y - kv_mem1) * beta_t, s1);
+                }
+                __syncthreads();
+            }
+            if (rec_state_io != nullptr) {
+                V::template store_state<float, k_evict_state>(rec_state_io + off0, s0);
+                V::template store_state<float, k_evict_state>(rec_state_io + off1, s1);
+            }
+        }
+    }
+
     for (int base = 0; base < tokens; base += k_s4_chunk) {
         const int chunk = min(k_s4_chunk, tokens - base);
         if (tid < k_conv_threads) {
@@ -975,19 +1073,25 @@ conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
             float h0 = s_hist[0][tid];
             float h1 = s_hist[1][tid];
             float h2 = s_hist[2][tid];
-            const bool write_cin = (conv_in_stash != nullptr) && (role == 2 || owns_qk);
-            const bool write_qkv = (qkv_conv_stash != nullptr) && (role == 2 || owns_qk);
+            __nv_bfloat16* const cin_dst =
+                k_deferred_fold ? pick_bank(banks.conv_in[0], banks.conv_in[1], s_cur_bank)
+                                : conv_in_stash;
+            __nv_bfloat16* const qkv_dst =
+                k_deferred_fold ? pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], s_cur_bank)
+                                : qkv_conv_stash;
+            const bool write_cin = (cin_dst != nullptr) && (role == 2 || owns_qk);
+            const bool write_qkv = (qkv_dst != nullptr) && (role == 2 || owns_qk);
             for (int c = 0; c < chunk; ++c) {
                 const std::size_t t_sz = static_cast<std::size_t>(base + c);
                 const __nv_bfloat16 x_raw = qkv_raw[t_sz * qkv_stride + conv_ch];
-                if (write_cin) conv_in_stash[t_sz * qkv_dim_sz + conv_ch] = x_raw;
+                if (write_cin) cin_dst[t_sz * qkv_dim_sz + conv_ch] = x_raw;
                 const float xt = __bfloat162float(x_raw);
                 const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
                 h0 = h1;
                 h1 = h2;
                 h2 = xt;
                 const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(silu_f32(acc));
-                if (write_qkv) qkv_conv_stash[t_sz * qkv_dim_sz + conv_ch] = y_bf16;
+                if (write_qkv) qkv_dst[t_sz * qkv_dim_sz + conv_ch] = y_bf16;
                 if (role == 0) {
                     s_q[c][ch_d] = __bfloat162float(y_bf16);
                 } else if (role == 1) {
@@ -1004,9 +1108,21 @@ conv1d_recurrent_deferred_norm_gated_128_s4_kernel(
         } else if (tid >= 384 && tid < 384 + chunk) {
             const int c = tid - 384;
             const std::size_t gh = static_cast<std::size_t>(base + c) * gate_stride + h;
-            const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
+            const __nv_bfloat16 a_raw = a[gh];
+            const __nv_bfloat16 b_raw = b[gh];
+            if constexpr (k_deferred_fold) {
+                if (blockIdx.y == 0) {
+                    const std::size_t st_gh =
+                        static_cast<std::size_t>(base + c) * static_cast<std::size_t>(v_heads) + h;
+                    __nv_bfloat16* const a_dst = pick_bank(banks.a[0], banks.a[1], s_cur_bank);
+                    __nv_bfloat16* const b_dst = pick_bank(banks.b[0], banks.b[1], s_cur_bank);
+                    if (a_dst != nullptr) a_dst[st_gh] = a_raw;
+                    if (b_dst != nullptr) b_dst[st_gh] = b_raw;
+                }
+            }
+            const float g_val = neg_a * softplus_f32(__bfloat162float(a_raw) + dt_b);
             s_decay[c] = expf(g_val);
-            s_beta[c] = sigmoid_f32(__bfloat162float(b[gh]));
+            s_beta[c] = sigmoid_f32(__bfloat162float(b_raw));
         }
         __syncthreads();
 
@@ -1075,7 +1191,7 @@ __device__ __forceinline__ float fetch_tree_anc_bf16(const __nv_bfloat16* __rest
     return idx == -3 ? s0 : (idx == -2 ? s1 : s2);
 }
 
-template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state>
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false>
 __global__ void __launch_bounds__(k_s4_threads, 1)
 conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
@@ -1083,10 +1199,11 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     __nv_bfloat16* __restrict__ conv_in_stash, const __nv_bfloat16* __restrict__ a,
     const __nv_bfloat16* __restrict__ b, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, bool a_is_neg_exp, int gate_stride,
-    const float* __restrict__ rec_state_in, const __nv_bfloat16* __restrict__ z, int z_stride,
+    float* rec_state_io, const __nv_bfloat16* __restrict__ z, int z_stride,
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
-    int v_per_k, int tokens, float eps, const TreeSpec* __restrict__ tree_spec) {
+    int v_per_k, int tokens, float eps, const TreeSpec* __restrict__ tree_spec,
+    DeferredBanks banks) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1095,6 +1212,8 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
 
     __shared__ int s_is_last;
+    __shared__ int s_cur_bank;
+    __shared__ int s_prev_n;
     __shared__ int8_t sm_anc[k_max_tree_nodes][3];
     __shared__ __align__(16) float s_q[k_max_tree_nodes][k_head_dim];
     __shared__ __align__(16) float s_k[k_max_tree_nodes][k_head_dim];
@@ -1124,26 +1243,85 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
                              static_cast<std::size_t>(j0) * k_head_dim +
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
-    Vec s0 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off0)
+    Vec s0 = rec_state_io ? V::template load_state<float, k_evict_state>(rec_state_io + off0)
                           : V::zero();
-    Vec s1 = rec_state_in ? V::template load_state<float, k_evict_state>(rec_state_in + off1)
+    Vec s1 = rec_state_io ? V::template load_state<float, k_evict_state>(rec_state_io + off1)
                           : V::zero();
 
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
 
     pdl_wait();
+    if constexpr (k_deferred_fold) {
+        if (tid == 0) {
+            s_cur_bank = banks.cur_bank_dev ? (pdl_load_dep_i32(banks.cur_bank_dev) & 1) : 0;
+            s_prev_n =
+                banks.prev_tree_commit ? pdl_load_dep_i32(&banks.prev_tree_commit->count) : 0;
+        }
+        __syncthreads();
+        const int prev_bank = s_cur_bank ^ 1;
+        const int prev_n = s_prev_n;
+        if (prev_n > 0) {
+            const __nv_bfloat16* const prev_qkv =
+                pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], prev_bank);
+            const __nv_bfloat16* const prev_a = pick_bank(banks.a[0], banks.a[1], prev_bank);
+            const __nv_bfloat16* const prev_b = pick_bank(banks.b[0], banks.b[1], prev_bank);
+            for (int pbase = 0; pbase < prev_n; pbase += k_max_tree_nodes) {
+                const int pchunk = min(k_max_tree_nodes, prev_n - pbase);
+                if (wid < pchunk) {
+                    const int idx = static_cast<int>(banks.prev_tree_commit->path[pbase + wid]);
+                    const std::size_t row_off = static_cast<std::size_t>(idx) * banks.qkv_stride;
+                    Vec kv_p = V::load_bf16(prev_qkv + row_off +
+                                            static_cast<std::size_t>(key_dim + hk * k_head_dim) +
+                                            i0);
+                    const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+                    reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(kv_p, kinv_p);
+                    if (lane < k_s4_cta_rows) {
+                        s_v[wid][lane] = prev_qkv[row_off + static_cast<std::size_t>(
+                                                                2 * key_dim + h * k_head_dim +
+                                                                j_base + lane)];
+                    }
+                    if (lane == 0) {
+                        const std::size_t gh = static_cast<std::size_t>(idx) * banks.ba_stride + h;
+                        s_decay[wid] =
+                            expf(neg_a * softplus_f32(__bfloat162float(prev_a[gh]) + dt_b));
+                        s_beta[wid] = sigmoid_f32(__bfloat162float(prev_b[gh]));
+                    }
+                }
+                __syncthreads();
+                for (int c = 0; c < pchunk; ++c) {
+                    const Vec kv = reinterpret_cast<const Vec*>(s_k[c])[lane];
+                    const float decay = s_decay[c];
+                    const float beta_t = s_beta[c];
+                    const float2 vf = __bfloat1622float2(
+                        *reinterpret_cast<const __nv_bfloat162*>(&s_v[c][wid * k_s4_rows_per_warp]));
+                    s0 = V::scale(s0, decay);
+                    s1 = V::scale(s1, decay);
+                    const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+                    const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+                    s0 = V::fma(kv, (vf.x - kv_mem0) * beta_t, s0);
+                    s1 = V::fma(kv, (vf.y - kv_mem1) * beta_t, s1);
+                }
+                __syncthreads();
+            }
+            if (rec_state_io != nullptr) {
+                V::template store_state<float, k_evict_state>(rec_state_io + off0, s0);
+                V::template store_state<float, k_evict_state>(rec_state_io + off1, s1);
+            }
+        }
+    }
+
     if (tid < tokens * 3) {
         sm_anc[tid / 3][tid % 3] = tree_spec->gdn_anc[tid / 3][tid % 3];
     }
     const auto* ld32 = reinterpret_cast<const int32_t*>(tree_spec->load_slot);
     const auto* sv32 = reinterpret_cast<const int32_t*>(tree_spec->save_slot);
     const uint64_t load_slots_u64 =
-        static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32))) |
-        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(ld32 + 1))) << 32);
+        static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(ld32))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(ld32 + 1))) << 32);
     const uint64_t save_slots_u64 =
-        static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32))) |
-        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_ldg_dep_i32(sv32 + 1))) << 32);
+        static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(sv32))) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(sv32 + 1))) << 32);
     __syncthreads();
 
     if (tid < k_conv_threads) {
@@ -1152,16 +1330,46 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
         const int conv_ch = (role == 0) ? (hk * k_head_dim + ch_d)
                                         : ((role == 1) ? (key_dim + hk * k_head_dim + ch_d)
                                                        : (2 * key_dim + h * k_head_dim + j_base + ch_d));
-        const bool write_cin = (conv_in_stash != nullptr) && (role == 2 || owns_qk);
-        const bool write_qkv = (qkv_conv_stash != nullptr) && (role == 2 || owns_qk);
+        __nv_bfloat16* const cin_dst =
+            k_deferred_fold ? pick_bank(banks.conv_in[0], banks.conv_in[1], s_cur_bank)
+                            : conv_in_stash;
+        __nv_bfloat16* const qkv_dst =
+            k_deferred_fold ? pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], s_cur_bank)
+                            : qkv_conv_stash;
+        const bool write_cin = (cin_dst != nullptr) && (role == 2 || owns_qk);
+        const bool write_qkv = (qkv_dst != nullptr) && (role == 2 || owns_qk);
         const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
-        const float cs0 = conv_state_in ? conv_state_in[0u * qkv_dim_sz + conv_ch] : 0.0f;
-        const float cs1 = conv_state_in ? conv_state_in[1u * qkv_dim_sz + conv_ch] : 0.0f;
-        const float cs2 = conv_state_in ? conv_state_in[2u * qkv_dim_sz + conv_ch] : 0.0f;
+        const float* const src_cs =
+            k_deferred_fold ? pick_bank(banks.conv_state[0], banks.conv_state[1], s_cur_bank ^ 1)
+                            : conv_state_in;
+        float cs0 = src_cs ? src_cs[0u * qkv_dim_sz + conv_ch] : 0.0f;
+        float cs1 = src_cs ? src_cs[1u * qkv_dim_sz + conv_ch] : 0.0f;
+        float cs2 = src_cs ? src_cs[2u * qkv_dim_sz + conv_ch] : 0.0f;
+        if constexpr (k_deferred_fold) {
+            const int prev_n = s_prev_n;
+            if (prev_n > 0) {
+                const __nv_bfloat16* const prev_cin =
+                    pick_bank(banks.conv_in[0], banks.conv_in[1], s_cur_bank ^ 1);
+                const int start_step = prev_n > 3 ? (prev_n - 3) : 0;
+                for (int step = start_step; step < prev_n; ++step) {
+                    const int idx = static_cast<int>(banks.prev_tree_commit->path[step]);
+                    cs0 = cs1;
+                    cs1 = cs2;
+                    cs2 = __bfloat162float(
+                        prev_cin[static_cast<std::size_t>(idx) * banks.qkv_stride + conv_ch]);
+                }
+            }
+            float* const cur_cs = pick_bank(banks.conv_state[0], banks.conv_state[1], s_cur_bank);
+            if (cur_cs != nullptr && (role == 2 || owns_qk)) {
+                cur_cs[0u * qkv_dim_sz + conv_ch] = cs0;
+                cur_cs[1u * qkv_dim_sz + conv_ch] = cs1;
+                cur_cs[2u * qkv_dim_sz + conv_ch] = cs2;
+            }
+        }
         for (int t = 0; t < tokens; ++t) {
             const std::size_t t_sz = static_cast<std::size_t>(t);
             const __nv_bfloat16 x_raw = qkv_raw[t_sz * qkv_stride + conv_ch];
-            if (write_cin) conv_in_stash[t_sz * qkv_dim_sz + conv_ch] = x_raw;
+            if (write_cin) cin_dst[t_sz * qkv_dim_sz + conv_ch] = x_raw;
             sm_x[t * k_conv_threads + tid] = x_raw;
             const float xt = __bfloat162float(x_raw);
             const float h0 =
@@ -1172,7 +1380,7 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
                 fetch_tree_anc_bf16<k_conv_threads>(sm_x, tid, sm_anc[t][2], cs0, cs1, cs2);
             const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
             const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(silu_f32(acc));
-            if (write_qkv) qkv_conv_stash[t_sz * qkv_dim_sz + conv_ch] = y_bf16;
+            if (write_qkv) qkv_dst[t_sz * qkv_dim_sz + conv_ch] = y_bf16;
             if (role == 0) {
                 s_q[t][ch_d] = __bfloat162float(y_bf16);
             } else if (role == 1) {
@@ -1184,9 +1392,21 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     } else if (tid >= 384 && tid < 384 + tokens) {
         const int t = tid - 384;
         const std::size_t gh = static_cast<std::size_t>(t) * gate_stride + h;
-        const float g_val = neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b);
+        const __nv_bfloat16 a_raw = a[gh];
+        const __nv_bfloat16 b_raw = b[gh];
+        if constexpr (k_deferred_fold) {
+            if (blockIdx.y == 0) {
+                const std::size_t st_gh =
+                    static_cast<std::size_t>(t) * static_cast<std::size_t>(v_heads) + h;
+                __nv_bfloat16* const a_dst = pick_bank(banks.a[0], banks.a[1], s_cur_bank);
+                __nv_bfloat16* const b_dst = pick_bank(banks.b[0], banks.b[1], s_cur_bank);
+                if (a_dst != nullptr) a_dst[st_gh] = a_raw;
+                if (b_dst != nullptr) b_dst[st_gh] = b_raw;
+            }
+        }
+        const float g_val = neg_a * softplus_f32(__bfloat162float(a_raw) + dt_b);
         s_decay[t] = expf(g_val);
-        s_beta[t] = sigmoid_f32(__bfloat162float(b[gh]));
+        s_beta[t] = sigmoid_f32(__bfloat162float(b_raw));
     }
     __syncthreads();
 
@@ -1840,6 +2060,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     const bool use_pdl = pdl_device_enabled();
 
     if (shape.head_dim == 128 && shape.conv_k == 4 && aligned && head_counters != nullptr) {
+        const DeferredBanks empty_banks{};
         if (tree_spec == nullptr) {
             const dim3 grid(static_cast<unsigned>(shape.v_heads),
                             static_cast<unsigned>(shape.head_dim / k_s4_cta_rows));
@@ -1848,12 +2069,13 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                     CUDA_CHECK(pdl_launch(
                         conv1d_recurrent_deferred_norm_gated_128_s4_kernel<
                             decltype(tiled_c)::value, decltype(q8_c)::value,
-                            decltype(evict_c)::value>,
+                            decltype(evict_c)::value, false>,
                         grid, dim3(k_s4_threads), 0, stream, use_pdl, qkv_raw, qkv_stride, conv_w,
                         conv_state_in, qkv_conv_stash, conv_in_stash, a, b, a_log, dt_bias,
-                        a_is_neg_exp, gate_stride, rec_state_in, z, eff_z_stride, norm_w, out,
-                        q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
-                        shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps));
+                        a_is_neg_exp, gate_stride, const_cast<float*>(rec_state_in), z,
+                        eff_z_stride, norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds),
+                        head_counters, shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
+                        shape.rms_eps, empty_banks));
                 },
                 shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
             return emit_q8;
@@ -1866,15 +2088,16 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
             for_bools(
                 [&](auto tiled_c, auto q8_c, auto evict_c) {
                     auto fn = conv1d_recurrent_deferred_norm_gated_128_tree_kernel<
-                        decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value>;
+                        decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value,
+                        false>;
                     set_dynamic_smem_once(fn, k_tree_dyn_smem, true);
                     CUDA_CHECK(pdl_launch(
                         fn, grid, dim3(k_s4_threads), k_tree_dyn_smem, stream, use_pdl, qkv_raw,
                         qkv_stride, conv_w, conv_state_in, qkv_conv_stash, conv_in_stash, a, b,
-                        a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_in, z, eff_z_stride,
-                        norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters,
-                        shape.k_heads, shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps,
-                        tree_spec));
+                        a_log, dt_bias, a_is_neg_exp, gate_stride, const_cast<float*>(rec_state_in),
+                        z, eff_z_stride, norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds),
+                        head_counters, shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
+                        shape.rms_eps, tree_spec, empty_banks));
                 },
                 shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
             return emit_q8;
@@ -1890,6 +2113,79 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
         qkv_conv_stash + 2 * shape.key_dim(), qkv_dim, qkv_dim, qkv_dim, a, b, a_log, dt_bias,
         a_is_neg_exp, rec_state_in, z, eff_z_stride, norm_w, out, q8_qs, q8_ds, head_counters,
         tokens, tree_spec, stream, ba_stride);
+}
+
+bool conv1d_recurrent_deferred_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+    bool a_is_neg_exp, float* rec_state, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
+    const TreeSpec* tree_spec, const DeferredBanks& banks_in, cudaStream_t stream, int ba_stride) {
+    SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): invalid head counts");
+    SEPPIA_CHECK(shape.head_dim == 128 && shape.conv_k == 4,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): requires head_dim=128, conv_k=4");
+    SEPPIA_CHECK(tokens >= 0, "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): negative tokens");
+    if (tokens == 0) return false;
+    SEPPIA_CHECK(qkv_raw && conv_w && a && b && a_log && dt_bias && z && norm_w && out &&
+                     head_counters && banks_in.conv_state[0] && banks_in.conv_state[1] &&
+                     banks_in.qkv_conv[0] && banks_in.qkv_conv[1] && banks_in.conv_in[0] &&
+                     banks_in.conv_in[1] && banks_in.a[0] && banks_in.a[1] && banks_in.b[0] &&
+                     banks_in.b[1],
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): null pointer");
+    const int qkv_dim = shape.qkv_dim();
+    SEPPIA_CHECK(qkv_stride >= qkv_dim,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): qkv_stride < qkv_dim");
+    const int eff_z_stride = z_stride > 0 ? z_stride : shape.value_dim();
+    SEPPIA_CHECK(eff_z_stride >= shape.value_dim() && (eff_z_stride & 3) == 0,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): invalid z_stride");
+
+    DeferredBanks banks = banks_in;
+    if (banks.qkv_stride <= 0) banks.qkv_stride = qkv_dim;
+    if (banks.ba_stride <= 0) banks.ba_stride = shape.v_heads;
+    const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
+    const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
+    const bool use_pdl = pdl_device_enabled();
+    const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                    static_cast<unsigned>(shape.head_dim / k_s4_cta_rows));
+
+    if (tree_spec == nullptr) {
+        for_bools(
+            [&](auto tiled_c, auto q8_c, auto evict_c) {
+                CUDA_CHECK(pdl_launch(
+                    conv1d_recurrent_deferred_norm_gated_128_s4_kernel<
+                        decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value,
+                        true>,
+                    grid, dim3(k_s4_threads), 0, stream, use_pdl, qkv_raw, qkv_stride, conv_w,
+                    static_cast<const float*>(nullptr), static_cast<__nv_bfloat16*>(nullptr),
+                    static_cast<__nv_bfloat16*>(nullptr), a, b, a_log, dt_bias, a_is_neg_exp,
+                    gate_stride, rec_state, z, eff_z_stride, norm_w, out, q8_qs,
+                    reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
+                    shape.v_per_k(), tokens, shape.rms_eps, banks));
+            },
+            shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
+        return emit_q8;
+    }
+
+    SEPPIA_CHECK(tokens <= k_max_tree_nodes,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): tree tokens > max");
+    constexpr std::size_t k_tree_dyn_smem =
+        static_cast<std::size_t>(k_max_tree_stack) * k_s4_warps * 2 * 32 * sizeof(float4);
+    for_bools(
+        [&](auto tiled_c, auto q8_c, auto evict_c) {
+            auto fn = conv1d_recurrent_deferred_norm_gated_128_tree_kernel<
+                decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value, true>;
+            set_dynamic_smem_once(fn, k_tree_dyn_smem, true);
+            CUDA_CHECK(pdl_launch(
+                fn, grid, dim3(k_s4_threads), k_tree_dyn_smem, stream, use_pdl, qkv_raw, qkv_stride,
+                conv_w, static_cast<const float*>(nullptr), static_cast<__nv_bfloat16*>(nullptr),
+                static_cast<__nv_bfloat16*>(nullptr), a, b, a_log, dt_bias, a_is_neg_exp,
+                gate_stride, rec_state, z, eff_z_stride, norm_w, out, q8_qs,
+                reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads, shape.v_heads,
+                shape.v_per_k(), tokens, shape.rms_eps, tree_spec, banks));
+        },
+        shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
+    return emit_q8;
 }
 
 void commit_rec_all_layers(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,

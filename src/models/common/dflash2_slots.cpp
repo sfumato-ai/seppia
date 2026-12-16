@@ -124,9 +124,30 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
     bool warmed_any = false;
     bool clamped = false;
 
+    std::array<int, 8> bucket_list{};
+    int bucket_count = 0;
+    auto push_bucket = [&](int raw_slots) {
+        const int b = bucket_batch_slots(raw_slots, slot_count_);
+        if (b <= 0 || b > slot_count_) return;
+        for (int i = 0; i < bucket_count; ++i) {
+            if (bucket_list[static_cast<std::size_t>(i)] == b) return;
+        }
+        if (bucket_count < static_cast<int>(bucket_list.size())) {
+            bucket_list[static_cast<std::size_t>(bucket_count++)] = b;
+        }
+    };
+    for (int base_b : {2, 4, 8}) {
+        if (base_b <= slot_count_) push_bucket(base_b);
+    }
     for (int active_slot_count : slot_counts) {
+        if (active_slot_count > 0 && active_slot_count <= slot_count_) {
+            push_bucket(active_slot_count);
+        }
+    }
+
+    for (int bi = 0; bi < bucket_count; ++bi) {
         if (clamped) break;
-        if (active_slot_count <= 0 || active_slot_count > slot_count_) continue;
+        const int active_slot_count = bucket_list[static_cast<std::size_t>(bi)];
         const int block_tokens = batch_block_size(active_slot_count, verify_row_cap, cfg_.block_size);
         bool need_any_tier = false;
         for (int tier = 0; tier < tier_count; ++tier) {
@@ -319,6 +340,21 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
         commit_ptr = commit_taps_stage_dev_;
     }
 
+    if (segment_count == 1 && segments[0].slot_id == 0 && total_rows <= cfg_.block_size &&
+        total_rows <= ring_slots_ && use_cuda_graphs_ && graph_ready_) {
+        if (commit_ptr != commit_taps_stage_dev_) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                commit_taps_stage_dev_, commit_ptr,
+                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(tap_cols) *
+                    sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream));
+        }
+        kernels::set_commit_pos(params_dev_, segments[0].start_pos, stream);
+        commit_graphs_[static_cast<std::size_t>(total_rows - 1)].launch(stream);
+        length_ = static_cast<int>(segments[0].start_pos) + total_rows;
+        return;
+    }
+
     nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
     run_commit(ctx, commit_ptr, total_rows, segments.data(), segment_count);
     for (int seg_idx = 0; seg_idx < segment_count; ++seg_idx) {
@@ -357,10 +393,11 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
                          slots[static_cast<std::size_t>(rhs)].slot_id;
               });
 
-    const int block_tokens = batch_block_size(active_slot_count, verify_row_cap, cfg_.block_size);
+    const int exec_slots = bucket_batch_slots(active_slot_count, slot_count_);
+    const int block_tokens = batch_block_size(exec_slots, verify_row_cap, cfg_.block_size);
     auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
     BatchDeviceInputs& host_in = host_params->in;
-    host_in.num_slots = active_slot_count;
+    host_in.num_slots = exec_slots;
     host_in.block_size = block_tokens;
 
     for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
@@ -391,16 +428,31 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
         batch_max_draft_tokens_[static_cast<std::size_t>(batch_idx)] =
             std::min({req.max_draft_tokens, max_tokens_, block_tokens - 1});
     }
+    for (int batch_idx = active_slot_count; batch_idx < exec_slots; ++batch_idx) {
+        host_in.anchor_tokens[batch_idx] = cfg_.mask_token_id;
+        host_in.prefix_lens[batch_idx] = 0;
+        host_in.temperatures[batch_idx] = 0.0f;
+        host_in.rng_seeds[batch_idx] = 0;
+        host_in.rng_counters[batch_idx] = 0;
+        host_in.has_gumbel[batch_idx] = 0;
+        for (int pos = 0; pos < block_tokens; ++pos) {
+            host_in.block_ids[batch_idx * block_tokens + pos] = cfg_.mask_token_id;
+        }
+        for (int layer = 0; layer < cfg_.num_layers; ++layer) {
+            host_in.k_rings[layer][batch_idx] = slot_layer_k_ring(0, layer);
+            host_in.v_rings[layer][batch_idx] = slot_layer_v_ring(0, layer);
+        }
+    }
 
     if (embed_on_host_) {
         const std::size_t row_bytes =
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
         const auto* embed_base = static_cast<const std::byte*>(shared_.embed.data);
         const auto* mask_row = embed_base + static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
-        const int total_rows = active_slot_count * block_tokens;
+        const int total_rows = exec_slots * block_tokens;
         auto* host_stage = batch_embed_host_stage_.data();
         if (host_stage != nullptr && total_rows <= k_max_batch_draft_rows) {
-            for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
+            for (int batch_idx = 0; batch_idx < exec_slots; ++batch_idx) {
                 const int row_base = batch_idx * block_tokens;
                 const std::byte* anchor_row =
                     embed_base +
@@ -418,7 +470,7 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
         } else {
             if (staged_embed_block_tokens_ != block_tokens) reset_staged_embed_anchors(stream);
             auto* dst_base = reinterpret_cast<std::byte*>(embed_stage_dev_);
-            for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
+            for (int batch_idx = 0; batch_idx < exec_slots; ++batch_idx) {
                 const std::byte* anchor_row =
                     embed_base +
                     static_cast<std::size_t>(host_in.anchor_tokens[batch_idx]) * row_bytes;
@@ -428,7 +480,7 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
             }
         }
         staged_embed_block_tokens_ = block_tokens;
-        staged_embed_slot_count_ = active_slot_count;
+        staged_embed_slot_count_ = exec_slots;
     }
 
     sync_active_shortlist(stream);
@@ -437,11 +489,11 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
 
     auto run_pass = [&]() {
         nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(ctx, active_tier_, false, active_slot_count, block_tokens);
+        run_draft_pass(ctx, active_tier_, false, exec_slots, block_tokens);
     };
     if (use_cuda_graphs_) {
         kernels::prewarm_topk_attributes();
-        const BatchGraphKey key{active_slot_count, block_tokens, active_tier_};
+        const BatchGraphKey key{exec_slots, block_tokens, active_tier_};
         const auto replay = model::capture_or_replay(batch_draft_graphs_, key, stream, run_pass);
         if (replay.status == model::GraphReplay::fallback) {
             perf::state().note("dflash2_batch_graph_fallback",

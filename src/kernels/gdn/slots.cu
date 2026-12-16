@@ -1070,31 +1070,54 @@ recurrent_step_deferred_norm_gated_slots_128_v128_kernel(
     pdl_launch_dependents();
 }
 
-template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state>
-__global__ void __launch_bounds__(k_v128_threads, 2)
+template <class T>
+__device__ __forceinline__ T* pick_bank(T* b0, T* b1, int bank) {
+    return bank ? b1 : b0;
+}
+
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false>
+__global__ void __launch_bounds__(k_v128_threads, k_deferred_fold ? 1 : 2)
 conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
     const float* __restrict__ conv_state_base, int64_t conv_slot_stride_elems,
     __nv_bfloat16* __restrict__ qkv_conv_stash, __nv_bfloat16* __restrict__ conv_in_stash,
     const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b_gate,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias, bool a_is_neg_exp,
-    int gate_stride, const float* __restrict__ rec_state_base, int64_t rec_slot_stride_elems,
+    int gate_stride, float* rec_state_io_base, int64_t rec_slot_stride_elems,
     const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
     const SlotInput* __restrict__ slots, int k_heads, int v_heads, int v_per_k, float eps,
-    uint32_t zero_opaque) {
+    DeferredBanks banks, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
     constexpr int k_elems = V::k_elems;
     const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
 
+    __shared__ int s_cur_bank;
+    __shared__ int s_prev_acc;
+    __shared__ int s_prev_row0;
+    __shared__ const float* s_conv_src;
+    __shared__ float* s_conv_dst;
+    __shared__ const __nv_bfloat16* s_prev_cin;
+    __shared__ const __nv_bfloat16* s_prev_qkv;
+    __shared__ const __nv_bfloat16* s_prev_a;
+    __shared__ const __nv_bfloat16* s_prev_b;
+    __shared__ __nv_bfloat16* s_cin_dst;
+    __shared__ __nv_bfloat16* s_qkv_dst;
+    __shared__ __nv_bfloat16* s_a_dst;
+    __shared__ __nv_bfloat16* s_b_dst;
     __shared__ __align__(16) float s_q[k_v128_chunk][k_head_dim];
     __shared__ __align__(16) float s_k[k_v128_chunk][k_head_dim];
     __shared__ __align__(16) __nv_bfloat16 s_v[k_v128_chunk][k_head_dim];
     __shared__ __align__(16) __nv_bfloat16 s_out[k_v128_chunk][k_head_dim];
     __shared__ float s_decay[k_v128_chunk];
     __shared__ float s_beta[k_v128_chunk];
+    __shared__ __align__(16) float4 s_pk[k_deferred_fold ? k_v128_chunk : 1][k_deferred_fold ? 32 : 1];
+    __shared__ __align__(16) __nv_bfloat16
+        s_pv[k_deferred_fold ? k_v128_chunk : 1][k_deferred_fold ? k_head_dim : 1];
+    __shared__ float s_pdecay[k_deferred_fold ? k_v128_chunk : 1];
+    __shared__ float s_pbeta[k_deferred_fold ? k_v128_chunk : 1];
 
     const int h = static_cast<int>(blockIdx.x);
     const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
@@ -1122,6 +1145,34 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
         pdl_launch_dependents();
         return;
     }
+    if constexpr (k_deferred_fold) {
+        if (tid == 0) {
+            const int cb = banks.cur_bank_dev ? (pdl_load_dep_i32(banks.cur_bank_dev) & 1) : 0;
+            const int pb = cb ^ 1;
+            s_cur_bank = cb;
+            s_prev_acc = banks.prev_slot_accepted
+                             ? pdl_load_dep_i32(banks.prev_slot_accepted + s_in.slot_id)
+                             : 0;
+            s_prev_row0 = banks.prev_slot_offsets
+                              ? pdl_load_dep_i32(banks.prev_slot_offsets + s_in.slot_id)
+                              : 0;
+            const float* const csrc = pick_bank(banks.conv_state[0], banks.conv_state[1], pb);
+            float* const cdst = pick_bank(banks.conv_state[0], banks.conv_state[1], cb);
+            s_conv_src = csrc ? (csrc + static_cast<int64_t>(s_in.slot_id) * conv_slot_stride_elems)
+                              : nullptr;
+            s_conv_dst = cdst ? (cdst + static_cast<int64_t>(s_in.slot_id) * conv_slot_stride_elems)
+                              : nullptr;
+            s_prev_cin = pick_bank(banks.conv_in[0], banks.conv_in[1], pb);
+            s_prev_qkv = pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], pb);
+            s_prev_a = pick_bank(banks.a[0], banks.a[1], pb);
+            s_prev_b = pick_bank(banks.b[0], banks.b[1], pb);
+            s_cin_dst = pick_bank(banks.conv_in[0], banks.conv_in[1], cb);
+            s_qkv_dst = pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], cb);
+            s_a_dst = pick_bank(banks.a[0], banks.a[1], cb);
+            s_b_dst = pick_bank(banks.b[0], banks.b[1], cb);
+        }
+        __syncthreads();
+    }
     const int row0 = s_in.offset_rows;
     const int64_t state_head_stride =
         static_cast<int64_t>(k_head_dim) * static_cast<int64_t>(k_head_dim);
@@ -1141,32 +1192,57 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
     } else if (role == 2) {
         conv_ch = 2 * key_dim + h * k_head_dim + ch_d;
     }
-    const float* const conv_s =
-        conv_state_base
-            ? (conv_state_base + static_cast<int64_t>(s_in.slot_id) * conv_slot_stride_elems)
-            : nullptr;
+    const float* const conv_s_src =
+        k_deferred_fold
+            ? s_conv_src
+            : (conv_state_base
+                   ? (conv_state_base + static_cast<int64_t>(s_in.slot_id) * conv_slot_stride_elems)
+                   : nullptr);
+    float* const conv_s_dst = k_deferred_fold ? s_conv_dst : nullptr;
 
-    if (n_tok <= k_v128_chunk) {
-        Vec cur0 = V::template load_state<k_evict_state>(rec_state_base + head_base);
-        Vec cur1 = V::template load_state<k_evict_state>(rec_state_base + head_base + k_head_dim);
+    const bool fast_path =
+        (n_tok <= k_v128_chunk) && (!k_deferred_fold || s_prev_acc <= k_v128_chunk);
+    if (fast_path) {
+        Vec cur0 = V::template load_state<k_evict_state>(rec_state_io_base + head_base);
+        Vec cur1 = V::template load_state<k_evict_state>(rec_state_io_base + head_base + k_head_dim);
         if (tid < 3 * k_head_dim) {
             const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
-            float h0 = conv_s ? conv_s[0 * qkv_dim_i64 + conv_ch] : 0.0f;
-            float h1 = conv_s ? conv_s[1 * qkv_dim_i64 + conv_ch] : 0.0f;
-            float h2 = conv_s ? conv_s[2 * qkv_dim_i64 + conv_ch] : 0.0f;
-            const bool write_cin = (conv_in_stash != nullptr) && (role == 2 || owns_qk);
-            const bool write_qkv = (qkv_conv_stash != nullptr) && (role == 2 || owns_qk);
+            float h0 = conv_s_src ? conv_s_src[0 * qkv_dim_i64 + conv_ch] : 0.0f;
+            float h1 = conv_s_src ? conv_s_src[1 * qkv_dim_i64 + conv_ch] : 0.0f;
+            float h2 = conv_s_src ? conv_s_src[2 * qkv_dim_i64 + conv_ch] : 0.0f;
+            if constexpr (k_deferred_fold) {
+                const int prev_acc = s_prev_acc;
+                if (prev_acc > 0) {
+                    const __nv_bfloat16* const prev_cin = s_prev_cin;
+                    const int start_step = prev_acc > 3 ? (prev_acc - 3) : 0;
+                    for (int step = start_step; step < prev_acc; ++step) {
+                        const int64_t p_row = static_cast<int64_t>(s_prev_row0 + step);
+                        h0 = h1;
+                        h1 = h2;
+                        h2 = __bfloat162float(prev_cin[p_row * banks.qkv_stride + conv_ch]);
+                    }
+                }
+                if (conv_s_dst != nullptr && (role == 2 || owns_qk)) {
+                    conv_s_dst[0 * qkv_dim_i64 + conv_ch] = h0;
+                    conv_s_dst[1 * qkv_dim_i64 + conv_ch] = h1;
+                    conv_s_dst[2 * qkv_dim_i64 + conv_ch] = h2;
+                }
+            }
+            __nv_bfloat16* const cin_dst = k_deferred_fold ? s_cin_dst : conv_in_stash;
+            __nv_bfloat16* const qkv_dst = k_deferred_fold ? s_qkv_dst : qkv_conv_stash;
+            const bool write_cin = (cin_dst != nullptr) && (role == 2 || owns_qk);
+            const bool write_qkv = (qkv_dst != nullptr) && (role == 2 || owns_qk);
             for (int c = 0; c < n_tok; ++c) {
                 const int64_t t_row = static_cast<int64_t>(row0 + c);
                 const __nv_bfloat16 x_raw = qkv_raw[t_row * qkv_stride + conv_ch];
-                if (write_cin) conv_in_stash[t_row * qkv_dim_i64 + conv_ch] = x_raw;
+                if (write_cin) cin_dst[t_row * qkv_dim_i64 + conv_ch] = x_raw;
                 const float xt = __bfloat162float(x_raw);
                 const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
                 h0 = h1;
                 h1 = h2;
                 h2 = xt;
                 const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(silu_f32(acc));
-                if (write_qkv) qkv_conv_stash[t_row * qkv_dim_i64 + conv_ch] = y_bf16;
+                if (write_qkv) qkv_dst[t_row * qkv_dim_i64 + conv_ch] = y_bf16;
                 if (role == 0) {
                     s_q[c][ch_d] = __bfloat162float(y_bf16);
                 } else if (role == 1) {
@@ -1177,9 +1253,17 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
             }
         } else if (tid >= 3 * k_head_dim && tid < 3 * k_head_dim + n_tok) {
             const int c = tid - 3 * k_head_dim;
-            const int64_t gh = static_cast<int64_t>(row0 + c) * gate_stride + h;
-            s_decay[c] = expf(neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b));
-            s_beta[c] = sigmoid_f32(__bfloat162float(b_gate[gh]));
+            const int64_t t_row = static_cast<int64_t>(row0 + c);
+            const int64_t gh = t_row * gate_stride + h;
+            const __nv_bfloat16 a_raw = a[gh];
+            const __nv_bfloat16 b_raw = b_gate[gh];
+            if constexpr (k_deferred_fold) {
+                const int64_t st_gh = t_row * v_heads + h;
+                if (s_a_dst != nullptr) s_a_dst[st_gh] = a_raw;
+                if (s_b_dst != nullptr) s_b_dst[st_gh] = b_raw;
+            }
+            s_decay[c] = expf(neg_a * softplus_f32(__bfloat162float(a_raw) + dt_b));
+            s_beta[c] = sigmoid_f32(__bfloat162float(b_raw));
         }
         __syncthreads();
 
@@ -1191,6 +1275,28 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
             reinterpret_cast<Vec*>(s_q[wid])[lane] = V::scale(qv_p, qinv_p);
             reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(kv_p, kinv_p);
         }
+        if constexpr (k_deferred_fold) {
+            const int prev_acc = s_prev_acc;
+            if (prev_acc > 0 && wid < prev_acc) {
+                const int64_t p_row = static_cast<int64_t>(s_prev_row0 + wid);
+                const __nv_bfloat16* const prev_qkv = s_prev_qkv;
+                const __nv_bfloat16* const prev_a = s_prev_a;
+                const __nv_bfloat16* const prev_b = s_prev_b;
+                Vec pkv = V::load_bf16(prev_qkv + p_row * banks.qkv_stride +
+                                       static_cast<int64_t>(key_dim + hk * k_head_dim) + i0);
+                reinterpret_cast<uint2*>(s_pv[wid])[lane] = *reinterpret_cast<const uint2*>(
+                    prev_qkv + p_row * banks.qkv_stride +
+                    static_cast<int64_t>(2 * key_dim + h * k_head_dim) + i0);
+                const float pkinv = rsqrtf(warp_reduce_sum(V::dot(pkv, pkv)) + eps);
+                s_pk[wid][lane] = V::scale(pkv, pkinv);
+                if (lane == 0) {
+                    const int64_t gh = p_row * banks.ba_stride + h;
+                    s_pdecay[wid] =
+                        expf(neg_a * softplus_f32(__bfloat162float(prev_a[gh]) + dt_b));
+                    s_pbeta[wid] = sigmoid_f32(__bfloat162float(prev_b[gh]));
+                }
+            }
+        }
         __syncthreads();
 
 #pragma unroll
@@ -1199,11 +1305,33 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
             Vec nxt0{};
             Vec nxt1{};
             if (tile + 1 < k_v128_tiles) {
-                nxt0 = V::template load_state<k_evict_state>(rec_state_base + off0 + k_tile_stride);
-                nxt1 = V::template load_state<k_evict_state>(rec_state_base + off0 + k_tile_stride +
-                                                             k_head_dim);
+                nxt0 = V::template load_state<k_evict_state>(rec_state_io_base + off0 +
+                                                             k_tile_stride);
+                nxt1 = V::template load_state<k_evict_state>(rec_state_io_base + off0 +
+                                                             k_tile_stride + k_head_dim);
             }
             const int j0 = tile * k_v128_tile_rows + wid * 2;
+            if constexpr (k_deferred_fold) {
+                const int prev_acc = s_prev_acc;
+                if (prev_acc > 0) {
+                    for (int c = 0; c < prev_acc; ++c) {
+                        const Vec pkv = s_pk[c][lane];
+                        const float decay = s_pdecay[c];
+                        const float beta_t = s_pbeta[c];
+                        const float2 vf = __bfloat1622float2(
+                            *reinterpret_cast<const __nv_bfloat162*>(&s_pv[c][j0]));
+                        cur0 = V::scale(cur0, decay);
+                        cur1 = V::scale(cur1, decay);
+                        const float kv_mem0 = warp_reduce_sum(V::dot(cur0, pkv));
+                        const float kv_mem1 = warp_reduce_sum(V::dot(cur1, pkv));
+                        cur0 = V::fma(pkv, (vf.x - kv_mem0) * beta_t, cur0);
+                        cur1 = V::fma(pkv, (vf.y - kv_mem1) * beta_t, cur1);
+                    }
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0, cur0);
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0 + k_head_dim,
+                                                           cur1);
+                }
+            }
             for (int c = 0; c < n_tok; ++c) {
                 const Vec qv = reinterpret_cast<const Vec*>(s_q[c])[lane];
                 const Vec kv = reinterpret_cast<const Vec*>(s_k[c])[lane];
@@ -1243,29 +1371,94 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
         for (int tile = 0; tile < k_v128_tiles; ++tile) {
             const int64_t off0 = head_base + static_cast<int64_t>(tile) * k_tile_stride;
             const int j0 = tile * k_v128_tile_rows + wid * 2;
-            Vec cur0 = V::template load_state<k_evict_state>(rec_state_base + off0);
-            Vec cur1 = V::template load_state<k_evict_state>(rec_state_base + off0 + k_head_dim);
+            Vec cur0 = V::template load_state<k_evict_state>(rec_state_io_base + off0);
+            Vec cur1 = V::template load_state<k_evict_state>(rec_state_io_base + off0 + k_head_dim);
+            if constexpr (k_deferred_fold) {
+                const int prev_acc = s_prev_acc;
+                if (prev_acc > 0) {
+                    const __nv_bfloat16* const prev_qkv = s_prev_qkv;
+                    const __nv_bfloat16* const prev_a = s_prev_a;
+                    const __nv_bfloat16* const prev_b = s_prev_b;
+                    for (int pbase = 0; pbase < prev_acc; pbase += k_v128_chunk) {
+                        const int pchunk = min(k_v128_chunk, prev_acc - pbase);
+                        if (wid < pchunk) {
+                            const int64_t p_row = static_cast<int64_t>(s_prev_row0 + pbase + wid);
+                            Vec pkv = V::load_bf16(prev_qkv + p_row * banks.qkv_stride +
+                                                   static_cast<int64_t>(key_dim + hk * k_head_dim) +
+                                                   i0);
+                            reinterpret_cast<uint2*>(s_pv[wid])[lane] =
+                                *reinterpret_cast<const uint2*>(
+                                    prev_qkv + p_row * banks.qkv_stride +
+                                    static_cast<int64_t>(2 * key_dim + h * k_head_dim) + i0);
+                            const float pkinv = rsqrtf(warp_reduce_sum(V::dot(pkv, pkv)) + eps);
+                            s_pk[wid][lane] = V::scale(pkv, pkinv);
+                            if (lane == 0) {
+                                const int64_t gh = p_row * banks.ba_stride + h;
+                                s_pdecay[wid] = expf(
+                                    neg_a * softplus_f32(__bfloat162float(prev_a[gh]) + dt_b));
+                                s_pbeta[wid] = sigmoid_f32(__bfloat162float(prev_b[gh]));
+                            }
+                        }
+                        __syncthreads();
+                        for (int c = 0; c < pchunk; ++c) {
+                            const Vec pkv = s_pk[c][lane];
+                            const float decay = s_pdecay[c];
+                            const float beta_t = s_pbeta[c];
+                            const float2 vf = __bfloat1622float2(
+                                *reinterpret_cast<const __nv_bfloat162*>(&s_pv[c][j0]));
+                            cur0 = V::scale(cur0, decay);
+                            cur1 = V::scale(cur1, decay);
+                            const float kv_mem0 = warp_reduce_sum(V::dot(cur0, pkv));
+                            const float kv_mem1 = warp_reduce_sum(V::dot(cur1, pkv));
+                            cur0 = V::fma(pkv, (vf.x - kv_mem0) * beta_t, cur0);
+                            cur1 = V::fma(pkv, (vf.y - kv_mem1) * beta_t, cur1);
+                        }
+                        __syncthreads();
+                    }
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0, cur0);
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0 + k_head_dim,
+                                                           cur1);
+                }
+            }
             float h0 = 0.0f;
             float h1 = 0.0f;
             float h2 = 0.0f;
             float4 cw{};
             if (tid < 3 * k_head_dim) {
                 cw = detail::load_conv_w4(conv_w, conv_ch);
-                h0 = conv_s ? conv_s[0 * qkv_dim_i64 + conv_ch] : 0.0f;
-                h1 = conv_s ? conv_s[1 * qkv_dim_i64 + conv_ch] : 0.0f;
-                h2 = conv_s ? conv_s[2 * qkv_dim_i64 + conv_ch] : 0.0f;
+                h0 = conv_s_src ? conv_s_src[0 * qkv_dim_i64 + conv_ch] : 0.0f;
+                h1 = conv_s_src ? conv_s_src[1 * qkv_dim_i64 + conv_ch] : 0.0f;
+                h2 = conv_s_src ? conv_s_src[2 * qkv_dim_i64 + conv_ch] : 0.0f;
+                if constexpr (k_deferred_fold) {
+                    const int prev_acc = s_prev_acc;
+                    if (prev_acc > 0) {
+                        const __nv_bfloat16* const prev_cin = s_prev_cin;
+                        const int start_step = prev_acc > 3 ? (prev_acc - 3) : 0;
+                        for (int step = start_step; step < prev_acc; ++step) {
+                            const int64_t p_row = static_cast<int64_t>(s_prev_row0 + step);
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = __bfloat162float(prev_cin[p_row * banks.qkv_stride + conv_ch]);
+                        }
+                    }
+                    if (tile == 0 && conv_s_dst != nullptr && (role == 2 || owns_qk)) {
+                        conv_s_dst[0 * qkv_dim_i64 + conv_ch] = h0;
+                        conv_s_dst[1 * qkv_dim_i64 + conv_ch] = h1;
+                        conv_s_dst[2 * qkv_dim_i64 + conv_ch] = h2;
+                    }
+                }
             }
             for (int base = 0; base < n_tok; base += k_v128_chunk) {
                 const int chunk = min(k_v128_chunk, n_tok - base);
                 if (tid < 3 * k_head_dim) {
-                    const bool write_cin =
-                        (tile == 0) && (conv_in_stash != nullptr) && (role == 2 || owns_qk);
-                    const bool write_qkv =
-                        (tile == 0) && (qkv_conv_stash != nullptr) && (role == 2 || owns_qk);
+                    __nv_bfloat16* const cin_dst = k_deferred_fold ? s_cin_dst : conv_in_stash;
+                    __nv_bfloat16* const qkv_dst = k_deferred_fold ? s_qkv_dst : qkv_conv_stash;
+                    const bool write_cin = (tile == 0) && (cin_dst != nullptr) && (role == 2 || owns_qk);
+                    const bool write_qkv = (tile == 0) && (qkv_dst != nullptr) && (role == 2 || owns_qk);
                     for (int c = 0; c < chunk; ++c) {
                         const int64_t t_row = static_cast<int64_t>(row0 + base + c);
                         const __nv_bfloat16 x_raw = qkv_raw[t_row * qkv_stride + conv_ch];
-                        if (write_cin) conv_in_stash[t_row * qkv_dim_i64 + conv_ch] = x_raw;
+                        if (write_cin) cin_dst[t_row * qkv_dim_i64 + conv_ch] = x_raw;
                         const float xt = __bfloat162float(x_raw);
                         const float acc =
                             fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
@@ -1273,7 +1466,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
                         h1 = h2;
                         h2 = xt;
                         const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(silu_f32(acc));
-                        if (write_qkv) qkv_conv_stash[t_row * qkv_dim_i64 + conv_ch] = y_bf16;
+                        if (write_qkv) qkv_dst[t_row * qkv_dim_i64 + conv_ch] = y_bf16;
                         if (role == 0) {
                             s_q[c][ch_d] = __bfloat162float(y_bf16);
                         } else if (role == 1) {
@@ -1284,9 +1477,19 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
                     }
                 } else if (tid >= 3 * k_head_dim && tid < 3 * k_head_dim + chunk) {
                     const int c = tid - 3 * k_head_dim;
-                    const int64_t gh = static_cast<int64_t>(row0 + base + c) * gate_stride + h;
-                    s_decay[c] = expf(neg_a * softplus_f32(__bfloat162float(a[gh]) + dt_b));
-                    s_beta[c] = sigmoid_f32(__bfloat162float(b_gate[gh]));
+                    const int64_t t_row = static_cast<int64_t>(row0 + base + c);
+                    const int64_t gh = t_row * gate_stride + h;
+                    const __nv_bfloat16 a_raw = a[gh];
+                    const __nv_bfloat16 b_raw = b_gate[gh];
+                    if constexpr (k_deferred_fold) {
+                        if (tile == 0) {
+                            const int64_t st_gh = t_row * v_heads + h;
+                            if (s_a_dst != nullptr) s_a_dst[st_gh] = a_raw;
+                            if (s_b_dst != nullptr) s_b_dst[st_gh] = b_raw;
+                        }
+                    }
+                    s_decay[c] = expf(neg_a * softplus_f32(__bfloat162float(a_raw) + dt_b));
+                    s_beta[c] = sigmoid_f32(__bfloat162float(b_raw));
                 }
                 __syncthreads();
                 if (wid < chunk) {
@@ -1709,6 +1912,7 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
                          ((reinterpret_cast<std::uintptr_t>(rec_state_base) & 15u) == 0u);
     const bool emit_q8 = (total_rows <= 32 && q8_qs != nullptr && q8_ds != nullptr);
     if (shape.conv_k == 4 && aligned) {
+        const DeferredBanks empty_banks{};
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads), 1u,
                         static_cast<unsigned>(bucket_slots));
@@ -1718,14 +1922,15 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
             [&](auto tiled_c, auto q8_c, auto evict_c) {
                 CUDA_CHECK(pdl_launch(
                     conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel<
-                        decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value>,
+                        decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value,
+                        false>,
                     grid, dim3(k_v128_threads), 0, stream, use_pdl, qkv_raw, qkv_stride, conv_w,
                     conv_state_base, conv_slot_stride_elems, qkv_conv_stash, conv_in_stash, a, b,
-                    a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_base,
+                    a_log, dt_bias, a_is_neg_exp, gate_stride, const_cast<float*>(rec_state_base),
                     rec_slot_stride_elems, z, eff_z_stride, norm_w, out,
                     emit_q8 ? q8_qs : nullptr,
                     emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, shape.k_heads,
-                    shape.v_heads, shape.v_per_k(), shape.rms_eps, 0u));
+                    shape.v_heads, shape.v_per_k(), shape.rms_eps, empty_banks, 0u));
             },
             shape.head_map == HeadMap::tiled, emit_q8, evict);
         return emit_q8;
@@ -1741,6 +1946,61 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
         qkv_conv_stash + 2 * shape.key_dim(), qkv_dim, qkv_dim, qkv_dim, a, b, a_log, dt_bias,
         a_is_neg_exp, rec_state_base, rec_slot_stride_elems, z, eff_z_stride, norm_w, out, q8_qs,
         q8_ds, head_counters, slots_dev, bucket_slots, total_rows, stream, ba_stride);
+}
+
+bool conv1d_recurrent_deferred_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    int64_t conv_slot_stride_elems, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, const DeferredBanks& banks_in,
+    cudaStream_t stream, int ba_stride) {
+    (void)head_counters;
+    SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): invalid head counts");
+    SEPPIA_CHECK(shape.head_dim == 128 && shape.conv_k == 4,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): requires head_dim=128, conv_k=4");
+    SEPPIA_CHECK(bucket_slots >= 0 && total_rows >= 0,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): negative count");
+    if (bucket_slots == 0 || total_rows == 0) return false;
+    SEPPIA_CHECK(qkv_raw && conv_w && a && b && a_log && dt_bias && rec_state_base && z && norm_w &&
+                     out && slots_dev && banks_in.conv_state[0] && banks_in.conv_state[1] &&
+                     banks_in.qkv_conv[0] && banks_in.qkv_conv[1] && banks_in.conv_in[0] &&
+                     banks_in.conv_in[1] && banks_in.a[0] && banks_in.a[1] && banks_in.b[0] &&
+                     banks_in.b[1],
+                 "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): null pointer");
+    const int qkv_dim = shape.qkv_dim();
+    SEPPIA_CHECK(qkv_stride >= qkv_dim,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): qkv_stride < qkv_dim");
+    const int eff_z_stride = z_stride > 0 ? z_stride : shape.value_dim();
+    SEPPIA_CHECK(eff_z_stride >= shape.value_dim() && (eff_z_stride & 3) == 0,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks): invalid z_stride");
+
+    DeferredBanks banks = banks_in;
+    if (banks.qkv_stride <= 0) banks.qkv_stride = qkv_dim;
+    if (banks.ba_stride <= 0) banks.ba_stride = shape.v_heads;
+    const bool emit_q8 = (total_rows <= 32 && q8_qs != nullptr && q8_ds != nullptr);
+    const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
+    const dim3 grid(static_cast<unsigned>(shape.v_heads), 1u, static_cast<unsigned>(bucket_slots));
+    const bool use_pdl = pdl_device_enabled();
+    const bool evict = !shape.persist_state_l2;
+    for_bools(
+        [&](auto tiled_c, auto q8_c, auto evict_c) {
+            CUDA_CHECK(pdl_launch(
+                conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel<
+                    decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value,
+                    true>,
+                grid, dim3(k_v128_threads), 0, stream, use_pdl, qkv_raw, qkv_stride, conv_w,
+                static_cast<const float*>(nullptr), conv_slot_stride_elems,
+                static_cast<__nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr), a, b,
+                a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_base, rec_slot_stride_elems, z,
+                eff_z_stride, norm_w, out, emit_q8 ? q8_qs : nullptr,
+                emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, slots_dev, shape.k_heads,
+                shape.v_heads, shape.v_per_k(), shape.rms_eps, banks, 0u));
+        },
+        shape.head_map == HeadMap::tiled, emit_q8, evict);
+    return emit_q8;
 }
 
 }  // namespace seppia::kernels::gdn
