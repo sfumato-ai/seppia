@@ -945,8 +945,8 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
 
         (void)loop.generate(Prompt{.ids = turn_prompt, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
-        SEPPIA_TEST_CHECK(snaps.load() >= 1);
         SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 2);
+        SEPPIA_TEST_CHECK(snaps.load() >= 1);
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
     }
     {
@@ -1027,6 +1027,131 @@ void test_loop_min_checkpoint_gate() {
     SEPPIA_TEST_EQ(slb.reused_tokens, 64);
 }
 
+class FakeHostRamStore final : public tier::Store {
+  public:
+    tier::Kind kind() const noexcept override { return tier::Kind::host_ram; }
+
+    std::optional<tier::PrefixMatch> find_prefix(
+        std::span<const int32_t>, int, uint64_t, std::span<const tier::ImageDigest>) const override {
+        return std::nullopt;
+    }
+
+    std::shared_ptr<const tier::Meta> meta(uint64_t id) const override {
+        auto it = entries_.find(id);
+        return it == entries_.end() ? nullptr : it->second.meta;
+    }
+
+    std::optional<uint64_t> park(tier::Entry, std::span<const ConstDeviceSpan>, Stream,
+                                 uint64_t = 0) override {
+        return std::nullopt;
+    }
+
+    bool restore(uint64_t, std::span<const DeviceSpan>, Stream) override { return false; }
+
+    std::optional<uint64_t> park_bytes(tier::Entry entry, std::span<const std::byte> blob,
+                                       uint64_t = 0) override {
+        const uint64_t id = next_id_++;
+        auto m = std::make_shared<const tier::Meta>(
+            tier::Meta{id, std::move(entry), blob.size(), tier::Location::host_ram});
+        entries_[id] = Stored{std::move(m), std::vector<std::byte>(blob.begin(), blob.end())};
+        return id;
+    }
+
+    bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
+        auto it = entries_.find(id);
+        if (it == entries_.end() || it->second.blob.size() != out_blob.size()) return false;
+        std::copy(it->second.blob.begin(), it->second.blob.end(), out_blob.begin());
+        return true;
+    }
+
+    void remove(uint64_t id) override { entries_.erase(id); }
+    void clear(tier::TierMask = tier::TierMask::all) override { entries_.clear(); }
+    tier::Stats stats() const override { return {}; }
+
+  private:
+    struct Stored {
+        std::shared_ptr<const tier::Meta> meta;
+        std::vector<std::byte> blob;
+    };
+    uint64_t next_id_ = 1;
+    std::unordered_map<uint64_t, Stored> entries_;
+};
+
+void test_loop_host_ram_demotion_and_no_periodic_thrash() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 4,
+                                 .recommended_max_slots = 4,
+                                 .max_kv_pages = 1024,
+                                 .mapped_kv_pages = 1024,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec, 16384);
+    runtime.init_batch_pool({4, 1024, 1024, 1, 0});
+    FakeHostRamStore store;
+    int park_calls = 0;
+    int restore_calls = 0;
+
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) {
+        ++park_calls;
+        std::vector<std::byte> blob(pids.size() * 16u, std::byte{0x3C});
+        const auto id = store.park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) {
+        ++restore_calls;
+        std::vector<std::byte> blob(pids.size() * 16u);
+        return store.restore_bytes(id, blob);
+    };
+
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 2048, .min_park_tokens = 256};
+    engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    std::vector<int32_t> long_prompt(9000);
+    for (int i = 0; i < 9000; ++i) long_prompt[static_cast<std::size_t>(i)] = 1000 + i;
+    (void)loop.generate(Prompt{.ids = long_prompt}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(park_calls, 0);
+    SEPPIA_TEST_EQ(runtime.copy_slot_calls, 1);
+
+    std::vector<int32_t> prompt_b(512);
+    for (int i = 0; i < 512; ++i) prompt_b[static_cast<std::size_t>(i)] = 20000 + i;
+    (void)loop.generate(Prompt{.ids = prompt_b}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(park_calls, 1);
+
+    std::vector<int32_t> prompt_c(512);
+    for (int i = 0; i < 512; ++i) prompt_c[static_cast<std::size_t>(i)] = 30000 + i;
+    (void)loop.generate(Prompt{.ids = prompt_c}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(park_calls, 2);
+
+    std::vector<int32_t> long_followup = long_prompt;
+    long_followup.back() = 99999;
+    const GenerateStats restored_stats =
+        loop.generate(Prompt{.ids = long_followup}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_CHECK(restored_stats.reuse == ReuseMode::parked);
+    SEPPIA_TEST_EQ(restored_stats.reused_tokens, 8992);
+    SEPPIA_TEST_EQ(restore_calls, 1);
+    SEPPIA_TEST_EQ(park_calls, 2);
+
+    SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 1);
+    SEPPIA_TEST_EQ(park_calls, 3);
+
+    std::vector<int32_t> prompt_d(512);
+    for (int i = 0; i < 512; ++i) prompt_d[static_cast<std::size_t>(i)] = 40000 + i;
+    (void)loop.generate(Prompt{.ids = prompt_d}, 4, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(park_calls, 3);
+
+    std::vector<int32_t> warm_toks(256);
+    for (int i = 0; i < 256; ++i) warm_toks[static_cast<std::size_t>(i)] = 50000 + i;
+    SEPPIA_TEST_CHECK(loop.warm_prefix(warm_toks).parked);
+    SEPPIA_TEST_EQ(park_calls, 5);
+}
+
 }  // namespace
 
 int main() {
@@ -1042,5 +1167,6 @@ int main() {
         test_loop_dormant_constraint_and_idle_slot0_extend();
         test_loop_3tier_warm_bg_park_force_park_and_restart();
         test_loop_min_checkpoint_gate();
+        test_loop_host_ram_demotion_and_no_periodic_thrash();
     });
 }

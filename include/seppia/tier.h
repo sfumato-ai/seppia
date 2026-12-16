@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -175,6 +176,13 @@ class Store {
         std::span<const ImageDigest> images = {}) const = 0;
     virtual std::shared_ptr<const Meta> meta(uint64_t id) const = 0;
 
+    using ChunkWriter =
+        std::function<bool(std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
+                           bool host_is_pinned, Stream stream)>;
+    using ChunkReader =
+        std::function<bool(std::size_t offset_bytes, std::size_t chunk_bytes,
+                           const std::byte* host_src, bool host_is_pinned, Stream stream)>;
+
     virtual std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
                                          Stream stream, uint64_t protected_id = 0) = 0;
     virtual bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) = 0;
@@ -182,6 +190,23 @@ class Store {
     virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
                                                uint64_t protected_id = 0) = 0;
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
+
+    virtual std::optional<uint64_t> park_chunked(Entry entry, std::size_t total_bytes,
+                                                 const ChunkWriter& write_chunk, Stream stream,
+                                                 uint64_t protected_id = 0) {
+        std::vector<std::byte> blob(total_bytes);
+        if (total_bytes > 0 && !write_chunk(0, total_bytes, blob.data(), false, stream)) {
+            return std::nullopt;
+        }
+        return park_bytes(std::move(entry), blob, protected_id);
+    }
+
+    virtual bool restore_chunked(uint64_t id, std::size_t total_bytes,
+                                 const ChunkReader& read_chunk, Stream stream) {
+        std::vector<std::byte> blob(total_bytes);
+        if (!restore_bytes(id, blob)) return false;
+        return total_bytes == 0 || read_chunk(0, total_bytes, blob.data(), false, stream);
+    }
 
     virtual void remove(uint64_t id) = 0;
     virtual void clear(TierMask mask = TierMask::all) = 0;

@@ -623,27 +623,17 @@ void Loop::step_prefill(ActiveReq& ar) {
     }
     if (split_to_save == 0 && batch_spec_.branch_mode == models::BranchMode::checkpointed &&
         batch_spec_.checkpoint_slots > 0) {
-        constexpr int k_periodic_checkpoint_tokens = 4096;
-        const int end_next = ar.prefill_pos + std::min(chunk, rem);
-        const int periodic_sp =
-            ((ar.highest_saved_split + k_periodic_checkpoint_tokens) / page_tokens) * page_tokens;
-        if (periodic_sp > ar.prefill_pos && periodic_sp < ar.target_prefill_tokens &&
-            periodic_sp <= end_next && !splits_any_image(periodic_sp)) {
-            if (periodic_sp < end_next) chunk = periodic_sp - ar.prefill_pos;
-            split_to_save = periodic_sp;
-            split_is_intermediate = true;
-        } else {
-            const int aligned_end = (ar.target_prefill_tokens / page_tokens) * page_tokens;
-            const bool worth_implicit_split =
-                (aligned_end >= min_ckpt_tokens) &&
-                ((aligned_end == ar.target_prefill_tokens) || (aligned_end >= 512));
-            if (worth_implicit_split && aligned_end > ar.prefill_pos &&
-                aligned_end > ar.highest_saved_split && !splits_any_image(aligned_end)) {
-                if (aligned_end <= end_next) {
-                    if (aligned_end < end_next) chunk = aligned_end - ar.prefill_pos;
-                    split_to_save = aligned_end;
-                    split_is_intermediate = false;
-                }
+        const int aligned_end = (ar.target_prefill_tokens / page_tokens) * page_tokens;
+        const bool worth_implicit_split =
+            (aligned_end >= min_ckpt_tokens) &&
+            ((aligned_end == ar.target_prefill_tokens) || (aligned_end >= 512));
+        if (worth_implicit_split && aligned_end > ar.prefill_pos &&
+            aligned_end > ar.highest_saved_split && !splits_any_image(aligned_end)) {
+            const int end_next = ar.prefill_pos + std::min(chunk, rem);
+            if (aligned_end <= end_next) {
+                if (aligned_end < end_next) chunk = aligned_end - ar.prefill_pos;
+                split_to_save = aligned_end;
+                split_is_intermediate = false;
             }
         }
     }
@@ -729,11 +719,23 @@ void Loop::step_prefill(ActiveReq& ar) {
     }
 
     if (split_to_save > 0 && batch_spec_.checkpoint_slots > 0) {
+        const std::span<const int32_t> split_prefix(
+            ar.all_tokens.data(), static_cast<std::size_t>(split_to_save));
         const auto ck = kv_pool_.attach_checkpoint(
-            ar.slot_id,
-            std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(split_to_save)),
-            ar.req->image_digests, split_is_intermediate);
-        if (ck.evicted.has_value()) park_evicted_checkpoint(*ck.evicted);
+            ar.slot_id, split_prefix, ar.req->image_digests, split_is_intermediate);
+        if (ck.evicted.has_value()) {
+            const uint64_t eff_tenant =
+                cfg_.cache_isolation == tier::CacheIsolation::tenant ? ar.req->tenant_ns : 0ULL;
+            const bool superseded_by_new =
+                ck.evicted->tenant_ns == eff_tenant &&
+                ck.evicted->tokens.size() <= split_prefix.size() &&
+                std::equal(ck.evicted->tokens.begin(), ck.evicted->tokens.end(),
+                           split_prefix.begin()) &&
+                ck.evicted->image_digests.size() <= ar.req->image_digests.size() &&
+                std::equal(ck.evicted->image_digests.begin(), ck.evicted->image_digests.end(),
+                           ar.req->image_digests.begin());
+            if (!superseded_by_new) park_evicted_checkpoint(*ck.evicted);
+        }
         if (ck.checkpoint_slot >= 0) {
             runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
                                models::SlotRef{ar.slot_id, models::SlotKind::active});
@@ -876,25 +878,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         seal_and_sync(*ar);
         if (ar->req->is_warm_only) {
             ar->req->warm_stats.parked = park_active_to_tier(*ar, true);
-        } else {
-            (void)park_active_to_tier(*ar, false);
         }
-    }
-    const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
-    const bool keep_idle_slot0 = allow_seal && ar->slot_id == 0 && active_.empty() &&
-                                 cfg_.cache_isolation != tier::CacheIsolation::off &&
-                                 ar->req->max_new_tokens > 0 && kv_tokens > 0;
-    if (keep_idle_slot0) {
-        idle_slot0_.active = true;
-        idle_slot0_.tenant_ns =
-            cfg_.cache_isolation == tier::CacheIsolation::tenant ? ar->req->tenant_ns : 0ULL;
-        idle_slot0_.tokens.assign(ar->all_tokens.begin(), ar->all_tokens.begin() + kv_tokens);
-        idle_slot0_.image_digests = ar->req->image_digests;
-        idle_slot0_.drafter_synced =
-            (drafter_ != nullptr && ar->neural_synced_pos == ar->seq_tokens);
-    } else {
-        kv_pool_.release_slot(ar->slot_id);
-        reset_slot_and_drafter(ar->slot_id);
     }
 
     const auto t_end = now();
@@ -916,6 +900,27 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         ar->req->done = true;
     }
     ar->req->done_cv.notify_all();
+
+    if (allow_seal && !ar->req->is_warm_only && store_ != nullptr &&
+        store_->kind() == tier::Kind::disk) {
+        (void)park_active_to_tier(*ar, false);
+    }
+    const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
+    const bool keep_idle_slot0 = allow_seal && ar->slot_id == 0 && active_.empty() &&
+                                 cfg_.cache_isolation != tier::CacheIsolation::off &&
+                                 ar->req->max_new_tokens > 0 && kv_tokens > 0;
+    if (keep_idle_slot0) {
+        idle_slot0_.active = true;
+        idle_slot0_.tenant_ns =
+            cfg_.cache_isolation == tier::CacheIsolation::tenant ? ar->req->tenant_ns : 0ULL;
+        idle_slot0_.tokens.assign(ar->all_tokens.begin(), ar->all_tokens.begin() + kv_tokens);
+        idle_slot0_.image_digests = ar->req->image_digests;
+        idle_slot0_.drafter_synced =
+            (drafter_ != nullptr && ar->neural_synced_pos == ar->seq_tokens);
+    } else {
+        kv_pool_.release_slot(ar->slot_id);
+        reset_slot_and_drafter(ar->slot_id);
+    }
 }
 
 void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {

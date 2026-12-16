@@ -92,6 +92,21 @@ bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
     return true;
 }
 
+uint64_t KvPool::find_tier_entry_id(std::span<const int32_t> prefix_tokens,
+                                    std::span<const tier::ImageDigest> images,
+                                    uint64_t tenant_ns) const noexcept {
+    std::lock_guard lock(mu_);
+    if (cfg_.isolation == tier::CacheIsolation::off) return 0;
+    const int32_t aligned_tokens =
+        align_down_tokens(static_cast<int32_t>(prefix_tokens.size()), cfg_.min_prefix_align_tokens);
+    if (aligned_tokens <= 0) return 0;
+    const int32_t need_pages = aligned_tokens / cfg_.page_tokens;
+    const auto [matched_pages, store_id] = match_tier_prefix_locked(
+        prefix_tokens.subspan(0, static_cast<std::size_t>(aligned_tokens)), images,
+        effective_tenant(tenant_ns), need_pages);
+    return (matched_pages == need_pages) ? store_id : 0;
+}
+
 void KvPool::detach_tier_entry(uint64_t tier_store_id) {
     if (tier_store_id == 0) return;
     std::lock_guard lock(mu_);

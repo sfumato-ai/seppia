@@ -389,129 +389,134 @@ class LiveEngine final : public Engine {
         aux_park_stream_ = cuda::OwnedStream::create(true);
         park_handoff_ev_ = cuda::Event::create(cudaEventDisableTiming);
 
-        auto ensure_park_bounce = [this](std::size_t need) -> std::size_t {
-            const std::size_t cap = std::min(need, k_max_park_bounce_bytes);
-            if (cap > 0 && park_bounce_.bytes() < cap) {
-                park_bounce_ = cuda::DeviceBuffer(cap);
+        auto ensure_park_bounce = [this](std::size_t need_bytes) -> std::size_t {
+            const std::size_t cap_bytes = std::min(need_bytes, k_max_park_bounce_bytes);
+            if (cap_bytes > 0 && park_bounce_.bytes() < cap_bytes) {
+                park_bounce_ = cuda::DeviceBuffer(cap_bytes);
             }
-            return std::min(park_bounce_.bytes(), need);
+            return std::min(park_bounce_.bytes(), need_bytes);
         };
 
-        auto snapshot_to_bytes = [this, ensure_park_bounce](
-                                     std::span<const int32_t> page_ids,
-                                     std::optional<models::SlotRef> state_slot,
-                                     std::vector<std::byte>& out_blob) -> bool {
-            if (!runtime_) return false;
-            const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
-            if (need == 0) return false;
-            const std::size_t chunk_cap = ensure_park_bounce(need);
-            if (chunk_cap == 0) return false;
-
-            out_blob.resize(need);
-            park_handoff_ev_.record(runtime_->stream());
-            park_handoff_ev_.wait(aux_park_stream_.get());
-
-            auto pinned = cuda::try_pin(chunk_cap);
-            if (!pinned) {
-                perf::state().note("kv_park_pageable_stage",
-                                   "KV park chunk staging fell back to pageable host RAM");
-            }
-            std::size_t offset = 0;
-            while (offset < need) {
-                const std::size_t take = std::min(chunk_cap, need - offset);
-                const std::size_t wrote = runtime_->pack_pages(
-                    page_ids, state_slot, park_bounce_.data(), take, offset,
-                    aux_park_stream_.get());
-                if (wrote == 0) return false;
-                if (pinned) {
-                    CUDA_CHECK(cudaMemcpyAsync(pinned->data(), park_bounce_.data(), wrote,
-                                               cudaMemcpyDeviceToHost, aux_park_stream_.get()));
-                    cuda::sync_download(aux_park_stream_.get());
-                    std::memcpy(out_blob.data() + offset, pinned->data(), wrote);
+        auto ensure_park_pinned_stage = [this](std::size_t need_bytes) -> std::byte* {
+            const std::size_t want_bytes = std::min(need_bytes, k_max_park_bounce_bytes);
+            if (want_bytes == 0) return nullptr;
+            if (park_pinned_stage_.bytes() < want_bytes && !park_pinned_stage_failed_) {
+                if (auto pinned = cuda::try_pin(want_bytes)) {
+                    park_pinned_stage_ = std::move(*pinned);
                 } else {
-                    CUDA_CHECK(cudaMemcpyAsync(out_blob.data() + offset, park_bounce_.data(), wrote,
-                                               cudaMemcpyDeviceToHost, aux_park_stream_.get()));
-                    cuda::sync_download(aux_park_stream_.get());
+                    park_pinned_stage_failed_ = true;
+                    perf::state().note("kv_park_pageable_stage",
+                                       "KV park chunk staging fell back to pageable host RAM");
                 }
-                offset += wrote;
+            }
+            return park_pinned_stage_.bytes() >= want_bytes ? park_pinned_stage_.data() : nullptr;
+        };
+
+        auto transfer_pages_d2h = [this, ensure_park_bounce, ensure_park_pinned_stage](
+                                      std::span<const int32_t> page_ids,
+                                      std::optional<models::SlotRef> state_slot,
+                                      std::size_t offset_bytes, std::size_t total_bytes,
+                                      std::byte* host_dst, bool host_is_pinned,
+                                      Stream stream) -> bool {
+            const std::size_t chunk_cap_bytes = ensure_park_bounce(total_bytes);
+            if (chunk_cap_bytes == 0) return false;
+            std::byte* const stage_ptr =
+                host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
+            park_handoff_ev_.record(runtime_->stream());
+            park_handoff_ev_.wait(stream);
+            for (std::size_t copied = 0; copied < total_bytes;) {
+                const std::size_t take_bytes = std::min(chunk_cap_bytes, total_bytes - copied);
+                const std::size_t wrote_bytes = runtime_->pack_pages(
+                    page_ids, state_slot, park_bounce_.data(), take_bytes, offset_bytes + copied,
+                    stream);
+                if (wrote_bytes == 0) return false;
+                if (host_is_pinned) {
+                    CUDA_CHECK(cudaMemcpyAsync(host_dst + copied, park_bounce_.data(), wrote_bytes,
+                                               cudaMemcpyDeviceToHost, stream));
+                } else if (stage_ptr != nullptr) {
+                    CUDA_CHECK(cudaMemcpyAsync(stage_ptr, park_bounce_.data(), wrote_bytes,
+                                               cudaMemcpyDeviceToHost, stream));
+                    cuda::sync_download(stream);
+                    std::memcpy(host_dst + copied, stage_ptr, wrote_bytes);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(host_dst + copied, park_bounce_.data(), wrote_bytes,
+                                               cudaMemcpyDeviceToHost, stream));
+                    cuda::sync_download(stream);
+                }
+                copied += wrote_bytes;
             }
             return true;
         };
 
-        host_ops.snapshot_pages_to_bytes = snapshot_to_bytes;
-        host_ops.park_pages = [this, ensure_park_bounce, snapshot_to_bytes](
+        host_ops.snapshot_pages_to_bytes =
+            [this, transfer_pages_d2h](std::span<const int32_t> page_ids,
+                                       std::optional<models::SlotRef> state_slot,
+                                       std::vector<std::byte>& out_blob) -> bool {
+            if (!runtime_) return false;
+            const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
+            if (need_bytes == 0) return false;
+            out_blob.resize(need_bytes);
+            return transfer_pages_d2h(page_ids, state_slot, 0, need_bytes, out_blob.data(), false,
+                                      aux_park_stream_.get());
+        };
+        host_ops.park_pages = [this, transfer_pages_d2h](
                                   const tier::Entry& entry, std::span<const int32_t> page_ids,
                                   std::optional<models::SlotRef> state_slot, uint64_t protected_id,
                                   uint64_t& out_store_id) -> bool {
             if (!store_ || !runtime_) return false;
-            const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
-            if (need == 0) return false;
-            if (need <= k_max_park_bounce_bytes) {
-                const std::size_t cap = ensure_park_bounce(need);
-                if (cap < need) return false;
-                park_handoff_ev_.record(runtime_->stream());
-                park_handoff_ev_.wait(aux_park_stream_.get());
-                (void)runtime_->pack_pages(page_ids, state_slot, park_bounce_.data(), need, 0,
-                                           aux_park_stream_.get());
-                const ConstDeviceSpan span{park_bounce_.data(), need, 0, 1};
-                const auto id = store_->park(entry, std::span<const ConstDeviceSpan>(&span, 1),
-                                             aux_park_stream_.get(), protected_id);
-                if (!id.has_value()) return false;
-                out_store_id = *id;
-                return true;
-            }
-            std::vector<std::byte> blob;
-            if (!snapshot_to_bytes(page_ids, state_slot, blob)) return false;
-            const auto id = store_->park_bytes(entry, blob, protected_id);
+            const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
+            if (need_bytes == 0) return false;
+            const auto id = store_->park_chunked(
+                entry, need_bytes,
+                [&](std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
+                    bool host_is_pinned, Stream stream) {
+                    return transfer_pages_d2h(page_ids, state_slot, offset_bytes, chunk_bytes,
+                                              host_dst, host_is_pinned, stream);
+                },
+                aux_park_stream_.get(), protected_id);
             if (!id.has_value()) return false;
+            park_handoff_ev_.record(aux_park_stream_.get());
+            park_handoff_ev_.wait(runtime_->stream());
             out_store_id = *id;
             return true;
         };
-        host_ops.restore_pages = [this, ensure_park_bounce](
+        host_ops.restore_pages = [this, ensure_park_bounce, ensure_park_pinned_stage](
                                      uint64_t store_id, std::span<const int32_t> page_ids,
                                      std::optional<models::SlotRef> state_slot) -> bool {
             if (!store_ || !runtime_) return false;
-            const std::size_t need = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
-            if (need == 0) return false;
-            if (need <= k_max_park_bounce_bytes) {
-                const std::size_t cap = ensure_park_bounce(need);
-                if (cap < need) return false;
-                const DeviceSpan span{park_bounce_.data(), need, 0, 1};
-                if (!store_->restore(store_id, std::span<const DeviceSpan>(&span, 1),
-                                     aux_park_stream_.get())) {
-                    return false;
-                }
-                runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(), need, 0,
-                                       aux_park_stream_.get());
-                park_handoff_ev_.record(aux_park_stream_.get());
-                park_handoff_ev_.wait(runtime_->stream());
-                return true;
-            }
-            std::vector<std::byte> blob(need);
-            if (!store_->restore_bytes(store_id, blob)) return false;
-            const std::size_t chunk_cap = ensure_park_bounce(need);
-            if (chunk_cap == 0) return false;
-            auto pinned = cuda::try_pin(chunk_cap);
-            if (!pinned) {
-                perf::state().note("kv_restore_pageable_stage",
-                                   "KV restore chunk staging fell back to pageable host RAM");
-            }
-            std::size_t offset = 0;
-            while (offset < need) {
-                const std::size_t take = std::min(chunk_cap, need - offset);
-                if (pinned) {
-                    std::memcpy(pinned->data(), blob.data() + offset, take);
-                    CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), pinned->data(), take,
-                                               cudaMemcpyHostToDevice, aux_park_stream_.get()));
-                } else {
-                    CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), blob.data() + offset, take,
-                                               cudaMemcpyHostToDevice, aux_park_stream_.get()));
-                }
-                runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(), take, offset,
-                                       aux_park_stream_.get());
-                cuda::sync_setup(aux_park_stream_.get());
-                offset += take;
-            }
+            const std::size_t need_bytes = runtime_->pack_pages(page_ids, state_slot, nullptr, 0);
+            if (need_bytes == 0) return false;
+            const bool restored = store_->restore_chunked(
+                store_id, need_bytes,
+                [&](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
+                    bool host_is_pinned, Stream stream) {
+                    const std::size_t chunk_cap_bytes = ensure_park_bounce(chunk_bytes);
+                    if (chunk_cap_bytes == 0) return false;
+                    std::byte* const stage_ptr =
+                        host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
+                    for (std::size_t copied = 0; copied < chunk_bytes;) {
+                        const std::size_t take_bytes =
+                            std::min(chunk_cap_bytes, chunk_bytes - copied);
+                        if (host_is_pinned) {
+                            CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), host_src + copied,
+                                                       take_bytes, cudaMemcpyHostToDevice, stream));
+                        } else if (stage_ptr != nullptr) {
+                            std::memcpy(stage_ptr, host_src + copied, take_bytes);
+                            CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), stage_ptr, take_bytes,
+                                                       cudaMemcpyHostToDevice, stream));
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), host_src + copied,
+                                                       take_bytes, cudaMemcpyHostToDevice, stream));
+                        }
+                        runtime_->unpack_pages(page_ids, state_slot, park_bounce_.data(),
+                                               take_bytes, offset_bytes + copied, stream);
+                        if (!host_is_pinned) cuda::sync_setup(stream);
+                        copied += take_bytes;
+                    }
+                    return true;
+                },
+                aux_park_stream_.get());
+            if (!restored) return false;
             park_handoff_ev_.record(aux_park_stream_.get());
             park_handoff_ev_.wait(runtime_->stream());
             return true;
@@ -840,6 +845,8 @@ class LiveEngine final : public Engine {
     cuda::OwnedStream aux_park_stream_;
     cuda::Event park_handoff_ev_;
     cuda::DeviceBuffer park_bounce_;
+    cuda::PinnedHost park_pinned_stage_;
+    bool park_pinned_stage_failed_ = false;
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};

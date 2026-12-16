@@ -60,6 +60,15 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return false;
     if (page_ids.empty() || entry.tokens.empty()) return false;
 
+    if (!sync_disk) {
+        const uint64_t existing_id =
+            kv_pool_.find_tier_entry_id(entry.tokens, entry.image_digests, entry.tenant_ns);
+        if (existing_id != 0) {
+            if (store_->meta(existing_id) != nullptr) return true;
+            kv_pool_.detach_tier_entry(existing_id);
+        }
+    }
+
     const bool use_bg_disk = !sync_disk && store_->kind() == tier::Kind::disk &&
                              ops_.snapshot_pages_to_bytes != nullptr && bg_park_worker_.joinable();
     if (use_bg_disk) {

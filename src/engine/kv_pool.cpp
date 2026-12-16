@@ -499,14 +499,18 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
         return KvMatchResult{reused_tokens, -1, tier_id, {}};
     }
 
+    const int reused_tokens = best_pages * cfg_.page_tokens;
+    prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
+    if (cfg_.branch_mode == models::BranchMode::checkpointed && best_ckpt_slot < 0 &&
+        best_tier_id != 0) {
+        return KvMatchResult{reused_tokens, -1, best_tier_id, {}};
+    }
     const uint64_t tick = ++lru_clock_;
     for (std::size_t i = 0; i < path_nodes.size(); ++i) {
         nodes_[static_cast<std::size_t>(path_nodes[i])].last_used_tick = tick;
         if (path_node_end_pages[i] >= best_pages) break;
     }
     path_pages.resize(static_cast<std::size_t>(best_pages));
-    const int reused_tokens = best_pages * cfg_.page_tokens;
-    prefix_hit_tokens_ += static_cast<uint64_t>(reused_tokens);
     return KvMatchResult{reused_tokens, best_ckpt_slot, best_tier_id, std::move(path_pages)};
 }
 
