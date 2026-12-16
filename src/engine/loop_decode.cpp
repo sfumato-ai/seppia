@@ -809,7 +809,7 @@ void Loop::step_batched_decode() {
     }
 
     const int active_decode_count = static_cast<int>(decode_indices.size());
-    const int bucket_slots = models::pick_slot_bucket(active_decode_count);
+    const int bucket_slots = models::pick_slot_bucket(active_decode_count, batch_spec_.max_slots);
     const int page_tokens = kv_pool_.config().page_tokens;
     const draft::SlotCaps slot_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
     const int drafter_max_tokens = drafter_ ? drafter_->max_tokens() : 0;
@@ -891,7 +891,8 @@ void Loop::step_batched_decode() {
         allow_spec ? draft::plan_batch_window(
                          std::span<const draft::SlotDraftCandidate>(
                              candidates.data(), static_cast<std::size_t>(active_decode_count)),
-                         max_verify_rows, batch_spec_.has_offloaded_experts)
+                         max_verify_rows, batch_spec_.has_offloaded_experts, 0.15f,
+                         batch_spec_.max_slots)
                    : draft::BatchWindowPlan{.total_rows = active_decode_count};
 
     std::array<int32_t, models::k_max_active_slots> chosen_draft_counts{};
@@ -996,8 +997,10 @@ void Loop::step_batched_decode() {
     }
 
     const int verify_bucket_rows =
-        window_plan.use_spec ? models::pick_verify_bucket_rows(std::max(row_cursor, bucket_slots))
-                             : 0;
+        window_plan.use_spec
+            ? std::min(models::pick_verify_bucket_rows(std::max(row_cursor, bucket_slots)),
+                       max_verify_rows)
+            : 0;
     const bool record_taps = drafter_ != nullptr && drafter_->has_taps() &&
                              (any_neural_eligible || wants_reanchor);
 

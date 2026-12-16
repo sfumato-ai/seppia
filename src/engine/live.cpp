@@ -17,6 +17,7 @@
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/common/spec_policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
 #include "models/qwen4/qwen4.h"
@@ -337,30 +338,31 @@ class LiveEngine final : public Engine {
 
         const models::BatchSpec bspec = runtime_->batch_spec();
         if (cfg.use_cuda_graphs) {
+            const int max_verify_rows =
+                models::floor_verify_bucket_rows(plan_res.pool.max_spec_verify_rows);
+            if (drafter_ != nullptr && plan_res.fitted_neural_slots > 0 && max_verify_rows > 1) {
+                for (int count : {4, 3, 2, 1}) {
+                    if (count > plan_res.fitted_neural_slots) continue;
+                    const int eff_cap = draft::effective_verify_row_cap(
+                        count, max_verify_rows, bspec.has_offloaded_experts);
+                    if (eff_cap <= count) continue;
+                    const std::array<int, 1> one_slot{count};
+                    drafter_->warm_slots(one_slot, eff_cap, runtime_->stream(), vram_floor);
+                }
+            }
             std::vector<int> warm_slot_buckets;
-            for (int bucket : {1, 2, 4}) {
+            for (int bucket : {4, 2, 1}) {
                 if (bucket <= plan_res.pool.max_slots) warm_slot_buckets.push_back(bucket);
             }
-            const int warm_verify_cap =
-                bspec.has_offloaded_experts
-                    ? std::min(plan_res.pool.max_spec_verify_rows, 20)
-                    : std::min(plan_res.pool.max_spec_verify_rows, 32);
+            const int warm_verify_cap = draft::effective_verify_row_cap(
+                std::min(4, std::max(1, plan_res.pool.max_slots)), max_verify_rows,
+                bspec.has_offloaded_experts);
             std::vector<int> warm_verify_buckets;
-            for (int rows : {4, 8, 12, 16, 20, 24, 32}) {
+            for (int rows : {32, 24, 20, 16, 12, 8, 4, 48, 64}) {
                 if (rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
             }
             if (!warm_slot_buckets.empty()) {
                 runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
-            }
-            if (drafter_ != nullptr && plan_res.fitted_neural_slots > 0 && warm_verify_cap > 1) {
-                std::vector<int> warm_draft_slots;
-                for (int count : {1, 2, 3, 4}) {
-                    if (count <= plan_res.fitted_neural_slots) warm_draft_slots.push_back(count);
-                }
-                if (!warm_draft_slots.empty()) {
-                    drafter_->warm_slots(warm_draft_slots, warm_verify_cap, runtime_->stream(),
-                                         vram_floor);
-                }
             }
         }
         const weights::Policy& resolved_policy = runtime_->resolved_policy();

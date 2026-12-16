@@ -102,27 +102,40 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
     kernels::prewarm_topk_attributes();
     sync_active_shortlist(stream);
 
-    constexpr std::size_t k_graph_warm_headroom_bytes = std::size_t{256} << 20;
-    auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
-    bool warmed_any = false;
-
-    for (int active_slot_count : slot_counts) {
-        if (active_slot_count <= 0 || active_slot_count > slot_count_) continue;
-        const int block_tokens = batch_block_size(active_slot_count, verify_row_cap, cfg_.block_size);
-        const BatchGraphKey key{active_slot_count, block_tokens, active_tier_};
-        if (batch_draft_graphs_.contains(key)) continue;
-
+    constexpr std::size_t k_graph_warm_min_free_bytes = std::size_t{256} << 20;
+    const std::size_t stop_floor_bytes = std::max(vram_floor_bytes, k_graph_warm_min_free_bytes);
+    auto has_warm_headroom = [&]() -> bool {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
             (void)cudaGetLastError();
-            break;
+            return false;
         }
-        if (free_bytes < vram_floor_bytes + k_graph_warm_headroom_bytes) {
+        if (free_bytes < stop_floor_bytes) {
             perf::state().note("graph_warm_clamped",
                                "dflash2: stopped boot slot graph pre-warm at VRAM floor");
-            break;
+            return false;
         }
+        return true;
+    };
+
+    auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
+    const int tier_count = std::max(1, num_tiers_);
+    bool warmed_any = false;
+    bool clamped = false;
+
+    for (int active_slot_count : slot_counts) {
+        if (clamped) break;
+        if (active_slot_count <= 0 || active_slot_count > slot_count_) continue;
+        const int block_tokens = batch_block_size(active_slot_count, verify_row_cap, cfg_.block_size);
+        bool need_any_tier = false;
+        for (int tier = 0; tier < tier_count; ++tier) {
+            if (!batch_draft_graphs_.contains(BatchGraphKey{active_slot_count, block_tokens, tier})) {
+                need_any_tier = true;
+                break;
+            }
+        }
+        if (!need_any_tier) continue;
 
         BatchDeviceInputs& host_in = host_params->in;
         host_in = {};
@@ -146,14 +159,26 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
         CUDA_CHECK(cudaMemcpyAsync(&batch_params_dev_->in, &host_in, sizeof(BatchDeviceInputs),
                                    cudaMemcpyHostToDevice, stream));
 
-        auto run_pass = [&]() {
-            nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_draft_pass(ctx, active_tier_, false, active_slot_count, block_tokens);
-        };
-        run_pass();
-        cuda::sync_setup(stream);
-        (void)model::capture_only(batch_draft_graphs_, key, stream, run_pass);
-        warmed_any = true;
+        for (int tier = 0; tier < tier_count; ++tier) {
+            const BatchGraphKey key{active_slot_count, block_tokens, tier};
+            if (batch_draft_graphs_.contains(key)) continue;
+            if (!has_warm_headroom()) {
+                clamped = true;
+                break;
+            }
+            auto run_pass = [&]() {
+                nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(ctx, tier, false, active_slot_count, block_tokens);
+            };
+            run_pass();
+            cuda::sync_setup(stream);
+            const auto replay = model::capture_only(batch_draft_graphs_, key, stream, run_pass);
+            if (replay.status == model::GraphReplay::fallback) {
+                perf::state().note("graph_warm_capture_failed",
+                                   replay.error ? replay.error : "dflash2: boot capture fallback");
+            }
+            warmed_any = true;
+        }
     }
 
     if (warmed_any) {

@@ -728,7 +728,8 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     if (state_->has_ple && !use_uva_ple) return;
 
-    constexpr std::size_t k_graph_warm_headroom_bytes = std::size_t{256} << 20;
+    constexpr std::size_t k_graph_warm_min_free_bytes = std::size_t{256} << 20;
+    const std::size_t stop_floor_bytes = std::max(vram_floor_bytes, k_graph_warm_min_free_bytes);
     auto has_warm_headroom = [&]() -> bool {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -736,7 +737,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             (void)cudaGetLastError();
             return false;
         }
-        if (free_bytes < vram_floor_bytes + k_graph_warm_headroom_bytes) {
+        if (free_bytes < stop_floor_bytes) {
             perf::state().note("graph_warm_clamped",
                                "qwen4: stopped boot batch graph pre-warm at VRAM floor");
             return false;
@@ -746,17 +747,25 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
 
     Stream stream = stream_.get();
     Stream commit_stream = state_->aux_stream ? state_->aux_stream.get() : stream;
-    const bool record_taps = drafter_ != nullptr && drafter_->has_taps() && num_taps_ > 0;
+    const bool has_taps = drafter_ != nullptr && drafter_->has_taps() && num_taps_ > 0;
+    const int max_slot_rows =
+        drafter_ != nullptr ? std::max(1, 1 + drafter_->max_tokens()) : 16;
 
     std::array<SlotInput, k_max_active_slots> dummy_slots{};
-    std::array<SlotSampling, k_max_active_slots> dummy_sampling{};
+    std::array<SlotSampling, k_max_active_slots> greedy_sampling{};
+    std::array<SlotSampling, k_max_active_slots> stochastic_sampling{};
     for (int i = 0; i < k_max_active_slots; ++i) {
         dummy_slots[static_cast<std::size_t>(i)].slot_id = i;
+        stochastic_sampling[static_cast<std::size_t>(i)].params.temperature = 0.7f;
+        stochastic_sampling[static_cast<std::size_t>(i)].params.top_p = 0.95f;
+        stochastic_sampling[static_cast<std::size_t>(i)].has_gumbel_coupling = true;
     }
 
-    auto warm_one_forward = [&](int bucket_slots, int verify_rows) -> bool {
+    auto warm_one_forward = [&](int bucket_slots, int verify_rows, bool stochastic,
+                                bool record_taps) -> bool {
         const int batch_rows = verify_rows > 0 ? verify_rows : bucket_slots;
         if (batch_rows > state_->batch_logits_rows) return true;
+        const auto& sampling_src = stochastic ? stochastic_sampling : greedy_sampling;
         BatchRequest dummy_req{};
         dummy_req.bucket_slots = bucket_slots;
         dummy_req.verify_bucket_rows = verify_rows;
@@ -764,7 +773,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         dummy_req.total_rows = batch_rows;
         dummy_req.slots = std::span<const SlotInput>(dummy_slots.data(),
                                                      static_cast<std::size_t>(bucket_slots));
-        dummy_req.sampling = std::span<const SlotSampling>(dummy_sampling.data(),
+        dummy_req.sampling = std::span<const SlotSampling>(sampling_src.data(),
                                                            static_cast<std::size_t>(bucket_slots));
         dummy_req.record_taps = record_taps;
         dummy_req.allow_graph = true;
@@ -783,11 +792,15 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         key.use_uva_ple = use_uva_ple;
         if (batch_graphs_.contains(key)) return true;
         if (!has_warm_headroom()) return false;
-        (void)model::capture_only(batch_graphs_, key, stream, [&] {
+        const auto replay = model::capture_only(batch_graphs_, key, stream, [&] {
             nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
                                         state_->decode_scratch.capacity_bytes(), stream);
             emit_batch_full(ctx, dummy_req, key);
         });
+        if (replay.status == model::GraphReplay::fallback) {
+            perf::state().note("graph_warm_capture_failed",
+                               replay.error ? replay.error : "qwen4: boot forward capture fallback");
+        }
         return true;
     };
 
@@ -799,22 +812,44 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         commit_key.has_ple = state_->has_ple;
         if (batch_commit_graphs_.contains(commit_key)) return true;
         if (!has_warm_headroom()) return false;
-        (void)model::capture_only(batch_commit_graphs_, commit_key, commit_stream,
-                                  [&] { emit_batch_commit(commit_key, commit_stream); });
+        const auto replay = model::capture_only(batch_commit_graphs_, commit_key, commit_stream,
+                                                [&] { emit_batch_commit(commit_key, commit_stream); });
+        if (replay.status == model::GraphReplay::fallback) {
+            perf::state().note("graph_warm_capture_failed",
+                               replay.error ? replay.error : "qwen4: boot commit capture fallback");
+        }
         return true;
     };
 
     for (int bucket_slots : slot_buckets) {
         if (bucket_slots < 1 || bucket_slots > state_->max_slots) continue;
-        if (!warm_one_forward(bucket_slots, 0)) return;
-        if (!warm_one_commit(bucket_slots, false)) return;
         if (state_->fitted_spec_verify_rows > 0) {
             if (!warm_one_commit(bucket_slots, true)) return;
+        }
+        if (!warm_one_commit(bucket_slots, false)) return;
+        if (!warm_one_forward(bucket_slots, 0, false, has_taps)) return;
+        if (has_taps && !warm_one_forward(bucket_slots, 0, false, false)) return;
+        if (state_->fitted_spec_verify_rows > 0) {
+            const int bucket_max_rows =
+                std::min(state_->fitted_spec_verify_rows, bucket_slots * max_slot_rows);
             for (int verify_rows : verify_row_buckets) {
-                if (verify_rows < bucket_slots || verify_rows > state_->fitted_spec_verify_rows) {
-                    continue;
-                }
-                if (!warm_one_forward(bucket_slots, verify_rows)) return;
+                if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
+                if (!warm_one_forward(bucket_slots, verify_rows, false, has_taps)) return;
+            }
+        }
+    }
+
+    for (int bucket_slots : slot_buckets) {
+        if (bucket_slots < 2 || bucket_slots > state_->max_slots) continue;
+        if (batch_graphs_.entries.size() >= 56) break;
+        if (!warm_one_forward(bucket_slots, 0, true, has_taps)) return;
+        if (state_->fitted_spec_verify_rows > 0) {
+            const int bucket_max_rows =
+                std::min(state_->fitted_spec_verify_rows, bucket_slots * max_slot_rows);
+            for (int verify_rows : verify_row_buckets) {
+                if (batch_graphs_.entries.size() >= 56) break;
+                if (verify_rows < bucket_slots || verify_rows > bucket_max_rows) continue;
+                if (!warm_one_forward(bucket_slots, verify_rows, true, has_taps)) return;
             }
         }
     }
@@ -823,14 +858,20 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
 BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized, "qwen4::step_batch: init_batch_pool not called");
     sync_pending_draft_prompt();
-    const int bucket_slots = req.bucket_slots;
-    const int batch_rows = req.verify_bucket_rows > 0 ? req.verify_bucket_rows : bucket_slots;
-    SEPPIA_CHECK(bucket_slots >= 1 && bucket_slots <= state_->max_slots &&
+    BatchRequest effective_req = req;
+    effective_req.bucket_slots = std::min(
+        models::pick_slot_bucket(std::max(req.active_slots, req.bucket_slots), state_->max_slots),
+        state_->max_slots);
+    const int bucket_slots = effective_req.bucket_slots;
+    const int batch_rows =
+        effective_req.verify_bucket_rows > 0 ? effective_req.verify_bucket_rows : bucket_slots;
+    SEPPIA_CHECK(effective_req.active_slots >= 0 && effective_req.active_slots <= bucket_slots &&
+                     bucket_slots >= 1 && bucket_slots <= state_->max_slots &&
                      batch_rows >= bucket_slots && batch_rows <= state_->batch_logits_rows,
                  "qwen4::step_batch: bucket dimensions out of range");
 
     Stream stream = stream_.get();
-    state_->batch_sampler.stage_request(req, stream);
+    state_->batch_sampler.stage_request(effective_req, stream);
 
     std::memset(state_->host_batch_tokens_pinned, 0,
                 static_cast<std::size_t>(batch_rows) * sizeof(int32_t));
@@ -936,34 +977,36 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     const bool supports_s8tc_q6k =
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, batch_rows, 1);
     BatchGraphKey key{};
-    key.sampler = state_->batch_sampler.select_graph_key(req, state_->pruned_unembed.ready,
+    key.sampler = state_->batch_sampler.select_graph_key(effective_req, state_->pruned_unembed.ready,
                                                          supports_s8tc_q6k);
     key.bucket_slots = bucket_slots;
-    key.verify_bucket_rows = req.verify_bucket_rows;
-    key.record_taps = req.record_taps && num_taps_ > 0;
+    key.verify_bucket_rows = effective_req.verify_bucket_rows;
+    key.record_taps = effective_req.record_taps && num_taps_ > 0;
     key.kv_format = state_->kv_fmt;
     key.sparse_qsa = sparse_qsa;
     key.moe_cache_active = weights_->moe_cache_live_slots > 0;
     key.use_uva_ple = use_uva_ple;
 
     bool was_capture = false;
-    const bool use_graph = req.allow_graph && graphs_enabled_ && (!state_->has_ple || use_uva_ple);
+    const bool use_graph =
+        effective_req.allow_graph && graphs_enabled_ && (!state_->has_ple || use_uva_ple);
     auto run_full = [&]() {
         nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
                                     state_->decode_scratch.capacity_bytes(), stream);
-        emit_batch_full(ctx, req, key);
+        emit_batch_full(ctx, effective_req, key);
     };
     if (use_graph) {
         const auto replay = model::capture_or_replay(batch_graphs_, key, stream, run_full);
         was_capture = (replay.status == model::GraphReplay::captured);
         if (replay.status == model::GraphReplay::fallback) run_full();
         model::record_graph_result(
-            req.is_spec_verify() ? perf::state().spec_graph : perf::state().decode_graph, replay);
+            effective_req.is_spec_verify() ? perf::state().spec_graph : perf::state().decode_graph,
+            replay);
     } else {
         if (!graphs_enabled_) {
-            (req.is_spec_verify() ? perf::state().spec_graph : perf::state().decode_graph)
+            (effective_req.is_spec_verify() ? perf::state().spec_graph : perf::state().decode_graph)
                 .hit(false, "disabled by config", false);
-        } else if (req.allow_graph) {
+        } else if (effective_req.allow_graph) {
             perf::state().note("batch_graph_bypass", "PLE without UVA");
         }
         run_full();
@@ -971,7 +1014,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
 
     BatchCommitGraphKey commit_key{};
     commit_key.bucket_slots = bucket_slots;
-    commit_key.is_spec = req.is_spec_verify();
+    commit_key.is_spec = effective_req.is_spec_verify();
     commit_key.kv_format = state_->kv_fmt;
     commit_key.has_ple = state_->has_ple;
     if (state_->aux_stream) {
@@ -1011,7 +1054,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         (key.sampler.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits
                                                                   : nullptr;
     BatchResult result = state_->batch_sampler.download_and_commit(
-        req, stream, logits_for_logprobs, model_.vocab_size);
+        effective_req, stream, logits_for_logprobs, model_.vocab_size);
     result.was_graph_capture = was_capture;
     if (key.record_taps && state_->dev_batch_taps != nullptr) {
         result.verified_taps_bf16_dev = state_->dev_batch_taps;

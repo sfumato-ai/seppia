@@ -25,12 +25,14 @@ inline constexpr std::array<int, 7> k_slot_buckets = {1, 2, 4, 8, 16, 32, 64};
 inline constexpr std::array<int, 16> k_verify_bucket_rows = {
     1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
 
-constexpr int pick_slot_bucket(int active_slots) noexcept {
-    if (active_slots <= 1) return 1;
+constexpr int pick_slot_bucket(int active_slots, int max_slots = k_max_active_slots) noexcept {
+    if (max_slots <= 1) return 1;
+    const int clamped_active = active_slots < max_slots ? active_slots : max_slots;
+    if (clamped_active <= 1) return 1;
     for (int bucket : k_slot_buckets) {
-        if (active_slots <= bucket) return bucket;
+        if (clamped_active <= bucket) return bucket < max_slots ? bucket : max_slots;
     }
-    return k_slot_buckets.back();
+    return k_slot_buckets.back() < max_slots ? k_slot_buckets.back() : max_slots;
 }
 
 constexpr int pick_verify_bucket_rows(int total_rows) noexcept {

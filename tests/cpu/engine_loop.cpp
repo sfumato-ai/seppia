@@ -122,6 +122,12 @@ class FakeBatchRuntime final : public models::ModelRuntime {
 
     models::BatchResult step_batch(const models::BatchRequest& req) override {
         ++batch_steps;
+        const int batch_rows =
+            req.verify_bucket_rows > 0 ? req.verify_bucket_rows : req.bucket_slots;
+        const int max_rows = std::max(spec_.max_slots, spec_.max_spec_verify_rows);
+        SEPPIA_TEST_CHECK(req.bucket_slots >= 1 && req.bucket_slots <= spec_.max_slots &&
+                          req.active_slots >= 0 && req.active_slots <= req.bucket_slots &&
+                          batch_rows >= req.bucket_slots && batch_rows <= max_rows);
         if (req.active_slots > max_observed_active_slots) {
             max_observed_active_slots = req.active_slots;
         }
@@ -1401,6 +1407,67 @@ void test_batch_draft_overlap_cancel_safety() {
         SEPPIA_TEST_CHECK(runtime.spec_verify_steps > 0);
         SEPPIA_TEST_CHECK(emitted[0] == expected_tokens(60, 16, 16));
         SEPPIA_TEST_CHECK(emitted[1] == expected_tokens(61, 16, 16));
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 6,
+                                     .recommended_max_slots = 6,
+                                     .max_kv_pages = 256,
+                                     .mapped_kv_pages = 256,
+                                     .checkpoint_slots = 2,
+                                     .max_neural_spec_slots = 6,
+                                     .max_suffix_spec_slots = 0,
+                                     .max_spec_verify_rows = 32,
+                                     .has_offloaded_experts = false};
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool(models::PoolConfig{
+            .max_slots = 6,
+            .reserved_kv_pages = 256,
+            .initial_kv_pages = 256,
+            .checkpoint_slots = 2,
+            .max_spec_verify_rows = 32,
+        });
+        OverlapTestDrafter drafter(6, 0, 5);
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 16;
+        cfg.use_multi_slot_spec = true;
+        engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+        std::array<std::vector<int32_t>, 8> emitted{};
+        std::array<FinishReason, 8> finishes{};
+        std::atomic<int> ready{0};
+        std::atomic<bool> burst_synced{false};
+        std::vector<std::thread> workers;
+        workers.reserve(8);
+        for (int idx = 0; idx < 8; ++idx) {
+            workers.emplace_back([&, idx] {
+                std::vector<int32_t> prompt(16, 80 + idx);
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (ready.load(std::memory_order_acquire) < 8) std::this_thread::yield();
+                const auto stats = loop.generate(
+                    Prompt{.ids = prompt}, 64, Sampling{}, {},
+                    [&, idx](std::span<const int32_t> chunk) {
+                        if (!burst_synced.exchange(true, std::memory_order_acq_rel)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                        auto& dst = emitted[static_cast<std::size_t>(idx)];
+                        dst.insert(dst.end(), chunk.begin(), chunk.end());
+                        return true;
+                    });
+                finishes[static_cast<std::size_t>(idx)] = stats.finish;
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        SEPPIA_TEST_EQ(runtime.max_observed_active_slots, 6);
+        for (int idx = 0; idx < 8; ++idx) {
+            SEPPIA_TEST_EQ(static_cast<int>(finishes[static_cast<std::size_t>(idx)]),
+                           static_cast<int>(FinishReason::length));
+            SEPPIA_TEST_CHECK(emitted[static_cast<std::size_t>(idx)] ==
+                              expected_tokens(80 + idx, 16, 64));
+        }
     }
 }
 

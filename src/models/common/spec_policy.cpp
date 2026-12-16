@@ -18,7 +18,8 @@ struct StepCandidate {
 }  // namespace
 
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,
-                                  bool has_offloaded_experts, float min_cum_prob) noexcept {
+                                  bool has_offloaded_experts, float min_cum_prob,
+                                  int max_slots) noexcept {
     BatchWindowPlan out{};
     const int active_slots = std::min(static_cast<int>(slots.size()), models::k_max_active_slots);
     out.total_rows = active_slots;
@@ -26,7 +27,7 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
 
     const int row_cap =
         effective_verify_row_cap(active_slots, max_verify_rows, has_offloaded_experts);
-    const int min_bucket_rows = models::pick_slot_bucket(active_slots);
+    const int min_bucket_rows = models::pick_slot_bucket(active_slots, max_slots);
     if (row_cap <= active_slots || min_bucket_rows > row_cap) return out;
 
     std::array<StepCandidate, k_max_window_candidates> floor_candidates{};

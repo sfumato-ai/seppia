@@ -58,7 +58,7 @@ static_assert(std::is_trivially_copyable_v<BatchWindowPlan>);
 static_assert(!std::is_polymorphic_v<BatchWindowPlan>);
 
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,
-                                  bool has_offloaded_experts = false,
-                                  float min_cum_prob = 0.15f) noexcept;
+                                  bool has_offloaded_experts = false, float min_cum_prob = 0.15f,
+                                  int max_slots = models::k_max_active_slots) noexcept;
 
 }  // namespace seppia::draft

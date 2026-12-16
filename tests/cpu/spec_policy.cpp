@@ -178,6 +178,36 @@ void test_suffix_slot_pool_64_slots_isolation() {
     SEPPIA_TEST_EQ(pool.slot(0).size(), std::size_t{0});
 }
 
+void test_slot_bucket_clamps_to_non_power_of_two_max_slots() {
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(1, 6), 1);
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(2, 6), 2);
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(3, 6), 4);
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(4, 6), 4);
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(5, 6), 6);
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(6, 6), 6);
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(8, 6), 6);
+    SEPPIA_TEST_EQ(models::pick_slot_bucket(6), 8);
+
+    constexpr std::array<float, 6> k_probs = {0.95f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f};
+    std::array<draft::SlotDraftCandidate, 6> six_slots{};
+    for (int idx = 0; idx < 6; ++idx) {
+        six_slots[static_cast<std::size_t>(idx)] =
+            SlotDraftCandidate{idx, 5, 5, true, false, k_probs.data()};
+    }
+    const draft::BatchWindowPlan plan =
+        draft::plan_batch_window(six_slots, 32, false, 0.15f, 6);
+    SEPPIA_TEST_CHECK(plan.use_spec);
+    SEPPIA_TEST_CHECK(plan.verify_bucket_rows >= 6 && plan.verify_bucket_rows <= 32);
+    SEPPIA_TEST_EQ(plan.total_rows, 32);
+
+    const draft::BatchWindowPlan tight_plan =
+        draft::plan_batch_window(std::span<const draft::SlotDraftCandidate>(six_slots.data(), 5),
+                                 6, false, 0.15f, 6);
+    SEPPIA_TEST_CHECK(tight_plan.use_spec);
+    SEPPIA_TEST_EQ(tight_plan.total_rows, 6);
+    SEPPIA_TEST_EQ(tight_plan.verify_bucket_rows, 6);
+}
+
 }  // namespace
 
 int main() {
@@ -185,5 +215,6 @@ int main() {
         test_verify_bucket_coarse_and_pro6000();
         test_spec_policy_offloaded_moe_guard();
         test_suffix_slot_pool_64_slots_isolation();
+        test_slot_bucket_clamps_to_non_power_of_two_max_slots();
     });
 }
