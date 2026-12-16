@@ -959,7 +959,11 @@ bool test_gemv_gated_mix(const GpuContext& ctx, Rng& rng, int m, int groups, int
                                   ctx.paths, ctx.stream.get(), 0);
     }
     DeviceArray<uint16_t> gate_bf16(sz(m, rows));
-    dense::gemv_bf16(dx.get(), m, k, w.desc(), gate_bf16.get(), ctx.facts, ctx.paths, ctx.stream.get());
+    for (int off = 0; off < m; off += dense::k_max_decode_m) {
+        const int cur = std::min(dense::k_max_decode_m, m - off);
+        dense::gemv_bf16(dx.get() + sz(off, k), cur, k, w.desc(),
+                         gate_bf16.get() + sz(off, rows), ctx.facts, ctx.paths, ctx.stream.get());
+    }
     ctx.sync();
     const auto gate = bf16_download(gate_bf16), got = bf16_download(out);
 
@@ -1066,8 +1070,13 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
     dense::gemv_swiglu_bf16_prepared(dx.get(), m, k, wg.desc(), wu.desc(), out.get(), ctx.facts,
                                      ctx.paths, ctx.stream.get());
     DeviceArray<float> g_f32(sz(m, rows)), u_f32(sz(m, rows));
-    dense::gemv(dx.get(), m, k, wg.desc(), g_f32.get(), ctx.facts, ctx.paths, ctx.stream.get());
-    dense::gemv(dx.get(), m, k, wu.desc(), u_f32.get(), ctx.facts, ctx.paths, ctx.stream.get());
+    for (int off = 0; off < m; off += dense::k_max_decode_m) {
+        const int cur = std::min(dense::k_max_decode_m, m - off);
+        dense::gemv(dx.get() + sz(off, k), cur, k, wg.desc(), g_f32.get() + sz(off, rows),
+                    ctx.facts, ctx.paths, ctx.stream.get());
+        dense::gemv(dx.get() + sz(off, k), cur, k, wu.desc(), u_f32.get() + sz(off, rows),
+                    ctx.facts, ctx.paths, ctx.stream.get());
+    }
     ctx.sync();
 
     const auto got = bf16_download(out), gv = g_f32.download(), uv = u_f32.download();
@@ -1086,19 +1095,33 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
                 ok ? "PASS" : "FAIL", m, rows, k, static_cast<int>(fn.size()), fn.data(),
                 split_q8 ? "_split" : "", sep_l2, f64_l2);
     if (dense::can_gemv_swiglu_q8(wg.desc(), wu.desc(), m)) {
+        dense::prepare_q8_1(dx.get(), m, k, dense::q8_1_needs_sum(fmt), ctx.stream.get(), 0);
         const DenseMat wd = make_dense(rng, 256, rows, weights::DenseFormat::q8_0, 0.04);
         DeviceArray<uint16_t> q8_out(sz(m, rows)), dn_got(sz(m, wd.rows)), dn_ref(sz(m, wd.rows));
         SEPPIA_TEST_CHECK(dense::gemv_swiglu_bf16_prepared(dx.get(), m, k, wg.desc(), wu.desc(),
                                                            q8_out.get(), ctx.facts, ctx.paths,
                                                            ctx.stream.get(), 0, 1));
-        dense::gemv_bf16_prepared(q8_out.get(), m, rows, wd.desc(), dn_got.get(), ctx.facts,
-                                  ctx.paths, ctx.stream.get(), 1);
-        dense::gemv_bf16(out.get(), m, rows, wd.desc(), dn_ref.get(), ctx.facts, ctx.paths,
-                         ctx.stream.get());
-        ctx.sync();
-        ok &= check_dp4a_parity("gemv_swiglu_q8 out_bf16", bf16_download(q8_out), to_f64_vec(got));
-        ok &= check_dp4a_parity("gemv_swiglu_q8 chained down", bf16_download(dn_got),
-                                to_f64_vec(bf16_download(dn_ref)));
+        if (m <= dense::k_max_decode_m) {
+            dense::gemv_bf16_prepared(q8_out.get(), m, rows, wd.desc(), dn_got.get(), ctx.facts,
+                                      ctx.paths, ctx.stream.get(), 1);
+            dense::gemv_bf16(out.get(), m, rows, wd.desc(), dn_ref.get(), ctx.facts, ctx.paths,
+                             ctx.stream.get());
+            ctx.sync();
+            ok &= check_dp4a_parity("gemv_swiglu_q8 out_bf16", bf16_download(q8_out), to_f64_vec(got));
+            ok &= check_dp4a_parity("gemv_swiglu_q8 chained down", bf16_download(dn_got),
+                                    to_f64_vec(bf16_download(dn_ref)));
+        } else {
+            dense::prepare_q8_1(q8_out.get(), m, rows, true, ctx.stream.get(), 2);
+            ctx.sync();
+            const auto q1 = dense::q8_1_scratch(1);
+            const auto q2 = dense::q8_1_scratch(2);
+            const std::size_t q_blks = sz(m, rows / 32);
+            ok &= check_dp4a_parity("gemv_swiglu_q8 out_bf16", bf16_download(q8_out), to_f64_vec(got));
+            ok &= (download_vec<int32_t>(q1.qs, q_blks * 8u) ==
+                   download_vec<int32_t>(q2.qs, q_blks * 8u));
+            ok &= (download_vec<float>(reinterpret_cast<const float*>(q1.ds), q_blks * 2u) ==
+                   download_vec<float>(reinterpret_cast<const float*>(q2.ds), q_blks * 2u));
+        }
     }
     return ok;
 }
@@ -1417,6 +1440,58 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             }
             ok &= check_dp4a_parity("s8tc small_gemm_hc_mix tail", tail_s8.download(), ref_t);
             ok &= check_rel_l2("s8tc small_gemm_hc_mix out", bf16_download(mix_s8), ref_m, 2.0e-2);
+
+            DeviceArray<uint16_t> mix_chain(sz(m, 2048));
+            DeviceArray<float> tail_chain(sz(m, tail_rows));
+            dense::small_gemm_hc_mix(dxn.get(), m, cols, w_dn, w_up, silu_rows, tail_rows, 4, 2048,
+                                     0.25f, 2.0f, tail_chain.get(), mix_chain.get(), nullptr, 0, 0,
+                                     ws.get(), ws_b, ctx.facts, ctx.paths, s, 0);
+            dense::prepare_q8_1(mix_chain.get(), m, 2048, true, s, 1);
+            ctx.sync();
+            const auto q0 = dense::q8_1_scratch(0);
+            const auto q1 = dense::q8_1_scratch(1);
+            const std::size_t q_blks = sz(m, 2048 / 32);
+            const auto qs0 = download_vec<int32_t>(q0.qs, q_blks * 8u);
+            const auto qs1 = download_vec<int32_t>(q1.qs, q_blks * 8u);
+            const auto ds0 = download_vec<float>(reinterpret_cast<const float*>(q0.ds), q_blks * 2u);
+            const auto ds1 = download_vec<float>(reinterpret_cast<const float*>(q1.ds), q_blks * 2u);
+            const bool chain_exact = (mix_chain.download() == mix_s8.download()) &&
+                                     (qs0 == qs1) && (ds0 == ds1);
+            std::printf("%s s8tc small_gemm_hc_mix q8_chain M=32 bit-exact=%d\n",
+                        chain_exact ? "PASS" : "FAIL", int(chain_exact));
+            ok &= chain_exact;
+        }
+
+        for (int m : {16, 24, 32}) {
+            const DenseMat rg = make_dense(rng, 256, 2048, F::q4_k, 0.03);
+            const DenseMat ru = make_dense(rng, 256, 2048, F::q4_k, 0.03);
+            DeviceArray<uint8_t> tg, tu;
+            const weights::Dense wg = repack_s8tc(ctx, rg, tg);
+            const weights::Dense wu = repack_s8tc(ctx, ru, tu);
+            const std::vector<float> x = randn_bf16(rng, sz(m, 2048), 0.5);
+            DeviceArray<uint16_t> dx(to_bf16(x)), sw_out(sz(m, 256));
+            dense::prepare_q8_1(dx.get(), m, 2048, true, s, 0);
+            const bool emitted = dense::gemv_swiglu_bf16_prepared(
+                dx.get(), m, 2048, wg, wu, sw_out.get(), ctx.facts, ctx.paths, s, 0, 1);
+            dense::prepare_q8_1(sw_out.get(), m, 256, true, s, 2);
+            ctx.sync();
+            const auto q1 = dense::q8_1_scratch(1);
+            const auto q2 = dense::q8_1_scratch(2);
+            const std::size_t q_blks = sz(m, 256 / 32);
+            const bool q8_eq =
+                emitted &&
+                (download_vec<int32_t>(q1.qs, q_blks * 8u) ==
+                 download_vec<int32_t>(q2.qs, q_blks * 8u)) &&
+                (download_vec<float>(reinterpret_cast<const float*>(q1.ds), q_blks * 2u) ==
+                 download_vec<float>(reinterpret_cast<const float*>(q2.ds), q_blks * 2u));
+            const auto g_ref = matvec_ref(rg, x, m), u_ref = matvec_ref(ru, x, m);
+            std::vector<double> sw_ref(g_ref.size());
+            for (std::size_t i = 0; i < sw_ref.size(); ++i) {
+                sw_ref[i] = silu_f64(g_ref[i]) * u_ref[i];
+            }
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "s8tc swiglu wide M=%d", m);
+            ok &= check_rel_l2(tag, bf16_download(sw_out), sw_ref, 2.0e-2) && q8_eq;
         }
     }
 
@@ -2127,6 +2202,24 @@ int main() {
                 }
             }
             ok &= test_router(ctx, wave_rng, 2, 2048, 256, 8, true, true, false, true, true, test_sms);
+        }
+
+        Rng batch32_rng(20261216);
+        for (int m : {16, 24, 32}) {
+            for (bool ex : {false, true}) {
+                ok &= test_router(ctx, batch32_rng, m, 2048, 256, 8, true, false, false, ex, false);
+            }
+            ok &= test_router(ctx, batch32_rng, m, 256, 37, 4, true, false, false, true, false);
+            ok &= test_router(ctx, batch32_rng, m, k_h, seppia::models::inkling2::k_experts,
+                              seppia::models::inkling2::k_top_k, false, false, true);
+            for (F fmt : {F::bf16, F::fp8, F::int8}) {
+                ok &= test_gemv_swiglu_bf16_prepared(ctx, batch32_rng, m, 512, 2048, fmt, false);
+                ok &= test_gemv_gated_mix(ctx, batch32_rng, m, 4, 2048, 256, fmt, true, false, false);
+            }
+            ok &= test_gemv_swiglu_bf16_prepared(ctx, batch32_rng, m, 512, 2048, F::q8_0, true);
+            ok &= test_gemv_swiglu_bf16_prepared(ctx, batch32_rng, m, 512, 2048, F::q4_k, false);
+            ok &= test_mix(ctx, batch32_rng, m, mix_cases[0]);
+            ok &= test_mix(ctx, batch32_rng, m, mix_cases[2]);
         }
         SEPPIA_TEST_CHECK(ok);
     });

@@ -1,5 +1,6 @@
 #include "l0_common.h"
 
+#include "core/l2_window.h"
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>
@@ -1011,6 +1012,271 @@ bool test_commit_all_layers_dev_count(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_deferred_commit_fold_slots(const GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    constexpr int k_slots = 4;
+    for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+        for (bool persist_l2 : {false, true}) {
+            gdn::Shape s{};
+            s.k_heads = 4;
+            s.v_heads = 8;
+            s.head_dim = 128;
+            s.conv_k = 4;
+            s.head_map = hm;
+            s.persist_state_l2 = persist_l2;
+            const int ch = s.qkv_dim();
+            const int val_dim = s.value_dim();
+            const int qkvz_stride = ch + val_dim;
+            const std::size_t conv_stride = s.conv_state_elems();
+            const std::size_t rec_stride = s.recurrent_state_elems();
+
+            const std::vector<float> cw = randn(rng, static_cast<std::size_t>(ch) * s.conv_k, 0.3);
+            const std::vector<float> a_log = randn(rng, s.v_heads, 0.2, -1.0);
+            const std::vector<float> dt = randn(rng, s.v_heads, 0.2, 0.0);
+            const std::vector<float> norm_w = randn(rng, s.head_dim, 0.3, 1.0);
+            const std::vector<float> cs0 = randn(rng, static_cast<std::size_t>(k_slots) * conv_stride, 0.3);
+            const std::vector<float> rs0 = randn(rng, static_cast<std::size_t>(k_slots) * rec_stride, 0.15);
+
+            DeviceArray<float> d_cw(cw), d_alog(a_log), d_dt(dt), d_nw(norm_w);
+            DeviceArray<float> d_cs_ref(cs0), d_cs_fus(cs0), d_rs_ref(rs0), d_rs_fus(rs0);
+
+            struct RoundData {
+                std::vector<int32_t> counts;
+                std::vector<int32_t> accepted;
+                int total_rows = 0;
+            };
+            const RoundData rounds[3] = {
+                {{4, 3, 2, 1}, {3, 0, 2, 1}, 10},
+                {{5, 4, 4, 3}, {1, 4, 1, 2}, 16},
+                {{3, 2, 3, 2}, {2, 2, 0, 1}, 10},
+            };
+
+            DeviceArray<uint16_t> d_prev_qkv_conv(std::size_t{16} * ch);
+            DeviceArray<uint16_t> d_prev_conv_in(std::size_t{16} * ch);
+            DeviceArray<uint16_t> d_prev_ba(std::size_t{16} * 2 * s.v_heads);
+            DeviceArray<int32_t> d_prev_offs(k_slots);
+            DeviceArray<int32_t> d_prev_acc(k_slots);
+            DeviceArray<kernels::SlotInput> d_prev_slots(k_slots);
+
+            for (int r = 0; r < 3; ++r) {
+                const int total_rows = rounds[r].total_rows;
+                std::vector<int32_t> offs(k_slots);
+                std::vector<kernels::SlotInput> slots(k_slots);
+                int off = 0;
+                for (int sl = 0; sl < k_slots; ++sl) {
+                    offs[sl] = off;
+                    slots[sl].slot_id = sl;
+                    slots[sl].offset_rows = off;
+                    slots[sl].draft_tokens = rounds[r].counts[sl] - 1;
+                    off += rounds[r].counts[sl];
+                }
+                DeviceArray<kernels::SlotInput> d_slots(slots);
+                DeviceArray<uint16_t> d_qkvz(
+                    to_bf16(randn_bf16(rng, static_cast<std::size_t>(total_rows) * qkvz_stride, 0.5)));
+                DeviceArray<uint16_t> d_ba(
+                    to_bf16(randn_bf16(rng, static_cast<std::size_t>(total_rows) * 2 * s.v_heads, 0.4)));
+                DeviceArray<uint16_t> d_qkv_ref(static_cast<std::size_t>(total_rows) * ch);
+                DeviceArray<uint16_t> d_qkv_fus(static_cast<std::size_t>(total_rows) * ch);
+                DeviceArray<uint16_t> d_cin_ref(static_cast<std::size_t>(total_rows) * ch);
+                DeviceArray<uint16_t> d_cin_fus(static_cast<std::size_t>(total_rows) * ch);
+                DeviceArray<uint16_t> d_out_ref(static_cast<std::size_t>(total_rows) * val_dim);
+                DeviceArray<uint16_t> d_out_fus(static_cast<std::size_t>(total_rows) * val_dim);
+                const std::size_t q8_blks = static_cast<std::size_t>(total_rows) * s.v_heads * 4;
+                DeviceArray<int32_t> d_qs_ref(q8_blks * 8), d_qs_fus(q8_blks * 8);
+                DeviceArray<float> d_ds_ref(q8_blks * 2), d_ds_fus(q8_blks * 2);
+                const std::vector<int32_t> zeros(static_cast<std::size_t>(total_rows) * s.v_heads, 0);
+                DeviceArray<int32_t> d_cnt_ref(zeros), d_cnt_fus(zeros);
+
+                const auto* qkvz_p = reinterpret_cast<const __nv_bfloat16*>(d_qkvz.get());
+                const auto* z_p = qkvz_p + ch;
+                const auto* ba_p = reinterpret_cast<const __nv_bfloat16*>(d_ba.get());
+
+                if (r > 0) {
+                    gdn::CommitLayerDesc desc{};
+                    desc.qkv_conv = reinterpret_cast<const __nv_bfloat16*>(d_prev_qkv_conv.get());
+                    desc.conv_in = reinterpret_cast<const __nv_bfloat16*>(d_prev_conv_in.get());
+                    desc.b = reinterpret_cast<const __nv_bfloat16*>(d_prev_ba.get());
+                    desc.a = desc.b + s.v_heads;
+                    desc.a_log = d_alog.get();
+                    desc.dt_bias = d_dt.get();
+                    desc.conv_state = d_cs_ref.get();
+                    desc.rec_state = d_rs_ref.get();
+                    desc.qkv_stride = ch;
+                    desc.ba_stride = 2 * s.v_heads;
+                    desc.a_is_neg_exp = false;
+                    desc.conv_slot_stride_elems = static_cast<int64_t>(conv_stride);
+                    desc.rec_slot_stride_elems = static_cast<int64_t>(rec_stride);
+                    DeviceArray<gdn::CommitLayerDesc> d_desc(std::vector<gdn::CommitLayerDesc>{desc});
+                    gdn::commit_all_layers_slots(s, d_desc.get(), 1, d_prev_slots.get(),
+                                                 d_prev_acc.get(), k_slots, ctx.stream.get());
+                }
+
+                gdn::conv1d_silu_deferred_slots(
+                    qkvz_p, qkvz_stride, d_cw.get(), d_cs_ref.get(),
+                    static_cast<int64_t>(conv_stride),
+                    reinterpret_cast<__nv_bfloat16*>(d_qkv_ref.get()),
+                    reinterpret_cast<__nv_bfloat16*>(d_cin_ref.get()), d_slots.get(), k_slots, ch,
+                    s.conv_k, ctx.stream.get());
+                const auto* qr_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_ref.get());
+                const bool ref_ok = gdn::recurrent_step_deferred_norm_gated_slots(
+                    s, qr_p, qr_p + s.key_dim(), qr_p + 2 * s.key_dim(), ch, ch, ch,
+                    ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), false, d_rs_ref.get(),
+                    static_cast<int64_t>(rec_stride), z_p, qkvz_stride, d_nw.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), d_qs_ref.get(), d_ds_ref.get(),
+                    d_cnt_ref.get(), d_slots.get(), k_slots, total_rows, ctx.stream.get(),
+                    2 * s.v_heads);
+
+                gdn::DeferredCommitInputs prev{};
+                if (r > 0) {
+                    prev.prev_qkv = reinterpret_cast<const __nv_bfloat16*>(d_prev_qkv_conv.get());
+                    prev.prev_b = reinterpret_cast<const __nv_bfloat16*>(d_prev_ba.get());
+                    prev.prev_a = prev.prev_b + s.v_heads;
+                    prev.prev_slot_offsets = d_prev_offs.get();
+                    prev.prev_slot_accepted = d_prev_acc.get();
+                    prev.prev_qkv_stride = ch;
+                    prev.prev_ba_stride = 2 * s.v_heads;
+                }
+                gdn::conv1d_silu_deferred_slots(
+                    qkvz_p, qkvz_stride, d_cw.get(), d_cs_fus.get(),
+                    static_cast<int64_t>(conv_stride),
+                    reinterpret_cast<__nv_bfloat16*>(d_qkv_fus.get()),
+                    reinterpret_cast<__nv_bfloat16*>(d_cin_fus.get()), d_slots.get(), k_slots, ch,
+                    s.conv_k,
+                    r > 0 ? reinterpret_cast<const __nv_bfloat16*>(d_prev_conv_in.get()) : nullptr,
+                    r > 0 ? d_prev_offs.get() : nullptr, r > 0 ? d_prev_acc.get() : nullptr,
+                    ctx.stream.get());
+                const auto* qf_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_fus.get());
+                const bool fus_ok = gdn::recurrent_step_deferred_norm_gated_slots(
+                    s, qf_p, qf_p + s.key_dim(), qf_p + 2 * s.key_dim(), ch, ch, ch,
+                    ba_p + s.v_heads, ba_p, d_alog.get(), d_dt.get(), false, d_rs_fus.get(),
+                    static_cast<int64_t>(rec_stride), z_p, qkvz_stride, d_nw.get(),
+                    reinterpret_cast<__nv_bfloat16*>(d_out_fus.get()), d_qs_fus.get(), d_ds_fus.get(),
+                    d_cnt_fus.get(), d_slots.get(), k_slots, total_rows, ctx.stream.get(),
+                    2 * s.v_heads, prev);
+                ctx.sync();
+
+                const bool exact =
+                    ref_ok && fus_ok && (d_qkv_ref.download() == d_qkv_fus.download()) &&
+                    (d_cin_ref.download() == d_cin_fus.download()) &&
+                    (d_cs_ref.download() == d_cs_fus.download()) &&
+                    (d_rs_ref.download() == d_rs_fus.download()) &&
+                    (d_out_ref.download() == d_out_fus.download()) &&
+                    (d_qs_ref.download() == d_qs_fus.download()) &&
+                    (d_ds_ref.download() == d_ds_fus.download()) &&
+                    (d_cnt_ref.download() == zeros) && (d_cnt_fus.download() == zeros);
+                std::printf("%s deferred_commit_fold %s l2=%d round=%d rows=%d bit-exact=%d\n",
+                            exact ? "PASS" : "FAIL",
+                            hm == gdn::HeadMap::tiled ? "tiled" : "grouped", int(persist_l2), r,
+                            total_rows, int(exact));
+                ok &= exact;
+
+                CUDA_CHECK(cudaMemcpyAsync(d_prev_qkv_conv.get(), d_qkv_fus.get(), d_qkv_fus.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(d_prev_conv_in.get(), d_cin_fus.get(), d_cin_fus.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(d_prev_ba.get(), d_ba.get(), d_ba.bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                d_prev_offs.upload(offs);
+                d_prev_acc.upload(rounds[r].accepted);
+                d_prev_slots.upload(slots);
+                ctx.sync();
+            }
+        }
+    }
+    return ok;
+}
+
+bool test_l2_persist_raii(const GpuContext& ctx) {
+    bool ok = true;
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const std::size_t req_bytes = std::min<std::size_t>(4u << 20, ctx.facts.persisting_l2_max_bytes);
+    {
+        cuda::L2PersistPartition p1(req_bytes, dev);
+        if (req_bytes > 0) {
+            ok &= p1.active();
+            ok &= (cuda::L2PersistPartition::refcount(dev) == 1);
+            std::size_t lim = 0;
+            CUDA_CHECK(cudaDeviceGetLimit(&lim, cudaLimitPersistingL2CacheSize));
+            ok &= (lim >= p1.bytes() && lim <= ctx.facts.persisting_l2_max_bytes);
+            {
+                cuda::L2PersistPartition p2(req_bytes, dev);
+                ok &= p2.active();
+                ok &= (cuda::L2PersistPartition::refcount(dev) == 2);
+                cuda::L2PersistPartition p3 = std::move(p2);
+                ok &= (!p2.active() && p3.active());
+                ok &= (cuda::L2PersistPartition::refcount(dev) == 2);
+            }
+            ok &= (cuda::L2PersistPartition::refcount(dev) == 1);
+
+            DeviceArray<uint8_t> d_buf(1u << 20);
+            cuda::L2WindowSpec spec{};
+            spec.base_ptr = d_buf.get();
+            spec.num_bytes =
+                std::min<std::size_t>(d_buf.bytes(), ctx.facts.access_policy_max_window_bytes);
+            spec.hit_ratio = 1.0f;
+            if (spec.num_bytes > 0) {
+                const bool applied = cuda::apply_l2_access_window(ctx.stream.get(), spec);
+                cudaStreamAttrValue cur{};
+                CUDA_CHECK(cudaStreamGetAttribute(
+                    ctx.stream.get(), cudaStreamAttributeAccessPolicyWindow, &cur));
+                const std::size_t applied_bytes = cur.accessPolicyWindow.num_bytes;
+                if (!applied || applied_bytes == 0) {
+                    std::printf("  l2_persist_raii: applied=%d applied_bytes=%zu\n",
+                                int(applied), applied_bytes);
+                }
+                ok &= applied && (applied_bytes > 0);
+                {
+                    cuda::L2PersistSuspendGuard guard(ctx.stream.get());
+                    cudaStreamAttrValue susp{};
+                    CUDA_CHECK(cudaStreamGetAttribute(
+                        ctx.stream.get(), cudaStreamAttributeAccessPolicyWindow, &susp));
+                    ok &= (susp.accessPolicyWindow.num_bytes == 0);
+                }
+                cudaStreamAttrValue rest{};
+                CUDA_CHECK(cudaStreamGetAttribute(
+                    ctx.stream.get(), cudaStreamAttributeAccessPolicyWindow, &rest));
+                ok &= (rest.accessPolicyWindow.num_bytes == applied_bytes);
+
+                try {
+                    cuda::L2PersistSuspendGuard guard(ctx.stream.get());
+                    throw 1;
+                } catch (int) {
+                }
+                CUDA_CHECK(cudaStreamGetAttribute(
+                    ctx.stream.get(), cudaStreamAttributeAccessPolicyWindow, &rest));
+                ok &= (rest.accessPolicyWindow.num_bytes == applied_bytes);
+
+                cudaGraph_t g = nullptr;
+                CUDA_CHECK(
+                    cudaStreamBeginCapture(ctx.stream.get(), cudaStreamCaptureModeThreadLocal));
+                {
+                    cuda::L2PersistSuspendGuard guard(ctx.stream.get());
+                }
+                CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &g));
+                CUDA_CHECK(cudaGraphDestroy(g));
+                cuda::clear_l2_access_window(ctx.stream.get());
+                CUDA_CHECK(cudaStreamGetAttribute(
+                    ctx.stream.get(), cudaStreamAttributeAccessPolicyWindow, &rest));
+                ok &= (rest.accessPolicyWindow.num_bytes == 0);
+            }
+        } else {
+            ok &= !p1.active();
+        }
+    }
+    ok &= (cuda::L2PersistPartition::refcount(dev) == 0);
+    if (req_bytes > 0) {
+        std::size_t lim_after = 1;
+        CUDA_CHECK(cudaDeviceGetLimit(&lim_after, cudaLimitPersistingL2CacheSize));
+        if (lim_after != 0) {
+            std::printf("  l2_persist_raii: lim_after=%zu\n", lim_after);
+        }
+        ok &= (lim_after == 0);
+    }
+    std::printf("%s l2_persist_raii\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 void run_bench(GpuContext& ctx) {
     gdn::Shape s{};
     constexpr int k_layers = 30;
@@ -1221,6 +1487,8 @@ int main(int argc, char** argv) {
         ok &= test_rms_norm_gated_sigmoid(ctx, rng);
         ok &= test_strided_and_fused_norm_gated(ctx, rng);
         ok &= test_commit_all_layers_dev_count(ctx, rng);
+        ok &= test_deferred_commit_fold_slots(ctx, rng);
+        ok &= test_l2_persist_raii(ctx);
         SEPPIA_TEST_CHECK(ok);
         if (bench) run_bench(ctx);
     });

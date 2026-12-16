@@ -196,11 +196,31 @@ void conv1d_silu_slots(const __nv_bfloat16* x, int x_row_stride, const float* we
                        const SlotInput* slots_dev, int bucket_slots, int channels, int conv_k,
                        cudaStream_t stream);
 
+struct DeferredCommitInputs {
+    const __nv_bfloat16* prev_qkv = nullptr;
+    const __nv_bfloat16* prev_a = nullptr;
+    const __nv_bfloat16* prev_b = nullptr;
+    const int32_t* prev_slot_offsets = nullptr;
+    const int32_t* prev_slot_accepted = nullptr;
+    int prev_qkv_stride = 0;
+    int prev_ba_stride = 0;
+};
+static_assert(std::is_trivially_copyable_v<DeferredCommitInputs>);
+static_assert(!std::is_polymorphic_v<DeferredCommitInputs>);
+
 void conv1d_silu_deferred_slots(const __nv_bfloat16* x, int x_row_stride, const float* weight,
                                 const float* conv_state_base, int64_t conv_slot_stride_elems,
                                 __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
                                 const SlotInput* slots_dev, int bucket_slots, int channels,
                                 int conv_k, cudaStream_t stream);
+
+void conv1d_silu_deferred_slots(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                                float* conv_state_base, int64_t conv_slot_stride_elems,
+                                __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
+                                const SlotInput* slots_dev, int bucket_slots, int channels,
+                                int conv_k, const __nv_bfloat16* prev_conv_in,
+                                const int32_t* prev_slot_offsets,
+                                const int32_t* prev_slot_accepted, cudaStream_t stream);
 
 void recurrent_step_slots(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
                           const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
@@ -226,6 +246,15 @@ bool recurrent_step_deferred_norm_gated_slots(
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
     int ba_stride = 0);
+
+bool recurrent_step_deferred_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
+    int ba_stride, const DeferredCommitInputs& deferred);
 
 void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                                   int conv_k, const SlotInput* slots_dev,

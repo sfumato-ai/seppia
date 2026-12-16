@@ -157,7 +157,7 @@ commit_conv_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, 
     pdl_launch_dependents();
 }
 
-template <int k_head_dim, bool k_tiled_heads>
+template <int k_head_dim, bool k_tiled_heads, bool k_evict_state>
 __global__ void __launch_bounds__(k_threads, 6)
 commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, int k_heads,
                                    int v_per_k, float eps, const SlotInput* __restrict__ slots,
@@ -212,8 +212,8 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
         const int64_t off0 = static_cast<int64_t>(h) * state_head_stride +
                              static_cast<int64_t>(j) * k_head_dim + static_cast<int64_t>(hl * 4);
         const int64_t off1 = off0 + 64;
-        Vec s0 = V::template load_state<true>(rec_state + off0);
-        Vec s1 = V::template load_state<true>(rec_state + off1);
+        Vec s0 = V::template load_state<k_evict_state>(rec_state + off0);
+        Vec s1 = V::template load_state<k_evict_state>(rec_state + off1);
 
         for (int base = 0; base < acc; base += k_chunk) {
             const int chunk = min(k_chunk, acc - base);
@@ -255,15 +255,15 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
             }
             if (base + k_chunk < acc) __syncthreads();
         }
-        V::template store_state<true>(rec_state + off0, s0);
-        V::template store_state<true>(rec_state + off1, s1);
+        V::template store_state<k_evict_state>(rec_state + off0, s0);
+        V::template store_state<k_evict_state>(rec_state + off1, s1);
     } else {
         const int j0 = j_base + wid * k_rows_per_warp;
         const int64_t off0 = static_cast<int64_t>(h) * state_head_stride +
                              static_cast<int64_t>(j0) * k_head_dim + static_cast<int64_t>(i0);
         const int64_t off1 = off0 + static_cast<int64_t>(k_head_dim);
-        Vec s0 = V::template load_state<true>(rec_state + off0);
-        Vec s1 = V::template load_state<true>(rec_state + off1);
+        Vec s0 = V::template load_state<k_evict_state>(rec_state + off0);
+        Vec s1 = V::template load_state<k_evict_state>(rec_state + off1);
         for (int step = 0; step < acc; ++step) {
             const int64_t row = static_cast<int64_t>(s.offset_rows + step);
             Vec kv = V::load_bf16(k_base + row * qkv_stride +
@@ -287,8 +287,8 @@ commit_rec_all_layers_slots_kernel(const CommitLayerDesc* __restrict__ layers, i
             s0 = V::fma(kv, delta0, s0);
             s1 = V::fma(kv, delta1, s1);
         }
-        V::template store_state<true>(rec_state + off0, s0);
-        V::template store_state<true>(rec_state + off1, s1);
+        V::template store_state<k_evict_state>(rec_state + off0, s0);
+        V::template store_state<k_evict_state>(rec_state + off1, s1);
     }
     pdl_launch_dependents();
 }
@@ -344,15 +344,17 @@ void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* laye
                     static_cast<unsigned>(shape.head_dim / k_cta_rows),
                     static_cast<unsigned>(num_layers * bucket_slots));
     const bool use_pdl = pdl_device_enabled();
+    const bool evict = !shape.persist_state_l2;
     for_bools(
-        [&](auto hd128_c, auto tiled_c) {
+        [&](auto hd128_c, auto tiled_c, auto evict_c) {
             CUDA_CHECK(pdl_launch(
                 commit_rec_all_layers_slots_kernel<decltype(hd128_c)::value ? 128 : 64,
-                                                   decltype(tiled_c)::value>,
+                                                   decltype(tiled_c)::value,
+                                                   decltype(evict_c)::value>,
                 grid, dim3(k_threads), 0, stream, use_pdl, layers_dev, shape.k_heads,
                 shape.v_per_k(), shape.rms_eps, slots_dev, slot_accepted_dev, bucket_slots, 0u));
         },
-        shape.head_dim == 128, shape.head_map == HeadMap::tiled);
+        shape.head_dim == 128, shape.head_map == HeadMap::tiled, evict);
 }
 
 void commit_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,

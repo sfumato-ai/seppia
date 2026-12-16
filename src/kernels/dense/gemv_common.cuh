@@ -26,7 +26,7 @@ inline constexpr int k_conv_splitk = 8;
 inline constexpr int k_head_splitk = 3;
 
 inline constexpr int k_q8_max_inputs = 3;
-inline constexpr int k_q8_max_m = 8;
+inline constexpr int k_q8_max_m = k_max_batch_decode_m;
 inline constexpr int k_q8_max_blocks = 512;
 inline constexpr int k_q8_slot_blocks = k_q8_max_m * k_q8_max_blocks;
 inline constexpr int k_q8_splitk = 8;

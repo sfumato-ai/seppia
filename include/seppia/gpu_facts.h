@@ -20,6 +20,8 @@ struct Facts {
     int cuda_runtime_version = 0;
     int cuda_driver_version = 0;
     std::size_t l2_bytes = 0;
+    std::size_t persisting_l2_max_bytes = 0;
+    std::size_t access_policy_max_window_bytes = 0;
     std::size_t vram_bytes = 0;
     std::size_t mem_bw_gbps = 0;
     bool has_fp8 = false;
@@ -43,6 +45,7 @@ enum class PrefillGemmPath : uint8_t { heuristic, pinned_algo };
 enum class SlidingPrefillPath : uint8_t { whole_chunk, split_1024_l2 };
 enum class GatesRouterPath : uint8_t { coop_grid, non_coop, cluster_reduce };
 enum class L2HintMode : uint8_t { off, evict_first };
+enum class L2PersistMode : uint8_t { off, active_state };
 enum class PdlMode : uint8_t { off, on };
 enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, int8, int4 };
 enum class VisionMode : uint8_t { off, resident, dynamic };
@@ -58,6 +61,7 @@ struct Paths {
     SlidingPrefillPath sliding_prefill = SlidingPrefillPath::whole_chunk;
     GatesRouterPath gates_router = GatesRouterPath::non_coop;
     L2HintMode l2_hints = L2HintMode::off;
+    L2PersistMode l2_persist = L2PersistMode::off;
     PdlMode pdl = PdlMode::off;
 
     constexpr bool operator==(const Paths&) const noexcept = default;

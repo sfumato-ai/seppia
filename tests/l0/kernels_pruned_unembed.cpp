@@ -43,16 +43,16 @@ struct PrunedHarness {
     int rows = 0;
     int cols = 0;
 
-    PrunedHarness(int rows_, int cols_, bool with_head = true)
+    PrunedHarness(int rows_, int cols_, bool with_head = true, int max_m = 8)
         : idx_buf(head::pruned::index_bytes(rows_, cols_).total_bytes),
-          ws_buf(head::pruned::workspace_bytes(8, rows_)),
-          hws_scratch(with_head ? head::workspace_bytes(8).scratch_bytes : 0),
-          hws_cnt(with_head ? head::workspace_bytes(8).counter_bytes / sizeof(uint32_t) : 0),
-          ref_logits(with_head ? sz(8, rows_) : 0),
-          ref_out(with_head ? 8 : 0),
-          got_out(8),
-          got_topk_ids(sz(8, head::pruned::k_max_top_k)),
-          got_topk_vals(sz(8, head::pruned::k_max_top_k)),
+          ws_buf(head::pruned::workspace_bytes(max_m, rows_)),
+          hws_scratch(with_head ? head::workspace_bytes(max_m).scratch_bytes : 0),
+          hws_cnt(with_head ? head::workspace_bytes(max_m).counter_bytes / sizeof(uint32_t) : 0),
+          ref_logits(with_head ? sz(max_m, rows_) : 0),
+          ref_out(with_head ? max_m : 0),
+          got_out(max_m),
+          got_topk_ids(sz(max_m, head::pruned::k_max_top_k)),
+          got_topk_vals(sz(max_m, head::pruned::k_max_top_k)),
           stats_dev(1),
           rows(rows_),
           cols(cols_) {}
@@ -881,6 +881,116 @@ void run_multi_width_suite(GpuContext& ctx) {
     vram.check_clean("pruned_multi_width");
 }
 
+void run_wide_batch_suite(const GpuContext& ctx) {
+    using F = weights::DenseFormat;
+    VramScope vram;
+    {
+    Rng rng(20261216);
+    constexpr int rows = 1024, cols = 2048;
+    PrunedHarness h(rows, cols, false, head::pruned::k_max_batch_rows);
+
+    const std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.03);
+    DeviceArray<uint16_t> w_bf16(to_bf16(w_f32));
+
+    std::vector<uint8_t> nv_codes(sz(rows, cols / 2));
+    std::vector<uint8_t> nv_scales(sz(rows, cols / 16));
+    constexpr uint8_t k_e4m3_pos[8] = {0x30u, 0x34u, 0x38u, 0x3Au, 0x3Cu, 0x3Eu, 0x40u, 0x42u};
+    for (uint8_t& c : nv_codes) c = static_cast<uint8_t>(rng.next());
+    for (uint8_t& s : nv_scales) s = k_e4m3_pos[rng.next() & 7u];
+    const float nv_gscale = 0.05f;
+    std::vector<float> nv_ref(sz(rows, cols));
+    for (int r = 0; r < rows; ++r) {
+        model::dequant_nvfp4_native_row_f32(
+            &nv_codes[sz(r, cols / 2)], &nv_scales[sz(r, cols / 16)], cols,
+            &nv_ref[sz(r, cols)], nv_gscale);
+    }
+    DeviceArray<uint8_t> d_nv_codes(nv_codes), d_nv_scales(nv_scales);
+    weights::Dense nv_desc{};
+    nv_desc.data = d_nv_codes.get();
+    nv_desc.scales = d_nv_scales.get();
+    nv_desc.rows = rows;
+    nv_desc.cols = cols;
+    nv_desc.format = F::nvfp4;
+    nv_desc.global_scale = nv_gscale;
+    SEPPIA_TEST_CHECK(head::pruned::supports_weights(nv_desc));
+
+    auto run_desc = [&](const char* label, const weights::Dense& desc,
+                        const std::vector<float>& ref_w, bool use_gemv_ref) {
+        for (head::pruned::MmaMode mode :
+             {head::pruned::MmaMode::s8, head::pruned::MmaMode::b1_xor}) {
+            if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
+            const auto idx = h.idx(ctx.facts.sms, mode);
+            head::pruned::build(desc, idx, ctx.stream.get());
+            ctx.sync();
+            for (int m : {16, 24, 32}) {
+                const auto x_f =
+                    make_boosted_queries(rng, m, rows, cols, ref_w, 0.5, 12.0f, m == 16, true, true);
+                const auto x_bf16 = to_bf16(x_f);
+                DeviceArray<uint16_t> x_dev(x_bf16);
+                std::vector<float> ref_logits(sz(m, rows));
+                if (use_gemv_ref) {
+                    DeviceArray<float> d_ref(sz(m, rows));
+                    for (int off = 0; off < m; off += 8) {
+                        const int cur = std::min(8, m - off);
+                        dense::gemv(x_dev.get() + sz(off, cols), cur, cols, desc,
+                                    d_ref.get() + sz(off, rows), ctx.facts, ctx.paths,
+                                    ctx.stream.get());
+                    }
+                    ctx.sync();
+                    ref_logits = d_ref.download();
+                } else {
+                    for (int mi = 0; mi < m; ++mi) {
+                        for (int r = 0; r < rows; ++r) {
+                            double acc = 0.0;
+                            for (int c = 0; c < cols; ++c) {
+                                acc += static_cast<double>(ref_w[sz(r, cols) + sz(c)]) *
+                                       static_cast<double>(bf16_to_f32(x_bf16[sz(mi, cols) + sz(c)]));
+                            }
+                            ref_logits[sz(mi, rows) + sz(r)] = static_cast<float>(acc);
+                        }
+                    }
+                }
+                std::vector<int32_t> ref_argmax(sz(m));
+                for (int mi = 0; mi < m; ++mi) {
+                    float best_v = -1e30f;
+                    int32_t best_r = 0;
+                    for (int r = 0; r < rows; ++r) {
+                        const float v = ref_logits[sz(mi, rows) + sz(r)];
+                        if (v > best_v || (v == best_v && r < best_r)) {
+                            best_v = v;
+                            best_r = r;
+                        }
+                    }
+                    ref_argmax[sz(mi)] = best_r;
+                }
+                head::pruned::argmax(x_dev.get(), m, desc, idx, h.got_out.get(), h.ws(),
+                                     ctx.stream.get(), h.stats_dev.get(), 0.0f);
+                ctx.sync();
+                const auto got_am = h.got_out.download();
+                for (int mi = 0; mi < m; ++mi) SEPPIA_TEST_EQ(got_am[sz(mi)], ref_argmax[sz(mi)]);
+
+                constexpr int k_tk = 32;
+                head::pruned::topk(x_dev.get(), m, k_tk, desc, idx, h.got_topk_ids.get(),
+                                   h.got_topk_vals.get(), h.ws(), ctx.stream.get(),
+                                   h.stats_dev.get(), use_gemv_ref);
+                ctx.sync();
+                verify_topk_rows(m, rows, k_tk, ref_logits, h.got_topk_ids.download(),
+                                 h.got_topk_vals.download(), use_gemv_ref ? -1.0f : 1e-4f);
+            }
+            std::printf("PASS wide pruned %s mode=%s (M=16,24,32 argmax + top32)\n", label,
+                        mode == head::pruned::MmaMode::s8 ? "s8" : "b1_xor");
+        }
+    };
+
+    for (F fmt : {F::int8, F::bf16}) {
+        WeightBundle wb = make_native_weights(w_bf16, rows, cols, fmt, ctx.stream.get());
+        run_desc(fmt == F::int8 ? "int8" : "bf16", wb.desc, w_f32, true);
+    }
+    run_desc("nvfp4", nv_desc, nv_ref, false);
+    }
+    vram.check_clean("pruned_wide_batch");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -896,6 +1006,7 @@ int main(int argc, char** argv) {
         run_synthetic_q6k_2048_suite(ctx);
         run_synthetic_all_formats_suite(ctx);
         run_multi_width_suite(ctx);
+        run_wide_batch_suite(ctx);
         run_real_inkling_suite(ctx);
     });
 }

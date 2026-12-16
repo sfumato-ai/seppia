@@ -164,13 +164,17 @@ conv1d_silu_slots_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
     state[static_cast<int64_t>(k_conv - 2) * ch + c] = xt;
 }
 
-template <int k_conv>
+template <int k_conv, bool k_deferred_commit>
 __global__ void __launch_bounds__(k_conv_threads)
 conv1d_silu_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
-                                  const float* __restrict__ weight, const float* conv_state_base,
-                                  int64_t conv_slot_stride_elems, __nv_bfloat16* __restrict__ out,
+                                  const float* __restrict__ weight, const float* conv_state_in_base,
+                                  float* conv_state_out_base, int64_t conv_slot_stride_elems,
+                                  __nv_bfloat16* __restrict__ out,
                                   __nv_bfloat16* __restrict__ conv_in_stash,
                                   const SlotInput* __restrict__ slots, int channels,
+                                  const __nv_bfloat16* __restrict__ prev_conv_in,
+                                  const int32_t* __restrict__ prev_slot_offsets,
+                                  const int32_t* __restrict__ prev_slot_accepted,
                                   uint32_t zero_opaque) {
     const int c = static_cast<int>(blockIdx.x) * k_conv_threads + static_cast<int>(threadIdx.x);
     const int b = static_cast<int>(blockIdx.y);
@@ -186,13 +190,49 @@ conv1d_silu_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x, int x_row
 
     const int n_tok = 1 + s.draft_tokens;
     const int row0 = s.offset_rows;
-    const float* const state =
-        conv_state_base + static_cast<int64_t>(s.slot_id) * conv_slot_stride_elems;
+    const int64_t slot_off = static_cast<int64_t>(s.slot_id) * conv_slot_stride_elems;
+    const float* const state_in = conv_state_in_base + slot_off;
     const int64_t ch = static_cast<int64_t>(channels);
     float hist[k_conv - 1];
 #pragma unroll
     for (int j = 0; j < k_conv - 1; ++j) {
-        hist[j] = state[static_cast<int64_t>(j) * ch + c];
+        hist[j] = state_in[static_cast<int64_t>(j) * ch + c];
+    }
+
+    if constexpr (k_deferred_commit) {
+        const int prev_acc = prev_slot_accepted[b];
+        if (prev_acc > 0) {
+            const int prev_row0 = prev_slot_offsets[b];
+            float next_s[k_conv - 1];
+#pragma unroll
+            for (int j = 0; j < k_conv - 1; ++j) {
+                const int src_i = prev_acc - (k_conv - 1) + j;
+                if (src_i < 0) {
+                    const int s_row = src_i + (k_conv - 1);
+                    if constexpr (k_conv == 4) {
+                        next_s[j] = (s_row == 0) ? hist[0] : ((s_row == 1) ? hist[1] : hist[2]);
+                    } else if constexpr (k_conv == 3) {
+                        next_s[j] = (s_row == 0) ? hist[0] : hist[1];
+                    } else {
+                        next_s[j] = hist[0];
+                    }
+                } else {
+                    const int64_t prow = static_cast<int64_t>(prev_row0 + src_i);
+                    next_s[j] = __bfloat162float(prev_conv_in[prow * ch + c]);
+                }
+            }
+            float* const state_out = conv_state_out_base + slot_off;
+#pragma unroll
+            for (int j = 0; j < k_conv - 1; ++j) {
+                hist[j] = next_s[j];
+                state_out[static_cast<int64_t>(j) * ch + c] = next_s[j];
+            }
+        }
+    } else {
+        (void)conv_state_out_base;
+        (void)prev_conv_in;
+        (void)prev_slot_offsets;
+        (void)prev_slot_accepted;
     }
 
     for (int t = 0; t < n_tok; ++t) {
@@ -400,18 +440,19 @@ recurrent_step_fused_norm_gated_slots_128_kernel(
     V::template store_state<k_evict_state>(rec_state_base + off1, s1);
 }
 
-template <bool k_tiled_heads, bool k_emit_q8>
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_commit>
 __global__ void __launch_bounds__(k_threads, 6)
 recurrent_step_deferred_norm_gated_slots_128_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, int q_stride, int k_stride, int v_stride,
     const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b_gate,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias, bool a_is_neg_exp,
-    int gate_stride, const float* __restrict__ rec_state_base, int64_t rec_slot_stride_elems,
-    const __nv_bfloat16* __restrict__ z, int z_stride, const float* __restrict__ norm_w,
-    __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
-    int32_t* __restrict__ head_counters, const SlotInput* __restrict__ slots, int k_heads,
-    int v_heads, int v_per_k, float eps, uint32_t zero_opaque) {
+    int gate_stride, const float* rec_state_in_base, float* rec_state_out_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* __restrict__ z, int z_stride,
+    const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
+    float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters,
+    const SlotInput* __restrict__ slots, int k_heads, int v_heads, int v_per_k, float eps,
+    DeferredCommitInputs deferred, uint32_t zero_opaque) {
     using V = SlotVecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -443,12 +484,6 @@ recurrent_step_deferred_norm_gated_slots_128_kernel(
         return;
     }
 
-    const int n_tok = 1 + s.draft_tokens;
-    if (n_tok <= 0) {
-        pdl_launch_dependents();
-        return;
-    }
-    const int row0 = s.offset_rows;
     const int64_t state_head_stride =
         static_cast<int64_t>(k_head_dim) * static_cast<int64_t>(k_head_dim);
     const int64_t slot_base = static_cast<int64_t>(s.slot_id) * rec_slot_stride_elems;
@@ -456,8 +491,71 @@ recurrent_step_deferred_norm_gated_slots_128_kernel(
                          static_cast<int64_t>(j0) * k_head_dim + static_cast<int64_t>(i0);
     const int64_t off1 = off0 + static_cast<int64_t>(k_head_dim);
 
-    Vec s0 = V::template load_state<true>(rec_state_base + off0);
-    Vec s1 = V::template load_state<true>(rec_state_base + off1);
+    Vec s0 = V::template load_state<k_evict_state>(rec_state_in_base + off0);
+    Vec s1 = V::template load_state<k_evict_state>(rec_state_in_base + off1);
+
+    if constexpr (k_deferred_commit) {
+        const int prev_acc = deferred.prev_slot_accepted[b];
+        if (prev_acc > 0) {
+            const int prev_row0 = deferred.prev_slot_offsets[b];
+            const int key_dim = k_heads * k_head_dim;
+            const __nv_bfloat16* const pk_base = deferred.prev_qkv + key_dim;
+            const __nv_bfloat16* const pv_base = deferred.prev_qkv + 2 * key_dim;
+            const int pqkv_stride = deferred.prev_qkv_stride;
+            const int pba_stride = deferred.prev_ba_stride;
+            for (int pbase = 0; pbase < prev_acc; pbase += k_chunk) {
+                const int pchunk = min(k_chunk, prev_acc - pbase);
+                if (wid < pchunk) {
+                    const int64_t p_row = static_cast<int64_t>(prev_row0 + pbase + wid);
+                    Vec kv_p = V::load_bf16(pk_base + p_row * pqkv_stride +
+                                            static_cast<int64_t>(hk) * k_head_dim + i0);
+                    const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+                    s_k[wid][lane] = V::scale(kv_p, kinv_p);
+                    if (lane == 0) {
+                        const int64_t gh = p_row * pba_stride + h;
+                        const float g_val =
+                            neg_a * softplus_f32(__bfloat162float(deferred.prev_a[gh]) + dt_b);
+                        s_decay[wid] = expf(g_val);
+                        s_beta[wid] = sigmoid_f32(__bfloat162float(deferred.prev_b[gh]));
+                    }
+                }
+                __syncthreads();
+
+                for (int c = 0; c < pchunk; ++c) {
+                    const int64_t p_row = static_cast<int64_t>(prev_row0 + pbase + c);
+                    const Vec kv = s_k[c][lane];
+                    const float decay = s_decay[c];
+                    const float beta_t = s_beta[c];
+
+                    s0 = V::scale(s0, decay);
+                    s1 = V::scale(s1, decay);
+                    const float kv_mem0 = warp_reduce_sum(V::dot(s0, kv));
+                    const float kv_mem1 = warp_reduce_sum(V::dot(s1, kv));
+                    const int64_t v_off =
+                        p_row * pqkv_stride + static_cast<int64_t>(h) * k_head_dim + j0;
+                    const float2 vf =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(pv_base + v_off));
+                    const float delta0 = (vf.x - kv_mem0) * beta_t;
+                    const float delta1 = (vf.y - kv_mem1) * beta_t;
+                    s0 = V::fma(kv, delta0, s0);
+                    s1 = V::fma(kv, delta1, s1);
+                }
+                __syncthreads();
+            }
+            V::template store_state<k_evict_state>(rec_state_out_base + off0, s0);
+            V::template store_state<k_evict_state>(rec_state_out_base + off1, s1);
+        }
+    } else {
+        (void)rec_state_out_base;
+        (void)deferred;
+    }
+
+    const int n_tok = 1 + s.draft_tokens;
+    if (n_tok <= 0) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int row0 = s.offset_rows;
 
     for (int base = 0; base < n_tok; base += k_chunk) {
         const int chunk = min(k_chunk, n_tok - base);
@@ -535,6 +633,109 @@ recurrent_step_deferred_norm_gated_slots_128_kernel(
 }
 
 
+template <bool k_deferred_commit>
+void launch_conv1d_silu_deferred_slots(
+    const __nv_bfloat16* x, int x_row_stride, const float* weight, const float* conv_state_in_base,
+    float* conv_state_out_base, int64_t conv_slot_stride_elems, __nv_bfloat16* out,
+    __nv_bfloat16* conv_in_stash, const SlotInput* slots_dev, int bucket_slots, int channels,
+    int conv_k, const __nv_bfloat16* prev_conv_in, const int32_t* prev_slot_offsets,
+    const int32_t* prev_slot_accepted, cudaStream_t stream) {
+    SEPPIA_CHECK(bucket_slots >= 0 && channels > 0 && x_row_stride >= channels,
+                 "gdn::conv1d_silu_deferred_slots: invalid dimensions");
+    SEPPIA_CHECK(conv_k >= 2 && conv_k <= 4,
+                 "gdn::conv1d_silu_deferred_slots: conv_k must be in [2, 4]");
+    if (bucket_slots == 0) return;
+    SEPPIA_CHECK(x && weight && conv_state_in_base && slots_dev,
+                 "gdn::conv1d_silu_deferred_slots: null pointer");
+    if constexpr (k_deferred_commit) {
+        SEPPIA_CHECK(conv_state_out_base && prev_conv_in && prev_slot_offsets && prev_slot_accepted,
+                     "gdn::conv1d_silu_deferred_slots: null deferred-commit pointer");
+    }
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_conv_threads)),
+                    static_cast<unsigned>(bucket_slots));
+    const bool use_pdl = pdl_device_enabled();
+    switch (conv_k) {
+        case 2:
+            CUDA_CHECK(pdl_launch(conv1d_silu_deferred_slots_kernel<2, k_deferred_commit>, grid,
+                                  dim3(k_conv_threads), 0, stream, use_pdl, x, x_row_stride, weight,
+                                  conv_state_in_base, conv_state_out_base, conv_slot_stride_elems,
+                                  out, conv_in_stash, slots_dev, channels, prev_conv_in,
+                                  prev_slot_offsets, prev_slot_accepted, 0u));
+            break;
+        case 3:
+            CUDA_CHECK(pdl_launch(conv1d_silu_deferred_slots_kernel<3, k_deferred_commit>, grid,
+                                  dim3(k_conv_threads), 0, stream, use_pdl, x, x_row_stride, weight,
+                                  conv_state_in_base, conv_state_out_base, conv_slot_stride_elems,
+                                  out, conv_in_stash, slots_dev, channels, prev_conv_in,
+                                  prev_slot_offsets, prev_slot_accepted, 0u));
+            break;
+        case 4:
+            CUDA_CHECK(pdl_launch(conv1d_silu_deferred_slots_kernel<4, k_deferred_commit>, grid,
+                                  dim3(k_conv_threads), 0, stream, use_pdl, x, x_row_stride, weight,
+                                  conv_state_in_base, conv_state_out_base, conv_slot_stride_elems,
+                                  out, conv_in_stash, slots_dev, channels, prev_conv_in,
+                                  prev_slot_offsets, prev_slot_accepted, 0u));
+            break;
+    }
+}
+
+template <bool k_deferred_commit>
+bool launch_recurrent_step_deferred_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, const float* rec_state_in_base,
+    float* rec_state_out_base, int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride,
+    const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
+    int ba_stride, const DeferredCommitInputs& deferred_in) {
+    detail::validate_delta_shape(shape, q, k, v, q_stride, k_stride, v_stride, out, total_rows);
+    if (bucket_slots == 0 || total_rows == 0) return false;
+    SEPPIA_CHECK(a && b && a_log && dt_bias && rec_state_in_base && z && norm_w && slots_dev &&
+                     head_counters,
+                 "gdn::recurrent_step_deferred_norm_gated_slots: null pointer");
+    SEPPIA_CHECK(shape.head_dim == 128,
+                 "gdn::recurrent_step_deferred_norm_gated_slots: requires head_dim=128");
+    const int eff_z_stride = z_stride > 0 ? z_stride : shape.value_dim();
+    SEPPIA_CHECK(eff_z_stride >= shape.value_dim() && (eff_z_stride & 3) == 0,
+                 "gdn::recurrent_step_deferred_norm_gated_slots: invalid z_stride");
+
+    DeferredCommitInputs deferred = deferred_in;
+    if constexpr (k_deferred_commit) {
+        SEPPIA_CHECK(rec_state_out_base && deferred.prev_qkv && deferred.prev_a &&
+                         deferred.prev_b && deferred.prev_slot_offsets &&
+                         deferred.prev_slot_accepted,
+                     "gdn::recurrent_step_deferred_norm_gated_slots: null deferred-commit pointer");
+        if (deferred.prev_qkv_stride <= 0) deferred.prev_qkv_stride = shape.qkv_dim();
+        if (deferred.prev_ba_stride <= 0) deferred.prev_ba_stride = shape.v_heads;
+        SEPPIA_CHECK(deferred.prev_qkv_stride >= shape.qkv_dim() &&
+                         deferred.prev_ba_stride >= shape.v_heads,
+                     "gdn::recurrent_step_deferred_norm_gated_slots: invalid deferred strides");
+    }
+
+    const bool emit_q8 = (total_rows <= 32 && q8_qs != nullptr && q8_ds != nullptr);
+    const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
+    const dim3 grid(static_cast<unsigned>(shape.v_heads),
+                    static_cast<unsigned>(shape.head_dim / k_cta_rows),
+                    static_cast<unsigned>(bucket_slots));
+    const bool use_pdl = pdl_device_enabled();
+    const bool evict = !shape.persist_state_l2;
+    for_bools(
+        [&](auto tiled_c, auto q8_c, auto evict_c) {
+            CUDA_CHECK(pdl_launch(
+                recurrent_step_deferred_norm_gated_slots_128_kernel<
+                    decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value,
+                    k_deferred_commit>,
+                grid, dim3(k_threads), 0, stream, use_pdl, q, k, v, q_stride, k_stride, v_stride,
+                a, b, a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_in_base,
+                rec_state_out_base, rec_slot_stride_elems, z, eff_z_stride, norm_w, out,
+                emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr,
+                head_counters, slots_dev, shape.k_heads, shape.v_heads, shape.v_per_k(),
+                shape.rms_eps, deferred, 0u));
+        },
+        shape.head_map == HeadMap::tiled, emit_q8, evict);
+    return emit_q8;
+}
+
 }  // namespace
 
 void conv1d_silu_slots(const __nv_bfloat16* x, int x_row_stride, const float* weight,
@@ -574,36 +775,31 @@ void conv1d_silu_deferred_slots(const __nv_bfloat16* x, int x_row_stride, const 
                                 __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
                                 const SlotInput* slots_dev, int bucket_slots, int channels,
                                 int conv_k, cudaStream_t stream) {
-    SEPPIA_CHECK(bucket_slots >= 0 && channels > 0 && x_row_stride >= channels,
-                 "gdn::conv1d_silu_deferred_slots: invalid dimensions");
-    SEPPIA_CHECK(conv_k >= 2 && conv_k <= 4,
-                 "gdn::conv1d_silu_deferred_slots: conv_k must be in [2, 4]");
-    if (bucket_slots == 0) return;
-    SEPPIA_CHECK(x && weight && conv_state_base && slots_dev,
-                 "gdn::conv1d_silu_deferred_slots: null pointer");
-    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_conv_threads)),
-                    static_cast<unsigned>(bucket_slots));
-    const bool use_pdl = pdl_device_enabled();
-    switch (conv_k) {
-        case 2:
-            CUDA_CHECK(pdl_launch(conv1d_silu_deferred_slots_kernel<2>, grid, dim3(k_conv_threads),
-                                  0, stream, use_pdl, x, x_row_stride, weight, conv_state_base,
-                                  conv_slot_stride_elems, out, conv_in_stash, slots_dev, channels,
-                                  0u));
-            break;
-        case 3:
-            CUDA_CHECK(pdl_launch(conv1d_silu_deferred_slots_kernel<3>, grid, dim3(k_conv_threads),
-                                  0, stream, use_pdl, x, x_row_stride, weight, conv_state_base,
-                                  conv_slot_stride_elems, out, conv_in_stash, slots_dev, channels,
-                                  0u));
-            break;
-        case 4:
-            CUDA_CHECK(pdl_launch(conv1d_silu_deferred_slots_kernel<4>, grid, dim3(k_conv_threads),
-                                  0, stream, use_pdl, x, x_row_stride, weight, conv_state_base,
-                                  conv_slot_stride_elems, out, conv_in_stash, slots_dev, channels,
-                                  0u));
-            break;
+    launch_conv1d_silu_deferred_slots<false>(x, x_row_stride, weight, conv_state_base, nullptr,
+                                             conv_slot_stride_elems, out, conv_in_stash, slots_dev,
+                                             bucket_slots, channels, conv_k, nullptr, nullptr,
+                                             nullptr, stream);
+}
+
+void conv1d_silu_deferred_slots(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                                float* conv_state_base, int64_t conv_slot_stride_elems,
+                                __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
+                                const SlotInput* slots_dev, int bucket_slots, int channels,
+                                int conv_k, const __nv_bfloat16* prev_conv_in,
+                                const int32_t* prev_slot_offsets,
+                                const int32_t* prev_slot_accepted, cudaStream_t stream) {
+    if (prev_slot_accepted == nullptr) {
+        launch_conv1d_silu_deferred_slots<false>(x, x_row_stride, weight, conv_state_base, nullptr,
+                                                 conv_slot_stride_elems, out, conv_in_stash,
+                                                 slots_dev, bucket_slots, channels, conv_k, nullptr,
+                                                 nullptr, nullptr, stream);
+        return;
     }
+    launch_conv1d_silu_deferred_slots<true>(x, x_row_stride, weight, conv_state_base,
+                                            conv_state_base, conv_slot_stride_elems, out,
+                                            conv_in_stash, slots_dev, bucket_slots, channels,
+                                            conv_k, prev_conv_in, prev_slot_offsets,
+                                            prev_slot_accepted, stream);
 }
 
 void recurrent_step_slots(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
@@ -622,7 +818,7 @@ void recurrent_step_slots(const Shape& shape, const __nv_bfloat16* q, const __nv
                     static_cast<unsigned>(shape.head_dim / k_cta_rows),
                     static_cast<unsigned>(bucket_slots));
     const bool use_pdl = pdl_device_enabled();
-    const bool evict = (bucket_slots >= 2) ? true : !shape.persist_state_l2;
+    const bool evict = !shape.persist_state_l2;
     for_bools(
         [&](auto hd128_c, auto tiled_c, auto evict_c) {
             CUDA_CHECK(pdl_launch(
@@ -662,7 +858,7 @@ bool recurrent_step_fused_norm_gated_slots(
                         static_cast<unsigned>(shape.head_dim / k_cta_rows),
                         static_cast<unsigned>(bucket_slots));
         const bool use_pdl = pdl_device_enabled();
-        const bool evict = (bucket_slots >= 2) ? true : !shape.persist_state_l2;
+        const bool evict = !shape.persist_state_l2;
         for_bools(
             [&](auto tiled_c, auto q8_c, auto evict_c) {
                 CUDA_CHECK(pdl_launch(
@@ -700,37 +896,32 @@ bool recurrent_step_deferred_norm_gated_slots(
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
     int ba_stride) {
-    detail::validate_delta_shape(shape, q, k, v, q_stride, k_stride, v_stride, out, total_rows);
-    if (bucket_slots == 0 || total_rows == 0) return false;
-    SEPPIA_CHECK(a && b && a_log && dt_bias && rec_state_base && z && norm_w && slots_dev &&
-                     head_counters,
-                 "gdn::recurrent_step_deferred_norm_gated_slots: null pointer");
-    SEPPIA_CHECK(shape.head_dim == 128,
-                 "gdn::recurrent_step_deferred_norm_gated_slots: requires head_dim=128");
-    const int eff_z_stride = z_stride > 0 ? z_stride : shape.value_dim();
-    SEPPIA_CHECK(eff_z_stride >= shape.value_dim() && (eff_z_stride & 3) == 0,
-                 "gdn::recurrent_step_deferred_norm_gated_slots: invalid z_stride");
-
-    const bool emit_q8 = (total_rows <= 8 && q8_qs != nullptr && q8_ds != nullptr);
-    const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
-    const dim3 grid(static_cast<unsigned>(shape.v_heads),
-                    static_cast<unsigned>(shape.head_dim / k_cta_rows),
-                    static_cast<unsigned>(bucket_slots));
-    const bool use_pdl = pdl_device_enabled();
-    for_bools(
-        [&](auto tiled_c, auto q8_c) {
-            CUDA_CHECK(pdl_launch(
-                recurrent_step_deferred_norm_gated_slots_128_kernel<decltype(tiled_c)::value,
-                                                                    decltype(q8_c)::value>,
-                grid, dim3(k_threads), 0, stream, use_pdl, q, k, v, q_stride, k_stride, v_stride,
-                a, b, a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state_base,
-                rec_slot_stride_elems, z, eff_z_stride, norm_w, out, emit_q8 ? q8_qs : nullptr,
-                emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr, head_counters, slots_dev,
-                shape.k_heads, shape.v_heads, shape.v_per_k(), shape.rms_eps, 0u));
-        },
-        shape.head_map == HeadMap::tiled, emit_q8);
-    return emit_q8;
+    return launch_recurrent_step_deferred_norm_gated_slots<false>(
+        shape, q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
+        rec_state_base, nullptr, rec_slot_stride_elems, z, z_stride, norm_w, out, q8_qs, q8_ds,
+        head_counters, slots_dev, bucket_slots, total_rows, stream, ba_stride,
+        DeferredCommitInputs{});
 }
 
+bool recurrent_step_deferred_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    int q_stride, int k_stride, int v_stride, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
+    int ba_stride, const DeferredCommitInputs& deferred) {
+    if (deferred.prev_slot_accepted == nullptr) {
+        return launch_recurrent_step_deferred_norm_gated_slots<false>(
+            shape, q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
+            rec_state_base, nullptr, rec_slot_stride_elems, z, z_stride, norm_w, out, q8_qs, q8_ds,
+            head_counters, slots_dev, bucket_slots, total_rows, stream, ba_stride,
+            DeferredCommitInputs{});
+    }
+    return launch_recurrent_step_deferred_norm_gated_slots<true>(
+        shape, q, k, v, q_stride, k_stride, v_stride, a, b, a_log, dt_bias, a_is_neg_exp,
+        rec_state_base, rec_state_base, rec_slot_stride_elems, z, z_stride, norm_w, out, q8_qs,
+        q8_ds, head_counters, slots_dev, bucket_slots, total_rows, stream, ba_stride, deferred);
+}
 
 }  // namespace seppia::kernels::gdn

@@ -15,6 +15,8 @@ seppia::gpu::Facts make_3090() {
     f.cc_minor = 6;
     f.sms = 82;
     f.l2_bytes = 6ULL << 20;
+    f.persisting_l2_max_bytes = 3ULL << 20;
+    f.access_policy_max_window_bytes = 128ULL << 20;
     f.vram_bytes = 24ULL << 30;
     f.cuda_runtime_version = 12080;
     f.cuda_driver_version = 12080;
@@ -34,6 +36,8 @@ seppia::gpu::Facts make_4090() {
     f.cc_minor = 9;
     f.sms = 128;
     f.l2_bytes = 72ULL << 20;
+    f.persisting_l2_max_bytes = 48ULL << 20;
+    f.access_policy_max_window_bytes = 128ULL << 20;
     f.vram_bytes = 24ULL << 30;
     f.cuda_runtime_version = 12080;
     f.cuda_driver_version = 12080;
@@ -53,6 +57,8 @@ seppia::gpu::Facts make_5090(bool sm120a) {
     f.cc_minor = 0;
     f.sms = 170;
     f.l2_bytes = 96ULL << 20;
+    f.persisting_l2_max_bytes = 60ULL << 20;
+    f.access_policy_max_window_bytes = 128ULL << 20;
     f.vram_bytes = 32ULL << 30;
     f.cuda_runtime_version = 12080;
     f.cuda_driver_version = 12080;
@@ -93,6 +99,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.is_embed_host);
         SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::off);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::off);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f3090));
     }
@@ -110,6 +117,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.paths.sliding_prefill == SlidingPrefillPath::split_1024_l2);
         SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::pinned_algo);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::active_state);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f4090));
     }
@@ -117,7 +125,7 @@ int main() {
     {
         const Profile p = pick(f5090, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p.support == Support::tested);
-        SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::int8);
+        SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
         SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::fixed, 262144}));
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
@@ -130,8 +138,14 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::heuristic);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::active_state);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f5090));
+
+        Overrides keep_int8{};
+        keep_int8.dense = weights::DenseFormat::int8;
+        const Profile p_int8 = pick(f5090, Preset::auto_pick, keep_int8);
+        SEPPIA_TEST_CHECK(p_int8.precision.dense == weights::DenseFormat::int8);
 
         const Profile p_no120a = pick(f5090_no120a, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p_no120a.precision.paths.moe_mma == MoeMmaPath::bf16_dequant);
@@ -203,6 +217,8 @@ int main() {
         rtx_pro_6000.cc_minor = 0;
         rtx_pro_6000.sms = 188;
         rtx_pro_6000.l2_bytes = 128ULL << 20;
+        rtx_pro_6000.persisting_l2_max_bytes = 60ULL << 20;
+        rtx_pro_6000.access_policy_max_window_bytes = 128ULL << 20;
         rtx_pro_6000.vram_bytes = 96ULL << 30;
         rtx_pro_6000.cuda_runtime_version = 13040;
         rtx_pro_6000.cuda_driver_version = 13040;
@@ -215,17 +231,28 @@ int main() {
         rtx_pro_6000.has_block_scaled_mma = true;
         const Profile p = pick(rtx_pro_6000, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
+        SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(p.precision.paths.attn == AttnPath::cluster_reduce);
         SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::heuristic);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::active_state);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, rtx_pro_6000));
+
+        Facts small_persist = rtx_pro_6000;
+        small_persist.persisting_l2_max_bytes = 8ULL << 20;
+        const Profile p_small = pick(small_persist, Preset::auto_pick);
+        SEPPIA_TEST_CHECK(p_small.precision.paths.l2_persist == L2PersistMode::off);
     }
 
     {
         Overrides bad_pdl{};
         bad_pdl.paths.pdl = PdlMode::on;
         SEPPIA_TEST_THROWS((void)pick(f3090, Preset::rtx_3090, bad_pdl);, std::invalid_argument);
+
+        Paths bad_l2_persist = pick(f3090, Preset::rtx_3090).precision.paths;
+        bad_l2_persist.l2_persist = L2PersistMode::active_state;
+        SEPPIA_TEST_CHECK(!is_supported(bad_l2_persist, f3090));
 
         Overrides bad_cluster{};
         bad_cluster.paths.attn = AttnPath::cluster_reduce;

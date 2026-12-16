@@ -2090,6 +2090,49 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
     verify_fused(k_q4, q4_w13_q3k, q4_w13_q3k_p, q4_w2_q3k, q4_w2_q3k_p, G::split, 8, false, false, false, true);
     verify_fused(k_q4, q4_w13_q2k, q4_w13_q2k_p, q4_w2_q3k, q4_w2_q3k_p, G::interleaved, 4, true, true, true, false);
 
+    for (int m : {16, 24, 32}) {
+        const auto x = randn_bf16(rng, sz(m, k_q4.hidden), 1.0);
+        const auto idx_h = make_routing(rng, m, k_q4.top_k, k_e_alloc);
+        const auto wts_h = rand_uniform_vec(rng, sz(m, k_q4.top_k), 0.05, 0.25);
+        DeviceArray<uint16_t> dx(to_bf16(x));
+        DeviceArray<int32_t> didx(idx_h);
+        DeviceArray<float> dwts(wts_h), dout(sz(m, k_q4.hidden));
+        const weights::Expert ex = make_s8_ex(q4_w13_iq, &q4_w13_iq_p, q4_w2_q4k, &q4_w2_q4k_p, G::split);
+        MoeWs ws(pol, m, 0, k_q4);
+        ws.counters.zero(stream);
+        auto ws_v = ws.view();
+        auto launch_w = [&] {
+            moe::up_down_s8tc(dx.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout.get(),
+                              nullptr, nullptr, ws_v, pol, stream, k_q4, nullptr);
+        };
+        if (m == 32) capture_and_run_once(stream, launch_w);
+        else { launch_w(); ctx.sync(); }
+        const auto h_out = dout.download();
+        const auto ref_act = moe_up_ref(x, idx_h, q4_w13_iq, true, m, k_q4, true);
+        const auto ref_out = moe_down_ref(ref_act, idx_h, wts_h, q4_w2_q4k, m, k_q4);
+        const double l2 = rel_l2(h_out, ref_out);
+
+        const float* sp = moe::up_down_s8tc_slots(dx.get(), m, didx.get(), dwts.get(), ex, ws_v,
+                                                  pol, stream, k_q4, nullptr, nullptr, nullptr);
+        ctx.sync();
+        const auto h_slots = download_vec<float>(sp, sz(m, k_q4.top_k, k_q4.hidden));
+        std::vector<float> sum_slots(sz(m, k_q4.hidden));
+        for (int mi = 0; mi < m; ++mi) {
+            for (int c = 0; c < k_q4.hidden; ++c) {
+                float acc = 0.0f;
+                for (int k = 0; k < k_q4.top_k; ++k) {
+                    acc += h_slots[sz(mi * k_q4.top_k + k, k_q4.hidden) + sz(c)];
+                }
+                sum_slots[sz(mi, k_q4.hidden) + sz(c)] = round_bf16_f32(acc);
+            }
+        }
+        const double sl2 = rel_l2(sum_slots, to_f64_vec(h_out));
+        const bool pass = std::isfinite(l2) && l2 < 0.03 && std::isfinite(sl2) && sl2 < 1e-5;
+        std::printf("%s s8tc 1D-persistent R=%d iq4_xs/q4_k: rel_l2=%.5f slots_l2=%.6f\n",
+                    pass ? "PASS" : "FAIL", m, l2, sl2);
+        ok &= pass;
+    }
+
     {
         const moe::Shape ink_sh{k_h, k_i, k_e_total, k_topk, true};
         const ExpertMatrix w13 = make_expert_matrix(rng, 2 * k_i, k_h, F::q4_k, 0.03),

@@ -65,6 +65,13 @@ Facts read(int device_index) {
     }
 
     f.l2_bytes = prop.l2CacheSize > 0 ? static_cast<std::size_t>(prop.l2CacheSize) : 0;
+    f.persisting_l2_max_bytes = prop.persistingL2CacheMaxSize > 0
+                                    ? static_cast<std::size_t>(prop.persistingL2CacheMaxSize)
+                                    : 0;
+    f.access_policy_max_window_bytes =
+        prop.accessPolicyMaxWindowSize > 0
+            ? static_cast<std::size_t>(prop.accessPolicyMaxWindowSize)
+            : 0;
     f.vram_bytes = prop.totalGlobalMem;
 
     CUDA_CHECK(cudaRuntimeGetVersion(&f.cuda_runtime_version));

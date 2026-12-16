@@ -221,7 +221,8 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
                        int group_dim, float pre_scale, float tail_scale, float* tail_out,
                        void* out_bf16, void* tap_out, std::size_t tap_row_elems,
                        std::size_t tap_col_offset, void* ws, std::size_t ws_bytes,
-                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                       int q8_out_slot) {
     SEPPIA_CHECK(xn_bf16 != nullptr && out_bf16 != nullptr && ws != nullptr &&
                      down_w.cols == hc_dim &&
                      supports_small_gemm_hc_mix(down_w, up_w, m, silu_rows, tail_rows, groups,
@@ -270,15 +271,22 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
         tail_scale);
     CUDA_CHECK(cudaGetLastError());
 
+    const bool emit_q8 = (q8_out_slot >= 0);
+    if (emit_q8) {
+        SEPPIA_CHECK(m <= k_max_batch_decode_m && (group_dim >> 5) <= detail::k_q8_max_blocks,
+                     "dense::small_gemm_hc_mix: q8_out_slot requires m <= 32");
+    }
+    const detail::Q8ScratchDev q8_out =
+        emit_q8 ? detail::slot_of(q8, q8_out_slot) : detail::Q8ScratchDev{};
     GatedMixSpec mix_spec{};
     mix_spec.groups = groups;
     mix_spec.group_dim = group_dim;
-    mix_spec.emit_q8 = false;
+    mix_spec.emit_q8 = emit_q8;
     mix_spec.tap_out = tap_out;
     mix_spec.tap_row_elems = tap_row_elems;
     mix_spec.tap_col_offset = tap_col_offset;
     detail::s8tc_gated_mix_q8(up_w, m, lo_qs, lo_ds, xn_ptr, nullptr, nullptr,
-                              static_cast<uint16_t*>(out_bf16), nullptr, nullptr, mix_spec,
+                              static_cast<uint16_t*>(out_bf16), q8_out.qs, q8_out.ds, mix_spec,
                               facts.sms, use_pdl, use_l2, stream);
 }
 

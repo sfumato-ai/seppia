@@ -16,14 +16,14 @@ namespace {
 
 using namespace detail;
 
-template <int M, bool NeedsSum>
+template <bool NeedsSum>
 __global__ void __launch_bounds__(128)
-quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int cols, int nblocks,
+quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int m_rows, int cols, int nblocks,
                             int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int idx = static_cast<int>(blockIdx.x) * 4 + warp;
-    const int total = M * nblocks;
+    const int total = m_rows * nblocks;
     if (idx >= total) return;
     const int m = idx / nblocks;
     const int b = idx - m * nblocks;
@@ -44,11 +44,11 @@ Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream) {
     constexpr std::size_t k_ds_bytes =
         static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * sizeof(float2);
     constexpr std::size_t k_base_partial_bytes =
-        static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_q8_splitk * 16 * k_q8_max_m *
+        static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_q8_splitk * 16 * k_max_decode_m *
         sizeof(float);
     constexpr std::size_t k_silu_partial_bytes =
-        static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 * k_q8_max_m *
-        sizeof(float);
+        static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 *
+        k_max_decode_m * sizeof(float);
     constexpr std::size_t k_partial_bytes = k_q8_partial_floats * sizeof(float);
     static_assert(k_base_partial_bytes <= k_partial_bytes);
     static_assert(k_silu_partial_bytes <= k_partial_bytes);
@@ -115,28 +115,29 @@ void q8_1_prewarm_scratch(Stream stream) {
 }
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
-    return m >= 1 && m <= k_q8_max_m && dp4a_eligible(w);
+    if (!dp4a_eligible(w)) return false;
+    const int max_m = (w.layout == weights::DenseLayout::s8tc_16x32 && s8tc_supports_format(w.format))
+                          ? k_q8_max_m
+                          : k_max_decode_m;
+    return m >= 1 && m <= max_m;
 }
 
 void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream, int slot) {
     SEPPIA_CHECK(x_bf16 != nullptr, "dense::prepare_q8_1: null input");
-    SEPPIA_CHECK(m >= 1 && m <= k_q8_max_m, "dense::prepare_q8_1: m must be in 1..8");
+    SEPPIA_CHECK(m >= 1 && m <= k_q8_max_m, "dense::prepare_q8_1: m must be in 1..32");
     SEPPIA_CHECK(cols > 0 && (cols & 255) == 0 && (cols >> 5) <= k_q8_max_blocks,
                  "dense::prepare_q8_1: invalid cols");
     const int nblocks = cols >> 5;
     const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), slot);
     const dim3 qgrid(static_cast<unsigned>((m * nblocks + 3) / 4));
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
-    dispatch_m(m, "dense::prepare_q8_1: m must be in 1..8", [&](auto mc) {
-        constexpr int k_m = std::decay_t<decltype(mc)>::value;
-        if (needs_sum) {
-            quantize_x_q8_1_flat_kernel<k_m, true>
-                <<<qgrid, 128, 0, stream>>>(xp, cols, nblocks, q8.qs, q8.ds);
-        } else {
-            quantize_x_q8_1_flat_kernel<k_m, false>
-                <<<qgrid, 128, 0, stream>>>(xp, cols, nblocks, q8.qs, q8.ds);
-        }
-    });
+    if (needs_sum) {
+        quantize_x_q8_1_flat_kernel<true>
+            <<<qgrid, 128, 0, stream>>>(xp, m, cols, nblocks, q8.qs, q8.ds);
+    } else {
+        quantize_x_q8_1_flat_kernel<false>
+            <<<qgrid, 128, 0, stream>>>(xp, m, cols, nblocks, q8.qs, q8.ds);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -14,6 +14,7 @@
 namespace seppia::kernels::moe {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_tile_rows_decode = 16;
 inline constexpr int k_down_tiles = 2304 / k_tile_rows_decode;
 inline constexpr std::size_t k_workspace_align_bytes = 256;
@@ -173,7 +174,7 @@ constexpr std::size_t decode_split_u_bytes(int hidden) noexcept {
                           k_workspace_align_bytes);
 }
 
-inline constexpr int k_s8tc_max_decode_m = 32;
+inline constexpr int k_s8tc_max_decode_m = k_max_batch_decode_m;
 inline constexpr std::size_t k_s8tc_wl_bytes = 8192u;
 
 constexpr std::size_t s8tc_decode_scratch_bytes(int max_m, const Shape& shape = {}) noexcept {

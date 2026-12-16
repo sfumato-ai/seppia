@@ -264,7 +264,7 @@ template <int Ns, int Q>
 void launch_mix_ns_q(int m, const MixKernelArgs& a, bool use_pdl, Stream stream) {
     const bool has_copies = a.copies[0].dst != nullptr || a.copies[1].dst != nullptr;
     const bool has_edit = has_visit_edit(a.visit);
-    if (m > k_max_decode_m && !has_copies && !has_edit && !a.new_bf16 && !a.out_copy) {
+    if (m > k_max_batch_decode_m && !has_copies && !has_edit && !a.new_bf16 && !a.out_copy) {
         dispatch_bool(a.out_bf16 != nullptr, [&](auto bf16_t) {
             dispatch_bool(a.out_f32 != nullptr, [&](auto f32_t) {
                 launch_dense(mix_prefill_kernel<Ns, Q, decltype(bf16_t)::value, decltype(f32_t)::value>,
@@ -286,9 +286,9 @@ template <int Ns>
 void launch_pair_q(int q, int m, const MixKernelArgs& a, const MixKernelArgs& b, bool use_pdl,
                    Stream stream) {
     SEPPIA_CHECK(q == 1 || q == 3, "dense::mix_pair: primary queries_count must be 1 or 3");
-    const bool pf = m > k_max_decode_m && !has_visit_edit(a.visit) && !has_visit_edit(b.visit) &&
-                    !a.new_bf16 && !b.new_bf16 && !a.out_copy && !b.out_copy &&
-                    !a.out_bf16 && !b.out_bf16 && a.out_f32 && b.out_f32;
+    const bool pf = m > k_max_batch_decode_m && !has_visit_edit(a.visit) &&
+                    !has_visit_edit(b.visit) && !a.new_bf16 && !b.new_bf16 && !a.out_copy &&
+                    !b.out_copy && !a.out_bf16 && !b.out_bf16 && a.out_f32 && b.out_f32;
     dispatch_bool(q == 1, [&](auto q1_c) {
         constexpr int k_q = decltype(q1_c)::value ? 1 : 3;
         if (pf) {

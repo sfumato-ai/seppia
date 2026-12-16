@@ -200,9 +200,9 @@ void test_validation_and_resolve() {
         opt.preset = gpu::Preset::auto_pick;
         const ResolvedOptions res = resolve_options(opt, f5090);
         SEPPIA_TEST_CHECK(res.profile.vision_mode == gpu::VisionMode::resident &&
-                          res.profile.precision.dense == weights::DenseFormat::int8 &&
+                          res.profile.precision.dense == weights::DenseFormat::fp8 &&
                           res.profile.precision.kv == kv::Format::fp8 &&
-                          res.weight_policy.wproj[0] == weights::DenseFormat::int8);
+                          res.weight_policy.wproj[0] == weights::DenseFormat::fp8);
     }
 }
 
