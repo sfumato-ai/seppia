@@ -677,7 +677,6 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_model_deepseek
     src/models/deepseek/deepseek.cpp
     src/models/deepseek/dspark.cpp
-    src/models/deepseek/dspark_load.cpp
     src/models/deepseek/engram.cpp
     src/models/deepseek/forward.cpp
     src/models/deepseek/load.cpp
