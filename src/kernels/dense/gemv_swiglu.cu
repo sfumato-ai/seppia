@@ -605,6 +605,11 @@ gemv_swiglu_native_wide_mma_kernel(const uint8_t* __restrict__ wg, const float* 
 
 bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                           int m) noexcept {
+    if (w_gate.format == weights::DenseFormat::fp8) {
+        return supports_fp8_a16(w_gate, m) && supports_fp8_a16(w_up, m) &&
+               w_gate.row_map == nullptr && w_up.row_map == nullptr && w_gate.rows == w_up.rows &&
+               w_gate.cols == w_up.cols;
+    }
     if (is_native_format(w_gate.format)) {
         if (!(m >= 1 && m <= k_max_batch_decode_m && native_fused_weight_ok(w_gate, false) &&
               native_fused_weight_ok(w_up, false) && w_gate.format == w_up.format &&
@@ -660,6 +665,14 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
+    if (w_gate.format == weights::DenseFormat::fp8 &&
+        w_gate.layout == weights::DenseLayout::row_major) {
+        SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr && q8_out_slot < 0,
+                     "dense::gemv_swiglu_bf16_prepared: fp8 format requires x_bf16 and out_bf16");
+        fp8_a16_swiglu_bf16(x_bf16, m, w_gate, w_up, out_bf16, w_gate.rows, Fp8A16Workspace{},
+                            facts, paths, stream);
+        return false;
+    }
     if (is_native_format(w_gate.format)) {
         SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr && q8_out_slot < 0,
                      "dense::gemv_swiglu_bf16_prepared: native format requires x_bf16 and out_bf16");

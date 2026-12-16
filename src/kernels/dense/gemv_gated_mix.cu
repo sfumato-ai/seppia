@@ -868,6 +868,11 @@ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        fp8_a16_gated_mix(x_bf16, xn_bf16, m, w, spec, out_bf16, Fp8A16Workspace{}, facts, paths,
+                          stream);
+        return;
+    }
     if (is_native_format(w.format)) {
         SEPPIA_CHECK(x_bf16 != nullptr && !spec.emit_q8,
                      "dense::gemv_gated_mix: native format requires x_bf16 and emit_q8=false");

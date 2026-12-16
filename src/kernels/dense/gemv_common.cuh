@@ -599,9 +599,9 @@ void dispatch_native_evict(bool use_l2, Fn&& fn) {
 
 template <class Fn>
 void dispatch_native_mma(weights::DenseFormat fmt, bool use_l2, Fn&& fn) {
-    if (fmt == weights::DenseFormat::fp8) {
-        dispatch_native_evict<weights::DenseFormat::fp8>(use_l2, std::forward<Fn>(fn));
-    } else if (fmt == weights::DenseFormat::int8) {
+    SEPPIA_CHECK(fmt != weights::DenseFormat::fp8,
+                 "dense: DenseFormat::fp8 must route through fp8_a16");
+    if (fmt == weights::DenseFormat::int8) {
         dispatch_native_evict<weights::DenseFormat::int8>(use_l2, std::forward<Fn>(fn));
     } else {
         dispatch_native_evict<weights::DenseFormat::bf16>(use_l2, std::forward<Fn>(fn));
@@ -653,5 +653,12 @@ void launch_dp4a_gemv_prepared(const weights::Dense& w, int m, const Q8ScratchDe
 void launch_native_gemv(const void* x_bf16, int m, int k, const weights::Dense& w,
                         float* out_f32, uint16_t* out_bf16, const gpu::Facts& facts,
                         const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments,
+                  int nseg, float* out, const gpu::Facts& facts, const gpu::Paths& paths,
+                  Stream stream);
+void fp8_a16_proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
+                       float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 }  // namespace seppia::kernels::dense::detail

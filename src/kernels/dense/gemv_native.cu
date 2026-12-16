@@ -15,9 +15,7 @@ using namespace detail;
 
 template <weights::DenseFormat Fmt, int Epc>
 __device__ __forceinline__ void unpack_vec_weights(uint4 wv, float (&wf)[Epc]) {
-    if constexpr (Fmt == weights::DenseFormat::fp8) {
-        fp8x::unpack_e4m3x16(wv, wf);
-    } else if constexpr (Fmt == weights::DenseFormat::int8) {
+    if constexpr (Fmt == weights::DenseFormat::int8) {
         unpack_i8_sm_x16(wv, wf);
     } else {
         unpack_bf16x8(wv, wf);
@@ -56,34 +54,12 @@ __device__ __forceinline__ void vec_k_accum(const uint8_t* wr, const __nv_bfloat
     auto accum_one = [&](uint4 wv, int s) {
         constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
         const int col = col_base + s * Lanes * k_epc;
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)
-        if constexpr (Fmt == weights::DenseFormat::fp8) {
+        float wf[k_epc];
+        unpack_vec_weights<Fmt, k_epc>(wv, wf);
 #pragma unroll
-            for (int m = 0; m < M; ++m) {
-                const __nv_bfloat16* xm = x + static_cast<std::size_t>(m) * K + col;
-                float a = acc[m];
-                {
-                    const uint4 x0 = load_x_u4(xm);
-                    a = fp8x::dot_e4m3x4_bf16(wv.x, x0.x, x0.y, a);
-                    a = fp8x::dot_e4m3x4_bf16(wv.y, x0.z, x0.w, a);
-                }
-                {
-                    const uint4 x1 = load_x_u4(xm + 8);
-                    a = fp8x::dot_e4m3x4_bf16(wv.z, x1.x, x1.y, a);
-                    a = fp8x::dot_e4m3x4_bf16(wv.w, x1.z, x1.w, a);
-                }
-                acc[m] = a;
-            }
-        } else
-#endif
-        {
-            float wf[k_epc];
-            unpack_vec_weights<Fmt, k_epc>(wv, wf);
-#pragma unroll
-            for (int m = 0; m < M; ++m) {
-                acc[m] = dot_vec_weights<k_epc>(wf, x + static_cast<std::size_t>(m) * K + col,
-                                                acc[m]);
-            }
+        for (int m = 0; m < M; ++m) {
+            acc[m] = dot_vec_weights<k_epc>(wf, x + static_cast<std::size_t>(m) * K + col,
+                                            acc[m]);
         }
     };
     auto batch_step = [&](int base) {
@@ -768,10 +744,9 @@ void dispatch_gemv_m(const weights::Dense& w, const gpu::Facts& facts, const gpu
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     l2::dispatch_evict(use_l2, [&](auto evict_tag) {
         constexpr l2::Evict k_evict = decltype(evict_tag)::value;
-        if (w.format == weights::DenseFormat::fp8) {
-            launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
-                               weights::DenseFormat::fp8>(w, facts, paths, stream, epi);
-        } else if (w.format == weights::DenseFormat::int8) {
+        SEPPIA_CHECK(w.format != weights::DenseFormat::fp8,
+                     "dense: DenseFormat::fp8 must route through fp8_a16");
+        if (w.format == weights::DenseFormat::int8) {
             launch_gemv_native<K, Block, SplitK, Uq, E, Gather, AllowInt8TcHint, k_m, k_evict,
                                weights::DenseFormat::int8>(w, facts, paths, stream, epi);
         } else {
@@ -849,6 +824,10 @@ void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segme
           float* out, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(xin_bf16 && segments && out && nseg > 0, "dense::proj: invalid argument");
     validate_weight(w, k_h, true);
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        detail::fp8_a16_proj(xin_bf16, m, w, segments, nseg, out, facts, paths, stream);
+        return;
+    }
     if (!is_native_format(w.format)) {
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
@@ -871,6 +850,11 @@ void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* 
     SEPPIA_CHECK(x_bf16 && conv_w && conv_state && out, "dense::proj_conv: null argument");
     SEPPIA_CHECK(w.rows == k_h, "dense::proj_conv: w.rows must be 2304");
     validate_weight(w, 3072, false);
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        detail::fp8_a16_proj_conv(x_bf16, m, w, conv_w, conv_state, out, conv_hist, nullptr, facts,
+                                  paths, stream);
+        return;
+    }
     if (!is_native_format(w.format)) {
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
@@ -897,6 +881,11 @@ void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const fl
     SEPPIA_CHECK(x_bf16 && conv_w && conv_state && out, "dense::proj_conv_tree: null argument");
     SEPPIA_CHECK(w.rows == k_h, "dense::proj_conv_tree: w.rows must be 2304");
     validate_weight(w, 3072, false);
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        detail::fp8_a16_proj_conv(x_bf16, m, w, conv_w, conv_state, out, conv_hist, tree_mask,
+                                  facts, paths, stream);
+        return;
+    }
     if (!is_native_format(w.format)) {
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
@@ -917,6 +906,10 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
           const gpu::Paths& paths, Stream stream) {
     SEPPIA_CHECK(x_bf16 && out, "dense::head: null argument");
     validate_weight(w, k_h, true);
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        fp8_a16_f32(x_bf16, m, w, out, w.rows, true, 30.0f, Fp8A16Workspace{}, facts, paths, stream);
+        return;
+    }
     if (!is_native_format(w.format)) {
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =

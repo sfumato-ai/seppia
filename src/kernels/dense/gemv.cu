@@ -40,13 +40,13 @@ __device__ __forceinline__ float sum_tile_partials_cg(const float* base, int cou
     return (s0 + s1) + (s2 + s3);
 }
 
-template <weights::DenseFormat Fmt, l2::Evict Evict, int MBlocks, int Warps = 4>
+template <l2::Evict Evict, int MBlocks, int Warps = 4>
 __global__ void __launch_bounds__(Warps * 32, (Warps == 2) ? 8 : 4)
 gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restrict__ s0,
                             int rows, int cols, const __nv_bfloat16* __restrict__ x, int active_m,
                             float* __restrict__ split_partial, uint32_t* __restrict__ split_done,
                             uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
-    static_assert(Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8);
+    constexpr weights::DenseFormat Fmt = weights::DenseFormat::int8;
     static_assert(MBlocks >= 2 && MBlocks <= 4);
     static_assert(Warps == 2 || Warps == 4);
     constexpr int k_warps = Warps;
@@ -242,19 +242,10 @@ void launch_native_mma_wide_impl(const weights::Dense& w, const void* x_bf16, in
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     l2::dispatch_evict(use_l2, [&](auto ec) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(ec)>::value;
-        if (w.format == weights::DenseFormat::int8) {
-            launch_dense(
-                gemv_native_mma_wide_kernel<weights::DenseFormat::int8, k_ev, MBlocks, Warps>,
-                grid, Warps * 32, 0, 1, false, use_pdl, stream,
-                static_cast<const uint8_t*>(w.data), static_cast<const float*>(w.scales), w.rows,
-                w.cols, xp, m, scratch.split_partial, scratch.split_done, out_bf16, 0u);
-        } else {
-            launch_dense(
-                gemv_native_mma_wide_kernel<weights::DenseFormat::fp8, k_ev, MBlocks, Warps>,
-                grid, Warps * 32, 0, 1, false, use_pdl, stream,
-                static_cast<const uint8_t*>(w.data), static_cast<const float*>(w.scales), w.rows,
-                w.cols, xp, m, scratch.split_partial, scratch.split_done, out_bf16, 0u);
-        }
+        launch_dense(gemv_native_mma_wide_kernel<k_ev, MBlocks, Warps>, grid, Warps * 32, 0, 1,
+                     false, use_pdl, stream, static_cast<const uint8_t*>(w.data),
+                     static_cast<const float*>(w.scales), w.rows, w.cols, xp, m,
+                     scratch.split_partial, scratch.split_done, out_bf16, 0u);
     });
 }
 
@@ -491,6 +482,15 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                              stream, q8.split_partial, q8.split_done);
         return;
     }
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        if (out_bf16 != nullptr) {
+            fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream);
+        } else {
+            fp8_a16_f32(x_bf16, m, w, out_f32, w.rows, true, 0.0f, Fp8A16Workspace{}, facts, paths,
+                        stream);
+        }
+        return;
+    }
     if (!is_native_format(w.format)) {
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
@@ -628,6 +628,10 @@ void gemv_bf16_wide(const void* x_bf16, int m, int cols, const weights::Dense& w
                      supports_native_wide_gemv(w, std::max(m, k_max_decode_m + 1)),
                  "dense::gemv_bf16_wide: invalid arguments");
     validate_weight(w, cols, false);
+    if (w.format == weights::DenseFormat::fp8) {
+        fp8_a16_bf16(x_bf16, m, w, out_bf16, w.rows, Fp8A16Workspace{}, facts, paths, stream);
+        return;
+    }
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     const int target_sms = (facts.sms > 0) ? facts.sms : 128;

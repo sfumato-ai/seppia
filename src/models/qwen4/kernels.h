@@ -2,8 +2,10 @@
 
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "models/qwen4/arch.h"
+#include "seppia/gpu_facts.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -232,5 +234,39 @@ void verify_accept_tree_topk_dev(const int32_t* topk_ids, const float* topk_vals
                                  kernels::head::AcceptResult* accept_out,
                                  kernels::TreeCommit* commit_out, int32_t* emitted_out,
                                  cudaStream_t stream);
+
+inline constexpr int k_hc_norm_down_max_tokens = 16;
+
+struct HcWriteSpec {
+    void* hc_state = nullptr;
+    const float* inject_w = nullptr;
+    bool hc_state_is_f32 = false;
+    const __nv_bfloat16* shared_out = nullptr;
+    const void* shared_gate_logit = nullptr;
+    bool shared_gate_is_f32 = false;
+    const float* cvec_dir = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<HcWriteSpec>);
+static_assert(!std::is_polymorphic_v<HcWriteSpec>);
+
+bool supports_hc_norm_down_fp8(int tokens, int hidden, int hc_lowrank, const weights::Dense& down,
+                               const weights::Dense* inject) noexcept;
+
+void hc_norm_down_fp8(const __nv_bfloat16* hc_state, int tokens, int hidden, int hc_lowrank,
+                      const float* hc_norm, const weights::Dense& down,
+                      const weights::Dense* inject, float eps, __nv_bfloat16* xn_out,
+                      __nv_bfloat16* lo_out, float* inject_out,
+                      const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
+                      const gpu::Paths& paths, cudaStream_t stream);
+
+void hc_mix_fp8(const __nv_bfloat16* lo_bf16, const __nv_bfloat16* xn_bf16, int tokens,
+                const weights::Dense& w_up, __nv_bfloat16* mixed_out,
+                const kernels::dense::Fp8A16Workspace& ws, const gpu::Facts& facts,
+                const gpu::Paths& paths, cudaStream_t stream, uint16_t* taps = nullptr,
+                int num_taps = 0, int tap_slot = -1);
+
+void hc_write_fp8(const __nv_bfloat16* x_bf16, int tokens, const weights::Dense& w_proj,
+                  const HcWriteSpec& spec, const kernels::dense::Fp8A16Workspace& ws,
+                  const gpu::Facts& facts, const gpu::Paths& paths, cudaStream_t stream);
 
 }  // namespace seppia::models::qwen4::kernels_q4

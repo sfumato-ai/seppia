@@ -174,6 +174,74 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
                                const gpu::Paths& paths, Stream stream, int q8_in_slot = 0,
                                int q8_out_slot = -1);
 
+inline constexpr int k_fp8_a16_max_m = 32;
+
+struct Fp8A16Workspace {
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<Fp8A16Workspace>);
+static_assert(!std::is_polymorphic_v<Fp8A16Workspace>);
+
+struct SigmoidGateSpec {
+    void* dst = nullptr;
+    const void* gate_logit = nullptr;
+    int gate_stride = 1;
+    int ld = 0;
+    bool dst_is_f32 = true;
+    bool gate_is_f32 = true;
+    bool add_to_dst = false;
+};
+static_assert(std::is_trivially_copyable_v<SigmoidGateSpec>);
+static_assert(!std::is_polymorphic_v<SigmoidGateSpec>);
+
+struct ResidualSpec {
+    void* dst = nullptr;
+    const float* stream_weights = nullptr;
+    int stream_count = 1;
+    bool dst_is_f32 = false;
+    const void* add_bf16 = nullptr;
+    const void* add_gate_logit = nullptr;
+    bool add_gate_is_f32 = false;
+    const float* bias_vec = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<ResidualSpec>);
+static_assert(!std::is_polymorphic_v<ResidualSpec>);
+
+bool supports_fp8_a16(const weights::Dense& w, int m) noexcept;
+
+std::size_t fp8_a16_scratch_bytes(int rows, int cols, int m, const gpu::Facts& facts,
+                                  bool pair_rows = false) noexcept;
+
+void fp8_a16_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, int out_ld,
+                  const Fp8A16Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
+                  Stream stream);
+
+void fp8_a16_f32(const void* x_bf16, int m, const weights::Dense& w, float* out_f32, int out_ld,
+                 bool round_to_bf16, float logit_softcap, const Fp8A16Workspace& ws,
+                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_swiglu_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
+                         const weights::Dense& w_up, void* out_bf16, int out_ld,
+                         const Fp8A16Workspace& ws, const gpu::Facts& facts,
+                         const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_silu_tail(const void* x_bf16, int m, const weights::Dense& w, const SiluQ8Spec& spec,
+                       void* silu_bf16_out, float* tail_out, const Fp8A16Workspace& ws,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_sigmoid_gate_add(const void* x_bf16, int m, const weights::Dense& w,
+                              const SigmoidGateSpec& spec, const Fp8A16Workspace& ws,
+                              const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_gated_mix(const void* x_bf16, const void* xn_bf16, int m, const weights::Dense& w,
+                       const GatedMixSpec& spec, void* out_bf16, const Fp8A16Workspace& ws,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_scaled_residual_add(const void* x_bf16, int m, const weights::Dense& w,
+                                 const ResidualSpec& spec, const Fp8A16Workspace& ws,
+                                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
 constexpr int gemv_topk_blocks(int valid_rows) noexcept {
     if (valid_rows <= 0) return 0;
     const int tiles = (valid_rows + 63) / 64;

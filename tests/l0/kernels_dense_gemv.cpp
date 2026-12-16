@@ -1022,11 +1022,24 @@ bool test_gemv_silu_q8(const GpuContext& ctx, Rng& rng, int m, int silu_rows, in
         dense::gemv_bf16_prepared(lo_bf16.get(), m, silu_rows, w_up.desc(), up_got.get(), ctx.facts,
                                   ctx.paths, ctx.stream.get(), 1);
     }
-    DeviceArray<uint16_t> raw_bf16(sz(m, rows));
-    dense::gemv_bf16(dx.get(), m, k, w.desc(), raw_bf16.get(), ctx.facts, ctx.paths, ctx.stream.get());
-    ctx.sync();
-    const auto raw = bf16_download(raw_bf16), got_lo = bf16_download(lo_bf16),
-               got_tail = tail.download(), got_up = bf16_download(up_got);
+    std::vector<float> raw;
+    if (fmt == weights::DenseFormat::fp8) {
+        ctx.sync();
+        raw.resize(sz(m, rows));
+        for (int i = 0; i < m; ++i) {
+            for (int r = 0; r < rows; ++r) {
+                raw[sz(i, rows) + sz(r)] = static_cast<float>(w.dot(r, &x[sz(i, k)]));
+            }
+        }
+    } else {
+        DeviceArray<uint16_t> raw_bf16(sz(m, rows));
+        dense::gemv_bf16(dx.get(), m, k, w.desc(), raw_bf16.get(), ctx.facts, ctx.paths,
+                         ctx.stream.get());
+        ctx.sync();
+        raw = bf16_download(raw_bf16);
+    }
+    const auto got_lo = bf16_download(lo_bf16), got_tail = tail.download(),
+               got_up = bf16_download(up_got);
 
     std::vector<float> ref_lo(sz(m, silu_rows));
     std::vector<double> ref_lo_d(ref_lo.size()), ref_tail_d(sz(m, tail_rows));
