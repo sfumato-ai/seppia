@@ -123,6 +123,77 @@ void test_auto_host_budget_and_retry() {
     }
 
     SEPPIA_TEST_EQ(step_auto_host_bytes(k_page_bytes, 0, k_page_bytes), std::size_t{0});
+
+    {
+        constexpr std::size_t k_gib = std::size_t{1} << 30;
+        const seppia::HostMemInfo linux_mem{
+            .total_bytes = 64 * k_gib,
+            .available_bytes = 40 * k_gib,
+            .commit_available_bytes = 40 * k_gib,
+            .reclaimable_ws_bytes = 0,
+        };
+        constexpr std::size_t k_pin_limit = 32 * k_gib;
+        constexpr std::size_t k_embed_pinned = 4 * k_gib;
+        constexpr std::size_t k_stale_planned = 30 * k_gib;
+
+        const std::size_t resolved = resolve_auto_host_budget(AutoHostBudgetInput{
+            .mem = linux_mem,
+            .currently_pinned_bytes = k_embed_pinned,
+            .pin_limit_bytes = k_pin_limit,
+            .pin_headroom_bytes = std::size_t{512} << 20,
+            .page_bytes = k_page_bytes,
+            .full_snapshot_bytes = 2 * k_gib,
+            .planned_budget_bytes = k_stale_planned,
+            .has_pin_limit_override = false,
+            .is_windows = false,
+        });
+        SEPPIA_TEST_EQ(resolved, k_pin_limit - k_embed_pinned);
+        SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(resolved, k_embed_pinned,
+                                                               k_pin_limit, k_page_bytes));
+
+        std::vector<std::size_t> attempts;
+        std::size_t chosen_bytes = 0;
+        auto picked = retry_auto_host(
+            resolved, 2 * k_gib, k_page_bytes,
+            [&](std::size_t b) -> std::optional<std::size_t> {
+                attempts.push_back(b);
+                if (!seppia::cuda::detail::fits_pin_quota(b, k_embed_pinned, k_pin_limit,
+                                                          k_page_bytes)) {
+                    throw std::runtime_error("exceeds host pin limit");
+                }
+                return b;
+            },
+            &chosen_bytes);
+        SEPPIA_TEST_CHECK(picked.has_value());
+        SEPPIA_TEST_EQ(attempts.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(chosen_bytes, resolved);
+
+        const std::size_t zero_planned = resolve_auto_host_budget(AutoHostBudgetInput{
+            .mem = linux_mem,
+            .currently_pinned_bytes = k_embed_pinned,
+            .pin_limit_bytes = k_pin_limit,
+            .pin_headroom_bytes = std::size_t{512} << 20,
+            .page_bytes = k_page_bytes,
+            .full_snapshot_bytes = 2 * k_gib,
+            .planned_budget_bytes = std::size_t{0},
+            .has_pin_limit_override = false,
+            .is_windows = false,
+        });
+        SEPPIA_TEST_EQ(zero_planned, std::size_t{0});
+
+        const std::size_t exhausted = resolve_auto_host_budget(AutoHostBudgetInput{
+            .mem = linux_mem,
+            .currently_pinned_bytes = k_pin_limit,
+            .pin_limit_bytes = k_pin_limit,
+            .pin_headroom_bytes = std::size_t{512} << 20,
+            .page_bytes = k_page_bytes,
+            .full_snapshot_bytes = 2 * k_gib,
+            .planned_budget_bytes = k_stale_planned,
+            .has_pin_limit_override = false,
+            .is_windows = false,
+        });
+        SEPPIA_TEST_EQ(exhausted, std::size_t{0});
+    }
 }
 
 }  // namespace

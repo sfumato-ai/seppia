@@ -1,3 +1,4 @@
+#include "core/perf.h"
 #include "engine/fake.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
@@ -235,11 +236,242 @@ void test_probes_auth_admin_split_and_drain() {
     server.stop();
 }
 
+void test_cached_tokens_billing_tiers_and_perf_scope() {
+    {
+        serve::Metrics m;
+        m.register_model("tier-m");
+        m.record_tokens("tier-m", 100, 0, 10, ReuseMode::none);
+        m.record_tokens("tier-m", 120, 64, 15, ReuseMode::extend);
+        m.record_tokens("tier-m", 140, 80, 20, ReuseMode::checkpoint);
+        m.record_tokens("tier-m", 200, 128, 25, ReuseMode::parked, tier::Location::host_ram);
+        m.record_tokens("tier-m", 250, 192, 30, ReuseMode::parked, tier::Location::disk);
+        m.record_tokens("tier-m", 50, 999, 5, ReuseMode::extend);
+        m.record_tokens("tier-m", 40, -17, 5, ReuseMode::parked, tier::Location::disk);
+
+        const std::string text = m.render_prometheus(nullptr, {});
+        validate_prometheus_004(text);
+        SEPPIA_TEST_CHECK(
+            text.find("seppia_tokens_prompt_total{model=\"tier-m\"} 900\n") != std::string::npos);
+        SEPPIA_TEST_CHECK(
+            text.find("seppia_tokens_generated_total{model=\"tier-m\"} 110\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            text.find("seppia_prefix_cache_queries_tokens_total{model=\"tier-m\"} 900\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            text.find("seppia_prefix_cache_hits_tokens_total{model=\"tier-m\",tier=\"l1_vram\"} 194\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            text.find("seppia_prefix_cache_hits_tokens_total{model=\"tier-m\",tier=\"l2_ram\"} 128\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            text.find("seppia_prefix_cache_hits_tokens_total{model=\"tier-m\",tier=\"l3_disk\"} 192\n") !=
+            std::string::npos);
+    }
+
+    {
+        class ScriptedReuseEngine final : public Engine {
+          public:
+            struct Script {
+                int reused = 0;
+                ReuseMode reuse = ReuseMode::none;
+                tier::Location loc = tier::Location::host_ram;
+                int created = 0;
+                uint64_t preemptions = 0;
+            };
+
+            ScriptedReuseEngine(std::string model_id, std::vector<int32_t> reply,
+                                std::vector<Script> scripts)
+                : model_id_(std::move(model_id)),
+                  reply_(std::move(reply)),
+                  scripts_(std::move(scripts)) {}
+
+            std::string_view model_id() const noexcept override { return model_id_; }
+            int max_ctx_tokens() const noexcept override { return 8192; }
+            bool has_vision() const noexcept override { return false; }
+
+            LiveStats live_stats() const override {
+                std::lock_guard lk(mu_);
+                LiveStats ls{};
+                ls.model_id = model_id_;
+                ls.max_ctx_tokens = 8192;
+                ls.used_ctx_tokens = 2048;
+                ls.kv_bytes = std::size_t{256} << 20;
+                ls.kv_vmm_committed_bytes = std::size_t{320} << 20;
+                ls.kv_vmm_reserved_bytes = std::size_t{1024} << 20;
+                ls.preemptions = preemptions_;
+                return ls;
+            }
+
+            GenerateStats generate(
+                const Prompt& prompt, int max_new_tokens, const Sampling&,
+                std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
+                const std::function<void(int, int)>& on_prefill,
+                const std::function<void(std::span<const TokenLogprob>)>&,
+                const std::function<void(int, int)>&) override {
+                Script sc{};
+                {
+                    std::lock_guard lk(mu_);
+                    if (idx_ < scripts_.size()) sc = scripts_[idx_++];
+                    preemptions_ = std::max(preemptions_, sc.preemptions);
+                }
+                const int prompt_n = static_cast<int>(prompt.ids.size());
+                const int safe_reused = std::clamp(sc.reused, 0, prompt_n);
+                if (on_prefill) on_prefill(safe_reused, sc.created);
+                const int n = std::min<int>(static_cast<int>(reply_.size()), std::max(1, max_new_tokens));
+                if (on_tokens && n > 0) {
+                    (void)on_tokens(std::span<const int32_t>(reply_.data(), static_cast<std::size_t>(n)));
+                }
+                GenerateStats st{};
+                st.prompt_tokens = prompt_n;
+                st.reused_tokens = sc.reused;
+                st.cache_created_tokens = sc.created;
+                st.generated_tokens = n;
+                st.prefill_s = 0.01;
+                st.decode_s = 0.02;
+                st.ttft_s = 0.01;
+                st.reuse = sc.reuse;
+                st.reuse_location = sc.loc;
+                st.finish = FinishReason::stop;
+                return st;
+            }
+
+          private:
+            std::string model_id_;
+            std::vector<int32_t> reply_;
+            std::vector<Script> scripts_;
+            mutable std::mutex mu_;
+            std::size_t idx_ = 0;
+            uint64_t preemptions_ = 0;
+        };
+
+        const text::ChatFormat fmt = test::make_qwen4_chat_format();
+        const std::vector<int32_t> reply = fmt.tokenizer().encode("</think>ok<|im_end|>", true);
+        const std::vector<ScriptedReuseEngine::Script> scripts = {
+            {.reused = 0, .reuse = ReuseMode::none, .loc = tier::Location::host_ram, .preemptions = 1},
+            {.reused = 8, .reuse = ReuseMode::extend, .loc = tier::Location::host_ram, .preemptions = 2},
+            {.reused = 10, .reuse = ReuseMode::checkpoint, .loc = tier::Location::host_ram, .preemptions = 2},
+            {.reused = 12, .reuse = ReuseMode::parked, .loc = tier::Location::host_ram, .preemptions = 3},
+            {.reused = 14, .reuse = ReuseMode::parked, .loc = tier::Location::disk, .preemptions = 4},
+            {.reused = 12, .reuse = ReuseMode::parked, .loc = tier::Location::disk, .preemptions = 4},
+        };
+        ScriptedReuseEngine eng("billing-m", reply, scripts);
+        serve::ServerOptions opts;
+        opts.model_id = "billing-m";
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        const std::string long_msg =
+            "hello world prompt billing check for cached tokens across all reuse modes and tiers";
+
+        const auto r0 = test::post_json(cli, "/v1/chat/completions", test::chat_req("billing-m", long_msg), 200);
+        const int p0 = r0.at("usage").at("prompt_tokens").get<int>();
+        SEPPIA_TEST_CHECK(p0 >= 16);
+        SEPPIA_TEST_EQ(r0.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>(), 0);
+
+        const auto r1 = test::post_json(cli, "/v1/chat/completions", test::chat_req("billing-m", long_msg), 200);
+        SEPPIA_TEST_EQ(r1.at("usage").at("prompt_tokens").get<int>(), p0);
+        SEPPIA_TEST_EQ(r1.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>(), 8);
+        SEPPIA_TEST_EQ(r1.at("timings").at("cache_n").get<int>(), 8);
+        SEPPIA_TEST_EQ(r1.at("timings").at("prompt_n").get<int>(), p0 - 8);
+
+        const auto r2 = test::post_json(
+            cli, "/v1/messages",
+            Json{{"model", "billing-m"},
+                 {"max_tokens", 16},
+                 {"messages", Json::array({Json{{"role", "user"}, {"content", long_msg}}})}},
+            200);
+        SEPPIA_TEST_EQ(r2.at("usage").at("cache_read_input_tokens").get<int>(), 10);
+        SEPPIA_TEST_EQ(r2.at("usage").at("input_tokens").get<int>() +
+                           r2.at("usage").at("cache_read_input_tokens").get<int>() +
+                           r2.at("usage").at("cache_creation_input_tokens").get<int>(),
+                       p0);
+
+        const auto r3 = test::post_json(
+            cli, "/v1/responses",
+            Json{{"model", "billing-m"}, {"input", long_msg}, {"max_output_tokens", 16}}, 200);
+        SEPPIA_TEST_EQ(r3.at("usage").at("input_tokens").get<int>(), p0);
+        SEPPIA_TEST_EQ(r3.at("usage").at("input_tokens_details").at("cached_tokens").get<int>(), 12);
+
+        const auto r4 = test::post_json(cli, "/v1/chat/completions", test::chat_req("billing-m", long_msg), 200);
+        SEPPIA_TEST_EQ(r4.at("usage").at("prompt_tokens_details").at("cached_tokens").get<int>(), 14);
+
+        const auto r5 = test::post_json(
+            cli, "/v1/messages",
+            Json{{"model", "billing-m"},
+                 {"max_tokens", 16},
+                 {"messages", Json::array({Json{{"role", "user"}, {"content", long_msg}}})}},
+            200);
+        SEPPIA_TEST_EQ(r5.at("usage").at("cache_read_input_tokens").get<int>(), 12);
+
+        const auto prom = test::get_raw(cli, "/metrics", 200);
+        validate_prometheus_004(prom.body);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_prefix_cache_hits_tokens_total{model=\"billing-m\",tier=\"l1_vram\"} 18\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_prefix_cache_hits_tokens_total{model=\"billing-m\",tier=\"l2_ram\"} 12\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_prefix_cache_hits_tokens_total{model=\"billing-m\",tier=\"l3_disk\"} 26\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_preemptions_total{model=\"billing-m\"} 4\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_kv_cache_bytes{model=\"billing-m\",tier=\"l1_vram\"} 335544320\n") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_kv_cache_capacity_bytes{model=\"billing-m\",tier=\"l1_vram\"} 1073741824\n") !=
+            std::string::npos);
+
+        server.stop();
+    }
+
+    {
+        perf::EnginePerf ep;
+        {
+            perf::RequestScope worker_scope(&ep, true);
+            perf::state().note("worker_fallback_test", "worker thread slow path");
+            perf::state().note("worker_fallback_test", "worker thread slow path");
+        }
+        perf::RequestScope req_scope(&ep);
+        ep.drain_worker_notes(req_scope);
+        const std::string warns = perf::format_warnings(req_scope);
+        SEPPIA_TEST_CHECK(warns.find("worker_fallback_test(x2: worker thread slow path)") !=
+                          std::string::npos);
+        const perf::Summary clamped_sum{
+            .kv_format = "k8v4",
+            .reuse_mode = "extend",
+            .prompt_tokens = 32,
+            .reused_tokens = 99,
+            .generated_tokens = 4,
+        };
+        const std::string summary = perf::format_summary(req_scope, clamped_sum);
+        SEPPIA_TEST_CHECK(summary.find("reused=32 prefilled=0 ") != std::string::npos);
+
+        perf::set_console_echo(false);
+        perf::emit(req_scope, clamped_sum);
+        perf::set_console_echo(true);
+        const auto snaps = ep.snapshot_fallbacks();
+        SEPPIA_TEST_EQ(snaps.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(snaps[0].first, std::string("worker_fallback_test"));
+        SEPPIA_TEST_EQ(snaps[0].second, uint64_t{2});
+    }
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("serve_metrics", [] {
         test_metrics_unit_and_cardinality_bound();
         test_probes_auth_admin_split_and_drain();
+        test_cached_tokens_billing_tiers_and_perf_scope();
     });
 }

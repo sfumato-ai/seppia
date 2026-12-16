@@ -95,7 +95,8 @@ class Metrics {
     void record_request(std::string_view model_id, ApiProtocol protocol, FinishReason finish);
     void record_cancellation(std::string_view model_id, CancelReason reason);
     void record_tokens(std::string_view model_id, int prompt_tokens, int reused_tokens,
-                       int generated_tokens, ReuseMode reuse = ReuseMode::extend);
+                       int generated_tokens, ReuseMode reuse = ReuseMode::extend,
+                       tier::Location reuse_location = tier::Location::host_ram);
     void record_spec(std::string_view model_id, int draft_tokens, int accepted_tokens,
                      double accept_rate);
     void record_preemptions(std::string_view model_id, uint64_t delta);
@@ -129,6 +130,7 @@ class Metrics {
 
     ModelCounters* find_or_fallback(std::string_view model_id) const;
     static void atomic_fetch_max(std::atomic<int>& dst, int val) noexcept;
+    static void atomic_fetch_max_u64(std::atomic<uint64_t>& dst, uint64_t val) noexcept;
 
     Histogram ttft_;
     Histogram tpot_;

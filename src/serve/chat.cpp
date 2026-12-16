@@ -358,7 +358,8 @@ void ChatService::record_completed(const Job& job, std::string_view model_id, Ap
         metrics_.observe_tpot(stats.decode_s / static_cast<double>(output_tokens - 1));
     }
     const int in_tok = static_cast<int>(job.prompt_ids.size());
-    metrics_.record_tokens(model_id, in_tok, stats.reused_tokens, output_tokens, stats.reuse);
+    metrics_.record_tokens(model_id, in_tok, stats.reused_tokens, output_tokens, stats.reuse,
+                           stats.reuse_location);
     metrics_.record_request(model_id, protocol, stats.finish);
     if (stats.finish == FinishReason::cancelled) {
         metrics_.record_cancellation(model_id, job.cancel_reason());
@@ -887,7 +888,13 @@ struct ChatService::SseSession {
         if (!recorded) {
             recorded = true;
             GenerateStats cstats{};
-            if (auto st = job->try_stats()) cstats = *st;
+            if (auto st = job->try_stats()) {
+                cstats = *st;
+            } else {
+                cstats.prompt_tokens = static_cast<int>(job->prompt_ids.size());
+                cstats.reused_tokens = job->reused_tokens();
+                cstats.cache_created_tokens = job->cache_created_tokens();
+            }
             cstats.finish = FinishReason::cancelled;
             svc->record_completed(*job, lease->model_id, protocol, cstats, parser.num_tokens(),
                                   first_token_at, "cancelled");

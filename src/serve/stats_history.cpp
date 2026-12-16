@@ -164,7 +164,9 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
                 const telemetry::Snapshot* tel_opt) {
     const GenerateStats& lr = s.last_request;
     const telemetry::Snapshot tel = tel_opt ? *tel_opt : telemetry::sample();
-    const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
+    const int safe_prompt = std::max(0, lr.prompt_tokens);
+    const int safe_reused = std::clamp(lr.reused_tokens, 0, safe_prompt);
+    const int prefilled = safe_prompt - safe_reused;
     const double prefill_tok_s =
         lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
     const double decode_tok_s =
@@ -247,8 +249,8 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
           {"waiting", q.waiting},
           {"max_queue", q.max_queue}}},
         {"last_request",
-         {{"prompt_tokens", lr.prompt_tokens},
-          {"reused_tokens", lr.reused_tokens},
+         {{"prompt_tokens", safe_prompt},
+          {"reused_tokens", safe_reused},
           {"generated_tokens", lr.generated_tokens},
           {"queue_wait_s", lr.queue_wait_s},
           {"prefill_s", lr.prefill_s},
@@ -268,8 +270,9 @@ RequestRecord build_request_record(const Job& job, std::string_view model_id,
                                    std::string_view protocol, const GenerateStats& stats,
                                    int output_tokens, double e2e_s, double ttft_s,
                                    double spec_rate, const std::optional<std::string>& finish_str) {
-    const int in_tok = static_cast<int>(job.prompt_ids.size());
-    const int prefilled = std::max(0, in_tok - stats.reused_tokens);
+    const int in_tok = std::max(0, static_cast<int>(job.prompt_ids.size()));
+    const int safe_reused = std::clamp(stats.reused_tokens, 0, in_tok);
+    const int prefilled = in_tok - safe_reused;
     const double prefill_tok_s =
         stats.prefill_s > 0.0 ? static_cast<double>(prefilled) / stats.prefill_s : 0.0;
     const double decode_tok_s =
@@ -284,7 +287,7 @@ RequestRecord build_request_record(const Job& job, std::string_view model_id,
         .model = std::string(model_id),
         .protocol = std::string(protocol),
         .prompt_tokens = in_tok,
-        .reused_tokens = stats.reused_tokens,
+        .reused_tokens = safe_reused,
         .generated_tokens = output_tokens,
         .queue_wait_s = stats.queue_wait_s,
         .ttft_s = ttft_s,

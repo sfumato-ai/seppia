@@ -371,7 +371,7 @@ class LiveEngine final : public Engine {
         engine::LoopHostOps host_ops{};
         host_ops.on_worker_start = [this, dev = device_index_] {
             CUDA_CHECK(cudaSetDevice(dev));
-            worker_perf_scope_ = std::make_unique<perf::RequestScope>(&engine_perf_);
+            worker_perf_scope_ = std::make_unique<perf::RequestScope>(&engine_perf_, true);
         };
         host_ops.on_worker_stop = [this] { worker_perf_scope_.reset(); };
         host_ops.drain_stream = [this] {
@@ -716,9 +716,40 @@ class LiveEngine final : public Engine {
                            const std::function<void(int done, int total)>&
                                on_prefill_progress) override {
         perf::RequestScope perf_scope(&engine_perf_);
+        const int dec_replays_before =
+            engine_perf_.decode_graph.replays.load(std::memory_order_relaxed);
+        const int spec_replays_before =
+            engine_perf_.spec_graph.replays.load(std::memory_order_relaxed);
         GenerateStats stats =
             loop_->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
                             on_prefill, on_token_logprobs, on_prefill_progress);
+        if (!perf_scope.decode_seen &&
+            engine_perf_.decode_graph.seen.load(std::memory_order_acquire)) {
+            const int dec_replays_after =
+                engine_perf_.decode_graph.replays.load(std::memory_order_relaxed);
+            perf_scope.decode_seen = true;
+            perf_scope.decode_replays = std::max(0, dec_replays_after - dec_replays_before);
+            perf_scope.decode_off = engine_perf_.decode_graph.off.load(std::memory_order_acquire);
+            perf_scope.decode_warn_off =
+                engine_perf_.decode_graph.warn_off.load(std::memory_order_acquire);
+            if (perf_scope.decode_off) {
+                perf_scope.decode_off_reason = engine_perf_.decode_graph.reason_str();
+            }
+        }
+        if (!perf_scope.spec_seen &&
+            engine_perf_.spec_graph.seen.load(std::memory_order_acquire)) {
+            const int spec_replays_after =
+                engine_perf_.spec_graph.replays.load(std::memory_order_relaxed);
+            perf_scope.spec_seen = true;
+            perf_scope.spec_replays = std::max(0, spec_replays_after - spec_replays_before);
+            perf_scope.spec_off = engine_perf_.spec_graph.off.load(std::memory_order_acquire);
+            perf_scope.spec_warn_off =
+                engine_perf_.spec_graph.warn_off.load(std::memory_order_acquire);
+            if (perf_scope.spec_off) {
+                perf_scope.spec_off_reason = engine_perf_.spec_graph.reason_str();
+            }
+        }
+        engine_perf_.drain_worker_notes(perf_scope);
         finalize_request_metrics(perf_scope, stats);
         return stats;
     }

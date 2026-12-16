@@ -286,7 +286,7 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
                                               prefill_tokens, kH});
 
         moe::topk(d_rl.get(), d_rb.get(), prefill_tokens, d_idx_chk.get(), d_wts_chk.get(), nullptr,
-                  stream, shape, false);
+                  stream, shape, RouterScore::sigmoid);
         ctx.sync();
         const auto idx_h = d_idx_chk.download();
         const auto wts_h = d_wts_chk.download();

@@ -3,66 +3,88 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <title>seppia admin</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z'/%3E%3Cpath stroke='%23f4efe7' stroke-dasharray='1 1' d='M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15'/%3E%3C/svg%3E">
 <!--SEPPIA_I18N-->
 <style>
 :root{
-  --font-sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  --font-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  --font-sans:"Host Grotesk",ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --font-mono:"Martian Mono",ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
   --lamp-950:oklch(15% .006 60);--lamp-900:oklch(18.5% .007 60);--lamp-850:oklch(22.5% .008 60);
-  --smoke-700:oklch(33% .009 65);--smoke-600:oklch(45% .01 65);--smoke-500:oklch(60% .01 70);--smoke-400:oklch(70% .01 70);
-  --bone-100:oklch(95.5% .012 80);--cinnabar-400:oklch(70% .175 35);--cinnabar-500:oklch(64% .205 33);
-  --ok:#34d399;--warn:#f59e0b;--err:var(--cinnabar-400);
+  --smoke-700:oklch(33% .009 65);--smoke-600:oklch(45% .01 65);--smoke-500:oklch(60% .01 70);
+  --smoke-400:oklch(70% .01 70);--smoke-300:oklch(82% .01 75);
+  --bone-200:oklch(90% .012 80);--bone-100:oklch(95.5% .012 80);--bone-50:oklch(98.2% .008 80);
+  --cinnabar-400:oklch(70% .175 35);--cinnabar-500:oklch(64% .205 33);--cinnabar-600:oklch(56% .19 32);
+  --bg:var(--lamp-950);--surface:var(--lamp-900);--raised:var(--lamp-850);
+  --line:var(--smoke-700);--line-strong:var(--smoke-600);
+  --text:var(--bone-100);--text-muted:var(--smoke-400);--text-faint:var(--smoke-500);
+  --accent:var(--cinnabar-500);--accent-ink:var(--lamp-950);--accent-text:var(--cinnabar-400);
+  --ok:#34d399;--warn:#f59e0b;--err:var(--accent-text);
   color-scheme:dark;
 }
-*{box-sizing:border-box;margin:0;padding:0;border:0 solid var(--smoke-700)}
-body{background:var(--lamp-950);color:var(--bone-100);font-family:var(--font-sans);font-size:13px;line-height:1.45;min-height:100vh}
+:root[data-theme=light]{
+  --bg:var(--bone-50);--surface:var(--bone-100);--raised:#fff;--line:var(--bone-200);--line-strong:var(--smoke-300);
+  --text:var(--lamp-950);--text-muted:var(--smoke-600);--text-faint:oklch(54% .01 70);
+  --accent-text:var(--cinnabar-600);
+  --ok:#059669;--warn:#d97706;--err:var(--cinnabar-600);
+  color-scheme:light;
+}
+*{box-sizing:border-box;margin:0;padding:0;border:0 solid var(--line)}
+body{background:var(--bg);color:var(--text);font-family:var(--font-sans);font-size:13px;line-height:1.45;min-height:100vh;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
 .mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
-.muted{color:var(--smoke-400)}.faint{color:var(--smoke-500)}
+.muted{color:var(--text-muted)}.faint{color:var(--text-faint)}
 .hidden{display:none!important}
-header{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;height:50px;padding:0 16px;background:var(--lamp-950);border-bottom-width:1px}
+header{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;height:50px;padding:0 16px;background:var(--bg);border-bottom-width:1px}
 .row{display:flex;align-items:center;gap:8px}.wrap{flex-wrap:wrap}
-.badge{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;border-width:1px;font-size:11px;background:var(--lamp-900)}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;border-width:1px;font-size:11px;background:var(--surface)}
 .badge.ok{border-color:var(--ok);color:var(--ok)}.badge.warn{border-color:var(--warn);color:var(--warn)}.badge.err{border-color:var(--err);color:var(--err)}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--smoke-500)}.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
-button,select,input{font:inherit;color:inherit;background:var(--lamp-850);border-width:1px;border-radius:6px;padding:5px 10px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--text-faint)}.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
+button,select,input{font:inherit;color:inherit;background:var(--raised);border-width:1px;border-radius:6px;padding:5px 10px}
 button{cursor:pointer;font-family:var(--font-mono);font-size:11.5px;transition:border-color .15s,background-color .15s}
-button:hover{border-color:var(--smoke-500);background:var(--lamp-900)}
-button.primary{background:var(--cinnabar-500);border-color:var(--cinnabar-500);color:var(--lamp-950);font-weight:600}
+button:hover{border-color:var(--line-strong);background:var(--surface)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
 button.danger{border-color:var(--err);color:var(--err)}
 button:disabled{opacity:.45;cursor:default}
+.btn-icon{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0}
 main{max-width:1440px;margin:0 auto;padding:14px;display:grid;gap:14px}
 .grid-4{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
 .grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px}
-.card{background:var(--lamp-900);border-width:1px;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
+.card{background:var(--surface);border-width:1px;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
 .card-h{display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom-width:1px;padding-bottom:8px}
-.title{font-family:var(--font-mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--smoke-400)}
+.title{font-family:var(--font-mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--text-muted)}
 .hero{font-size:26px;font-weight:600;line-height:1.1}
 .bar-row{display:grid;grid-template-columns:64px 1fr 110px;align-items:center;gap:8px;font-size:11.5px}
-.track{height:6px;background:var(--lamp-850);border-radius:999px;overflow:hidden}
-.fill{height:100%;width:0%;background:var(--bone-100);transition:width .25s}
-.fill.accent{background:var(--cinnabar-500)}.fill.warn{background:var(--warn)}
+.track{height:6px;background:var(--raised);border-radius:999px;overflow:hidden}
+.fill{height:100%;width:0%;background:var(--text);transition:width .25s}
+.fill.accent{background:var(--accent)}.fill.warn{background:var(--warn)}
 .spark{width:100%;height:52px;display:block}
 .table-wrap{overflow:auto;max-height:290px}
 table{width:100%;border-collapse:collapse;font-size:11.5px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--smoke-700);white-space:nowrap}
-th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-family:var(--font-mono);font-size:10.5px;text-transform:uppercase}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-family:var(--font-mono);font-size:10.5px;text-transform:uppercase}
 .logs{max-height:260px;overflow:auto;font-size:11px;display:flex;flex-direction:column;gap:3px}
-.log-line{display:flex;gap:8px;border-bottom:1px solid var(--lamp-850);padding:2px 0;word-break:break-word}
+.log-line{display:flex;gap:8px;border-bottom:1px solid var(--raised);padding:2px 0;word-break:break-word}
 .lvl-warn{color:var(--warn)}.lvl-error{color:var(--err);font-weight:600}
 .field-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
-.field label{display:block;font-size:11px;color:var(--smoke-400);margin-bottom:4px;font-family:var(--font-mono)}
+.field label{display:block;font-size:11px;color:var(--text-muted);margin-bottom:4px;font-family:var(--font-mono)}
 .field input{width:100%}
 .modal{position:fixed;inset:0;z-index:50;background:#000000b3;display:flex;align-items:center;justify-content:center;padding:16px}
-.modal-box{width:min(400px,100%);background:var(--lamp-900);border-width:1px;border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:12px}
-#toast{position:fixed;right:16px;bottom:16px;z-index:60;background:var(--lamp-850);border-width:1px;border-radius:8px;padding:8px 12px;font-size:12px}
+.modal-box{width:min(400px,100%);background:var(--surface);border-width:1px;border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:12px}
+#toast{position:fixed;right:16px;bottom:16px;z-index:60;background:var(--raised);border-width:1px;border-radius:8px;padding:8px 12px;font-size:12px}
 </style>
+<script>try{const t=localStorage.getItem('seppia.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(_){}</script>
 </head>
 <body>
+<svg class="hidden" aria-hidden="true">
+  <symbol id="sfumato-mark" viewBox="0 0 16 16" shape-rendering="crispEdges">
+    <path fill="currentColor" d="M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z"/>
+    <path stroke="currentColor" stroke-dasharray="1 1" d="M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15"/>
+  </symbol>
+</svg>
 <header>
   <div class="row">
+    <svg width="16" height="16" aria-hidden="true"><use href="#sfumato-mark"/></svg>
     <strong class="mono" style="font-size:14px">seppia</strong>
     <span id="mode-badge" class="badge mono">admin</span>
     <span id="conn-badge" class="badge mono"><span id="conn-dot" class="dot"></span><span id="conn-txt">connecting</span></span>
@@ -75,6 +97,7 @@ th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-
       <option value="ja">ja</option><option value="ko">ko</option><option value="fr">fr</option>
       <option value="de">de</option><option value="es">es</option>
     </select>
+    <button id="theme-btn" type="button" aria-label="Toggle theme" title="Toggle dark/light theme" class="btn-icon"></button>
     <button id="auth-btn" type="button" class="admin-only" data-i18n="admin.auth">Key</button>
     <button id="drain-btn" type="button" class="admin-only" data-i18n="admin.drain">Drain</button>
   </div>
@@ -88,7 +111,7 @@ th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-
         <div><span id="m-tps" class="hero mono">0.0</span> <span class="mono muted">tok/s</span></div>
         <span id="m-queue" class="mono muted">0 run · 0 wait</span>
       </div>
-      <svg id="spark-tps" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-tps-line" fill="none" stroke="oklch(64% .205 33)" stroke-width="2" points=""/></svg>
+      <svg id="spark-tps" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-tps-line" fill="none" stroke="var(--accent)" stroke-width="2" points=""/></svg>
       <div class="row mono faint" style="justify-content:space-between;font-size:11px">
         <span id="m-ttft">TTFT —</span><span id="m-spec">spec —</span>
       </div>
@@ -108,7 +131,7 @@ th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-
       <div class="bar-row mono"><span class="faint">L1 VRAM</span><div class="track"><div id="b-kv1" class="fill accent"></div></div><span id="v-kv1" style="text-align:right">—</span></div>
       <div class="bar-row mono"><span class="faint">L2 RAM</span><div class="track"><div id="b-kv2" class="fill"></div></div><span id="v-kv2" style="text-align:right">—</span></div>
       <div class="bar-row mono"><span class="faint">L3 Disk</span><div class="track"><div id="b-kv3" class="fill"></div></div><span id="v-kv3" style="text-align:right">—</span></div>
-      <svg id="spark-kv" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-kv-line" fill="none" stroke="oklch(95.5% .012 80)" stroke-width="2" points=""/></svg>
+      <svg id="spark-kv" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-kv-line" fill="none" stroke="var(--text)" stroke-width="2" points=""/></svg>
       <div class="row wrap admin-only" style="gap:6px">
         <button type="button" data-flush="l1_vram">Flush L1</button>
         <button type="button" data-flush="l2_ram">Flush L2</button>
@@ -236,6 +259,21 @@ th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-
     const u = new URL(location.href); u.searchParams.set('lang', v); location.href = u.toString();
   });
 
+  const K_THEME = 'seppia.theme';
+  const SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  const MOON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+  function applyTheme(t) {
+    const mode = t === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = mode;
+    $('theme-btn').innerHTML = mode === 'dark' ? SUN_SVG : MOON_SVG;
+  }
+  applyTheme(document.documentElement.dataset.theme);
+  $('theme-btn').onclick = () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    try { localStorage.setItem(K_THEME, next); } catch (_) {}
+  };
+
   function toast(msg, isErr) {
     const t = $('toast');
     t.textContent = msg;
@@ -312,13 +350,13 @@ th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-
     setBar('b-cpu', 'v-cpu', sys.cpu_pct || 0, sys.cpu_pct != null ? `${Math.round(sys.cpu_pct)}%` : '—');
 
     const pg = s.perf_gates || {};
-    $('m-gates').textContent = `decode_graph=${pg.decode_graph ? 'ON' : 'OFF'} · spec_graph=${pg.spec_graph ? 'ON' : 'OFF'} · l2=${pg.l2_hints ? 'ON' : 'OFF'} · moe_mma=${pg.moe_mma ? 'ON' : 'OFF'}`;
+    $('m-gates').textContent = `decode_graph=${pg.decode_graph || 'N/A'} · spec_graph=${pg.spec_graph || 'N/A'} · l2=${pg.l2_hints || 'N/A'} · moe_mma=${pg.moe_mma || 'N/A'}`;
     if (s.uptime_s != null) $('m-up').textContent = `up ${Math.round(s.uptime_s)}s`;
 
     tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift();
     kvHist.push(kpct); if (kvHist.length > 120) kvHist.shift();
-    drawSpark('spark-tps', tpsHist, 10);
-    drawSpark('spark-kv', kvHist, 100);
+    drawSpark('spark-tps-line', tpsHist, 10);
+    drawSpark('spark-kv-line', kvHist, 100);
   }
 
   function renderInFlight(rows) {
@@ -554,10 +592,11 @@ th{position:sticky;top:0;background:var(--lamp-900);color:var(--smoke-400);font-
         const h = await hr.json();
         if (Array.isArray(h.samples)) {
           tpsHist = h.samples.map((x) => Number(x.decode_tok_s || 0));
-          kvHist = h.samples.map((x) => Number(x.kv_util_pct || 0));
-          drawSpark('spark-tps', tpsHist, 10);
-          drawSpark('spark-kv', kvHist, 100);
+          kvHist = h.samples.map((x) => Number(x.kv_util_pct ?? ((x.kv_l1_ratio || 0) * 100)));
+          drawSpark('spark-tps-line', tpsHist, 10);
+          drawSpark('spark-kv-line', kvHist, 100);
         }
+        if (Array.isArray(h.recent_requests)) renderRecent(h.recent_requests);
       }
     } catch (_) { setConn('err', 'offline'); }
   }

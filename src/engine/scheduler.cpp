@@ -546,11 +546,13 @@ void Scheduler::run_job(Job& job) {
         st.queue_wait_s = queue_wait_s;
         job.record_stats(st);
         char fields[256];
+        const int safe_prompt = std::max(0, st.prompt_tokens);
+        const int safe_reused = std::clamp(st.reused_tokens, 0, safe_prompt);
         std::snprintf(fields, sizeof(fields),
                       "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",
                       job.id.c_str(),
                       static_cast<int>(name_of(st.reuse).size()), name_of(st.reuse).data(),
-                      st.reused_tokens, st.prompt_tokens - st.reused_tokens, st.generated_tokens,
+                      safe_reused, safe_prompt - safe_reused, st.generated_tokens,
                       st.prefill_s, st.decode_s);
         log::emit("request", fields);
     } catch (const std::exception& e) {

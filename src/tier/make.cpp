@@ -213,30 +213,26 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
     if (settings.host_mode != HostMode::auto_size) return make_disk_tier();
 
     const std::size_t page_bytes = os::page_size_bytes();
-    std::size_t initial_budget_bytes = 0;
-    if (settings.planned_host_budget_bytes.has_value()) {
-        initial_budget_bytes =
-            detail::align_down_pages(*settings.planned_host_budget_bytes, page_bytes);
-        if (initial_budget_bytes == 0) {
-            perf::state().note_engine("tier_host_disabled",
-                                      "planned host KV budget is 0; host tier skipped");
-            return make_disk_tier();
-        }
-    } else {
-        const os::HostMemInfo mem = os::host_mem_info();
-        const std::size_t pin_cap = vram::probe_host_budget(
-            mem, cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
-            os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows,
-            false);
-        const std::size_t two_snap = vram::sat_add(full_snapshot_bytes, full_snapshot_bytes);
-        const std::size_t quarter_cap = std::min(mem.total_bytes / 4, std::size_t{32} << 30);
-        initial_budget_bytes =
-            detail::align_down_pages(std::min(pin_cap, std::max(two_snap, quarter_cap)), page_bytes);
-        if (initial_budget_bytes == 0) {
-            perf::state().note_engine("tier_host_disabled",
-                                      "safe host pin budget is 0; host tier skipped");
-            return make_disk_tier();
-        }
+    const std::size_t initial_budget_bytes = detail::resolve_auto_host_budget(
+        detail::AutoHostBudgetInput{
+            .mem = os::host_mem_info(),
+            .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
+            .pin_limit_bytes = os::host_pin_limit_bytes(),
+            .pin_headroom_bytes =
+                std::max(os::host_pin_headroom_bytes(), cuda::k_default_pin_headroom_bytes),
+            .page_bytes = page_bytes,
+            .full_snapshot_bytes = full_snapshot_bytes,
+            .planned_budget_bytes = settings.planned_host_budget_bytes,
+            .has_pin_limit_override = os::has_host_pin_limit_override(),
+            .is_windows = os::k_is_windows,
+        });
+    if (initial_budget_bytes == 0) {
+        perf::state().note_engine("tier_host_disabled",
+                                  settings.planned_host_budget_bytes.has_value() &&
+                                          *settings.planned_host_budget_bytes == 0
+                                      ? "planned host KV budget is 0; host tier skipped"
+                                      : "safe host pin budget is 0; host tier skipped");
+        return make_disk_tier();
     }
 
     std::size_t chosen_budget_bytes = 0;

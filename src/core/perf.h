@@ -104,6 +104,16 @@ struct GraphStats : Gate {
 
 inline constexpr std::size_t k_max_perf_note_tags = 64;
 
+struct NoteEntry {
+    std::string tag;
+    std::size_t count = 0;
+    std::string reason;
+    bool persist = false;
+    bool already_counted = false;
+};
+
+class RequestScope;
+
 struct EnginePerf {
     GraphStats decode_graph;
     GraphStats spec_graph;
@@ -113,8 +123,12 @@ struct EnginePerf {
     Gate moe_mma;
     mutable std::mutex fallback_mu;
     std::unordered_map<std::string, uint64_t> fallback_counts;
+    std::vector<NoteEntry> pending_worker_notes;
+    int dropped_worker_notes = 0;
 
     void record_fallback(std::string_view tag, uint64_t delta = 1);
+    void record_worker_note(const char* tag, const char* reason);
+    void drain_worker_notes(RequestScope& dst);
     std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
 };
 
@@ -122,18 +136,12 @@ static_assert(!std::is_polymorphic_v<Gate>);
 static_assert(!std::is_polymorphic_v<GraphStats>);
 static_assert(!std::is_polymorphic_v<EnginePerf>);
 
-struct NoteEntry {
-    std::string tag;
-    std::size_t count = 0;
-    std::string reason;
-    bool persist = false;
-};
-
 class RequestScope {
   public:
     static constexpr int k_max_notes = 16;
 
-    explicit RequestScope(EnginePerf* engine_perf_in = nullptr) noexcept;
+    explicit RequestScope(EnginePerf* engine_perf_in = nullptr,
+                          bool forward_notes_to_engine_in = false) noexcept;
     ~RequestScope() noexcept;
 
     RequestScope(const RequestScope&) = delete;
@@ -143,12 +151,15 @@ class RequestScope {
 
     static RequestScope* current() noexcept;
 
-    void record_note(const char* tag, const char* reason);
+    void record_note(const char* tag, const char* reason, std::size_t delta = 1,
+                     bool already_counted = false);
 
     EnginePerf* engine_perf = nullptr;
+    bool forward_notes_to_engine = false;
     std::array<NoteEntry, k_max_notes> notes{};
     int note_count = 0;
     int dropped_notes = 0;
+    int dropped_counted_notes = 0;
     int decode_captures = 0;
     int decode_replays = 0;
     bool decode_seen = false;

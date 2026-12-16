@@ -68,6 +68,19 @@ void test_packs_hud_labels_and_html_injection() {
     SEPPIA_TEST_CHECK(k_web_ui_html.find("fonts.googleapis.com") == std::string_view::npos);
     SEPPIA_TEST_CHECK(k_web_ui_html.find("fonts.gstatic.com") == std::string_view::npos);
     SEPPIA_TEST_CHECK(k_admin_ui_html.find("fonts.googleapis.com") == std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("drawSpark('spark-tps-line'") != std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("drawSpark('spark-kv-line'") != std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("drawSpark('spark-tps'") == std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("drawSpark('spark-kv'") == std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("Host Grotesk") != std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("Martian Mono") != std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("sfumato-mark") != std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find(":root[data-theme=light]") != std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("seppia.theme") != std::string_view::npos);
+    const std::size_t poll_hud_pos = k_admin_ui_html.find("function pollHud()");
+    SEPPIA_TEST_CHECK(poll_hud_pos != std::string_view::npos);
+    SEPPIA_TEST_CHECK(k_admin_ui_html.find("renderRecent(h.recent_requests)", poll_hud_pos) !=
+                      std::string_view::npos);
 }
 
 }  // namespace

@@ -157,10 +157,11 @@ void render_kv_metrics(std::string& out, const std::vector<ModelSnapshot>& snaps
                                           static_cast<double>(s.live->max_ctx_tokens),
                                       0.0, 1.0);
             }
-            l1_cap = s.live->kv_bytes;
+            l1_cap = std::max(s.live->kv_bytes, s.live->kv_vmm_reserved_bytes);
             l1_used = s.live->kv_vmm_committed_bytes > 0
                           ? s.live->kv_vmm_committed_bytes
                           : static_cast<std::size_t>(l1_ratio * static_cast<double>(l1_cap));
+            if (l1_cap > 0 && l1_used > l1_cap) l1_cap = l1_used;
         }
         auto emit_tier = [&](const char* tier, double ratio, std::size_t used, std::size_t cap) {
             out += "seppia_kv_cache_usage_ratio{model=\"" + m + "\",tier=\"" + tier + "\"} ";
@@ -450,6 +451,14 @@ void Metrics::atomic_fetch_max(std::atomic<int>& dst, int val) noexcept {
     }
 }
 
+void Metrics::atomic_fetch_max_u64(std::atomic<uint64_t>& dst, uint64_t val) noexcept {
+    uint64_t cur = dst.load(std::memory_order_relaxed);
+    while (val > cur &&
+           !dst.compare_exchange_weak(cur, val, std::memory_order_relaxed,
+                                      std::memory_order_relaxed)) {
+    }
+}
+
 void Metrics::register_model(std::string_view model_id) {
     if (model_id.empty()) return;
     std::lock_guard lk(models_mu_);
@@ -512,17 +521,24 @@ void Metrics::record_cancellation(std::string_view model_id, CancelReason reason
 }
 
 void Metrics::record_tokens(std::string_view model_id, int prompt_tokens, int reused_tokens,
-                            int generated_tokens, ReuseMode reuse) {
+                            int generated_tokens, ReuseMode reuse,
+                            tier::Location reuse_location) {
     ModelCounters* c = find_or_fallback(model_id);
-    if (prompt_tokens > 0) {
-        c->prompt_tokens.fetch_add(static_cast<uint64_t>(prompt_tokens), std::memory_order_relaxed);
-        c->prefix_queries_tokens.fetch_add(static_cast<uint64_t>(prompt_tokens),
+    const int safe_prompt = std::max(0, prompt_tokens);
+    const int safe_reused = std::clamp(reused_tokens, 0, safe_prompt);
+    if (safe_prompt > 0) {
+        c->prompt_tokens.fetch_add(static_cast<uint64_t>(safe_prompt), std::memory_order_relaxed);
+        c->prefix_queries_tokens.fetch_add(static_cast<uint64_t>(safe_prompt),
                                            std::memory_order_relaxed);
     }
-    if (reused_tokens > 0) {
-        const auto rt = static_cast<uint64_t>(reused_tokens);
+    if (safe_reused > 0) {
+        const auto rt = static_cast<uint64_t>(safe_reused);
         if (reuse == ReuseMode::parked) {
-            c->prefix_hits_l2.fetch_add(rt, std::memory_order_relaxed);
+            if (reuse_location == tier::Location::disk) {
+                c->prefix_hits_l3.fetch_add(rt, std::memory_order_relaxed);
+            } else {
+                c->prefix_hits_l2.fetch_add(rt, std::memory_order_relaxed);
+            }
         } else {
             c->prefix_hits_l1.fetch_add(rt, std::memory_order_relaxed);
         }
@@ -566,6 +582,7 @@ std::string Metrics::render_prometheus(const ModelRouter* router,
         ModelCounters* c = find_or_fallback(s.id);
         atomic_fetch_max(c->running_peak, s.queue.running);
         atomic_fetch_max(c->waiting_peak, s.queue.waiting);
+        if (s.live.has_value()) atomic_fetch_max_u64(c->preemptions, s.live->preemptions);
     }
 
     append_header(out, "seppia_requests_running", "Number of currently running requests per model.",

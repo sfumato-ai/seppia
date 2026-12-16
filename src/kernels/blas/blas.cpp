@@ -302,6 +302,7 @@ CachedAlgo select_algo(int device, const Gemm& g, Descs& d, std::size_t ws_bytes
             entry.used_pinned = true;
             return entry;
         }
+        perf::state().prefill_gemm_pin.hit(false, "algo_check_rejected");
     }
 
     check(cublasLtMatmulPreferenceCreate(&d.pref), "cublasLtMatmulPreferenceCreate");

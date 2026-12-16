@@ -194,6 +194,7 @@ struct GenerateStats {
     int spec_rounds = 0;
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
+    tier::Location reuse_location = tier::Location::host_ram;
     FinishReason finish = FinishReason::stop;
 };
 

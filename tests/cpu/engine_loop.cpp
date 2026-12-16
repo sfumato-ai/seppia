@@ -953,10 +953,12 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
             loop.generate(Prompt{.ids = q_warm, .tenant_ns = 101}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(sw.reused_tokens, 32);
         SEPPIA_TEST_CHECK(sw.reuse == ReuseMode::parked);
+        SEPPIA_TEST_CHECK(sw.reuse_location == tier::Location::disk);
         SEPPIA_TEST_CHECK(restores.load() >= 1);
-        SEPPIA_TEST_EQ(
-            loop.generate(Prompt{.ids = q_warm, .tenant_ns = 999}, 2, Sampling{}, {}, sink).reused_tokens,
-            0);
+        const GenerateStats smiss =
+            loop.generate(Prompt{.ids = q_warm, .tenant_ns = 999}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(smiss.reused_tokens, 0);
+        SEPPIA_TEST_CHECK(smiss.reuse == ReuseMode::none);
 
         std::vector<int32_t> q_turn = turn_prompt;
         q_turn.push_back(777);
@@ -964,6 +966,7 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
             loop.generate(Prompt{.ids = q_turn, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
         SEPPIA_TEST_EQ(st.reused_tokens, 48);
         SEPPIA_TEST_CHECK(st.reuse == ReuseMode::parked);
+        SEPPIA_TEST_CHECK(st.reuse_location == tier::Location::disk);
     }
 }
 

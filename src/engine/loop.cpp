@@ -431,8 +431,10 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     std::optional<tier::PrefixMatch> tier_hit;
     if (radix_tier_hit && store_ != nullptr && ops_.restore_pages != nullptr &&
         cfg_.cache_isolation != tier::CacheIsolation::off) {
-        tier_hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens,
-                                     tier::Location::host_ram};
+        tier::Location loc =
+            store_->kind() == tier::Kind::disk ? tier::Location::disk : tier::Location::host_ram;
+        if (const auto meta = store_->meta(match.tier_store_id)) loc = meta->resident;
+        tier_hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens, loc};
     } else if (store_ != nullptr && ops_.restore_pages != nullptr &&
                cfg_.cache_isolation != tier::CacheIsolation::off) {
         const uint64_t eff_tenant =
@@ -484,6 +486,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     if (slot_id < 0) return false;
 
     int start_pos = l1_reused;
+    tier::Location reuse_location = tier::Location::host_ram;
     if (tier_hit) {
         const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
         const bool ok = ops_.restore_pages(
@@ -491,6 +494,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         if (ok) {
             start_pos = tier_hit->matched_tokens;
             reuse = ReuseMode::parked;
+            reuse_location = tier_hit->resident;
         } else {
             kv_pool_.detach_tier_entry(tier_hit->id);
             kv_pool_.trim_tail_pages(slot_id, 0);
@@ -530,8 +534,9 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     ar->is_prefilling = true;
 
     if (!req->billing_frozen) {
-        req->stats.reused_tokens = start_pos;
+        req->stats.reused_tokens = std::clamp(start_pos, 0, std::max(0, req->stats.prompt_tokens));
         req->stats.reuse = reuse;
+        req->stats.reuse_location = reuse_location;
         req->billing_frozen = true;
     }
 

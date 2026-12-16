@@ -537,8 +537,14 @@ void test_pruned_unembed_eligibility() {
     bad.row_map = &dummy_map;
     check_head(bad, false);
     bad.row_map = nullptr;
-    bad.cols = 1536;
-    check_head(bad, false);
+    for (int ok_cols : {512, 1536, 8192}) {
+        bad.cols = ok_cols;
+        check_head(bad, true);
+    }
+    for (int bad_cols : {256, 1664, 8448}) {
+        bad.cols = bad_cols;
+        check_head(bad, false);
+    }
     bad.cols = 2048;
     bad.data = nullptr;
     check_head(bad, false);

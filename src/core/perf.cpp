@@ -90,8 +90,10 @@ void add_capped_count(std::unordered_map<std::string, uint64_t>& counts, std::st
 
 }  // namespace
 
-RequestScope::RequestScope(EnginePerf* engine_perf_in) noexcept
-    : engine_perf(engine_perf_in), prev_(t_current_scope) {
+RequestScope::RequestScope(EnginePerf* engine_perf_in, bool forward_notes_to_engine_in) noexcept
+    : engine_perf(engine_perf_in),
+      forward_notes_to_engine(forward_notes_to_engine_in),
+      prev_(t_current_scope) {
     t_current_scope = this;
 }
 
@@ -99,11 +101,14 @@ RequestScope::~RequestScope() noexcept { t_current_scope = prev_; }
 
 RequestScope* RequestScope::current() noexcept { return t_current_scope; }
 
-void RequestScope::record_note(const char* tag, const char* reason) {
+void RequestScope::record_note(const char* tag, const char* reason, std::size_t delta,
+                               bool already_counted) {
+    if (delta == 0) return;
     const std::string_view key = (tag && *tag) ? std::string_view(tag) : std::string_view("unknown");
     for (int i = 0; i < note_count; ++i) {
         if (notes[static_cast<std::size_t>(i)].tag == key) {
-            ++notes[static_cast<std::size_t>(i)].count;
+            notes[static_cast<std::size_t>(i)].count += delta;
+            if (!already_counted) notes[static_cast<std::size_t>(i)].already_counted = false;
             if (notes[static_cast<std::size_t>(i)].reason.empty() && reason && *reason) {
                 notes[static_cast<std::size_t>(i)].reason = reason;
             }
@@ -111,13 +116,15 @@ void RequestScope::record_note(const char* tag, const char* reason) {
         }
     }
     if (note_count >= k_max_notes) {
-        ++dropped_notes;
+        if (already_counted) dropped_counted_notes += static_cast<int>(delta);
+        else dropped_notes += static_cast<int>(delta);
         return;
     }
     NoteEntry& entry = notes[static_cast<std::size_t>(note_count++)];
     entry.tag = std::string(key);
-    entry.count = 1;
+    entry.count = delta;
     entry.reason = (reason && *reason) ? std::string(reason) : std::string();
+    entry.already_counted = already_counted;
 }
 
 void Gate::hit(bool active, std::string_view off_reason, bool is_warn) {
@@ -251,6 +258,46 @@ void EnginePerf::record_fallback(std::string_view tag, uint64_t delta) {
     add_capped_count(fallback_counts, tag, delta);
 }
 
+void EnginePerf::record_worker_note(const char* tag, const char* reason) {
+    const std::string_view key =
+        (tag && *tag) ? std::string_view(tag) : std::string_view("unknown");
+    std::lock_guard<std::mutex> lk(fallback_mu);
+    add_capped_count(fallback_counts, key, 1);
+    for (NoteEntry& e : pending_worker_notes) {
+        if (e.tag == key) {
+            ++e.count;
+            if (e.reason.empty() && reason && *reason) e.reason = reason;
+            return;
+        }
+    }
+    if (pending_worker_notes.size() >= k_max_perf_note_tags) {
+        ++dropped_worker_notes;
+        return;
+    }
+    NoteEntry entry{};
+    entry.tag = std::string(key);
+    entry.count = 1;
+    entry.reason = (reason && *reason) ? std::string(reason) : std::string();
+    entry.already_counted = true;
+    pending_worker_notes.push_back(std::move(entry));
+}
+
+void EnginePerf::drain_worker_notes(RequestScope& dst) {
+    std::vector<NoteEntry> drained;
+    int dropped = 0;
+    {
+        std::lock_guard<std::mutex> lk(fallback_mu);
+        if (pending_worker_notes.empty() && dropped_worker_notes == 0) return;
+        drained.swap(pending_worker_notes);
+        dropped = dropped_worker_notes;
+        dropped_worker_notes = 0;
+    }
+    for (const NoteEntry& e : drained) {
+        dst.record_note(e.tag.c_str(), e.reason.c_str(), e.count, true);
+    }
+    dst.dropped_counted_notes += dropped;
+}
+
 std::vector<std::pair<std::string, uint64_t>> EnginePerf::snapshot_fallbacks() const {
     std::vector<std::pair<std::string, uint64_t>> out;
     {
@@ -288,6 +335,10 @@ void State::reset_request() {
 
 void State::note(const char* tag, const char* reason) {
     if (RequestScope* sc = t_current_scope; sc != nullptr) {
+        if (sc->forward_notes_to_engine && sc->engine_perf != nullptr) {
+            sc->engine_perf->record_worker_note(tag, reason);
+            return;
+        }
         sc->record_note(tag, reason);
         return;
     }
@@ -356,13 +407,15 @@ std::string State::format_summary(const Summary& s) const {
                                     static_cast<double>(s.spec_rounds)
                               : 0.0;
     const double total_s = s.prefill_s + s.decode_s;
+    const int safe_prompt = std::max(0, s.prompt_tokens);
+    const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
     std::string line = std::format(
         "[seppia:perf] decode_graph={} spec_graph={} l2_hints={} prefill_gemm_pin={} "
         "sliding_l2_split={} moe_mma={} kv_format={} reuse={} reused={} prefilled={} "
         "generated={} accept={:.2f}/rnd prefill={:.3f}s decode={:.3f}s ttft={:.3f}s total={:.3f}s",
         decode_graph.format(), spec_graph.format(), l2_hints.format(), prefill_gemm_pin.format(),
-        sliding_l2_split.format(), moe_mma.format(), s.kv_format, s.reuse_mode, s.reused_tokens,
-        s.prompt_tokens - s.reused_tokens, s.generated_tokens, accept, s.prefill_s, s.decode_s,
+        sliding_l2_split.format(), moe_mma.format(), s.kv_format, s.reuse_mode, safe_reused,
+        safe_prompt - safe_reused, s.generated_tokens, accept, s.prefill_s, s.decode_s,
         s.ttft_s, total_s);
     if (s.vram_total_bytes > 0) {
         line += std::format(" vram={:.2f}/{:.2f}GiB",
@@ -433,12 +486,14 @@ std::string format_summary(const RequestScope& scope, const Summary& s) {
     const Gate& sl2 = ep ? ep->sliding_l2_split : g.sliding_l2_split;
     const Gate& moe = ep ? ep->moe_mma : g.moe_mma;
 
+    const int safe_prompt = std::max(0, s.prompt_tokens);
+    const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
     std::string line = std::format(
         "[seppia:perf] decode_graph={} spec_graph={} l2_hints={} prefill_gemm_pin={} "
         "sliding_l2_split={} moe_mma={} kv_format={} reuse={} reused={} prefilled={} "
         "generated={} accept={:.2f}/rnd prefill={:.3f}s decode={:.3f}s ttft={:.3f}s total={:.3f}s",
         dec_str, spec_str, l2.format(), pfp.format(), sl2.format(), moe.format(), s.kv_format,
-        s.reuse_mode, s.reused_tokens, s.prompt_tokens - s.reused_tokens, s.generated_tokens,
+        s.reuse_mode, safe_reused, safe_prompt - safe_reused, s.generated_tokens,
         accept, s.prefill_s, s.decode_s, s.ttft_s, total_s);
     if (s.vram_total_bytes > 0) {
         line += std::format(" vram={:.2f}/{:.2f}GiB",
@@ -500,8 +555,9 @@ std::string format_warnings(const RequestScope& scope) {
                              e.reason.empty() ? std::string_view("fallback")
                                               : std::string_view(e.reason)));
     }
-    if (scope.dropped_notes > 0) {
-        add_warn(std::format("notes_dropped(x{})", scope.dropped_notes));
+    const int total_dropped = scope.dropped_notes + scope.dropped_counted_notes;
+    if (total_dropped > 0) {
+        add_warn(std::format("notes_dropped(x{})", total_dropped));
     }
     return warns;
 }
@@ -510,7 +566,9 @@ void emit(const RequestScope& scope, const Summary& s) {
     if (scope.engine_perf != nullptr) {
         for (int i = 0; i < scope.note_count; ++i) {
             const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
-            scope.engine_perf->record_fallback(e.tag, static_cast<uint64_t>(e.count));
+            if (!e.already_counted) {
+                scope.engine_perf->record_fallback(e.tag, static_cast<uint64_t>(e.count));
+            }
         }
         if (scope.dropped_notes > 0) {
             scope.engine_perf->record_fallback("other", static_cast<uint64_t>(scope.dropped_notes));
