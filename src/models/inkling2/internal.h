@@ -19,7 +19,7 @@
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/state.h"
 #include "models/inkling2/vision.h"
-#include "models/inkling2/weights.h"
+#include "models/inkling2/load.h"
 #include "nn/ctx.h"
 
 #include <array>

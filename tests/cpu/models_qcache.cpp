@@ -1,5 +1,5 @@
 #include "core/os.h"
-#include "models/inkling2/name_map.h"
+#include "models/inkling2/names.h"
 #include "models/common/qcache.h"
 #include "test_support.h"
 

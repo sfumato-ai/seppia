@@ -3,8 +3,8 @@
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
 #include "models/inkling2/arch.h"
-#include "models/inkling2/name_map.h"
-#include "models/inkling2/prompt_format.h"
+#include "models/inkling2/names.h"
+#include "models/inkling2/prompt.h"
 
 #include <cstdint>
 #include <stdexcept>

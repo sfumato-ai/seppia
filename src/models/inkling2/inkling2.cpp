@@ -6,7 +6,7 @@
 #include "core/perf.h"
 #include "models/common/registry.h"
 #include "models/inkling2/dspark.h"
-#include "models/inkling2/runtime_internal.h"
+#include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
 

@@ -2,7 +2,7 @@
 
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
-#include "models/qwen4/prompt_format.h"
+#include "models/qwen4/prompt.h"
 
 #include <cstdint>
 

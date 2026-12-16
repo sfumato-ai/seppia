@@ -1,6 +1,6 @@
 #include "core/gguf.h"
 #include "gguf_writer.h"
-#include "models/inkling2/prompt_format.h"
+#include "models/inkling2/prompt.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"

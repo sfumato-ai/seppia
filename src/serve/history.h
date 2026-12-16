@@ -3,7 +3,7 @@
 #include "core/log.h"
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
-#include "serve/async_server.h"
+#include "serve/reactor.h"
 #include "serve/metrics.h"
 #include "serve/openai.h"
 #include "serve/telemetry.h"

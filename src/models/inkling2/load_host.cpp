@@ -1,4 +1,4 @@
-#include "models/inkling2/gguf_load.h"
+#include "models/inkling2/load_host.h"
 
 #include "core/check.h"
 

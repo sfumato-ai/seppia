@@ -3,7 +3,7 @@
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
 #include "serve/metrics.h"
-#include "serve/stats_history.h"
+#include "serve/history.h"
 #include "serve/telemetry.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"

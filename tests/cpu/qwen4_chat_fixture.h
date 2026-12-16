@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwen4/prompt_format.h"
+#include "models/qwen4/prompt.h"
 #include "test_chat_format.h"
 
 #include <array>

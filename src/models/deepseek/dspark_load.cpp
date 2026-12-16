@@ -4,7 +4,7 @@
 #include "core/checkpoint.h"
 #include "core/cuda_check.h"
 #include "core/uploader.h"
-#include "models/deepseek/name_map.h"
+#include "models/deepseek/names.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

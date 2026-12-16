@@ -5,7 +5,7 @@
 #include "serve/i18n.h"
 #include "serve/openai.h"
 #include "serve/protocol.h"
-#include "serve/stats_history.h"
+#include "serve/history.h"
 #include "serve/trace.h"
 #include "seppia/gpu.h"
 #include "seppia/memory_plan.h"

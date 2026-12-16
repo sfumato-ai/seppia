@@ -1,4 +1,4 @@
-#include "models/inkling2/runtime_internal.h"
+#include "models/inkling2/internal.h"
 
 #include "core/bump.h"
 #include "core/check.h"

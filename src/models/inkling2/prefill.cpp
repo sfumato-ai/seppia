@@ -1,4 +1,4 @@
-#include "models/inkling2/runtime_internal.h"
+#include "models/inkling2/internal.h"
 
 #include "core/cuda_check.h"
 #include "core/stream.h"

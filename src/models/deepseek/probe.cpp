@@ -6,7 +6,7 @@
 #include "core/os.h"
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
-#include "models/deepseek/prompt_format.h"
+#include "models/deepseek/prompt.h"
 
 #include <nlohmann/json.hpp>
 

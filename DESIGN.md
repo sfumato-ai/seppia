@@ -101,7 +101,7 @@ Every seam is one NVCC-free header in `include/seppia/` (with kernel-safe POD he
   - **ALL dense decode GEMVs AND `dequant_rows(const weights::Dense&, void* out_bf16, Stream)` live in `src/kernels/dense/`.**
   - **ALL MoE expert kernels — decode `up`/`down` (`fp8_block` native HF block-128 FP8, NVFP4, MXFP8, K-quants, IQ4_XS), zero-VRAM `16x256` coalesced `s8tc` super-tiles (`repack.cu`, `s8tc.cu`), prefill `route`, grouped `wgemm`, AND GPU LRU slot cache (`cache.cu`) — live in `src/kernels/moe/`** (with host-side `s8tc` repacking in `src/weights/repack_moe.{h,cpp}` and shared tile layout in `src/kernels/common/s8tc_moe_layout.h`).
   - **Shared GGUF block structs & dequants** live once in `src/kernels/common/quant_blocks.cuh` (safe unaligned loads for 17B/18B/22B/34B/210B blocks).
-  - **Model-agnostic containers** live in `src/core/{safetensors,gguf,checkpoint}.{h,cpp}` and `src/models/common/nvfp4_reorder.{h,cpp}`; **Inkling-2-Mini schema and key maps** live in `src/models/inkling2/name_map.{h,cpp}`.
+  - **Model-agnostic containers** live in `src/core/{safetensors,gguf,checkpoint}.{h,cpp}` and `src/models/common/nvfp4_reorder.{h,cpp}`; **Inkling-2-Mini schema and key maps** live in `src/models/inkling2/names.{h,cpp}`.
 - **Internal `WeightTile<Fmt>` contract (`src/kernels/dense/weight_tile.cuh`):** Block-cursor design amortizing K-quant scale headers once per super-block and hoisting `row_map` + per-row scales once per row:
   - `static constexpr int k_block_k;` (`8` for BF16, `16` for FP8/INT8, `32` for Q4_0/Q5_0/Q8_0/IQ4_NL/MXFP4, `128` for GPTQ INT4, `256` for Q4_K/Q5_K/Q6_K/IQ4_XS)
   - `static constexpr bool k_has_row_scale;` (`true` for `int8`/`fp8`, `false` for block-scaled/BF16)

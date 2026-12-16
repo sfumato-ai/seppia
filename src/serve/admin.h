@@ -1,6 +1,6 @@
 #pragma once
 
-#include "serve/async_server.h"
+#include "serve/reactor.h"
 #include "serve/metrics.h"
 #include "serve/openai.h"
 #include "serve/router.h"

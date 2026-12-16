@@ -1,4 +1,4 @@
-#include "models/qwen4/prompt_format.h"
+#include "models/qwen4/prompt.h"
 
 namespace seppia::models::qwen4 {
 

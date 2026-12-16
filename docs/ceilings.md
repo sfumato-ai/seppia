@@ -4,7 +4,7 @@
 > **Historical baseline:** This roofline study captures the pre-SealKV **Inkling-2-Mini** baseline on RTX 4090 (`k8v4` / `fp8` / `bf16` KV). For current `v0.7.0` SealKV 2–4 bit KV compression (`1M+` context on 24 GiB GPUs) and Qwen4-35B-A3B numbers, see [docs/sealkv.md](sealkv.md) and [README.md](../README.md#benchmarks).
 
 > **Author:** `S0-01` (The Roofline Physicist) · **Machine:** `workstation-4090-remote` (NVIDIA GeForce RTX 4090 **only**)  
-> **Ground-Truth Model Sources:** `~/inkling-lab/Inkling-2-Mini/{config.json,hf_quant_config.json,model-00001-of-00001.safetensors,mtp.safetensors}` + `include/seppia/{model_config.h,kv.h,weights.h}` + `src/models/inkling2/{arch.h,state.cpp,weights.cpp,dspark.cpp}`.  
+> **Ground-Truth Model Sources:** `~/inkling-lab/Inkling-2-Mini/{config.json,hf_quant_config.json,model-00001-of-00001.safetensors,mtp.safetensors}` + `include/seppia/{model_config.h,kv.h,weights.h}` + `src/models/inkling2/{arch.h,state.cpp,load.cpp,dspark.cpp}`.  
 > **Units:** Bandwidth is decimal **GB/s** (`10^9 B/s`, matching NVIDIA nominal `1,008 GB/s`); capacity/VRAM is binary **MiB / GiB** (`2^20 / 2^30 B`); compute is decimal **TFLOPS / TOPS** (`10^12 op/s`).
 
 ---
@@ -94,7 +94,7 @@ Columns report median throughput (`BF16` with FP32 acc, `INT8` with INT32 acc, `
 - **Expert quant split (checkpoint ground truth):**
   - Layers **`0..19` (44 visits, including all 36 looped visits)**: **NVFP4** (`w13`: `2304×1152` U8 + `2304×144` FP8 scale; `w2`: `2304×576` U8 + `2304×72` FP8 scale = **`4,478,984 B`** / active expert = **`35.83 MB`** for top-8).
   - Layers **`20..23` (4 suffix visits)**: **MXFP8** (`w13`: `2304×2304` FP8 + `2304×72` U8 scale; `w2`: `2304×1152` FP8 + `2304×36` U8 scale = **`8,211,456 B`** / active expert = **`65.69 MB`** for top-8).
-- **Concatenated `wproj` rows (`weights.cpp`):** `8,600` rows on local layers (`wq 3072 + wgate 3072 + wr 384 + wsink 24 + wk 1024 + wv 1024`) and `8,664` rows on full layers (`+ wk_dyn 32 + wv_dyn 32`). Dense `int8`/`fp8` stores `1 B/elem + 4 B/row` FP32 scale.
+- **Concatenated `wproj` rows (`load.cpp`):** `8,600` rows on local layers (`wq 3072 + wgate 3072 + wr 384 + wsink 24 + wk 1024 + wv 1024`) and `8,664` rows on full layers (`+ wk_dyn 32 + wv_dyn 32`). Dense `int8`/`fp8` stores `1 B/elem + 4 B/row` FP32 scale.
 
 ### 3.2 Per-Token Active Bytes Breakdown (`w = 1`, Top-8 Experts, 48 Visits)
 

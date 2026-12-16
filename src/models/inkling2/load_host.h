@@ -2,7 +2,7 @@
 
 #include "core/checkpoint.h"
 #include "models/inkling2/arch.h"
-#include "models/inkling2/name_map.h"
+#include "models/inkling2/names.h"
 
 #include <string_view>
 #include <vector>

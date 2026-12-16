@@ -10,7 +10,7 @@
 #include "lora/lora.h"
 #include "models/common/host_table.h"
 #include "models/common/weight_helpers.h"
-#include "models/deepseek/name_map.h"
+#include "models/deepseek/names.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

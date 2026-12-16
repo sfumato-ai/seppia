@@ -1,4 +1,4 @@
-#include "models/deepseek/name_map.h"
+#include "models/deepseek/names.h"
 
 #include "core/check.h"
 

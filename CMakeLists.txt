@@ -248,10 +248,10 @@ target_link_libraries(seppia_lora_host PUBLIC seppia_core_host)
 target_link_libraries(seppia_lora_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_inkling2_host
-  src/models/inkling2/gguf_load.cpp
-  src/models/inkling2/name_map.cpp
+  src/models/inkling2/load_host.cpp
+  src/models/inkling2/names.cpp
   src/models/inkling2/probe.cpp
-  src/models/inkling2/prompt_format.cpp
+  src/models/inkling2/prompt.cpp
 )
 target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text seppia_lora_host)
 target_link_libraries(seppia_model_inkling2_host PRIVATE nlohmann_json::nlohmann_json)
@@ -259,16 +259,16 @@ target_link_libraries(seppia_model_inkling2_host PRIVATE nlohmann_json::nlohmann
 seppia_static_library(seppia_model_qwen4_host
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
-  src/models/qwen4/prompt_format.cpp
+  src/models/qwen4/prompt.cpp
 )
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_deepseek_host
   src/models/deepseek/engram_host.cpp
-  src/models/deepseek/name_map.cpp
+  src/models/deepseek/names.cpp
   src/models/deepseek/probe.cpp
-  src/models/deepseek/prompt_format.cpp
+  src/models/deepseek/prompt.cpp
 )
 target_link_libraries(seppia_model_deepseek_host PUBLIC seppia_core_host seppia_text)
 target_link_libraries(seppia_model_deepseek_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
@@ -318,7 +318,7 @@ seppia_link(seppia_engine_host PUBLIC
 seppia_static_library(seppia_serve
   src/serve/admin.cpp
   src/serve/anthropic.cpp
-  src/serve/async_server.cpp
+  src/serve/reactor.cpp
   src/serve/chat.cpp
   src/serve/completions.cpp
   src/serve/http.cpp
@@ -328,7 +328,7 @@ seppia_static_library(seppia_serve
   src/serve/protocol.cpp
   src/serve/responses.cpp
   src/serve/router.cpp
-  src/serve/stats_history.cpp
+  src/serve/history.cpp
   src/serve/telemetry.cpp
   src/serve/trace.cpp
 )
@@ -615,7 +615,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/inkling2/spec.cpp
     src/models/inkling2/state.cpp
     src/models/inkling2/vision.cpp
-    src/models/inkling2/weights.cpp
+    src/models/inkling2/load.cpp
     src/models/inkling2/kernels/draft/attention.cu
     src/models/inkling2/kernels/draft/block.cu
     src/models/inkling2/kernels/draft/fold.cu
@@ -654,10 +654,10 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_model_qwen4
     src/models/qwen4/batch.cpp
-    src/models/qwen4/batch_pool.cpp
+    src/models/qwen4/state.cpp
     src/models/qwen4/forward.cpp
-    src/models/qwen4/kernels.cu
-    src/models/qwen4/kernels_slots.cu
+    src/models/qwen4/kernels/ops.cu
+    src/models/qwen4/kernels/slots.cu
     src/models/qwen4/load.cpp
     src/models/qwen4/mtp.cpp
     src/models/qwen4/mtp_slots.cpp

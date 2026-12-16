@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/inkling2/prompt_format.h"
+#include "models/inkling2/prompt.h"
 #include "test_chat_format.h"
 
 #include <array>

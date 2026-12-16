@@ -4,7 +4,7 @@
 #include "serve/chat.h"
 #include "serve/metrics.h"
 #include "serve/router.h"
-#include "serve/stats_history.h"
+#include "serve/history.h"
 
 #include <cstdint>
 #include <memory>

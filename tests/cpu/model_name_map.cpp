@@ -1,7 +1,7 @@
 #include "core/safetensors.h"
 #include "lora/lora.h"
 #include "models/inkling2/arch.h"
-#include "models/inkling2/name_map.h"
+#include "models/inkling2/names.h"
 #include "test_support.h"
 
 #include <cstdio>

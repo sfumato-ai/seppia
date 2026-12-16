@@ -1,4 +1,4 @@
-#include "models/deepseek/prompt_format.h"
+#include "models/deepseek/prompt.h"
 
 namespace seppia::models::deepseek {
 namespace {

@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "serve/admin_ui.h"
-#include "serve/async_server.h"
+#include "serve/reactor.h"
 #include "serve/auth.h"
 #include "serve/i18n.h"
 #include "serve/protocol.h"

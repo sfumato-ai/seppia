@@ -1,4 +1,4 @@
-#include "models/inkling2/prompt_format.h"
+#include "models/inkling2/prompt.h"
 
 namespace seppia::models::inkling2 {
 
