@@ -32,9 +32,9 @@ __global__ void __launch_bounds__(256)
 s8tc_prep_down_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __restrict__ idx, int m,
                       int inter, int top_k, uint32_t* __restrict__ inter_qs,
                       float2* __restrict__ inter_ds, S8tcWorklist* __restrict__ wl) {
-    __shared__ int s_uexp[k_s8tc_max_slots];
-    __shared__ uint64_t s_umask[k_s8tc_max_slots];
-    __shared__ int s_sorted_slot[k_s8tc_max_slots];
+    __shared__ int s_uexp[k_s8tc_m1_max_slots];
+    __shared__ uint64_t s_umask[k_s8tc_m1_max_slots];
+    __shared__ int s_sorted_slot[k_s8tc_m1_max_slots];
     __shared__ int s_nuniq;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -173,7 +173,7 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, int m, int hidden, i
 
     const int tid = static_cast<int>(threadIdx.x);
     const int tile = static_cast<int>(blockIdx.x);
-    const int mi = tid >> 4;
+    const int mi = static_cast<int>(blockIdx.y) * k_max_m + (tid >> 4);
     const int r = tid & 15;
     const int ch = tile * 16 + r;
 
@@ -191,7 +191,7 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, int m, int hidden, i
         if (conv_w == nullptr) {
             out[static_cast<std::size_t>(mi) * hidden + ch] = rounded;
         } else {
-            sbuf[mi][r] = rounded;
+            sbuf[tid >> 4][r] = rounded;
         }
     }
     if (conv_w != nullptr) {
@@ -214,8 +214,8 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
 
     extern __shared__ __align__(16) uint8_t dyn_smem[];
-    __shared__ int uexp[k_s8tc_max_slots];
-    __shared__ float swts[k_s8tc_max_slots];
+    __shared__ int uexp[k_s8tc_m1_max_slots];
+    __shared__ float swts[k_s8tc_m1_max_slots];
     __shared__ float wred[k_warps][k_max_m][16];
     __shared__ float sbuf[k_max_m][16];
 
@@ -314,12 +314,13 @@ void launch_down_reduce(const float* part_f32, int m, const float* conv_w, float
                         const LaunchPolicy& policy, bool use_tree, const Shape& shape,
                         cudaStream_t stream) {
     const int n_tiles = down_tiles(shape.hidden);
+    const unsigned gy = static_cast<unsigned>(conv_w == nullptr ? ((m + k_max_m - 1) / k_max_m) : 1);
     dispatch_bool(use_tree, [&](auto tree_c) {
         constexpr bool k_tr = std::decay_t<decltype(tree_c)>::value;
-        CUDA_CHECK(pdl_launch(s8tc_down_reduce_kernel<k_tr>, dim3(static_cast<unsigned>(n_tiles)),
-                              dim3(128), 0, stream, policy.pdl, part_f32, m, shape.hidden,
-                              shape.top_k, conv_w, conv_state, out_f32, conv_hist_f32,
-                              active_tree_mask));
+        CUDA_CHECK(pdl_launch(s8tc_down_reduce_kernel<k_tr>,
+                              dim3(static_cast<unsigned>(n_tiles), gy), dim3(128), 0, stream,
+                              policy.pdl, part_f32, m, shape.hidden, shape.top_k, conv_w,
+                              conv_state, out_f32, conv_hist_f32, active_tree_mask));
     });
 }
 
@@ -370,7 +371,7 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
 }  // namespace
 
 bool supports_fused_s8tc_decode(const Expert& expert, int m, const Shape& shape) noexcept {
-    if (m <= 1 || m > k_max_decode_m) return false;
+    if (m <= 1 || m > k_s8tc_max_decode_m) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }
@@ -443,7 +444,7 @@ void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(supports_moe_s8tc(expert.w2_format, shape.hidden, shape.inter),
                  "moe::down(s8tc): unsupported format or shape");
-    SEPPIA_CHECK(m * shape.top_k <= k_s8tc_max_slots, "moe::down(s8tc): m * top_k exceeds 64");
+    SEPPIA_CHECK(m * shape.top_k <= k_s8tc_m1_max_slots, "moe::down(s8tc): m * top_k exceeds 64");
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const bool use_tree = tree_mask != nullptr && m > 1;
     const uint8_t* active_tree = use_tree ? tree_mask : nullptr;

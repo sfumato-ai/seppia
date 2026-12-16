@@ -10,96 +10,66 @@
 
 namespace seppia::draft {
 
-inline constexpr int k_cost_buckets = static_cast<int>(models::k_slot_buckets.size());
-inline constexpr int k_plain_warmup_rounds = 4;
-inline constexpr int k_spec_warmup_rounds = 8;
-inline constexpr int k_reprobe_interval_rounds = 128;
-inline constexpr int k_reprobe_rounds = 4;
-inline constexpr int k_baseline_refresh_rounds = 300;
-inline constexpr float k_spec_shutoff_ratio = 0.98f;
-inline constexpr int k_cost_window_samples = 16;
+struct DraftCostObs {
+    int verify_rows = 0;
+    double step_ms = 0.0;
+};
+static_assert(std::is_trivially_copyable_v<DraftCostObs>);
+static_assert(!std::is_polymorphic_v<DraftCostObs>);
 
-class CostLearner {
+class DraftCostModel {
   public:
+    void configure(int experts, int top_k) noexcept;
     void reset() noexcept;
 
-    void record_step(int bucket_idx, Source source, double step_ms, int active_slots,
-                     int total_accepted_tokens, bool was_graph_capture) noexcept;
+    void observe_verify(int rows, double verify_ms, bool was_graph_capture = false) noexcept;
+    void observe_draft(double draft_ms) noexcept;
 
-    bool needs_plain_calibration(int bucket_idx) const noexcept;
-    bool is_enabled(int bucket_idx, Source source) const noexcept;
-    bool is_reprobing(int bucket_idx, Source source) const noexcept;
-    double plain_metric(int bucket_idx) const noexcept;
-    double spec_metric(int bucket_idx, Source source) const noexcept;
+    double expected_unique_experts(int rows) const noexcept;
+    double predict_verify_ms(int rows) const noexcept;
+    double draft_ms() const noexcept { return draft_ms_; }
+    bool is_fitted() const noexcept { return fitted_; }
+    int sample_count() const noexcept { return hist_count_; }
 
   private:
-    struct Ring {
-        std::array<double, k_cost_window_samples> samples{};
-        int count = 0;
-        int head = 0;
+    static constexpr int k_hist_cap = 24;
+    void refit_nnls() noexcept;
 
-        void push(double v) noexcept;
-        void clear() noexcept {
-            count = 0;
-            head = 0;
-        }
-        double trimmed_mean() const noexcept;
-    };
-
-    struct SourceState {
-        Ring ring{};
-        int measured_rounds = 0;
-        int rounds_since_baseline = 0;
-        int plain_rounds_while_off = 0;
-        int reprobe_remaining = 0;
-        bool disabled = false;
-        bool shutoff_noted = false;
-    };
-
-    struct BucketState {
-        Ring plain_ring{};
-        int plain_warmup_remaining = k_plain_warmup_rounds;
-        std::array<SourceState, 2> sources{};
-    };
-
-    static constexpr int source_index(Source s) noexcept {
-        return s == Source::neural ? 0 : (s == Source::suffix ? 1 : -1);
-    }
-
-    std::array<BucketState, k_cost_buckets> buckets_{};
+    int experts_ = 256;
+    int top_k_ = 8;
+    double a_ms_ = 0.0;
+    double b_ms_ = 0.0;
+    double c_ms_ = 0.0;
+    double draft_ms_ = 0.0;
+    bool has_draft_obs_ = false;
+    std::array<DraftCostObs, k_hist_cap> hist_{};
+    int hist_count_ = 0;
+    int hist_cursor_ = 0;
+    bool fitted_ = false;
 };
 
-struct SlotPlanInput {
+struct SlotDraftCandidate {
     int32_t slot_id = -1;
-    int32_t seq_tokens = 0;
-    int32_t rem_tokens = 0;
-    int32_t rem_ctx_tokens = 0;
-    int32_t neural_synced_pos = -1;
-    int32_t max_draft_tokens = 0;
-    float expected_accept = 1.0f;
-    bool has_logprobs = false;
-    bool has_constraint = false;
+    int32_t max_allowed_drafts = 0;
+    int32_t proposed_count = 0;
+    bool has_neural = false;
+    bool has_suffix = false;
+    const float* step_probs = nullptr;
 };
-static_assert(std::is_trivially_copyable_v<SlotPlanInput>);
-static_assert(!std::is_polymorphic_v<SlotPlanInput>);
+static_assert(std::is_trivially_copyable_v<SlotDraftCandidate>);
+static_assert(!std::is_polymorphic_v<SlotDraftCandidate>);
 
-struct Plan {
-    Source source = Source::none;
-    int bucket_slots = 1;
-    int verify_bucket_rows = 0;
-    int active_slots = 0;
+struct BatchWindowPlan {
+    std::array<int32_t, models::k_max_active_slots> chosen_drafts{};
     int total_rows = 0;
-    bool wants_neural_reanchor = false;
-    std::array<int32_t, models::k_max_active_slots> draft_tokens{};
+    int verify_bucket_rows = 0;
+    bool use_spec = false;
 };
-static_assert(std::is_trivially_copyable_v<Plan>);
-static_assert(!std::is_polymorphic_v<Plan>);
+static_assert(std::is_trivially_copyable_v<BatchWindowPlan>);
+static_assert(!std::is_polymorphic_v<BatchWindowPlan>);
 
-class Planner {
-  public:
-    static Plan build(const models::BatchSpec& spec, const SlotCaps& caps,
-                      const CostLearner& learner, std::span<const SlotPlanInput> slots,
-                      bool allow_multi_slot_spec = true) noexcept;
-};
+BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots,
+                                  const DraftCostModel& cost, int max_verify_rows,
+                                  float min_cum_prob = 0.15f) noexcept;
 
 }  // namespace seppia::draft

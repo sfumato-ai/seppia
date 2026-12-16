@@ -487,6 +487,21 @@ router_generic_topk_kernel(const float* __restrict__ logits, const float* __rest
 }
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    if (args.m > k_max_decode_m && args.m <= 32) {
+        for (int off = 0; off < args.m; off += k_max_decode_m) {
+            Router sub = args;
+            sub.m = std::min(k_max_decode_m, args.m - off);
+            sub.x_bf16 = static_cast<const uint16_t*>(args.x_bf16) +
+                         static_cast<std::size_t>(off) * static_cast<std::size_t>(args.hidden);
+            sub.idx = args.idx + static_cast<std::size_t>(off) * static_cast<std::size_t>(args.top_k);
+            sub.wts = args.wts + static_cast<std::size_t>(off) * static_cast<std::size_t>(args.top_k);
+            if (args.extra_row_out_bf16 != nullptr) {
+                sub.extra_row_out_bf16 = static_cast<uint16_t*>(args.extra_row_out_bf16) + off;
+            }
+            router(sub, facts, paths, stream);
+        }
+        return;
+    }
     SEPPIA_CHECK(args.m >= 1 && args.m <= k_max_decode_m, "dense::router: m must be in 1..8");
     SEPPIA_CHECK(args.hidden > 0 && args.experts > 0 &&
                      args.experts <= common::k_max_generic_topk_experts && args.top_k > 0 &&

@@ -778,7 +778,7 @@ void Inkling2Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
     dense::head(xf.data, R, weights_->unembed, state_->dev_batch_logits, cfg_.facts, no_pdl_paths,
                 c.stream);
     state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, k_logits_stride, req,
-                                                c.stream);
+                                                c.stream, key.sampler.has_modifiers);
 
     const int32_t* const accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev();
     if (is_spec) {
@@ -872,7 +872,7 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
     key.kv_format = state_->kv_format;
 
     bool was_capture = false;
-    const bool use_graph = req.allow_graph && cfg_.use_cuda_graphs && !key.sampler.has_modifiers;
+    const bool use_graph = req.allow_graph && cfg_.use_cuda_graphs;
     if (use_graph) {
         const auto r = model::capture_or_replay(batch_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(state_->batch_scratch_arena.data(),

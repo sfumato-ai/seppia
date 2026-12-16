@@ -1,7 +1,9 @@
+#include "models/common/batch.h"
 #include "models/common/spec_policy.h"
 #include "models/common/suffix.h"
 #include "test_support.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -12,174 +14,134 @@ namespace {
 using namespace seppia;
 using namespace seppia::draft;
 
-void test_cost_learner_solo_c1_never_disabled() {
-    CostLearner learner;
-    const int b1 = models::slot_bucket_index(1);
-    SEPPIA_TEST_EQ(b1, 0);
-    SEPPIA_TEST_CHECK(!learner.needs_plain_calibration(b1));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::neural));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::suffix));
-
-    for (int i = 0; i < k_plain_warmup_rounds; ++i) {
-        learner.record_step(b1, Source::none, 2.0, 1, 1, false);
+void test_verify_bucket_exact_1_to_32() {
+    for (int r = 1; r <= 32; ++r) {
+        SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(r), r);
     }
-    for (int i = 0; i < k_spec_warmup_rounds * 4; ++i) {
-        learner.record_step(b1, Source::neural, 50.0, 1, 1, false);
-        learner.record_step(b1, Source::suffix, 50.0, 1, 1, false);
-    }
-    SEPPIA_TEST_CHECK(!learner.needs_plain_calibration(b1));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::neural));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b1, Source::suffix));
+    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(33), 40);
+    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(40), 40);
+    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(41), 48);
+    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(64), 64);
+    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(128), 128);
 }
 
-void test_cost_learner_warmup_capture_skip_and_shutoff() {
-    CostLearner learner;
-    const int b = models::slot_bucket_index(4);
+void test_draft_cost_model_prior_and_nnls() {
+    DraftCostModel model;
+    model.configure(256, 8);
 
-    SEPPIA_TEST_CHECK(learner.needs_plain_calibration(b));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b, Source::neural));
+    SEPPIA_TEST_NEAR(model.expected_unique_experts(0), 0.0, 1e-9);
+    SEPPIA_TEST_NEAR(model.expected_unique_experts(1), 8.0, 1e-6);
+    const double u4 = model.expected_unique_experts(4);
+    const double u16 = model.expected_unique_experts(16);
+    SEPPIA_TEST_CHECK(u4 > 25.0 && u4 < 32.0);
+    SEPPIA_TEST_CHECK(u16 > u4 && u16 < 128.0);
 
-    learner.record_step(b, Source::none, 50.0, 4, 4, true);
-    SEPPIA_TEST_CHECK(learner.needs_plain_calibration(b));
+    model.observe_verify(4, 50.0, true);
+    SEPPIA_TEST_EQ(model.sample_count(), 0);
+    model.observe_verify(4, std::numeric_limits<double>::quiet_NaN(), false);
+    model.observe_verify(4, 0.0, false);
+    model.observe_verify(4, -3.0, false);
+    SEPPIA_TEST_EQ(model.sample_count(), 0);
 
-    for (int i = 0; i < k_plain_warmup_rounds; ++i) {
-        learner.record_step(b, Source::none, 10.0, 4, 4, false);
+    model.observe_verify(4, 5.0, false);
+    SEPPIA_TEST_EQ(model.sample_count(), 1);
+    SEPPIA_TEST_CHECK(!model.is_fitted());
+    SEPPIA_TEST_NEAR(model.predict_verify_ms(4), 5.0, 1e-4);
+
+    constexpr double k_a = 1.8;
+    constexpr double k_b = 0.06;
+    constexpr double k_c = 0.09;
+    model.reset();
+    model.configure(256, 8);
+    const std::array<int, 8> rows_seq = {4, 6, 8, 12, 16, 20, 24, 32};
+    for (int rep = 0; rep < 3; ++rep) {
+        for (int r : rows_seq) {
+            const double y = k_a + k_b * static_cast<double>(r) +
+                             k_c * model.expected_unique_experts(r);
+            model.observe_verify(r, y, false);
+        }
     }
-    SEPPIA_TEST_CHECK(!learner.needs_plain_calibration(b));
-    SEPPIA_TEST_NEAR(learner.plain_metric(b), 10.0, 1e-6);
-
-    learner.record_step(b, Source::neural, std::numeric_limits<double>::quiet_NaN(), 4, 8, false);
-    learner.record_step(b, Source::neural, 0.0, 4, 8, false);
-    learner.record_step(b, Source::neural, -5.0, 4, 8, false);
-    SEPPIA_TEST_CHECK(learner.is_enabled(b, Source::neural));
-
-    for (int i = 0; i < k_spec_warmup_rounds; ++i) {
-        learner.record_step(b, Source::neural, 20.0, 4, 6, false);
+    SEPPIA_TEST_CHECK(model.is_fitted());
+    SEPPIA_TEST_EQ(model.sample_count(), 24);
+    for (int r : {1, 4, 10, 16, 28, 32}) {
+        const double truth =
+            k_a + k_b * static_cast<double>(r) + k_c * model.expected_unique_experts(r);
+        SEPPIA_TEST_NEAR(model.predict_verify_ms(r), truth, 1e-3);
     }
-    SEPPIA_TEST_CHECK(!learner.is_enabled(b, Source::neural));
-    SEPPIA_TEST_NEAR(learner.spec_metric(b, Source::neural), 80.0 / 6.0, 1e-6);
-    SEPPIA_TEST_CHECK(learner.is_enabled(b, Source::suffix));
 
-    for (int i = 0; i < k_reprobe_interval_rounds - 1; ++i) {
-        learner.record_step(b, Source::none, 10.0, 4, 4, false);
-    }
-    SEPPIA_TEST_CHECK(!learner.is_reprobing(b, Source::neural));
-    learner.record_step(b, Source::none, 10.0, 4, 4, false);
-    SEPPIA_TEST_CHECK(learner.is_reprobing(b, Source::neural));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b, Source::neural));
+    model.observe_draft(1.0);
+    SEPPIA_TEST_NEAR(model.draft_ms(), 1.0, 1e-6);
+    model.observe_draft(2.0);
+    SEPPIA_TEST_NEAR(model.draft_ms(), 1.2, 1e-6);
+    model.observe_draft(-1.0);
+    SEPPIA_TEST_NEAR(model.draft_ms(), 1.2, 1e-6);
 
-    for (int i = 0; i < k_reprobe_rounds; ++i) {
-        learner.record_step(b, Source::neural, 10.0, 4, 12, false);
-    }
-    SEPPIA_TEST_CHECK(!learner.is_reprobing(b, Source::neural));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b, Source::neural));
-
-    learner.reset();
-    SEPPIA_TEST_CHECK(learner.needs_plain_calibration(b));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b, Source::neural));
+    model.reset();
+    SEPPIA_TEST_CHECK(!model.is_fitted());
+    SEPPIA_TEST_EQ(model.sample_count(), 0);
+    SEPPIA_TEST_NEAR(model.draft_ms(), 0.0, 1e-9);
 }
 
-void test_cost_learner_baseline_refresh() {
-    CostLearner learner;
-    const int b = models::slot_bucket_index(8);
-    for (int i = 0; i < k_plain_warmup_rounds; ++i) {
-        learner.record_step(b, Source::none, 10.0, 8, 8, false);
+void test_plan_batch_window_marginal_gain_and_gating() {
+    DraftCostModel model;
+    model.configure(256, 8);
+    for (int r : {4, 8, 12, 16, 20, 24}) {
+        const double y = 2.0 + 0.05 * static_cast<double>(r) +
+                         0.06 * model.expected_unique_experts(r);
+        model.observe_verify(r, y, false);
     }
-    SEPPIA_TEST_CHECK(!learner.needs_plain_calibration(b));
+    model.observe_draft(0.6);
 
-    for (int i = 0; i < k_baseline_refresh_rounds; ++i) {
-        learner.record_step(b, Source::neural, 10.0, 8, 24, false);
-    }
-    SEPPIA_TEST_CHECK(learner.needs_plain_calibration(b));
-    SEPPIA_TEST_CHECK(learner.is_enabled(b, Source::neural));
-}
+    const std::array<float, 4> high_p = {0.95f, 0.90f, 0.85f, 0.80f};
+    const std::array<float, 4> med_p = {0.80f, 0.60f, 0.30f, 0.10f};
+    const std::array<float, 4> low_p = {0.10f, 0.10f, 0.10f, 0.10f};
 
-void test_planner_selection_and_gating() {
-    models::BatchSpec spec{};
-    spec.max_slots = 64;
-    spec.max_neural_spec_slots = 32;
-    spec.max_suffix_spec_slots = 64;
-    spec.max_spec_verify_rows = 128;
+    std::array<SlotDraftCandidate, 4> slots = {
+        SlotDraftCandidate{0, 4, 4, true, false, high_p.data()},
+        SlotDraftCandidate{1, 4, 4, true, false, med_p.data()},
+        SlotDraftCandidate{2, 4, 4, true, false, low_p.data()},
+        SlotDraftCandidate{3, 0, 4, true, false, high_p.data()},
+    };
 
-    SlotCaps caps{32, 64, 3};
-    CostLearner learner;
-    const int b4 = models::slot_bucket_index(4);
-    for (int i = 0; i < k_plain_warmup_rounds; ++i) {
-        learner.record_step(b4, Source::none, 10.0, 4, 4, false);
-    }
+    const BatchWindowPlan plan = plan_batch_window(slots, model, 32);
+    SEPPIA_TEST_CHECK(plan.use_spec);
+    SEPPIA_TEST_CHECK(plan.chosen_drafts[0] >= 3);
+    SEPPIA_TEST_CHECK(plan.chosen_drafts[1] >= 1 && plan.chosen_drafts[1] <= plan.chosen_drafts[0]);
+    SEPPIA_TEST_EQ(plan.chosen_drafts[2], 0);
+    SEPPIA_TEST_EQ(plan.chosen_drafts[3], 0);
+    SEPPIA_TEST_EQ(plan.total_rows, 4 + plan.chosen_drafts[0] + plan.chosen_drafts[1]);
+    SEPPIA_TEST_EQ(plan.verify_bucket_rows, models::pick_verify_bucket_rows(plan.total_rows));
 
-    std::vector<SlotPlanInput> slots(4);
-    for (int i = 0; i < 4; ++i) {
-        slots[static_cast<std::size_t>(i)] = SlotPlanInput{
-            .slot_id = i,
-            .seq_tokens = 128,
-            .rem_tokens = 64,
-            .rem_ctx_tokens = 512,
-            .neural_synced_pos = 128,
-            .max_draft_tokens = 3,
-            .expected_accept = 2.0f,
-        };
-    }
+    DraftCostModel slow_draft = model;
+    for (int i = 0; i < 32; ++i) slow_draft.observe_draft(25.0);
+    const BatchWindowPlan plain = plan_batch_window(slots, slow_draft, 32);
+    SEPPIA_TEST_CHECK(!plain.use_spec);
+    SEPPIA_TEST_EQ(plain.verify_bucket_rows, 0);
+    SEPPIA_TEST_EQ(plain.total_rows, 4);
 
-    const Plan p_neural = Planner::build(spec, caps, learner, slots, true);
-    SEPPIA_TEST_CHECK(p_neural.source == Source::neural);
-    SEPPIA_TEST_EQ(p_neural.bucket_slots, 4);
-    SEPPIA_TEST_EQ(p_neural.active_slots, 4);
-    SEPPIA_TEST_EQ(p_neural.total_rows, 16);
-    SEPPIA_TEST_EQ(p_neural.verify_bucket_rows, 16);
-    SEPPIA_TEST_CHECK(!p_neural.wants_neural_reanchor);
-    for (int i = 0; i < 4; ++i) SEPPIA_TEST_EQ(p_neural.draft_tokens[static_cast<std::size_t>(i)], 3);
+    std::array<SlotDraftCandidate, 4> suffix_slots = {
+        SlotDraftCandidate{0, 4, 4, false, true, high_p.data()},
+        SlotDraftCandidate{1, 4, 4, false, true, high_p.data()},
+        SlotDraftCandidate{2, 4, 4, false, true, high_p.data()},
+        SlotDraftCandidate{3, 4, 4, false, true, high_p.data()},
+    };
+    const BatchWindowPlan suf_plan = plan_batch_window(suffix_slots, slow_draft, 32);
+    SEPPIA_TEST_CHECK(suf_plan.use_spec);
+    SEPPIA_TEST_CHECK(suf_plan.total_rows > 4);
 
-    for (auto& s : slots) s.max_draft_tokens = 7;
-    const Plan p_c4_capped = Planner::build(spec, caps, learner, slots, true);
-    SEPPIA_TEST_CHECK(p_c4_capped.source == Source::neural);
-    SEPPIA_TEST_EQ(p_c4_capped.total_rows, 16);
-    SEPPIA_TEST_EQ(p_c4_capped.verify_bucket_rows, 16);
-    for (int i = 0; i < 4; ++i) SEPPIA_TEST_EQ(p_c4_capped.draft_tokens[static_cast<std::size_t>(i)], 3);
-    for (auto& s : slots) s.max_draft_tokens = 3;
-
-    slots[1].neural_synced_pos = 120;
-    const Plan p_reanchor = Planner::build(spec, caps, learner, slots, true);
-    SEPPIA_TEST_CHECK(p_reanchor.wants_neural_reanchor);
-    slots[1].neural_synced_pos = 128;
-
-    const Plan p_disabled = Planner::build(spec, caps, learner, slots, false);
-    SEPPIA_TEST_CHECK(p_disabled.source == Source::none);
-    SEPPIA_TEST_EQ(p_disabled.verify_bucket_rows, 0);
-
-    for (auto& s : slots) s.has_logprobs = true;
-    const Plan p_lp = Planner::build(spec, caps, learner, slots, true);
-    SEPPIA_TEST_CHECK(p_lp.source == Source::none);
-    for (auto& s : slots) s.has_logprobs = false;
-
-    for (int i = 0; i < k_spec_warmup_rounds; ++i) {
-        learner.record_step(b4, Source::neural, 40.0, 4, 4, false);
-    }
-    SEPPIA_TEST_CHECK(!learner.is_enabled(b4, Source::neural));
-    const Plan p_fallback_suffix = Planner::build(spec, caps, learner, slots, true);
-    SEPPIA_TEST_CHECK(p_fallback_suffix.source == Source::suffix);
-    SEPPIA_TEST_CHECK(p_fallback_suffix.verify_bucket_rows > 0);
-
-    std::vector<SlotPlanInput> slots_48(48);
-    const int b64 = models::slot_bucket_index(64);
-    for (int i = 0; i < k_plain_warmup_rounds; ++i) {
-        learner.record_step(b64, Source::none, 10.0, 48, 48, false);
-    }
-    for (int i = 0; i < 48; ++i) {
-        slots_48[static_cast<std::size_t>(i)] = SlotPlanInput{
-            .slot_id = i,
-            .seq_tokens = 64,
-            .rem_tokens = 16,
-            .rem_ctx_tokens = 512,
-            .neural_synced_pos = 64,
-            .max_draft_tokens = 3,
-        };
-    }
-    const Plan p_suffix_48 = Planner::build(spec, caps, learner, slots_48, true);
-    SEPPIA_TEST_CHECK(p_suffix_48.source == Source::suffix);
-    SEPPIA_TEST_EQ(p_suffix_48.bucket_slots, 64);
-    SEPPIA_TEST_CHECK(p_suffix_48.total_rows <= spec.max_spec_verify_rows);
-    SEPPIA_TEST_CHECK(p_suffix_48.verify_bucket_rows <= spec.max_spec_verify_rows);
+    const std::array<float, 1> one_p = {0.95f};
+    std::array<SlotDraftCandidate, 6> partial_slots = {
+        SlotDraftCandidate{0, 1, 1, false, true, one_p.data()},
+        SlotDraftCandidate{1, 0, 0, false, false, nullptr},
+        SlotDraftCandidate{2, 0, 0, false, false, nullptr},
+        SlotDraftCandidate{3, 0, 0, false, false, nullptr},
+        SlotDraftCandidate{4, 0, 0, false, false, nullptr},
+        SlotDraftCandidate{5, 0, 0, false, false, nullptr},
+    };
+    const BatchWindowPlan partial_plan = plan_batch_window(partial_slots, model, 32);
+    SEPPIA_TEST_CHECK(partial_plan.use_spec);
+    SEPPIA_TEST_EQ(partial_plan.total_rows, 7);
+    SEPPIA_TEST_EQ(partial_plan.verify_bucket_rows, 8);
 }
 
 void test_suffix_slot_pool_64_slots_isolation() {
@@ -231,16 +193,19 @@ void test_suffix_slot_pool_64_slots_isolation() {
     pool.propose_slots(std::span<const ProposeSlot>(&req17, 1), single_tok, single_conf, single_cnt,
                        k_stride);
     SEPPIA_TEST_EQ(single_cnt[0], 0);
+
+    SEPPIA_TEST_EQ(pool.slot(0).size(), std::size_t{12});
+    pool.reset_slot(0);
+    SEPPIA_TEST_EQ(pool.slot(0).size(), std::size_t{0});
 }
 
 }  // namespace
 
 int main() {
     return seppia::test::run("spec_policy", [] {
-        test_cost_learner_solo_c1_never_disabled();
-        test_cost_learner_warmup_capture_skip_and_shutoff();
-        test_cost_learner_baseline_refresh();
-        test_planner_selection_and_gating();
+        test_verify_bucket_exact_1_to_32();
+        test_draft_cost_model_prior_and_nnls();
+        test_plan_batch_window_marginal_gain_and_gating();
         test_suffix_slot_pool_64_slots_isolation();
     });
 }

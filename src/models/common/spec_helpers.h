@@ -176,7 +176,8 @@ class SuffixHybridMixin : public Base {
 
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
-        return draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, out_tokens, temperature);
+        return draft::lookup_wide_suffix(solo_suffix(), aimd_, wide_max_tokens_, out_tokens,
+                                         temperature);
     }
 
     void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
@@ -185,32 +186,32 @@ class SuffixHybridMixin : public Base {
 
     void reset(Stream stream) override {
         inner_.reset(stream);
-        suffix_.reset();
+        suffix_pool_.reset_all();
         aimd_.reset();
     }
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override {
-        if (!tokens.empty()) suffix_.append(start_token_pos, tokens);
+        if (!tokens.empty()) solo_suffix().append(start_token_pos, tokens);
         inner_.note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
     }
 
     void finish_round(std::span<const int32_t> accepted_tokens,
                       const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
                       int first_accepted_pos, Stream stream) override {
-        if (!accepted_tokens.empty()) suffix_.append(first_accepted_pos, accepted_tokens);
+        if (!accepted_tokens.empty()) solo_suffix().append(first_accepted_pos, accepted_tokens);
         inner_.finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
                             first_accepted_pos, stream);
     }
 
     void save_checkpoint(Stream stream) override {
         inner_.save_checkpoint(stream);
-        suffix_.save_checkpoint();
+        solo_suffix().save_checkpoint();
     }
 
     void restore_checkpoint(Stream stream) override {
         inner_.restore_checkpoint(stream);
-        suffix_.restore_checkpoint();
+        solo_suffix().restore_checkpoint();
         aimd_.reset();
     }
 
@@ -232,8 +233,8 @@ class SuffixHybridMixin : public Base {
 
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
         if (!inner_.adopt_checkpoint(ctx_tokens, stream)) return false;
-        suffix_.reset();
-        suffix_.save_checkpoint();
+        solo_suffix().reset();
+        solo_suffix().save_checkpoint();
         aimd_.reset();
         return true;
     }
@@ -241,31 +242,29 @@ class SuffixHybridMixin : public Base {
     draft::SlotCaps slot_caps() const noexcept override {
         draft::SlotCaps caps = inner_.slot_caps();
         caps.max_suffix_slots =
-            suffix_pool_initialized_ ? suffix_pool_.slot_count() : kernels::k_max_active_slots;
+            suffix_pool_.multi_slot_initialized() ? suffix_pool_.slot_count()
+                                                  : kernels::k_max_active_slots;
         return caps;
     }
 
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override {
         inner_.init_slots(neural_slots, 0, stream);
-        (void)suffix_pool_.init(suffix_slots, &suffix_);
-        suffix_pool_initialized_ = true;
+        (void)suffix_pool_.init(suffix_slots);
     }
 
     void reset_slot(int32_t slot_id, Stream stream) override {
         inner_.reset_slot(slot_id, stream);
-        if (slot_id == 0) {
-            suffix_.reset();
-            aimd_.reset();
-        }
-        if (suffix_pool_initialized_) suffix_pool_.reset_slot(slot_id);
+        if (slot_id == 0) aimd_.reset();
+        suffix_pool_.reset_slot(slot_id);
+    }
+
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override {
+        inner_.retain_slot_prefix(slot_id, prefix_tokens, stream);
     }
 
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override {
-        if (!tokens.empty()) {
-            if (slot_id == 0) suffix_.append(start_token_pos, tokens);
-            if (suffix_pool_initialized_) suffix_pool_.observe_slot(slot_id, start_token_pos, tokens);
-        }
+        if (!tokens.empty()) suffix_pool_.observe_slot(slot_id, start_token_pos, tokens);
         inner_.observe_slot(slot_id, start_token_pos, tokens, taps_bf16_dev, stream);
     }
 
@@ -278,12 +277,37 @@ class SuffixHybridMixin : public Base {
             const auto off = static_cast<std::size_t>(s.offset_rows);
             const auto cnt = static_cast<std::size_t>(s.accepted_tokens);
             if (off + cnt > accepted_token_ids.size()) continue;
-            const auto tok_span = accepted_token_ids.subspan(off, cnt);
-            if (s.slot_id == 0) suffix_.append(s.start_pos, tok_span);
-            if (suffix_pool_initialized_) suffix_pool_.observe_slot(s.slot_id, s.start_pos, tok_span);
+            suffix_pool_.observe_slot(s.slot_id, s.start_pos, accepted_token_ids.subspan(off, cnt));
         }
         inner_.observe_slots(slots, accepted_token_ids, taps_bf16_dev, tap_row_stride_elems,
                              stream);
+    }
+
+    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
+                                                  std::span<const draft::ProposeSlot> slots,
+                                                  int verify_row_cap, Stream stream) override {
+        if (source == draft::Source::neural) {
+            return inner_.propose_slots_begin(source, slots, verify_row_cap, stream);
+        }
+        if (source == draft::Source::suffix) {
+            pending_suffix_slots_.assign(slots.begin(), slots.end());
+            return draft::BatchProposeHandle{static_cast<int32_t>(slots.size()),
+                                             draft::k_suffix_max_tokens, !slots.empty()};
+        }
+        return {};
+    }
+
+    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+                           std::span<float> out_confs, std::span<int32_t> out_counts,
+                           int slot_stride_tokens, Stream stream) override {
+        if (!pending_suffix_slots_.empty()) {
+            suffix_pool_.propose_slots(pending_suffix_slots_, out_tokens, out_confs, out_counts,
+                                       slot_stride_tokens);
+            pending_suffix_slots_.clear();
+            return;
+        }
+        inner_.propose_slots_end(handle, out_tokens, out_confs, out_counts, slot_stride_tokens,
+                                 stream);
     }
 
     void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
@@ -291,12 +315,8 @@ class SuffixHybridMixin : public Base {
                        std::span<int32_t> out_counts, int slot_stride_tokens,
                        Stream stream) override {
         if (source == draft::Source::suffix) {
-            if (suffix_pool_initialized_) {
-                suffix_pool_.propose_slots(slots, out_tokens, out_confs, out_counts,
-                                           slot_stride_tokens);
-            } else {
-                std::fill(out_counts.begin(), out_counts.end(), 0);
-            }
+            suffix_pool_.propose_slots(slots, out_tokens, out_confs, out_counts,
+                                       slot_stride_tokens);
             return;
         }
         if (source == draft::Source::neural) {
@@ -312,32 +332,33 @@ class SuffixHybridMixin : public Base {
     SuffixHybridMixin(std::string_view fp_tag, const draft::Settings& settings, int max_ctx_tokens,
                       int32_t placeholder_id, Args&&... inner_args)
         : inner_(std::forward<Args>(inner_args)...),
-          suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap), placeholder_id),
-          suffix_pool_(placeholder_id),
+          suffix_pool_(placeholder_id, std::max(max_ctx_tokens, draft::k_suffix_hist_cap)),
           placeholder_id_(placeholder_id),
           wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
                                                   settings.max_tokens)) {
         if (settings.suffix_corpus_path.has_value()) {
-            suffix_.load_corpus(*settings.suffix_corpus_path);
+            solo_suffix().load_corpus(*settings.suffix_corpus_path);
         }
         uint64_t fp = math::fnv1a64(fp_tag);
         fp = math::hash_combine(fp, inner_.fingerprint_hash());
-        fp = math::hash_combine(fp, suffix_.corpus_fingerprint());
+        fp = math::hash_combine(fp, solo_suffix().corpus_fingerprint());
         fingerprint_hash_ = fp;
     }
 
+    draft::SuffixIndex& solo_suffix() noexcept { return suffix_pool_.slot(0); }
+    const draft::SuffixIndex& solo_suffix() const noexcept { return suffix_pool_.slot(0); }
+
     std::optional<draft::SuffixMatch> strong_suffix_match(float temperature) const noexcept {
         if (temperature > 0.0f) return std::nullopt;
-        const draft::SuffixMatch m = suffix_.lookup(std::min(inner_.max_tokens(),
-                                                             draft::k_suffix_max_tokens));
+        const draft::SuffixMatch m =
+            solo_suffix().lookup(std::min(inner_.max_tokens(), draft::k_suffix_max_tokens));
         if (m.is_strong()) return m;
         return std::nullopt;
     }
 
     Inner inner_;
-    draft::SuffixIndex suffix_;
     draft::SuffixSlotPool suffix_pool_;
-    bool suffix_pool_initialized_ = false;
+    std::vector<draft::ProposeSlot> pending_suffix_slots_;
     draft::SuffixAimd aimd_{};
     int32_t placeholder_id_ = 0;
     int wide_max_tokens_ = draft::k_suffix_wide_max_tokens;

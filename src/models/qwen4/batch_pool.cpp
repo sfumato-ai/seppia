@@ -379,8 +379,7 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
     state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
 
     state_->batch_sampler.init(model_.vocab_size, slots, max_rows, 0.0f,
-                               kernels::head::pruned::k_max_rows,
-                               kernels::head::pruned::k_max_top_k);
+                               std::min(max_rows, 32), kernels::head::pruned::k_max_top_k);
 }
 
 void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
@@ -433,6 +432,7 @@ int Qwen4Runtime::shrink_kv_pages(int target_pages) {
 
 void Qwen4Runtime::reset_slot(int32_t slot_id) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots, "qwen4::reset_slot: invalid slot");
+    sync_pending_batch_commit();
     Stream s = stream_.get();
     for (int g = 0; g < state_->num_gdn; ++g) {
         const auto gi = static_cast<std::size_t>(g);
@@ -516,6 +516,7 @@ void Qwen4Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
     const int dst = resolve_phys_slot(*state_, dst_ref);
     const int src = resolve_phys_slot(*state_, src_ref);
     if (dst == src) return;
+    sync_pending_batch_commit();
     Stream s = stream_.get();
     for (int g = 0; g < state_->num_gdn; ++g) {
         const auto gi = static_cast<std::size_t>(g);

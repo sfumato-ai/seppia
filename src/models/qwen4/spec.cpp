@@ -93,14 +93,12 @@ void Qwen4Runtime::run_greedy_step1() {
 
 const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
     sync_pending_draft_prompt();
-    if (position < static_cast<int>(state_->token_history.size())) {
-        state_->token_history.resize(static_cast<std::size_t>(position));
-    }
     const std::array<int32_t, 1> tok{token};
     set_inputs(tok, position);
     const float* logits = run_step(1);
-    state_->token_history.push_back(token);
+    shift_slot_ple_prev(0, tok);
     state_->cur_pos = position + 1;
+    if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = state_->cur_pos;
     return logits;
 }
 
@@ -286,49 +284,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         ~DraftPromptSyncGuard() noexcept { rt->sync_pending_draft_prompt(); }
     } draft_prompt_guard{this};
 
-    if (static_cast<int>(prompt_ids.size()) == start_pos) {
-        state_->token_history.assign(prompt_ids.begin(), prompt_ids.end());
-    } else if (static_cast<int>(state_->token_history.size()) != start_pos) {
-        if (state_->has_ple && !state_->host_slot_ple_prev.empty()) {
-            state_->token_history.assign(static_cast<std::size_t>(start_pos), -1);
-            const int n_prev = std::min(k_max_ple_ngram - 1,
-                                        std::max(0, weights_->ple_table.params().ngram_size - 1));
-            const auto& prev = state_->host_slot_ple_prev[0];
-            for (int i = 0; i < n_prev && i < start_pos; ++i) {
-                state_->token_history[static_cast<std::size_t>(start_pos - n_prev + i)] =
-                    prev[static_cast<std::size_t>(i)];
-            }
-        } else {
-            state_->token_history.resize(static_cast<std::size_t>(start_pos), -1);
-        }
-    }
     state_->cur_pos = start_pos;
-
-    struct Slot0PleSyncGuard {
-        State* st;
-        int n_prev;
-        ~Slot0PleSyncGuard() noexcept {
-            if (st->has_ple && !st->host_slot_ple_prev.empty() && n_prev > 0) {
-                auto& prev = st->host_slot_ple_prev[0];
-                const int hlen = static_cast<int>(st->token_history.size());
-                for (int i = 0; i < n_prev; ++i) {
-                    const int idx = hlen - (n_prev - i);
-                    prev[static_cast<std::size_t>(i)] =
-                        (idx >= 0 && idx < hlen) ? st->token_history[static_cast<std::size_t>(idx)]
-                                                 : -1;
-                }
-            }
-            if (!st->host_slot_pos.empty()) {
-                st->host_slot_pos[0] = st->cur_pos;
-            }
-        }
-    } slot0_ple_sync{
-        state_.get(),
-        state_->has_ple
-            ? std::min(k_max_ple_ngram - 1,
-                       std::max(0, weights_->ple_table.params().ngram_size - 1))
-            : 0,
-    };
+    if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = start_pos;
 
     SpecStats stats{};
     if (max_new_tokens <= 0) {
@@ -557,9 +514,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
             if (k_draft == 0) {
                 int32_t single_tok = 0;
                 if (use_fast_greedy || use_fast_topk) {
-                    if (round_pos < static_cast<int>(state_->token_history.size())) {
-                        state_->token_history.resize(static_cast<std::size_t>(round_pos));
-                    }
                     const std::array<int32_t, 1> tok_arr{anchor};
                     set_inputs(tok_arr, round_pos);
                     if (use_fast_greedy) {
@@ -571,8 +525,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                                    sampler.params.top_k, sampler.params, rng,
                                                    state_->dev_argmax, stream_.get());
                     }
-                    state_->token_history.push_back(anchor);
+                    shift_slot_ple_prev(0, tok_arr);
                     state_->cur_pos = round_pos + 1;
+                    if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = state_->cur_pos;
                     pos = round_pos + 1;
                     CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
                                                sizeof(int32_t), cudaMemcpyDeviceToHost,
@@ -745,11 +700,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
         } else {
             commit_decode_deferred(keep_acc + 1, nullptr, nullptr, round_pos);
         }
-        for (int i = 0; i <= keep_acc; ++i) {
-            state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
-        }
+        shift_slot_ple_prev(
+            0, std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(keep_acc + 1)));
         pos = round_pos + keep_acc + 1;
         state_->cur_pos = pos;
+        if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = pos;
 
         if (pre_terminal) {
             drafter.finish_round(

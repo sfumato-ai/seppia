@@ -298,6 +298,34 @@ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, in
                              uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
                              TreeCommit* commit_out, int32_t* emitted_out, Stream stream);
 
+struct SlotModifierDesc {
+    const uint32_t* counts_dev = nullptr;
+    const int32_t* bias_ids_dev = nullptr;
+    const float* bias_vals_dev = nullptr;
+    PenaltyParams penalties{};
+    int32_t num_biases = 0;
+    bool has_penalties = false;
+};
+static_assert(std::is_trivially_copyable_v<SlotModifierDesc>);
+static_assert(!std::is_polymorphic_v<SlotModifierDesc>);
+
+void apply_slot_modifiers_slots(float* logits_dev, int bucket_slots, int vocab,
+                                int64_t logits_stride_elems, const SlotInput* slots_dev,
+                                const SlotModifierDesc* modifiers_dev,
+                                const int32_t* draft_tokens_dev, Stream stream);
+
+void verify_coupled_argmax_slots(const int32_t* target_argmax_dev, int bucket_slots, int vocab,
+                                 const SlotInput* slots_dev, const SlotSampling* sampling_dev,
+                                 const int32_t* draft_tokens_dev, int32_t* out_tokens_dev,
+                                 int32_t* out_accepted_dev, SlotError* out_errors_dev,
+                                 Stream stream);
+
+void verify_coupled_topk_slots(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                               int bucket_slots, int vocab, const SlotInput* slots_dev,
+                               const SlotSampling* sampling_dev, const int32_t* draft_tokens_dev,
+                               int32_t* out_tokens_dev, int32_t* out_accepted_dev,
+                               SlotError* out_errors_dev, Stream stream);
+
 void sample_slots(const float* logits_dev, int bucket_slots, int vocab, int64_t logits_stride_elems,
                   const SlotInput* slots_dev, const SlotSampling* sampling_dev,
                   const uint32_t* bitmasks_dev, int bitmask_stride_words,

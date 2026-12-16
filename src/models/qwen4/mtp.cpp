@@ -1445,9 +1445,9 @@ HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& sett
 draft::Proposal HybridMtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
                                           uint64_t seed, Stream stream) {
     const std::array<int32_t, 1> anchor_arr{draft::sanitize_token_id(anchor_token, placeholder_id_)};
-    suffix_.append(token_pos, anchor_arr);
+    solo_suffix().append(token_pos, anchor_arr);
     const bool stochastic = temperature > 0.0f;
-    const draft::SuffixMatch m = suffix_.lookup(suffix_max_tokens_);
+    const draft::SuffixMatch m = solo_suffix().lookup(suffix_max_tokens_);
     if (is_strong_suffix(m, stochastic)) {
         inner_.commit_pending_kv(anchor_token, token_pos - 1, stream);
         return inner_.override_proposal(
@@ -1479,9 +1479,9 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
                                           int first_verified_pos, float temperature, uint64_t seed,
                                           Stream stream) {
     SEPPIA_CHECK(!verified_tokens.empty(), "qwen4::hybrid_mtp::advance: verified_tokens is empty");
-    suffix_.append(first_verified_pos, verified_tokens);
+    solo_suffix().append(first_verified_pos, verified_tokens);
     const bool stochastic = temperature > 0.0f;
-    const draft::SuffixMatch m = suffix_.lookup(suffix_max_tokens_);
+    const draft::SuffixMatch m = solo_suffix().lookup(suffix_max_tokens_);
     if (is_strong_suffix(m, stochastic)) {
         inner_.commit_verified_kv(verified_tokens, verified_taps_bf16_dev, first_verified_pos - 1,
                                   stream);

@@ -176,7 +176,13 @@ class Sampler {
     void stage_request(const BatchRequest& req, Stream stream);
 
     void emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
-                               const BatchRequest& req, Stream stream);
+                               const BatchRequest& req, Stream stream,
+                               bool has_modifiers = true);
+
+    void emit_sample_argmax(const int32_t* argmax_dev, const BatchRequest& req, Stream stream);
+
+    void emit_sample_topk(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                          const BatchRequest& req, Stream stream);
 
     BatchResult download_and_commit(const BatchRequest& req, Stream stream,
                                     const float* logits_dev = nullptr,
@@ -222,6 +228,7 @@ class Sampler {
 
     SlotInput* dev_slot_inputs_ = nullptr;
     SlotSampling* dev_slot_sampling_ = nullptr;
+    kernels::head::SlotModifierDesc* dev_slot_modifiers_ = nullptr;
     int32_t* dev_draft_token_ids_ = nullptr;
     int32_t* dev_sampled_tokens_ = nullptr;
     int32_t* dev_slot_accepted_tokens_ = nullptr;
@@ -236,6 +243,7 @@ class Sampler {
 
     SlotInput* host_slot_inputs_ = nullptr;
     SlotSampling* host_slot_sampling_ = nullptr;
+    kernels::head::SlotModifierDesc* host_slot_modifiers_ = nullptr;
     int32_t* host_draft_token_ids_ = nullptr;
     int32_t* host_sampled_tokens_ = nullptr;
     int32_t* host_slot_accepted_tokens_ = nullptr;

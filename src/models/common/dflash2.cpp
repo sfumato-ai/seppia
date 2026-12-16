@@ -64,6 +64,9 @@ struct DraftView {
     weights::Dense succ_codebook{};
     std::span<const LayerWeights> layers;
     DeviceParams* params = nullptr;
+    BatchDeviceParams* batch_params = nullptr;
+    int batch_num_slots = 0;
+    int batch_block_size = 0;
     const __nv_bfloat16* embed_stage_dev = nullptr;
     const void* compact_q4_dev = nullptr;
     int compact_q4_prefix_vocab = 0;
@@ -182,7 +185,10 @@ weights::Dense slice_dense_rows(const weights::Dense& src, int row_begin, int ro
 
 void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     const Config& cfg = *v.cfg;
-    const int blk = cfg.block_size;
+    const bool batched = (v.batch_params != nullptr);
+    const int num_slots = batched ? v.batch_num_slots : 1;
+    const int blk = batched ? v.batch_block_size : cfg.block_size;
+    const int total_rows = num_slots * blk;
     const int hidden = cfg.hidden_size;
     const int q_dim = cfg.q_dim();
     const int kv_dim = cfg.kv_dim();
@@ -190,28 +196,32 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     const int conv_group = cfg.conv_group_size;
     const int conv_proj_out = cfg.conv_proj_out();
     const int conv_side_off = conv_taps * cfg.conv_num_groups();
-    const int num_pred = (v.max_tokens > 0) ? v.max_tokens : cfg.num_draft_tokens();
+    const int pred_per_slot =
+        batched ? (blk - 1) : ((v.max_tokens > 0) ? v.max_tokens : cfg.num_draft_tokens());
+    const int num_pred = num_slots * pred_per_slot;
     const int top_k = cfg.selector_top_k;
     const int rank = cfg.selector_rank;
     const int sliding = cfg.use_sliding_window ? cfg.sliding_window : 0;
 
-    auto residual = c.alloc<__nv_bfloat16>(blk, hidden);
-    auto h = c.alloc<__nv_bfloat16>(blk, hidden);
+    auto residual = c.alloc<__nv_bfloat16>(total_rows, hidden);
+    auto h = c.alloc<__nv_bfloat16>(total_rows, hidden);
 
     if (v.embed_stage_dev != nullptr) {
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(
                 residual.data, v.embed_stage_dev,
-                static_cast<std::size_t>(blk) * static_cast<std::size_t>(hidden) *
+                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(hidden) *
                     sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, c.stream));
             if (v.embed.has_norm()) {
-                seppia::kernels::norm::rms_norm(residual.data, v.embed.norm_w, blk, hidden,
+                seppia::kernels::norm::rms_norm(residual.data, v.embed.norm_w, total_rows, hidden,
                                                 v.embed.norm_eps, residual.data, c.stream);
             }
         }
     } else {
-        v.embed.forward(c, v.params ? v.params->block_ids : nullptr, blk, residual);
+        const int32_t* ids_dev =
+            batched ? v.batch_params->in.block_ids : (v.params ? v.params->block_ids : nullptr);
+        v.embed.forward(c, ids_dev, total_rows, residual);
     }
     v.layers[0].input_norm.forward(c, residual, h);
 
@@ -220,57 +230,73 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
 
         {
             auto attn_scope = c.scope();
-            auto conv_coeffs = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(blk, conv_proj_out)
+            auto conv_coeffs = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(total_rows, conv_proj_out)
                                                : nn::Tensor<__nv_bfloat16>{};
-            auto h_in = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(blk, hidden) : h;
+            auto h_in = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(total_rows, hidden) : h;
             if (conv_taps > 0) {
                 linear_forward(ly.attn_conv_proj, c, h, conv_coeffs);
                 if (!c.is_measuring()) {
                     kernels::grouped_conv(h.data, conv_coeffs.data, ly.attn_conv_base, h_in.data,
-                                          blk, hidden, blk, conv_taps, conv_group, conv_proj_out, 0,
-                                          false, c.stream);
+                                          total_rows, hidden, blk, conv_taps, conv_group,
+                                          conv_proj_out, 0, false, c.stream);
                 }
             }
 
-            auto attn_out = c.alloc<__nv_bfloat16>(blk, q_dim);
+            auto attn_out = c.alloc<__nv_bfloat16>(total_rows, q_dim);
             {
                 auto qkv_scope = c.scope();
-                auto q = c.alloc<__nv_bfloat16>(blk, q_dim);
-                auto k = c.alloc<__nv_bfloat16>(blk, kv_dim);
-                auto v_blk = c.alloc<__nv_bfloat16>(blk, kv_dim);
+                auto q = c.alloc<__nv_bfloat16>(total_rows, q_dim);
+                auto k = c.alloc<__nv_bfloat16>(total_rows, kv_dim);
+                auto v_blk = c.alloc<__nv_bfloat16>(total_rows, kv_dim);
                 const std::size_t attn_ws_bytes = kernels::block_attention_scratch_bytes(
-                    blk, cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim);
+                    blk, cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim, num_slots);
                 auto attn_ws = (attn_ws_bytes > 0) ? c.alloc_ws(attn_ws_bytes) : nn::Workspace{};
                 {
                     auto proj_scope = c.scope();
-                    auto qkv = c.alloc<__nv_bfloat16>(blk, q_dim + 2 * kv_dim);
+                    auto qkv = c.alloc<__nv_bfloat16>(total_rows, q_dim + 2 * kv_dim);
                     linear_forward(ly.qkv_proj, c, h_in, qkv);
                     if (!c.is_measuring()) {
-                        kernels::fused_qkv_norm_rope(qkv.data, ly.q_norm.weight, ly.k_norm.weight,
-                                                     q.data, k.data, v_blk.data, blk,
-                                                     cfg.num_attention_heads, cfg.num_kv_heads,
-                                                     cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta,
-                                                     &v.params->prefix_len, 0, c.stream);
+                        if (batched) {
+                            kernels::fused_qkv_norm_rope_segs(
+                                qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
+                                v_blk.data, num_slots, blk, cfg.num_attention_heads,
+                                cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta,
+                                v.batch_params->in.prefix_lens, c.stream);
+                        } else {
+                            kernels::fused_qkv_norm_rope(
+                                qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
+                                v_blk.data, blk, cfg.num_attention_heads, cfg.num_kv_heads,
+                                cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta,
+                                &v.params->prefix_len, 0, c.stream);
+                        }
                     }
                 }
                 if (!c.is_measuring()) {
-                    kernels::block_attention(q.data, k.data, v_blk.data, ly.k_ring, ly.v_ring,
-                                             attn_out.data, blk, cfg.num_attention_heads,
-                                             cfg.num_kv_heads, cfg.head_dim,
-                                             &v.params->prefix_len, 0, v.ring_slots, sliding,
-                                             cfg.is_causal, c.stream,
-                                             static_cast<float*>(attn_ws.data), attn_ws.bytes);
+                    if (batched) {
+                        kernels::block_attention_segs(
+                            q.data, k.data, v_blk.data, v.batch_params->in.k_rings[l],
+                            v.batch_params->in.v_rings[l], attn_out.data, num_slots, blk,
+                            cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim,
+                            v.batch_params->in.prefix_lens, v.ring_slots, sliding, cfg.is_causal,
+                            c.stream, static_cast<float*>(attn_ws.data), attn_ws.bytes);
+                    } else {
+                        kernels::block_attention(
+                            q.data, k.data, v_blk.data, ly.k_ring, ly.v_ring, attn_out.data, blk,
+                            cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim,
+                            &v.params->prefix_len, 0, v.ring_slots, sliding, cfg.is_causal,
+                            c.stream, static_cast<float*>(attn_ws.data), attn_ws.bytes);
+                    }
                 }
             }
 
             if (conv_taps > 0) {
-                auto o_out = c.alloc<__nv_bfloat16>(blk, hidden);
+                auto o_out = c.alloc<__nv_bfloat16>(total_rows, hidden);
                 linear_forward(ly.o_proj, c, attn_out, o_out);
                 if (!c.is_measuring()) {
                     kernels::grouped_conv_add_norm(
                         o_out.data, conv_coeffs.data,
                         ly.attn_conv_base + static_cast<std::size_t>(conv_taps) * hidden,
-                        ly.post_attn_norm.weight, residual.data, h.data, blk, hidden, blk,
+                        ly.post_attn_norm.weight, residual.data, h.data, total_rows, hidden, blk,
                         conv_taps, conv_group, conv_proj_out, conv_side_off, cfg.rms_norm_eps,
                         c.stream);
                 }
@@ -286,25 +312,25 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
 
         {
             auto mlp_scope = c.scope();
-            auto conv_coeffs = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(blk, conv_proj_out)
+            auto conv_coeffs = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(total_rows, conv_proj_out)
                                                : nn::Tensor<__nv_bfloat16>{};
-            auto h_in = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(blk, hidden) : h;
+            auto h_in = (conv_taps > 0) ? c.alloc<__nv_bfloat16>(total_rows, hidden) : h;
             if (conv_taps > 0) {
                 linear_forward(ly.mlp_conv_proj, c, h, conv_coeffs);
                 if (!c.is_measuring()) {
                     kernels::grouped_conv(h.data, conv_coeffs.data, ly.mlp_conv_base, h_in.data,
-                                          blk, hidden, blk, conv_taps, conv_group, conv_proj_out, 0,
-                                          false, c.stream);
+                                          total_rows, hidden, blk, conv_taps, conv_group,
+                                          conv_proj_out, 0, false, c.stream);
                 }
             }
             if (conv_taps > 0) {
-                auto mlp_out = c.alloc<__nv_bfloat16>(blk, hidden);
+                auto mlp_out = c.alloc<__nv_bfloat16>(total_rows, hidden);
                 mlp_run(ly.mlp, c, h_in, mlp_out, false);
                 if (!c.is_measuring()) {
                     kernels::grouped_conv_add_norm(
                         mlp_out.data, conv_coeffs.data,
                         ly.mlp_conv_base + static_cast<std::size_t>(conv_taps) * hidden,
-                        next_norm_w, residual.data, h.data, blk, hidden, blk, conv_taps,
+                        next_norm_w, residual.data, h.data, total_rows, hidden, blk, conv_taps,
                         conv_group, conv_proj_out, conv_side_off, cfg.rms_norm_eps, c.stream);
                 }
             } else {
@@ -317,7 +343,16 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             }
         }
     }
-    auto pred_hidden = cfg.shift_label ? h.slice(0, num_pred) : h.slice(1, num_pred);
+    nn::Tensor<__nv_bfloat16> pred_hidden{};
+    if (batched) {
+        pred_hidden = c.alloc<__nv_bfloat16>(num_pred, hidden);
+        if (!c.is_measuring()) {
+            kernels::gather_pred_rows_bf16(h.data, pred_hidden.data, num_slots, blk, hidden,
+                                           cfg.shift_label, c.stream);
+        }
+    } else {
+        pred_hidden = cfg.shift_label ? h.slice(0, num_pred) : h.slice(1, num_pred);
+    }
 
     auto cand_ids = c.alloc<int32_t>(num_pred, top_k);
     auto unary_logits = c.alloc<float>(num_pred, top_k);
@@ -328,6 +363,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
         const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
                                   ? cfg.final_logit_softcapping
                                   : 0.0f;
+        const int strip_max = std::min(num_pred, 8);
         if (hw.format == weights::DenseFormat::exl3) {
             SEPPIA_CHECK(v.row_map_dev == nullptr && hw.row_map == nullptr,
                          "dflash2: EXL3 lm_head does not support token row_map");
@@ -338,17 +374,27 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             const int gvalid = (v.global_valid_vocab > 0) ? v.global_valid_vocab : v.valid_vocab;
             const int mask_limit = (hw.strip_map != nullptr) ? gvalid : v.valid_vocab;
             const int sms = v.lm_head.facts ? v.lm_head.facts->sms : 0;
-            if (seppia::kernels::dense::exl3_supports_gemv_topk(hw, num_pred, top_k)) {
+            if (seppia::kernels::dense::exl3_supports_gemv_topk(hw, strip_max, top_k)) {
                 const int n_blocks = seppia::kernels::dense::exl3_gemv_topk_blocks(hw, mask_limit);
                 auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
                 auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
                 auto exl3_ws = c.alloc_ws(seppia::kernels::dense::exl3_gemv_scratch_bytes(
-                    num_pred, hw, sms, mask_limit));
+                    strip_max, hw, sms, mask_limit));
                 if (!c.is_measuring()) {
-                    seppia::kernels::dense::exl3_gemv_topk(
-                        pred_hidden.data, num_pred, hw, mask_limit, top_k, stage_vals.data,
-                        stage_ids.data, exl3_ws.data, exl3_ws.bytes, v.lm_head.facts->sms,
-                        c.stream);
+                    for (int m_off = 0; m_off < num_pred; m_off += 8) {
+                        const int chunk = std::min(8, num_pred - m_off);
+                        seppia::kernels::dense::exl3_gemv_topk(
+                            pred_hidden.data +
+                                static_cast<std::size_t>(m_off) * static_cast<std::size_t>(hidden),
+                            chunk, hw, mask_limit, top_k,
+                            stage_vals.data +
+                                static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blocks) *
+                                    static_cast<std::size_t>(top_k),
+                            stage_ids.data +
+                                static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blocks) *
+                                    static_cast<std::size_t>(top_k),
+                            exl3_ws.data, exl3_ws.bytes, v.lm_head.facts->sms, c.stream);
+                    }
                     kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                         cfg.output_multiplier, pre_cap, cand_ids.data,
                                         unary_logits.data, c.stream, nullptr);
@@ -364,13 +410,21 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 auto logits = c.alloc<float>(num_pred, pruned_hw.rows);
                 auto stage_vals = c.alloc<float>(num_pred, k_topk_chunks * top_k);
                 auto stage_ids = c.alloc<int32_t>(num_pred, k_topk_chunks * top_k);
-                if (seppia::kernels::dense::exl3_supports_gemv(pruned_hw, num_pred)) {
+                if (seppia::kernels::dense::exl3_supports_gemv(pruned_hw, strip_max)) {
                     auto exl3_ws = c.alloc_ws(
-                        seppia::kernels::dense::exl3_gemv_scratch_bytes(num_pred, pruned_hw, sms));
+                        seppia::kernels::dense::exl3_gemv_scratch_bytes(strip_max, pruned_hw, sms));
                     if (!c.is_measuring()) {
-                        seppia::kernels::dense::exl3_gemv(
-                            pred_hidden.data, num_pred, pruned_hw, logits.data, nullptr,
-                            exl3_ws.data, exl3_ws.bytes, v.lm_head.facts->sms, c.stream);
+                        for (int m_off = 0; m_off < num_pred; m_off += 8) {
+                            const int chunk = std::min(8, num_pred - m_off);
+                            seppia::kernels::dense::exl3_gemv(
+                                pred_hidden.data +
+                                    static_cast<std::size_t>(m_off) * static_cast<std::size_t>(hidden),
+                                chunk, pruned_hw,
+                                logits.data +
+                                    static_cast<std::size_t>(m_off) *
+                                        static_cast<std::size_t>(pruned_hw.rows),
+                                nullptr, exl3_ws.data, exl3_ws.bytes, v.lm_head.facts->sms, c.stream);
+                        }
                     }
                 } else {
                     SEPPIA_CHECK(
@@ -386,22 +440,32 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                              c.stream, nullptr);
                 }
             }
-        } else if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
+        } else if (seppia::kernels::dense::supports_gemv_topk(hw, strip_max, top_k)) {
             const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(v.valid_vocab);
             auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
             auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
             if (!c.is_measuring()) {
-                seppia::kernels::dense::gemv_topk(pred_hidden.data, num_pred, hidden, hw,
-                                                  v.valid_vocab, top_k, stage_vals.data,
-                                                  stage_ids.data, *v.lm_head.facts,
-                                                  *v.lm_head.paths, c.stream);
+                for (int m_off = 0; m_off < num_pred; m_off += 8) {
+                    const int chunk = std::min(8, num_pred - m_off);
+                    seppia::kernels::dense::gemv_topk(
+                        pred_hidden.data +
+                            static_cast<std::size_t>(m_off) * static_cast<std::size_t>(hidden),
+                        chunk, hidden, hw, v.valid_vocab, top_k,
+                        stage_vals.data +
+                            static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blocks) *
+                                static_cast<std::size_t>(top_k),
+                        stage_ids.data +
+                            static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blocks) *
+                                static_cast<std::size_t>(top_k),
+                        *v.lm_head.facts, *v.lm_head.paths, c.stream);
+                }
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);
             }
         } else if (v.compact_q4_dev != nullptr && v.compact_q4_prefix_vocab > 0 &&
-                   num_pred >= 2 && num_pred <= 8 && hidden == 2048 && top_k <= 16 &&
-                   hw.format == weights::DenseFormat::q6_k) {
+                   num_pred >= 2 && num_pred <= k_max_batch_draft_rows && hidden == 2048 &&
+                   top_k <= 16 && hw.format == weights::DenseFormat::q6_k) {
             const int n_q4_blocks = q4_topk_blocks(v.compact_q4_prefix_vocab);
             const int n_hot_blocks = q4_hot_tail_blocks(v.valid_vocab - v.compact_q4_prefix_vocab);
             const int n_blocks = n_q4_blocks + n_hot_blocks;
@@ -481,7 +545,11 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
         const float post_cap = (cfg.softcap_mode == SoftcapMode::after_correction)
                                    ? cfg.final_logit_softcapping
                                    : 0.0f;
-        if (v.tree_mode) {
+        if (batched) {
+            kernels::selector_walk_segs(cand_ids.data, unary_logits.data, h_sel.data,
+                                        v.pred_codebook, v.succ_codebook, v.batch_params, num_slots,
+                                        pred_per_slot, top_k, rank, post_cap, c.stream);
+        } else if (v.tree_mode) {
             kernels::selector_tree(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
                                    v.succ_codebook, v.params, num_pred, top_k, rank, post_cap,
                                    c.stream);
@@ -498,8 +566,10 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     }
 }
 
-void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
-                      const int64_t* start_pos_dev, int64_t start_pos) {
+template <class FillRingsFn>
+void run_commit_graph_impl(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev,
+                           int rows, const int64_t* start_pos_dev, int64_t start_pos,
+                           const BatchCommitSeg* segs, int num_segs, FillRingsFn&& fill_rings) {
     if (rows <= 0) return;
     const Config& cfg = *v.cfg;
     const int hidden = cfg.hidden_size;
@@ -521,12 +591,29 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
         auto kv = c.alloc<__nv_bfloat16>(rows, 2 * kv_dim);
         linear_forward(ly.kv_proj, c, ctx_hidden, kv);
         if (!c.is_measuring()) {
-            kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
-                                              rows, cfg.num_kv_heads, cfg.head_dim,
-                                              cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
-                                              start_pos, v.ring_slots, c.stream);
+            if (segs != nullptr && num_segs > 0) {
+                BatchCommitRings rings{};
+                rings.num_segs = num_segs;
+                for (int i = 0; i < num_segs; ++i) rings.segs[i] = segs[i];
+                fill_rings(l, rings);
+                kernels::fused_kv_norm_rope_store_segs(kv.data, ly.k_norm.weight, rings, rows,
+                                                       cfg.num_kv_heads, cfg.head_dim,
+                                                       cfg.rms_norm_eps, cfg.rope_theta,
+                                                       v.ring_slots, c.stream);
+            } else {
+                kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
+                                                  rows, cfg.num_kv_heads, cfg.head_dim,
+                                                  cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
+                                                  start_pos, v.ring_slots, c.stream);
+            }
         }
     }
+}
+
+void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
+                      const int64_t* start_pos_dev, int64_t start_pos) {
+    run_commit_graph_impl(v, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
+                          [](int, BatchCommitRings&) {});
 }
 
 safetensors::Entry require_tensor(const safetensors::Bundle& bundle, std::string_view name) {
@@ -859,7 +946,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     std::optional<draft::SuffixMatch> lookup_override(float temperature) const noexcept {
         if (temperature <= 0.0f) return strong_suffix_match(0.0f);
         const draft::SuffixMatch m =
-            suffix_.lookup(std::min(inner_.max_tokens(), draft::k_suffix_max_tokens));
+            solo_suffix().lookup(std::min(inner_.max_tokens(), draft::k_suffix_max_tokens));
         if (m.count >= 2 && m.match_len >= k_suffix_t1_min_len) return m;
         return std::nullopt;
     }
@@ -877,7 +964,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                        : 0);
         if (probe_cap <= 0) return 0;
         const draft::SuffixWideMatch m =
-            suffix_.lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
+            solo_suffix().lookup_wide(out_tokens.first(static_cast<std::size_t>(probe_cap)));
         if (out_match != nullptr) *out_match = m;
         if (wide_cap < 15) return 0;
         const bool trigger =
@@ -933,6 +1020,11 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         SuffixHybridMixin::reset(stream);
     }
 
+    void reset_slot(int32_t slot_id, Stream stream) override {
+        if (slot_id == 0) tree_wide_win_ = 8;
+        SuffixHybridMixin::reset_slot(slot_id, stream);
+    }
+
     void restore_checkpoint(Stream stream) override {
         tree_wide_win_ = 8;
         SuffixHybridMixin::restore_checkpoint(stream);
@@ -941,7 +1033,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
-        suffix_.append(token_pos, anchor_arr);
+        solo_suffix().append(token_pos, anchor_arr);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             draft::SuffixWideMatch m{};
@@ -965,7 +1057,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         }
         std::array<int32_t, 16> wide_probe{};
         const int wide_k =
-            draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
+            draft::lookup_wide_suffix(solo_suffix(), aimd_, wide_max_tokens_, wide_probe, 0.0f);
         if (wide_k >= 15) {
             return inner_.override_proposal(
                 std::span<const int32_t>(
@@ -987,7 +1079,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
                             float temperature, uint64_t seed, Stream stream) override {
         SEPPIA_CHECK(!verified_tokens.empty(),
                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
-        suffix_.append(first_verified_pos, verified_tokens);
+        solo_suffix().append(first_verified_pos, verified_tokens);
         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
             draft::SuffixWideMatch m{};
@@ -1015,7 +1107,7 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         }
         std::array<int32_t, 16> wide_probe{};
         const int wide_k =
-            draft::lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, wide_probe, 0.0f);
+            draft::lookup_wide_suffix(solo_suffix(), aimd_, wide_max_tokens_, wide_probe, 0.0f);
         if (wide_k >= 15) {
             const int commit_rows = static_cast<int>(verified_tokens.size());
             const int commit_start = first_verified_pos - 1;
@@ -1046,7 +1138,8 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab,
-                                        bool with_strip_map, int map_strips) {
+                                        bool with_strip_map, int map_strips, int batch_num_slots,
+                                        int batch_block_size) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     SEPPIA_CHECK(unembed.rows > 0 && unembed.cols == hidden, "dflash2: unembed shape mismatch");
@@ -1087,6 +1180,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     }
 
     static constexpr int32_t k_sentinel_strip = 0;
+    static BatchDeviceParams k_sentinel_batch{};
     DraftView dv{};
     dv.cfg = &cfg;
     dv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
@@ -1095,6 +1189,11 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     if (with_strip_map && map_strips > 0) {
         dv.strip_map_dev = &k_sentinel_strip;
         dv.map_strips = map_strips;
+    }
+    if (batch_num_slots > 0 && batch_block_size >= 2) {
+        dv.batch_params = &k_sentinel_batch;
+        dv.batch_num_slots = batch_num_slots;
+        dv.batch_block_size = batch_block_size;
     }
     dv.embed.table = weights::Dense{nullptr, nullptr, nullptr, nullptr, cfg.vocab_size, hidden, 0,
                                     weights::DenseFormat::bf16};
@@ -1186,6 +1285,19 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     std::size_t draft_ws = measure_draft_scratch_bytes(
         cfg_, weight_format_, shared_weights.unembed, valid_vocab_, false, 0);
+    const std::array<std::pair<int, int>, 4> k_batch_measure_shapes = {{
+        {1, std::min(cfg_.block_size, k_max_batch_draft_rows)},
+        {4, std::min(cfg_.block_size, k_max_batch_draft_rows / 4)},
+        {8, std::min(cfg_.block_size, k_max_batch_draft_rows / 8)},
+        {16, std::min(cfg_.block_size, k_max_batch_draft_rows / 16)},
+    }};
+    for (const auto& [ns, bs] : k_batch_measure_shapes) {
+        if (bs >= 2) {
+            draft_ws = std::max(
+                draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed,
+                                                      valid_vocab_, false, 0, ns, bs));
+        }
+    }
     if (shared_weights.unembed.format == weights::DenseFormat::exl3) {
         for (int ts : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
                        k_exl3_shortlist_tier2_strips}) {
@@ -1194,6 +1306,15 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                     draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_,
                                                           shared_weights.unembed, valid_vocab_,
                                                           true, ts));
+                for (const auto& [ns, bs] : k_batch_measure_shapes) {
+                    if (bs >= 2) {
+                        draft_ws = std::max(
+                            draft_ws,
+                            measure_draft_scratch_bytes(cfg_, weight_format_,
+                                                        shared_weights.unembed, valid_vocab_, true,
+                                                        ts, ns, bs));
+                    }
+                }
             }
         }
     }
@@ -1349,6 +1470,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     checkpoint_buf_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
     scratch_base_ = heap_.alloc(scratch_bytes_, 256);
     params_dev_ = static_cast<DeviceParams*>(heap_.alloc(sizeof(DeviceParams), 256));
+    batch_params_dev_ =
+        static_cast<BatchDeviceParams*>(heap_.alloc(sizeof(BatchDeviceParams), 256));
     commit_taps_stage_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
         static_cast<std::size_t>(cfg_.block_size) * static_cast<std::size_t>(tap_cols) *
             sizeof(__nv_bfloat16),
@@ -1460,6 +1583,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
+    CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
     init_shortlist(stream);
     cuda::sync_setup(stream);
 
@@ -1514,7 +1638,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     log::info(msg);
 }
 
-DFlash2::~DFlash2() noexcept { cuda::drain_teardown(last_stream_); }
+DFlash2::~DFlash2() noexcept {
+    batch_draft_graphs_.clear(last_stream_);
+    cuda::drain_teardown(last_stream_);
+}
 
 draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     draft::Proposal p{};
@@ -1813,7 +1940,12 @@ void DFlash2::sync_active_shortlist(Stream stream) {
 }
 
 void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
+    run_batch_draft_pass(c, 0, tree_mode ? 1 : 0, tier_idx);
+}
+
+void DFlash2::run_batch_draft_pass(nn::Ctx& c, int num_slots, int block_size, int tier_idx) const {
     const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
+    const bool batched = (num_slots > 0);
     DraftView dv{};
     dv.cfg = &cfg_;
     dv.ring_slots = ring_slots_;
@@ -1823,9 +1955,9 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
     dv.strip_map_dev = st.strip_map_dev;
     dv.map_strips = st.map_strips;
     dv.max_tokens = max_tokens_;
-    dv.min_confidence = min_confidence_;
-    dv.step_cost_ratio = step_cost_ratio_;
-    dv.c0_ratio = c0_ratio_;
+    dv.min_confidence = batched ? 0.0f : min_confidence_;
+    dv.step_cost_ratio = batched ? 0.0f : step_cost_ratio_;
+    dv.c0_ratio = batched ? 0.0f : c0_ratio_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
     dv.lm_head = {shared_.unembed, &facts_, &paths_, k_blas_ws_bytes};
     dv.final_norm = final_norm_;
@@ -1833,14 +1965,23 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
     dv.pred_codebook = pred_codebook_;
     dv.succ_codebook = succ_codebook_;
     dv.layers = layers_;
-    dv.params = params_dev_;
-    dv.embed_stage_dev = embed_stage_dev_;
+    if (batched) {
+        dv.batch_params = batch_params_dev_;
+        dv.batch_num_slots = num_slots;
+        dv.batch_block_size = block_size;
+        dv.embed_stage_dev =
+            embed_on_host_ ? static_cast<const __nv_bfloat16*>(batch_embed_stage_buf_.data())
+                           : nullptr;
+    } else {
+        dv.params = params_dev_;
+        dv.embed_stage_dev = embed_stage_dev_;
+        dv.tree_mode = (block_size != 0);
+    }
     if (compact_q4_buf_.data() != nullptr && st.hot_offset > 0 &&
         st.hot_offset <= compact_q4_vocab_ && st.row_map_dev != nullptr) {
         dv.compact_q4_dev = compact_q4_buf_.data();
         dv.compact_q4_prefix_vocab = st.hot_offset;
     }
-    dv.tree_mode = tree_mode;
     run_draft_graph(dv, c);
     if (!c.is_measuring()) {
         SEPPIA_CHECK(c.total_bytes() <= scratch_bytes_,
@@ -1850,13 +1991,20 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode) const {
 
 void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                                const int64_t* start_pos_dev, int64_t start_pos) const {
-    CommitView cv{};
-    cv.cfg = &cfg_;
-    cv.ring_slots = ring_slots_;
-    cv.fc = fc_;
-    cv.hidden_norm = hidden_norm_;
-    cv.layers = layers_;
+    const CommitView cv{&cfg_, ring_slots_, fc_, hidden_norm_, layers_};
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos);
+}
+
+void DFlash2::run_commit_segs(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
+                              const BatchCommitSeg* segs, int num_segs) const {
+    const CommitView cv{&cfg_, ring_slots_, fc_, hidden_norm_, layers_};
+    run_commit_graph_impl(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segs, num_segs,
+                          [this, segs, num_segs](int layer, BatchCommitRings& rings) {
+                              for (int i = 0; i < num_segs; ++i) {
+                                  rings.k_rings[i] = slot_layer_k_ring(segs[i].slot_id, layer);
+                                  rings.v_rings[i] = slot_layer_v_ring(segs[i].slot_id, layer);
+                              }
+                          });
 }
 
 void DFlash2::ensure_graph(Stream stream) {
@@ -1895,6 +2043,7 @@ void DFlash2::ensure_graph(Stream stream) {
     if (supports_tree_mode()) ensure_tree_graph(stream);
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
+    CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
     cuda::sync_setup(stream);
     graph_ready_ = true;
 }

@@ -249,6 +249,8 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
     state_->prefill_draft_event = cuda::Event::create();
+    state_->ev_batch_verify_done = cuda::Event::create();
+    state_->ev_batch_commit_done = cuda::Event::create();
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     const int idx_ratio =
@@ -665,7 +667,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         const kernels::head::WorkspaceBytes hwb = kernels::head::workspace_bytes(k_max_decode_m);
         const kernels::moe::Shape mshape = nn::moe_shape(model_);
         const kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
-            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_decode_m, 0, mshape);
+            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths),
+            std::max(k_max_decode_m, kernels::moe::k_s8tc_max_decode_m), 0, mshape);
         const kernels::dense::WorkspaceBytes rwb = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths, k_max_decode_m, mshape.experts);
 
@@ -1271,8 +1274,10 @@ void Qwen4Runtime::reset_state() {
         CUDA_CHECK(cudaMemsetAsync(state_->gdn_norm_counters, 0, state_->gdn_norm_counter_bytes,
                                    stream_.get()));
     }
-    state_->token_history.clear();
+    if (state_->host_slot_ple_prev.empty()) state_->host_slot_ple_prev.resize(1);
+    state_->host_slot_ple_prev[0].fill(-1);
     if (!state_->host_slot_pages.empty()) state_->host_slot_pages[0].clear();
+    if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = 0;
     state_->cur_pos = 0;
     state_->rope_pos_delta = 0;
 }

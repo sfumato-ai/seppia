@@ -15,8 +15,6 @@ namespace {
 
 constexpr int k_min_itl_chunk_tokens = 512;
 constexpr int k_itl_chunk_align_tokens = 256;
-constexpr int k_active_chat_min_tokens = 2048;
-constexpr auto k_active_chat_ttl = std::chrono::minutes(10);
 constexpr std::size_t k_suffix_slot_est_bytes =
     static_cast<std::size_t>(draft::k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
     static_cast<std::size_t>(draft::k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
@@ -349,22 +347,8 @@ bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens, 
     return true;
 }
 
-int32_t slot(int max_slots, int prompt_tokens, const SlotAffinity& affinity,
-             std::span<const bool> slot_occupied) noexcept {
+int32_t slot(int max_slots, std::span<const bool> slot_occupied) noexcept {
     const int n = std::min(max_slots, static_cast<int>(slot_occupied.size()));
-    if (n <= 0) return -1;
-    if (n == 1) return slot_occupied[0] ? -1 : 0;
-
-    const bool keep_slot0_for_chat =
-        affinity.slot0_is_active_chat && affinity.since_slot0_use <= k_active_chat_ttl;
-    const bool is_long_chat = prompt_tokens >= k_active_chat_min_tokens;
-
-    if (is_long_chat && !slot_occupied[0]) return 0;
-    if (!is_long_chat && keep_slot0_for_chat) {
-        for (int i = 1; i < n; ++i) {
-            if (!slot_occupied[static_cast<std::size_t>(i)]) return i;
-        }
-    }
     for (int i = 0; i < n; ++i) {
         if (!slot_occupied[static_cast<std::size_t>(i)]) return i;
     }

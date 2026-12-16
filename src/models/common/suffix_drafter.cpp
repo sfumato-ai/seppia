@@ -27,13 +27,12 @@ class SuffixDrafter final : public Drafter {
     SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream)
         : max_tokens_(std::clamp(settings.max_tokens, 1, k_suffix_max_tokens)),
           wide_max_tokens_(wide_max_tokens(settings.max_tokens_explicit, settings.max_tokens)),
-          suffix_(std::max(max_ctx_tokens, k_suffix_hist_cap), k_suffix_placeholder_sentinel),
-          slot_pool_(k_suffix_placeholder_sentinel),
+          slot_pool_(k_suffix_placeholder_sentinel, std::max(max_ctx_tokens, k_suffix_hist_cap)),
           buf_dev_(static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t)),
           upload_done_(cuda::Event::create(cudaEventDisableTiming)),
           last_stream_(stream) {
         if (settings.suffix_corpus_path.has_value()) {
-            suffix_.load_corpus(*settings.suffix_corpus_path);
+            slot_pool_.slot(0).load_corpus(*settings.suffix_corpus_path);
         }
         const std::size_t stage_bytes = static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t);
         stage_pinned_ = cuda::try_pin(stage_bytes);
@@ -47,7 +46,7 @@ class SuffixDrafter final : public Drafter {
         uint64_t fp = math::fnv1a64("seppia.draft.suffix.v1");
         fp = math::hash_combine(fp, static_cast<uint64_t>(Kind::suffix));
         fp = math::hash_combine(fp, static_cast<uint64_t>(max_tokens_));
-        fp = math::hash_combine(fp, suffix_.corpus_fingerprint());
+        fp = math::hash_combine(fp, slot_pool_.slot(0).corpus_fingerprint());
         fingerprint_hash_ = fp;
     }
 
@@ -63,23 +62,19 @@ class SuffixDrafter final : public Drafter {
     Proposal proposal_buffers() const noexcept override { return make_proposal(-1); }
 
     SlotCaps slot_caps() const noexcept override {
-        const int suffix_max =
-            slots_initialized_ ? slot_pool_.slot_count() : models::k_max_active_slots;
+        const int suffix_max = slot_pool_.multi_slot_initialized() ? slot_pool_.slot_count()
+                                                                 : models::k_max_active_slots;
         return SlotCaps{0, suffix_max, 0};
     }
 
     void init_slots(int /*neural_slots*/, int suffix_slots, Stream stream) override {
         last_stream_ = stream;
-        slots_initialized_ = true;
-        (void)slot_pool_.init(suffix_slots, &suffix_);
+        (void)slot_pool_.init(suffix_slots);
     }
 
     void reset_slot(int32_t slot_id, Stream stream) override {
         last_stream_ = stream;
-        if (slot_id == 0) {
-            suffix_.reset();
-            aimd_.reset();
-        }
+        if (slot_id == 0) aimd_.reset();
         slot_pool_.reset_slot(slot_id);
     }
 
@@ -87,8 +82,24 @@ class SuffixDrafter final : public Drafter {
                       const uint16_t* /*taps_bf16_dev*/, Stream stream) override {
         last_stream_ = stream;
         if (tokens.empty()) return;
-        if (slot_id == 0) suffix_.append(start_pos, tokens);
-        if (slot_pool_.slot_count() > 0) slot_pool_.observe_slot(slot_id, start_pos, tokens);
+        slot_pool_.observe_slot(slot_id, start_pos, tokens);
+    }
+
+    BatchProposeHandle propose_slots_begin(Source source, std::span<const ProposeSlot> slots,
+                                           int /*verify_row_cap*/, Stream stream) override {
+        last_stream_ = stream;
+        if (source != Source::suffix || slots.empty()) return {};
+        pending_slots_.assign(slots.begin(), slots.end());
+        return BatchProposeHandle{static_cast<int32_t>(slots.size()), k_suffix_max_tokens, true};
+    }
+
+    void propose_slots_end(const BatchProposeHandle& /*handle*/, std::span<int32_t> out_tokens,
+                           std::span<float> out_confs, std::span<int32_t> out_counts,
+                           int slot_stride_tokens, Stream stream) override {
+        last_stream_ = stream;
+        slot_pool_.propose_slots(pending_slots_, out_tokens, out_confs, out_counts,
+                                 slot_stride_tokens);
+        pending_slots_.clear();
     }
 
     void propose_slots(Source source, std::span<const ProposeSlot> slots,
@@ -105,7 +116,8 @@ class SuffixDrafter final : public Drafter {
 
     int wide_draft_tokens(std::span<int32_t> out_tokens,
                           float temperature) const noexcept override {
-        return lookup_wide_suffix(suffix_, aimd_, wide_max_tokens_, out_tokens, temperature);
+        return lookup_wide_suffix(slot_pool_.slot(0), aimd_, wide_max_tokens_, out_tokens,
+                                  temperature);
     }
 
     void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
@@ -114,22 +126,21 @@ class SuffixDrafter final : public Drafter {
 
     void reset(Stream stream) override {
         last_stream_ = stream;
-        suffix_.reset();
+        slot_pool_.reset_all();
         aimd_.reset();
-        for (int i = 0; i < slot_pool_.slot_count(); ++i) slot_pool_.reset_slot(i);
     }
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* /*taps_bf16_dev*/,
                      int start_token_pos, Stream stream) override {
         last_stream_ = stream;
-        suffix_.append(start_token_pos, tokens);
+        slot_pool_.slot(0).append(start_token_pos, tokens);
     }
 
     Proposal propose(int32_t anchor_token, int token_pos, float /*temperature*/, uint64_t /*seed*/,
                      Stream stream) override {
         last_stream_ = stream;
         const int32_t safe = sanitize_token_id(anchor_token, k_suffix_placeholder_sentinel);
-        suffix_.append(token_pos, std::span<const int32_t>(&safe, 1));
+        slot_pool_.slot(0).append(token_pos, std::span<const int32_t>(&safe, 1));
         return match_and_upload(stream);
     }
 
@@ -139,7 +150,7 @@ class SuffixDrafter final : public Drafter {
                      float /*temperature*/, uint64_t /*seed*/, Stream stream) override {
         last_stream_ = stream;
         SEPPIA_CHECK(!verified_tokens.empty(), "draft::suffix::advance: verified_tokens is empty");
-        suffix_.append(first_verified_pos, verified_tokens);
+        slot_pool_.slot(0).append(first_verified_pos, verified_tokens);
         return match_and_upload(stream);
     }
 
@@ -148,17 +159,17 @@ class SuffixDrafter final : public Drafter {
                       const uint16_t* /*verified_taps_bf16_dev*/, int first_accepted_pos,
                       Stream stream) override {
         last_stream_ = stream;
-        if (!accepted_tokens.empty()) suffix_.append(first_accepted_pos, accepted_tokens);
+        if (!accepted_tokens.empty()) slot_pool_.slot(0).append(first_accepted_pos, accepted_tokens);
     }
 
     void save_checkpoint(Stream stream) override {
         last_stream_ = stream;
-        suffix_.save_checkpoint();
+        slot_pool_.slot(0).save_checkpoint();
     }
 
     void restore_checkpoint(Stream stream) override {
         last_stream_ = stream;
-        suffix_.restore_checkpoint();
+        slot_pool_.slot(0).restore_checkpoint();
         aimd_.reset();
     }
 
@@ -168,8 +179,8 @@ class SuffixDrafter final : public Drafter {
 
     bool adopt_checkpoint(std::span<const int32_t> /*ctx_tokens*/, Stream stream) override {
         last_stream_ = stream;
-        suffix_.reset();
-        suffix_.save_checkpoint();
+        slot_pool_.slot(0).reset();
+        slot_pool_.slot(0).save_checkpoint();
         aimd_.reset();
         return true;
     }
@@ -200,7 +211,7 @@ class SuffixDrafter final : public Drafter {
     }
 
     Proposal match_and_upload(Stream stream) {
-        const SuffixMatch m = suffix_.lookup(max_tokens_);
+        const SuffixMatch m = slot_pool_.slot(0).lookup(max_tokens_);
         const int min_ml = m.from_corpus ? 5 : 3;
         if (m.count <= 0 || m.match_len < min_ml) return make_proposal(0);
 
@@ -223,9 +234,8 @@ class SuffixDrafter final : public Drafter {
     int max_tokens_ = k_suffix_max_tokens;
     int wide_max_tokens_ = k_suffix_wide_max_tokens;
     uint64_t fingerprint_hash_ = 0;
-    bool slots_initialized_ = false;
-    SuffixIndex suffix_;
     SuffixSlotPool slot_pool_;
+    std::vector<ProposeSlot> pending_slots_;
     SuffixAimd aimd_{};
     cuda::DeviceBuffer buf_dev_;
     std::optional<cuda::PinnedHost> stage_pinned_;

@@ -268,8 +268,12 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
     const int tile_idx = static_cast<int>(blockIdx.x);
     const int sk = static_cast<int>(blockIdx.y);
     const int split_k = static_cast<int>(gridDim.y);
+    const int m_blk = IsM1 ? 0 : static_cast<int>(blockIdx.z);
+    const int m_off = IsM1 ? 0 : (m_blk * 8);
+    const int loc_m = IsM1 ? 1 : min(8, active_m - m_off);
+    const int flat_tile = IsM1 ? tile_idx : (m_blk * static_cast<int>(gridDim.x) + tile_idx);
     const int row0 = tile_idx * 16;
-    if (row0 >= rows) return;
+    if (row0 >= rows || (!IsM1 && loc_m <= 0)) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -278,6 +282,12 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
     const int n_blks = cols >> 5;
     const int blk0 = (sk * n_blks) / split_k;
     const int blk1 = ((sk + 1) * n_blks) / split_k;
+    const int32_t* q8_qs_m =
+        IsM1 ? q8_qs
+             : (q8_qs + static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blks) * 8u);
+    const float2* q8_ds_m =
+        IsM1 ? q8_ds
+             : (q8_ds + static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blks));
     constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
     const uint8_t* tp =
         w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
@@ -296,7 +306,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                 nxt = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(nblk) * k_tb, lane,
                                                  gid, wpol);
             }
-            mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(cur, q8_qs, q8_ds, n_blks, blk, active_m, gid,
+            mma_raw_tile_step<Fmt, 1, IsM1, IsM1>(cur, q8_qs_m, q8_ds_m, n_blks, blk, loc_m, gid,
                                                   gth, acc);
             cur = nxt;
         }
@@ -361,15 +371,16 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
 
     const int lr = tid >> 3;
     const int tm = tid & 7;
-    if (tm < active_m) {
+    if (tm < loc_m) {
         const float s = (sm[0][lr][tm] + sm[1][lr][tm]) + (sm[2][lr][tm] + sm[3][lr][tm]);
         const std::size_t dst_idx =
-            static_cast<std::size_t>(tile_idx * split_k + sk) * 128u + static_cast<std::size_t>(tid);
+            static_cast<std::size_t>(flat_tile * split_k + sk) * 128u +
+            static_cast<std::size_t>(tid);
         __stcg(split_partial + dst_idx, s);
     }
     __syncthreads();
 
-    if (tid == 0) s_last = splitk_arrive_last(split_done, tile_idx, split_k);
+    if (tid == 0) s_last = splitk_arrive_last(split_done, flat_tile, split_k);
     __syncthreads();
     if (s_last == 0u) {
         pdl_trigger();
@@ -377,12 +388,12 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
     }
 
     const int gr = row0 + lr;
-    if (gr < rows && tm < active_m) {
+    if (gr < rows && tm < loc_m) {
         const std::size_t p_base =
-            static_cast<std::size_t>(tile_idx * split_k) * 128u + static_cast<std::size_t>(tid);
+            static_cast<std::size_t>(flat_tile * split_k) * 128u + static_cast<std::size_t>(tid);
         const float total = sum_splitk_partials_cg(split_partial + p_base, split_k, 128u);
         const std::size_t idx =
-            static_cast<std::size_t>(tm) * static_cast<std::size_t>(rows) +
+            static_cast<std::size_t>(m_off + tm) * static_cast<std::size_t>(rows) +
             static_cast<std::size_t>(gr);
         if constexpr (OutF32) {
             static_cast<float*>(out)[idx] = round_bf16(total);
@@ -485,7 +496,7 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
                     return;
                 }
             }
-            if constexpr (BT <= 2) {
+            if constexpr (BT <= 4) {
                 if (n_tiles * static_cast<int>(gm) <= eff_sms && n_blks >= 32) {
                     CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 8, OutF32, k_ev>, grid,
                                           dim3(256), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out,
@@ -527,32 +538,37 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
             return;
         }
     }
-    const bool partial_wave = (n_tiles < eff_sms) && (n_tiles * 2 > eff_sms);
-    const int min_blks = (n_tiles >= eff_sms) ? 64 : ((m == 1 && partial_wave) ? 16 : 32);
-    if (m <= 8 && n_tiles < 3 * eff_sms && split_partial != nullptr && split_done != nullptr &&
-        n_tiles <= k_q8_done_max_tiles && n_blks >= min_blks) {
+    const int m_blks = (m + 7) >> 3;
+    const int total_tiles = n_tiles * m_blks;
+    const bool partial_wave = (total_tiles < eff_sms) && (total_tiles * 2 > eff_sms);
+    const int min_blks = (total_tiles >= eff_sms) ? 64 : ((m == 1 && partial_wave) ? 16 : 32);
+    if (m <= 32 && total_tiles < 3 * eff_sms && split_partial != nullptr && split_done != nullptr &&
+        total_tiles <= k_q8_done_max_tiles && n_blks >= min_blks &&
+        (m <= 8 || total_tiles < eff_sms)) {
         const std::size_t elem_stride = (m == 1) ? 16u : 128u;
         const int max_sk_mem = static_cast<int>(
-            k_q8_partial_floats / (static_cast<std::size_t>(n_tiles) * elem_stride));
+            k_q8_partial_floats / (static_cast<std::size_t>(total_tiles) * elem_stride));
         const int max_sk = std::min({16, n_blks / 4, max_sk_mem});
         int split_k = 1;
-        if (n_tiles < eff_sms) {
+        if (total_tiles < eff_sms) {
             const int target_ctas =
                 partial_wave
                     ? (eff_sms * 4)
                     : ((m == 1) ? (eff_sms * 2)
-                                : ((n_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2) : (eff_sms * 2)));
-            split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
+                                : ((total_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2)
+                                                               : (eff_sms * 2)));
+            split_k = pick_s8tc_split_k(total_tiles, n_blks, max_sk, target_ctas);
             if (split_k == 1 && max_sk >= 2) split_k = 2;
         } else if (m > 1) {
-            split_k = pick_wave_balanced_split_k(n_tiles, n_blks, max_sk, eff_sms);
+            split_k = pick_wave_balanced_split_k(total_tiles, n_blks, max_sk, eff_sms);
         }
         if (split_k > 1) {
-            SEPPIA_CHECK(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(split_k) *
+            SEPPIA_CHECK(static_cast<std::size_t>(total_tiles) * static_cast<std::size_t>(split_k) *
                                  elem_stride <=
                              k_q8_partial_floats,
                          "dense::s8tc_gemv_q8: split_partial overflow");
-            const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(split_k));
+            const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(split_k),
+                            static_cast<unsigned>(m_blks));
             const auto* w_bytes = static_cast<const uint8_t*>(w.data);
             for_bools(
                 [&](auto out_c, auto m1_c) {

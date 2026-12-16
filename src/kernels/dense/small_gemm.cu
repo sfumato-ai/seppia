@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/small_gemm.h"
 #include "kernels/dense/weight_tile_dp4a.cuh"
@@ -175,8 +176,9 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
     const auto* ds = reinterpret_cast<const float2*>(static_cast<const std::byte*>(ws) + qs_bytes);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
     detail::s8tc_gemv_q8(w, m, qs, ds, static_cast<uint16_t*>(out_bf16), nullptr, facts.sms,
-                         use_pdl, use_l2, stream);
+                         use_pdl, use_l2, stream, q8.split_partial, q8.split_done);
 }
 
 bool supports_small_gemm_hc_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
@@ -258,8 +260,9 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
     detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_pdl, use_l2,
-                         stream);
+                         stream, q8.split_partial, q8.split_done);
 
     const dim3 rgrid(static_cast<unsigned>(m), static_cast<unsigned>((silu_rows + 255) / 256));
     small_gemm_silu_q8_emit_kernel<<<rgrid, 256, 0, stream>>>(

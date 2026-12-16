@@ -85,6 +85,14 @@ struct ObserveSlot {
 static_assert(std::is_trivially_copyable_v<ObserveSlot>);
 static_assert(!std::is_polymorphic_v<ObserveSlot>);
 
+struct BatchProposeHandle {
+    int32_t slot_count = 0;
+    int32_t max_draft_tokens = 0;
+    bool pending = false;
+};
+static_assert(std::is_trivially_copyable_v<BatchProposeHandle>);
+static_assert(!std::is_polymorphic_v<BatchProposeHandle>);
+
 struct Settings {
     float min_confidence = 0.8f;
     bool min_confidence_explicit = false;
@@ -189,6 +197,7 @@ class Drafter {
     virtual SlotCaps slot_caps() const noexcept { return {}; }
     virtual void init_slots(int /*neural_slots*/, int /*suffix_slots*/, Stream /*stream*/) {}
     virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
+    virtual void retain_slot_prefix(int32_t /*slot_id*/, int /*prefix_tokens*/, Stream /*stream*/) {}
     virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,
                               std::span<const int32_t> /*tokens*/,
                               const uint16_t* /*taps_bf16_dev*/ = nullptr,
@@ -211,11 +220,28 @@ class Drafter {
                          stream);
         }
     }
-    virtual void propose_slots(Source /*source*/, std::span<const ProposeSlot> /*slots*/,
-                               std::span<int32_t> /*out_tokens*/, std::span<float> /*out_confs*/,
-                               std::span<int32_t> out_counts, int /*slot_stride_tokens*/,
-                               Stream /*stream*/) {
+    virtual BatchProposeHandle propose_slots_begin(Source /*source*/,
+                                                   std::span<const ProposeSlot> /*slots*/,
+                                                   int /*verify_row_cap*/, Stream /*stream*/) {
+        return {};
+    }
+    virtual void propose_slots_end(const BatchProposeHandle& /*handle*/,
+                                   std::span<int32_t> /*out_tokens*/,
+                                   std::span<float> /*out_confs*/,
+                                   std::span<int32_t> out_counts, int /*slot_stride_tokens*/,
+                                   Stream /*stream*/) {
         for (int32_t& c : out_counts) c = 0;
+    }
+    virtual void propose_slots(Source source, std::span<const ProposeSlot> slots,
+                               std::span<int32_t> out_tokens, std::span<float> out_confs,
+                               std::span<int32_t> out_counts, int slot_stride_tokens,
+                               Stream stream) {
+        const BatchProposeHandle h = propose_slots_begin(source, slots, 0, stream);
+        if (h.pending) {
+            propose_slots_end(h, out_tokens, out_confs, out_counts, slot_stride_tokens, stream);
+        } else {
+            for (int32_t& c : out_counts) c = 0;
+        }
     }
 
     virtual void save_checkpoint(Stream stream) = 0;

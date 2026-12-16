@@ -19,7 +19,8 @@ static_assert(sizeof(MoeS8tcTileQ4_K) == 16u * sizeof(BlockQ4_K));
 static_assert(sizeof(MoeS8tcTileQ2_K) == 16u * sizeof(BlockQ2_K));
 static_assert(sizeof(MoeS8tcTileQ3_K) == 16u * sizeof(BlockQ3_K));
 
-inline constexpr int k_s8tc_max_slots = 64;
+inline constexpr int k_s8tc_m1_max_slots = 64;
+inline constexpr int k_s8tc_max_slots = 256;
 
 struct alignas(16) S8tcWorklist {
     int32_t n_active;
@@ -42,7 +43,7 @@ struct S8tcScratch {
 };
 
 inline S8tcScratch bind_s8tc_scratch(const Workspace& ws, int m, const Shape& shape) {
-    SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "moe::s8tc: m must be in 1..8");
+    SEPPIA_CHECK(m >= 1 && m <= k_s8tc_max_decode_m, "moe::s8tc: m must be in 1..32");
     const std::size_t need = s8tc_decode_scratch_bytes(m, shape);
     SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= need,
                  "moe::s8tc: insufficient workspace scratch");
@@ -147,6 +148,134 @@ __device__ __forceinline__ void build_s8tc_worklist_warp0(
     scatter_u(lane, start_lo, cnt_lo);
     if (uc > 32) scatter_u(lane + 32, start_hi, cnt_hi);
     if (lane == 0 && wl_global != nullptr) wl_global->n_active = uc;
+}
+
+__device__ __forceinline__ void build_s8tc_worklist_cta256(
+    const int32_t* __restrict__ idx, int nslots, int top_k, int* s_e, int* s_rep_cnt,
+    int* s_start, S8tcWorklist* wl_global) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int my_e = (tid < nslots) ? pdl_load_dep_i32(idx + tid) : -1;
+    s_e[tid] = my_e;
+    s_rep_cnt[tid] = 0;
+    const bool all_lt_256 = (__syncthreads_and(my_e < 256) != 0);
+
+    if (all_lt_256) {
+        int my_rank = -1;
+        if (tid < nslots && my_e >= 0) {
+            my_rank = atomicAdd(&s_rep_cnt[my_e], 1);
+        }
+        __syncthreads();
+
+        const int c = s_rep_cnt[tid];
+        const int nz = (c > 0) ? 1 : 0;
+        int sc_nz = nz;
+        int sc_c = c;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int pn = __shfl_up_sync(0xFFFFFFFFu, sc_nz, off);
+            const int pc = __shfl_up_sync(0xFFFFFFFFu, sc_c, off);
+            if (lane >= off) {
+                sc_nz += pn;
+                sc_c += pc;
+            }
+        }
+        __shared__ int s_warp_nz[8];
+        __shared__ int s_warp_c[8];
+        if (lane == 31) {
+            s_warp_nz[wid] = sc_nz;
+            s_warp_c[wid] = sc_c;
+        }
+        __syncthreads();
+
+        if (wid == 0 && lane < 8) {
+            int wn = s_warp_nz[lane];
+            int wc = s_warp_c[lane];
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int pn = __shfl_up_sync(0xFFu, wn, off);
+                const int pc = __shfl_up_sync(0xFFu, wc, off);
+                if (lane >= off) {
+                    wn += pn;
+                    wc += pc;
+                }
+            }
+            s_warp_nz[lane] = wn;
+            s_warp_c[lane] = wc;
+        }
+        __syncthreads();
+
+        const int base_u = (wid > 0 ? s_warp_nz[wid - 1] : 0) + sc_nz - nz;
+        const int base_pos = (wid > 0 ? s_warp_c[wid - 1] : 0) + sc_c - c;
+        s_start[tid] = base_pos;
+        if (c > 0) {
+            wl_global->uexp[base_u] = tid;
+            wl_global->exp_start[base_u] = base_pos;
+            wl_global->exp_cnt[base_u] = c;
+        }
+        if (tid == 255) wl_global->n_active = s_warp_nz[7];
+        __syncthreads();
+
+        if (my_rank >= 0) {
+            const int p = s_start[my_e] + my_rank;
+            wl_global->sorted_tok[p] = tid / top_k;
+            wl_global->sorted_slot[p] = tid;
+        }
+        return;
+    }
+
+    int is_rep = 0;
+    int my_cnt = 0;
+    if (tid < nslots && my_e >= 0) {
+        bool first = true;
+        for (int j = 0; j < tid; ++j) {
+            if (s_e[j] == my_e) {
+                first = false;
+                break;
+            }
+        }
+        if (first) {
+            is_rep = 1;
+            my_cnt = 1;
+            for (int j = tid + 1; j < nslots; ++j) {
+                if (s_e[j] == my_e) ++my_cnt;
+            }
+        }
+    }
+    s_rep_cnt[tid] = is_rep ? my_cnt : 0;
+    __syncthreads();
+
+    if (tid == 0) {
+        int u = 0;
+        int pos = 0;
+        for (int i = 0; i < nslots; ++i) {
+            const int c = s_rep_cnt[i];
+            if (c > 0) {
+                wl_global->uexp[u] = s_e[i];
+                wl_global->exp_start[u] = pos;
+                wl_global->exp_cnt[u] = c;
+                s_start[i] = pos;
+                pos += c;
+                ++u;
+            } else {
+                s_start[i] = -1;
+            }
+        }
+        wl_global->n_active = u;
+    }
+    __syncthreads();
+
+    if (is_rep) {
+        int p = s_start[tid];
+        for (int j = tid; j < nslots; ++j) {
+            if (s_e[j] == my_e) {
+                wl_global->sorted_tok[p] = j / top_k;
+                wl_global->sorted_slot[p] = j;
+                ++p;
+            }
+        }
+    }
 }
 
 template <ExpertFormat k_fmt, bool k_m1, l2::Evict E, class LoadBFn, class LoadDsFn>

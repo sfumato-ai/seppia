@@ -20,6 +20,8 @@
 #include "core/graph.h"
 #include "core/heap.h"
 #include "core/memory.h"
+#include "core/stream.h"
+#include "models/common/graph.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -29,6 +31,10 @@
 namespace seppia::dflash2 {
 
 inline constexpr int k_max_block_size = 16;
+inline constexpr int k_max_batch_draft_slots = 16;
+inline constexpr int k_max_batch_draft_rows = 64;
+inline constexpr int k_max_batch_draft_graphs = 16;
+inline constexpr int k_max_batch_layers = 16;
 inline constexpr int k_max_top_k = 32;
 inline constexpr int k_max_selector_rank = 1024;
 inline constexpr int k_max_conv_taps = 4;
@@ -74,6 +80,27 @@ constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
     if (hot_count <= 0) return 0;
     const int blocks = (hot_count + 3) / 4;
     return blocks < 128 ? blocks : 128;
+}
+
+constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block) noexcept {
+    if (active_slots <= 1) return max_block;
+    const int cap = verify_row_cap > 0 ? (verify_row_cap < 32 ? verify_row_cap : 32) : 32;
+    int want = cap / active_slots;
+    if (active_slots >= 9) {
+        if (want > 3) want = 3;
+    } else if (active_slots >= 5) {
+        if (want > 4) want = 4;
+    } else if (active_slots >= 4) {
+        if (want > 5) want = 5;
+    } else if (active_slots == 3) {
+        if (want > 6) want = 6;
+    } else if (active_slots == 2) {
+        if (want > 7) want = 7;
+    }
+    const int row_cap = k_max_batch_draft_rows / active_slots;
+    if (want > row_cap) want = row_cap;
+    if (want < 2) want = 2;
+    return want < max_block ? want : max_block;
 }
 
 enum class SoftcapMode : uint8_t {
@@ -212,6 +239,67 @@ struct DeviceParams {
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
 static_assert(!std::is_polymorphic_v<DeviceParams>);
 
+struct BatchCommitSeg {
+    int32_t slot_id = -1;
+    int32_t row_offset = 0;
+    int32_t row_count = 0;
+    int64_t start_pos = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<BatchCommitSeg>);
+static_assert(!std::is_polymorphic_v<BatchCommitSeg>);
+
+struct BatchCommitRings {
+    __nv_bfloat16* k_rings[k_max_batch_draft_slots];
+    __nv_bfloat16* v_rings[k_max_batch_draft_slots];
+    BatchCommitSeg segs[k_max_batch_draft_slots];
+    int32_t num_segs;
+};
+
+static_assert(std::is_trivially_copyable_v<BatchCommitRings>);
+static_assert(!std::is_polymorphic_v<BatchCommitRings>);
+
+struct BatchDeviceInputs {
+    int32_t block_ids[k_max_batch_draft_rows];
+    int64_t prefix_lens[k_max_batch_draft_slots];
+    int32_t anchor_tokens[k_max_batch_draft_slots];
+    float temperatures[k_max_batch_draft_slots];
+    uint64_t rng_seeds[k_max_batch_draft_slots];
+    uint64_t rng_counters[k_max_batch_draft_slots];
+    uint8_t has_gumbel[k_max_batch_draft_slots];
+    const __nv_bfloat16* k_rings[k_max_batch_layers][k_max_batch_draft_slots];
+    const __nv_bfloat16* v_rings[k_max_batch_layers][k_max_batch_draft_slots];
+    int32_t num_slots;
+    int32_t block_size;
+};
+
+static_assert(std::is_trivially_copyable_v<BatchDeviceInputs>);
+static_assert(!std::is_polymorphic_v<BatchDeviceInputs>);
+
+struct BatchDeviceOutputs {
+    int32_t draft_tokens[k_max_batch_draft_slots * k_max_block_size];
+    float draft_confidences[k_max_batch_draft_slots * k_max_block_size];
+    int32_t draft_counts[k_max_batch_draft_slots];
+};
+
+static_assert(std::is_trivially_copyable_v<BatchDeviceOutputs>);
+static_assert(!std::is_polymorphic_v<BatchDeviceOutputs>);
+
+struct BatchDeviceParams {
+    BatchDeviceInputs in;
+    BatchDeviceOutputs out;
+};
+
+static_assert(std::is_trivially_copyable_v<BatchDeviceParams>);
+static_assert(!std::is_polymorphic_v<BatchDeviceParams>);
+
+struct BatchGraphKey {
+    int num_slots = 0;
+    int block_size = 0;
+    int tier_idx = 0;
+    bool operator==(const BatchGraphKey&) const noexcept = default;
+};
+
 namespace kernels {
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
@@ -266,11 +354,25 @@ void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                          float rms_norm_eps, float rope_theta, const int64_t* prefix_len_dev,
                          int64_t prefix_len, Stream stream);
 
+void fused_qkv_norm_rope_segs(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
+                              const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
+                              __nv_bfloat16* v, int num_slots, int block_size, int q_heads,
+                              int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
+                              const int64_t* prefix_lens_dev, Stream stream);
+
 void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
                               int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
                               Stream stream);
+
+void fused_kv_norm_rope_store_segs(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
+                                   const BatchCommitRings& rings, int total_rows, int kv_heads,
+                                   int head_dim, float rms_norm_eps, float rope_theta,
+                                   int ring_slots, Stream stream);
+
+void gather_pred_rows_bf16(const __nv_bfloat16* h, __nv_bfloat16* out, int num_slots,
+                           int block_size, int hidden, bool shift_label, Stream stream);
 
 void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,
                            Stream stream);
@@ -281,7 +383,7 @@ void grouped_conv(const __nv_bfloat16* x, const __nv_bfloat16* delta, const __nv
                   Stream stream);
 
 std::size_t block_attention_scratch_bytes(int block_size, int q_heads, int kv_heads,
-                                        int head_dim) noexcept;
+                                        int head_dim, int num_slots = 1) noexcept;
 
 void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
@@ -289,6 +391,14 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
                      int kv_heads, int head_dim, const int64_t* prefix_len_dev, int64_t prefix_len,
                      int ring_slots, int sliding_window, bool is_causal, Stream stream,
                      float* split_scratch = nullptr, std::size_t split_scratch_bytes = 0);
+
+void block_attention_segs(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                          const __nv_bfloat16* v_blk, const __nv_bfloat16* const* k_rings_dev,
+                          const __nv_bfloat16* const* v_rings_dev, __nv_bfloat16* out,
+                          int num_slots, int block_size, int q_heads, int kv_heads, int head_dim,
+                          const int64_t* prefix_lens_dev, int ring_slots, int sliding_window,
+                          bool is_causal, Stream stream, float* split_scratch = nullptr,
+                          std::size_t split_scratch_bytes = 0);
 
 void topk_merge(const float* stage_vals, const int32_t* stage_ids, int rows, int num_chunks,
                 int top_k, float output_multiplier, float pre_softcap, int32_t* cand_ids_out,
@@ -315,11 +425,18 @@ void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __n
                    DeviceParams* params_dev, int slots, int top_k, int rank, float post_softcap,
                    Stream stream);
 
+void selector_walk_segs(const int32_t* cand_ids, const float* unary_logits,
+                        const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
+                        const weights::Dense& succ_codebook, BatchDeviceParams* params_dev,
+                        int num_slots, int draft_slots_per_req, int top_k, int rank,
+                        float post_softcap, Stream stream);
+
 }
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab = 0,
-                                        bool with_strip_map = false, int map_strips = 0);
+                                        bool with_strip_map = false, int map_strips = 0,
+                                        int batch_num_slots = 0, int batch_block_size = 0);
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                          int max_chunk_rows = k_ctx_chunk_rows);
@@ -387,16 +504,19 @@ class DFlash2 final : public draft::Drafter {
     draft::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
     void reset_slot(int32_t slot_id, Stream stream) override;
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override;
     void observe_slots(std::span<const draft::ObserveSlot> slots,
                        std::span<const int32_t> accepted_token_ids,
                        const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                        Stream stream) override;
-    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
-                       std::span<int32_t> out_tokens, std::span<float> out_confs,
-                       std::span<int32_t> out_counts, int slot_stride_tokens,
-                       Stream stream) override;
+    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
+                                                  std::span<const draft::ProposeSlot> slots,
+                                                  int verify_row_cap, Stream stream) override;
+    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+                           std::span<float> out_confs, std::span<int32_t> out_counts,
+                           int slot_stride_tokens, Stream stream) override;
 
   private:
     struct ShortlistTier {
@@ -413,8 +533,14 @@ class DFlash2 final : public draft::Drafter {
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false) const;
+    void run_batch_draft_pass(nn::Ctx& c, int num_slots, int block_size, int tier_idx) const;
     void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
+    void run_commit_segs(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
+                         const BatchCommitSeg* segs, int num_segs) const;
+    std::byte* slot_ring_base(int32_t slot_id) const noexcept;
+    __nv_bfloat16* slot_layer_k_ring(int32_t slot_id, int layer) const noexcept;
+    __nv_bfloat16* slot_layer_v_ring(int32_t slot_id, int layer) const noexcept;
     draft::Proposal make_proposal(bool stochastic) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
@@ -513,13 +639,23 @@ class DFlash2 final : public draft::Drafter {
     cuda::DeviceBuffer compact_q4_buf_;
     int compact_q4_vocab_ = 0;
 
-    void bind_slot_bank(int32_t slot_id) noexcept;
     int slot_count_ = 1;
     bool slots_initialized_ = false;
-    int active_slot_ = 0;
     std::vector<cuda::DeviceBuffer> extra_kv_rings_;
     std::vector<int> slot_lengths_;
-    cuda::DeviceBuffer batch_prop_stage_;
+    BatchDeviceParams* batch_params_dev_ = nullptr;
+    cuda::PinnedHost batch_in_pinned_{};
+    cuda::PinnedHost batch_out_pinned_{};
+    cuda::DeviceBuffer batch_embed_stage_buf_;
+    cuda::DeviceBuffer batch_commit_taps_buf_;
+    cuda::Event batch_draft_done_{};
+    model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;
+    std::array<int, k_max_batch_draft_slots> batch_orig_idx_{};
+    std::array<int, k_max_batch_draft_slots> batch_max_take_{};
+    int batch_pending_slots_ = 0;
+    int batch_pending_block_size_ = 0;
+    int batch_embed_last_blk_ = 0;
+    int batch_embed_last_count_ = 0;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

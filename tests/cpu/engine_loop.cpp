@@ -409,6 +409,16 @@ void test_plan_pure_functions() {
     SEPPIA_TEST_CHECK((plan::resume_penalties(prompt, gen, 0) == std::vector<int32_t>{5, 6, 7}));
     SEPPIA_TEST_CHECK(
         (plan::resume_penalties(prompt, gen, -1) == std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7}));
+
+    std::array<bool, 8> occ{};
+    SEPPIA_TEST_EQ(plan::slot(8, occ), 0);
+    occ[0] = true;
+    SEPPIA_TEST_EQ(plan::slot(8, occ), 1);
+    occ[0] = false;
+    occ[1] = true;
+    SEPPIA_TEST_EQ(plan::slot(8, occ), 0);
+    occ.fill(true);
+    SEPPIA_TEST_EQ(plan::slot(8, occ), -1);
 }
 
 void test_loop_concurrent_c8_and_spec_verify() {
@@ -970,6 +980,53 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
     }
 }
 
+void test_loop_min_checkpoint_gate() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 128;
+    spec.mapped_kv_pages = 128;
+    spec.checkpoint_slots = 2;
+
+    FakeBatchRuntime runtime(spec);
+    runtime.init_batch_pool({4, 128, 128, 2, 0});
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+    std::vector<int32_t> short_a(32);
+    for (int i = 0; i < 32; ++i) short_a[static_cast<std::size_t>(i)] = 200 + i;
+    Prompt pa{};
+    pa.ids = short_a;
+    pa.checkpoint_splits = {16, 0, 0, 0};
+    pa.checkpoint_split_count = 1;
+    (void)loop.generate(pa, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+
+    std::vector<int32_t> short_b = short_a;
+    short_b[20] = 999;
+    const GenerateStats sb = loop.generate(
+        Prompt{.ids = short_b}, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(sb.reused_tokens, 0);
+
+    std::vector<int32_t> long_a(80);
+    for (int i = 0; i < 80; ++i) long_a[static_cast<std::size_t>(i)] = 300 + i;
+    Prompt pla{};
+    pla.ids = long_a;
+    pla.checkpoint_splits = {64, 0, 0, 0};
+    pla.checkpoint_split_count = 1;
+    (void)loop.generate(pla, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+
+    std::vector<int32_t> long_b = long_a;
+    long_b[70] = 888;
+    const GenerateStats slb = loop.generate(
+        Prompt{.ids = long_b}, 4, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_CHECK(slb.reuse == ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(slb.reused_tokens, 64);
+}
+
 }  // namespace
 
 int main() {
@@ -984,5 +1041,6 @@ int main() {
         test_loop_sequential_shared_prefix_solo_and_paged_spec();
         test_loop_dormant_constraint_and_idle_slot0_extend();
         test_loop_3tier_warm_bg_park_force_park_and_restart();
+        test_loop_min_checkpoint_gate();
     });
 }

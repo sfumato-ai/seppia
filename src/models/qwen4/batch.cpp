@@ -12,6 +12,7 @@
 #include "kernels/head/head.h"
 #include "models/common/weight_helpers.h"
 #include "models/qwen4/kernels.h"
+#include "nn/moe.h"
 
 #include <cuda_runtime.h>
 
@@ -56,25 +57,53 @@ void shift_ple_prev(std::array<int32_t, k_max_ple_ngram - 1>& prev, int n_prev,
     }
 }
 
+bool batch_hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
+    if (tokens > kernels::dense::k_max_decode_m) return false;
+    const weights::Dense& w = hc.has_merged_down_inject() ? hc.down_inject : hc.down;
+    return kernels::dense::can_prepare_q8_1(w, tokens);
+}
+
+bool batch_any_dp4a(int tokens, std::initializer_list<const weights::Dense*> ws) noexcept {
+    if (tokens > kernels::dense::k_max_decode_m) return false;
+    for (const weights::Dense* w : ws) {
+        if (w != nullptr && w->data != nullptr && kernels::dense::can_prepare_q8_1(*w, tokens)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 std::size_t Qwen4Runtime::measure_batch_scratch_bytes(int max_rows) const {
     if (max_rows <= 0) return 4096;
-    nn::Ctx m = nn::Ctx::measure();
-    BatchRequest dummy{};
-    dummy.bucket_slots = std::min(max_rows, state_->max_slots);
-    dummy.verify_bucket_rows = max_rows > dummy.bucket_slots ? max_rows : 0;
-    dummy.active_slots = dummy.bucket_slots;
-    dummy.total_rows = max_rows;
-    BatchGraphKey key{};
-    key.bucket_slots = dummy.bucket_slots;
-    key.verify_bucket_rows = dummy.verify_bucket_rows;
-    key.record_taps = num_taps_ > 0;
-    key.kv_format = state_->kv_fmt;
-    key.sparse_qsa = true;
-    key.use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
-    emit_batch_full(m, dummy, key);
-    return std::max(m.total_bytes(), std::size_t{4096});
+    auto measure_one = [&](models::HeadPath hp, uint16_t top_k) {
+        nn::Ctx m = nn::Ctx::measure();
+        BatchRequest dummy{};
+        dummy.bucket_slots = std::min(max_rows, state_->max_slots);
+        dummy.verify_bucket_rows = max_rows > dummy.bucket_slots ? max_rows : 0;
+        dummy.active_slots = dummy.bucket_slots;
+        dummy.total_rows = max_rows;
+        BatchGraphKey key{};
+        key.sampler.head_path = hp;
+        key.sampler.pruned_top_k = top_k;
+        key.bucket_slots = dummy.bucket_slots;
+        key.verify_bucket_rows = dummy.verify_bucket_rows;
+        key.record_taps = num_taps_ > 0;
+        key.kv_format = state_->kv_fmt;
+        key.sparse_qsa = true;
+        key.use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+        emit_batch_full(m, dummy, key);
+        return m.total_bytes();
+    };
+    std::size_t peak = measure_one(models::HeadPath::dense_logits, 0);
+    if (kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, max_rows,
+                                               kernels::head::pruned::k_max_top_k)) {
+        peak = std::max(
+            peak, measure_one(models::HeadPath::s8tc_q6k_topk,
+                              static_cast<uint16_t>(kernels::head::pruned::k_max_top_k)));
+    }
+    return std::max(peak, std::size_t{4096});
 }
 
 void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
@@ -496,9 +525,13 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
             }
             hc_q8_valid = false;
             if (!c.is_measuring()) {
-                kernels_q4::hc_post_combine(hc_state.data, nullptr, attn_out.data, nullptr, nullptr,
-                                            inj.data, lw.hc_mlp.norm, hc_norm.data, R, hidden,
-                                            hc_count, model_.rms_norm_eps, c.stream);
+                const bool emit_mlp_q8 = batch_hc_down_is_dp4a(lw.hc_mlp, R);
+                const kernels::dense::Q8Scratch q8 =
+                    emit_mlp_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
+                hc_q8_valid = kernels_q4::hc_post_combine(
+                    hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inj.data,
+                    lw.hc_mlp.norm, hc_norm.data, R, hidden, hc_count, model_.rms_norm_eps,
+                    c.stream, emit_mlp_q8 ? q8.qs : nullptr, emit_mlp_q8 ? q8.ds : nullptr);
             }
             hc_norm_valid = true;
         }
@@ -506,18 +539,30 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
         {
             auto sc = c.scope();
             auto inj = c.alloc<float>(R, hc_count);
+            const bool want_mlp_q8 =
+                batch_any_dp4a(R, {&lw.moe.shared_gate, &lw.moe.shared_up}) ||
+                (R <= kernels::dense::k_max_decode_m &&
+                 kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, R,
+                                                          nn::moe_shape(model_)));
             bool x_q8_ready = false;
-            auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, false, false, nullptr, 0,
-                                -1, x_q8_ready);
+            auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
+                                nullptr, 0, -1, x_q8_ready);
             const float* const next_nw = next_layer_norm_w(il, model_.num_layers, true);
+            const bool want_next_q8 =
+                (next_nw != nullptr) &&
+                batch_hc_down_is_dp4a(
+                    (il + 1 < model_.num_layers)
+                        ? weights_->layers[static_cast<std::size_t>(il + 1)].hc_attn
+                        : weights_->hc_head,
+                    R);
             bool next_q8 = false;
             const edit::Visit mlp_edit = edit_plan_.mlp_at(il);
             const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
             run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_nw,
-                                next_nw ? hc_norm : nn::Tensor<__nv_bfloat16>{}, false, next_q8,
-                                false, cvec_dir);
+                                next_nw ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_q8,
+                                next_q8, false, cvec_dir);
             hc_norm_valid = (next_nw != nullptr);
-            hc_q8_valid = false;
+            hc_q8_valid = hc_norm_valid && next_q8;
         }
     }
 
@@ -527,104 +572,181 @@ void Qwen4Runtime::emit_batch_full(nn::Ctx& c, const BatchRequest& req,
     auto final_h = run_hc_mix(c, weights_->hc_head, hc_state,
                               hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                             : nn::Tensor<const __nv_bfloat16>{},
-                              nullptr, false, false, head_taps, num_taps_, last_slot, dummy_q8);
-    make_lm_head().forward(c, final_h, {state_->dev_batch_logits, R, model_.vocab_size});
+                              nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
+                              dummy_q8);
 
-    if (!c.is_measuring()) {
-        state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size,
-                                                    req, c.stream);
-        const int32_t* const accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev();
-        if (is_spec && state_->num_gdn > 0) {
-            kernels::gdn::HeadMap hm = kernels::gdn::HeadMap::grouped;
-            for (const LayerWeights& lw : weights_->layers) {
-                if (!lw.full_attn) {
-                    hm = lw.gdn.head_map;
-                    break;
-                }
+    const models::HeadPath hp = key.sampler.head_path;
+    const int req_k = static_cast<int>(key.sampler.pruned_top_k);
+    if (hp == models::HeadPath::pruned_argmax) {
+        auto sc = c.scope();
+        auto arg_out = c.alloc<int32_t>(R, 1);
+        if (!c.is_measuring()) {
+            constexpr int k_strip = kernels::head::pruned::k_max_rows;
+            for (int row = 0; row < R; row += k_strip) {
+                const int m_chunk = std::min(k_strip, R - row);
+                kernels::head::pruned::argmax(
+                    final_h.data + static_cast<std::size_t>(row) * static_cast<std::size_t>(model_.hidden),
+                    m_chunk, state_->pruned_unembed.weights, state_->pruned_unembed.index,
+                    arg_out.data + row, state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
             }
-            const kernels::gdn::Shape gshape =
-                batch_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm);
-            kernels::gdn::commit_all_layers_slots(gshape, state_->dev_batch_gdn_commit_descs,
-                                                  state_->num_gdn, slots_dev, accepted_dev, B,
-                                                  c.stream);
+            state_->batch_sampler.emit_sample_argmax(arg_out.data, req, c.stream);
         }
-        if (is_spec && state_->has_ple && state_->batch_ple_conv_in_stash != nullptr) {
-            kernels_q4::ple_dilated_conv1d_commit_slots(
-                state_->batch_ple_conv_in_stash, state_->ple_conv, state_->ple_conv_slot_stride,
-                hc_dim, slots_dev, accepted_dev, B, c.stream);
-        }
-        if (state_->num_full > 0) {
-            kernels::attn::QsaIndexAppendSlots qas{};
-            qas.layers = state_->num_full;
-            qas.tail_slot_stride_elems = state_->qsa_tail_slot_stride;
-            qas.block_tables = state_->dev_block_tables;
-            qas.max_pages_per_slot = state_->max_pages_per_slot;
-            qas.slots_dev = slots_dev;
-            qas.slot_accepted_dev = accepted_dev;
-            qas.bucket_slots = B;
-            qas.norm_eps = model_.rms_norm_eps;
-            qas.rotary_dim = rotary_dim;
-            qas.rope_theta = model_.rope_theta;
-            qas.head_dim = idx_hd;
-            qas.compress_ratio = idx_ratio;
-            for (int il = 0; il < model_.num_layers; ++il) {
-                const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
-                if (!lw.full_attn) continue;
-                const int f = full_attn_index(il, full_iv);
-                qas.k_raw[f] = state_->batch_qsa_k_idx_stash[static_cast<std::size_t>(f)];
-                qas.k_norm_weight[f] = lw.qsa.idx_k_norm;
-                qas.k_raw_tail_base[f] = state_->qsa_k_tail[f];
-                qas.k_pool_fp8[f] = state_->qsa_k_pool[f];
+    } else if (hp == models::HeadPath::pruned_topk) {
+        auto sc = c.scope();
+        auto tk_ids = c.alloc<int32_t>(R, req_k);
+        auto tk_vals = c.alloc<float>(R, req_k);
+        if (!c.is_measuring()) {
+            constexpr int k_strip = kernels::head::pruned::k_max_rows;
+            for (int row = 0; row < R; row += k_strip) {
+                const int m_chunk = std::min(k_strip, R - row);
+                const std::size_t k_off =
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(req_k);
+                kernels::head::pruned::topk(
+                    final_h.data + static_cast<std::size_t>(row) * static_cast<std::size_t>(model_.hidden),
+                    m_chunk, req_k, state_->pruned_unembed.weights, state_->pruned_unembed.index,
+                    tk_ids.data + k_off, tk_vals.data + k_off, state_->pruned_unembed.ws, c.stream,
+                    nullptr, false);
             }
-            kernels::attn::qsa_index_append_slots(qas, c.stream);
+            state_->batch_sampler.emit_sample_topk(tk_ids.data, tk_vals.data, req_k, req, c.stream);
+        }
+    } else if (hp == models::HeadPath::s8tc_q6k_topk) {
+        auto sc = c.scope();
+        auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+            R, weights_->lm_head.cols, model_.vocab_size, req_k));
+        if (req_k == 1) {
+            auto arg_out = c.alloc<int32_t>(R, 1);
+            if (!c.is_measuring()) {
+                kernels::dense::s8tc_q6k_topk(final_h.data, R, weights_->lm_head, model_.vocab_size,
+                                              1, arg_out.data, nullptr, ws.data, ws.bytes,
+                                              cfg_.facts, cfg_.profile.precision.paths, c.stream);
+                state_->batch_sampler.emit_sample_argmax(arg_out.data, req, c.stream);
+            }
+        } else {
+            auto tk_ids = c.alloc<int32_t>(R, req_k);
+            auto tk_vals = c.alloc<float>(R, req_k);
+            if (!c.is_measuring()) {
+                kernels::dense::s8tc_q6k_topk(final_h.data, R, weights_->lm_head, model_.vocab_size,
+                                              req_k, tk_ids.data, tk_vals.data, ws.data, ws.bytes,
+                                              cfg_.facts, cfg_.profile.precision.paths, c.stream);
+                state_->batch_sampler.emit_sample_topk(tk_ids.data, tk_vals.data, req_k, req,
+                                                       c.stream);
+            }
+        }
+    } else {
+        make_lm_head().forward(c, final_h, {state_->dev_batch_logits, R, model_.vocab_size});
+        if (!c.is_measuring()) {
+            state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size,
+                                                        req, c.stream, key.sampler.has_modifiers);
+        }
+    }
+}
 
-            if (sealed) {
-                if (is_spec) {
-                    kernels::attn::GqaSealCommitSlots sc{};
-                    sc.layers = state_->num_full;
-                    sc.slots_dev = slots_dev;
-                    sc.slot_accepted_dev = accepted_dev;
-                    sc.bucket_slots = B;
-                    sc.sink_slot_stride_bytes = state_->sink_slot_stride;
-                    sc.win_slot_stride_bytes = state_->win_slot_stride;
-                    sc.shape = gqa_shape;
-                    for (int f = 0; f < state_->num_full; ++f) {
-                        sc.seal_kv_stash[f] = state_->batch_seal_kv_stash[static_cast<std::size_t>(f)];
-                        sc.k_sink_base[f] = state_->kv_k_sink[f];
-                        sc.v_sink_base[f] = state_->kv_v_sink[f];
-                        sc.k_win_base[f] = state_->kv_k_win[f];
-                        sc.v_win_base[f] = state_->kv_v_win[f];
-                    }
-                    kernels::attn::gqa_seal_commit_slots(sc, c.stream);
-                }
-                kernels::attn::GqaSealStepSlots ss{};
-                ss.format = state_->kv_fmt;
-                ss.layers = state_->num_full;
-                ss.slots_dev = slots_dev;
-                ss.slot_accepted_dev = accepted_dev;
-                ss.bucket_slots = B;
-                ss.block_tables = state_->dev_block_tables;
-                ss.max_pages_per_slot = state_->max_pages_per_slot;
-                ss.k_page_stride_bytes = state_->kv_k_page_stride;
-                ss.v_page_stride_bytes = state_->kv_v_page_stride;
-                ss.aux_page_stride_bytes = state_->kv_aux_page_stride;
-                ss.win_slot_stride_bytes = state_->win_slot_stride;
-                ss.shape = gqa_shape;
+void Qwen4Runtime::emit_batch_commit(const BatchCommitGraphKey& key, Stream stream) const {
+    const int B = key.bucket_slots;
+    const bool is_spec = key.is_spec;
+    const bool sealed = kv::is_sealed(key.kv_format);
+    const int hidden = model_.hidden;
+    const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * hidden;
+    const int full_iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
+    const int rotary_dim = model_.effective_rotary_dim();
+    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+    const int idx_ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    const kernels::attn::GqaShape gqa_shape{model_.q_heads, model_.kv_heads, model_.head_dim};
+    const SlotInput* const slots_dev = state_->batch_sampler.slot_inputs_dev();
+    const int32_t* const accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev();
+
+    if (is_spec && state_->num_gdn > 0) {
+        kernels::gdn::HeadMap hm = kernels::gdn::HeadMap::grouped;
+        for (const LayerWeights& lw : weights_->layers) {
+            if (!lw.full_attn) {
+                hm = lw.gdn.head_map;
+                break;
+            }
+        }
+        const kernels::gdn::Shape gshape =
+            batch_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, hm);
+        kernels::gdn::commit_all_layers_slots(gshape, state_->dev_batch_gdn_commit_descs,
+                                              state_->num_gdn, slots_dev, accepted_dev, B, stream);
+    }
+    if (is_spec && key.has_ple && state_->batch_ple_conv_in_stash != nullptr) {
+        kernels_q4::ple_dilated_conv1d_commit_slots(
+            state_->batch_ple_conv_in_stash, state_->ple_conv, state_->ple_conv_slot_stride, hc_dim,
+            slots_dev, accepted_dev, B, stream);
+    }
+    if (state_->num_full > 0) {
+        kernels::attn::QsaIndexAppendSlots qas{};
+        qas.layers = state_->num_full;
+        qas.tail_slot_stride_elems = state_->qsa_tail_slot_stride;
+        qas.block_tables = state_->dev_block_tables;
+        qas.max_pages_per_slot = state_->max_pages_per_slot;
+        qas.slots_dev = slots_dev;
+        qas.slot_accepted_dev = accepted_dev;
+        qas.bucket_slots = B;
+        qas.norm_eps = model_.rms_norm_eps;
+        qas.rotary_dim = rotary_dim;
+        qas.rope_theta = model_.rope_theta;
+        qas.head_dim = idx_hd;
+        qas.compress_ratio = idx_ratio;
+        for (int il = 0; il < model_.num_layers; ++il) {
+            const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
+            if (!lw.full_attn) continue;
+            const int f = full_attn_index(il, full_iv);
+            qas.k_raw[f] = state_->batch_qsa_k_idx_stash[static_cast<std::size_t>(f)];
+            qas.k_norm_weight[f] = lw.qsa.idx_k_norm;
+            qas.k_raw_tail_base[f] = state_->qsa_k_tail[f];
+            qas.k_pool_fp8[f] = state_->qsa_k_pool[f];
+        }
+        kernels::attn::qsa_index_append_slots(qas, stream);
+
+        if (sealed) {
+            if (is_spec) {
+                kernels::attn::GqaSealCommitSlots sc{};
+                sc.layers = state_->num_full;
+                sc.slots_dev = slots_dev;
+                sc.slot_accepted_dev = accepted_dev;
+                sc.bucket_slots = B;
+                sc.sink_slot_stride_bytes = state_->sink_slot_stride;
+                sc.win_slot_stride_bytes = state_->win_slot_stride;
+                sc.shape = gqa_shape;
                 for (int f = 0; f < state_->num_full; ++f) {
-                    ss.k_cache[f] = state_->kv_k[f];
-                    ss.v_cache[f] = state_->kv_v[f];
-                    ss.aux_cache[f] = state_->kv_aux[f];
-                    ss.k_win_base[f] = state_->kv_k_win[f];
-                    ss.v_win_base[f] = state_->kv_v_win[f];
+                    sc.seal_kv_stash[f] = state_->batch_seal_kv_stash[static_cast<std::size_t>(f)];
+                    sc.k_sink_base[f] = state_->kv_k_sink[f];
+                    sc.v_sink_base[f] = state_->kv_v_sink[f];
+                    sc.k_win_base[f] = state_->kv_k_win[f];
+                    sc.v_win_base[f] = state_->kv_v_win[f];
                 }
-                kernels::attn::gqa_seal_step_slots(ss, c.stream);
+                kernels::attn::gqa_seal_commit_slots(sc, stream);
             }
+            kernels::attn::GqaSealStepSlots ss{};
+            ss.format = key.kv_format;
+            ss.layers = state_->num_full;
+            ss.slots_dev = slots_dev;
+            ss.slot_accepted_dev = accepted_dev;
+            ss.bucket_slots = B;
+            ss.block_tables = state_->dev_block_tables;
+            ss.max_pages_per_slot = state_->max_pages_per_slot;
+            ss.k_page_stride_bytes = state_->kv_k_page_stride;
+            ss.v_page_stride_bytes = state_->kv_v_page_stride;
+            ss.aux_page_stride_bytes = state_->kv_aux_page_stride;
+            ss.win_slot_stride_bytes = state_->win_slot_stride;
+            ss.shape = gqa_shape;
+            for (int f = 0; f < state_->num_full; ++f) {
+                ss.k_cache[f] = state_->kv_k[f];
+                ss.v_cache[f] = state_->kv_v[f];
+                ss.aux_cache[f] = state_->kv_aux[f];
+                ss.k_win_base[f] = state_->kv_k_win[f];
+                ss.v_win_base[f] = state_->kv_v_win[f];
+            }
+            kernels::attn::gqa_seal_step_slots(ss, stream);
         }
     }
 }
 
 BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized, "qwen4::step_batch: init_batch_pool not called");
+    sync_pending_batch_commit();
     const int B = req.bucket_slots;
     const int R = req.verify_bucket_rows > 0 ? req.verify_bucket_rows : B;
     SEPPIA_CHECK(B >= 1 && B <= state_->max_slots && R >= B && R <= state_->batch_logits_rows,
@@ -713,8 +835,11 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     const int top_blocks = idx_budget / idx_ratio;
     const bool sparse_qsa = top_blocks > 0 && (max_seq_end / idx_ratio) > top_blocks;
 
+    const bool supports_s8tc_q6k =
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, R, 1);
     BatchGraphKey key{};
-    key.sampler = state_->batch_sampler.select_graph_key(req, false, false);
+    key.sampler = state_->batch_sampler.select_graph_key(req, state_->pruned_unembed.ready,
+                                                         supports_s8tc_q6k);
     key.bucket_slots = B;
     key.verify_bucket_rows = req.verify_bucket_rows;
     key.record_taps = req.record_taps && num_taps_ > 0;
@@ -724,8 +849,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     key.use_uva_ple = ple_uva;
 
     bool was_capture = false;
-    const bool use_graph = req.allow_graph && graphs_enabled_ && !key.sampler.has_modifiers &&
-                           (!state_->has_ple || ple_uva);
+    const bool use_graph = req.allow_graph && graphs_enabled_ && (!state_->has_ple || ple_uva);
     if (use_graph) {
         const auto r = model::capture_or_replay(batch_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
@@ -745,13 +869,36 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             (req.is_spec_verify() ? perf::state().spec_graph : perf::state().decode_graph)
                 .hit(false, "disabled by config", false);
         } else if (req.allow_graph) {
-            perf::state().note("batch_graph_bypass",
-                               key.sampler.has_modifiers ? "per-slot penalties/biases active"
-                                                         : "PLE without UVA");
+            perf::state().note("batch_graph_bypass", "PLE without UVA");
         }
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit_batch_full(c, req, key);
+    }
+
+    BatchCommitGraphKey commit_key{};
+    commit_key.bucket_slots = B;
+    commit_key.is_spec = req.is_spec_verify();
+    commit_key.kv_format = state_->kv_fmt;
+    commit_key.has_ple = state_->has_ple;
+    if (state_->aux_stream) {
+        Stream aux_s = state_->aux_stream.get();
+        state_->ev_batch_verify_done.record(s);
+        state_->ev_batch_verify_done.wait(aux_s);
+        if (use_graph) {
+            const auto cr = model::capture_or_replay(batch_commit_graphs_, commit_key, aux_s, [&] {
+                emit_batch_commit(commit_key, aux_s);
+            });
+            if (cr.status == model::GraphReplay::fallback) {
+                emit_batch_commit(commit_key, aux_s);
+            }
+        } else {
+            emit_batch_commit(commit_key, aux_s);
+        }
+        state_->ev_batch_commit_done.record(aux_s);
+        state_->batch_commit_pending = true;
+    } else {
+        emit_batch_commit(commit_key, s);
     }
 
     for (int b = 0; b < req.active_slots; ++b) {
@@ -766,8 +913,11 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         }
     }
 
+    const float* const logits_for_logprobs =
+        (key.sampler.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits
+                                                                  : nullptr;
     BatchResult res =
-        state_->batch_sampler.download_and_commit(req, s, state_->dev_batch_logits, model_.vocab_size);
+        state_->batch_sampler.download_and_commit(req, s, logits_for_logprobs, model_.vocab_size);
     res.was_graph_capture = was_capture;
     if (key.record_taps && state_->dev_batch_taps != nullptr) {
         res.verified_taps_bf16_dev = state_->dev_batch_taps;

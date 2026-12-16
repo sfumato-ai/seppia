@@ -22,7 +22,9 @@ inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 
 inline constexpr std::array<int, 7> k_slot_buckets = {1, 2, 4, 8, 16, 32, 64};
-inline constexpr std::array<int, 7> k_verify_bucket_rows = {2, 4, 8, 16, 32, 64, 128};
+inline constexpr std::array<int, 40> k_verify_bucket_rows = {
+    1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 40, 48, 56, 64, 80, 96, 112, 128};
 
 constexpr int pick_slot_bucket(int active_slots) noexcept {
     if (active_slots <= 1) return 1;

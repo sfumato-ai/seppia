@@ -244,6 +244,9 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
     const std::size_t off_in = dev.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotInput));
     const std::size_t off_samp =
         dev.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotSampling));
+    const std::size_t off_mods =
+        dev.add(static_cast<std::size_t>(k_max_active_slots) *
+                sizeof(kernels::head::SlotModifierDesc));
     const std::size_t off_draft =
         dev.add(static_cast<std::size_t>(k_max_spec_verify_rows) * sizeof(int32_t));
     const std::size_t off_out =
@@ -272,6 +275,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
     auto* dbase = static_cast<std::byte*>(dev_arena_.data());
     dev_slot_inputs_ = reinterpret_cast<SlotInput*>(dbase + off_in);
     dev_slot_sampling_ = reinterpret_cast<SlotSampling*>(dbase + off_samp);
+    dev_slot_modifiers_ = reinterpret_cast<kernels::head::SlotModifierDesc*>(dbase + off_mods);
     dev_draft_token_ids_ = reinterpret_cast<int32_t*>(dbase + off_draft);
     dev_sampled_tokens_ = reinterpret_cast<int32_t*>(dbase + off_out);
     dev_slot_accepted_tokens_ = reinterpret_cast<int32_t*>(dbase + off_acc);
@@ -295,6 +299,9 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
         host.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotInput));
     const std::size_t hoff_samp =
         host.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotSampling));
+    const std::size_t hoff_mods =
+        host.add(static_cast<std::size_t>(k_max_active_slots) *
+                 sizeof(kernels::head::SlotModifierDesc));
     const std::size_t hoff_draft =
         host.add(static_cast<std::size_t>(k_max_spec_verify_rows) * sizeof(int32_t));
     const std::size_t hoff_out =
@@ -329,6 +336,8 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
 
     host_slot_inputs_ = reinterpret_cast<SlotInput*>(host_base_ + hoff_in);
     host_slot_sampling_ = reinterpret_cast<SlotSampling*>(host_base_ + hoff_samp);
+    host_slot_modifiers_ =
+        reinterpret_cast<kernels::head::SlotModifierDesc*>(host_base_ + hoff_mods);
     host_draft_token_ids_ = reinterpret_cast<int32_t*>(host_base_ + hoff_draft);
     host_sampled_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_out);
     host_slot_accepted_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_acc);
@@ -449,37 +458,43 @@ bool Sampler::slot_has_modifiers(int slot_id) const noexcept {
 SamplerGraphKey Sampler::select_graph_key(const BatchRequest& req, bool has_pruned,
                                           bool has_s8tc_q6k) const noexcept {
     SamplerGraphKey key{};
-    bool homogeneous = (req.active_slots > 0 && !req.is_spec_verify());
-    int common_top_k = -1;
+    bool can_fast_head = (req.active_slots > 0);
+    int max_req_k = 0;
     for (int b = 0; b < req.active_slots; ++b) {
         const auto& s = req.sampling[static_cast<std::size_t>(b)];
         const int sid = req.slots[static_cast<std::size_t>(b)].slot_id;
+        const bool slot_mod = s.has_modifiers || slot_has_modifiers(sid);
         key.has_bitmask = key.has_bitmask || s.has_bitmask;
-        key.has_modifiers = key.has_modifiers || s.has_modifiers || slot_has_modifiers(sid);
+        key.has_modifiers = key.has_modifiers || slot_mod;
         key.has_logprobs = key.has_logprobs || (s.logprobs_top_k > 0);
         key.has_gumbel = key.has_gumbel || s.has_gumbel_coupling || (s.params.temperature > 0.0f);
-        if (s.forced_token_id >= 0 || s.has_bitmask || s.has_modifiers || slot_has_modifiers(sid) ||
-            s.logprobs_top_k > 0 || s.has_gumbel_coupling || s.params.temperature > 0.0f) {
-            homogeneous = false;
-        } else {
-            const int tk = s.params.temperature <= 0.0f ? 1 : s.params.top_k;
-            if (common_top_k < 0) common_top_k = tk;
-            else if (common_top_k != tk) homogeneous = false;
+        if (s.has_bitmask || slot_mod || s.logprobs_top_k > 0) {
+            can_fast_head = false;
+            continue;
+        }
+        const bool greedy = (s.params.temperature <= 0.0f || s.params.top_k == 1);
+        const int req_k = greedy ? 1 : s.params.top_k;
+        if (req_k <= 0 || req_k > pruned_max_k_) {
+            can_fast_head = false;
+        } else if (req_k > max_req_k) {
+            max_req_k = req_k;
         }
     }
 
-    if (homogeneous && common_top_k > 0 && !key.has_bitmask && !key.has_modifiers &&
-        !key.has_logprobs && !key.has_gumbel) {
+    if (can_fast_head && max_req_k > 0 && !key.has_bitmask && !key.has_modifiers &&
+        !key.has_logprobs) {
+        const int total_rows =
+            req.verify_bucket_rows > 0 ? req.verify_bucket_rows : req.bucket_slots;
         HeadQuery hq{};
-        hq.m = req.bucket_slots;
-        hq.top_k = common_top_k;
+        hq.m = total_rows;
+        hq.top_k = max_req_k;
         hq.pruned_max_m = pruned_max_m_;
         hq.pruned_max_k = pruned_max_k_;
         hq.has_pruned = has_pruned;
         hq.has_s8tc_q6k = has_s8tc_q6k;
         key.head_path = select_head_path(hq);
         key.pruned_top_k = static_cast<uint16_t>(
-            key.head_path == HeadPath::dense_logits ? 0 : common_top_k);
+            key.head_path == HeadPath::dense_logits ? 0 : max_req_k);
     } else {
         key.head_path = HeadPath::dense_logits;
         key.pruned_top_k = 0;
@@ -492,12 +507,31 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
                      req.active_slots >= 0 && req.active_slots <= req.bucket_slots,
                  "models::Sampler::stage_request: invalid slot counts");
     const int n_slots = req.bucket_slots;
+    bool any_mod = false;
     for (int b = 0; b < n_slots; ++b) {
+        host_slot_modifiers_[b] = kernels::head::SlotModifierDesc{};
         if (b < req.active_slots) {
             host_slot_inputs_[b] = req.slots[static_cast<std::size_t>(b)];
             host_slot_sampling_[b] = req.sampling[static_cast<std::size_t>(b)];
             if (host_slot_sampling_[b].params.softcap <= 0.0f && default_softcap_ > 0.0f) {
                 host_slot_sampling_[b].params.softcap = default_softcap_;
+            }
+            const int sid = host_slot_inputs_[b].slot_id;
+            if (sid >= 0 && sid < max_slots_) {
+                const auto& sp = slot_penalties_[static_cast<std::size_t>(sid)];
+                if (sp.active) {
+                    any_mod = true;
+                    auto& md = host_slot_modifiers_[b];
+                    md.has_penalties = sp.has_penalties;
+                    md.penalties = sp.params;
+                    md.counts_dev = sp.has_penalties ? slot_counts_dev(sid) : nullptr;
+                    md.num_biases = sp.num_biases;
+                    if (sp.num_biases > 0) {
+                        const std::size_t off = static_cast<std::size_t>(sid) * k_max_logit_bias;
+                        md.bias_ids_dev = dev_bias_ids_ + off;
+                        md.bias_vals_dev = dev_bias_vals_ + off;
+                    }
+                }
             }
         } else {
             host_slot_inputs_[b] = SlotInput{};
@@ -510,6 +544,12 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
     CUDA_CHECK(cudaMemcpyAsync(dev_slot_sampling_, host_slot_sampling_,
                                static_cast<std::size_t>(n_slots) * sizeof(SlotSampling),
                                cudaMemcpyHostToDevice, stream));
+    if (any_mod) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            dev_slot_modifiers_, host_slot_modifiers_,
+            static_cast<std::size_t>(n_slots) * sizeof(kernels::head::SlotModifierDesc),
+            cudaMemcpyHostToDevice, stream));
+    }
 
     if (!req.draft_token_ids.empty()) {
         const std::size_t n = std::min<std::size_t>(
@@ -538,32 +578,16 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
 
 void Sampler::apply_slot_modifiers_device(float* logits_dev, int64_t logits_stride_elems,
                                           const BatchRequest& req, Stream stream) {
-    for (int b = 0; b < req.active_slots; ++b) {
-        const auto& slot = req.slots[static_cast<std::size_t>(b)];
-        if (slot.slot_id < 0 || slot.slot_id >= max_slots_) continue;
-        const auto& sp = slot_penalties_[static_cast<std::size_t>(slot.slot_id)];
-        if (!sp.active) continue;
-        const int rows = 1 + slot.draft_tokens;
-        float* row_ptr =
-            logits_dev + static_cast<int64_t>(slot.offset_rows) * logits_stride_elems;
-        if (sp.has_penalties) {
-            const int32_t* draft_ptr =
-                slot.draft_tokens > 0 ? (dev_draft_token_ids_ + (slot.offset_rows - b)) : nullptr;
-            kernels::head::apply_penalties(row_ptr, slot_counts_dev(slot.slot_id), draft_ptr, rows,
-                                           vocab_size_, logits_stride_elems, sp.params, stream);
-        }
-        if (sp.num_biases > 0) {
-            const std::size_t off = static_cast<std::size_t>(slot.slot_id) * k_max_logit_bias;
-            kernels::head::apply_logit_bias(row_ptr, dev_bias_ids_ + off, dev_bias_vals_ + off,
-                                            sp.num_biases, rows, vocab_size_, logits_stride_elems,
-                                            stream);
-        }
-    }
+    kernels::head::apply_slot_modifiers_slots(logits_dev, req.bucket_slots, vocab_size_,
+                                              logits_stride_elems, dev_slot_inputs_,
+                                              dev_slot_modifiers_, dev_draft_token_ids_, stream);
 }
 
 void Sampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
-                                    const BatchRequest& req, Stream stream) {
-    apply_slot_modifiers_device(logits_dev, logits_stride_elems, req, stream);
+                                    const BatchRequest& req, Stream stream, bool has_modifiers) {
+    if (has_modifiers) {
+        apply_slot_modifiers_device(logits_dev, logits_stride_elems, req, stream);
+    }
     const uint32_t* bm_dev =
         (req.bitmasks_host != nullptr && req.bitmask_stride_words > 0) ? dev_bitmasks_ : nullptr;
     if (req.is_spec_verify()) {
@@ -579,6 +603,22 @@ void Sampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_ele
                                     bitmask_stride_words_, dev_sampled_tokens_,
                                     dev_slot_accepted_tokens_, dev_slot_errors_, head_ws_, stream);
     }
+}
+
+void Sampler::emit_sample_argmax(const int32_t* argmax_dev, const BatchRequest& req,
+                                 Stream stream) {
+    kernels::head::verify_coupled_argmax_slots(argmax_dev, req.bucket_slots, vocab_size_,
+                                               dev_slot_inputs_, dev_slot_sampling_,
+                                               dev_draft_token_ids_, dev_sampled_tokens_,
+                                               dev_slot_accepted_tokens_, dev_slot_errors_, stream);
+}
+
+void Sampler::emit_sample_topk(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                               const BatchRequest& req, Stream stream) {
+    kernels::head::verify_coupled_topk_slots(topk_ids_dev, topk_vals_dev, top_k, req.bucket_slots,
+                                             vocab_size_, dev_slot_inputs_, dev_slot_sampling_,
+                                             dev_draft_token_ids_, dev_sampled_tokens_,
+                                             dev_slot_accepted_tokens_, dev_slot_errors_, stream);
 }
 
 void Sampler::commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream) {
@@ -716,7 +756,8 @@ SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_
     req.bitmasks_host = bitmask_host;
     req.bitmask_stride_words = bitmask_stride_words;
     stage_request(req, stream);
-    emit_apply_and_sample(dev_single_logits_scratch_, vocab_size_, req, stream);
+    emit_apply_and_sample(dev_single_logits_scratch_, vocab_size_, req, stream,
+                          slot_has_modifiers(slot_id));
     const BatchResult br =
         download_and_commit(req, stream, dev_single_logits_scratch_, vocab_size_);
 

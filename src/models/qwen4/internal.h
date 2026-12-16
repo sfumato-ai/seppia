@@ -256,6 +256,14 @@ struct BatchGraphKey {
     constexpr bool operator==(const BatchGraphKey&) const noexcept = default;
 };
 
+struct BatchCommitGraphKey {
+    int bucket_slots = 1;
+    bool is_spec = false;
+    kv::Format kv_format = kv::Format::fp8;
+    bool has_ple = false;
+    constexpr bool operator==(const BatchCommitGraphKey&) const noexcept = default;
+};
+
 struct WideGraphPayload {
     __nv_bfloat16* final_h = nullptr;
 };
@@ -366,8 +374,8 @@ struct State {
     kernels::gdn::CommitLayerDesc* dev_batch_gdn_commit_descs = nullptr;
 
     std::vector<std::vector<int32_t>> host_slot_pages;
-    std::vector<std::array<int32_t, k_max_ple_ngram - 1>> host_slot_ple_prev;
-    std::vector<int> host_slot_pos;
+    std::vector<std::array<int32_t, k_max_ple_ngram - 1>> host_slot_ple_prev{1, {-1, -1}};
+    std::vector<int> host_slot_pos{1, 0};
     models::Sampler batch_sampler;
 
     cuda::Arena fixed_io_arena;
@@ -414,6 +422,9 @@ struct State {
     cuda::Event join_event;
     cuda::Event prefill_draft_event;
     bool prefill_draft_pending = false;
+    cuda::Event ev_batch_verify_done;
+    cuda::Event ev_batch_commit_done;
+    bool batch_commit_pending = false;
 
     cuda::OwnedStream ple_copy_stream;
     std::array<cuda::Event, 2> ple_ready_event;
@@ -447,7 +458,6 @@ struct State {
 
     model::PrunedHead pruned_unembed;
 
-    std::vector<int32_t> token_history;
     int cur_pos = 0;
     int64_t rope_pos_delta = 0;
     int last_set_m = 1;
@@ -599,6 +609,11 @@ class Qwen4Runtime final : public ModelRuntime {
         wide_graphs_.clear(stream_.get());
         wide_commit_graphs_.clear(stream_.get());
         batch_graphs_.clear(stream_.get());
+        if (state_ && state_->aux_stream) {
+            batch_commit_graphs_.clear(state_->aux_stream.get());
+        } else {
+            batch_commit_graphs_.clear(stream_.get());
+        }
     }
     bool can_use_pruned_unembed() const noexcept;
     std::size_t pruned_unembed_reserve_bytes() const noexcept;
@@ -609,10 +624,10 @@ class Qwen4Runtime final : public ModelRuntime {
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_sync_slot(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
-    void stage_ple_from_history(int slot, std::span<const int32_t> tokens);
+    void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
-    void upload_ple_prev_from_history();
+    void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void upload_ple_prev_from_slot(int slot_id);
     void stage_embed_if_host(std::span<const int32_t> tokens);
 
@@ -694,6 +709,7 @@ class Qwen4Runtime final : public ModelRuntime {
     WidePassOut run_wide_layers(std::span<const int32_t> tokens, int pos0, bool record_taps,
                                 models::HeadPath head_mode);
     void emit_batch_full(nn::Ctx& c, const BatchRequest& req, const BatchGraphKey& key) const;
+    void emit_batch_commit(const BatchCommitGraphKey& key, Stream stream) const;
     std::size_t measure_batch_scratch_bytes(int max_rows) const;
     std::size_t measure_decode_scratch_bytes(int max_batch_rows) const;
     std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
@@ -717,6 +733,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void seal_step_all_layers(int m, cudaStream_t stream) const;
     const int32_t* slot0_block_table() const noexcept;
     void sync_pending_draft_prompt() noexcept;
+    void sync_pending_batch_commit() noexcept;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -734,6 +751,7 @@ class Qwen4Runtime final : public ModelRuntime {
     model::GraphCache<WideGraphKey, WideGraphPayload, 32> wide_graphs_;
     model::GraphCache<WideCommitGraphKey, std::monostate, 16> wide_commit_graphs_;
     model::GraphCache<BatchGraphKey, std::monostate, 64> batch_graphs_;
+    model::GraphCache<BatchCommitGraphKey, std::monostate, 16> batch_commit_graphs_;
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

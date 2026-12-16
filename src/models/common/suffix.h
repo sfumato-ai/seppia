@@ -159,12 +159,18 @@ class SuffixIndex {
 
 class SuffixSlotPool {
   public:
-    explicit SuffixSlotPool(int32_t placeholder_id = k_suffix_placeholder_sentinel) noexcept
-        : placeholder_id_(placeholder_id) {}
+    explicit SuffixSlotPool(int32_t placeholder_id = k_suffix_placeholder_sentinel,
+                            int solo_cap_tokens = k_suffix_hist_cap);
 
     int init(int requested_slots, const SuffixIndex* corpus_owner = nullptr);
     int slot_count() const noexcept { return static_cast<int>(slots_.size()); }
+    bool multi_slot_initialized() const noexcept { return initialized_; }
+    SuffixIndex& slot(int32_t slot_id) noexcept { return slots_[static_cast<std::size_t>(slot_id)]; }
+    const SuffixIndex& slot(int32_t slot_id) const noexcept {
+        return slots_[static_cast<std::size_t>(slot_id)];
+    }
     void reset_slot(int32_t slot_id) noexcept;
+    void reset_all() noexcept;
     void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens);
     void propose_slots(std::span<const ProposeSlot> reqs, std::span<int32_t> out_tokens,
                        std::span<float> out_confs, std::span<int32_t> out_counts,
@@ -173,6 +179,8 @@ class SuffixSlotPool {
 
   private:
     int32_t placeholder_id_ = k_suffix_placeholder_sentinel;
+    int solo_cap_tokens_ = k_suffix_hist_cap;
+    bool initialized_ = false;
     std::vector<SuffixIndex> slots_;
 };
 

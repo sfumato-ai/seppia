@@ -85,7 +85,7 @@ bool can_prefill_quant_dense(const weights::Dense& w, int m) noexcept {
 bool can_prefill_native_fp8(const weights::Dense& w, int m) noexcept {
     return w.format == weights::DenseFormat::fp8 &&
            w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
-           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 16 &&
+           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 && m >= 9 &&
            w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0;
 }
 
@@ -141,15 +141,6 @@ kernels::attn::GqaSealWinCopy make_seal_win_copy(const ModelConfig& model, const
         .head_dim = model.head_dim,
     };
     return args;
-}
-
-std::span<const int32_t> ple_history_prev(const std::vector<int32_t>& history,
-                                          int ngram_size) noexcept {
-    const int n_prev = std::max(0, ngram_size - 1);
-    const int hist_len = static_cast<int>(history.size());
-    const int take = std::min(n_prev, hist_len);
-    return {take > 0 ? (history.data() + (hist_len - take)) : nullptr,
-            static_cast<std::size_t>(take)};
 }
 
 static_assert(draft::k_suffix_wide_max_tokens + 1 < kv::k_seal_distance_tokens);
@@ -1638,7 +1629,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     auto tmp = c.scope();
 
-    const bool use_prefill_moe = is_prefill || tokens > kernels::dense::k_max_decode_m;
+    const bool use_fused_s8tc_wide =
+        !is_prefill && tokens > kernels::dense::k_max_decode_m &&
+        tokens <= kernels::moe::k_s8tc_max_decode_m &&
+        kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+    const bool use_prefill_moe =
+        is_prefill || (tokens > kernels::dense::k_max_decode_m && !use_fused_s8tc_wide);
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&
@@ -1694,7 +1690,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             }
         } else {
             const QuantAct qx_sh =
-                use_prefill_moe
+                (tokens > kernels::dense::k_max_decode_m)
                     ? prepare_prefill_act(c, x, {&lw.moe.shared_gate, &lw.moe.shared_up})
                     : QuantAct{};
             gate_buf = run_linear_bf16_prepared(c, lw.moe.shared_gate, x, q8_x, &qx_sh);
@@ -2072,13 +2068,13 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                                                 static_cast<std::size_t>(m));
         stage_embed_if_host(tok_span);
         if (ple_uva) {
-            upload_ple_prev_from_history();
+            upload_ple_prev_from_slot(0);
         } else if (state_->has_ple) {
-            stage_ple_from_history(0, tok_span);
+            stage_ple_from_slot(0, 0, tok_span);
             state_->ple_ready_event[0].wait(stream_.get());
         }
     } else if (ple_uva) {
-        upload_ple_prev_from_history();
+        upload_ple_prev_from_slot(0);
     }
 
     const bool use_graph = allow_graph && graphs_enabled_;
@@ -2132,29 +2128,31 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     return state_->dev_logits;
 }
 
-void Qwen4Runtime::upload_ple_prev_from_history() {
-    const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-    if (n_prev <= 0) return;
-    const int slot = state_->ple_prev_ring_slot;
-    state_->ple_prev_ring_slot = (slot + 1) & 63;
-    int32_t* host_prev = state_->host_ple_prev_ring + static_cast<std::size_t>(slot) * k_max_ple_ngram;
-    const int hist_len = static_cast<int>(state_->token_history.size());
-    for (int i = 0; i < n_prev; ++i) {
-        const int h_idx = hist_len - (n_prev - i);
-        host_prev[i] = (h_idx >= 0 && h_idx < hist_len)
-                           ? state_->token_history[static_cast<std::size_t>(h_idx)]
-                           : -1;
+void Qwen4Runtime::shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept {
+    if (!state_->has_ple || tokens.empty() || slot_id < 0 ||
+        static_cast<std::size_t>(slot_id) >= state_->host_slot_ple_prev.size()) {
+        return;
     }
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_ple_prev, host_prev,
-                               static_cast<std::size_t>(n_prev) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_.get()));
+    const int n_prev = std::min(k_max_ple_ngram - 1,
+                                std::max(0, weights_->ple_table.params().ngram_size - 1));
+    if (n_prev <= 0) return;
+    auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot_id)];
+    const int take = std::min(n_prev, static_cast<int>(tokens.size()));
+    const int keep = n_prev - take;
+    for (int i = 0; i < keep; ++i) {
+        prev[static_cast<std::size_t>(i)] = prev[static_cast<std::size_t>(i + take)];
+    }
+    for (int i = 0; i < take; ++i) {
+        prev[static_cast<std::size_t>(keep + i)] =
+            tokens[tokens.size() - static_cast<std::size_t>(take - i)];
+    }
 }
 
 void Qwen4Runtime::upload_ple_prev_from_slot(int slot_id) {
-    const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-    if (n_prev <= 0) return;
-    if (slot_id < 0 || slot_id >= static_cast<int>(state_->host_slot_ple_prev.size())) {
-        upload_ple_prev_from_history();
+    const int n_prev = std::min(k_max_ple_ngram - 1,
+                                std::max(0, weights_->ple_table.params().ngram_size - 1));
+    if (n_prev <= 0 || slot_id < 0 ||
+        slot_id >= static_cast<int>(state_->host_slot_ple_prev.size())) {
         return;
     }
     const int ring = state_->ple_prev_ring_slot;
@@ -2170,10 +2168,17 @@ void Qwen4Runtime::upload_ple_prev_from_slot(int slot_id) {
                                cudaMemcpyHostToDevice, stream_.get()));
 }
 
-void Qwen4Runtime::stage_ple_from_history(int slot, std::span<const int32_t> tokens) {
-    stage_ple_sync_slot(
-        slot, tokens,
-        ple_history_prev(state_->token_history, weights_->ple_table.params().ngram_size));
+void Qwen4Runtime::stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens) {
+    const int n_prev = std::min(k_max_ple_ngram - 1,
+                                std::max(0, weights_->ple_table.params().ngram_size - 1));
+    std::span<const int32_t> prev{};
+    if (n_prev > 0 && slot_id >= 0 &&
+        static_cast<std::size_t>(slot_id) < state_->host_slot_ple_prev.size()) {
+        prev = std::span<const int32_t>(
+            state_->host_slot_ple_prev[static_cast<std::size_t>(slot_id)].data(),
+            static_cast<std::size_t>(n_prev));
+    }
+    stage_ple_sync_slot(slot, tokens, prev);
 }
 
 void Qwen4Runtime::commit_qsa_deferred(int keep_tokens, int round_pos, bool compact_tree,
@@ -2474,9 +2479,9 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
     const int ple_layer = state_->has_ple ? model_.ple_layer_idx : -1;
     const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     if (ple_uva) {
-        upload_ple_prev_from_history();
+        upload_ple_prev_from_slot(0);
     } else if (state_->has_ple && ple_layer == 0) {
-        stage_ple_from_history(0, tokens);
+        stage_ple_from_slot(0, 0, tokens);
     }
 
     nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
@@ -2562,7 +2567,7 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
         const int32_t* const bt0 = slot0_block_table();
         for (int il = 0; il < model_.num_layers; ++il) {
             if (il == ple_layer && !ple_uva) {
-                if (ple_layer > 0) stage_ple_from_history(0, tokens);
+                if (ple_layer > 0) stage_ple_from_slot(0, 0, tokens);
                 state_->ple_ready_event[0].wait(stream_.get());
                 state_->ple_active_slot = 0;
             }
@@ -2622,7 +2627,14 @@ Qwen4Runtime::WidePassOut Qwen4Runtime::run_wide_layers(std::span<const int32_t>
         tap_ptr};
 }
 
+void Qwen4Runtime::sync_pending_batch_commit() noexcept {
+    if (!state_ || !state_->batch_commit_pending) return;
+    state_->ev_batch_commit_done.wait(stream_.get());
+    state_->batch_commit_pending = false;
+}
+
 void Qwen4Runtime::sync_pending_draft_prompt() noexcept {
+    sync_pending_batch_commit();
     if (!state_ || !state_->prefill_draft_pending) return;
     state_->prefill_draft_event.wait(stream_.get());
     state_->prefill_draft_pending = false;
@@ -2666,9 +2678,6 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     const int hc_dim = hc_count * hidden;
     const int ple_layer = state_->has_ple ? model_.ple_layer_idx : -1;
 
-    if (!paged && slot_id == 0 && req.start_pos < static_cast<int>(state_->token_history.size())) {
-        state_->token_history.resize(static_cast<std::size_t>(req.start_pos));
-    }
     if (req.start_pos == 0 &&
         static_cast<std::size_t>(slot_id) < state_->host_slot_ple_prev.size()) {
         state_->host_slot_ple_prev[static_cast<std::size_t>(slot_id)].fill(-1);
@@ -2747,30 +2756,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
 
     int done = 0;
     float* last_logits_ptr = nullptr;
-    auto update_slot_ple_prev = [&](std::span<const int32_t> chunk) {
-        if (static_cast<std::size_t>(slot_id) >= state_->host_slot_ple_prev.size() ||
-            !state_->has_ple) {
-            return;
-        }
-        const int n_prev = std::min(k_max_ple_ngram - 1,
-                                    std::max(0, weights_->ple_table.params().ngram_size - 1));
-        if (n_prev <= 0 || chunk.empty()) return;
-        auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot_id)];
-        const int take = std::min(n_prev, static_cast<int>(chunk.size()));
-        const int keep = n_prev - take;
-        for (int i = 0; i < keep; ++i) {
-            prev[static_cast<std::size_t>(i)] = prev[static_cast<std::size_t>(i + take)];
-        }
-        for (int i = 0; i < take; ++i) {
-            prev[static_cast<std::size_t>(keep + i)] =
-                chunk[chunk.size() - static_cast<std::size_t>(take - i)];
-        }
-    };
     auto slot_ple_prev_span = [&]() -> std::span<const int32_t> {
-        if (!paged && slot_id == 0) {
-            return ple_history_prev(state_->token_history,
-                                    weights_->ple_table.params().ngram_size);
-        }
         const int n_prev = std::min(k_max_ple_ngram - 1,
                                     std::max(0, weights_->ple_table.params().ngram_size - 1));
         if (n_prev <= 0 || static_cast<std::size_t>(slot_id) >= state_->host_slot_ple_prev.size()) {
@@ -2813,11 +2799,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 submit_ple_prefetch(chunk_ple_slot, chunk_toks, slot_ple_prev_span());
             }
         } else if (ple_uva) {
-            if (!paged && slot_id == 0) {
-                upload_ple_prev_from_history();
-            } else {
-                upload_ple_prev_from_slot(slot_id);
-            }
+            upload_ple_prev_from_slot(slot_id);
         }
 
         nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
@@ -2971,25 +2953,26 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 record_taps
                     ? taps.data
                     : (wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(hc_state.data) : nullptr);
-            if (paged || slot_id > 0) {
-                active_drafter->observe_slot(slot_id, pos0, safe_toks, tap_ptr, c.stream);
-            } else if (done + n == total && state_->aux_stream && !has_images) {
+            if (slot_id == 0 && done + n == total && state_->aux_stream && !has_images) {
                 state_->fork_event.record(c.stream);
                 state_->fork_event.wait(state_->aux_stream.get());
-                active_drafter->note_prompt(safe_toks, tap_ptr, pos0, state_->aux_stream.get());
+                if (paged) {
+                    active_drafter->observe_slot(0, pos0, safe_toks, tap_ptr,
+                                                 state_->aux_stream.get());
+                } else {
+                    active_drafter->note_prompt(safe_toks, tap_ptr, pos0, state_->aux_stream.get());
+                }
                 state_->prefill_draft_event.record(state_->aux_stream.get());
                 state_->prefill_draft_pending = true;
+            } else if (paged || slot_id > 0) {
+                active_drafter->observe_slot(slot_id, pos0, safe_toks, tap_ptr, c.stream);
             } else {
                 active_drafter->note_prompt(safe_toks, tap_ptr, pos0, c.stream);
             }
         }
 
-        if (!paged && slot_id == 0) {
-            state_->token_history.insert(state_->token_history.end(), chunk_toks.begin(),
-                                         chunk_toks.end());
-            state_->cur_pos = pos0 + n;
-        }
-        update_slot_ple_prev(chunk_toks);
+        if (slot_id == 0) state_->cur_pos = pos0 + n;
+        shift_slot_ple_prev(slot_id, chunk_toks);
         if (static_cast<std::size_t>(slot_id) < state_->host_slot_pos.size()) {
             state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = pos0 + n;
         }

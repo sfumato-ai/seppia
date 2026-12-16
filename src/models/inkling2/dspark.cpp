@@ -1292,7 +1292,7 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
                      Stream stream) override {
         last_temperature_ = temperature;
         const int32_t safe = sanitize_token_id(anchor_token, placeholder_id_);
-        suffix_.append(token_pos, std::span<const int32_t>(&safe, 1));
+        solo_suffix().append(token_pos, std::span<const int32_t>(&safe, 1));
         Proposal prop = inner_.propose(anchor_token, token_pos, temperature, seed, stream);
         maybe_graft(stream);
         return prop;
@@ -1302,7 +1302,7 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
                      const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                      float temperature, uint64_t seed, Stream stream) override {
         last_temperature_ = temperature;
-        suffix_.append(first_verified_pos, verified_tokens);
+        solo_suffix().append(first_verified_pos, verified_tokens);
         Proposal prop = inner_.advance(verified_tokens, verified_tokens_dev,
                                        verified_taps_bf16_dev, first_verified_pos, temperature,
                                        seed, stream);
@@ -1350,7 +1350,7 @@ class HybridDrafter final : public models::SuffixHybridMixin<Dspark, DeviceDraft
         inner_.finish_overlapped(tokens, committed_rows, stream);
         last_grafted_ = false;
         if (!tokens.empty()) {
-            suffix_.append(first_pos, tokens);
+            solo_suffix().append(first_pos, tokens);
             if (static_cast<int>(tokens.size()) == committed_rows) maybe_graft(stream);
         }
     }
