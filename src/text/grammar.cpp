@@ -422,7 +422,30 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     }
 
     bool may_activate_mid_round() const noexcept override {
+        constexpr int k_mid_round_margin = 64;
+        if (phase_ == Phase::thinking) {
+            const bool near_budget =
+                budget_tokens_ > 0 && (budget_tokens_ - think_tokens_) <= k_mid_round_margin;
+            const bool near_loop = loop_ngram_tokens_ > 0 &&
+                                   (think_tokens_ + k_mid_round_margin) >= loop_ngram_tokens_ * 2;
+            if (near_budget || near_loop) return true;
+        } else if (phase_ == Phase::waiting_open) {
+            const bool near_budget = budget_tokens_ > 0 && budget_tokens_ <= k_mid_round_margin;
+            const bool near_loop =
+                loop_ngram_tokens_ > 0 && k_mid_round_margin >= loop_ngram_tokens_ * 2;
+            if (near_budget || near_loop) return true;
+        }
         return inner_ != nullptr && inner_->may_activate_mid_round();
+    }
+
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        if (phase_ == Phase::forcing_close) {
+            const std::vector<int32_t>& seq = active_force_sequence();
+            if (force_pos_ < seq.size()) {
+                return std::span<const int32_t>(seq.data() + force_pos_, seq.size() - force_pos_);
+            }
+        }
+        return inner_ != nullptr ? inner_->pending_forced_tokens() : std::span<const int32_t>{};
     }
 
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {

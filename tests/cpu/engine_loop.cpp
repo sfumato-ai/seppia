@@ -2111,6 +2111,150 @@ void test_loop_constrained_slot_disables_batch_draft() {
     SEPPIA_TEST_EQ(runtime.prefill_calls, 2);
 }
 
+class FakeForcedCloseConstraint final : public TokenConstraint {
+  public:
+    FakeForcedCloseConstraint(int budget_tokens, std::vector<int32_t> forced_seq)
+        : budget_tokens_(budget_tokens), forced_seq_(std::move(forced_seq)) {}
+
+    bool is_active() const noexcept override { return phase_ == 1; }
+    bool may_activate_mid_round() const noexcept override {
+        return phase_ == 0 && (budget_tokens_ - think_count_) <= 64;
+    }
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        if (phase_ == 1 && force_pos_ < forced_seq_.size()) {
+            return std::span<const int32_t>(forced_seq_.data() + force_pos_,
+                                            forced_seq_.size() - force_pos_);
+        }
+        return {};
+    }
+    bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+        if (phase_ != 1) return false;
+        std::fill_n(dst_words, word_count, 0u);
+        const int32_t allowed = forced_seq_[force_pos_];
+        dst_words[static_cast<std::size_t>(allowed >> 5)] |= (uint32_t{1} << (allowed & 31));
+        return true;
+    }
+    bool try_accept(int32_t token) override {
+        if (phase_ == 1) {
+            if (token != forced_seq_[force_pos_]) return false;
+            history_.push_back({phase_, think_count_, force_pos_});
+            ++force_pos_;
+            if (force_pos_ >= forced_seq_.size()) phase_ = 2;
+            return true;
+        }
+        history_.push_back({phase_, think_count_, force_pos_});
+        if (phase_ == 0) {
+            ++think_count_;
+            if (think_count_ >= budget_tokens_) {
+                phase_ = 1;
+                force_pos_ = 0;
+            }
+        }
+        return true;
+    }
+    void accept(int32_t token) override {
+        const bool ok = try_accept(token);
+        SEPPIA_TEST_CHECK(ok);
+    }
+    int checkpoint() const override { return static_cast<int>(history_.size()); }
+    void rollback_to(int mark) override {
+        if (mark == static_cast<int>(history_.size())) return;
+        const Step& s = history_[static_cast<std::size_t>(mark)];
+        phase_ = s.phase;
+        think_count_ = s.think_count;
+        force_pos_ = s.force_pos;
+        history_.resize(static_cast<std::size_t>(mark));
+    }
+
+  private:
+    struct Step {
+        int phase = 0;
+        int think_count = 0;
+        std::size_t force_pos = 0;
+    };
+    int budget_tokens_ = 0;
+    std::vector<int32_t> forced_seq_;
+    int phase_ = 0;
+    int think_count_ = 0;
+    std::size_t force_pos_ = 0;
+    std::vector<Step> history_;
+};
+
+void test_thinking_budget_single_step_close_no_slot_nuke() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 256;
+    spec.max_neural_spec_slots = 4;
+    spec.max_spec_verify_rows = 32;
+    spec.packed_prefill_cap_tokens = 128;
+
+    FakeBatchRuntime runtime(spec, 2048);
+    runtime.prefill_delay_ms = 2;
+    runtime.init_batch_pool({4, 256, 256, 0, 32});
+    FakeMultiSlotDrafter drafter;
+    drafter.init_slots(4, 4, nullptr);
+    runtime.bind_drafter(&drafter);
+    std::atomic<int> bitmask_decode_steps{0};
+    std::atomic<int> zero_start_prefills{0};
+    std::atomic<int> incremental_close_prefills{0};
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        if (req.start_pos == 0) ++zero_start_prefills;
+        else ++incremental_close_prefills;
+    };
+    runtime.on_prefill_batch = [&](std::span<const models::PrefillRequest> reqs,
+                                   std::span<models::PrefillResult>) {
+        for (const auto& req : reqs) {
+            if (req.start_pos == 0) ++zero_start_prefills;
+            else ++incremental_close_prefills;
+        }
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest& req) {
+        if (req.bitmasks_host != nullptr) ++bitmask_decode_steps;
+    };
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+    const std::vector<int32_t> close_seq = {701, 702, 703, 704, 705};
+    std::vector<int32_t> emitted_a;
+    std::vector<int32_t> emitted_b;
+
+    auto run_one = [&](int32_t tag, std::vector<int32_t>& out) {
+        std::vector<int32_t> ids(24, tag);
+        Sampling s{};
+        s.temperature = 0.0f;
+        s.constraint = std::make_shared<FakeForcedCloseConstraint>(5, close_seq);
+        const GenerateStats st = loop.generate(
+            Prompt{.ids = ids}, 14, s, {}, [&](std::span<const int32_t> chunk) {
+                out.insert(out.end(), chunk.begin(), chunk.end());
+                return true;
+            });
+        SEPPIA_TEST_EQ(st.generated_tokens, 14);
+    };
+
+    std::thread ta([&] { run_one(11, emitted_a); });
+    std::thread tb([&] { run_one(22, emitted_b); });
+    ta.join();
+    tb.join();
+
+    SEPPIA_TEST_EQ(zero_start_prefills.load(), 2);
+    SEPPIA_TEST_EQ(incremental_close_prefills.load(), 2);
+    SEPPIA_TEST_EQ(bitmask_decode_steps.load(), 0);
+    for (const auto& emitted : {emitted_a, emitted_b}) {
+        SEPPIA_TEST_EQ(emitted.size(), std::size_t{14});
+        for (std::size_t i = 0; i < close_seq.size(); ++i) {
+            SEPPIA_TEST_EQ(emitted[5 + i], close_seq[i]);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2131,5 +2275,6 @@ int main() {
         test_packed_burst_prefill_scheduling();
         test_packed_burst_midburst_cancel_and_kv_pressure();
         test_loop_constrained_slot_disables_batch_draft();
+        test_thinking_budget_single_step_close_no_slot_nuke();
     });
 }

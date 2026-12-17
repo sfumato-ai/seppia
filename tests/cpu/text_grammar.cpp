@@ -1,4 +1,5 @@
 #include "core/perf.h"
+#include "models/common/spec_helpers.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 #include "inkling2_chat_fixture.h"
@@ -786,6 +787,45 @@ void test_thinking_guard_close_note_and_rollback() {
     }
 }
 
+void test_thinking_guard_mid_round_and_forced_tokens() {
+    const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
+    const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
+    const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
+    GrammarEngine engine(qfmt);
+    const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 8);
+
+    auto c = engine.wrap_thinking_guard(
+        ThinkingGuardOptions{.budget_tokens = 100}, std::vector<int32_t>{q_open}, nullptr);
+    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(!c->may_activate_mid_round());
+    SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+
+    for (int i = 0; i < 36; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
+    SEPPIA_TEST_CHECK(c->may_activate_mid_round());
+    SEPPIA_TEST_CHECK(!c->is_active());
+
+    for (int i = 0; i < 61; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
+    SEPPIA_TEST_CHECK(!c->is_active());
+    const std::array<int32_t, 5> draft = {pool[1], pool[2], pool[3], pool[4], pool[5]};
+    const int clipped = seppia::models::clip_constrained_draft(c.get(), draft);
+    SEPPIA_TEST_EQ(clipped, 2);
+    SEPPIA_TEST_CHECK(!c->is_active());
+
+    SEPPIA_TEST_CHECK(c->try_accept(pool[1]));
+    SEPPIA_TEST_CHECK(c->try_accept(pool[2]));
+    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(c->try_accept(pool[3]));
+    SEPPIA_TEST_CHECK(c->is_active());
+
+    const auto forced = c->pending_forced_tokens();
+    SEPPIA_TEST_CHECK(forced.size() >= 2u);
+    SEPPIA_TEST_EQ(forced.back(), q_close);
+    const std::vector<int32_t> forced_copy(forced.begin(), forced.end());
+    for (int32_t tok : forced_copy) SEPPIA_TEST_CHECK(c->try_accept(tok));
+    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -799,5 +839,6 @@ int main() {
         test_thinking_guard_rollback_and_zero_false_latch();
         test_thinking_guard_composition_and_non_thinking_noop();
         test_thinking_guard_close_note_and_rollback();
+        test_thinking_guard_mid_round_and_forced_tokens();
     });
 }

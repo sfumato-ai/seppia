@@ -598,7 +598,8 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         }
         break;
     }
-    if (split_to_save == 0 && batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+    if (split_to_save == 0 && !active_req.req->prefill_notified &&
+        batch_spec_.branch_mode == models::BranchMode::checkpointed &&
         batch_spec_.checkpoint_slots > 0) {
         const int aligned_end = (active_req.target_prefill_tokens / page_tokens) * page_tokens;
         const bool worth_implicit_split =
@@ -849,6 +850,7 @@ void Loop::step_prefill(ActiveReq& ar) {
         sync_slot_pages(ar.slot_id);
     }
     ar.next_checkpoint_split_idx = split.next_split_idx;
+    if (ar.prefill_pos > 0) ensure_sealkv_private_page(ar);
 
     const std::vector<int32_t> pages = kv_pool_.slot_pages(ar.slot_id);
     const std::span<const int32_t> tok_span(ar.all_tokens.data() + ar.prefill_pos,
@@ -983,6 +985,7 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
     for (PackedItem& item : packed) {
         item.active_req->next_checkpoint_split_idx = item.split.next_split_idx;
         if (item.extra_pages > 0) sync_slot_pages(item.active_req->slot_id);
+        if (item.active_req->prefill_pos > 0) ensure_sealkv_private_page(*item.active_req);
         item.pages = kv_pool_.slot_pages(item.active_req->slot_id);
     }
 

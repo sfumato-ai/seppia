@@ -59,9 +59,11 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
     };
     const int mark = constraint->checkpoint();
     const RollbackGuard rollback_guard{constraint, mark};
+    const bool was_active = constraint->is_active();
     int valid_tokens = 0;
     for (int32_t token_id : draft_tokens) {
         if (!constraint->try_accept(token_id)) break;
+        if (!was_active && constraint->is_active()) break;
         ++valid_tokens;
     }
     return valid_tokens;

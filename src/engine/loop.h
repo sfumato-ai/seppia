@@ -188,6 +188,14 @@ class Loop {
         std::array<int32_t, models::k_max_active_slots> slot_ids{};
         std::array<int32_t, models::k_max_active_slots> anchor_tokens{};
         std::array<int32_t, models::k_max_active_slots> seq_tokens{};
+        int suffix_slot_count = 0;
+        std::array<int32_t, models::k_max_active_slots> suffix_slot_ids{};
+        std::array<int32_t, models::k_max_active_slots> suffix_anchor_tokens{};
+        std::array<int32_t, models::k_max_active_slots> suffix_seq_tokens{};
+        std::array<int32_t, models::k_max_active_slots> suffix_counts{};
+        std::array<bool, models::k_max_active_slots> suffix_strong{};
+        std::vector<int32_t> suffix_tokens;
+        std::vector<float> suffix_confs;
     };
 
     struct BatchDraftProposals {
@@ -259,6 +267,8 @@ class Loop {
                                   std::vector<int32_t>& out_tokens,
                                   std::vector<TokenLogprob>& out_logprobs,
                                   FinishReason& out_reason);
+    bool try_inject_forced_close(ActiveReq& active_req, FinishReason& out_reason,
+                                 bool& out_keep_going);
     bool commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
                        std::span<const TokenLogprob> logprobs, FinishReason& out_reason);
     void reload_tier_index();
