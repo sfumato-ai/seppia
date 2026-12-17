@@ -137,6 +137,9 @@ void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, 
 void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloat16* dst,
                      cudaStream_t stream);
 
+void select_last_row_bf16(const __nv_bfloat16* src, const int32_t* active_rows_dev, int max_rows,
+                          int cols, __nv_bfloat16* dst, cudaStream_t stream);
+
 void compact_rows_u16(uint16_t* buf, int row_elems, const kernels::TreeCommit* commit_dev,
                       cudaStream_t stream);
 
@@ -204,6 +207,12 @@ void zero_inactive_rows_bf16(__nv_bfloat16* rows_bf16, const kernels::SlotInput*
 
 void mask_inactive_router_rows(int32_t* top_idx, float* top_wts, int tokens, int top_k,
                                const int32_t* active_rows_dev, cudaStream_t stream);
+
+void patch_batch_draft_tokens(int32_t* batch_tokens, int32_t* sampler_draft_tokens,
+                              const kernels::SlotInput* slots_dev, int bucket_slots,
+                              const int32_t* const* src_tokens_ptr_dev,
+                              const int32_t* src_stride_dev, const int8_t* src_slot_idx_dev,
+                              int max_rows, cudaStream_t stream);
 
 struct SoloStepArgs {
     int64_t verify_pos[2]{};

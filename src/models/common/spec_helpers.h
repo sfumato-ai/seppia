@@ -320,6 +320,11 @@ class SuffixHybridMixin : public Base {
                                  stream);
     }
 
+    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+                                      Stream stream) override {
+        inner_.consume_pending_device_draft(handle, stream);
+    }
+
     void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens,

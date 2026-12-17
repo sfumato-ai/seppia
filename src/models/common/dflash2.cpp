@@ -1793,7 +1793,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
 DFlash2::~DFlash2() noexcept {
     batch_draft_graphs_.clear(last_stream_);
-    batch_commit_proj_graphs_.clear(last_stream_);
+    batch_commit_graphs_.clear(last_stream_);
     cuda::drain_teardown(last_stream_);
 }
 

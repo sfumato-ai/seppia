@@ -892,4 +892,53 @@ void verify_accept_tree_topk_dev(const int32_t* topk_ids, const float* topk_vals
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(32)
+patch_batch_draft_tokens_kernel(int32_t* __restrict__ batch_tokens,
+                                int32_t* __restrict__ sampler_draft_tokens,
+                                const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
+                                const int32_t* const* __restrict__ src_tokens_ptr_dev,
+                                const int32_t* __restrict__ src_stride_dev,
+                                const int8_t* __restrict__ src_slot_idx_dev, int max_rows) {
+    const int32_t* const src_tokens = *src_tokens_ptr_dev;
+    if (src_tokens == nullptr) return;
+    const int stride = *src_stride_dev;
+    if (stride <= 0) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    for (int b = 0; b < bucket_slots; ++b) {
+        const int src_idx = static_cast<int>(src_slot_idx_dev[b]);
+        if (src_idx < 0) continue;
+        const kernels::SlotInput s = slots_dev[b];
+        if (s.slot_id < 0 || s.draft_tokens <= 0) continue;
+        const int draft_base = s.offset_rows - b;
+        const int32_t* const src_row =
+            src_tokens + static_cast<std::size_t>(src_idx) * static_cast<std::size_t>(stride);
+        for (int j = lane; j < s.draft_tokens; j += 32) {
+            const int32_t tok = src_row[j];
+            if (s.offset_rows + 1 + j < max_rows) {
+                batch_tokens[s.offset_rows + 1 + j] = tok;
+            }
+            if (sampler_draft_tokens != nullptr && draft_base + j >= 0 &&
+                draft_base + j < max_rows) {
+                sampler_draft_tokens[draft_base + j] = tok;
+            }
+        }
+    }
+}
+
+void patch_batch_draft_tokens(int32_t* batch_tokens, int32_t* sampler_draft_tokens,
+                              const kernels::SlotInput* slots_dev, int bucket_slots,
+                              const int32_t* const* src_tokens_ptr_dev,
+                              const int32_t* src_stride_dev, const int8_t* src_slot_idx_dev,
+                              int max_rows, cudaStream_t stream) {
+    if (bucket_slots <= 0 || max_rows <= 0) return;
+    SEPPIA_CHECK(batch_tokens != nullptr && slots_dev != nullptr &&
+                     src_tokens_ptr_dev != nullptr && src_stride_dev != nullptr &&
+                     src_slot_idx_dev != nullptr,
+                 "qwen4::patch_batch_draft_tokens: null pointer");
+    patch_batch_draft_tokens_kernel<<<1, 32, 0, stream>>>(
+        batch_tokens, sampler_draft_tokens, slots_dev, bucket_slots, src_tokens_ptr_dev,
+        src_stride_dev, src_slot_idx_dev, max_rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4

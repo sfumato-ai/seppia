@@ -421,22 +421,24 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         return inner_ != nullptr && inner_->is_active();
     }
 
-    bool may_activate_mid_round() const noexcept override {
-        constexpr int k_mid_round_margin = 64;
+    bool may_activate_within(int tokens) const noexcept override {
+        const int margin = std::max(1, tokens);
         if (phase_ == Phase::thinking) {
             const bool near_budget =
-                budget_tokens_ > 0 && (budget_tokens_ - think_tokens_) <= k_mid_round_margin;
+                budget_tokens_ > 0 && (budget_tokens_ - think_tokens_) <= margin;
             const bool near_loop = loop_ngram_tokens_ > 0 &&
-                                   (think_tokens_ + k_mid_round_margin) >= loop_ngram_tokens_ * 2;
+                                   (think_tokens_ + margin) >= loop_ngram_tokens_ * 2;
             if (near_budget || near_loop) return true;
         } else if (phase_ == Phase::waiting_open) {
-            const bool near_budget = budget_tokens_ > 0 && budget_tokens_ <= k_mid_round_margin;
+            const bool near_budget = budget_tokens_ > 0 && budget_tokens_ <= margin;
             const bool near_loop =
-                loop_ngram_tokens_ > 0 && k_mid_round_margin >= loop_ngram_tokens_ * 2;
+                loop_ngram_tokens_ > 0 && margin >= loop_ngram_tokens_ * 2;
             if (near_budget || near_loop) return true;
         }
-        return inner_ != nullptr && inner_->may_activate_mid_round();
+        return inner_ != nullptr && inner_->may_activate_within(margin);
     }
+
+    bool may_activate_mid_round() const noexcept override { return may_activate_within(64); }
 
     std::span<const int32_t> pending_forced_tokens() const noexcept override {
         if (phase_ == Phase::forcing_close) {
@@ -570,12 +572,14 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         const uint64_t cur_hash = hash_ngram(think_tokens_buf_.data() + cur_start, n);
         ngram_hashes_.push_back(cur_hash);
         const int min_start = std::max(0, cur_start - k_thinking_loop_window_tokens);
+        int prior_matches = 0;
         for (int p = min_start; p < cur_start; ++p) {
             if (ngram_hashes_[static_cast<std::size_t>(p + n - 1)] != cur_hash) continue;
             if (std::equal(think_tokens_buf_.begin() + cur_start,
                            think_tokens_buf_.begin() + total,
                            think_tokens_buf_.begin() + p)) {
-                return true;
+                if (cur_start - p <= n) return true;
+                if (++prior_matches >= 2) return true;
             }
         }
         return false;

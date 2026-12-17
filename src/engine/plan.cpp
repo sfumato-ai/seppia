@@ -82,6 +82,11 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
             sp.max_spec_verify_rows,
             std::max({s * 2, draft::k_batch_max_verify_rows, std::min(128, s + 32)})));
     };
+    const auto fit_verify_rows = [&](int s) noexcept -> int {
+        return floor_verify_bucket(std::min(
+            sp.max_spec_verify_rows,
+            std::max(s * 2, std::min(32, draft::k_batch_max_verify_rows))));
+    };
 
     const auto fit_slots_for = [&](bool reserve_spec, bool reserve_ckpt,
                                    bool full_verify_bucket) noexcept -> int {
@@ -92,7 +97,7 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
             if (reserve_spec) {
                 const int min_v =
                     full_verify_bucket
-                        ? target_verify_rows(s)
+                        ? fit_verify_rows(s)
                         : floor_verify_bucket(std::min(sp.max_spec_verify_rows, std::max(2, s * 2)));
                 need = vram::sat_add(
                     need, static_cast<std::size_t>(min_v) * sp.spec_verify_row_bytes);
@@ -170,7 +175,7 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
             }
         }
         fitted_verify_rows = floor_verify_bucket(fitted_verify_rows);
-        if (fitted_verify_rows < want_verify_rows) {
+        if (fitted_verify_rows < fit_verify_rows(fitted_slots)) {
             out.spec_verify_vram_clamped = true;
         }
         std::size_t used_verify = 0;

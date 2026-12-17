@@ -84,7 +84,6 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     }
     for (int sb : unique_slot_buckets) push_pair(sb, sb);
     for (int sb : unique_slot_buckets) {
-        if (sb < 2) continue;
         for (int r : verify_row_buckets) {
             if (r >= sb && r <= sb * 8) push_pair(r, sb);
         }
@@ -103,26 +102,62 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     };
 
     Stream stream = stream_.get();
+    auto warm_key = [&](const StepGraphKey& key) -> bool {
+        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
+        if (step_graphs_.contains(key)) return true;
+        if (!has_warm_headroom()) return false;
+        const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
+            nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
+                                        state_->decode_scratch.capacity_bytes(), stream);
+            forward_step(ctx, key, nullptr);
+        });
+        if (replay.status == model::GraphReplay::fallback) {
+            perf::state().note("graph_warm_capture_failed",
+                               replay.error ? replay.error
+                                            : "qwen4: boot step graph capture fallback");
+        }
+        return true;
+    };
+
     for (const WarmPair& p : pairs) {
-        const bool want_ctx_proj =
-            p.slots > 1 && can_overlap_draft_ctx_proj(static_cast<int>(p.rows));
-        const uint8_t flags = current_step_flags(true, false, want_ctx_proj);
-        for (StepHeadKind hk : heads) {
-            if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
-            if (hk == StepHeadKind::dense_logits && p.rows > p.slots && p.rows > 16) continue;
-            if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return;
-            const StepGraphKey key{p.rows, hk, StepKind::batch_verify, flags, p.slots};
-            if (step_graphs_.contains(key)) continue;
-            if (!has_warm_headroom()) return;
-            const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
-                nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
-                                            state_->decode_scratch.capacity_bytes(), stream);
-                forward_step(ctx, key, nullptr);
-            });
-            if (replay.status == model::GraphReplay::fallback) {
-                perf::state().note("graph_warm_capture_failed",
-                                   replay.error ? replay.error
-                                                : "qwen4: boot step graph capture fallback");
+        const bool want_ctx_proj = can_overlap_draft_ctx_proj(static_cast<int>(p.rows));
+        for (bool ctx_proj : {true, false}) {
+            if (ctx_proj && !want_ctx_proj) continue;
+            if (!ctx_proj && want_ctx_proj && p.rows != p.slots) continue;
+            const uint8_t flags = current_step_flags(true, false, ctx_proj);
+            for (StepHeadKind hk : heads) {
+                if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
+                if (hk == StepHeadKind::dense_logits && p.rows > p.slots && p.rows > 16) continue;
+                if (!warm_key(StepGraphKey{p.rows, hk, StepKind::batch_verify, flags, p.slots})) {
+                    return;
+                }
+            }
+        }
+    }
+    for (int pf_rows : {8, 16}) {
+        if (pf_rows > state_->batch_logits_rows) continue;
+        const uint8_t pf_flags =
+            current_step_flags(true, false, can_overlap_draft_ctx_proj(pf_rows));
+        if (!warm_key(StepGraphKey{static_cast<uint8_t>(pf_rows), StepHeadKind::prefill_last,
+                                   StepKind::batch_verify, pf_flags, 1})) {
+            return;
+        }
+    }
+    if (has_fast_head) {
+        const uint8_t solo_flags = current_step_flags(true, false, false);
+        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            if (!warm_key(StepGraphKey{1, hk, StepKind::linear_decode, solo_flags, 1})) return;
+            if (drafter_ != nullptr && state_->gdn_stash_max_rows >= k_max_decode_m) {
+                const uint8_t mega_flags =
+                    current_step_flags(true, false, can_overlap_draft_ctx_proj(k_max_decode_m));
+                if (!warm_key(StepGraphKey{static_cast<uint8_t>(k_max_decode_m), hk,
+                                           StepKind::solo_drafter_mega, mega_flags, 1})) {
+                    return;
+                }
+                if (!warm_key(StepGraphKey{static_cast<uint8_t>(k_max_decode_m), hk,
+                                           StepKind::solo_verify_only, mega_flags, 1})) {
+                    return;
+                }
             }
         }
     }
@@ -309,6 +344,16 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     in.cur_gdn_bank = next_gdn_bank;
     in.active_rows = req.total_rows > 0 ? req.total_rows : exec_rows;
     in.active_slots = req.active_slots;
+    if (!weights_->embed_on_host && req.dev_drafts.tokens_dev != nullptr &&
+        req.dev_drafts.stride_tokens > 0) {
+        in.dev_draft_tokens = req.dev_drafts.tokens_dev;
+        in.dev_draft_stride = req.dev_drafts.stride_tokens;
+        for (int b = 0; b < k_max_active_slots; ++b) {
+            in.draft_src_idx[b] = req.dev_drafts.slot_src_idx[static_cast<std::size_t>(b)];
+        }
+    } else {
+        for (int b = 0; b < k_max_active_slots; ++b) in.draft_src_idx[b] = -1;
+    }
     if (state_->pending_gdn.batch_active) {
         for (int pi = 0; pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
             const kernels::SlotInput& ps =
@@ -533,6 +578,14 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                 : 0;
         if (slot_input.slot_id < 0 || accepted_tokens <= 0) continue;
         if (state_->has_ple) {
+            if (accepted_tokens > 1 &&
+                static_cast<std::size_t>(slot_input.offset_rows + accepted_tokens - 1) <=
+                    result.sampled_tokens.size()) {
+                for (int j = 0; j < accepted_tokens - 1; ++j) {
+                    state_->host_batch_tokens_pinned[slot_input.offset_rows + 1 + j] =
+                        result.sampled_tokens[static_cast<std::size_t>(slot_input.offset_rows + j)];
+                }
+            }
             shift_slot_ple_prev(
                 slot_input.slot_id,
                 std::span<const int32_t>(state_->host_batch_tokens_pinned + slot_input.offset_rows,

@@ -174,6 +174,8 @@ class Sampler {
                                      bool has_s8tc_q6k) const noexcept;
 
     void stage_request(const BatchRequest& req, Stream stream);
+    void stage_prefill_slot(int32_t slot_id, int start_pos, int token_count, Stream stream);
+    int32_t* draft_token_ids_dev_mut() const noexcept { return dev_draft_token_ids_; }
 
     void emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
                                const BatchRequest& req, Stream stream,

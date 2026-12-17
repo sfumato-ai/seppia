@@ -85,10 +85,15 @@ struct ObserveSlot {
 static_assert(std::is_trivially_copyable_v<ObserveSlot>);
 static_assert(!std::is_polymorphic_v<ObserveSlot>);
 
+inline constexpr int k_max_handle_slots = 16;
+
 struct BatchProposeHandle {
     int32_t slot_count = 0;
     int32_t max_draft_tokens = 0;
     bool pending = false;
+    const int32_t* draft_tokens_dev = nullptr;
+    int32_t draft_stride_tokens = 0;
+    std::array<int8_t, k_max_handle_slots> request_to_batch_idx{};
 };
 static_assert(std::is_trivially_copyable_v<BatchProposeHandle>);
 static_assert(!std::is_polymorphic_v<BatchProposeHandle>);
@@ -259,6 +264,8 @@ class Drafter {
                                    Stream /*stream*/) {
         for (int32_t& c : out_counts) c = 0;
     }
+    virtual void consume_pending_device_draft(const BatchProposeHandle& /*handle*/,
+                                              Stream /*stream*/) {}
     virtual void propose_slots(Source source, std::span<const ProposeSlot> slots,
                                std::span<int32_t> out_tokens, std::span<float> out_confs,
                                std::span<int32_t> out_counts, int slot_stride_tokens,

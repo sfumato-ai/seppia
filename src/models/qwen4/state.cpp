@@ -172,6 +172,7 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
         s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), state_->prefill_tok_ring_cap);
     }
     s.has_offloaded_experts = (weights_ != nullptr && weights_->moe_host_layers > 0);
+    s.supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host);
     return s;
 }
 

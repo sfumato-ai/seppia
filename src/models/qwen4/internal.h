@@ -56,7 +56,7 @@ inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 64;
+inline constexpr int k_step_graph_cache_cap = 96;
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 
@@ -77,6 +77,7 @@ enum class StepHeadKind : uint8_t {
     pruned_argmax = 0,
     pruned_topk = 1,
     dense_logits = 2,
+    prefill_last = 3,
 };
 
 enum class StepKind : uint8_t {
@@ -131,6 +132,9 @@ struct StepInDev {
     kernels_q4::SoloStepArgs solo_args{};
     int32_t prev_slot_offsets[k_max_active_slots]{};
     int32_t prev_slot_accepted[k_max_active_slots]{};
+    const int32_t* dev_draft_tokens = nullptr;
+    int32_t dev_draft_stride = 0;
+    int8_t draft_src_idx[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);
@@ -351,6 +355,47 @@ inline std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, i
         out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
         out.scales = static_cast<const uint16_t*>(w.scales) +
                      static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols / 32);
+        return out;
+    }
+    if (w.scales == nullptr && w.zeros == nullptr) {
+        std::size_t row_bytes = 0;
+        switch (w.format) {
+            case weights::DenseFormat::q8_0:
+                if ((w.cols % 32) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 32) * 34u;
+                break;
+            case weights::DenseFormat::q2_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 84u;
+                break;
+            case weights::DenseFormat::q3_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 110u;
+                break;
+            case weights::DenseFormat::q4_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 144u;
+                break;
+            case weights::DenseFormat::q5_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 176u;
+                break;
+            case weights::DenseFormat::q6_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 210u;
+                break;
+            case weights::DenseFormat::iq4_xs:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 136u;
+                break;
+            case weights::DenseFormat::iq4_nl:
+                if ((w.cols % 32) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 32) * 18u;
+                break;
+            default:
+                return std::nullopt;
+        }
+        out.data = base + static_cast<std::size_t>(row_off) * row_bytes;
         return out;
     }
     return std::nullopt;
@@ -886,7 +931,8 @@ class Qwen4Runtime final : public ModelRuntime {
                              const float* inject_w, const float* next_norm_w,
                              nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                              bool& next_hc_q8_ready, bool is_prefill,
-                             const float* cvec_dir = nullptr) const;
+                             const float* cvec_dir = nullptr,
+                             bool mask_inactive_rows = false) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,

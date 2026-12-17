@@ -579,6 +579,27 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
     }
 }
 
+void Sampler::stage_prefill_slot(int32_t slot_id, int start_pos, int token_count, Stream stream) {
+    SEPPIA_CHECK(is_initialized(), "models::Sampler::stage_prefill_slot: not initialized");
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_ && token_count >= 1 &&
+                     token_count <= max_rows_,
+                 "models::Sampler::stage_prefill_slot: invalid slot or token_count");
+    host_slot_inputs_[0] = SlotInput{
+        .slot_id = slot_id,
+        .token_id = 0,
+        .seq_tokens = start_pos,
+        .new_page_id = -1,
+        .new_logical_page = -1,
+        .draft_tokens = token_count - 1,
+        .offset_rows = 0,
+    };
+    CUDA_CHECK(cudaMemcpyAsync(dev_slot_inputs_, host_slot_inputs_, sizeof(SlotInput),
+                               cudaMemcpyHostToDevice, stream));
+    host_slot_accepted_tokens_[0] = token_count;
+    CUDA_CHECK(cudaMemcpyAsync(dev_slot_accepted_tokens_, host_slot_accepted_tokens_,
+                               sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+}
+
 void Sampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
                                     const BatchRequest& req, Stream stream, bool has_modifiers) {
     if (has_modifiers) {

@@ -1153,6 +1153,17 @@ select_row_bf16_kernel(const __nv_bfloat16* __restrict__ src, int row_idx, int c
 }
 
 __global__ void __launch_bounds__(k_threads)
+select_last_row_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                            const int32_t* __restrict__ active_rows_dev, int max_rows, int cols,
+                            __nv_bfloat16* __restrict__ dst) {
+    const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (idx >= cols) return;
+    const int active = active_rows_dev != nullptr ? *active_rows_dev : max_rows;
+    const int row_idx = max(0, min(active - 1, max_rows - 1));
+    dst[idx] = src[static_cast<std::size_t>(row_idx) * cols + idx];
+}
+
+__global__ void __launch_bounds__(k_threads)
 compact_rows_u16_kernel(uint16_t* __restrict__ buf, int row_elems,
                         const kernels::TreeCommit* __restrict__ commit_dev) {
     const int n = commit_dev->count;
@@ -1976,6 +1987,16 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
     if (cols <= 0) return;
     const unsigned grid = static_cast<unsigned>(math::ceil_div(cols, k_threads));
     select_row_bf16_kernel<<<grid, k_threads, 0, stream>>>(src, row_idx, cols, dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void select_last_row_bf16(const __nv_bfloat16* src, const int32_t* active_rows_dev, int max_rows,
+                          int cols, __nv_bfloat16* dst, cudaStream_t stream) {
+    if (cols <= 0 || max_rows <= 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr, "qwen4::select_last_row_bf16: null pointer");
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(cols, k_threads));
+    select_last_row_bf16_kernel<<<grid, k_threads, 0, stream>>>(src, active_rows_dev, max_rows,
+                                                                cols, dst);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -95,6 +95,7 @@ struct BatchSpec {
     std::size_t spec_verify_row_bytes = 0;
     int packed_prefill_cap_tokens = 0;
     bool has_offloaded_experts = false;
+    bool supports_device_drafts = false;
 
     constexpr bool supports_batching() const noexcept { return max_slots > 1; }
     constexpr bool supports_packed_prefill() const noexcept {
@@ -133,6 +134,14 @@ struct PageKey {
     bool operator==(const PageKey&) const noexcept = default;
 };
 
+struct DeviceDraftSource {
+    const int32_t* tokens_dev = nullptr;
+    int stride_tokens = 0;
+    std::array<int8_t, k_max_active_slots> slot_src_idx{};
+};
+static_assert(std::is_trivially_copyable_v<DeviceDraftSource>);
+static_assert(!std::is_polymorphic_v<DeviceDraftSource>);
+
 struct BatchRequest {
     int bucket_slots = 1;
     int verify_bucket_rows = 0;
@@ -141,6 +150,7 @@ struct BatchRequest {
     std::span<const SlotInput> slots{};
     std::span<const SlotSampling> sampling{};
     std::span<const int32_t> draft_token_ids{};
+    DeviceDraftSource dev_drafts{};
     const uint32_t* bitmasks_host = nullptr;
     int bitmask_stride_words = 0;
     bool record_taps = false;

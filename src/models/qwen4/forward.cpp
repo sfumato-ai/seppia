@@ -1345,7 +1345,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         }
 
         const bool want_lo_q8 = kernels::dense::can_prepare_q8_1(hc.up, tokens);
-        const bool use_fp8_silu_down = !want_lo_q8 && merged_or_no_inj &&
+        const bool use_fp8_silu_down = merged_or_no_inj &&
                                        (hc_lowrank + tail_rows) == down_w.rows &&
                                        kernels::dense::supports_fp8_a16(down_w, tokens);
         const bool use_fused_down =
@@ -1370,11 +1370,14 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                                                       cfg_.profile.precision.paths, c.stream);
                 }
             } else {
-                lo_q8 = want_lo_q8;
-                if (!want_lo_q8) lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
+                const bool emit_lo_q8 =
+                    want_lo_q8 && !kernels::dense::is_native_format(down_w.format) &&
+                    down_w.format != weights::DenseFormat::fp8;
+                lo_q8 = emit_lo_q8;
+                if (!emit_lo_q8) lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
                 if (!c.is_measuring()) {
                     kernels::dense::gemv_silu_q8(xn.data, tokens, hc_dim, down_w, spec, q8_xn,
-                                                 want_lo_q8 ? nullptr : lo.data, tail_dst,
+                                                 emit_lo_q8 ? nullptr : lo.data, tail_dst,
                                                  cfg_.facts, cfg_.profile.precision.paths,
                                                  c.stream);
                 }
@@ -1580,6 +1583,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
         dense_has_fast_decode(lw.gdn.qkv_z, tokens) && dense_has_fast_decode(lw.gdn.ba, tokens) &&
         (qkvz_is_fp8_a16 || dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens,
                                                     cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
+    constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
+    const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
     const bool par_ba = can_par_ba && !c.is_measuring();
     const cudaStream_t gdn_main_stream = c.stream;
     const __nv_bfloat16* qkv_in = nullptr;
@@ -1590,6 +1595,19 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     nn::Tensor<__nv_bfloat16> ba{}, b{}, a{};
     kernels::dense::Fp8A16Workspace par_fws_qkvz{}, par_fws_ba{};
     nn::Tensor<__nv_bfloat16> qkvz{};
+    auto emit_ba_on_aux = [&]() {
+        state_->fork_event.wait(state_->aux_stream.get());
+        c.stream = state_->aux_stream.get();
+        if (ba_is_fp8_a16) {
+            kernels::dense::fp8_a16_bf16(x.data, tokens, lw.gdn.ba, ba.data, lw.gdn.ba.rows,
+                                         par_fws_ba, cfg_.facts, cfg_.profile.precision.paths,
+                                         c.stream);
+        } else {
+            run_linear_bf16_prepared(c, lw.gdn.ba, x, ba, q8_x, &qx_gdn);
+        }
+        state_->join_event.record(state_->aux_stream.get());
+        c.stream = gdn_main_stream;
+    };
     if (can_par_ba) {
         if (qkvz_is_fp8_a16) {
             par_fws_qkvz =
@@ -1602,17 +1620,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
         qkvz = c.alloc<__nv_bfloat16>(tokens, lw.gdn.qkv_z.rows);
         if (par_ba) {
             state_->fork_event.record(gdn_main_stream);
-            state_->fork_event.wait(state_->aux_stream.get());
-            c.stream = state_->aux_stream.get();
-            if (ba_is_fp8_a16) {
-                kernels::dense::fp8_a16_bf16(x.data, tokens, lw.gdn.ba, ba.data, lw.gdn.ba.rows,
-                                             par_fws_ba, cfg_.facts, cfg_.profile.precision.paths,
-                                             c.stream);
-            } else {
-                run_linear_bf16_prepared(c, lw.gdn.ba, x, ba, q8_x, &qx_gdn);
-            }
-            state_->join_event.record(state_->aux_stream.get());
-            c.stream = gdn_main_stream;
+            if (early_aux_fork) emit_ba_on_aux();
         }
     }
     if (merged_qkvz) {
@@ -1641,7 +1649,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
         qkv_in = run_linear_bf16_prepared(c, lw.gdn.qkv, x, q8_x, &qx_gdn).data;
         z_in = run_linear_bf16_prepared(c, lw.gdn.z, x, q8_x, &qx_gdn).data;
     }
-    if (!can_par_ba && !merged_qkvz_ba) {
+    if (par_ba && !early_aux_fork) {
+        emit_ba_on_aux();
+    } else if (!can_par_ba && !merged_qkvz_ba) {
         if (merged_ba) {
             ba = run_linear_bf16_prepared(c, lw.gdn.ba, x, q8_x, &qx_gdn);
         } else {
@@ -1863,14 +1873,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
         (run_merged_idx_qk ? is_par_idx_w(lw.qsa.idx_qk)
                            : ((!need_idx_q || is_par_idx_w(lw.qsa.idx_q)) &&
                               is_par_idx_w(idx_k_w)));
+    constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
+    const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
     const cudaStream_t main_stream = c.stream;
     QsaProjViews proj{.qg_row_stride = qg_dim, .k_src_stride = kv_dim, .v_src_stride = kv_dim,
                       .idx_src_stride = idx_q_dim, .need_split_qkv = merged_qkv && tokens > 1};
     nn::Tensor<__nv_bfloat16> q_idx{}, k_idx{};
-    if (fork_idx) {
-        state_->fork_event.record(main_stream);
-        state_->fork_event.wait(state_->aux_stream.get());
-        c.stream = state_->aux_stream.get();
+    auto emit_idx_proj = [&]() {
         if (run_merged_idx_qk) {
             auto qk_idx = run_linear_bf16_prepared(c, lw.qsa.idx_qk, x, q8_x, &qx_qsa);
             proj.idx_src = qk_idx.data;
@@ -1895,8 +1904,16 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                         : c.alloc<__nv_bfloat16>(tokens, idx_k_dim);
             run_linear_bf16_prepared(c, idx_k_w, x, k_idx, q8_x, &qx_qsa);
         }
-        state_->join_event.record(state_->aux_stream.get());
-        c.stream = main_stream;
+    };
+    if (fork_idx) {
+        state_->fork_event.record(main_stream);
+        if (early_aux_fork) {
+            state_->fork_event.wait(state_->aux_stream.get());
+            c.stream = state_->aux_stream.get();
+            emit_idx_proj();
+            state_->join_event.record(state_->aux_stream.get());
+            c.stream = main_stream;
+        }
     }
 
     nn::Tensor<__nv_bfloat16> k{}, v{};
@@ -1924,30 +1941,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     }
 
     if (!fork_idx) {
-        if (run_merged_idx_qk) {
-            auto qk_idx = run_linear_bf16_prepared(c, lw.qsa.idx_qk, x, q8_x, &qx_qsa);
-            proj.idx_src = qk_idx.data;
-            proj.idx_src_stride = idx_q_dim + idx_k_dim;
-            if (!stash_k_idx && tokens == 1 && (idx_q_dim & 7) == 0) {
-                if (need_idx_q) q_idx = {qk_idx.data, 1, idx_q_dim};
-                k_idx = {qk_idx.data ? qk_idx.data + idx_q_dim : nullptr, 1, idx_k_dim};
-            } else {
-                if (need_idx_q) q_idx = c.alloc<__nv_bfloat16>(tokens, idx_q_dim);
-                k_idx =
-                    stash_k_idx
-                        ? nn::Tensor<__nv_bfloat16>{deferred->qsa_k_idx[full_idx], tokens, idx_k_dim}
-                        : c.alloc<__nv_bfloat16>(tokens, idx_k_dim);
-            }
-        } else {
-            if (need_idx_q) {
-                q_idx = run_linear_bf16_prepared(c, lw.qsa.idx_q, x, q8_x, &qx_qsa);
-                proj.idx_src = q_idx.data;
-            }
-            k_idx = stash_k_idx
-                        ? nn::Tensor<__nv_bfloat16>{deferred->qsa_k_idx[full_idx], tokens, idx_k_dim}
-                        : c.alloc<__nv_bfloat16>(tokens, idx_k_dim);
-            run_linear_bf16_prepared(c, idx_k_w, x, k_idx, q8_x, &qx_qsa);
-        }
+        emit_idx_proj();
+    } else if (!early_aux_fork) {
+        state_->fork_event.wait(state_->aux_stream.get());
+        c.stream = state_->aux_stream.get();
+        emit_idx_proj();
+        state_->join_event.record(state_->aux_stream.get());
+        c.stream = main_stream;
     }
 
     const int q_dim = d.q_heads * d.head_dim;
@@ -2024,7 +2024,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                        const float* next_norm_w,
                                        nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                                        bool& next_hc_q8_ready, bool is_prefill,
-                                       const float* cvec_dir) const {
+                                       const float* cvec_dir, bool mask_inactive_rows) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
@@ -2150,14 +2150,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             run_shared();
             return;
         }
+        constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
+        const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
         const bool fork_shared = static_cast<bool>(state_->aux_stream);
         if (fork_shared) {
             state_->fork_event.record(main_stream);
-            state_->fork_event.wait(state_->aux_stream.get());
-            c.stream = state_->aux_stream.get();
-            run_shared();
-            state_->join_event.record(state_->aux_stream.get());
-            c.stream = main_stream;
+            if (early_aux_fork) {
+                state_->fork_event.wait(state_->aux_stream.get());
+                c.stream = state_->aux_stream.get();
+                run_shared();
+                state_->join_event.record(state_->aux_stream.get());
+                c.stream = main_stream;
+            }
         }
         kernels::dense::router(
             {.x_bf16 = x.data, .m = tokens, .w_bf16 = lw.moe.router_w, .idx = top_idx.data,
@@ -2169,7 +2173,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
              .extra_row_w_bf16 = piggyback_gate ? lw.moe.shared_gate_inp.data : nullptr,
              .extra_row_out_bf16 = piggyback_gate ? shared_gate.data : nullptr},
             cfg_.facts, cfg_.profile.precision.paths, c.stream);
-        if (tokens > 1 && !cache.active() && state_->step_in_dev != nullptr) {
+        if (mask_inactive_rows && tokens > 1 && !cache.active() &&
+            state_->step_in_dev != nullptr) {
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
         }
@@ -2227,6 +2232,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
         }
         if (fork_shared) {
+            if (!early_aux_fork) {
+                state_->fork_event.wait(state_->aux_stream.get());
+                c.stream = state_->aux_stream.get();
+                run_shared();
+                state_->join_event.record(state_->aux_stream.get());
+                c.stream = main_stream;
+            }
             state_->join_event.wait(main_stream);
         } else {
             run_shared();
@@ -2366,7 +2378,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
-                            next_q8, is_prefill, cvec_dir);
+                            next_q8, is_prefill, cvec_dir, batch_slots != nullptr);
         hc_norm_valid = (next_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
     }
@@ -2470,6 +2482,13 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         if (is_batch && state_->dev_block_tables != nullptr && state_->max_pages_per_slot > 0) {
             kernels::attn::patch_block_tables(state_->dev_block_tables, state_->max_pages_per_slot,
                                               slots_dev, capture_slots, c.stream);
+        }
+        if (is_batch && state_->step_in_dev != nullptr && state_->dev_batch_tokens != nullptr) {
+            kernels_q4::patch_batch_draft_tokens(
+                state_->dev_batch_tokens, state_->batch_sampler.draft_token_ids_dev_mut(),
+                slots_dev, capture_slots, &state_->step_in_dev->dev_draft_tokens,
+                &state_->step_in_dev->dev_draft_stride, state_->step_in_dev->draft_src_idx, rows,
+                c.stream);
         }
     }
 
@@ -2613,8 +2632,18 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         if (eff_req.active_slots <= 0) eff_req.active_slots = capture_slots;
         if (eff_req.total_rows <= 0) eff_req.total_rows = rows;
 
-        if (key.head_kind == StepHeadKind::pruned_argmax ||
-            key.head_kind == StepHeadKind::pruned_topk) {
+        if (key.head_kind == StepHeadKind::prefill_last) {
+            auto sc = c.scope();
+            auto last_h = c.alloc<__nv_bfloat16>(1, hidden);
+            if (!c.is_measuring()) {
+                kernels_q4::select_last_row_bf16(
+                    final_h.data,
+                    state_->step_in_dev != nullptr ? &state_->step_in_dev->active_rows : nullptr,
+                    rows, hidden, last_h.data, c.stream);
+            }
+            make_lm_head().forward(c, last_h, {state_->dev_batch_logits, 1, model_.vocab_size});
+        } else if (key.head_kind == StepHeadKind::pruned_argmax ||
+                   key.head_kind == StepHeadKind::pruned_topk) {
             const int top_k = (key.head_kind == StepHeadKind::pruned_argmax) ? 1 : k_graph_top_k;
             auto sc = c.scope();
             auto ids = c.alloc<int32_t>(rows, top_k);
@@ -3019,6 +3048,137 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     reset_slot_prefill_state(*state_, slot_id, req.start_pos);
 
     const bool has_images = !req.images.empty();
+    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    const int short_bucket_rows =
+        static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
+    if (!has_images && paged && req.start_pos > 0 && total <= 16 && !req.cancel.is_requested() &&
+        state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
+        short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
+        state_->host_batch_tokens_pinned != nullptr) {
+        Stream stream = stream_.get();
+        const int next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
+        wait_step_in_consumed();
+        StepInDev& in = *state_->step_io.in_host();
+        in = {};
+        in.cur_gdn_bank = next_gdn_bank;
+        in.active_rows = total;
+        in.active_slots = 1;
+        for (int i = 0; i < k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
+
+        state_->batch_sampler.stage_prefill_slot(slot_id, req.start_pos, total, stream);
+        std::memset(state_->host_batch_tokens_pinned, 0,
+                    static_cast<std::size_t>(short_bucket_rows) * sizeof(int32_t));
+        std::memcpy(state_->host_batch_tokens_pinned, req.tokens.data(),
+                    static_cast<std::size_t>(total) * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_batch_tokens, state_->host_batch_tokens_pinned,
+                                   static_cast<std::size_t>(short_bucket_rows) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+
+        if (weights_->embed_on_host && state_->dev_batch_embed_stage != nullptr) {
+            const std::size_t embed_row_bytes =
+                static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+            const auto* embed_base = static_cast<const std::byte*>(weights_->embed.data);
+            if (state_->host_batch_embed_stage_pinned != nullptr) {
+                auto* stage_dst =
+                    reinterpret_cast<std::byte*>(state_->host_batch_embed_stage_pinned);
+                for (int r = 0; r < short_bucket_rows; ++r) {
+                    const int32_t tid = std::clamp(state_->host_batch_tokens_pinned[r], 0,
+                                                   model_.vocab_size - 1);
+                    std::memcpy(stage_dst + static_cast<std::size_t>(r) * embed_row_bytes,
+                                embed_base + static_cast<std::size_t>(tid) * embed_row_bytes,
+                                embed_row_bytes);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(
+                    state_->dev_batch_embed_stage, state_->host_batch_embed_stage_pinned,
+                    static_cast<std::size_t>(short_bucket_rows) * embed_row_bytes,
+                    cudaMemcpyHostToDevice, stream));
+            } else {
+                for (int r = 0; r < short_bucket_rows; ++r) {
+                    const int32_t tid = std::clamp(state_->host_batch_tokens_pinned[r], 0,
+                                                   model_.vocab_size - 1);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        state_->dev_batch_embed_stage + static_cast<std::size_t>(r) * model_.hidden,
+                        embed_base + static_cast<std::size_t>(tid) * embed_row_bytes,
+                        embed_row_bytes, cudaMemcpyHostToDevice, stream));
+                }
+            }
+        }
+
+        if (use_uva_ple) {
+            const int prev_cnt = ple_prev_count(*weights_);
+            int32_t* dst = state_->host_slot_ple_prev_pinned +
+                           static_cast<std::size_t>(slot_id) * k_max_ple_ngram;
+            const auto& src = state_->host_slot_ple_prev[static_cast<std::size_t>(slot_id)];
+            for (int i = 0; i < prev_cnt; ++i) dst[i] = src[static_cast<std::size_t>(i)];
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->dev_slot_ple_prev, state_->host_slot_ple_prev_pinned,
+                static_cast<std::size_t>(state_->max_slots) * k_max_ple_ngram * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream));
+        }
+
+        const bool sparse_qsa = wants_sparse_qsa(req.start_pos + total);
+        const bool overlap_ctx_proj =
+            req.record_taps && active_drafter != nullptr && active_drafter->has_taps() &&
+            can_overlap_draft_ctx_proj(short_bucket_rows);
+        const StepGraphKey key{static_cast<uint8_t>(short_bucket_rows), StepHeadKind::prefill_last,
+                               StepKind::batch_verify,
+                               current_step_flags(true, sparse_qsa, overlap_ctx_proj), 1};
+        (void)run_step_graph(key, graphs_enabled_, nullptr);
+
+        if (state_->num_gdn > 0) {
+            PendingGdnState next_pending{};
+            next_pending.batch_active = true;
+            next_pending.cur_bank = next_gdn_bank;
+            next_pending.batch_bucket_slots = 1;
+            next_pending.batch_active_count = 1;
+            next_pending.head_map = first_gdn_head_map(*weights_);
+            next_pending.batch_slots[0] = SlotInput{
+                .slot_id = slot_id,
+                .token_id = req.tokens[0],
+                .seq_tokens = req.start_pos,
+                .new_page_id = -1,
+                .new_logical_page = -1,
+                .draft_tokens = total - 1,
+                .offset_rows = 0,
+            };
+            next_pending.batch_accepted[0] = total;
+            state_->pending_gdn = next_pending;
+            flush_pending_gdn_if_needed(stream);
+        }
+
+        float* logits_dst = nullptr;
+        if (req.wants_logits) {
+            logits_dst = prefill_logit_dst(*state_, slot_id, model_.vocab_size);
+            if (logits_dst != state_->dev_batch_logits) {
+                CUDA_CHECK(cudaMemcpyAsync(logits_dst, state_->dev_batch_logits,
+                                           static_cast<std::size_t>(model_.vocab_size) *
+                                               sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+
+        if (active_drafter != nullptr) {
+            if (overlap_ctx_proj && state_->dev_batch_taps != nullptr) {
+                active_drafter->note_context_preprojected(state_->dev_batch_taps,
+                                                          short_bucket_rows);
+            }
+            const bool rec_taps =
+                req.record_taps && active_drafter->has_taps() && num_taps_ > 0 &&
+                state_->dev_batch_taps != nullptr;
+            const std::array<draft::ObserveSlot, 1> obs{
+                draft::ObserveSlot{slot_id, req.start_pos + 1, 0, total}};
+            active_drafter->observe_slots(obs, req.tokens,
+                                          rec_taps ? state_->dev_batch_taps : nullptr,
+                                          num_taps_ * model_.hidden, stream);
+        }
+
+        if (slot_id == 0) state_->cur_pos = req.start_pos + total;
+        shift_slot_ple_prev(slot_id, req.tokens);
+        if (static_cast<std::size_t>(slot_id) < state_->host_slot_pos.size()) {
+            state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + total;
+        }
+        return PrefillResult{logits_dst, total, false};
+    }
     const int full_len = req.start_pos + total;
     const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id : 248056;
     std::vector<int32_t> mrope_thw;

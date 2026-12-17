@@ -1619,9 +1619,9 @@ pass1_plane012_b1_wide_kernel(int m_count, const uint4* __restrict__ plane01,
                     for (int lm = 0; lm < k_m_per_warp; ++lm) {
                         const int m = m_base + lm;
                         if (m < m_count) {
-                            const uint4 bp =
-                                hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 +
-                                              lane];
+                            const uint4 bp = __ldg(
+                                &hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 +
+                                               lane]);
                             mma_b16_accum(a0, bp, t, acc0a[lm], acc0b[lm]);
                             mma_b16_accum(a1, bp, t, acc1a[lm], acc1b[lm]);
                             mma_b16_accum(a2, bp, t, acc2a[lm], acc2b[lm]);
@@ -3247,6 +3247,9 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
             if (m <= 16) {
                 pass1_plane012_b1_wide_kernel<H, 2><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
+            } else if (m <= 24) {
+                pass1_plane012_b1_wide_kernel<H, 3><<<wide_grid, 256, 0, stream>>>(
+                    m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
             } else {
                 pass1_plane012_b1_wide_kernel<H, 4><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
@@ -3258,7 +3261,7 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
         filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
             idx.r3_w, sv.est, m, rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
         CUDA_CHECK(cudaGetLastError());
-        const dim3 ref_grid(static_cast<unsigned>(pass1_ctas));
+        const dim3 ref_grid(static_cast<unsigned>(std::max(1, wide_ctas)));
         if (use_s8) {
             refine_plane3_s8_wide_kernel<H><<<ref_grid, 256, 0, stream>>>(
                 m, p3, m3, rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,

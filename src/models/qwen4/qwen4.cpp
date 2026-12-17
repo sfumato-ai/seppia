@@ -823,6 +823,10 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
                             flags | k_step_flag_has_modifiers | k_step_flag_has_bitmask);
                         probe(StepGraphKey{br, hk, StepKind::batch_verify, mod_bm_flags,
                                            probe_slots});
+                        if (static_cast<int>(br) <= 16) {
+                            probe(StepGraphKey{br, StepHeadKind::prefill_last,
+                                               StepKind::batch_verify, flags, 1});
+                        }
                     }
                 }
             }

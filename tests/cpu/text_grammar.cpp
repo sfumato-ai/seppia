@@ -340,21 +340,29 @@ void test_thinking_guard_budget_and_loop_exact() {
         constexpr int k_n = 8;
         const auto run_distance = [&](int distance) -> bool {
             auto c = engine.wrap_thinking_guard(raw_guard(0, k_n), open_prefill, nullptr);
+            auto emit_filler = [&](int count, int seed_offset) {
+                for (int i = 0; i < count; ++i) {
+                    const int blk = (i + seed_offset) / 4;
+                    const int lane = (i + seed_offset) % 4;
+                    const int32_t tok =
+                        lane == 0 ? pool[24]
+                        : lane == 1 ? pool[static_cast<std::size_t>(8 + (blk & 15))]
+                        : lane == 2 ? pool[static_cast<std::size_t>(8 + ((blk >> 4) & 15))]
+                                    : pool[static_cast<std::size_t>(8 + ((blk >> 8) & 15))];
+                    SEPPIA_TEST_CHECK(c->try_accept(tok));
+                    SEPPIA_TEST_CHECK(!c->is_active());
+                }
+            };
             for (int i = 0; i < k_n; ++i) {
                 SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
             }
-            const int filler_len = distance - k_n;
-            for (int i = 0; i < filler_len; ++i) {
-                const int blk = i / 4;
-                const int lane = i % 4;
-                const int32_t tok =
-                    lane == 0 ? pool[24]
-                    : lane == 1 ? pool[static_cast<std::size_t>(8 + (blk & 15))]
-                    : lane == 2 ? pool[static_cast<std::size_t>(8 + ((blk >> 4) & 15))]
-                                : pool[static_cast<std::size_t>(8 + ((blk >> 8) & 15))];
-                SEPPIA_TEST_CHECK(c->try_accept(tok));
+            const int mid_pos = distance / 2;
+            emit_filler(mid_pos - k_n, 0);
+            for (int i = 0; i < k_n; ++i) {
+                SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
                 SEPPIA_TEST_CHECK(!c->is_active());
             }
+            emit_filler(distance - mid_pos - k_n, mid_pos);
             for (int i = 0; i < k_n - 1; ++i) {
                 SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
                 SEPPIA_TEST_CHECK(!c->is_active());
@@ -744,6 +752,29 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(raw_loop->try_accept(think_close));
         SEPPIA_TEST_CHECK(!raw_loop->is_active());
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*raw_loop));
+
+        auto spaced_loop = engine.wrap_thinking_guard(
+            ThinkingGuardOptions{.loop_ngram_tokens = 8, .loop_note = ""}, open_prefill, nullptr);
+        for (int i = 0; i < 8; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(i)]));
+        }
+        for (int i = 0; i < 4; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(8 + i)]));
+        }
+        for (int i = 0; i < 8; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(i)]));
+        }
+        SEPPIA_TEST_CHECK(!spaced_loop->is_active());
+        for (int i = 0; i < 4; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(8 + i)]));
+        }
+        for (int i = 0; i < 8; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(i)]));
+        }
+        SEPPIA_TEST_CHECK(spaced_loop->is_active());
+        SEPPIA_TEST_CHECK(spaced_loop->try_accept(think_close));
+        SEPPIA_TEST_CHECK(!spaced_loop->is_active());
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*spaced_loop));
     };
 
     {

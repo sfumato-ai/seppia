@@ -458,14 +458,16 @@ void launch_silu_native_block(const weights::Dense& w, const __nv_bfloat16* x,
 
 }  // namespace
 
-bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept {
+bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
+                      bool require_q8_out) noexcept {
     if (w.format == weights::DenseFormat::fp8) {
-        return supports_fp8_a16(w, m) && silu_rows > 0 && tail_rows >= 0 &&
+        return !require_q8_out && supports_fp8_a16(w, m) && silu_rows > 0 && tail_rows >= 0 &&
                (silu_rows + tail_rows) == w.rows;
     }
     if (is_native_format(w.format)) {
-        return m >= 1 && m <= k_max_batch_decode_m && native_fused_weight_ok(w, true) &&
-               silu_rows > 0 && tail_rows >= 0 && (silu_rows + tail_rows) == w.rows;
+        return !require_q8_out && m >= 1 && m <= k_max_batch_decode_m &&
+               native_fused_weight_ok(w, true) && silu_rows > 0 && tail_rows >= 0 &&
+               (silu_rows + tail_rows) == w.rows;
     }
     const bool is_s8tc = (w.layout == weights::DenseLayout::s8tc_16x32 &&
                           s8tc_supports_format(w.format) && w.row_map == nullptr);
@@ -489,6 +491,8 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(silu_bf16_out);
     if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr,
+                     "dense::gemv_silu_q8: fp8 format requires x_bf16 and silu_bf16_out");
         fp8_a16_silu_tail(x_bf16, m, w, spec, silu_bf16_out, tail_out, Fp8A16Workspace{}, facts,
                           paths, stream);
         return;

@@ -2627,6 +2627,71 @@ int main() {
         }
         ok &= test_bf16_splitk_and_wide(ctx, batch32_rng);
         ok &= test_solo_m8_vs_batch_m20_bit_identity(ctx, batch32_rng);
+
+        {
+            const int hc_groups = 4;
+            const int hidden = 2048;
+            const int hc_dim = hc_groups * hidden;
+            const int silu_rows = 256;
+            const int tail_rows = 4;
+            const DenseMat raw_dn = make_dense(batch32_rng, silu_rows + tail_rows, hc_dim, F::fp8, 0.04);
+            const DenseMat raw_up = make_dense(batch32_rng, hc_dim, silu_rows, F::q6_k, 0.04);
+            DeviceArray<uint8_t> d_up_s8(1);
+            const weights::Dense w_dn = raw_dn.desc();
+            const weights::Dense w_up = repack_s8tc(ctx, raw_up, d_up_s8);
+            for (int m : {1, 8, 20}) {
+                SEPPIA_TEST_CHECK(dense::supports_fp8_a16(w_dn, m));
+                SEPPIA_TEST_CHECK(!dense::can_gemv_silu_q8(w_dn, m, silu_rows, tail_rows, true));
+                SEPPIA_TEST_CHECK(dense::can_gemv_gated_mix(w_up, m, hc_groups, hidden));
+                const std::vector<float> h_xn_f = randn_bf16(batch32_rng, sz(m, hc_dim), 0.25);
+                DeviceArray<uint16_t> d_xn(to_bf16(h_xn_f));
+                DeviceArray<uint16_t> d_lo(sz(m, silu_rows));
+                DeviceArray<float> d_tail(sz(m, tail_rows));
+                DeviceArray<uint16_t> d_mix(sz(m, hidden));
+                const std::size_t ws_b =
+                    dense::fp8_a16_scratch_bytes(w_dn.rows, w_dn.cols, m, ctx.facts);
+                DeviceArray<uint8_t> d_ws(std::max<std::size_t>(1, ws_b));
+                const dense::Fp8A16Workspace fws{ws_b > 0 ? d_ws.get() : nullptr, ws_b};
+                const dense::SiluQ8Spec dspec{silu_rows, tail_rows, 0.25f, 2.0f, 0, 1};
+                dense::fp8_a16_silu_tail(d_xn.get(), m, w_dn, dspec, d_lo.get(), d_tail.get(), fws,
+                                         ctx.facts, ctx.paths, ctx.stream.get());
+                const dense::GatedMixSpec uspec{hc_groups, hidden, 1, 0, true, nullptr, 0, 0};
+                dense::gemv_gated_mix(d_lo.get(), d_xn.get(), m, silu_rows, w_up, uspec, false,
+                                      d_mix.get(), ctx.facts, ctx.paths, ctx.stream.get());
+                ctx.sync();
+                const std::vector<float> got_lo = bf16_download(d_lo);
+                const std::vector<float> got_tail = d_tail.download();
+                const std::vector<float> got_mix = bf16_download(d_mix);
+                std::vector<double> ref_lo_d(sz(m, silu_rows)), ref_tail_d(sz(m, tail_rows)),
+                    ref_mix_d(sz(m, hidden));
+                std::vector<float> ref_lo_f(sz(m, silu_rows));
+                for (int i = 0; i < m; ++i) {
+                    const float* xrow = &h_xn_f[sz(i, hc_dim)];
+                    for (int r = 0; r < silu_rows; ++r) {
+                        const double sv = rbf(silu_f64(raw_dn.dot(r, xrow) * dspec.pre_scale));
+                        ref_lo_d[sz(i, silu_rows) + sz(r)] = sv;
+                        ref_lo_f[sz(i, silu_rows) + sz(r)] = static_cast<float>(sv);
+                    }
+                    for (int t = 0; t < tail_rows; ++t) {
+                        ref_tail_d[sz(i, tail_rows) + sz(t)] =
+                            dspec.tail_scale *
+                            sigmoid_f64(raw_dn.dot(silu_rows + t, xrow) * dspec.pre_scale);
+                    }
+                    for (int h = 0; h < hidden; ++h) {
+                        double acc = 0.0;
+                        for (int g = 0; g < hc_groups; ++g) {
+                            const double gw = raw_up.dot(g * hidden + h, &ref_lo_f[sz(i, silu_rows)]);
+                            acc += sigmoid_f64(gw) * static_cast<double>(xrow[g * hidden + h]);
+                        }
+                        ref_mix_d[sz(i, hidden) + sz(h)] = rbf(acc / hc_groups);
+                    }
+                }
+                ok &= check_dp4a_parity("mixed fp8 down lo", got_lo, ref_lo_d);
+                ok &= check_dp4a_parity("mixed fp8 down tail", got_tail, ref_tail_d);
+                ok &= check_dp4a_parity("mixed fp8 down + q6k up mix", got_mix, ref_mix_d);
+            }
+        }
+
         SEPPIA_TEST_CHECK(ok);
     });
 }
