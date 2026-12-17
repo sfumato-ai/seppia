@@ -6,6 +6,7 @@
 #include "kernels/head/head.h"
 #include "models/qwen4/arch.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/kv.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -61,13 +62,28 @@ void split_qkv_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst_q, __nv_bfloat1
                     __nv_bfloat16* dst_v, int tokens, int cols_q, int cols_k, int cols_v,
                     cudaStream_t stream);
 
+struct QsaDirectKvStore {
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    kv::Format kv_fmt = kv::Format::bf16;
+    int64_t kv_pos0 = 0;
+    const int64_t* kv_pos_dev = nullptr;
+    const int32_t* block_tables = nullptr;
+    int max_pages_per_slot = 0;
+    int64_t k_page_stride_bytes = 0;
+    int64_t v_page_stride_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<QsaDirectKvStore>);
+static_assert(!std::is_polymorphic_v<QsaDirectKvStore>);
+
 void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bfloat16* k_src,
                        int k_row_stride, const __nv_bfloat16* v_src, int v_row_stride,
                        const float* q_norm_w, const float* k_norm_w, __nv_bfloat16* q_out,
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope, cudaStream_t stream,
-                       const int8_t* tree_depth_dev = nullptr);
+                       const int8_t* tree_depth_dev = nullptr,
+                       const QsaDirectKvStore* kv_store = nullptr);
 
 void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const float* q_norm_w,
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
@@ -190,7 +206,8 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              __nv_bfloat16* v_out, const kernels::SlotInput* slots_dev,
                              int bucket_slots, int max_rows, int q_heads, int kv_heads,
                              int head_dim, int rotary_dim, float eps, float rope_theta,
-                             bool apply_rope, cudaStream_t stream);
+                             bool apply_rope, cudaStream_t stream,
+                             const QsaDirectKvStore* kv_store = nullptr);
 
 void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,

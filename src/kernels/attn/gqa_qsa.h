@@ -215,6 +215,8 @@ struct GqaDecode {
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
     void* out = nullptr;
+    int32_t* q8_qs = nullptr;
+    float* q8_ds = nullptr;
     const uint8_t* tree_attn_mask = nullptr;
     const int32_t* block_table = nullptr;
     int max_pages = 0;
@@ -225,7 +227,7 @@ static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
 
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape = {}) noexcept;
-void gqa_decode(const GqaDecode& args, Stream stream);
+bool gqa_decode(const GqaDecode& args, Stream stream);
 
 struct GqaCompactKv {
     kv::Format format = kv::Format::fp8;
@@ -440,6 +442,8 @@ struct GqaDecodePaged {
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
     void* out = nullptr;
+    int32_t* q8_qs = nullptr;
+    float* q8_ds = nullptr;
     GqaShape shape{};
     int sms = 0;
 };
@@ -447,7 +451,7 @@ static_assert(std::is_trivially_copyable_v<GqaDecodePaged>);
 static_assert(!std::is_polymorphic_v<GqaDecodePaged>);
 
 std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape = {}) noexcept;
-void gqa_decode_paged(const GqaDecodePaged& args, Stream stream);
+bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream);
 
 struct QsaIndexAppendPaged {
     const void* k_raw = nullptr;

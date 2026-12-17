@@ -1,5 +1,6 @@
 #include "kernels/attn/gqa_common.cuh"
 #include "kernels/attn/gqa_decode_device.cuh"
+#include "kernels/common/q8_emit.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1051,7 +1052,8 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
                                const SlotInput* __restrict__ slots_dev, int bucket_slots,
                                const uint16_t* __restrict__ gate, int gate_head_stride,
                                int gate_row_stride, int q_heads, int splits, int max_rows,
-                               uint16_t* __restrict__ out, uint32_t zero_opaque) {
+                               uint16_t* __restrict__ out, int32_t* __restrict__ q8_qs,
+                               float2* __restrict__ q8_ds, uint32_t zero_opaque) {
     pdl_wait_fenced(zero_opaque);
     const int item = static_cast<int>(blockIdx.x);
     const int row_idx = item / q_heads;
@@ -1060,114 +1062,202 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ int s_active;
-    if (tid == 0) {
-        s_active = (slots_dev == nullptr ||
-                    find_slot_for_row(slots_dev, bucket_slots, row_idx) >= 0)
-                       ? 1
-                       : 0;
-    }
-    __syncthreads();
-    if (s_active == 0) {
-        pdl_launch_dependents();
-        return;
-    }
-
     const float* const base = partials + static_cast<std::size_t>(item) * splits * k_gqa_d;
     const float2* const ml_row =
         gqa_partial_ml_ptr(partials, max_rows, q_heads, splits) +
         static_cast<std::size_t>(item) * splits;
 
+    __shared__ int s_eff_splits;
+    __shared__ float s_inv_l;
     __shared__ float s_m[k_gqa_max_splits];
     __shared__ float s_l[k_gqa_max_splits];
     __shared__ float s_w[k_gqa_max_splits];
-    __shared__ float s_wm[8];
-    __shared__ float s_wl[8];
-    __shared__ __align__(16) float s_o[8 * k_gqa_d];
+    __shared__ float s_wm[4];
+    __shared__ float s_wl[4];
 
-    float my_m = k_neg_init;
-    if (tid < splits) {
-        const float2 ml = pdl_load_gpu_relaxed_f32x2(ml_row + tid);
-        const float ms = (ml.y > 0.0f) ? ml.x : k_neg_init;
-        s_m[tid] = ms;
-        s_l[tid] = ml.y;
-        my_m = ms;
-    }
+    int eff_splits = 0;
+    float inv_l = 0.0f;
+    if (splits <= 32) {
+        if (warp == 0) {
+            int es = splits;
+            if (lane == 0 && slots_dev != nullptr) {
+                const int b = find_slot_for_row(slots_dev, bucket_slots, row_idx);
+                if (b >= 0) {
+                    const SlotInput s = slots_dev[b];
+                    const int max_ctx = s.seq_tokens + 1 + s.draft_tokens;
+                    es = (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
+                } else {
+                    es = 0;
+                }
+            }
+            es = __shfl_sync(0xFFFFFFFFu, es, 0);
+            float my_m = k_neg_init;
+            float ls = 0.0f;
+            if (lane < es) {
+                const float2 ml = pdl_load_gpu_relaxed_f32x2(ml_row + lane);
+                ls = ml.y;
+                my_m = (ls > 0.0f) ? ml.x : k_neg_init;
+            }
+            float m_max = my_m;
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        my_m = fmaxf(my_m, __shfl_xor_sync(0xFFFFFFFFu, my_m, off));
-    }
-    if (lane == 0) s_wm[warp] = my_m;
-    __syncthreads();
-
-    float m_max = k_neg_init;
+            for (int off = 16; off > 0; off >>= 1) {
+                m_max = fmaxf(m_max, __shfl_xor_sync(0xFFFFFFFFu, m_max, off));
+            }
+            const float w = (lane < es && ls > 0.0f) ? ex2_approx_ftz(my_m - m_max) : 0.0f;
+            if (lane < es) s_w[lane] = w;
+            float l_tot = ls * w;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) m_max = fmaxf(m_max, s_wm[w]);
-
-    float my_l = 0.0f;
-    if (tid < splits) {
-        const float ls = s_l[tid];
-        const float w = (ls > 0.0f) ? ex2_approx_ftz(s_m[tid] - m_max) : 0.0f;
-        s_w[tid] = w;
-        my_l = ls * w;
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        my_l += __shfl_xor_sync(0xFFFFFFFFu, my_l, off);
-    }
-    if (lane == 0) s_wl[warp] = my_l;
-    __syncthreads();
-
-    float l_tot = 0.0f;
-#pragma unroll
-    for (int w = 0; w < 8; ++w) l_tot += s_wl[w];
-    if (l_tot <= 0.0f) {
-        pdl_launch_dependents();
-        return;
-    }
-    const float inv_l = __fdividef(1.0f, l_tot);
-
-    float o0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int sp = warp; sp < splits; sp += 8) {
-        const float w = s_w[sp];
-        if (w <= 0.0f) continue;
-        const float4 a0 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
-            base + static_cast<std::size_t>(sp) * k_gqa_d + 4 * lane));
-        const float4 a1 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
-            base + static_cast<std::size_t>(sp) * k_gqa_d + 128 + 4 * lane));
-        o0[0] = fmaf(w, a0.x, o0[0]);
-        o0[1] = fmaf(w, a0.y, o0[1]);
-        o0[2] = fmaf(w, a0.z, o0[2]);
-        o0[3] = fmaf(w, a0.w, o0[3]);
-        o1[0] = fmaf(w, a1.x, o1[0]);
-        o1[1] = fmaf(w, a1.y, o1[1]);
-        o1[2] = fmaf(w, a1.z, o1[2]);
-        o1[3] = fmaf(w, a1.w, o1[3]);
-    }
-    *reinterpret_cast<float4*>(s_o + warp * k_gqa_d + 4 * lane) =
-        make_float4(o0[0], o0[1], o0[2], o0[3]);
-    *reinterpret_cast<float4*>(s_o + warp * k_gqa_d + 128 + 4 * lane) =
-        make_float4(o1[0], o1[1], o1[2], o1[3]);
-    __syncthreads();
-
-    if (warp == 0) {
-        float f0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float f1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const float4 v0 = *reinterpret_cast<const float4*>(s_o + w * k_gqa_d + 4 * lane);
-            const float4 v1 = *reinterpret_cast<const float4*>(s_o + w * k_gqa_d + 128 + 4 * lane);
-            f0[0] += v0.x; f0[1] += v0.y; f0[2] += v0.z; f0[3] += v0.w;
-            f1[0] += v1.x; f1[1] += v1.y; f1[2] += v1.z; f1[3] += v1.w;
+            for (int off = 16; off > 0; off >>= 1) {
+                l_tot += __shfl_xor_sync(0xFFFFFFFFu, l_tot, off);
+            }
+            if (lane == 0) {
+                s_eff_splits = es;
+                s_inv_l = (l_tot > 0.0f) ? __fdividef(1.0f, l_tot) : 0.0f;
+            }
         }
-        const uint16_t* const gate_ptr =
-            gate != nullptr
-                ? (gate + static_cast<int64_t>(row_idx) * gate_row_stride +
-                   static_cast<int64_t>(hq) * gate_head_stride)
-                : nullptr;
-        uint16_t* const out_ptr = out + static_cast<int64_t>(item) * k_gqa_d;
-        gqa_store_out<IsSeal>(f0, f1, inv_l, gate_ptr, out_ptr, lane);
+        __syncthreads();
+        eff_splits = s_eff_splits;
+        inv_l = s_inv_l;
+        if (eff_splits <= 0 || inv_l <= 0.0f) {
+            pdl_launch_dependents();
+            return;
+        }
+    } else {
+        if (tid == 0) {
+            if (slots_dev == nullptr) {
+                s_eff_splits = splits;
+            } else {
+                const int b = find_slot_for_row(slots_dev, bucket_slots, row_idx);
+                if (b >= 0) {
+                    const SlotInput s = slots_dev[b];
+                    const int max_ctx = s.seq_tokens + 1 + s.draft_tokens;
+                    s_eff_splits =
+                        (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
+                } else {
+                    s_eff_splits = 0;
+                }
+            }
+        }
+        __syncthreads();
+        eff_splits = s_eff_splits;
+        if (eff_splits <= 0) {
+            pdl_launch_dependents();
+            return;
+        }
+
+        float my_m = k_neg_init;
+        if (tid < eff_splits) {
+            const float2 ml = pdl_load_gpu_relaxed_f32x2(ml_row + tid);
+            const float ms = (ml.y > 0.0f) ? ml.x : k_neg_init;
+            s_m[tid] = ms;
+            s_l[tid] = ml.y;
+            my_m = ms;
+        }
+        if (warp < 4) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                my_m = fmaxf(my_m, __shfl_xor_sync(0xFFFFFFFFu, my_m, off));
+            }
+            if (lane == 0) s_wm[warp] = my_m;
+        }
+        __syncthreads();
+
+        const float m_max = fmaxf(fmaxf(s_wm[0], s_wm[1]), fmaxf(s_wm[2], s_wm[3]));
+
+        float my_l = 0.0f;
+        if (tid < eff_splits) {
+            const float ls = s_l[tid];
+            const float w = (ls > 0.0f) ? ex2_approx_ftz(s_m[tid] - m_max) : 0.0f;
+            s_w[tid] = w;
+            my_l = ls * w;
+        }
+        if (warp < 4) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                my_l += __shfl_xor_sync(0xFFFFFFFFu, my_l, off);
+            }
+            if (lane == 0) s_wl[warp] = my_l;
+        }
+        __syncthreads();
+
+        const float l_tot = (s_wl[0] + s_wl[1]) + (s_wl[2] + s_wl[3]);
+        if (l_tot <= 0.0f) {
+            pdl_launch_dependents();
+            return;
+        }
+        inv_l = __fdividef(1.0f, l_tot);
+    }
+
+    if constexpr (!IsSeal) {
+        float acc = 0.0f;
+        for (int sp = 0; sp < eff_splits; ++sp) {
+            const float w = s_w[sp];
+            if (w > 0.0f) {
+                acc = fmaf(w,
+                           pdl_load_gpu_relaxed_f32(
+                               base + static_cast<std::size_t>(sp) * k_gqa_d + tid),
+                           acc);
+            }
+        }
+        float o = acc * inv_l;
+        if (gate != nullptr) {
+            const uint16_t* const gate_ptr =
+                gate + static_cast<int64_t>(row_idx) * gate_row_stride +
+                static_cast<int64_t>(hq) * gate_head_stride;
+            o *= sigmoid_fast(bf16_bits_to_f32(gate_ptr[tid]));
+        }
+        const uint16_t bf_bits = f32_to_bf16_bits(o);
+        out[static_cast<int64_t>(item) * k_gqa_d + tid] = bf_bits;
+        if (q8_qs != nullptr) {
+            const std::size_t blk =
+                static_cast<std::size_t>(item) * static_cast<std::size_t>(k_gqa_d >> 5) +
+                static_cast<std::size_t>(warp);
+            emit_q8_warp32(bf_bits, q8_qs, q8_ds, blk, lane);
+        }
+    } else {
+        __shared__ __align__(16) float s_o[8 * k_gqa_d];
+        float o0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int sp = warp; sp < eff_splits; sp += 8) {
+            const float w = s_w[sp];
+            if (w <= 0.0f) continue;
+            const float4 a0 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
+                base + static_cast<std::size_t>(sp) * k_gqa_d + 4 * lane));
+            const float4 a1 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
+                base + static_cast<std::size_t>(sp) * k_gqa_d + 128 + 4 * lane));
+            o0[0] = fmaf(w, a0.x, o0[0]);
+            o0[1] = fmaf(w, a0.y, o0[1]);
+            o0[2] = fmaf(w, a0.z, o0[2]);
+            o0[3] = fmaf(w, a0.w, o0[3]);
+            o1[0] = fmaf(w, a1.x, o1[0]);
+            o1[1] = fmaf(w, a1.y, o1[1]);
+            o1[2] = fmaf(w, a1.z, o1[2]);
+            o1[3] = fmaf(w, a1.w, o1[3]);
+        }
+        *reinterpret_cast<float4*>(s_o + warp * k_gqa_d + 4 * lane) =
+            make_float4(o0[0], o0[1], o0[2], o0[3]);
+        *reinterpret_cast<float4*>(s_o + warp * k_gqa_d + 128 + 4 * lane) =
+            make_float4(o1[0], o1[1], o1[2], o1[3]);
+        __syncthreads();
+
+        if (warp == 0) {
+            float f0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float f1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const float4 v0 = *reinterpret_cast<const float4*>(s_o + w * k_gqa_d + 4 * lane);
+                const float4 v1 = *reinterpret_cast<const float4*>(s_o + w * k_gqa_d + 128 + 4 * lane);
+                f0[0] += v0.x; f0[1] += v0.y; f0[2] += v0.z; f0[3] += v0.w;
+                f1[0] += v1.x; f1[1] += v1.y; f1[2] += v1.z; f1[3] += v1.w;
+            }
+            const uint16_t* const gate_ptr =
+                gate != nullptr
+                    ? (gate + static_cast<int64_t>(row_idx) * gate_row_stride +
+                       static_cast<int64_t>(hq) * gate_head_stride)
+                    : nullptr;
+            uint16_t* const out_ptr = out + static_cast<int64_t>(item) * k_gqa_d;
+            gqa_store_out<true>(f0, f1, inv_l, gate_ptr, out_ptr, lane);
+        }
     }
     pdl_launch_dependents();
 }
@@ -1202,11 +1292,11 @@ std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape) 
     return math::align_up(acc_bytes + ml_bytes, std::size_t{256});
 }
 
-void gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
+bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     SEPPIA_CHECK(args.bucket_slots >= 0 && args.bucket_slots <= k_max_active_slots &&
                      args.max_rows >= 0 && args.max_rows <= k_max_spec_verify_rows,
                  "attn::gqa_decode_paged: invalid dimensions");
-    if (args.bucket_slots == 0 || args.max_rows == 0) return;
+    if (args.bucket_slots == 0 || args.max_rows == 0) return false;
     SEPPIA_CHECK(args.q && args.out && args.slots_dev && args.block_tables &&
                      args.max_pages_per_slot > 0 && args.k_cache && args.v_cache,
                  "attn::gqa_decode_paged: null pointer");
@@ -1260,14 +1350,18 @@ void gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
                                   scale_log2e, partials, 0u));
         }
         if (splits > 1) {
+            const bool emit_q8 = !Tag::k_is_seal && a.q8_qs != nullptr && a.q8_ds != nullptr;
             const dim3 rgrid(static_cast<unsigned>(a.max_rows * a.shape.q_heads));
             CUDA_CHECK(pdl_launch(
                 gqa_reduce_paged_splits_kernel<Tag::k_is_seal>, rgrid, dim3(256), 0, cu_stream,
                 use_pdl, partials, use_dense_slot ? a.slots_dev : nullptr, a.bucket_slots,
                 static_cast<const uint16_t*>(a.gate), a.gate_head_stride, a.gate_row_stride,
-                a.shape.q_heads, splits, a.max_rows, static_cast<uint16_t*>(a.out), 0u));
+                a.shape.q_heads, splits, a.max_rows, static_cast<uint16_t*>(a.out),
+                emit_q8 ? a.q8_qs : nullptr,
+                emit_q8 ? reinterpret_cast<float2*>(a.q8_ds) : nullptr, 0u));
         }
     });
+    return splits > 1 && !kv::is_sealed(a.format) && a.q8_qs != nullptr && a.q8_ds != nullptr;
 }
 
 }  // namespace seppia::kernels::attn

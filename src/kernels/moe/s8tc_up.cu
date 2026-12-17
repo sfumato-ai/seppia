@@ -486,13 +486,10 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
                     moe_up_run_sb<k_fmt, 2, false, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,
                                                       sb_begin, sb_end, lane, gid, gth, acc);
                 } else {
-                    float acc1[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-                    moe_up_run_sb<k_fmt, 1, false, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,
-                                                      sb_begin, sb_end, lane, gid, gth, acc1);
-                    acc[0][0] = acc1[0][0];
-                    acc[0][1] = acc1[0][1];
-                    acc[0][2] = acc1[0][2];
-                    acc[0][3] = acc1[0][3];
+                    constexpr bool k_bt1_pre = (k_fmt != ExpertFormat::q4_k);
+                    moe_up_run_sb<k_fmt, 1, k_bt1_pre, E>(
+                        w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks, sb_begin, sb_end, lane, gid,
+                        gth, reinterpret_cast<float (&)[1][4]>(acc[0]));
                 }
             } else {
                 moe_up_run_sb<k_fmt, 1, true, E>(w_strip, x_qs, x_ds, s_tok, m_chunk, n_x_blks,

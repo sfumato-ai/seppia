@@ -977,14 +977,62 @@ void run_wide_batch_suite(const GpuContext& ctx) {
                 verify_topk_rows(m, rows, k_tk, ref_logits, h.got_topk_ids.download(),
                                  h.got_topk_vals.download(), use_gemv_ref ? -1.0f : 1e-4f);
             }
-            std::printf("PASS wide pruned %s mode=%s (M=16,24,32 argmax + top32)\n", label,
-                        mode == head::pruned::MmaMode::s8 ? "s8" : "b1_xor");
+            {
+                constexpr int m_shared = 32;
+                std::vector<float> x_sh(sz(m_shared, cols), 0.0f);
+                const std::vector<float> noise = randn(rng, sz(m_shared, cols), 0.15);
+                for (int mi = 0; mi < m_shared; ++mi) {
+                    const int r_hot = (mi < 20) ? 17 : ((mi < 26) ? 103 : (200 + mi));
+                    for (int c = 0; c < cols; ++c) {
+                        x_sh[sz(mi, cols) + sz(c)] =
+                            noise[sz(mi, cols) + sz(c)] + 8.0f * ref_w[sz(r_hot, cols) + sz(c)];
+                    }
+                }
+                const auto x_bf16 = to_bf16(x_sh);
+                DeviceArray<uint16_t> x_dev(x_bf16);
+                std::vector<int32_t> ref_argmax(sz(m_shared));
+                for (int mi = 0; mi < m_shared; ++mi) {
+                    float best_v = -1e30f;
+                    int32_t best_r = 0;
+                    for (int r = 0; r < rows; ++r) {
+                        double acc = 0.0;
+                        for (int c = 0; c < cols; ++c) {
+                            acc += static_cast<double>(ref_w[sz(r, cols) + sz(c)]) *
+                                   static_cast<double>(bf16_to_f32(x_bf16[sz(mi, cols) + sz(c)]));
+                        }
+                        const float v = static_cast<float>(acc);
+                        if (v > best_v || (v == best_v && r < best_r)) {
+                            best_v = v;
+                            best_r = r;
+                        }
+                    }
+                    ref_argmax[sz(mi)] = best_r;
+                }
+                head::pruned::argmax(x_dev.get(), m_shared, desc, idx, h.got_out.get(), h.ws(),
+                                     ctx.stream.get(), h.stats_dev.get(), 0.0f);
+                ctx.sync();
+                const auto got_am = h.got_out.download();
+                for (int mi = 0; mi < m_shared; ++mi) {
+                    SEPPIA_TEST_EQ(got_am[sz(mi)], ref_argmax[sz(mi)]);
+                }
+            }
+            std::printf("PASS wide pruned %s mode=%s (M=16,24,32 + shared-survivor argmax + top32)\n",
+                        label, mode == head::pruned::MmaMode::s8 ? "s8" : "b1_xor");
         }
     };
 
-    for (F fmt : {F::int8, F::bf16}) {
+    for (F fmt : {F::int8, F::fp8, F::bf16}) {
         WeightBundle wb = make_native_weights(w_bf16, rows, cols, fmt, ctx.stream.get());
-        run_desc(fmt == F::int8 ? "int8" : "bf16", wb.desc, w_f32, true);
+        const char* lbl = fmt == F::int8 ? "int8" : (fmt == F::fp8 ? "fp8" : "bf16");
+        run_desc(lbl, wb.desc, w_f32, true);
+    }
+    {
+        const DenseMat dm_q6 =
+            make_dense(rng, rows, cols, F::q6_k, 0.03, true, 19, 83, GgufProfile::pruned);
+        const std::vector<float> q6_s8_ref =
+            decode_s8tc_ref_f32(F::q6_k, dm_q6.raw_host, rows, cols);
+        const S8tcWeight w_q6_s8 = repack_s8tc_weight(ctx, dm_q6.desc());
+        run_desc("q6_k (s8tc)", w_q6_s8.desc, q6_s8_ref, false);
     }
     run_desc("nvfp4", nv_desc, nv_ref, false);
     }

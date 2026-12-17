@@ -347,11 +347,21 @@ ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDe
     kernels::pdl_launch_dependents();
 }
 
+__device__ __forceinline__ void store_slot_qsa_elem(__nv_bfloat16* dst_bf16, uint8_t* dst_fp8,
+                                                    int idx, __nv_bfloat16 val) {
+    if (dst_fp8 != nullptr) {
+        dst_fp8[idx] = kernels::fp8x::f32_to_e4m3(__bfloat162float(val));
+    } else {
+        dst_bf16[idx] = val;
+    }
+}
+
 template <int k_nt>
 __device__ __forceinline__ void slot_rmsnorm_neox_rope(
     const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
-    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
+    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot,
+    uint8_t* __restrict__ dst_fp8 = nullptr) {
     const int tid = static_cast<int>(threadIdx.x);
     float ss = 0.0f;
     for (int d = tid; d < head_dim; d += k_nt) {
@@ -383,15 +393,16 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
             kernels::sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
             const float x0 = s_rot[p];
             const float x1 = s_rot[p + half_rot];
-            dst[p] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
-            dst[p + half_rot] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+            store_slot_qsa_elem(dst, dst_fp8, p, __float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
+            store_slot_qsa_elem(dst, dst_fp8, p + half_rot,
+                                __float2bfloat16_rn(fmaf(x0, s, x1 * c)));
         }
         for (int d = rotary_dim + tid; d < head_dim; d += k_nt) {
-            dst[d] = __float2bfloat16_rn(s_rot[d]);
+            store_slot_qsa_elem(dst, dst_fp8, d, __float2bfloat16_rn(s_rot[d]));
         }
     } else {
         for (int d = tid; d < head_dim; d += k_nt) {
-            dst[d] = __float2bfloat16_rn(s_rot[d]);
+            store_slot_qsa_elem(dst, dst_fp8, d, __float2bfloat16_rn(s_rot[d]));
         }
     }
 }
@@ -404,24 +415,39 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                           const kernels::SlotInput* __restrict__ slots_dev, int bucket_slots,
                           int q_heads, int kv_heads, int total_slots, int head_dim, int rotary_dim,
                           float eps, float neg_2_log_theta_over_d, bool apply_rope,
-                          uint32_t zero_opaque) {
+                          QsaDirectKvStore kv_store, uint32_t zero_opaque) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
     __shared__ int64_t s_pos;
+    __shared__ int s_phys_page;
 
     const int blk = static_cast<int>(blockIdx.x);
     const int row_idx = blk / total_slots;
     const int slot = blk - row_idx * total_slots;
     const int tid = static_cast<int>(threadIdx.x);
+    const bool direct_kv = (kv_store.k_cache != nullptr && kv_store.v_cache != nullptr);
 
     kernels::pdl_wait_fenced(zero_opaque);
     if (tid == 0) {
         const int b = find_slot_row(slots_dev, bucket_slots, row_idx);
         if (b >= 0) {
             const kernels::SlotInput si = slots_dev[b];
-            s_pos = static_cast<int64_t>(si.seq_tokens) + (row_idx - si.offset_rows);
+            const int64_t pos = static_cast<int64_t>(si.seq_tokens) + (row_idx - si.offset_rows);
+            s_pos = pos;
+            if (direct_kv) {
+                const int lp = static_cast<int>(pos >> 4);
+                s_phys_page =
+                    (lp >= 0 && lp < kv_store.max_pages_per_slot)
+                        ? kv_store.block_tables[static_cast<int64_t>(si.slot_id) *
+                                                    kv_store.max_pages_per_slot +
+                                                lp]
+                        : -1;
+            } else {
+                s_phys_page = -1;
+            }
         } else {
             s_pos = -1;
+            s_phys_page = -1;
         }
     }
     __syncthreads();
@@ -430,14 +456,31 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
         return;
     }
 
+    const int sub = static_cast<int>(s_pos & 15);
     if (slot >= q_heads + kv_heads) {
         const int vh = slot - q_heads - kv_heads;
         if (tid < head_dim) {
             const int64_t src_off = static_cast<int64_t>(row_idx) * v_row_stride +
                                     static_cast<int64_t>(vh) * head_dim + tid;
-            const int64_t dst_off =
-                (static_cast<int64_t>(row_idx) * kv_heads + vh) * head_dim + tid;
-            v_out[dst_off] = v_src[src_off];
+            const __nv_bfloat16 val = v_src[src_off];
+            if (direct_kv) {
+                if (s_phys_page >= 0) {
+                    char* const v_page = static_cast<char*>(kv_store.v_cache) +
+                                         static_cast<int64_t>(s_phys_page) *
+                                             kv_store.v_page_stride_bytes;
+                    const int64_t sub_off = (static_cast<int64_t>(sub) * kv_heads + vh) * head_dim;
+                    if (kv_store.kv_fmt == kv::Format::fp8) {
+                        reinterpret_cast<uint8_t*>(v_page)[sub_off + tid] =
+                            kernels::fp8x::f32_to_e4m3(__bfloat162float(val));
+                    } else {
+                        reinterpret_cast<__nv_bfloat16*>(v_page)[sub_off + tid] = val;
+                    }
+                }
+            } else {
+                const int64_t dst_off =
+                    (static_cast<int64_t>(row_idx) * kv_heads + vh) * head_dim + tid;
+                v_out[dst_off] = val;
+            }
         }
         kernels::pdl_launch_dependents();
         return;
@@ -445,6 +488,7 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
 
     const __nv_bfloat16* src = nullptr;
     __nv_bfloat16* dst = nullptr;
+    uint8_t* dst_fp8 = nullptr;
     const float* norm_w = nullptr;
     if (slot < q_heads) {
         src = qg + static_cast<int64_t>(row_idx) * qg_row_stride +
@@ -455,12 +499,28 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
         const int kh = slot - q_heads;
         src = k_src + static_cast<int64_t>(row_idx) * k_row_stride +
               static_cast<int64_t>(kh) * head_dim;
-        dst = k_out + (static_cast<int64_t>(row_idx) * kv_heads + kh) * head_dim;
+        if (direct_kv) {
+            if (s_phys_page < 0) {
+                kernels::pdl_launch_dependents();
+                return;
+            }
+            char* const k_page = static_cast<char*>(kv_store.k_cache) +
+                                 static_cast<int64_t>(s_phys_page) * kv_store.k_page_stride_bytes;
+            const int64_t sub_off = (static_cast<int64_t>(sub) * kv_heads + kh) * head_dim;
+            if (kv_store.kv_fmt == kv::Format::fp8) {
+                dst_fp8 = reinterpret_cast<uint8_t*>(k_page) + sub_off;
+            } else {
+                dst = reinterpret_cast<__nv_bfloat16*>(k_page) + sub_off;
+            }
+        } else {
+            dst = k_out + (static_cast<int64_t>(row_idx) * kv_heads + kh) * head_dim;
+        }
         norm_w = k_norm_w;
     }
 
     slot_rmsnorm_neox_rope<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
-                                      neg_2_log_theta_over_d, s_pos, apply_rope, smem, s_rot);
+                                      neg_2_log_theta_over_d, s_pos, apply_rope, smem, s_rot,
+                                      dst_fp8);
     kernels::pdl_launch_dependents();
 }
 
@@ -623,8 +683,19 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              __nv_bfloat16* v_out, const kernels::SlotInput* slots_dev,
                              int bucket_slots, int max_rows, int q_heads, int kv_heads,
                              int head_dim, int rotary_dim, float eps, float rope_theta,
-                             bool apply_rope, cudaStream_t stream) {
+                             bool apply_rope, cudaStream_t stream,
+                             const QsaDirectKvStore* kv_store) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
+    QsaDirectKvStore kv = kv_store != nullptr ? *kv_store : QsaDirectKvStore{};
+    if (kv.k_cache != nullptr && kv.v_cache != nullptr) {
+        SEPPIA_CHECK(kv.block_tables != nullptr && kv.max_pages_per_slot > 0 &&
+                         (kv.kv_fmt == kv::Format::bf16 || kv.kv_fmt == kv::Format::fp8),
+                     "qwen4::qsa_qkv_prep_slots_bf16: invalid direct kv store");
+        const int64_t default_stride = static_cast<int64_t>(16) * kv_heads * head_dim *
+                                       (kv.kv_fmt == kv::Format::fp8 ? 1 : 2);
+        if (kv.k_page_stride_bytes <= 0) kv.k_page_stride_bytes = default_stride;
+        if (kv.v_page_stride_bytes <= 0) kv.v_page_stride_bytes = default_stride;
+    }
     const int total_slots = q_heads + 2 * kv_heads;
     const float neg_2_log_theta_over_d =
         rotary_dim > 0 ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
@@ -636,7 +707,7 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                                    k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
                                    k_out, v_out, slots_dev, bucket_slots, q_heads, kv_heads,
                                    total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d,
-                                   apply_rope, 0u));
+                                   apply_rope, kv, 0u));
 }
 
 void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,

@@ -480,7 +480,7 @@ __device__ __forceinline__ float block_reduce_sum_fast_256(float v, float* smem)
 }
 
 template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
-          bool HasCvec = false, bool EvictHcState = false>
+          bool HasCvec = false, bool EvictHcState = false, int StreamsPerCta = 1>
 __global__ void __launch_bounds__(k_threads)
 hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
                             const Bf16x8* __restrict__ block_bf16,
@@ -493,61 +493,90 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
                             const float4* __restrict__ cvec_dir = nullptr,
                             const int32_t* __restrict__ slot_idx = nullptr, int top_k = 0,
                             int experts = 0) {
-    const int tc = static_cast<int>(blockIdx.x);
-    const int t = tc / hc_count;
-    const int c = tc - t * hc_count;
+    static_assert(StreamsPerCta == 1 || StreamsPerCta == 2 || StreamsPerCta == 4);
+    const int groups_per_tok = hc_count / StreamsPerCta;
+    const int bid = static_cast<int>(blockIdx.x);
+    const int t = bid / groups_per_tok;
+    const int c0 = (bid - t * groups_per_tok) * StreamsPerCta;
     const int tid = static_cast<int>(threadIdx.x);
     const int n_vec = hidden >> 3;
-    const std::size_t hc_vec_off = static_cast<std::size_t>(tc) * n_vec + tid;
     const std::size_t blk_vec_off = static_cast<std::size_t>(t) * n_vec + tid;
 
-    float4 w0{}, w1{};
-    if constexpr (WithNorm) {
+    float4 w0_single{}, w1_single{};
+    if constexpr (WithNorm && StreamsPerCta == 1) {
         if (tid < n_vec) {
-            const std::size_t w4_off = (static_cast<std::size_t>(c) * n_vec + tid) * 2;
-            w0 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off);
-            w1 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off + 1);
+            const std::size_t w4_off = (static_cast<std::size_t>(c0) * n_vec + tid) * 2;
+            w0_single = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off);
+            w1_single = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off + 1);
         }
     }
 
     seppia::kernels::pdl_wait();
-    const float inj = pdl_ldg_dep_f32(inject_w + tc);
     float sh_g = 0.0f;
     if constexpr (HasShared) {
         sh_g = sigmoid_f32(__bfloat162float(pdl_ldg_dep_bf16(shared_gate_logit + t)));
     }
 
-    Bf16x8 h_new{};
-    float ss = 0.0f;
-    if (tid < n_vec) {
-        uint64_t pol_first = 0;
-        Bf16x8 h_old{};
-        if constexpr (EvictHcState) {
-            pol_first = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
-            h_old = u4_to_bf16x8(seppia::kernels::l2::ld_kv<seppia::kernels::l2::Evict::first>(
-                hc_state + hc_vec_off, pol_first));
+    uint32_t vmask = 0u;
+    if constexpr (FromSlots) {
+        if constexpr (StreamsPerCta == 1) {
+            if (top_k <= 32) {
+                const int lane = tid & 31;
+                const bool ok =
+                    (lane < top_k) &&
+                    (static_cast<unsigned>(pdl_ldg_dep_i32(slot_idx + t * top_k + lane)) <
+                     static_cast<unsigned>(experts));
+                vmask = __ballot_sync(0xFFFFFFFFu, ok);
+            }
         } else {
-            h_old = hc_state[hc_vec_off];
+            __shared__ uint32_t s_vmask;
+            if (top_k <= 32) {
+                if (tid < 32) {
+                    const bool ok =
+                        (tid < top_k) &&
+                        (static_cast<unsigned>(pdl_ldg_dep_i32(slot_idx + t * top_k + tid)) <
+                         static_cast<unsigned>(experts));
+                    const uint32_t m = __ballot_sync(0xFFFFFFFFu, ok);
+                    if (tid == 0) s_vmask = m;
+                }
+                __syncthreads();
+                vmask = s_vmask;
+            }
         }
-        Bf16x8 s_val{};
-        if constexpr (HasShared) {
-            s_val = ld_dep_bf16x8(shared_out + blk_vec_off);
-        }
-        float4 b0{0.0f, 0.0f, 0.0f, 0.0f};
-        float4 b1{0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    float4 b0{0.0f, 0.0f, 0.0f, 0.0f};
+    float4 b1{0.0f, 0.0f, 0.0f, 0.0f};
+    if (tid < n_vec) {
         if constexpr (FromSlots) {
             const int slot_base = t * top_k;
             const std::size_t row_f4 = static_cast<std::size_t>(n_vec) * 2;
             const std::size_t col_f4 = static_cast<std::size_t>(tid) * 2;
-            for (int k = 0; k < top_k; ++k) {
-                const int e = pdl_ldg_dep_i32(slot_idx + slot_base + k);
-                if (static_cast<unsigned>(e) < static_cast<unsigned>(experts)) {
+            if (top_k == 8 && vmask == 0xFFu) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
                     const std::size_t f4_off =
                         static_cast<std::size_t>(slot_base + k) * row_f4 + col_f4;
                     const float4 s0 = pdl_ldg_dep_f32x4(block_f32 + f4_off);
                     const float4 s1 = pdl_ldg_dep_f32x4(block_f32 + f4_off + 1);
                     b0.x += s0.x; b0.y += s0.y; b0.z += s0.z; b0.w += s0.w;
                     b1.x += s1.x; b1.y += s1.y; b1.z += s1.z; b1.w += s1.w;
+                }
+            } else {
+                for (int k = 0; k < top_k; ++k) {
+                    const bool valid =
+                        (top_k <= 32)
+                            ? (((vmask >> k) & 1u) != 0u)
+                            : (static_cast<unsigned>(pdl_ldg_dep_i32(slot_idx + slot_base + k)) <
+                               static_cast<unsigned>(experts));
+                    if (valid) {
+                        const std::size_t f4_off =
+                            static_cast<std::size_t>(slot_base + k) * row_f4 + col_f4;
+                        const float4 s0 = pdl_ldg_dep_f32x4(block_f32 + f4_off);
+                        const float4 s1 = pdl_ldg_dep_f32x4(block_f32 + f4_off + 1);
+                        b0.x += s0.x; b0.y += s0.y; b0.z += s0.z; b0.w += s0.w;
+                        b1.x += s1.x; b1.y += s1.y; b1.z += s1.z; b1.w += s1.w;
+                    }
                 }
             }
         } else if constexpr (BlockIsF32) {
@@ -561,37 +590,87 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
             b1 = make_float4(__low2float(b.p2), __high2float(b.p2),
                              __low2float(b.p3), __high2float(b.p3));
         }
-        h_new = combine_vec8<HasShared, WithNorm, HasCvec>(h_old, b0, b1, s_val, sh_g, inj,
-                                                           cvec_dir, tid, ss);
-        if constexpr (EvictHcState) {
-            seppia::kernels::l2::st16<seppia::kernels::l2::Evict::first>(
-                hc_state + hc_vec_off, bf16x8_to_u4(h_new), pol_first);
-        } else {
-            hc_state[hc_vec_off] = h_new;
+        if constexpr (HasShared) {
+            const Bf16x8 s_val = ld_dep_bf16x8(shared_out + blk_vec_off);
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(
+                fmaf(sh_g, __low2float(s_val.p0), b0.x), fmaf(sh_g, __high2float(s_val.p0), b0.y));
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(
+                fmaf(sh_g, __low2float(s_val.p1), b0.z), fmaf(sh_g, __high2float(s_val.p1), b0.w));
+            const __nv_bfloat162 p2 = __floats2bfloat162_rn(
+                fmaf(sh_g, __low2float(s_val.p2), b1.x), fmaf(sh_g, __high2float(s_val.p2), b1.y));
+            const __nv_bfloat162 p3 = __floats2bfloat162_rn(
+                fmaf(sh_g, __low2float(s_val.p3), b1.z), fmaf(sh_g, __high2float(s_val.p3), b1.w));
+            b0 = make_float4(__low2float(p0), __high2float(p0), __low2float(p1), __high2float(p1));
+            b1 = make_float4(__low2float(p2), __high2float(p2), __low2float(p3), __high2float(p3));
         }
     }
 
-    if constexpr (WithNorm) {
-        __shared__ float smem[k_threads >> 5];
-        const float inv_rms =
-            rsqrtf(block_reduce_sum_fast_256(ss, smem) / static_cast<float>(hidden) + eps);
+    __shared__ float smem[k_threads >> 5];
+    uint64_t pol_first = 0;
+    if constexpr (EvictHcState) {
+        pol_first = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
+    }
+
+#pragma unroll 1
+    for (int s = 0; s < StreamsPerCta; ++s) {
+        const int c = c0 + s;
+        const int tc = t * hc_count + c;
+        const std::size_t hc_vec_off = static_cast<std::size_t>(tc) * n_vec + tid;
+        float4 w0{}, w1{};
+        if constexpr (WithNorm) {
+            if constexpr (StreamsPerCta == 1) {
+                w0 = w0_single;
+                w1 = w1_single;
+            } else if (tid < n_vec) {
+                const std::size_t w4_off = (static_cast<std::size_t>(c) * n_vec + tid) * 2;
+                w0 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off);
+                w1 = seppia::kernels::ld_ro_weight_f32x4(next_norm_w + w4_off + 1);
+            }
+        }
+        const float inj = pdl_ldg_dep_f32(inject_w + tc);
+        Bf16x8 h_new{};
+        float ss = 0.0f;
         if (tid < n_vec) {
-            Bf16x8 normed{};
-            normed.p0 = __floats2bfloat162_rn(__low2float(h_new.p0) * inv_rms * w0.x,
-                                              __high2float(h_new.p0) * inv_rms * w0.y);
-            normed.p1 = __floats2bfloat162_rn(__low2float(h_new.p1) * inv_rms * w0.z,
-                                              __high2float(h_new.p1) * inv_rms * w0.w);
-            normed.p2 = __floats2bfloat162_rn(__low2float(h_new.p2) * inv_rms * w1.x,
-                                              __high2float(h_new.p2) * inv_rms * w1.y);
-            normed.p3 = __floats2bfloat162_rn(__low2float(h_new.p3) * inv_rms * w1.z,
-                                              __high2float(h_new.p3) * inv_rms * w1.w);
-            seppia::kernels::l2::st16<seppia::kernels::l2::Evict::none>(
-                hc_norm_out + hc_vec_off, bf16x8_to_u4(normed), 0);
-            if (q8_qs != nullptr) {
-                const std::size_t blk =
-                    static_cast<std::size_t>(tc) * static_cast<std::size_t>(n_vec >> 2) +
-                    static_cast<std::size_t>(tid >> 2);
-                emit_q8_1_lane4(normed, q8_qs + blk * 8, q8_ds + blk, tid & 3);
+            Bf16x8 h_old{};
+            if constexpr (EvictHcState) {
+                h_old = u4_to_bf16x8(seppia::kernels::l2::ld_kv<seppia::kernels::l2::Evict::first>(
+                    hc_state + hc_vec_off, pol_first));
+            } else {
+                h_old = hc_state[hc_vec_off];
+            }
+            h_new = combine_vec8<false, WithNorm, HasCvec>(h_old, b0, b1, Bf16x8{}, 0.0f, inj,
+                                                           cvec_dir, tid, ss);
+            if constexpr (EvictHcState) {
+                seppia::kernels::l2::st16<seppia::kernels::l2::Evict::first>(
+                    hc_state + hc_vec_off, bf16x8_to_u4(h_new), pol_first);
+            } else {
+                hc_state[hc_vec_off] = h_new;
+            }
+        }
+        if constexpr (WithNorm) {
+            if constexpr (StreamsPerCta > 1) {
+                if (s > 0) __syncthreads();
+            }
+            const float inv_rms =
+                rsqrtf(block_reduce_sum_fast_256(ss, smem) / static_cast<float>(hidden) + eps);
+            if (tid < n_vec) {
+                Bf16x8 normed{};
+                normed.p0 = __floats2bfloat162_rn(__low2float(h_new.p0) * inv_rms * w0.x,
+                                                  __high2float(h_new.p0) * inv_rms * w0.y);
+                normed.p1 = __floats2bfloat162_rn(__low2float(h_new.p1) * inv_rms * w0.z,
+                                                  __high2float(h_new.p1) * inv_rms * w0.w);
+                normed.p2 = __floats2bfloat162_rn(__low2float(h_new.p2) * inv_rms * w1.x,
+                                                  __high2float(h_new.p2) * inv_rms * w1.y);
+                normed.p3 = __floats2bfloat162_rn(__low2float(h_new.p3) * inv_rms * w1.z,
+                                                  __high2float(h_new.p3) * inv_rms * w1.w);
+                seppia::kernels::l2::st16<seppia::kernels::l2::Evict::none>(
+                    hc_norm_out + hc_vec_off, bf16x8_to_u4(normed), 0);
+                if (q8_qs != nullptr) {
+                    const std::size_t blk =
+                        static_cast<std::size_t>(tc) * static_cast<std::size_t>(n_vec >> 2) +
+                        static_cast<std::size_t>(tid >> 2);
+                    emit_q8_1_lane4(normed, q8_qs + blk * 8, q8_ds + blk, tid & 3);
+                }
             }
         }
     }
@@ -668,6 +747,29 @@ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
     seppia::kernels::pdl_trigger();
 }
 
+template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots, bool HasCvec,
+          bool EvictHcState, int StreamsPerCta>
+void launch_hc_post_combine_vec8(__nv_bfloat16* hc_state, const float* block_f32,
+                                 const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
+                                 const __nv_bfloat16* shared_gate_logit, const float* inject_w,
+                                 const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
+                                 int hidden, int hc_count, float eps, bool use_pdl, bool emit_q8,
+                                 int32_t* q8_qs, float* q8_ds, const float* cvec_dir,
+                                 const int32_t* slot_idx, int top_k, int experts,
+                                 cudaStream_t stream) {
+    const unsigned vec_grid = static_cast<unsigned>(tokens * (hc_count / StreamsPerCta));
+    CUDA_CHECK(seppia::kernels::pdl_launch(
+        hc_post_combine_vec8_kernel<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec,
+                                    EvictHcState, StreamsPerCta>,
+        dim3(vec_grid), dim3(k_threads), 0, stream, use_pdl,
+        reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const float4*>(block_f32),
+        reinterpret_cast<const Bf16x8*>(block_bf16), reinterpret_cast<const Bf16x8*>(shared_out),
+        shared_gate_logit, inject_w, reinterpret_cast<const float4*>(next_norm_w),
+        reinterpret_cast<Bf16x8*>(hc_norm_out), hidden, hc_count, eps,
+        emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr,
+        reinterpret_cast<const float4*>(cvec_dir), slot_idx, top_k, experts));
+}
+
 template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
           bool HasCvec = false>
 bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
@@ -689,27 +791,34 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
     if (hidden > 0 && hidden <= 8 * k_threads && (hidden & 7) == 0 && aligned) {
         const bool emit_q8 = WithNorm && (q8_qs != nullptr) && (q8_ds != nullptr) &&
                              ((hidden & 255) == 0);
-        auto launch_vec8 = [&](auto evict_tag) {
-            constexpr bool k_evict = decltype(evict_tag)::value;
-            CUDA_CHECK(seppia::kernels::pdl_launch(
-                hc_post_combine_vec8_kernel<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec,
-                                            k_evict>,
-                dim3(grid), dim3(k_threads), 0, stream, use_pdl,
-                reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const float4*>(block_f32),
-                reinterpret_cast<const Bf16x8*>(block_bf16),
-                reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit, inject_w,
-                reinterpret_cast<const float4*>(next_norm_w),
-                reinterpret_cast<Bf16x8*>(hc_norm_out), hidden, hc_count, eps,
-                emit_q8 ? q8_qs : nullptr, emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr,
-                reinterpret_cast<const float4*>(cvec_dir), slot_idx, top_k, experts));
-        };
-        if constexpr (!FromSlots) {
-            if (tokens >= 64) {
-                launch_vec8(std::true_type{});
+        if constexpr (FromSlots) {
+            if (hc_count == 4 && tokens >= 128) {
+                launch_hc_post_combine_vec8<HasShared, BlockIsF32, WithNorm, true, HasCvec, false,
+                                            4>(
+                    hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, use_pdl, emit_q8,
+                    q8_qs, q8_ds, cvec_dir, slot_idx, top_k, experts, stream);
                 return emit_q8;
             }
+            if (hc_count == 4 && tokens >= 64) {
+                launch_hc_post_combine_vec8<HasShared, BlockIsF32, WithNorm, true, HasCvec, false,
+                                            2>(
+                    hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+                    next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, use_pdl, emit_q8,
+                    q8_qs, q8_ds, cvec_dir, slot_idx, top_k, experts, stream);
+                return emit_q8;
+            }
+        } else if (tokens >= 64) {
+            launch_hc_post_combine_vec8<HasShared, BlockIsF32, WithNorm, false, HasCvec, true, 1>(
+                hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
+                next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, use_pdl, emit_q8, q8_qs,
+                q8_ds, cvec_dir, slot_idx, top_k, experts, stream);
+            return emit_q8;
         }
-        launch_vec8(std::false_type{});
+        launch_hc_post_combine_vec8<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec, false, 1>(
+            hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w,
+            hc_norm_out, tokens, hidden, hc_count, eps, use_pdl, emit_q8, q8_qs, q8_ds, cvec_dir,
+            slot_idx, top_k, experts, stream);
         return emit_q8;
     }
     CUDA_CHECK(seppia::kernels::pdl_launch(
@@ -1206,11 +1315,21 @@ __device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
     sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
 }
 
+__device__ __forceinline__ void store_qsa_elem(__nv_bfloat16* dst_bf16, uint8_t* dst_fp8, int idx,
+                                               __nv_bfloat16 val) {
+    if (dst_fp8 != nullptr) {
+        dst_fp8[idx] = seppia::kernels::fp8x::f32_to_e4m3(__bfloat162float(val));
+    } else {
+        dst_bf16[idx] = val;
+    }
+}
+
 template <int k_n_threads>
 __device__ __forceinline__ void rmsnorm_neox_rope_head(
     const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
-    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
+    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot,
+    uint8_t* __restrict__ dst_fp8 = nullptr) {
     const int tid = static_cast<int>(threadIdx.x);
     const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
     const float inv_rms =
@@ -1220,7 +1339,7 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
         (tid < head_dim) ? __float2bfloat16_rn(v * inv_rms * w) : __nv_bfloat16{};
 
     if (!apply_rope || rotary_dim <= 0) {
-        if (tid < head_dim) dst[tid] = normed;
+        if (tid < head_dim) store_qsa_elem(dst, dst_fp8, tid, normed);
         return;
     }
 
@@ -1234,10 +1353,10 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
         rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
         const float x0 = s_rot[tid];
         const float x1 = s_rot[tid + half_dim];
-        dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
-        dst[tid + half_dim] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+        store_qsa_elem(dst, dst_fp8, tid, __float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
+        store_qsa_elem(dst, dst_fp8, tid + half_dim, __float2bfloat16_rn(fmaf(x0, s, x1 * c)));
     } else if (tid >= rotary_dim && tid < head_dim) {
-        dst[tid] = normed;
+        store_qsa_elem(dst, dst_fp8, tid, normed);
     }
 }
 
@@ -1251,7 +1370,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
                          int total_slots, int head_dim, int rotary_dim, float eps,
                          float neg_2_log_theta_over_d, int64_t pos0,
                          const int64_t* __restrict__ pos_dev, bool apply_rope,
-                         const int8_t* __restrict__ tree_depth_dev) {
+                         const int8_t* __restrict__ tree_depth_dev, QsaDirectKvStore kv_store) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
 
@@ -1259,16 +1378,40 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     const int token = blk / total_slots;
     const int slot = blk - token * total_slots;
     const int tid = static_cast<int>(threadIdx.x);
+    const bool direct_kv = (kv_store.k_cache != nullptr && kv_store.v_cache != nullptr);
 
     seppia::kernels::pdl_wait();
+    auto map_kv_ptok = [&]() -> int64_t {
+        const int64_t kv_pos =
+            (kv_store.kv_pos_dev != nullptr ? kv_store.kv_pos_dev[0] : kv_store.kv_pos0) + token;
+        if (kv_store.block_tables == nullptr) return kv_pos;
+        const int lp = static_cast<int>(kv_pos >> 4);
+        const int pp = (lp >= 0 && lp < kv_store.max_pages_per_slot)
+                           ? pdl_ldg_dep_i32(kv_store.block_tables + lp)
+                           : 0;
+        return (static_cast<int64_t>(pp) << 4) | (kv_pos & 15);
+    };
     if (slot >= q_heads + kv_heads) {
         const int vh = slot - q_heads - kv_heads;
         if (tid < head_dim) {
             const std::size_t src_off = static_cast<std::size_t>(token) * v_row_stride +
                                         static_cast<std::size_t>(vh) * head_dim + tid;
-            const std::size_t dst_off =
-                (static_cast<std::size_t>(token) * kv_heads + vh) * head_dim + tid;
-            v_out[dst_off] = v_src[src_off];
+            const __nv_bfloat16 val = v_src[src_off];
+            if (direct_kv) {
+                const int64_t ptok = map_kv_ptok();
+                const std::size_t kv_off =
+                    (static_cast<std::size_t>(ptok) * kv_heads + vh) * head_dim + tid;
+                if (kv_store.kv_fmt == kv::Format::fp8) {
+                    static_cast<uint8_t*>(kv_store.v_cache)[kv_off] =
+                        seppia::kernels::fp8x::f32_to_e4m3(__bfloat162float(val));
+                } else {
+                    static_cast<__nv_bfloat16*>(kv_store.v_cache)[kv_off] = val;
+                }
+            } else {
+                const std::size_t dst_off =
+                    (static_cast<std::size_t>(token) * kv_heads + vh) * head_dim + tid;
+                v_out[dst_off] = val;
+            }
         }
         seppia::kernels::pdl_trigger();
         return;
@@ -1276,6 +1419,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
 
     const __nv_bfloat16* src = nullptr;
     __nv_bfloat16* dst = nullptr;
+    uint8_t* dst_fp8 = nullptr;
     const float* norm_w = nullptr;
     if (slot < q_heads) {
         src = qg + static_cast<std::size_t>(token) * qg_row_stride +
@@ -1286,7 +1430,17 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
         const int kh = slot - q_heads;
         src = k_src + static_cast<std::size_t>(token) * k_row_stride +
               static_cast<std::size_t>(kh) * head_dim;
-        dst = k_out + (static_cast<std::size_t>(token) * kv_heads + kh) * head_dim;
+        if (direct_kv) {
+            const int64_t ptok = map_kv_ptok();
+            const std::size_t kv_base = (static_cast<std::size_t>(ptok) * kv_heads + kh) * head_dim;
+            if (kv_store.kv_fmt == kv::Format::fp8) {
+                dst_fp8 = static_cast<uint8_t*>(kv_store.k_cache) + kv_base;
+            } else {
+                dst = static_cast<__nv_bfloat16*>(kv_store.k_cache) + kv_base;
+            }
+        } else {
+            dst = k_out + (static_cast<std::size_t>(token) * kv_heads + kh) * head_dim;
+        }
         norm_w = k_norm_w;
     }
 
@@ -1295,7 +1449,8 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
                                   : static_cast<int64_t>(token);
     const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
-                                      neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
+                                      neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot,
+                                      dst_fp8);
     seppia::kernels::pdl_trigger();
 }
 
@@ -2157,17 +2312,23 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope, cudaStream_t stream,
-                       const int8_t* tree_depth_dev) {
+                       const int8_t* tree_depth_dev, const QsaDirectKvStore* kv_store) {
     if (tokens <= 0) return;
-    SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr,
+    const QsaDirectKvStore kv = kv_store != nullptr ? *kv_store : QsaDirectKvStore{};
+    const bool direct_kv = (kv.k_cache != nullptr && kv.v_cache != nullptr);
+    SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr &&
+                     (direct_kv || k_out != nullptr),
                  "qwen4::qsa_qkv_prep_bf16: null pointer");
+    SEPPIA_CHECK(!direct_kv || (v_src != nullptr &&
+                                (kv.kv_fmt == kv::Format::bf16 || kv.kv_fmt == kv::Format::fp8)),
+                 "qwen4::qsa_qkv_prep_bf16: invalid direct kv store");
     SEPPIA_CHECK(head_dim > 0 && head_dim <= k_threads && rotary_dim >= 0 &&
                      rotary_dim <= head_dim && (rotary_dim % 2) == 0,
                  "qwen4::qsa_qkv_prep_bf16: invalid head_dim or rotary_dim");
     SEPPIA_CHECK(!apply_rope || rotary_dim == 0 || rope_theta > 1.0f,
                  "qwen4::qsa_qkv_prep_bf16: invalid rope_theta");
-    const bool copy_v = (v_out != nullptr && v_src != nullptr && v_out != v_src);
-    const int total_slots = q_heads + kv_heads + (copy_v ? kv_heads : 0);
+    const bool need_v = direct_kv || (v_out != nullptr && v_src != nullptr && v_out != v_src);
+    const int total_slots = q_heads + kv_heads + (need_v ? kv_heads : 0);
     const float neg_2_log_theta_over_d =
         (apply_rope && rotary_dim > 0)
             ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
@@ -2179,7 +2340,7 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
         qsa_qkv_prep_bf16_kernel, dim3(grid), dim3(k_threads), 0, stream, use_pdl, qg,
         qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out, k_out,
         v_out, q_heads, kv_heads, total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d,
-        pos0, pos_dev, apply_rope, tree_depth_dev));
+        pos0, pos_dev, apply_rope, tree_depth_dev, kv));
 }
 
 void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const float* q_norm_w,
