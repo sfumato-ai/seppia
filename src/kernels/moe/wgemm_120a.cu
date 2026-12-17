@@ -37,7 +37,7 @@ template <int k_tm>
 struct WgemmNvfp4Cfg {
     static constexpr int k_bk = 128;
     static constexpr int k_stages = k_tm <= 32 ? 3 : 4;
-    static constexpr int k_min_blocks = 2;
+    static constexpr int k_min_blocks = k_tm <= 32 ? 2 : 1;
     static constexpr int k_warp_m = k_tm / 2;
     static constexpr int k_mt = k_warp_m / 16;
     static constexpr int k_a_bytes = k_tm * (k_bk / 2);
@@ -128,15 +128,8 @@ wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
     const int code_row_bytes = k_cols >> 1;
     const int scale_row_bytes = k_cols >> 4;
 
-    const int blk = static_cast<int>(blockIdx.x);
-    const int tile_idx = blk / ntiles_n;
-    if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
-    const int e = tile.expert;
-    const int pb = tile.pair_begin;
-    const int n = tile.pairs;
-    if (n <= 0) return;
-    const int n0 = (blk % ntiles_n) * k_tn;
+    const int total_blks = (*g.w.tiles_n) * ntiles_n;
+    if (total_blks <= 0) return;
 
     extern __shared__ __align__(128) unsigned char smem[];
     const uint32_t smem_base = smem_addr(smem);
@@ -153,82 +146,7 @@ wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
     const int ch_ld = tid & 3;
     const uint32_t adst0 = swizzle_a64(r_ld, ch_ld);
     const uint32_t wdst0 = adst0;
-
-    const uint8_t* code_tile =
-        g.codes + (static_cast<int64_t>(e) * ne + n0) * code_row_bytes;
-    const uint8_t* scale_tile =
-        g.scales + (static_cast<int64_t>(e) * ne + n0) * scale_row_bytes;
     const uint32_t second_half_bytes = static_cast<uint32_t>(64 * code_row_bytes);
-    const uint8_t* wsrc =
-        code_tile + static_cast<int64_t>(r_ld) * code_row_bytes + ch_ld * 16;
-
-    constexpr int k_a_iters = k_tm <= 64 ? 1 : (k_tm / 64);
-    const uint8_t* asrc[k_a_iters];
-    uint32_t asz_mask = 0u;
-#pragma unroll
-    for (int i = 0; i < k_a_iters; ++i) {
-        const int r = r_ld + 64 * i;
-        if (r < k_tm) {
-            const int rr = r < n ? r : 0;
-            const uint8_t* arow =
-                k_is_up ? (g.a_codes +
-                           static_cast<std::size_t>(g.w.pair_token[pb + rr]) * code_row_bytes)
-                        : (g.a_codes + static_cast<std::size_t>(pb + rr) * code_row_bytes);
-            asrc[i] = arow + ch_ld * 16;
-            if (r < n) asz_mask |= (1u << i);
-        } else {
-            asrc[i] = nullptr;
-        }
-    }
-
-    const uint8_t* ssrc = nullptr;
-    int a_ssz = 0;
-    if (tid < k_tn) {
-        ssrc = scale_tile + static_cast<int64_t>(tid) * scale_row_bytes;
-    } else if (tid < k_tn + k_tm) {
-        const int r = tid - k_tn;
-        const int rr = r < n ? r : 0;
-        ssrc = k_is_up ? (g.a_scales +
-                          static_cast<std::size_t>(g.w.pair_token[pb + rr]) * scale_row_bytes)
-                       : (g.a_scales + static_cast<std::size_t>(pb + rr) * scale_row_bytes);
-        a_ssz = r < n ? 8 : 0;
-    }
-
-    auto load_stage = [&](uint32_t stage_off) SEPPIA_INLINE_LAMBDA {
-        const uint32_t base = smem_base + stage_off;
-        cp_async16_256b(base + C::k_off_w + wdst0, wsrc);
-        cp_async16_256b(base + C::k_off_w + wdst0 + 4096u, wsrc + second_half_bytes);
-        wsrc += 64;
-        if constexpr (k_tm == 32) {
-            if (tid < 128) {
-                cp_async16(base + adst0, asrc[0], (asz_mask & 1u) ? 16 : 0);
-                asrc[0] += 64;
-            }
-        } else {
-#pragma unroll
-            for (int i = 0; i < k_a_iters; ++i) {
-                cp_async16(base + adst0 + static_cast<uint32_t>(i * 4096), asrc[i],
-                           (asz_mask & (1u << i)) ? 16 : 0);
-                asrc[i] += 64;
-            }
-        }
-        if (tid < k_tn) {
-            cp_async8_z(base + C::k_off_w_sc + static_cast<uint32_t>(tid * 8), ssrc, 8);
-            ssrc += 8;
-        } else if (tid < k_tn + k_tm) {
-            cp_async8_z(base + C::k_off_a_sc + static_cast<uint32_t>((tid - k_tn) * 8), ssrc,
-                        a_ssz);
-            ssrc += 8;
-        }
-    };
-
-#pragma unroll
-    for (int s = 0; s < C::k_stages - 1; ++s) {
-        if (s < n_ks) {
-            load_stage(static_cast<uint32_t>(s * C::k_stage_bytes));
-        }
-        cp_async_commit();
-    }
 
     const uint32_t a_off0 = swizzle_a64(warp_m * C::k_warp_m + (lane & 15), lane >> 4);
     const int mat = lane >> 3;
@@ -240,92 +158,181 @@ wgemm_nvfp4_120a_kernel(const WgemmNvfp4Args g) {
             ? static_cast<uint32_t>((warp_m * 16 + (c & 1) * 8 + g_id) * 8)
             : static_cast<uint32_t>((warp_m * 64 + (c >> 1) * 16 + (c & 1) * 8 + g_id) * 8);
 
-    float acc[C::k_mt][4][4];
+    const int blk_stride = static_cast<int>(gridDim.x);
+    for (int blk = static_cast<int>(blockIdx.x); blk < total_blks; blk += blk_stride) {
+        const int tile_idx = blk / ntiles_n;
+        const TileDesc tile = g.w.tiles[tile_idx];
+        const int e = tile.expert;
+        const int pb = tile.pair_begin;
+        const int n = tile.pairs;
+        if (n <= 0) continue;
+        const int n0 = (blk % ntiles_n) * k_tn;
+
+        const uint8_t* code_tile =
+            g.codes + (static_cast<int64_t>(e) * ne + n0) * code_row_bytes;
+        const uint8_t* scale_tile =
+            g.scales + (static_cast<int64_t>(e) * ne + n0) * scale_row_bytes;
+        const uint8_t* wsrc =
+            code_tile + static_cast<int64_t>(r_ld) * code_row_bytes + ch_ld * 16;
+
+        constexpr int k_a_iters = k_tm <= 64 ? 1 : (k_tm / 64);
+        const uint8_t* asrc[k_a_iters];
+        uint32_t asz_mask = 0u;
 #pragma unroll
-    for (int mt = 0; mt < C::k_mt; ++mt) {
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
-        }
-    }
-
-    const bool warp_active = (warp_m * C::k_warp_m) < n;
-    uint32_t rd_off = 0u;
-    uint32_t wr_off = static_cast<uint32_t>((C::k_stages - 1) * C::k_stage_bytes);
-
-#pragma unroll 1
-    for (int ks = 0; ks < n_ks; ++ks) {
-        cp_async_wait<C::k_stages - 2>();
-        __syncthreads();
-        if (ks + (C::k_stages - 1) < n_ks) {
-            load_stage(wr_off);
-            wr_off = ring_step(wr_off, static_cast<uint32_t>(C::k_stage_bytes), C::k_stages);
-        }
-        cp_async_commit();
-
-        if (warp_active) {
-            const uint32_t rd_base = smem_base + rd_off;
-            const unsigned char* rd_ptr = smem + rd_off;
-
-#pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                const uint32_t k_xor = static_cast<uint32_t>(kk << 5);
-                const uint32_t w_k = rd_base + C::k_off_w + (w_off0 ^ k_xor);
-                const uint32_t a_k = rd_base + (a_off0 ^ k_xor);
-                const uint32_t sfb_k =
-                    *reinterpret_cast<const uint32_t*>(rd_ptr + C::k_off_w_sc + w_sc_off + kk * 4);
-                const uint32_t sfa0_k =
-                    *reinterpret_cast<const uint32_t*>(rd_ptr + C::k_off_a_sc + a_sc_off0 + kk * 4);
-
-                uint32_t b0[4];
-                uint32_t b1[4];
-                ldmatrix_x4(b0, w_k);
-                ldmatrix_x4(b1, w_k + 1024u);
-
-                uint32_t a0[4];
-                ldmatrix_x4(a0, a_k);
-                if constexpr (C::k_mt == 1) {
-                    mma_nvfp4_row_x4<0>(acc[0], a0, b0, b1, sfa0_k, sfb_k);
-                } else {
-                    static_assert(C::k_mt == 4);
-                    const uint32_t sfa1_k = *reinterpret_cast<const uint32_t*>(
-                        rd_ptr + C::k_off_a_sc + a_sc_off0 + 256u + kk * 4);
-                    uint32_t a1[4];
-                    ldmatrix_x4(a1, a_k + 1024u);
-                    mma_nvfp4_row_x4<0>(acc[0], a0, b0, b1, sfa0_k, sfb_k);
-                    ldmatrix_x4(a0, a_k + 2048u);
-                    mma_nvfp4_row_x4<1>(acc[1], a1, b0, b1, sfa0_k, sfb_k);
-                    ldmatrix_x4(a1, a_k + 3072u);
-                    mma_nvfp4_row_x4<0>(acc[2], a0, b0, b1, sfa1_k, sfb_k);
-                    mma_nvfp4_row_x4<1>(acc[3], a1, b0, b1, sfa1_k, sfb_k);
-                    // Scheduling barrier keeps ptxas from overlapping kk iterations past 128 regs.
-                    asm volatile("" : "+f"(acc[0][0][0]), "+f"(acc[1][0][0]), "+f"(acc[2][0][0]),
-                                      "+f"(acc[3][0][0]));
-                }
+        for (int i = 0; i < k_a_iters; ++i) {
+            const int r = r_ld + 64 * i;
+            if (r < k_tm) {
+                const int rr = r < n ? r : 0;
+                const uint8_t* arow =
+                    k_is_up
+                        ? (g.a_codes +
+                           static_cast<std::size_t>(g.w.pair_token[pb + rr]) * code_row_bytes)
+                        : (g.a_codes + static_cast<std::size_t>(pb + rr) * code_row_bytes);
+                asrc[i] = arow + ch_ld * 16;
+                if (r < n) asz_mask |= (1u << i);
+            } else {
+                asrc[i] = nullptr;
             }
         }
-        rd_off = ring_step(rd_off, static_cast<uint32_t>(C::k_stage_bytes), C::k_stages);
+
+        const uint8_t* ssrc = nullptr;
+        int a_ssz = 0;
+        if (tid < k_tn) {
+            ssrc = scale_tile + static_cast<int64_t>(tid) * scale_row_bytes;
+        } else if (tid < k_tn + k_tm) {
+            const int r = tid - k_tn;
+            const int rr = r < n ? r : 0;
+            ssrc = k_is_up
+                       ? (g.a_scales +
+                          static_cast<std::size_t>(g.w.pair_token[pb + rr]) * scale_row_bytes)
+                       : (g.a_scales + static_cast<std::size_t>(pb + rr) * scale_row_bytes);
+            a_ssz = r < n ? 8 : 0;
+        }
+
+        auto load_stage = [&](uint32_t stage_off) SEPPIA_INLINE_LAMBDA {
+            const uint32_t base = smem_base + stage_off;
+            cp_async16_256b(base + C::k_off_w + wdst0, wsrc);
+            cp_async16_256b(base + C::k_off_w + wdst0 + 4096u, wsrc + second_half_bytes);
+            wsrc += 64;
+            if constexpr (k_tm == 32) {
+                if (tid < 128) {
+                    cp_async16(base + adst0, asrc[0], (asz_mask & 1u) ? 16 : 0);
+                    asrc[0] += 64;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < k_a_iters; ++i) {
+                    cp_async16(base + adst0 + static_cast<uint32_t>(i * 4096), asrc[i],
+                               (asz_mask & (1u << i)) ? 16 : 0);
+                    asrc[i] += 64;
+                }
+            }
+            if (tid < k_tn) {
+                cp_async8_z(base + C::k_off_w_sc + static_cast<uint32_t>(tid * 8), ssrc, 8);
+                ssrc += 8;
+            } else if (tid < k_tn + k_tm) {
+                cp_async8_z(base + C::k_off_a_sc + static_cast<uint32_t>((tid - k_tn) * 8), ssrc,
+                            a_ssz);
+                ssrc += 8;
+            }
+        };
+
+#pragma unroll
+        for (int s = 0; s < C::k_stages - 1; ++s) {
+            if (s < n_ks) {
+                load_stage(static_cast<uint32_t>(s * C::k_stage_bytes));
+            }
+            cp_async_commit();
+        }
+
+        float acc[C::k_mt][4][4];
+#pragma unroll
+        for (int mt = 0; mt < C::k_mt; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+            }
+        }
+
+        const bool warp_active = (warp_m * C::k_warp_m) < n;
+        uint32_t rd_off = 0u;
+        uint32_t wr_off = static_cast<uint32_t>((C::k_stages - 1) * C::k_stage_bytes);
+
+#pragma unroll 1
+        for (int ks = 0; ks < n_ks; ++ks) {
+            cp_async_wait<C::k_stages - 2>();
+            __syncthreads();
+            if (ks + (C::k_stages - 1) < n_ks) {
+                load_stage(wr_off);
+                wr_off = ring_step(wr_off, static_cast<uint32_t>(C::k_stage_bytes), C::k_stages);
+            }
+            cp_async_commit();
+
+            if (warp_active) {
+                const uint32_t rd_base = smem_base + rd_off;
+                const unsigned char* rd_ptr = smem + rd_off;
+
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const uint32_t k_xor = static_cast<uint32_t>(kk << 5);
+                    const uint32_t w_k = rd_base + C::k_off_w + (w_off0 ^ k_xor);
+                    const uint32_t a_k = rd_base + (a_off0 ^ k_xor);
+                    const uint32_t sfb_k = *reinterpret_cast<const uint32_t*>(
+                        rd_ptr + C::k_off_w_sc + w_sc_off + kk * 4);
+                    const uint32_t sfa0_k = *reinterpret_cast<const uint32_t*>(
+                        rd_ptr + C::k_off_a_sc + a_sc_off0 + kk * 4);
+
+                    uint32_t b0[4];
+                    uint32_t b1[4];
+                    ldmatrix_x4(b0, w_k);
+                    ldmatrix_x4(b1, w_k + 1024u);
+
+                    uint32_t a0[4];
+                    ldmatrix_x4(a0, a_k);
+                    if constexpr (C::k_mt == 1) {
+                        mma_nvfp4_row_x4<0>(acc[0], a0, b0, b1, sfa0_k, sfb_k);
+                    } else {
+                        static_assert(C::k_mt == 4);
+                        const uint32_t sfa1_k = *reinterpret_cast<const uint32_t*>(
+                            rd_ptr + C::k_off_a_sc + a_sc_off0 + 256u + kk * 4);
+                        uint32_t a1[4];
+                        ldmatrix_x4(a1, a_k + 1024u);
+                        mma_nvfp4_row_x4<0>(acc[0], a0, b0, b1, sfa0_k, sfb_k);
+                        ldmatrix_x4(a0, a_k + 2048u);
+                        mma_nvfp4_row_x4<1>(acc[1], a1, b0, b1, sfa0_k, sfb_k);
+                        ldmatrix_x4(a1, a_k + 3072u);
+                        mma_nvfp4_row_x4<0>(acc[2], a0, b0, b1, sfa1_k, sfb_k);
+                        mma_nvfp4_row_x4<1>(acc[3], a1, b0, b1, sfa1_k, sfb_k);
+                    }
+                }
+            }
+            rd_off = ring_step(rd_off, static_cast<uint32_t>(C::k_stage_bytes), C::k_stages);
+        }
+
+        cp_async_wait<0>();
+        __syncthreads();
+
+        const TileDesc ep_tile = g.w.tiles[blk / ntiles_n];
+        const int ep_n0 = (blk % ntiles_n) * k_tn;
+        const float w_factor = __ldg(g.factors + ep_tile.expert);
+        store_wgemm_2x4_smem_epilogue<k_mode, k_tm, k_softcap>(smem, acc, ep_tile.pairs,
+                                                               ep_tile.pair_begin, ep_n0, tid,
+                                                               warp_m, warp_n, lane, w_factor, g);
+        if (blk + blk_stride < total_blks) __syncthreads();
     }
-
-    cp_async_wait<0>();
-    __syncthreads();
-
-    const int ep_blk = static_cast<int>(blockIdx.x);
-    const int ep_ntiles_n = (k_is_up ? (2 * g.inter) : g.hidden) / k_tn;
-    const TileDesc ep_tile = g.w.tiles[ep_blk / ep_ntiles_n];
-    const int ep_n0 = (ep_blk % ep_ntiles_n) * k_tn;
-    const float w_factor = __ldg(g.factors + ep_tile.expert);
-    store_wgemm_2x4_smem_epilogue<k_mode, k_tm, k_softcap>(smem, acc, ep_tile.pairs,
-                                                           ep_tile.pair_begin, ep_n0, tid, warp_m,
-                                                           warp_n, lane, w_factor, g);
 }
 
 template <WgemmMode k_mode, bool k_softcap>
-void launch_wgemm_nvfp4_tile(int tr, int grid, cudaStream_t stream, const WgemmNvfp4Args& g) {
+void launch_wgemm_nvfp4_tile(int tr, int max_grid, int sms, cudaStream_t stream,
+                             const WgemmNvfp4Args& g) {
     if (tr == 32) {
+        const int cap = sms > 0 ? sms * WgemmNvfp4Cfg<32>::k_min_blocks : max_grid;
+        const int grid = max_grid < cap ? max_grid : cap;
         launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 32, k_softcap>, grid,
                         WgemmNvfp4Cfg<32>::k_smem_bytes, stream, g);
     } else {
+        const int cap = sms > 0 ? sms * WgemmNvfp4Cfg<128>::k_min_blocks : max_grid;
+        const int grid = max_grid < cap ? max_grid : cap;
         launch_dyn_smem(wgemm_nvfp4_120a_kernel<k_mode, 128, k_softcap>, grid,
                         WgemmNvfp4Cfg<128>::k_smem_bytes, stream, g);
     }
@@ -371,12 +378,12 @@ void run_wgemm_nvfp4(const void* codes, const void* scales, const float* factors
 
     if constexpr (k_is_up) {
         if (work.shape.softcap_act) {
-            launch_wgemm_nvfp4_tile<k_mode, true>(tr, grid, stream, g);
+            launch_wgemm_nvfp4_tile<k_mode, true>(tr, grid, policy.sms, stream, g);
         } else {
-            launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, stream, g);
+            launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, policy.sms, stream, g);
         }
     } else {
-        launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, stream, g);
+        launch_wgemm_nvfp4_tile<k_mode, false>(tr, grid, policy.sms, stream, g);
     }
 }
 

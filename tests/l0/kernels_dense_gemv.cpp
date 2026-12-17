@@ -2010,13 +2010,32 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         ok &= bit_eq;
     }
 
-    // 4. Non-sm120a fail-closed check for block_gemm_120a().
-    if (!ctx.facts.has_block_scaled_mma) {
+    {
+        alignas(16) uint8_t fake_w[16]{};
+        alignas(16) float fake_s[4]{};
         weights::Dense dummy{};
+        dummy.data = fake_w;
+        dummy.scales = fake_s;
         dummy.rows = 128;
         dummy.cols = 128;
         dummy.format = F::mxfp8;
-        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(dummy, 32, ctx.facts, ctx.paths));
+        if (!ctx.facts.has_block_scaled_mma) {
+            SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(dummy, 32, ctx.facts, ctx.paths));
+        }
+#if defined(SEPPIA_HAS_SM120A)
+        gpu::Facts sm120_facts = ctx.facts;
+        sm120_facts.has_block_scaled_mma = true;
+        sm120_facts.smem_block_optin_bytes = 101376;
+        gpu::Paths sm120_paths = ctx.paths;
+        sm120_paths.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
+        weights::Dense fp8_w = dummy;
+        fp8_w.format = F::fp8;
+        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(fp8_w, 32, sm120_facts, sm120_paths));
+        SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(fp8_w, 48, sm120_facts, sm120_paths));
+        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(fp8_w, 64, sm120_facts, sm120_paths));
+        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(fp8_w, 4096, sm120_facts, sm120_paths));
+        SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(dummy, 4096, sm120_facts, sm120_paths));
+#endif
     }
     return ok;
 }

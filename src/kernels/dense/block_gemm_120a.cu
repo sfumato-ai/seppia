@@ -182,7 +182,7 @@ template <int k_tm>
 struct Nvfp4GemmCfg {
     static constexpr int k_bk = 128;
     static constexpr int k_stages = k_tm <= 32 ? 3 : 4;
-    static constexpr int k_min_blocks = 2;
+    static constexpr int k_min_blocks = k_tm <= 32 ? 2 : 1;
     static constexpr int k_warp_m = k_tm / 2;
     static constexpr int k_mt = k_warp_m / 16;
     static constexpr int k_a_bytes = k_tm * (k_bk / 2);
@@ -696,8 +696,6 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
                     ldmatrix_x4(a1, a_k + 3072u);
                     mma_nvfp4_row_x4<0>(acc[2], a0, b0, b1, sfa1_k, sfb_k);
                     mma_nvfp4_row_x4<1>(acc[3], a1, b0, b1, sfa1_k, sfb_k);
-                    asm volatile("" : "+f"(acc[0][0][0]), "+f"(acc[1][0][0]), "+f"(acc[2][0][0]),
-                                      "+f"(acc[3][0][0]));
                 }
             }
         }
@@ -758,7 +756,7 @@ bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& 
     } else if (w.format == DenseFormat::fp8_block) {
         if (m <= k_max_decode_m) return false;
     } else {
-        if (m < 32) return false;
+        if (m <= k_fp8_a16_max_m || m >= 64) return false;
     }
     const int limit_bytes =
         facts.smem_block_optin_bytes > 0 ? facts.smem_block_optin_bytes : 101376;

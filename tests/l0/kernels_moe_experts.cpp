@@ -2619,7 +2619,7 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
             ok &= OracleCheck{what, 1.0 / 64.0, 1e-3 + 2e-3 * rms(ref_d), 1.0}(got_d, ref_d);
         }
     };
-    run_shape("qwen4", k_q4, {9, 16, 17, 31, 32, 33, 64, 127, 128, 129, 256, 512, 513, 1024, 4096});
+    run_shape("qwen4", k_q4, {9, 16, 17, 31, 32, 33, 48, 64, 127, 128, 129, 256, 512, 513, 1024, 4096});
     run_shape("inkling2", k_i2, {17, 64, 513, 1024});
     run_shape("generic", k_gen, {33, 129, 513});
 
@@ -2655,7 +2655,7 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
         std::printf("%s nn::MoE::prefill lora measure: %zu B == %zu B\n", b_nvl == b_f8l ? "PASS" : "FAIL", b_nvl, b_f8l);
 
         DeviceArray<uint8_t> scr_nv(b_nv), scr_ref(b_fp8);
-        for (int tokens : {8, 64}) {
+        for (int tokens : {8, 48, 64}) {
             PrefillSetup pf(ctx, rng, pol, k_q4, tokens, true);
             DeviceArray<uint16_t> d_out_nv(sz(tokens, k_q4.hidden)), d_out_ref(sz(tokens, k_q4.hidden));
             auto run_layer = [&](const nn::MoE& layer, DeviceArray<uint8_t>& scr, DeviceArray<uint16_t>& out) {
@@ -2676,8 +2676,11 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
                 std::printf("%s nn::MoE::prefill end-to-end T=%d (W4A16 exact): rel_l2=%.6f\n", l2 == 0.0 ? "PASS" : "FAIL", tokens, l2);
             } else {
                 ctx.sync();
-                ok &= check_rel_l2("nn::MoE::prefill end-to-end T=64 (W4A4 vs W4A8)",
-                                   bf16_download(d_out_nv), to_f64_vec(bf16_download(d_out_ref)), 0.22);
+                char tag[96];
+                std::snprintf(tag, sizeof(tag), "nn::MoE::prefill end-to-end T=%d (W4A4 vs W4A8)",
+                              tokens);
+                ok &= check_rel_l2(tag, bf16_download(d_out_nv), to_f64_vec(bf16_download(d_out_ref)),
+                                   0.22);
             }
         }
     }

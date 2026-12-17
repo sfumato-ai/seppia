@@ -14,7 +14,7 @@ namespace seppia::nn {
 namespace {
 
 constexpr int k_prefill_stage_slots = 32;
-constexpr int k_w4a4_min_tokens = 64;
+constexpr int k_w4a4_min_tokens = 16;
 
 struct StageBinding {
     weights::Expert experts{};
