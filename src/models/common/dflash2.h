@@ -150,12 +150,12 @@ constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
 constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
                                bool has_offloaded_experts = false) noexcept {
     if (active_slots <= 1) return max_block;
-    const int eff_cap_rows = (verify_row_cap > 0) ? verify_row_cap : 32;
+    const int eff_cap_rows = (verify_row_cap > 0) ? verify_row_cap : 48;
     int want = eff_cap_rows / active_slots;
-    const int slot_cap = active_slots >= 9 ? 3
-                       : active_slots >= 5 ? 4
-                       : active_slots == 4 ? 5
-                       : active_slots == 3 ? 6
+    const int slot_cap = active_slots >= 9 ? (has_offloaded_experts ? 3 : 4)
+                       : active_slots >= 5 ? (has_offloaded_experts ? 4 : 6)
+                       : active_slots == 4 ? (has_offloaded_experts ? 5 : 7)
+                       : active_slots == 3 ? (has_offloaded_experts ? 6 : 8)
                                            : (has_offloaded_experts ? 7 : 8);
     if (want > slot_cap) want = slot_cap;
     const int row_cap = k_max_batch_draft_rows / active_slots;
@@ -522,7 +522,10 @@ class DFlash2 final : public draft::Drafter {
         return cfg_.target_layer_ids;
     }
     int last_tap_layer() const noexcept override;
+    bool supports_bg_context_proj(int rows) const noexcept override;
     void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override;
+    void note_context_preprojected(const uint16_t* taps_dev, int rows,
+                                   std::span<const int16_t> row_indices = {}) noexcept override;
     bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override;
     int max_tokens() const noexcept override { return max_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
@@ -606,6 +609,7 @@ class DFlash2 final : public draft::Drafter {
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false, int num_slots = 0,
                         int block_size = 0) const;
+    void run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows) const;
     void run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                     const int64_t* start_pos_dev, int64_t start_pos) const;
     void run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
@@ -664,6 +668,8 @@ class DFlash2 final : public draft::Drafter {
     __nv_bfloat16* ctx_kv_proj_dev_ = nullptr;
     int ctx_kv_proj_layer_stride_elems_ = 0;
     int ctx_kv_proj_max_rows_ = 0;
+    const uint16_t* preprojected_taps_dev_ = nullptr;
+    int preprojected_rows_ = 0;
     bool embed_on_host_ = false;
 
     std::array<ShortlistTier, k_max_shortlist_tiers> tiers_{};
@@ -724,11 +730,14 @@ class DFlash2 final : public draft::Drafter {
     cuda::PinnedHost batch_embed_host_stage_{};
     cuda::Event batch_draft_done_{};
     model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;
+    model::GraphCache<int, std::monostate, 12> batch_commit_proj_graphs_;
     std::array<int, k_max_batch_draft_slots> batch_request_indices_{};
     std::array<int, k_max_batch_draft_slots> batch_max_draft_tokens_{};
     int batch_pending_slots_ = 0;
     int staged_embed_block_tokens_ = 0;
     int staged_embed_slot_count_ = 0;
+    std::array<int16_t, k_max_block_size> preprojected_row_indices_{};
+    int preprojected_row_index_count_ = 0;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

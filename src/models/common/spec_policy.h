@@ -12,7 +12,7 @@
 namespace seppia::draft {
 
 inline constexpr int k_spec_min_draft_tokens = 2;
-inline constexpr int k_batch_max_verify_rows = 32;
+inline constexpr int k_batch_max_verify_rows = 48;
 inline constexpr int k_offloaded_max_verify_rows = 32;
 
 constexpr int offloaded_slot_block_size(int active_slots) noexcept {

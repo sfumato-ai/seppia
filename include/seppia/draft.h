@@ -171,8 +171,11 @@ class Drafter {
     virtual bool has_taps() const noexcept = 0;
     virtual std::span<const int> requested_tap_layers() const noexcept { return {}; }
     virtual int last_tap_layer() const noexcept { return -1; }
+    virtual bool supports_bg_context_proj(int /*rows*/) const noexcept { return false; }
     virtual void emit_graph_context_proj(const uint16_t* /*taps_dev*/, int /*rows*/,
                                          Stream /*bg_stream*/) {}
+    virtual void note_context_preprojected(const uint16_t* /*taps_dev*/, int /*rows*/,
+                                           std::span<const int16_t> /*row_indices*/ = {}) noexcept {}
     virtual bool emit_graph_draft_step(const GraphStepIo& /*io*/, Stream /*stream*/) {
         return false;
     }

@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "models/common/model.h"
+#include "models/common/spec_policy.h"
 #include "models/common/suffix.h"
 #include "seppia/vram.h"
 
@@ -76,6 +77,12 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     const bool has_ckpt_caps = sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0;
     const std::size_t one_ckpt_bytes = has_ckpt_caps ? sp.checkpoint_bytes : 0;
 
+    const auto target_verify_rows = [&](int s) noexcept -> int {
+        return floor_verify_bucket(std::min(
+            sp.max_spec_verify_rows,
+            std::max({s * 2, draft::k_batch_max_verify_rows, std::min(128, s + 32)})));
+    };
+
     const auto fit_slots_for = [&](bool reserve_spec, bool reserve_ckpt,
                                    bool full_verify_bucket) noexcept -> int {
         if (req_slots <= 1) return 1;
@@ -83,11 +90,10 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         for (int s = 2; s <= req_slots; ++s) {
             std::size_t need = static_cast<std::size_t>(s - 1) * sp.slot_state_bytes;
             if (reserve_spec) {
-                const int target_v = full_verify_bucket
-                                         ? std::max(s * 2, std::min(128, s + 32))
-                                         : std::max(2, s * 2);
                 const int min_v =
-                    floor_verify_bucket(std::min(sp.max_spec_verify_rows, target_v));
+                    full_verify_bucket
+                        ? target_verify_rows(s)
+                        : floor_verify_bucket(std::min(sp.max_spec_verify_rows, std::max(2, s * 2)));
                 need = vram::sat_add(
                     need, static_cast<std::size_t>(min_v) * sp.spec_verify_row_bytes);
                 const int n_s =
@@ -138,8 +144,7 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
             std::min({fitted_slots, sp.max_neural_spec_slots, in.draft_caps.max_neural_slots});
         const int cap_suffix =
             std::min({fitted_slots, sp.max_suffix_spec_slots, in.draft_caps.max_suffix_slots});
-        const int want_verify_rows = floor_verify_bucket(std::min(
-            sp.max_spec_verify_rows, std::max(fitted_slots * 2, std::min(128, fitted_slots + 32))));
+        const int want_verify_rows = target_verify_rows(fitted_slots);
         const int min_verify =
             floor_verify_bucket(std::min(sp.max_spec_verify_rows, std::max(2, fitted_slots * 2)));
         const std::size_t min_verify_bytes =
