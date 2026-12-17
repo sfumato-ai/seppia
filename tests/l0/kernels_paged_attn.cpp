@@ -593,44 +593,83 @@ bool test_gqa_paged_seal_pack(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     DeviceArray<uint8_t> cache_aux(k_pages * aux_bytes);
     DeviceArray<uint8_t> sink_k(sink_bytes), sink_v(sink_bytes), win_k(win_bytes), win_v(win_bytes);
 
-    attn::gqa_pack_kv({.format = fmt, .k = k.get(), .v = v.get(), .tokens = k_tokens,
-                       .k_cache = cache_k.get(), .v_cache = cache_v.get(),
-                       .aux_cache = cache_aux.get(), .k_sink = sink_k.get(), .v_sink = sink_v.get(),
-                       .k_win = win_k.get(), .v_win = win_v.get(), .block_table = block_table.get(),
-                       .max_pages = k_pages, .shape = k_shape}, ctx.stream.get());
+    const auto pack_reference = [&](int tokens) {
+        attn::gqa_pack_kv({.format = fmt, .k = k.get(), .v = v.get(), .tokens = tokens,
+                           .k_cache = cache_k.get(), .v_cache = cache_v.get(),
+                           .aux_cache = cache_aux.get(), .k_sink = sink_k.get(), .v_sink = sink_v.get(),
+                           .k_win = win_k.get(), .v_win = win_v.get(), .block_table = block_table.get(),
+                           .max_pages = k_pages, .shape = k_shape}, ctx.stream.get());
+    };
+    pack_reference(k_tokens);
     ctx.sync();
     const auto ref_k = cache_k.download();
     const auto ref_v = cache_v.download();
     const auto ref_aux = cache_aux.download();
-    cache_k.poison(0xff, ctx.stream.get());
-    cache_v.poison(0xff, ctx.stream.get());
-    cache_aux.poison(0xff, ctx.stream.get());
+    const auto poison_cache = [&] {
+        cache_k.poison(0xff, ctx.stream.get());
+        cache_v.poison(0xff, ctx.stream.get());
+        cache_aux.poison(0xff, ctx.stream.get());
+    };
+    poison_cache();
     attn::gqa_pack_kv_paged({.format = fmt, .k = k.get(), .v = v.get(), .tokens = k_tokens,
                              .block_table = block_table.get(), .max_pages = k_pages,
                              .k_cache = cache_k.get(), .v_cache = cache_v.get(),
                              .aux_cache = cache_aux.get(), .k_sink = sink_k.get(),
                              .v_sink = sink_v.get(), .k_win = win_k.get(), .v_win = win_v.get(),
                              .shape = k_shape}, ctx.stream.get());
-    ctx.sync();
-    const auto got_k = cache_k.download();
-    const auto got_v = cache_v.download();
-    const auto got_aux = cache_aux.download();
-    bool ok = true;
-    for (int p = kv::k_seal_sink_tokens / attn::k_kv_page_tokens;
-         p < kv::seal_boundary(k_tokens) / attn::k_kv_page_tokens; ++p) {
-        const auto physical = static_cast<std::size_t>(pages[p]);
-        const auto equal_page = [physical](const auto& ref, const auto& got, std::size_t bytes) {
-            const auto offset = static_cast<std::ptrdiff_t>(physical * bytes);
-            return std::equal(ref.begin() + offset,
-                              ref.begin() + offset + static_cast<std::ptrdiff_t>(bytes),
-                              got.begin() + offset);
-        };
-        ok &= equal_page(ref_k, got_k, k_bytes) && equal_page(ref_v, got_v, v_bytes) &&
-              equal_page(ref_aux, got_aux, aux_bytes);
-    }
+    const auto compare_pages = [&](int first, int last) {
+        ctx.sync();
+        const auto got_k = cache_k.download();
+        const auto got_v = cache_v.download();
+        const auto got_aux = cache_aux.download();
+        bool ok = true;
+        for (int p = first; p < last; ++p) {
+            const auto physical = static_cast<std::size_t>(pages[p]);
+            const auto equal_page = [physical](const auto& ref, const auto& got, std::size_t bytes) {
+                const auto offset = static_cast<std::ptrdiff_t>(physical * bytes);
+                return std::equal(ref.begin() + offset,
+                                  ref.begin() + offset + static_cast<std::ptrdiff_t>(bytes),
+                                  got.begin() + offset);
+            };
+            ok &= equal_page(ref_k, got_k, k_bytes) && equal_page(ref_v, got_v, v_bytes) &&
+                  equal_page(ref_aux, got_aux, aux_bytes);
+        }
+        return ok;
+    };
+    const int last = kv::seal_boundary(k_tokens) / attn::k_kv_page_tokens;
+    const bool ok = compare_pages(kv::k_seal_sink_tokens / attn::k_kv_page_tokens, last);
     std::printf("%s gqa_paged_seal_pack[%s] bit-identity\n", ok ? "PASS" : "FAIL",
                 kv::name_of(fmt).data());
-    return ok;
+    constexpr int k_step_tokens = 32;
+    constexpr int k_step_pos = k_tokens - k_step_tokens;
+    pack_reference(k_step_pos);
+    poison_cache();
+    DeviceArray<SlotInput> slots(std::vector<SlotInput>{{.slot_id = 0, .seq_tokens = k_step_pos}});
+    DeviceArray<int32_t> accepted(std::vector<int32_t>{k_step_tokens});
+    attn::GqaSealStepSlots step{};
+    step.format = fmt;
+    step.layers = 1;
+    step.slots_dev = slots.get();
+    step.slot_accepted_dev = accepted.get();
+    step.bucket_slots = 1;
+    step.block_tables = block_table.get();
+    step.max_pages_per_slot = k_pages;
+    step.k_cache[0] = cache_k.get();
+    step.v_cache[0] = cache_v.get();
+    step.aux_cache[0] = cache_aux.get();
+    step.k_page_stride_bytes = static_cast<int64_t>(k_bytes);
+    step.v_page_stride_bytes = static_cast<int64_t>(v_bytes);
+    step.aux_page_stride_bytes = static_cast<int64_t>(aux_bytes);
+    step.k_win_base[0] = win_k.get();
+    step.v_win_base[0] = win_v.get();
+    step.win_slot_stride_bytes = static_cast<int64_t>(win_bytes);
+    step.shape = k_shape;
+    attn::gqa_seal_step_slots(step, ctx.stream.get());
+    const int first = kv::seal_boundary(k_step_pos) / attn::k_kv_page_tokens;
+    const bool step_ok = last - first == 2 && compare_pages(first, last);
+    std::printf("%s gqa_seal_step_slots[%s] bit-identity (%d pages)\n",
+                step_ok ? "PASS" : "FAIL", kv::name_of(fmt).data(), last - first);
+    return ok && step_ok;
 }
 
 bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {

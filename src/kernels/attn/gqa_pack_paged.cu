@@ -89,7 +89,7 @@ __device__ __forceinline__ void encode_seal_half_block(
     constexpr int k_b2_smem_rows = S::k_b2_smem_rows;
 
     auto* const s_rows = reinterpret_cast<uint16_t*>(smc + S::k_rows_off);
-    auto* const s_mu = reinterpret_cast<float*>(smc + S::k_mu_off);
+    auto* const s_mu = reinterpret_cast<volatile float*>(smc + S::k_mu_off);
 
     if (warp == 0) {
         float mu[4], mu_hat[4];
