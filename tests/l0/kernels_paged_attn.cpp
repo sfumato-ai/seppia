@@ -570,6 +570,69 @@ bool test_gdn_slots_parity_and_deferred_commit(GpuContext& ctx, Rng& rng) {
     return ro_ok && c_match && r_match && out_match;
 }
 
+bool test_gqa_paged_seal_pack(GpuContext& ctx, Rng& rng, kv::Format fmt) {
+    constexpr int k_tokens = 1008;
+    constexpr int k_pages = 64;
+    constexpr attn::GqaShape k_shape{16, 2, 256};
+    const std::size_t k_bytes = k_shape.kv_heads *
+                                attn::gqa_seal_k_block_bytes(fmt, k_shape.head_dim);
+    const std::size_t v_bytes = k_shape.kv_heads *
+                                attn::gqa_seal_v_block_bytes(fmt, k_shape.head_dim);
+    const std::size_t aux_bytes = k_shape.kv_heads *
+                                  attn::gqa_seal_aux_block_bytes(k_shape.head_dim);
+    const std::size_t sink_bytes = attn::gqa_seal_sink_bytes(k_shape.kv_heads, k_shape.head_dim);
+    const std::size_t win_bytes = attn::gqa_seal_win_bytes(k_shape.kv_heads, k_shape.head_dim);
+
+    std::vector<int32_t> pages(k_pages);
+    for (int p = 0; p < k_pages; ++p) pages[p] = k_pages - 1 - p;
+    DeviceArray<int32_t> block_table(pages);
+    const auto elems = static_cast<std::size_t>(k_tokens * k_shape.kv_heads * k_shape.head_dim);
+    DeviceArray<uint16_t> k(to_bf16(randn_bf16(rng, elems, 0.35)));
+    DeviceArray<uint16_t> v(to_bf16(randn_bf16(rng, elems, 0.35)));
+    DeviceArray<uint8_t> cache_k(k_pages * k_bytes), cache_v(k_pages * v_bytes);
+    DeviceArray<uint8_t> cache_aux(k_pages * aux_bytes);
+    DeviceArray<uint8_t> sink_k(sink_bytes), sink_v(sink_bytes), win_k(win_bytes), win_v(win_bytes);
+
+    attn::gqa_pack_kv({.format = fmt, .k = k.get(), .v = v.get(), .tokens = k_tokens,
+                       .k_cache = cache_k.get(), .v_cache = cache_v.get(),
+                       .aux_cache = cache_aux.get(), .k_sink = sink_k.get(), .v_sink = sink_v.get(),
+                       .k_win = win_k.get(), .v_win = win_v.get(), .block_table = block_table.get(),
+                       .max_pages = k_pages, .shape = k_shape}, ctx.stream.get());
+    ctx.sync();
+    const auto ref_k = cache_k.download();
+    const auto ref_v = cache_v.download();
+    const auto ref_aux = cache_aux.download();
+    cache_k.poison(0xff, ctx.stream.get());
+    cache_v.poison(0xff, ctx.stream.get());
+    cache_aux.poison(0xff, ctx.stream.get());
+    attn::gqa_pack_kv_paged({.format = fmt, .k = k.get(), .v = v.get(), .tokens = k_tokens,
+                             .block_table = block_table.get(), .max_pages = k_pages,
+                             .k_cache = cache_k.get(), .v_cache = cache_v.get(),
+                             .aux_cache = cache_aux.get(), .k_sink = sink_k.get(),
+                             .v_sink = sink_v.get(), .k_win = win_k.get(), .v_win = win_v.get(),
+                             .shape = k_shape}, ctx.stream.get());
+    ctx.sync();
+    const auto got_k = cache_k.download();
+    const auto got_v = cache_v.download();
+    const auto got_aux = cache_aux.download();
+    bool ok = true;
+    for (int p = kv::k_seal_sink_tokens / attn::k_kv_page_tokens;
+         p < kv::seal_boundary(k_tokens) / attn::k_kv_page_tokens; ++p) {
+        const auto physical = static_cast<std::size_t>(pages[p]);
+        const auto equal_page = [physical](const auto& ref, const auto& got, std::size_t bytes) {
+            const auto offset = static_cast<std::ptrdiff_t>(physical * bytes);
+            return std::equal(ref.begin() + offset,
+                              ref.begin() + offset + static_cast<std::ptrdiff_t>(bytes),
+                              got.begin() + offset);
+        };
+        ok &= equal_page(ref_k, got_k, k_bytes) && equal_page(ref_v, got_v, v_bytes) &&
+              equal_page(ref_aux, got_aux, aux_bytes);
+    }
+    std::printf("%s gqa_paged_seal_pack[%s] bit-identity\n", ok ? "PASS" : "FAIL",
+                kv::name_of(fmt).data());
+    return ok;
+}
+
 bool test_gqa_solo_paged_parity(GpuContext& ctx, Rng& rng, kv::Format fmt) {
     constexpr int k_q_heads = 16;
     constexpr int k_kv_heads = 2;
@@ -1450,6 +1513,10 @@ int main(int argc, char** argv) {
         ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::bf16);
         ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::fp8);
         ok &= test_gqa_paged_decode_and_prefill(ctx, rng, kv::Format::seal4);
+        ok &= test_gqa_paged_seal_pack(ctx, rng, kv::Format::seal2);
+        ok &= test_gqa_paged_seal_pack(ctx, rng, kv::Format::seal42);
+        ok &= test_gqa_paged_seal_pack(ctx, rng, kv::Format::seal3);
+        ok &= test_gqa_paged_seal_pack(ctx, rng, kv::Format::seal4);
         ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::bf16);
         ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::fp8);
         ok &= test_gqa_solo_paged_parity(ctx, rng, kv::Format::seal4);
