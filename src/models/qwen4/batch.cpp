@@ -119,17 +119,31 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         return true;
     };
 
-    for (const WarmPair& p : pairs) {
-        const bool want_ctx_proj = can_overlap_draft_ctx_proj(static_cast<int>(p.rows));
-        for (bool ctx_proj : {true, false}) {
-            if (ctx_proj && !want_ctx_proj) continue;
-            if (!ctx_proj && want_ctx_proj && p.rows != p.slots) continue;
-            const uint8_t flags = current_step_flags(true, false, ctx_proj);
-            for (StepHeadKind hk : heads) {
-                if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
-                if (hk == StepHeadKind::dense_logits && p.rows > p.slots && p.rows > 16) continue;
-                if (!warm_key(StepGraphKey{p.rows, hk, StepKind::batch_verify, flags, p.slots})) {
-                    return;
+    if (has_fast_head) {
+        const uint8_t solo_flags = current_step_flags(true, false, false);
+        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            if (!warm_key(StepGraphKey{1, hk, StepKind::linear_decode, solo_flags, 1})) return;
+            if (drafter_ != nullptr && state_->gdn_stash_max_rows >= k_max_decode_m) {
+                for (const int solo_m : {k_evict_tree_m, k_max_decode_m}) {
+                    const uint8_t mega_flags =
+                        current_step_flags(true, false, can_overlap_draft_ctx_proj(solo_m));
+                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
+                                               StepKind::solo_drafter_mega, mega_flags, 1})) {
+                        return;
+                    }
+                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
+                                               StepKind::solo_verify_only, mega_flags, 1})) {
+                        return;
+                    }
+                }
+                for (const int wide_rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32, 48}) {
+                    if (wide_rows > state_->gdn_stash_max_rows) continue;
+                    const uint8_t wide_flags =
+                        current_step_flags(true, false, can_overlap_draft_ctx_proj(wide_rows));
+                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(wide_rows), hk,
+                                               StepKind::solo_verify_only, wide_flags, 1})) {
+                        return;
+                    }
                 }
             }
         }
@@ -143,19 +157,16 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             return;
         }
     }
-    if (has_fast_head) {
-        const uint8_t solo_flags = current_step_flags(true, false, false);
-        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
-            if (!warm_key(StepGraphKey{1, hk, StepKind::linear_decode, solo_flags, 1})) return;
-            if (drafter_ != nullptr && state_->gdn_stash_max_rows >= k_max_decode_m) {
-                const uint8_t mega_flags =
-                    current_step_flags(true, false, can_overlap_draft_ctx_proj(k_max_decode_m));
-                if (!warm_key(StepGraphKey{static_cast<uint8_t>(k_max_decode_m), hk,
-                                           StepKind::solo_drafter_mega, mega_flags, 1})) {
-                    return;
-                }
-                if (!warm_key(StepGraphKey{static_cast<uint8_t>(k_max_decode_m), hk,
-                                           StepKind::solo_verify_only, mega_flags, 1})) {
+    for (StepHeadKind hk : heads) {
+        if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
+        for (const WarmPair& p : pairs) {
+            if (hk == StepHeadKind::dense_logits && p.rows > p.slots && p.rows > 16) continue;
+            const bool want_ctx_proj = can_overlap_draft_ctx_proj(static_cast<int>(p.rows));
+            for (bool ctx_proj : {true, false}) {
+                if (ctx_proj && !want_ctx_proj) continue;
+                if (!ctx_proj && want_ctx_proj && p.rows != p.slots) continue;
+                const uint8_t flags = current_step_flags(true, false, ctx_proj);
+                if (!warm_key(StepGraphKey{p.rows, hk, StepKind::batch_verify, flags, p.slots})) {
                     return;
                 }
             }

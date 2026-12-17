@@ -88,17 +88,26 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
             std::max(s * 2, std::min(32, draft::k_batch_max_verify_rows))));
     };
 
+    enum class VerifyBudgetTier : uint8_t {
+        target = 0,
+        fit = 1,
+        minimal = 2,
+    };
+
     const auto fit_slots_for = [&](bool reserve_spec, bool reserve_ckpt,
-                                   bool full_verify_bucket) noexcept -> int {
+                                   VerifyBudgetTier tier) noexcept -> int {
         if (req_slots <= 1) return 1;
         int best = 1;
         for (int s = 2; s <= req_slots; ++s) {
             std::size_t need = static_cast<std::size_t>(s - 1) * sp.slot_state_bytes;
             if (reserve_spec) {
                 const int min_v =
-                    full_verify_bucket
-                        ? fit_verify_rows(s)
-                        : floor_verify_bucket(std::min(sp.max_spec_verify_rows, std::max(2, s * 2)));
+                    tier == VerifyBudgetTier::target
+                        ? target_verify_rows(s)
+                        : (tier == VerifyBudgetTier::fit
+                               ? fit_verify_rows(s)
+                               : floor_verify_bucket(
+                                     std::min(sp.max_spec_verify_rows, std::max(2, s * 2))));
                 need = vram::sat_add(
                     need, static_cast<std::size_t>(min_v) * sp.spec_verify_row_bytes);
                 const int n_s =
@@ -121,16 +130,27 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         return best;
     };
 
+    constexpr int k_min_slots_for_target_verify = 8;
+    const int target_slot_floor = std::min(req_slots, k_min_slots_for_target_verify);
+    const auto pick_spec_slots = [&](bool reserve_ckpt) noexcept -> int {
+        const int target_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::target);
+        if (target_slots >= target_slot_floor) return target_slots;
+        const int fit_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::fit);
+        if (fit_slots > target_slots) return fit_slots;
+        if (target_slots > 1) return target_slots;
+        return fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::minimal);
+    };
+
     int fitted_slots = 1;
     if (req_slots > 1) {
-        if (has_spec_caps && has_ckpt_caps) fitted_slots = fit_slots_for(true, true, true);
-        if (fitted_slots <= 1 && has_spec_caps && has_ckpt_caps) {
-            fitted_slots = fit_slots_for(true, true, false);
+        if (has_spec_caps && has_ckpt_caps) fitted_slots = pick_spec_slots(true);
+        if (fitted_slots <= 1 && has_spec_caps) fitted_slots = pick_spec_slots(false);
+        if (fitted_slots <= 1 && has_ckpt_caps) {
+            fitted_slots = fit_slots_for(false, true, VerifyBudgetTier::minimal);
         }
-        if (fitted_slots <= 1 && has_spec_caps) fitted_slots = fit_slots_for(true, false, true);
-        if (fitted_slots <= 1 && has_spec_caps) fitted_slots = fit_slots_for(true, false, false);
-        if (fitted_slots <= 1 && has_ckpt_caps) fitted_slots = fit_slots_for(false, true, false);
-        if (fitted_slots <= 1) fitted_slots = fit_slots_for(false, false, false);
+        if (fitted_slots <= 1) {
+            fitted_slots = fit_slots_for(false, false, VerifyBudgetTier::minimal);
+        }
         if (fitted_slots <= 1 && sp.slot_state_bytes > 0 && rem_vram >= sp.slot_state_bytes) {
             const std::size_t max_by_slot = 1 + (rem_vram / sp.slot_state_bytes);
             fitted_slots = std::min(req_slots, static_cast<int>(max_by_slot));

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -192,6 +193,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     set_l2_window_suspended(false);
+    if (!solo_draft_policy_.is_configured()) {
+        solo_draft_policy_.configure(weights_->moe_host_layers > 0);
+    }
     state_->cur_pos = start_pos;
     if (!state_->host_slot_pos.empty()) state_->host_slot_pos[0] = start_pos;
 
@@ -275,8 +279,20 @@ SpecStats Qwen4Runtime::run_spec_decode(
     sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
 
     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
+    bool tree_meta_queued = false;
+    auto queue_tree_meta = [&](const draft::Proposal& p) {
+        tree_meta_queued = false;
+        if (supports_tree_verify && p.tree_meta_dev != nullptr &&
+            state_->host_tree_meta_pinned != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->host_tree_meta_pinned, p.tree_meta_dev,
+                                       sizeof(draft::TreeDraftMeta), cudaMemcpyDeviceToHost,
+                                       stream_.get()));
+            tree_meta_queued = true;
+        }
+    };
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
+    queue_tree_meta(prop);
     const kernels::gdn::HeadMap gdn_hm = first_gdn_head_map(*weights_);
     const int max_wide_rows =
         kv::is_sealed(state_->kv_fmt) ? k_max_decode_m
@@ -430,6 +446,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             sync_tree_mode(supports_tree_verify && !constraint->is_active());
             prop = drafter.propose(anchor, pos, sampler.params.temperature, next_draft_seed(),
                                    stream_.get());
+            queue_tree_meta(prop);
             if ((on_tokens && !on_tokens(emit_fspan)) ||
                 (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_fspan))) {
                 stats.drafter_synced = false;
@@ -461,9 +478,79 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                         sampler.params.temperature, constraint)
                      : 0;
         const bool is_wide = (wide_k >= wide_policy.min_wide_draft_tokens);
-        const bool is_tree = !is_wide && round_tree_ok && prop.tree_spec_dev != nullptr &&
-                             rem_ctx >= k_max_decode_m;
-        const bool use_mega = is_tree && !may_activate && can_mega_head && rem_gen >= k_max_decode_m;
+        bool is_tree = !is_wide && round_tree_ok && prop.tree_spec_dev != nullptr &&
+                       rem_ctx >= k_max_decode_m;
+        bool is_cascade = false;
+        int cascade_k = 0;
+        int tree_m = k_max_decode_m;
+        bool tree_spec_staged = false;
+        if (is_tree && prop.tree_meta_dev != nullptr && prop.tree_spec_5_dev != nullptr &&
+            state_->host_tree_meta_pinned != nullptr) {
+            if (!tree_meta_queued) {
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_tree_meta_pinned, prop.tree_meta_dev,
+                                           sizeof(draft::TreeDraftMeta), cudaMemcpyDeviceToHost,
+                                           stream_.get()));
+            }
+            cuda::sync_download(stream_.get());
+            tree_meta_queued = false;
+            const draft::TreeDraftMeta meta = *state_->host_tree_meta_pinned;
+            tree_m =
+                solo_draft_policy_.choose_solo_tree_rows(meta.exp_tokens_5, meta.exp_tokens_8);
+
+            constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
+            const int pass1_depth = meta.spine_len - 1;
+            const bool can_cascade =
+                !may_activate && (use_fast_greedy || use_fast_topk) &&
+                !kv::is_sealed(state_->kv_fmt) && max_wide_rows >= k_cascade_bucket &&
+                rem_ctx >= k_cascade_bucket && rem_gen >= k_cascade_bucket &&
+                meta.spine_len >= 6 && meta.spine_len <= k_max_decode_m &&
+                solo_draft_policy_.should_try_solo_cascade(meta.depth7_prob, meta.exp_tokens_8);
+            if (can_cascade) {
+                const void* const src_spec =
+                    (tree_m == k_evict_tree_m) ? prop.tree_spec_5_dev : prop.tree_spec_dev;
+                CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, src_spec,
+                                           sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
+                                           stream_.get()));
+                tree_spec_staged = true;
+                std::array<int32_t, k_max_decode_m> pass2_toks{};
+                std::array<float, k_max_decode_m> pass2_confs{};
+                const int k2 = drafter.cascade_draft_tokens(
+                    meta.spine_tokens[pass1_depth], round_pos, pass1_depth,
+                    sampler.params.temperature, next_draft_seed(), pass2_toks, pass2_confs,
+                    stream_.get());
+                const int max_k2 = std::min({k2, k_cascade_bucket - meta.spine_len,
+                                             rem_ctx - meta.spine_len, rem_gen - meta.spine_len});
+                const int total_draft_k = pass1_depth + max_k2;
+                if (max_k2 >= 2 && total_draft_k >= k_max_decode_m) {
+                    constexpr float k_cascade_pass2_discount = 0.78f;
+                    float cum_p2 = 1.0f;
+                    float sum_p2 = 0.0f;
+                    for (int i = 0; i < max_k2; ++i) {
+                        cum_p2 *= k_cascade_pass2_discount *
+                                  std::clamp(pass2_confs[static_cast<std::size_t>(i)], 0.0f, 1.0f);
+                        sum_p2 += cum_p2;
+                    }
+                    const float base_spine_e =
+                        meta.exp_spine > 0.0f ? meta.exp_spine : meta.exp_tokens_8;
+                    const float exp_cascade = base_spine_e + meta.depth7_prob * sum_p2;
+                    if (solo_draft_policy_.should_commit_solo_cascade(
+                            meta.exp_tokens_8, exp_cascade, k_cascade_bucket)) {
+                        is_tree = false;
+                        is_cascade = true;
+                        cascade_k = total_draft_k;
+                        for (int i = 0; i < pass1_depth; ++i) {
+                            wide_draft[static_cast<std::size_t>(i)] =
+                                meta.spine_tokens[static_cast<std::size_t>(i + 1)];
+                        }
+                        for (int i = 0; i < max_k2; ++i) {
+                            wide_draft[static_cast<std::size_t>(pass1_depth + i)] =
+                                pass2_toks[static_cast<std::size_t>(i)];
+                        }
+                    }
+                }
+            }
+        }
+        const bool use_mega = is_tree && !may_activate && can_mega_head && rem_gen >= tree_m;
         const bool paged_slot0 = (slot0_block_table() != nullptr);
 
         int accepted = 0;
@@ -474,9 +561,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int next_gdn_bank = 0;
 
         if (is_tree) {
-            ensure_kv_capacity(round_pos + k_max_decode_m);
+            ensure_kv_capacity(round_pos + tree_m);
             next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
-            StepInDev& in = stage_deferred_in(round_pos, next_gdn_bank, k_max_decode_m);
+            StepInDev& in = stage_deferred_in(round_pos, next_gdn_bank, tree_m);
             in.solo_args.verify_pos[0] = in.pos[0];
             in.solo_args.verify_pos[1] = in.pos[1];
             in.solo_args.commit_pos0 = static_cast<int64_t>(round_pos);
@@ -487,22 +574,29 @@ SpecStats Qwen4Runtime::run_spec_decode(
             in.solo_args.min_p = sampler.params.min_p;
             in.solo_args.softcap = sampler.params.softcap;
 
-            CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, prop.tree_spec_dev,
-                                       sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
-                                       stream_.get()));
+            if (!tree_spec_staged) {
+                const void* const src_spec =
+                    (tree_m == k_evict_tree_m && prop.tree_spec_5_dev != nullptr)
+                        ? prop.tree_spec_5_dev
+                        : prop.tree_spec_dev;
+                CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, src_spec,
+                                           sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
+                                           stream_.get()));
+            }
             state_->cur_pos = round_pos;
 
-            tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(k_max_decode_m);
+            tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             const uint8_t tree_flags = current_step_flags(
-                paged_slot0, wants_sparse_qsa(round_pos + k_max_decode_m), tree_ctx_preproj);
+                paged_slot0, wants_sparse_qsa(round_pos + tree_m), tree_ctx_preproj);
             const StepGraphKey key{
-                static_cast<uint8_t>(k_max_decode_m),
+                static_cast<uint8_t>(tree_m),
                 use_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
                 use_mega ? StepKind::solo_drafter_mega : StepKind::solo_verify_only,
                 tree_flags,
                 1,
             };
-            (void)run_step_graph(key, true);
+            const auto verify_t0 = std::chrono::steady_clock::now();
+            const model::GraphCaptureResult replay = run_step_graph(key, true);
 
             if (!use_mega) {
                 if (use_fast_greedy) {
@@ -515,7 +609,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                                state_->decode_scratch.capacity_bytes(),
                                                stream_.get());
                     const auto [tk_ids, tk_vals] = slice_topk_rows(
-                        sc, *state_, k_max_decode_m, sampler.params.top_k, stream_.get());
+                        sc, *state_, tree_m, sampler.params.top_k, stream_.get());
                     kernels::head::verify_accept_tree_topk(
                         tk_ids, tk_vals, sampler.params.top_k, state_->dev_tree_spec,
                         sampler.params, rng.seed, rng.counter,
@@ -527,9 +621,17 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            stream_.get()));
             }
             cuda::sync_download(stream_.get());
+            if (replay.status != model::GraphReplay::captured) {
+                constexpr double k_fixed_draft_ms = 0.50;
+                const double verify_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - verify_t0)
+                        .count();
+                solo_draft_policy_.observe_cost(tree_m, verify_ms + k_fixed_draft_ms);
+            }
             state_->step_in_in_flight = false;
             const StepOutDev& out = *state_->step_io.out_host();
-            accepted = std::clamp(out.solo_out.accept.accepted, 0, k_max_decode_m - 1);
+            accepted = std::clamp(out.solo_out.accept.accepted, 0, tree_m - 1);
             next_tok = out.solo_out.accept.next;
             round_gdn_commit = out.tree_commit;
             if (!use_fast_greedy) rng.counter += static_cast<uint64_t>(accepted + 1);
@@ -543,6 +645,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 k_draft = wide_k;
                 wide_proposed = wide_k;
                 std::copy_n(wide_draft.data(), wide_k, state_->host_draft_tokens_pinned);
+            } else if (is_cascade) {
+                k_draft = cascade_k;
+                std::copy_n(wide_draft.data(), cascade_k, state_->host_draft_tokens_pinned);
             } else {
                 const int max_k_bound = std::min({k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
                 const int max_k = std::min(prop.max_tokens, max_k_bound);
@@ -631,6 +736,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
+                queue_tree_meta(prop);
                 if ((on_tokens && !on_tokens(verified)) ||
                     (hook != nullptr && hook->after_round && !hook->after_round(pos, verified))) {
                     stats.drafter_synced = false;
@@ -687,7 +793,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 need_dflash_taps && can_overlap_draft_ctx_proj(exec_rows);
             const uint8_t step_flags = current_step_flags(
                 paged_slot0, wants_sparse_qsa(round_pos + exec_rows), overlap_ctx_proj);
-            (void)run_step_graph(
+            const auto verify_t0 = std::chrono::steady_clock::now();
+            const model::GraphCaptureResult replay = run_step_graph(
                 StepGraphKey{bucket_rows, head_kind, StepKind::solo_verify_only, step_flags, 1},
                 !state_->has_ple || ple_uva);
             if (overlap_ctx_proj && drafter_ != nullptr && state_->dev_taps != nullptr) {
@@ -778,6 +885,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
                 next_tok = state_->host_accept_pinned->next;
             }
+            if (replay.status != model::GraphReplay::captured) {
+                constexpr double k_fixed_draft_ms = 0.50;
+                const double verify_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - verify_t0)
+                        .count();
+                solo_draft_policy_.observe_cost(exec_rows, verify_ms + k_fixed_draft_ms);
+            }
             round_gdn_commit = {};
             round_gdn_commit.count = accepted + 1;
             for (int i = 0; i < round_gdn_commit.count; ++i) {
@@ -861,7 +976,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             flush_pending_gdn_if_needed(stream_.get());
             if (tree_ctx_preproj && taps_dev != nullptr) {
                 drafter.note_context_preprojected(
-                    taps_dev, k_max_decode_m,
+                    taps_dev, tree_m,
                     std::span<const int16_t>(round_gdn_commit.path,
                                              static_cast<std::size_t>(keep_acc + 1)));
             }
@@ -887,7 +1002,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                        !(constraint != nullptr && constraint->is_active()));
         if (tree_ctx_preproj && taps_dev != nullptr) {
             drafter.note_context_preprojected(
-                taps_dev, k_max_decode_m,
+                taps_dev, tree_m,
                 std::span<const int16_t>(round_gdn_commit.path,
                                          static_cast<std::size_t>(round_len)));
         }
@@ -895,6 +1010,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
+        queue_tree_meta(prop);
 
         if ((on_tokens && !emit_span.empty() && !on_tokens(emit_span)) ||
             (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span))) {

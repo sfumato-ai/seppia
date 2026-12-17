@@ -19,6 +19,7 @@
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/spec_helpers.h"
+#include "models/common/spec_policy.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
@@ -55,8 +56,9 @@ inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
+inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 96;
+inline constexpr int k_step_graph_cache_cap = 160;
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 
@@ -660,6 +662,7 @@ struct State {
     PlePrefetchWorker ple_prefetch;
 
     cuda::PinnedHost io_pinned;
+    draft::TreeDraftMeta* host_tree_meta_pinned = nullptr;
     int32_t* host_ple_prev_ring = nullptr;
     int ple_prev_ring_slot = 0;
     int32_t* host_out_token_pinned = nullptr;
@@ -977,6 +980,7 @@ class Qwen4Runtime final : public ModelRuntime {
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    draft::DraftPolicy solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

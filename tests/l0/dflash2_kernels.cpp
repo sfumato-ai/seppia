@@ -1479,6 +1479,97 @@ void test_boot_graph_warm_budget_and_clean_state(GpuContext& ctx) {
     SEPPIA_TEST_EQ(state_buf.download()[0], 99999);
 }
 
+void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
+    Rng rng(907);
+    constexpr int k_slots = 7;
+    constexpr int k_top_k = 16;
+    constexpr int k_rank = 64;
+    constexpr int k_vocab = 256;
+    constexpr int32_t k_anchor = 13;
+
+    std::vector<int32_t> cand_ids(k_slots * k_top_k);
+    std::vector<float> unary_sharp(k_slots * k_top_k, 0.0f);
+    std::vector<float> unary_flat(k_slots * k_top_k, 0.0f);
+    for (int s = 0; s < k_slots; ++s) {
+        for (int c = 0; c < k_top_k; ++c) {
+            cand_ids[static_cast<std::size_t>(s * k_top_k + c)] = (s * 19 + c * 7 + 5) % k_vocab;
+        }
+        unary_sharp[static_cast<std::size_t>(s * k_top_k)] = 10.0f;
+        unary_flat[static_cast<std::size_t>(s * k_top_k)] = 0.8f;
+    }
+
+    DeviceArray<int32_t> cand_dev(cand_ids);
+    DeviceArray<float> sharp_dev(unary_sharp), flat_dev(unary_flat);
+    DeviceArray<uint16_t> h_dev(std::vector<uint16_t>(k_slots * k_rank, 0u));
+    DeviceArray<uint16_t> pred_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
+    DeviceArray<uint16_t> succ_dev(std::vector<uint16_t>(k_vocab * k_rank, 0u));
+    const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr,
+                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+    const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr,
+                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+
+    DeviceArray<DeviceParams> p_dev(1);
+    auto run_tree = [&](const DeviceArray<float>& u_dev) {
+        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 32, 0.0f,
+                                     ctx.stream.get(), 0, 1.0f, 42ULL, 1.25f, 0.95f, 4);
+        dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
+                                        p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get());
+        ctx.sync();
+        return p_dev.download()[0];
+    };
+
+    const DeviceParams sharp_out = run_tree(sharp_dev);
+    SEPPIA_TEST_EQ(sharp_out.tree_spec.num_nodes, 8);
+    SEPPIA_TEST_EQ(sharp_out.tree_spec_5.num_nodes, 5);
+    SEPPIA_TEST_EQ(sharp_out.tree_spec_5.tokens[0], k_anchor);
+    SEPPIA_TEST_EQ(sharp_out.tree_spec_5.parent[0], -1);
+    SEPPIA_TEST_CHECK(sharp_out.tree_meta.exp_tokens_5 >= 4.5f);
+    SEPPIA_TEST_CHECK(sharp_out.tree_meta.exp_tokens_8 > sharp_out.tree_meta.exp_tokens_5 + 2.0f);
+    SEPPIA_TEST_CHECK(sharp_out.tree_meta.depth7_prob > 0.85f);
+    SEPPIA_TEST_EQ(sharp_out.tree_meta.spine_len, 8);
+    SEPPIA_TEST_EQ(sharp_out.tree_meta.spine_tokens[0], k_anchor);
+    for (int s = 0; s < k_slots; ++s) {
+        SEPPIA_TEST_EQ(sharp_out.tree_meta.spine_tokens[static_cast<std::size_t>(s + 1)],
+                       cand_ids[static_cast<std::size_t>(s * k_top_k)]);
+    }
+
+    const DeviceParams flat_out = run_tree(flat_dev);
+    SEPPIA_TEST_EQ(flat_out.tree_spec.num_nodes, 8);
+    SEPPIA_TEST_EQ(flat_out.tree_spec_5.num_nodes, 5);
+    SEPPIA_TEST_CHECK(flat_out.tree_meta.exp_tokens_5 <= flat_out.tree_meta.exp_tokens_8 + 1e-5f);
+    SEPPIA_TEST_CHECK(flat_out.tree_meta.depth7_prob < 0.05f);
+
+    constexpr int k_blk = 8;
+    constexpr int k_hq = 4;
+    constexpr int k_hkv = 2;
+    constexpr int k_hd = 64;
+    constexpr int k_qkv_dim = (k_hq + 2 * k_hkv) * k_hd;
+    const auto qkv_h = randn_bf16(rng, k_blk * k_qkv_dim, 0.5);
+    const auto nw_h = randn_bf16(rng, k_hd, 0.3);
+    DeviceArray<uint16_t> qkv_d(to_bf16(qkv_h));
+    DeviceArray<uint16_t> nw_d(to_bf16(nw_h));
+    DeviceArray<uint16_t> q_ref(k_blk * k_hq * k_hd), k_ref(k_blk * k_hkv * k_hd),
+        v_ref(k_blk * k_hkv * k_hd);
+    DeviceArray<uint16_t> q_off(k_blk * k_hq * k_hd), k_off(k_blk * k_hkv * k_hd),
+        v_off(k_blk * k_hkv * k_hd);
+    DeviceArray<int64_t> pos_direct(std::vector<int64_t>{39});
+    DeviceArray<int64_t> pos_base(std::vector<int64_t>{32});
+    DeviceArray<int64_t> rope_off(std::vector<int64_t>{7});
+
+    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(nw_d), bf16_c(nw_d), bf16_m(q_ref),
+                                          bf16_m(k_ref), bf16_m(v_ref), k_blk, k_hq, k_hkv, k_hd,
+                                          1e-6f, 1000000.0f, pos_direct.get(), 0, ctx.stream.get());
+    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(nw_d), bf16_c(nw_d), bf16_m(q_off),
+                                          bf16_m(k_off), bf16_m(v_off), k_blk, k_hq, k_hkv, k_hd,
+                                          1e-6f, 1000000.0f, pos_base.get(), 0, ctx.stream.get(), 1,
+                                          rope_off.get());
+    ctx.sync();
+    SEPPIA_TEST_CHECK(q_ref.download() == q_off.download());
+    SEPPIA_TEST_CHECK(k_ref.download() == k_off.download());
+    SEPPIA_TEST_CHECK(v_ref.download() == v_off.download());
+}
+
 }  // namespace
 
 int main() {
@@ -1505,6 +1596,7 @@ int main() {
         test_universal_q4_lm_head_topk(ctx);
         test_compact_q4_vram_reserve_and_tiers(ctx);
         test_boot_graph_warm_budget_and_clean_state(ctx);
+        test_selector_tree_meta_evict_and_rope_offset(ctx);
         test_fused_norm_rope_and_conv(ctx);
     });
 }

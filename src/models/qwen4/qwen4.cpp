@@ -724,6 +724,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
         std::byte* p = state_->io_pinned.data();
+        static_assert(sizeof(draft::TreeDraftMeta) <= 128);
+        state_->host_tree_meta_pinned = reinterpret_cast<draft::TreeDraftMeta*>(p);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
@@ -798,6 +800,18 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
                 probe(StepGraphKey{static_cast<uint8_t>(m), hk, StepKind::linear_decode, flags});
+            }
+        }
+    }
+
+    if (k_evict_tree_m <= cap_rows) {
+        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
+                const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
+                probe(StepGraphKey{static_cast<uint8_t>(k_evict_tree_m), hk,
+                                   StepKind::solo_verify_only, flags});
+                probe(StepGraphKey{static_cast<uint8_t>(k_evict_tree_m), hk,
+                                   StepKind::solo_drafter_mega, flags});
             }
         }
     }

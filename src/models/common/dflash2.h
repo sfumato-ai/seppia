@@ -280,6 +280,7 @@ static_assert(!std::is_polymorphic_v<SuffixHint>);
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
     int64_t prefix_len;
+    int64_t rope_pos_offset;
     int64_t commit_start_pos;
     float temperature;
     int32_t top_k;
@@ -291,6 +292,8 @@ struct DeviceParams {
     float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t draft_count;
     seppia::kernels::TreeSpec tree_spec;
+    seppia::kernels::TreeSpec tree_spec_5;
+    draft::TreeDraftMeta tree_meta;
     SuffixHint suffix_hint;
     float tree_temp;
     float tree_depth_decay;
@@ -374,7 +377,7 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
                 float tree_temp = 0.0f, float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                SuffixHint suffix_hint = {});
+                SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
@@ -384,7 +387,7 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         Stream stream, int32_t top_k = 0, float top_p = 1.0f,
                         uint64_t seed = 0ULL, float tree_temp = 0.0f,
                         float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                        SuffixHint suffix_hint = {});
+                        SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -430,7 +433,8 @@ void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                          const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
                          __nv_bfloat16* v, int block_size, int q_heads, int kv_heads, int head_dim,
                          float rms_norm_eps, float rope_theta, const int64_t* prefix_lens_dev,
-                         int64_t prefix_len, Stream stream, int num_slots = 1);
+                         int64_t prefix_len, Stream stream, int num_slots = 1,
+                         const int64_t* rope_offset_dev = nullptr);
 
 void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
@@ -585,6 +589,9 @@ class DFlash2 final : public draft::Drafter {
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
+                             uint64_t seed, std::span<int32_t> out_tokens,
+                             std::span<float> out_confs, Stream stream) override;
 
     draft::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
@@ -741,6 +748,7 @@ class DFlash2 final : public draft::Drafter {
     std::vector<cuda::DeviceBuffer> extra_kv_rings_;
     BatchDeviceParams* batch_params_dev_ = nullptr;
     cuda::PinnedHost batch_io_pinned_{};
+    cuda::PinnedHost cascade_io_pinned_{};
     cuda::PinnedHost batch_embed_host_stage_{};
     cuda::Event batch_draft_done_{};
     model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;

@@ -61,8 +61,55 @@ struct BatchWindowPlan {
 static_assert(std::is_trivially_copyable_v<BatchWindowPlan>);
 static_assert(!std::is_polymorphic_v<BatchWindowPlan>);
 
+class DraftPolicy {
+  public:
+    static constexpr int k_max_rows = 64;
+    static constexpr int k_chance_bins = 9;
+    static constexpr int k_evict_tree_rows = 5;
+    static constexpr int k_full_tree_rows = 8;
+    static constexpr int k_cascade_bucket_rows = 16;
+
+    explicit DraftPolicy(bool has_offloaded_experts = false) noexcept;
+
+    void configure(bool has_offloaded_experts) noexcept;
+    void reset() noexcept;
+
+    double cost_ms(int rows) const noexcept;
+    double chance_rate(float prob) const noexcept;
+    bool is_unmeasured(int rows) const noexcept;
+    bool is_configured() const noexcept { return is_configured_; }
+
+    int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8) const noexcept;
+    bool should_try_solo_cascade(float depth7_prob, float exp_tokens_8) const noexcept;
+    bool should_commit_solo_cascade(float exp_tokens_8, float exp_tokens_cascade,
+                                    int cascade_bucket_rows) const noexcept;
+
+    void observe_cost(int rows, double round_ms) noexcept;
+    void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;
+
+  private:
+    static int chance_bin(float prob) noexcept;
+    bool is_recent(int rows) const noexcept;
+    double base_cost(int rows) const noexcept;
+    double base_cost_from(int rows, bool recent_only) const noexcept;
+
+    bool has_offloaded_experts_ = false;
+    bool is_configured_ = false;
+    double scale_ms_ = 0.0;
+    int64_t round_count_ = 0;
+    std::array<double, k_max_rows + 1> prior_shape_{};
+    std::array<double, k_max_rows + 1> base_cost_{};
+    std::array<double, k_max_rows + 1> base_samples_{};
+    std::array<int64_t, k_max_rows + 1> seen_round_{};
+    std::array<double, k_chance_bins> chance_ok_{};
+    std::array<double, k_chance_bins> chance_trials_{};
+};
+static_assert(std::is_trivially_copyable_v<DraftPolicy>);
+static_assert(!std::is_polymorphic_v<DraftPolicy>);
+
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,
                                   bool has_offloaded_experts = false, float min_cum_prob = 0.15f,
-                                  int max_slots = models::k_max_active_slots) noexcept;
+                                  int max_slots = models::k_max_active_slots,
+                                  const DraftPolicy* policy = nullptr) noexcept;
 
 }  // namespace seppia::draft

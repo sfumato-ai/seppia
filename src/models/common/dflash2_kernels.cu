@@ -114,8 +114,9 @@ __global__ void __launch_bounds__(32)
 set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
                   const int32_t* __restrict__ anchor_dev, int32_t mask_token_id, int block_size,
                   int64_t commit_start_pos, bool write_commit_pos, int64_t prefix_len,
-                  float temperature, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                  float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint) {
+                  int64_t rope_pos_offset, float temperature, int32_t top_k, float top_p,
+                  uint64_t seed, float tree_temp, float tree_depth_decay, int32_t tree_max_width,
+                  SuffixHint suffix_hint) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
         const int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
@@ -124,6 +125,7 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
     if (tid == 0) {
         if (write_commit_pos) params->commit_start_pos = commit_start_pos;
         params->prefix_len = prefix_len;
+        params->rope_pos_offset = rope_pos_offset;
         params->temperature = temperature;
         params->top_k = top_k;
         params->top_p = top_p;
@@ -2277,7 +2279,8 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
                            __nv_bfloat16* __restrict__ v, int q_heads, int kv_heads,
                            float rms_norm_eps, float neg_2_log_theta_over_d,
                            const int64_t* __restrict__ prefix_len_dev, int64_t prefix_len_scalar,
-                           int block_size, uint32_t zero_opaque) {
+                           const int64_t* __restrict__ rope_offset_dev, int block_size,
+                           uint32_t zero_opaque) {
     const int token = static_cast<int>(blockIdx.x);
     const int h_idx = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
@@ -2313,12 +2316,15 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
         : (k + static_cast<std::size_t>(token) * static_cast<std::size_t>(kv_dim) + head * HeadDim);
     int64_t pos = 0;
     if constexpr (Batched) {
+        (void)rope_offset_dev;
         const int slot = token / block_size;
         const int local = token - slot * block_size;
         pos = load_dep_i64(prefix_len_dev + slot) + static_cast<int64_t>(local);
     } else {
+        const int64_t rope_off =
+            (rope_offset_dev != nullptr) ? load_dep_i64(rope_offset_dev) : int64_t{0};
         pos = (prefix_len_dev != nullptr ? load_dep_i64(prefix_len_dev) : prefix_len_scalar) +
-              static_cast<int64_t>(token);
+              rope_off + static_cast<int64_t>(token);
     }
 
     if constexpr (HeadDim == 128) {
@@ -3533,6 +3539,105 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     if (tid == 0 && draft_count_out != nullptr) *draft_count_out = adaptive ? best_k : slots;
 }
 
+template <int k_nodes>
+__device__ __forceinline__ void pack_dfs_tree_spec(
+    int n_nodes, const int32_t (&sm_raw_tok)[k_nodes], const int8_t (&sm_raw_par)[k_nodes],
+    const int8_t (&sm_raw_dep)[k_nodes], int8_t (&sm_ch)[k_nodes][k_nodes],
+    int8_t (&sm_ch_cnt)[k_nodes], int8_t (&sm_stk)[k_nodes], int8_t (&sm_raw_to_dfs)[k_nodes],
+    int8_t (&sm_dfs_to_raw)[k_nodes], int8_t (&sm_anc)[k_nodes][k_nodes],
+    int8_t (&sm_node_slot)[k_nodes], int8_t (&sm_last_child_dfs)[k_nodes],
+    seppia::kernels::TreeSpec& ts, int32_t* draft_tokens_out) {
+#pragma unroll
+    for (int i = 0; i < k_nodes; ++i) {
+        sm_ch_cnt[i] = 0;
+        ts.parent[i] = -1;
+        ts.depth[i] = 0;
+        ts.load_slot[i] = -1;
+        ts.save_slot[i] = -1;
+        ts.attn_mask[i] = 0u;
+        ts.child_mask[i] = 0u;
+        ts.tokens[i] = 0;
+        ts.gdn_anc[i][0] = -3;
+        ts.gdn_anc[i][1] = -2;
+        ts.gdn_anc[i][2] = -1;
+        ts.ple_anc[i][0] = -9;
+        ts.ple_anc[i][1] = -6;
+        ts.ple_anc[i][2] = -3;
+    }
+    for (int r = 1; r < n_nodes; ++r) {
+        const int p = static_cast<int>(sm_raw_par[r]);
+        const int cnt = static_cast<int>(sm_ch_cnt[p]);
+        sm_ch[p][cnt] = static_cast<int8_t>(r);
+        sm_ch_cnt[p] = static_cast<int8_t>(cnt + 1);
+    }
+
+    int top = 0;
+    int n_dfs = 0;
+    sm_stk[top++] = 0;
+    while (top > 0) {
+        const int r = static_cast<int>(sm_stk[--top]);
+        sm_raw_to_dfs[r] = static_cast<int8_t>(n_dfs);
+        sm_dfs_to_raw[n_dfs] = static_cast<int8_t>(r);
+        ++n_dfs;
+        for (int i = static_cast<int>(sm_ch_cnt[r]) - 1; i >= 0; --i) {
+            sm_stk[top++] = sm_ch[r][i];
+        }
+    }
+
+    ts.num_nodes = n_nodes;
+    for (int b = 0; b < n_nodes; ++b) {
+        const int r = static_cast<int>(sm_dfs_to_raw[b]);
+        ts.tokens[b] = sm_raw_tok[r];
+        if (b > 0 && draft_tokens_out != nullptr) draft_tokens_out[b - 1] = sm_raw_tok[r];
+        const int par =
+            (b == 0) ? -1 : static_cast<int>(sm_raw_to_dfs[static_cast<int>(sm_raw_par[r])]);
+        const int dep = static_cast<int>(sm_raw_dep[r]);
+        ts.parent[b] = static_cast<int8_t>(par);
+        ts.depth[b] = static_cast<int8_t>(dep);
+        if (b > 0) {
+            ts.child_mask[par] |= static_cast<uint8_t>(1u << b);
+            ts.attn_mask[b] = static_cast<uint8_t>(ts.attn_mask[par] | (1u << b));
+            for (int k = 0; k < dep; ++k) sm_anc[b][k] = sm_anc[par][k];
+            sm_anc[b][dep] = static_cast<int8_t>(b);
+        } else {
+            ts.attn_mask[0] = 1u;
+            sm_anc[0][0] = 0;
+        }
+        ts.gdn_anc[b][0] = (dep >= 3) ? sm_anc[b][dep - 3] : static_cast<int8_t>(dep - 3);
+        ts.gdn_anc[b][1] = (dep >= 2) ? sm_anc[b][dep - 2] : static_cast<int8_t>(dep - 2);
+        ts.gdn_anc[b][2] = (dep >= 1) ? sm_anc[b][dep - 1] : static_cast<int8_t>(dep - 1);
+        ts.ple_anc[b][0] = static_cast<int8_t>(dep - 9);
+        ts.ple_anc[b][1] = (dep >= 6) ? sm_anc[b][dep - 6] : static_cast<int8_t>(dep - 6);
+        ts.ple_anc[b][2] = (dep >= 3) ? sm_anc[b][dep - 3] : static_cast<int8_t>(dep - 3);
+    }
+
+    for (int b = 0; b < n_nodes; ++b) {
+        sm_node_slot[b] = -1;
+        const int r = static_cast<int>(sm_dfs_to_raw[b]);
+        const int cnt = static_cast<int>(sm_ch_cnt[r]);
+        sm_last_child_dfs[b] =
+            (cnt > 0) ? sm_raw_to_dfs[static_cast<int>(sm_ch[r][cnt - 1])] : int8_t{-1};
+    }
+    int sp = 0;
+    for (int b = 0; b < n_nodes; ++b) {
+        const int r = static_cast<int>(sm_dfs_to_raw[b]);
+        const int par = static_cast<int>(ts.parent[b]);
+        if (b == 0 || par == b - 1) {
+            ts.load_slot[b] = -1;
+        } else {
+            ts.load_slot[b] = sm_node_slot[par];
+            if (b == static_cast<int>(sm_last_child_dfs[par])) --sp;
+        }
+        if (static_cast<int>(sm_ch_cnt[r]) >= 2) {
+            ts.save_slot[b] = static_cast<int8_t>(sp);
+            sm_node_slot[b] = static_cast<int8_t>(sp);
+            ++sp;
+        } else {
+            ts.save_slot[b] = -1;
+        }
+    }
+}
+
 template <CodebookFmt Fmt>
 __global__ void __launch_bounds__(512, 1)
 selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
@@ -3541,6 +3646,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const void* __restrict__ succ_scales, DeviceParams* __restrict__ params,
                      int top_k, int rank, float post_softcap, uint32_t zero_opaque) {
     constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
+    constexpr int k_evict_nodes = 5;
     constexpr int k_slots = k_nodes - 1;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -3549,9 +3655,11 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ __align__(16) float sm_ph[k_max_selector_rank];
     __shared__ float sm_scores[16];
     __shared__ float sm_cand_prob[k_nodes][16];
+    __shared__ float sm_cand_true_prob[k_nodes][16];
     __shared__ uint8_t sm_cand_used[k_nodes][16];
     __shared__ int32_t sm_raw_tok[k_nodes];
     __shared__ float sm_raw_prob[k_nodes];
+    __shared__ float sm_true_prob[k_nodes];
     __shared__ int8_t sm_raw_par[k_nodes];
     __shared__ int8_t sm_raw_dep[k_nodes];
     __shared__ int8_t sm_raw_nch[k_nodes];
@@ -3571,6 +3679,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ int8_t sm_last_child_dfs[k_nodes];
 
     pdl_wait_fenced(zero_opaque);
+    const float raw_temp = pdl_ldg_dep_f32(&params->temperature);
     const float tree_temp = pdl_ldg_dep_f32(&params->tree_temp);
     const float depth_decay = pdl_ldg_dep_f32(&params->tree_depth_decay);
     const int max_width = min(top_k, max(1, static_cast<int>(pdl_ldg_dep_i32(&params->tree_max_width))));
@@ -3582,8 +3691,11 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             const int32_t anchor = params->block_ids[0];
             sm_raw_tok[0] = anchor;
             seppia::kernels::TreeSpec& ts = params->tree_spec;
+            seppia::kernels::TreeSpec& ts5 = params->tree_spec_5;
             ts.num_nodes = k_nodes;
+            ts5.num_nodes = k_evict_nodes;
             ts.tokens[0] = anchor;
+            ts5.tokens[0] = anchor;
 #pragma unroll
             for (int b = 0; b < k_nodes; ++b) {
                 ts.parent[b] = static_cast<int8_t>(b - 1);
@@ -3598,7 +3710,26 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                 ts.ple_anc[b][2] = static_cast<int8_t>(b - 3);
                 ts.attn_mask[b] = static_cast<uint8_t>((1u << (b + 1)) - 1u);
                 ts.child_mask[b] = (b + 1 < k_nodes) ? static_cast<uint8_t>(1u << (b + 1)) : uint8_t{0};
+
+                ts5.parent[b] = (b < k_evict_nodes) ? static_cast<int8_t>(b - 1) : int8_t{-1};
+                ts5.depth[b] = (b < k_evict_nodes) ? static_cast<int8_t>(b) : int8_t{0};
+                ts5.load_slot[b] = -1;
+                ts5.save_slot[b] = -1;
+                ts5.gdn_anc[b][0] = static_cast<int8_t>(b - 3);
+                ts5.gdn_anc[b][1] = static_cast<int8_t>(b - 2);
+                ts5.gdn_anc[b][2] = static_cast<int8_t>(b - 1);
+                ts5.ple_anc[b][0] = static_cast<int8_t>(b - 9);
+                ts5.ple_anc[b][1] = static_cast<int8_t>(b - 6);
+                ts5.ple_anc[b][2] = static_cast<int8_t>(b - 3);
+                ts5.attn_mask[b] =
+                    (b < k_evict_nodes) ? static_cast<uint8_t>((1u << (b + 1)) - 1u) : uint8_t{0};
+                ts5.child_mask[b] =
+                    (b + 1 < k_evict_nodes) ? static_cast<uint8_t>(1u << (b + 1)) : uint8_t{0};
             }
+            params->tree_meta.exp_tokens_5 = static_cast<float>(k_evict_nodes);
+            params->tree_meta.exp_tokens_8 = static_cast<float>(k_nodes);
+            params->tree_meta.depth7_prob = 0.0f;
+            params->tree_meta.spine_len = 0;
             params->draft_count = k_slots;
         }
         __syncthreads();
@@ -3632,6 +3763,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     cand_ids[static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) + best_c];
                 sm_raw_tok[s + 1] = chosen;
                 params->tree_spec.tokens[s + 1] = chosen;
+                if (s + 1 < k_evict_nodes) params->tree_spec_5.tokens[s + 1] = chosen;
                 params->draft_tokens[s] = chosen;
             }
             __syncthreads();
@@ -3645,6 +3777,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         sm_raw_dep[0] = 0;
         sm_raw_nch[0] = 0;
         sm_raw_prob[0] = 1.0f;
+        sm_true_prob[0] = 1.0f;
         sm_raw_on_suf[0] = (suf_ml >= 6 && suf_cnt > 0) ? 1 : 0;
         sm_expand_u = 0;
 #pragma unroll
@@ -3656,6 +3789,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __syncthreads();
 
     const float inv_t = 1.0f / tree_temp;
+    const float inv_t_raw = (raw_temp > 0.0f) ? (1.0f / fmaxf(raw_temp, 1e-6f)) : 1.0f;
 
     for (int step = 0; step < k_slots; ++step) {
         const int u = sm_expand_u;
@@ -3719,18 +3853,24 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     mx = fmaxf(mx, __shfl_xor_sync(0xFFFFu, mx, off));
                 }
                 const float e = valid_k ? __expf((sc - mx) * inv_t) : 0.0f;
+                const float e_raw = valid_k ? __expf((sc - mx) * inv_t_raw) : 0.0f;
                 float sum_e = e;
+                float sum_e_raw = e_raw;
 #pragma unroll
                 for (int off = 8; off > 0; off >>= 1) {
                     sum_e += __shfl_xor_sync(0xFFFFu, sum_e, off);
+                    sum_e_raw += __shfl_xor_sync(0xFFFFu, sum_e_raw, off);
                 }
                 float prob = e * ((sm_raw_prob[u] * depth_decay) / fmaxf(sum_e, 1e-30f));
+                float true_prob = sm_true_prob[u] * (e_raw / fmaxf(sum_e_raw, 1e-30f));
                 if (on_suf && sm_suf_inj[u] != 0 && tid == static_cast<int>(sm_suf_slot[u])) {
                     const float p_cond =
                         (u == 0) ? fminf(0.50f, 0.08f * static_cast<float>(suf_ml - 4)) : 0.80f;
                     prob = sm_raw_prob[u] * p_cond;
+                    true_prob = sm_true_prob[u] * p_cond;
                 }
                 sm_cand_prob[u][tid] = prob;
+                sm_cand_true_prob[u][tid] = true_prob;
                 sm_cand_used[u][tid] = valid_k ? uint8_t{0} : uint8_t{1};
             }
             __syncthreads();
@@ -3788,6 +3928,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             sm_raw_dep[v] = static_cast<int8_t>(s_par + 1);
             sm_raw_nch[v] = 0;
             sm_raw_prob[v] = best_p;
+            sm_true_prob[v] = sm_cand_true_prob[best_u][best_c];
             sm_raw_on_suf[v] = picked_suf ? 1 : 0;
             sm_expand_u = (sm_raw_dep[v] < k_slots && step < k_slots - 1) ? v : -1;
         }
@@ -3795,84 +3936,56 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     }
 
     if (tid == 0) {
+        pack_dfs_tree_spec<k_nodes>(k_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep, sm_ch, sm_ch_cnt,
+                                    sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, sm_anc, sm_node_slot,
+                                    sm_last_child_dfs, params->tree_spec, params->draft_tokens);
+        pack_dfs_tree_spec<k_nodes>(k_evict_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep, sm_ch,
+                                    sm_ch_cnt, sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, sm_anc,
+                                    sm_node_slot, sm_last_child_dfs, params->tree_spec_5, nullptr);
+
+        float e5 = 1.0f;
 #pragma unroll
-        for (int i = 0; i < k_nodes; ++i) sm_ch_cnt[i] = 0;
+        for (int r = 1; r < k_evict_nodes; ++r) e5 += sm_true_prob[r];
+        float e8 = e5;
+#pragma unroll
+        for (int r = k_evict_nodes; r < k_nodes; ++r) e8 += sm_true_prob[r];
+
+        constexpr int k_min_cascade_depth = 5;
+        int best_leaf = -1;
+        int best_depth = 0;
+        float best_leaf_prob = 0.0f;
         for (int r = 1; r < k_nodes; ++r) {
-            const int p = static_cast<int>(sm_raw_par[r]);
-            const int cnt = static_cast<int>(sm_ch_cnt[p]);
-            sm_ch[p][cnt] = static_cast<int8_t>(r);
-            sm_ch_cnt[p] = static_cast<int8_t>(cnt + 1);
-        }
-
-        int top = 0;
-        int n_dfs = 0;
-        sm_stk[top++] = 0;
-        while (top > 0) {
-            const int r = static_cast<int>(sm_stk[--top]);
-            sm_raw_to_dfs[r] = static_cast<int8_t>(n_dfs);
-            sm_dfs_to_raw[n_dfs] = static_cast<int8_t>(r);
-            ++n_dfs;
-            for (int i = static_cast<int>(sm_ch_cnt[r]) - 1; i >= 0; --i) {
-                sm_stk[top++] = sm_ch[r][i];
-            }
-        }
-
-        seppia::kernels::TreeSpec& ts = params->tree_spec;
-        ts.num_nodes = k_nodes;
-#pragma unroll
-        for (int b = 0; b < k_nodes; ++b) ts.child_mask[b] = 0;
-
-        for (int b = 0; b < k_nodes; ++b) {
-            const int r = static_cast<int>(sm_dfs_to_raw[b]);
-            ts.tokens[b] = sm_raw_tok[r];
-            if (b > 0) params->draft_tokens[b - 1] = sm_raw_tok[r];
-            const int par =
-                (b == 0) ? -1 : static_cast<int>(sm_raw_to_dfs[static_cast<int>(sm_raw_par[r])]);
             const int dep = static_cast<int>(sm_raw_dep[r]);
-            ts.parent[b] = static_cast<int8_t>(par);
-            ts.depth[b] = static_cast<int8_t>(dep);
-            if (b > 0) {
-                ts.child_mask[par] |= static_cast<uint8_t>(1u << b);
-                ts.attn_mask[b] = static_cast<uint8_t>(ts.attn_mask[par] | (1u << b));
-                for (int k = 0; k < dep; ++k) sm_anc[b][k] = sm_anc[par][k];
-                sm_anc[b][dep] = static_cast<int8_t>(b);
-            } else {
-                ts.attn_mask[0] = 1u;
-                sm_anc[0][0] = 0;
+            if (dep < k_min_cascade_depth) continue;
+            const float p = sm_true_prob[r];
+            const bool better_high = (p >= 0.35f && best_leaf_prob < 0.35f);
+            const bool both_high = (p >= 0.35f && best_leaf_prob >= 0.35f);
+            const bool deeper = (dep > best_depth);
+            if (best_leaf < 0 || better_high ||
+                (both_high && (deeper || (dep == best_depth && p > best_leaf_prob))) ||
+                (!both_high && best_leaf_prob < 0.35f &&
+                 (deeper || (dep == best_depth && p > best_leaf_prob)))) {
+                best_leaf = r;
+                best_depth = dep;
+                best_leaf_prob = p;
             }
-            ts.gdn_anc[b][0] = (dep >= 3) ? sm_anc[b][dep - 3] : static_cast<int8_t>(dep - 3);
-            ts.gdn_anc[b][1] = (dep >= 2) ? sm_anc[b][dep - 2] : static_cast<int8_t>(dep - 2);
-            ts.gdn_anc[b][2] = (dep >= 1) ? sm_anc[b][dep - 1] : static_cast<int8_t>(dep - 1);
-            ts.ple_anc[b][0] = static_cast<int8_t>(dep - 9);
-            ts.ple_anc[b][1] = (dep >= 6) ? sm_anc[b][dep - 6] : static_cast<int8_t>(dep - 6);
-            ts.ple_anc[b][2] = (dep >= 3) ? sm_anc[b][dep - 3] : static_cast<int8_t>(dep - 3);
         }
-
-#pragma unroll
-        for (int b = 0; b < k_nodes; ++b) {
-            sm_node_slot[b] = -1;
-            const int r = static_cast<int>(sm_dfs_to_raw[b]);
-            const int cnt = static_cast<int>(sm_ch_cnt[r]);
-            sm_last_child_dfs[b] =
-                (cnt > 0) ? sm_raw_to_dfs[static_cast<int>(sm_ch[r][cnt - 1])] : int8_t{-1};
-        }
-        int sp = 0;
-        for (int b = 0; b < k_nodes; ++b) {
-            const int r = static_cast<int>(sm_dfs_to_raw[b]);
-            const int par = static_cast<int>(ts.parent[b]);
-            if (b == 0 || par == b - 1) {
-                ts.load_slot[b] = -1;
-            } else {
-                ts.load_slot[b] = sm_node_slot[par];
-                if (b == static_cast<int>(sm_last_child_dfs[par])) --sp;
+        params->tree_meta.exp_tokens_5 = e5;
+        params->tree_meta.exp_tokens_8 = e8;
+        params->tree_meta.depth7_prob = best_leaf_prob;
+        if (best_leaf >= 0) {
+            params->tree_meta.spine_len = best_depth + 1;
+            float spine_e = 0.0f;
+            int cur = best_leaf;
+            for (int d = best_depth; d >= 0; --d) {
+                params->tree_meta.spine_tokens[d] = sm_raw_tok[cur];
+                spine_e += sm_true_prob[cur];
+                cur = static_cast<int>(sm_raw_par[cur]);
             }
-            if (static_cast<int>(sm_ch_cnt[r]) >= 2) {
-                ts.save_slot[b] = static_cast<int8_t>(sp);
-                sm_node_slot[b] = static_cast<int8_t>(sp);
-                ++sp;
-            } else {
-                ts.save_slot[b] = -1;
-            }
+            params->tree_meta.exp_spine = spine_e;
+        } else {
+            params->tree_meta.spine_len = 0;
+            params->tree_meta.exp_spine = 0.0f;
         }
         params->draft_count = k_slots;
     }
@@ -4287,7 +4400,8 @@ void launch_fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q
                                 const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
                                 __nv_bfloat16* v, int total_rows, int block_size, int q_heads,
                                 int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
-                                const int64_t* prefix_lens_dev, int64_t prefix_len, Stream stream) {
+                                const int64_t* prefix_lens_dev, int64_t prefix_len,
+                                const int64_t* rope_offset_dev, Stream stream) {
     SEPPIA_CHECK(qkv != nullptr && q_norm_w != nullptr && k_norm_w != nullptr && q != nullptr &&
                      k != nullptr && v != nullptr && (!Segmented || prefix_lens_dev != nullptr),
                  "dflash2::fused_qkv_norm_rope: null pointer");
@@ -4303,12 +4417,12 @@ void launch_fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q
         CUDA_CHECK(pdl_launch(fused_qkv_norm_rope_kernel<128, Segmented>, grid, dim3(32), 0, stream,
                               pdl, qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads,
                               rms_norm_eps, neg_2_log_theta_over_d, prefix_lens_dev, prefix_len,
-                              block_size, 0u));
+                              rope_offset_dev, block_size, 0u));
     } else if (head_dim == 64) {
         CUDA_CHECK(pdl_launch(fused_qkv_norm_rope_kernel<64, Segmented>, grid, dim3(32), 0, stream,
                               pdl, qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads,
                               rms_norm_eps, neg_2_log_theta_over_d, prefix_lens_dev, prefix_len,
-                              block_size, 0u));
+                              rope_offset_dev, block_size, 0u));
     } else {
         throw std::invalid_argument("dflash2::fused_qkv_norm_rope: unsupported head_dim");
     }
@@ -4378,13 +4492,14 @@ void dispatch_codebook_fmt(const weights::Dense& pred_codebook, const weights::D
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint) {
+                float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint,
+                int64_t rope_pos_offset) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2::set_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
-                                            block_size, 0, false, prefix_len, temperature, top_k,
-                                            top_p, seed, tree_temp, tree_depth_decay,
-                                            tree_max_width, suffix_hint);
+                                            block_size, 0, false, prefix_len, rope_pos_offset,
+                                            temperature, top_k, top_p, seed, tree_temp,
+                                            tree_depth_decay, tree_max_width, suffix_hint);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4399,14 +4514,16 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         const int32_t* anchor_dev, int32_t mask_token_id, int block_size,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
                         Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
-                        float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint) {
+                        float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint,
+                        int64_t rope_pos_offset) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size &&
                      commit_start_pos >= 0,
                  "dflash2::set_advance_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, commit_start_pos, true, prefix_len,
-                                            temperature, top_k, top_p, seed, tree_temp,
-                                            tree_depth_decay, tree_max_width, suffix_hint);
+                                            rope_pos_offset, temperature, top_k, top_p, seed,
+                                            tree_temp, tree_depth_decay, tree_max_width,
+                                            suffix_hint);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4790,16 +4907,17 @@ void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                          const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
                          __nv_bfloat16* v, int block_size, int q_heads, int kv_heads, int head_dim,
                          float rms_norm_eps, float rope_theta, const int64_t* prefix_lens_dev,
-                         int64_t prefix_len, Stream stream, int num_slots) {
+                         int64_t prefix_len, Stream stream, int num_slots,
+                         const int64_t* rope_offset_dev) {
     if (num_slots <= 0 || block_size <= 0) return;
     if (num_slots > 1) {
         launch_fused_qkv_norm_rope<true>(qkv, q_norm_w, k_norm_w, q, k, v, num_slots * block_size,
                                          block_size, q_heads, kv_heads, head_dim, rms_norm_eps,
-                                         rope_theta, prefix_lens_dev, 0, stream);
+                                         rope_theta, prefix_lens_dev, 0, nullptr, stream);
     } else {
         launch_fused_qkv_norm_rope<false>(qkv, q_norm_w, k_norm_w, q, k, v, block_size, 0, q_heads,
                                           kv_heads, head_dim, rms_norm_eps, rope_theta,
-                                          prefix_lens_dev, prefix_len, stream);
+                                          prefix_lens_dev, prefix_len, rope_offset_dev, stream);
     }
 }
 

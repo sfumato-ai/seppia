@@ -363,11 +363,13 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     if (!c.is_measuring()) {
                         const int64_t* prefix_ptr =
                             batched ? v.batch_params->in.prefix_lens : &v.params->prefix_len;
+                        const int64_t* rope_off_ptr =
+                            batched ? nullptr : &v.params->rope_pos_offset;
                         kernels::fused_qkv_norm_rope(
                             qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
                             v_blk.data, blk, cfg.num_attention_heads, cfg.num_kv_heads,
                             cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, prefix_ptr, 0,
-                            c.stream, num_slots);
+                            c.stream, num_slots, rope_off_ptr);
                     }
                 }
                 if (!c.is_measuring()) {
@@ -1737,6 +1739,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
+    {
+        constexpr std::size_t k_cascade_io_bytes = 256;
+        auto pinned = cuda::try_pin(k_cascade_io_bytes);
+        cascade_io_pinned_ =
+            pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
+    }
     init_shortlist(stream);
     cuda::sync_setup(stream);
 
@@ -1807,6 +1815,8 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     p.host_count = -1;
     if (tree_mode_ && supports_tree_mode() && params_dev_ != nullptr) {
         p.tree_spec_dev = &params_dev_->tree_spec;
+        p.tree_spec_5_dev = &params_dev_->tree_spec_5;
+        p.tree_meta_dev = &params_dev_->tree_meta;
         p.host_count = max_tokens_;
     } else if (stochastic && params_dev_ != nullptr) {
         p.sparse_ids_dev = params_dev_->sparse_ids;
@@ -2694,9 +2704,71 @@ draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stre
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
     draft::Proposal p = make_proposal(false);
     p.tree_spec_dev = nullptr;
+    p.tree_spec_5_dev = nullptr;
+    p.tree_meta_dev = nullptr;
     p.count_dev = nullptr;
     p.host_count = count;
     return p;
+}
+
+int DFlash2::cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset,
+                                  float temperature, uint64_t seed, std::span<int32_t> out_tokens,
+                                  std::span<float> out_confs, Stream stream) {
+    if (params_dev_ == nullptr || cascade_io_pinned_.data() == nullptr || base_pos < 0 ||
+        rope_offset <= 0 || out_tokens.empty() || out_confs.empty()) {
+        return 0;
+    }
+    last_stream_ = stream;
+    const int32_t safe_anchor = draft::sanitize_token_id(anchor_token, cfg_.mask_token_id);
+    if (safe_anchor < 0 || safe_anchor >= cfg_.vocab_size) return 0;
+    const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
+    if (embed_on_host_) {
+        reset_staged_embed_anchors(stream);
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+        const auto* anchor_row = static_cast<const std::byte*>(shared_.embed.data) +
+                                 static_cast<std::size_t>(safe_anchor) * row_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_, anchor_row, row_bytes, cudaMemcpyHostToDevice,
+                                   stream));
+    }
+    sync_active_shortlist(stream);
+    kernels::set_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id, cfg_.block_size,
+                        static_cast<int64_t>(base_pos), eff_temp, stream, sampling_top_k_,
+                        sampling_top_p_, seed, 0.0f, tree_depth_decay_, tree_max_width_, {},
+                        static_cast<int64_t>(rope_offset));
+    if (use_cuda_graphs_ && graph_ready_) {
+        draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+    } else {
+        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        run_draft_pass(c, active_tier_, false);
+    }
+
+    struct CascadeIoHost {
+        int32_t count;
+        int32_t tokens[k_max_block_size];
+        float confs[k_max_block_size];
+    };
+    static_assert(sizeof(CascadeIoHost) <= 256);
+    auto* host_io = reinterpret_cast<CascadeIoHost*>(cascade_io_pinned_.data());
+    const int max_copy = std::min<int>({max_tokens_, k_max_block_size,
+                                        static_cast<int>(out_tokens.size()),
+                                        static_cast<int>(out_confs.size())});
+    CUDA_CHECK(cudaMemcpyAsync(&host_io->count, &params_dev_->draft_count, sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_io->tokens, params_dev_->draft_tokens,
+                               static_cast<std::size_t>(max_copy) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_io->confs, params_dev_->draft_confidences,
+                               static_cast<std::size_t>(max_copy) * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    cuda::sync_download(stream);
+
+    const int n = std::clamp(host_io->count, 0, max_copy);
+    for (int i = 0; i < n; ++i) {
+        out_tokens[static_cast<std::size_t>(i)] = host_io->tokens[i];
+        out_confs[static_cast<std::size_t>(i)] = host_io->confs[i];
+    }
+    return n;
 }
 
 void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {

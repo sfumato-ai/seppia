@@ -145,6 +145,14 @@ class Loop {
         const float* first_logits_dev = nullptr;
         int next_checkpoint_split_idx = 0;
         int highest_saved_split = 0;
+        float slot_accept_ok = 2.4f;
+        float slot_accept_trials = 4.0f;
+
+        float slot_accept_rate() const noexcept {
+            const float rate =
+                (slot_accept_trials > 0.0f) ? (slot_accept_ok / slot_accept_trials) : 0.60f;
+            return std::clamp(rate, 0.10f, 0.96f);
+        }
     };
 
     struct SplitPlan {
@@ -291,6 +299,9 @@ class Loop {
     ClockFn clock_{};
 
     models::BatchSpec batch_spec_{};
+    draft::DraftPolicy batch_draft_policy_{};
+    std::chrono::steady_clock::time_point batch_prev_step_end_{};
+    bool has_batch_prev_step_end_ = false;
     KvPool kv_pool_;
     PendingBatchDraft pending_batch_draft_{};
     std::unique_ptr<GrammarAsyncWorker> grammar_worker_;

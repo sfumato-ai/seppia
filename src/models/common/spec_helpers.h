@@ -200,6 +200,13 @@ class SuffixHybridMixin : public Base {
         aimd_.on_round(proposed_tokens, accepted_tokens);
     }
 
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
+                             uint64_t seed, std::span<int32_t> out_tokens,
+                             std::span<float> out_confs, Stream stream) override {
+        return inner_.cascade_draft_tokens(anchor_token, base_pos, rope_offset, temperature, seed,
+                                           out_tokens, out_confs, stream);
+    }
+
     void reset(Stream stream) override {
         inner_.reset(stream);
         suffix_pool_.reset_all();

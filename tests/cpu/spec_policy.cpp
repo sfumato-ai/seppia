@@ -214,6 +214,47 @@ void test_slot_bucket_clamps_to_non_power_of_two_max_slots() {
     SEPPIA_TEST_EQ(tight_plan.verify_bucket_rows, 6);
 }
 
+void test_draft_policy_evict_cascade_and_online_knapsack() {
+    draft::DraftPolicy policy(false);
+    SEPPIA_TEST_CHECK(policy.is_configured());
+
+    for (int i = 0; i < 8; ++i) {
+        policy.observe_cost(5, 6.0);
+        policy.observe_cost(8, 7.6);
+        policy.observe_cost(16, 10.0);
+        policy.observe_cost(20, 11.2);
+        policy.observe_cost(24, 12.2);
+        policy.observe_cost(32, 14.0);
+        policy.observe_cost(48, 17.5);
+    }
+    SEPPIA_TEST_CHECK(policy.cost_ms(5) < policy.cost_ms(8));
+    SEPPIA_TEST_CHECK(policy.cost_ms(8) < policy.cost_ms(16));
+
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.50f, 2.75f), 5);
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.50f, 4.20f), 8);
+
+    SEPPIA_TEST_CHECK(!policy.should_try_solo_cascade(0.20f, 4.0f));
+    SEPPIA_TEST_CHECK(policy.should_try_solo_cascade(0.55f, 5.2f));
+    SEPPIA_TEST_CHECK(!policy.should_commit_solo_cascade(5.2f, 5.5f, 16));
+    SEPPIA_TEST_CHECK(policy.should_commit_solo_cascade(5.2f, 8.2f, 16));
+
+    const std::array<float, 8> hi_probs = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+    const std::array<float, 8> lo_probs = {0.35f, 0.35f, 0.35f, 0.35f, 0.35f, 0.35f, 0.35f, 0.35f};
+    const std::array<draft::SlotDraftCandidate, 4> mixed = {{
+        {0, 6, 6, true, false, hi_probs.data()},
+        {1, 6, 6, true, false, hi_probs.data()},
+        {2, 6, 6, true, false, lo_probs.data()},
+        {3, 6, 6, true, false, lo_probs.data()},
+    }};
+    const draft::BatchWindowPlan online_plan =
+        draft::plan_batch_window(mixed, 48, false, 0.15f, 8, &policy);
+    SEPPIA_TEST_CHECK(online_plan.use_spec);
+    SEPPIA_TEST_CHECK(online_plan.chosen_drafts[0] > online_plan.chosen_drafts[2]);
+    SEPPIA_TEST_CHECK(online_plan.chosen_drafts[1] > online_plan.chosen_drafts[3]);
+    SEPPIA_TEST_CHECK(online_plan.total_rows <= online_plan.verify_bucket_rows);
+    SEPPIA_TEST_CHECK(online_plan.verify_bucket_rows <= 48);
+}
+
 }  // namespace
 
 int main() {
@@ -222,5 +263,6 @@ int main() {
         test_spec_policy_offloaded_moe_guard();
         test_suffix_slot_pool_64_slots_isolation();
         test_slot_bucket_clamps_to_non_power_of_two_max_slots();
+        test_draft_policy_evict_cascade_and_online_knapsack();
     });
 }

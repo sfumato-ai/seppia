@@ -114,6 +114,17 @@ struct Settings {
     std::size_t vram_reserve_bytes = 0;
 };
 
+struct TreeDraftMeta {
+    float exp_tokens_5 = 0.0f;
+    float exp_tokens_8 = 0.0f;
+    float exp_spine = 0.0f;
+    float depth7_prob = 0.0f;
+    int32_t spine_len = 0;
+    int32_t spine_tokens[8]{};
+};
+static_assert(std::is_trivially_copyable_v<TreeDraftMeta>);
+static_assert(!std::is_polymorphic_v<TreeDraftMeta>);
+
 struct Proposal {
     Mode mode = Mode::greedy_only;
     const int32_t* tokens_dev = nullptr;
@@ -128,6 +139,8 @@ struct Proposal {
     int sparse_stride_elems = 0;
     int sparse_k_elems = 0;
     const void* tree_spec_dev = nullptr;
+    const void* tree_spec_5_dev = nullptr;
+    const TreeDraftMeta* tree_meta_dev = nullptr;
 };
 
 struct SharedWeights {
@@ -223,6 +236,12 @@ class Drafter {
 
     virtual int wide_draft_tokens(std::span<int32_t>, float) const noexcept { return 0; }
     virtual void on_wide_round(int, int) noexcept {}
+    virtual int cascade_draft_tokens(int32_t /*anchor_token*/, int /*base_pos*/,
+                                     int /*rope_offset*/, float /*temperature*/, uint64_t /*seed*/,
+                                     std::span<int32_t> /*out_tokens*/,
+                                     std::span<float> /*out_confs*/, Stream /*stream*/) {
+        return 0;
+    }
 
     virtual SlotCaps slot_caps() const noexcept { return {}; }
     virtual void init_slots(int /*neural_slots*/, int /*suffix_slots*/, Stream /*stream*/) {}

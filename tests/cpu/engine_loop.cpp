@@ -729,6 +729,25 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 0;
         in.target_ctx_tokens = k_ctx_140k;
+        in.free_vram_bytes = 4378u * k_mib;
+        in.vram_reserve_bytes = vram_floor + finalize_reserve;
+        in.host_ram_available_bytes = std::size_t{32} << 30;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult r3090 = plan::pool(in);
+        SEPPIA_TEST_CHECK(r3090.pool.max_slots >= 12);
+        SEPPIA_TEST_CHECK(r3090.pool.max_spec_verify_rows >= 48);
+        SEPPIA_TEST_CHECK(!r3090.spec_verify_vram_clamped);
+        SEPPIA_TEST_EQ(r3090.fitted_neural_slots, 8);
+    }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 0;
+        in.target_ctx_tokens = k_ctx_140k;
         in.free_vram_bytes = 11776u * k_mib;
         in.vram_reserve_bytes = 700u * k_mib + finalize_reserve;
         in.host_ram_available_bytes = std::size_t{64} << 30;
