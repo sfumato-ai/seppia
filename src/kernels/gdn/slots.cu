@@ -855,6 +855,17 @@ __device__ __forceinline__ void init_conv_hist_4(
     }
 }
 
+template <bool k_deferred>
+struct V128PrevFoldSmem {};
+
+template <>
+struct V128PrevFoldSmem<true> {
+    alignas(16) float k[k_v128_chunk][128];
+    alignas(16) __nv_bfloat16 v[k_v128_chunk][128];
+    float decay[k_v128_chunk];
+    float beta[k_v128_chunk];
+};
+
 template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold>
 __global__ void __launch_bounds__(k_v128_threads, 2)
 conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
@@ -877,6 +888,10 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
 
     __shared__ int s_prev_acc;
     __shared__ int s_prev_row0;
+    __shared__ int s_slot_id;
+    __shared__ int s_row0;
+    __shared__ int s_n_tok;
+    __shared__ int64_t s_state_base;
     __shared__ float s_neg_a;
     __shared__ float s_dt_b;
     __shared__ const float* s_conv_src;
@@ -895,6 +910,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
     __shared__ __align__(16) __nv_bfloat16 s_out[k_v128_chunk][k_head_dim];
     __shared__ float s_decay[k_v128_chunk];
     __shared__ float s_beta[k_v128_chunk];
+    __shared__ V128PrevFoldSmem<k_deferred_fold> s_prev;
 
     const int h = static_cast<int>(blockIdx.x);
     const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
@@ -926,22 +942,19 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
         return;
     }
 
-    const int row0 = s_in.offset_rows;
-    const bool use_smem_out = (n_tok <= k_v128_chunk);
     const int64_t state_head_stride =
         static_cast<int64_t>(k_head_dim) * static_cast<int64_t>(k_head_dim);
-    const int64_t head_base = static_cast<int64_t>(s_in.slot_id) * rec_slot_stride_elems +
-                              static_cast<int64_t>(h) * state_head_stride +
-                              static_cast<int64_t>(wid * k_v128_rows_per_warp) * k_head_dim +
-                              static_cast<int64_t>(i0);
+    const int64_t warp_state_off =
+        static_cast<int64_t>(wid * k_v128_rows_per_warp) * k_head_dim + static_cast<int64_t>(i0);
     constexpr int64_t k_tile_stride = static_cast<int64_t>(k_v128_tile_rows) * k_head_dim;
 
-    Vec cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base);
-    Vec cur1 =
-        V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base + k_head_dim);
-
-    if constexpr (k_deferred_fold) {
-        if (tid == 0) {
+    if (tid == 0) {
+        s_slot_id = s_in.slot_id;
+        s_row0 = s_in.offset_rows;
+        s_n_tok = n_tok;
+        s_state_base = static_cast<int64_t>(s_in.slot_id) * rec_slot_stride_elems +
+                       static_cast<int64_t>(h) * state_head_stride;
+        if constexpr (k_deferred_fold) {
             const int cb = banks.cur_bank_dev ? (pdl_load_dep_i32(banks.cur_bank_dev) & 1) : 0;
             const int pb = cb ^ 1;
             s_prev_acc = banks.prev_slot_accepted
@@ -965,10 +978,11 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
             s_a_dst = pick_bank(banks.a[0], banks.a[1], cb);
             s_b_dst = pick_bank(banks.b[0], banks.b[1], cb);
         }
-        __syncthreads();
-    } else {
-        __syncthreads();
+    }
+    __syncthreads();
+    if constexpr (!k_deferred_fold) {
         (void)banks;
+        (void)s_prev;
         (void)s_prev_acc;
         (void)s_prev_row0;
         (void)s_conv_src;
@@ -998,87 +1012,228 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
         write_ch = true;
     }
 
-    struct EmptyVec {};
-    using NxtVec = std::conditional_t<k_deferred_fold, EmptyVec, Vec>;
-    const bool fast_db = !k_deferred_fold && use_smem_out;
+    const bool use_smem_out = (s_n_tok <= k_v128_chunk);
+    const bool fast_db = use_smem_out && (!k_deferred_fold || s_prev_acc <= k_v128_chunk);
 
-    for (int tile = 0; tile < k_v128_tiles; ++tile) {
-        const int64_t off0 = head_base + static_cast<int64_t>(tile) * k_tile_stride;
-        const int j0 = tile * k_v128_tile_rows + wid * k_v128_rows_per_warp;
-        const bool has_nxt = (tile + 1 < k_v128_tiles);
-        NxtVec nxt0{};
-        NxtVec nxt1{};
+    if (fast_db) {
+        const int64_t head_base = s_state_base + warp_state_off;
+        Vec cur0{};
+        Vec cur1{};
         if constexpr (!k_deferred_fold) {
-            if (has_nxt && fast_db && tile > 0) {
-                nxt0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                  k_tile_stride);
-                nxt1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                  k_tile_stride + k_head_dim);
-            }
+            cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base);
+            cur1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base +
+                                                              k_head_dim);
         }
-
         if constexpr (k_deferred_fold) {
-            const int prev_acc = s_prev_acc;
-            if (prev_acc > 0) {
-                const int prev_row0 = s_prev_row0;
-                const __nv_bfloat16* const prev_qkv = s_prev_qkv;
-                const __nv_bfloat16* const prev_a = s_prev_a;
-                const __nv_bfloat16* const prev_b = s_prev_b;
-                for (int pbase = 0; pbase < prev_acc; pbase += k_v128_chunk) {
-                    const int pchunk = min(k_v128_chunk, prev_acc - pbase);
-                    if (wid < pchunk) {
-                        const int64_t p_row = static_cast<int64_t>(prev_row0 + pbase + wid);
-                        Vec pkv = V::load_bf16(prev_qkv + p_row * banks.qkv_stride +
-                                               static_cast<int64_t>(key_dim + hk * k_head_dim) +
-                                               i0);
-                        reinterpret_cast<uint2*>(s_v[wid])[lane] = *reinterpret_cast<const uint2*>(
-                            prev_qkv + p_row * banks.qkv_stride +
-                            static_cast<int64_t>(2 * key_dim + h * k_head_dim) + i0);
-                        const float pkinv = rsqrtf(warp_reduce_sum(V::dot(pkv, pkv)) + eps);
-                        reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(pkv, pkinv);
-                        if (lane == 0) {
-                            const int64_t gh = p_row * banks.ba_stride + h;
-                            s_decay[wid] =
-                                expf(s_neg_a * softplus_f32(__bfloat162float(prev_a[gh]) + s_dt_b));
-                            s_beta[wid] = sigmoid_f32(__bfloat162float(prev_b[gh]));
-                        }
-                    }
-                    __syncthreads();
-                    for (int c = 0; c < pchunk; ++c) {
-                        gdn_update_2rows_slots(cur0, cur1,
-                                               reinterpret_cast<const Vec*>(s_k[c])[lane],
-                                               s_decay[c], s_beta[c],
-                                               __bfloat162float(s_v[c][j0 + owned_r]), lane);
-                    }
-                    __syncthreads();
+            const int pa = s_prev_acc;
+            if (pa > 0 && wid < pa) {
+                const int64_t p_row = static_cast<int64_t>(s_prev_row0 + wid);
+                Vec pkv = V::load_bf16(s_prev_qkv + p_row * banks.qkv_stride +
+                                       static_cast<int64_t>(key_dim + hk * k_head_dim) + i0);
+                reinterpret_cast<uint2*>(s_prev.v[wid])[lane] = *reinterpret_cast<const uint2*>(
+                    s_prev_qkv + p_row * banks.qkv_stride +
+                    static_cast<int64_t>(2 * key_dim + h * k_head_dim) + i0);
+                const float pkinv = rsqrtf(warp_reduce_sum(V::dot(pkv, pkv)) + eps);
+                reinterpret_cast<Vec*>(s_prev.k[wid])[lane] = V::scale(pkv, pkinv);
+                if (lane == 0) {
+                    const int64_t gh = p_row * banks.ba_stride + h;
+                    s_prev.decay[wid] =
+                        expf(s_neg_a * softplus_f32(__bfloat162float(s_prev_a[gh]) + s_dt_b));
+                    s_prev.beta[wid] = sigmoid_f32(__bfloat162float(s_prev_b[gh]));
                 }
-                V::template store_state<k_evict_state>(rec_state_io_base + off0, cur0);
-                V::template store_state<k_evict_state>(rec_state_io_base + off0 + k_head_dim, cur1);
             }
         }
-
-        const bool need_conv = (tile == 0) || !fast_db;
-        float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
-        if (need_conv && tid < k_conv_threads_cta) {
+        if (tid < k_conv_threads_cta) {
+            float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
             const float* const conv_s_src =
                 k_deferred_fold
                     ? s_conv_src
                     : (conv_state_base
                            ? (conv_state_base +
-                              static_cast<int64_t>(s_in.slot_id) * conv_slot_stride_elems)
+                              static_cast<int64_t>(s_slot_id) * conv_slot_stride_elems)
                            : nullptr);
-            float* const conv_s_dst = (k_deferred_fold && tile == 0) ? s_conv_dst : nullptr;
+            float* const conv_s_dst = k_deferred_fold ? s_conv_dst : nullptr;
             init_conv_hist_4<k_deferred_fold>(conv_s_src, conv_s_dst,
                                               k_deferred_fold ? s_prev_cin : nullptr, qkv_dim_i64,
                                               k_deferred_fold ? banks.qkv_stride : 0,
                                               k_deferred_fold ? s_prev_acc : 0,
                                               k_deferred_fold ? s_prev_row0 : 0, conv_ch, write_ch,
                                               h0, h1, h2);
+            __nv_bfloat16* const cin_dst = k_deferred_fold ? s_cin_dst : conv_in_stash;
+            __nv_bfloat16* const qkv_dst = k_deferred_fold ? s_qkv_dst : qkv_conv_stash;
+            const bool write_cin = (cin_dst != nullptr) && write_ch;
+            const bool write_qkv = (qkv_dst != nullptr) && write_ch;
+            const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
+            const int nt = s_n_tok;
+            const int r0 = s_row0;
+            for (int c = 0; c < nt; ++c) {
+                const int64_t t_row = static_cast<int64_t>(r0 + c);
+                const __nv_bfloat16 x_raw = qkv_raw[t_row * qkv_stride + conv_ch];
+                if (write_cin) cin_dst[t_row * qkv_dim_i64 + conv_ch] = x_raw;
+                const float xt = __bfloat162float(x_raw);
+                const float acc = fmaf(cw.w, xt, fmaf(cw.z, h2, fmaf(cw.y, h1, cw.x * h0)));
+                h0 = h1;
+                h1 = h2;
+                h2 = xt;
+                const __nv_bfloat16 y_bf16 = __float2bfloat16_rn(silu_f32(acc));
+                if (write_qkv) qkv_dst[t_row * qkv_dim_i64 + conv_ch] = y_bf16;
+                if (role == 0) {
+                    s_q[c][ch_d] = __bfloat162float(y_bf16);
+                } else if (role == 1) {
+                    s_k[c][ch_d] = __bfloat162float(y_bf16);
+                } else {
+                    s_v[c][ch_d] = y_bf16;
+                }
+            }
+        } else if (tid < k_conv_threads_cta + s_n_tok) {
+            const int c = tid - k_conv_threads_cta;
+            const int64_t t_row = static_cast<int64_t>(s_row0 + c);
+            const int64_t gh = t_row * gate_stride + h;
+            const __nv_bfloat16 a_raw = a[gh];
+            const __nv_bfloat16 b_raw = b_gate[gh];
+            if constexpr (k_deferred_fold) {
+                const int64_t st_gh = t_row * v_heads + h;
+                if (s_a_dst != nullptr) s_a_dst[st_gh] = a_raw;
+                if (s_b_dst != nullptr) s_b_dst[st_gh] = b_raw;
+            }
+            s_decay[c] = expf(s_neg_a * softplus_f32(__bfloat162float(a_raw) + s_dt_b));
+            s_beta[c] = sigmoid_f32(__bfloat162float(b_raw));
+        }
+        __syncthreads();
+
+        if constexpr (k_deferred_fold) {
+            cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base);
+            cur1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + head_base +
+                                                              k_head_dim);
         }
 
-        for (int base = 0; base < n_tok; base += k_v128_chunk) {
-            const int chunk = min(k_v128_chunk, n_tok - base);
-            if (need_conv) {
+        if (wid < s_n_tok) {
+            Vec qv_p = reinterpret_cast<const Vec*>(s_q[wid])[lane];
+            Vec kv_p = reinterpret_cast<const Vec*>(s_k[wid])[lane];
+            const float qinv_p = rsqrtf(warp_reduce_sum(V::dot(qv_p, qv_p)) + eps) * inv_sqrt_d;
+            const float kinv_p = rsqrtf(warp_reduce_sum(V::dot(kv_p, kv_p)) + eps);
+            reinterpret_cast<Vec*>(s_q[wid])[lane] = V::scale(qv_p, qinv_p);
+            reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(kv_p, kinv_p);
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int tile = 0; tile < k_v128_tiles; ++tile) {
+            const int64_t off0 = head_base + static_cast<int64_t>(tile) * k_tile_stride;
+            const int j0 = tile * k_v128_tile_rows + wid * k_v128_rows_per_warp;
+            const bool has_nxt = (tile + 1 < k_v128_tiles);
+            Vec nxt0{};
+            Vec nxt1{};
+            if (has_nxt) {
+                nxt0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
+                                                                  k_tile_stride);
+                nxt1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
+                                                                  k_tile_stride + k_head_dim);
+            }
+            if constexpr (k_deferred_fold) {
+                const int pa = s_prev_acc;
+                if (pa > 0) {
+#pragma unroll 1
+                    for (int c = 0; c < pa; ++c) {
+                        gdn_update_2rows_slots(cur0, cur1,
+                                               reinterpret_cast<const Vec*>(s_prev.k[c])[lane],
+                                               s_prev.decay[c], s_prev.beta[c],
+                                               __bfloat162float(s_prev.v[c][j0 + owned_r]), lane);
+                    }
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0, cur0);
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0 + k_head_dim,
+                                                           cur1);
+                }
+            }
+            const int nt = s_n_tok;
+#pragma unroll 1
+            for (int c = 0; c < nt; ++c) {
+                gdn_step_2rows_slots(cur0, cur1, reinterpret_cast<const Vec*>(s_q[c])[lane],
+                                     reinterpret_cast<const Vec*>(s_k[c])[lane], s_decay[c],
+                                     s_beta[c], __bfloat162float(s_v[c][j0 + owned_r]), lane,
+                                     &s_out[c][j0]);
+            }
+            if (has_nxt) {
+                cur0 = nxt0;
+                cur1 = nxt1;
+            }
+        }
+    } else {
+        const int64_t head_base = s_state_base + warp_state_off;
+#pragma unroll 1
+        for (int tile = 0; tile < k_v128_tiles; ++tile) {
+            const int64_t off0 = head_base + static_cast<int64_t>(tile) * k_tile_stride;
+            const int j0 = tile * k_v128_tile_rows + wid * k_v128_rows_per_warp;
+            const bool has_nxt = (tile + 1 < k_v128_tiles);
+            Vec cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0);
+            Vec cur1 =
+                V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 + k_head_dim);
+
+            if constexpr (k_deferred_fold) {
+                const int prev_acc_all = s_prev_acc;
+                if (prev_acc_all > 0) {
+                    const int prev_row0 = s_prev_row0;
+                    const __nv_bfloat16* const prev_qkv = s_prev_qkv;
+                    const __nv_bfloat16* const prev_a = s_prev_a;
+                    const __nv_bfloat16* const prev_b = s_prev_b;
+                    for (int pbase = 0; pbase < prev_acc_all; pbase += k_v128_chunk) {
+                        const int pchunk = min(k_v128_chunk, prev_acc_all - pbase);
+                        if (wid < pchunk) {
+                            const int64_t p_row = static_cast<int64_t>(prev_row0 + pbase + wid);
+                            Vec pkv = V::load_bf16(prev_qkv + p_row * banks.qkv_stride +
+                                                   static_cast<int64_t>(key_dim + hk * k_head_dim) +
+                                                   i0);
+                            reinterpret_cast<uint2*>(s_v[wid])[lane] =
+                                *reinterpret_cast<const uint2*>(
+                                    prev_qkv + p_row * banks.qkv_stride +
+                                    static_cast<int64_t>(2 * key_dim + h * k_head_dim) + i0);
+                            const float pkinv = rsqrtf(warp_reduce_sum(V::dot(pkv, pkv)) + eps);
+                            reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(pkv, pkinv);
+                            if (lane == 0) {
+                                const int64_t gh = p_row * banks.ba_stride + h;
+                                s_decay[wid] = expf(
+                                    s_neg_a * softplus_f32(__bfloat162float(prev_a[gh]) + s_dt_b));
+                                s_beta[wid] = sigmoid_f32(__bfloat162float(prev_b[gh]));
+                            }
+                        }
+                        __syncthreads();
+                        for (int c = 0; c < pchunk; ++c) {
+                            gdn_update_2rows_slots(cur0, cur1,
+                                                   reinterpret_cast<const Vec*>(s_k[c])[lane],
+                                                   s_decay[c], s_beta[c],
+                                                   __bfloat162float(s_v[c][j0 + owned_r]), lane);
+                        }
+                        __syncthreads();
+                    }
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0, cur0);
+                    V::template store_state<k_evict_state>(rec_state_io_base + off0 + k_head_dim,
+                                                           cur1);
+                }
+            }
+
+            float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+            if (tid < k_conv_threads_cta) {
+                const float* const conv_s_src =
+                    k_deferred_fold
+                        ? s_conv_src
+                        : (conv_state_base
+                               ? (conv_state_base +
+                                  static_cast<int64_t>(s_slot_id) * conv_slot_stride_elems)
+                               : nullptr);
+                float* const conv_s_dst = (k_deferred_fold && tile == 0) ? s_conv_dst : nullptr;
+                init_conv_hist_4<k_deferred_fold>(conv_s_src, conv_s_dst,
+                                                  k_deferred_fold ? s_prev_cin : nullptr,
+                                                  qkv_dim_i64,
+                                                  k_deferred_fold ? banks.qkv_stride : 0,
+                                                  k_deferred_fold ? s_prev_acc : 0,
+                                                  k_deferred_fold ? s_prev_row0 : 0, conv_ch,
+                                                  write_ch, h0, h1, h2);
+            }
+
+            const int nt = s_n_tok;
+            const int r0 = s_row0;
+            for (int base = 0; base < nt; base += k_v128_chunk) {
+                const int chunk = min(k_v128_chunk, nt - base);
                 if (tid < k_conv_threads_cta) {
                     __nv_bfloat16* const cin_dst = k_deferred_fold ? s_cin_dst : conv_in_stash;
                     __nv_bfloat16* const qkv_dst = k_deferred_fold ? s_qkv_dst : qkv_conv_stash;
@@ -1086,7 +1241,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
                     const bool write_qkv = (tile == 0) && (qkv_dst != nullptr) && write_ch;
                     const float4 cw = detail::load_conv_w4(conv_w, conv_ch);
                     for (int c = 0; c < chunk; ++c) {
-                        const int64_t t_row = static_cast<int64_t>(row0 + base + c);
+                        const int64_t t_row = static_cast<int64_t>(r0 + base + c);
                         const __nv_bfloat16 x_raw = qkv_raw[t_row * qkv_stride + conv_ch];
                         if (write_cin) cin_dst[t_row * qkv_dim_i64 + conv_ch] = x_raw;
                         const float xt = __bfloat162float(x_raw);
@@ -1106,7 +1261,7 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
                     }
                 } else if (tid < k_conv_threads_cta + chunk) {
                     const int c = tid - k_conv_threads_cta;
-                    const int64_t t_row = static_cast<int64_t>(row0 + base + c);
+                    const int64_t t_row = static_cast<int64_t>(r0 + base + c);
                     const int64_t gh = t_row * gate_stride + h;
                     const __nv_bfloat16 a_raw = a[gh];
                     const __nv_bfloat16 b_raw = b_gate[gh];
@@ -1132,53 +1287,30 @@ conv1d_recurrent_deferred_norm_gated_slots_128_v128_kernel(
                     reinterpret_cast<Vec*>(s_k[wid])[lane] = V::scale(kv_p, kinv_p);
                 }
                 __syncthreads();
-            }
-            if constexpr (!k_deferred_fold) {
-                if (has_nxt && fast_db && tile == 0) {
-                    nxt0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                      k_tile_stride);
-                    nxt1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                      k_tile_stride + k_head_dim);
-                }
-            }
 
-            for (int c = 0; c < chunk; ++c) {
-                const int64_t t_row = static_cast<int64_t>(row0 + base + c);
-                __nv_bfloat16* const dst =
-                    use_smem_out
-                        ? &s_out[c][j0]
-                        : (out + static_cast<int64_t>(static_cast<int>(t_row) * v_heads + h) *
-                                     k_head_dim +
-                           j0);
-                gdn_step_2rows_slots(cur0, cur1, reinterpret_cast<const Vec*>(s_q[c])[lane],
-                                     reinterpret_cast<const Vec*>(s_k[c])[lane], s_decay[c],
-                                     s_beta[c], __bfloat162float(s_v[c][j0 + owned_r]), lane, dst);
-            }
-            if (!fast_db && (base + k_v128_chunk < n_tok || has_nxt)) __syncthreads();
-        }
-        if (has_nxt) {
-            if constexpr (!k_deferred_fold) {
-                if (fast_db) {
-                    cur0 = nxt0;
-                    cur1 = nxt1;
-                } else {
-                    cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                      k_tile_stride);
-                    cur1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                      k_tile_stride + k_head_dim);
+                for (int c = 0; c < chunk; ++c) {
+                    const int64_t t_row = static_cast<int64_t>(r0 + base + c);
+                    __nv_bfloat16* const dst =
+                        use_smem_out
+                            ? &s_out[c][j0]
+                            : (out + static_cast<int64_t>(static_cast<int>(t_row) * v_heads + h) *
+                                         k_head_dim +
+                               j0);
+                    gdn_step_2rows_slots(cur0, cur1, reinterpret_cast<const Vec*>(s_q[c])[lane],
+                                         reinterpret_cast<const Vec*>(s_k[c])[lane], s_decay[c],
+                                         s_beta[c], __bfloat162float(s_v[c][j0 + owned_r]), lane,
+                                         dst);
                 }
-            } else {
-                cur0 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                  k_tile_stride);
-                cur1 = V::template load_state_256b<k_evict_state>(rec_state_io_base + off0 +
-                                                                  k_tile_stride + k_head_dim);
+                if (base + k_v128_chunk < nt || has_nxt) __syncthreads();
             }
         }
     }
 
     __syncthreads();
-    for (int t = wid; t < n_tok; t += k_v128_warps) {
-        const int64_t t_row = static_cast<int64_t>(row0 + t);
+    const int nt_out = s_n_tok;
+    const int r0_out = s_row0;
+    for (int t = wid; t < nt_out; t += k_v128_warps) {
+        const int64_t t_row = static_cast<int64_t>(r0_out + t);
         const int row = static_cast<int>(t_row) * v_heads + h;
         const int64_t row_base = static_cast<int64_t>(row) * k_head_dim;
         const int64_t z_off = t_row * z_stride + static_cast<int64_t>(h) * k_head_dim;

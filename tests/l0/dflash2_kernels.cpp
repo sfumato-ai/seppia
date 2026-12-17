@@ -980,6 +980,31 @@ void run_dflash2_bench(GpuContext& ctx) {
         std::printf("%-28s M=%d | %8.2f us | %7.1f GB/s\n",
                     mapped ? "q6k_topk 65K mapped" : "q6k_topk 65K identity", m, us, static_cast<double>(wb) / (us * 1e3));
     }
+
+    const int q4_prefix = 65024;
+    const int q4_total = 65536;
+    const std::size_t q4_b = q4_lm_head_bytes(q4_prefix, cols);
+    const int q4_slots = static_cast<int>(std::max<std::size_t>(3, (224ull << 20) / q4_b + 1));
+    DeviceArray<uint8_t> q4_pool(q4_b * q4_slots);
+    CUDA_CHECK(cudaMemset(q4_pool.get(), 0x33, q4_pool.bytes()));
+    DeviceArray<uint16_t> x32(32 * cols);
+    CUDA_CHECK(cudaMemset(x32.get(), 0x3c, x32.bytes()));
+    const int q4_nb = q4_topk_blocks(q4_prefix) + q4_hot_tail_blocks(q4_total - q4_prefix);
+    DeviceArray<int32_t> q4_qs(32 * nq8 * 8), q4_ids(32 * q4_nb * top_k);
+    DeviceArray<float> q4_d(32 * nq8), q4_vals(32 * q4_nb * top_k);
+    const weights::Dense hot_w{wpool.get(), nullptr, nullptr, nullptr, q4_total, cols, 0,
+                               weights::DenseFormat::q6_k};
+    dflash2::kernels::prewarm_topk_attributes();
+    for (int qm : {7, 16, 20, 28}) {
+        const double us = graph_avg_us(s, q4_slots * 4, [&](int it) {
+            const void* tiles = q4_pool.get() + static_cast<std::size_t>(it % q4_slots) * q4_b;
+            dflash2::kernels::q4_lm_head_topk(bf16_c(x32), qm, cols, tiles, q4_prefix, hot_w,
+                                              q4_total, top_k, q4_qs.get(), q4_d.get(),
+                                              q4_vals.get(), q4_ids.get(), s);
+        });
+        std::printf("%-28s M=%2d | %8.2f us | %7.1f GB/s\n", "q4_topk 65K Cold-L2", qm, us,
+                    static_cast<double>(q4_b) / (us * 1e3));
+    }
 }
 
 void test_q4_lm_head_topk_batched(GpuContext& ctx) {

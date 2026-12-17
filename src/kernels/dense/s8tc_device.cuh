@@ -595,6 +595,19 @@ __device__ __forceinline__ void accumulate_s8tc_k_loop(
             mma_raw_tile_step<Fmt, BT>(r1, q8_qs_sub, q8_ds_sub, 8, 5, loc_m, gid, gth, acc);
             mma_raw_tile_step<Fmt, BT>(r2, q8_qs_sub, q8_ds_sub, 8, 6, loc_m, gid, gth, acc);
             mma_raw_tile_step<Fmt, BT>(r3, q8_qs_sub, q8_ds_sub, 8, 7, loc_m, gid, gth, acc);
+        } else if constexpr (BT <= 4) {
+            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
+            pdl_wait();
+#pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                RawTile<Fmt> nxt{};
+                if (blk + 1 < 8) {
+                    nxt = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(blk + 1) * k_tb,
+                                                     lane, gid, wpol);
+                }
+                mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, 8, blk, loc_m, gid, gth, acc);
+                cur = nxt;
+            }
         } else {
             RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
             pdl_wait();
@@ -607,7 +620,7 @@ __device__ __forceinline__ void accumulate_s8tc_k_loop(
             }
         }
     } else if (n_blks > 0) {
-        if constexpr (BT >= 2) {
+        if constexpr (BT > 4) {
             RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(tp, lane, gid, wpol);
             pdl_wait();
             mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, 0, loc_m, gid, gth, acc);

@@ -1174,10 +1174,10 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
     const Stream s = ctx.stream.get();
     std::printf("GPU facts: sms=%d sm=%d.%d l2=%zu MiB\n", ctx.facts.sms, ctx.facts.cc_major,
                 ctx.facts.cc_minor, ctx.facts.l2_bytes >> 20);
-    DeviceArray<uint16_t> x(sz(8, 16384)), xn(sz(8, 8192)), out(sz(8, s8tc ? 32768 : 262144));
+    DeviceArray<uint16_t> x(sz(32, 16384)), xn(sz(32, 8192)), out(sz(32, s8tc ? 32768 : 262144));
     CUDA_CHECK(cudaMemset(x.get(), 0x3c, x.bytes()));
     CUDA_CHECK(cudaMemset(xn.get(), 0x3c, xn.bytes()));
-    DeviceArray<float> tail(64);
+    DeviceArray<float> tail(256);
     const std::size_t cold = s8tc ? std::max<std::size_t>(192ull << 20, 3 * ctx.facts.l2_bytes)
                                   : std::max<std::size_t>(64ull << 20, 2 * ctx.facts.l2_bytes);
     auto weight_bytes = [&](F fmt, int rows, int cols, std::size_t& db, std::size_t& sb) {
@@ -1188,7 +1188,7 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
         sb = fmt == F::q8_0 ? (sz(rows, cols / 32) * 2) : 0;
     };
     auto report = [&](const char* tag, int m, std::size_t bytes, double us) {
-        std::printf("%-30s M=%d | %7.2f us | %7.1f GB/s\n", tag, m, us,
+        std::printf("%-30s M=%2d | %7.2f us | %7.1f GB/s\n", tag, m, us,
                     static_cast<double>(bytes) / (us * 1e3));
     };
     struct GemvRow { const char* tag; F fmt; int rows, cols; };
@@ -1196,7 +1196,7 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
         s8tc ? std::vector<GemvRow>{{"s8tc gemv q8_0 [64,2048]", F::q8_0, 64, 2048},
                                     {"s8tc gemv q8_0 [2048,512]", F::q8_0, 2048, 512},
                                     {"s8tc gemv q8_0 [2048,4096]", F::q8_0, 2048, 4096},
-                                    {"s8tc gemv q8_0 [2304,3072]", F::q8_0, 2304, 3072},
+                                    {"s8tc gemv q8_0 [9216,2048]", F::q8_0, 9216, 2048},
                                     {"s8tc gemv q8_0 [12288,2048]", F::q8_0, 12288, 2048},
                                     {"s8tc gemv q5_k [12288,2048]", F::q5_k, 12288, 2048},
                                     {"s8tc gemv q3_k [2048,2048]", F::q3_k, 2048, 2048},
@@ -1209,7 +1209,8 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
                                     {"q3_k [12288,2048]", F::q3_k, 12288, 2048},
                                     {"q6_k [248320,2048]", F::q6_k, 248320, 2048}};
 
-    const std::array<int, 2> ms = s8tc ? std::array<int, 2>{1, 8} : std::array<int, 2>{8, 1};
+    const std::vector<int> ms =
+        s8tc ? std::vector<int>{1, 8, 16, 20, 24, 32} : std::vector<int>{8, 1};
     for (int m : ms) {
         for (const auto& r : gemv_rows) {
             std::size_t db = 0, sb = 0;
@@ -1227,12 +1228,15 @@ void run_dense_bench(const GpuContext& ctx, bool s8tc) {
             weight_bytes(F::q8_0, 260, 8192, db, sb);
             BenchPool pool(db, sb, cold);
             const dense::SiluQ8Spec spec{256, 4, 0.25f, 2.0f, 0, 1};
-            dense::prepare_q8_1(x.get(), m, 8192, false, s, 0);
-            const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
-                dense::gemv_silu_q8(x.get(), m, 8192, pool.desc(it, 260, 8192, F::q8_0, lay), spec,
-                                    true, out.get(), tail.get(), ctx.facts, ctx.paths, s);
-            });
-            report(s8tc ? "s8tc silu q8_0 [260,8192]" : "silu_q8 [260,8192]", m, db + sb, us);
+            const weights::Dense w0 = pool.desc(0, 260, 8192, F::q8_0, lay);
+            if (dense::can_gemv_silu_q8(w0, m, 256, 4)) {
+                dense::prepare_q8_1(x.get(), m, 8192, false, s, 0);
+                const double us = graph_avg_us(s, pool.slots * 4, [&](int it) {
+                    dense::gemv_silu_q8(x.get(), m, 8192, pool.desc(it, 260, 8192, F::q8_0, lay), spec,
+                                        true, out.get(), tail.get(), ctx.facts, ctx.paths, s);
+                });
+                report(s8tc ? "s8tc silu q8_0 [260,8192]" : "silu_q8 [260,8192]", m, db + sb, us);
+            }
         }
         for (F fmt : {F::q6_k, F::q8_0}) {
             std::size_t db = 0, sb = 0;
@@ -1434,6 +1438,51 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
             const std::vector<float> xn = randn_bf16(rng, sz(m, cols), 0.5);
             DeviceArray<uint16_t> dxn(to_bf16(xn)), mix_s8(sz(m, 2048));
             DeviceArray<float> tail_s8(sz(m, tail_rows));
+            const dense::SiluQ8Spec dspec{silu_rows, tail_rows, 0.25f, 2.0f, 0, 1};
+            const dense::GatedMixSpec uspec{4, 2048, 1, 0, true, nullptr, 0, 0};
+            SEPPIA_TEST_CHECK(dense::can_gemv_silu_q8(w_dn, m, silu_rows, tail_rows));
+            SEPPIA_TEST_CHECK(dense::can_gemv_gated_mix(w_up, m, 4, 2048));
+            dense::gemv_silu_q8(dxn.get(), m, cols, w_dn, dspec, false, nullptr, tail_s8.get(),
+                                ctx.facts, ctx.paths, s);
+            dense::gemv_gated_mix(nullptr, dxn.get(), m, silu_rows, w_up, uspec, true, mix_s8.get(),
+                                  ctx.facts, ctx.paths, s);
+            ctx.sync();
+            std::vector<double> ref_t(sz(m, tail_rows)), ref_m(sz(m, 2048));
+            for (int mi = 0; mi < m; ++mi) {
+                std::vector<float> silu(silu_rows);
+                for (int r = 0; r < silu_rows; ++r) silu[sz(r)] = static_cast<float>(silu_f64(raw_dn.dot(r, &xn[sz(mi, cols)]) * 0.25));
+                for (int r = 0; r < tail_rows; ++r) ref_t[sz(mi, tail_rows) + sz(r)] = 2.0 * sigmoid_f64(raw_dn.dot(silu_rows + r, &xn[sz(mi, cols)]) * 0.25);
+                for (int d = 0; d < 2048; ++d) {
+                    double acc = 0.0;
+                    for (int g = 0; g < 4; ++g) acc += sigmoid_f64(raw_up.dot(g * 2048 + d, silu.data())) * xn[sz(mi, cols) + sz(g * 2048 + d)];
+                    ref_m[sz(mi, 2048) + sz(d)] = acc * 0.25;
+                }
+            }
+            ok &= check_dp4a_parity("s8tc fused hc_mix M=32 tail", tail_s8.download(), ref_t);
+            ok &= check_rel_l2("s8tc fused hc_mix M=32 out", bf16_download(mix_s8), ref_m, 2.0e-2);
+
+            dense::prepare_q8_1(mix_s8.get(), m, 2048, true, s, 1);
+            ctx.sync();
+            const auto q0 = dense::q8_1_scratch(0);
+            const auto q1 = dense::q8_1_scratch(1);
+            const std::size_t q_blks = sz(m, 2048 / 32);
+            const auto qs0 = download_vec<int32_t>(q0.qs, q_blks * 8u);
+            const auto qs1 = download_vec<int32_t>(q1.qs, q_blks * 8u);
+            const auto ds0 = download_vec<float>(reinterpret_cast<const float*>(q0.ds), q_blks * 2u);
+            const auto ds1 = download_vec<float>(reinterpret_cast<const float*>(q1.ds), q_blks * 2u);
+            const bool chain_exact = (qs0 == qs1) && (ds0 == ds1);
+            std::printf("%s s8tc fused hc_mix q8_chain M=32 bit-exact=%d\n",
+                        chain_exact ? "PASS" : "FAIL", int(chain_exact));
+            ok &= chain_exact;
+        }
+
+        {
+            constexpr int m = 48;
+            const std::vector<float> xn = randn_bf16(rng, sz(m, cols), 0.5);
+            DeviceArray<uint16_t> dxn(to_bf16(xn)), mix_s8(sz(m, 2048));
+            DeviceArray<float> tail_s8(sz(m, tail_rows));
+            SEPPIA_TEST_CHECK(dense::supports_small_gemm_hc_mix(w_dn, w_up, m, silu_rows,
+                                                                tail_rows, 4, 2048));
             const std::size_t ws_b = dense::small_gemm_hc_mix_scratch_bytes(m, cols, rows, silu_rows);
             DeviceArray<uint8_t> ws(ws_b);
             dense::small_gemm_hc_mix(dxn.get(), m, cols, w_dn, w_up, silu_rows, tail_rows, 4, 2048,
@@ -1451,28 +1500,8 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
                     ref_m[sz(mi, 2048) + sz(d)] = acc * 0.25;
                 }
             }
-            ok &= check_dp4a_parity("s8tc small_gemm_hc_mix tail", tail_s8.download(), ref_t);
-            ok &= check_rel_l2("s8tc small_gemm_hc_mix out", bf16_download(mix_s8), ref_m, 2.0e-2);
-
-            DeviceArray<uint16_t> mix_chain(sz(m, 2048));
-            DeviceArray<float> tail_chain(sz(m, tail_rows));
-            dense::small_gemm_hc_mix(dxn.get(), m, cols, w_dn, w_up, silu_rows, tail_rows, 4, 2048,
-                                     0.25f, 2.0f, tail_chain.get(), mix_chain.get(), nullptr, 0, 0,
-                                     ws.get(), ws_b, ctx.facts, ctx.paths, s, 0);
-            dense::prepare_q8_1(mix_chain.get(), m, 2048, true, s, 1);
-            ctx.sync();
-            const auto q0 = dense::q8_1_scratch(0);
-            const auto q1 = dense::q8_1_scratch(1);
-            const std::size_t q_blks = sz(m, 2048 / 32);
-            const auto qs0 = download_vec<int32_t>(q0.qs, q_blks * 8u);
-            const auto qs1 = download_vec<int32_t>(q1.qs, q_blks * 8u);
-            const auto ds0 = download_vec<float>(reinterpret_cast<const float*>(q0.ds), q_blks * 2u);
-            const auto ds1 = download_vec<float>(reinterpret_cast<const float*>(q1.ds), q_blks * 2u);
-            const bool chain_exact = (mix_chain.download() == mix_s8.download()) &&
-                                     (qs0 == qs1) && (ds0 == ds1);
-            std::printf("%s s8tc small_gemm_hc_mix q8_chain M=32 bit-exact=%d\n",
-                        chain_exact ? "PASS" : "FAIL", int(chain_exact));
-            ok &= chain_exact;
+            ok &= check_dp4a_parity("s8tc small_gemm_hc_mix M=48 tail", tail_s8.download(), ref_t);
+            ok &= check_rel_l2("s8tc small_gemm_hc_mix M=48 out", bf16_download(mix_s8), ref_m, 2.0e-2);
         }
 
         for (int m : {16, 24, 32}) {
@@ -2206,6 +2235,155 @@ bool test_bf16_splitk_and_wide(const GpuContext& ctx, Rng& rng) {
 
 }  // namespace
 
+bool test_solo_m8_vs_batch_m20_bit_identity(const GpuContext& ctx, Rng& rng) {
+    using F = weights::DenseFormat;
+    if (ctx.facts.cc_major < 8) return true;
+    constexpr int k_m8 = 8;
+    constexpr int k_m20 = 20;
+    const Stream s = ctx.stream.get();
+    bool ok = true;
+
+    for (int test_sms : {82, 128, 170}) {
+        gpu::Facts facts = ctx.facts;
+        facts.sms = test_sms;
+
+        {
+            const int rows = 2048, cols = 4096;
+            DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m20, cols), 0.25)));
+            const DenseMat raw = make_dense(rng, rows, cols, F::q8_0, 0.04);
+            DeviceArray<uint8_t> d_wt(1);
+            const weights::Dense wt = repack_s8tc(ctx, raw, d_wt);
+            DeviceArray<uint16_t> d_y8(sz(k_m8, rows)), d_y20(sz(k_m20, rows));
+            dense::prepare_q8_1(d_x.get(), k_m20, cols, false, s, 0);
+            dense::gemv_bf16_prepared(d_x.get(), k_m8, cols, wt, d_y8.get(), facts, ctx.paths, s, 0);
+            dense::gemv_bf16_prepared(d_x.get(), k_m20, cols, wt, d_y20.get(), facts, ctx.paths, s,
+                                      0);
+            ctx.sync();
+            const auto y8 = d_y8.download(), y20 = d_y20.download();
+            int mm = 0;
+            for (std::size_t i = 0; i < y8.size(); ++i) mm += (y8[i] != y20[i]);
+            std::printf("%s bit_id M8==M20 sms=%d o_proj[2048,4096] q8_0: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            ok &= (mm == 0);
+        }
+
+        {
+            const int silu_rows = 256, tail_rows = 4, rows = 260, cols = 8192;
+            DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m20, cols), 0.25)));
+            const DenseMat raw = make_dense(rng, rows, cols, F::q8_0, 0.04);
+            DeviceArray<uint8_t> d_wt(1);
+            const weights::Dense wt = repack_s8tc(ctx, raw, d_wt);
+            DeviceArray<uint16_t> d_s8(sz(k_m8, silu_rows)), d_s20(sz(k_m20, silu_rows));
+            DeviceArray<float> d_t8(sz(k_m8, tail_rows)), d_t20(sz(k_m20, tail_rows));
+            dense::SiluQ8Spec sq{silu_rows, tail_rows, 0.25f, 2.0f, 0, 1};
+            dense::prepare_q8_1(d_x.get(), k_m20, cols, false, s, 0);
+            dense::gemv_silu_q8(d_x.get(), k_m8, cols, wt, sq, true, d_s8.get(), d_t8.get(), facts,
+                                ctx.paths, s);
+            dense::gemv_silu_q8(d_x.get(), k_m20, cols, wt, sq, true, d_s20.get(), d_t20.get(),
+                                facts, ctx.paths, s);
+            ctx.sync();
+            const auto s8 = d_s8.download(), s20 = d_s20.download();
+            const auto t8 = d_t8.download(), t20 = d_t20.download();
+            int mm = 0;
+            for (std::size_t i = 0; i < s8.size(); ++i) mm += (s8[i] != s20[i]);
+            for (std::size_t i = 0; i < t8.size(); ++i) mm += (t8[i] != t20[i]);
+            std::printf("%s bit_id M8==M20 sms=%d hc_down[260,8192] q8_0: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            ok &= (mm == 0);
+
+            const int gd = 2048;
+            const DenseMat raw_up = make_dense(rng, 4 * gd, silu_rows, F::q6_k, 0.04);
+            DeviceArray<uint8_t> d_wup(1);
+            const weights::Dense wup = repack_s8tc(ctx, raw_up, d_wup);
+            DeviceArray<uint16_t> d_xn(to_bf16(randn_bf16(rng, sz(k_m20, 4 * gd), 0.25)));
+            DeviceArray<uint16_t> d_m8(sz(k_m8, gd)), d_m20(sz(k_m20, gd));
+            dense::GatedMixSpec sp{4, gd, 1, 0, false, nullptr, 0, 0};
+            dense::prepare_q8_1(d_s20.get(), k_m20, silu_rows, false, s, 1);
+            dense::gemv_gated_mix(d_s20.get(), d_xn.get(), k_m8, silu_rows, wup, sp, true,
+                                  d_m8.get(), facts, ctx.paths, s);
+            dense::gemv_gated_mix(d_s20.get(), d_xn.get(), k_m20, silu_rows, wup, sp, true,
+                                  d_m20.get(), facts, ctx.paths, s);
+            ctx.sync();
+            const auto m8 = d_m8.download(), m20 = d_m20.download();
+            int mm_up = 0;
+            for (std::size_t i = 0; i < m8.size(); ++i) mm_up += (m8[i] != m20[i]);
+            std::printf("%s bit_id M8==M20 sms=%d hc_up[8192,256] q6_k: mismatches=%d\n",
+                        mm_up == 0 ? "PASS" : "FAIL", test_sms, mm_up);
+            ok &= (mm_up == 0);
+        }
+
+        {
+            const int rows = 512, cols = 2048;
+            DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m20, cols), 0.25)));
+            const DenseMat rg = make_dense(rng, rows, cols, F::q8_0, 0.04);
+            const DenseMat ru = make_dense(rng, rows, cols, F::q8_0, 0.04);
+            DeviceArray<uint8_t> d_wg(1), d_wu(1);
+            const weights::Dense wg = repack_s8tc(ctx, rg, d_wg);
+            const weights::Dense wu = repack_s8tc(ctx, ru, d_wu);
+            DeviceArray<uint16_t> d_y8(sz(k_m8, rows)), d_y20(sz(k_m20, rows));
+            dense::prepare_q8_1(d_x.get(), k_m20, cols, false, s, 0);
+            SEPPIA_TEST_CHECK(dense::gemv_swiglu_bf16_prepared(d_x.get(), k_m8, cols, wg, wu,
+                                                               d_y8.get(), facts, ctx.paths, s, 0,
+                                                               1));
+            SEPPIA_TEST_CHECK(dense::gemv_swiglu_bf16_prepared(d_x.get(), k_m20, cols, wg, wu,
+                                                               d_y20.get(), facts, ctx.paths, s, 0,
+                                                               1));
+            ctx.sync();
+            const auto y8 = d_y8.download(), y20 = d_y20.download();
+            int mm = 0;
+            for (std::size_t i = 0; i < y8.size(); ++i) mm += (y8[i] != y20[i]);
+            std::printf("%s bit_id M8==M20 sms=%d swiglu[512,2048] q8_0: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            ok &= (mm == 0);
+        }
+
+        {
+            const int hidden = 2048, experts = 256, top_k = 8;
+            DeviceArray<uint16_t> d_x(to_bf16(randn_bf16(rng, sz(k_m20, hidden), 0.25)));
+            DeviceArray<uint16_t> d_w(to_bf16(randn_bf16(rng, sz(experts, hidden), 0.25)));
+            DeviceArray<uint16_t> d_ex(to_bf16(randn_bf16(rng, sz(hidden), 0.25)));
+            DeviceArray<int32_t> d_i8(sz(k_m8, top_k)), d_i20(sz(k_m20, top_k));
+            DeviceArray<float> d_w8(sz(k_m8, top_k)), d_w20(sz(k_m20, top_k));
+            DeviceArray<uint16_t> d_eo8(sz(k_m8)), d_eo20(sz(k_m20));
+            DeviceArray<float> d_ws(sz(k_m20, experts));
+            DeviceArray<uint32_t> d_cnt(4);
+            d_cnt.zero();
+            dense::Router r8{};
+            r8.x_bf16 = d_x.get();
+            r8.w_bf16 = d_w.get();
+            r8.extra_row_w_bf16 = d_ex.get();
+            r8.extra_row_out_bf16 = d_eo8.get();
+            r8.idx = d_i8.get();
+            r8.wts = d_w8.get();
+            r8.m = k_m8;
+            r8.hidden = hidden;
+            r8.experts = experts;
+            r8.top_k = top_k;
+            r8.score = RouterScore::softmax;
+            r8.workspace = {d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
+            dense::Router r20 = r8;
+            r20.m = k_m20;
+            r20.idx = d_i20.get();
+            r20.wts = d_w20.get();
+            r20.extra_row_out_bf16 = d_eo20.get();
+            dense::router(r8, facts, ctx.paths, s);
+            dense::router(r20, facts, ctx.paths, s);
+            ctx.sync();
+            const auto i8 = d_i8.download(), i20 = d_i20.download();
+            const auto wt8 = d_w8.download(), wt20 = d_w20.download();
+            const auto eo8 = d_eo8.download(), eo20 = d_eo20.download();
+            int mm = 0;
+            for (std::size_t i = 0; i < i8.size(); ++i) mm += (i8[i] != i20[i]);
+            for (std::size_t i = 0; i < wt8.size(); ++i) mm += (wt8[i] != wt20[i]);
+            for (std::size_t i = 0; i < eo8.size(); ++i) mm += (eo8[i] != eo20[i]);
+            std::printf("%s bit_id M8==M20 sms=%d router_256+extra: mismatches=%d\n",
+                        mm == 0 ? "PASS" : "FAIL", test_sms, mm);
+            ok &= (mm == 0);
+        }
+    }
+    return ok;
+}
+
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_dense_gemv", [] {
@@ -2448,6 +2626,7 @@ int main() {
             ok &= test_mix(ctx, batch32_rng, m, mix_cases[2]);
         }
         ok &= test_bf16_splitk_and_wide(ctx, batch32_rng);
+        ok &= test_solo_m8_vs_batch_m20_bit_identity(ctx, batch32_rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

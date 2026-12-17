@@ -250,155 +250,35 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
     }
 }
 
-template <int M, int RowsPerCta, l2::Evict Evict>
-__global__ void __launch_bounds__(256, 2)
-router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
-                                const __nv_bfloat16* __restrict__ w,
-                                const __nv_bfloat16* __restrict__ extra_w,
-                                __nv_bfloat16* __restrict__ extra_out,
-                                float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt,
-                                int32_t* __restrict__ idx, float* __restrict__ wts,
-                                uint32_t zero_opaque) {
-    static_assert(RowsPerCta == 1 || RowsPerCta == 2 || RowsPerCta == 4);
-    constexpr int k_hidden_u4 = 256;
-    constexpr int k_grid = 256 / RowsPerCta;
-    constexpr int k_total_acc = RowsPerCta * M;
-    static_assert(k_total_acc <= 32);
-    __shared__ float red[8 * 32];
-    __shared__ uint32_t s_last;
-
-    const int rank = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const uint64_t wpol = l2::policy<Evict>();
-    const auto* xu4 = reinterpret_cast<const uint4*>(x);
-    const auto* wu4 = reinterpret_cast<const uint4*>(w);
-
-    if (rank == k_grid) {
-        const uint4 wve =
-            l2::ld_stream_256b<Evict>(reinterpret_cast<const uint4*>(extra_w) + tid, wpol);
-        pdl_wait_fenced(zero_opaque);
-        float wf[8];
-        unpack_bf16x8(wve, wf);
-        float acc_e[M];
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            float xf[8];
-            unpack_bf16x8(pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid), xf);
-            float a = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
-            acc_e[m] = a;
-        }
-        reduce_to_smem<M>(acc_e, red, warp, lane);
-        if (warp == 0 && lane < M) {
-            float s = 0.0f;
-#pragma unroll
-            for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + lane];
-            extra_out[lane] = __float2bfloat16_rn(s);
-        }
-        return;
-    }
-
-    const int e0 = rank * RowsPerCta;
-    uint4 wv[RowsPerCta];
-#pragma unroll
-    for (int r = 0; r < RowsPerCta; ++r) {
-        wv[r] = l2::ld_stream_256b<Evict>(wu4 + static_cast<std::size_t>(e0 + r) * k_hidden_u4 + tid,
-                                          wpol);
-    }
+__global__ void __launch_bounds__(32, 8)
+router_softmax_top8_256_kernel(const float* __restrict__ ws_logits, int32_t* __restrict__ idx,
+                               float* __restrict__ wts, uint32_t zero_opaque) {
+    const int tok = static_cast<int>(blockIdx.x);
     pdl_wait_fenced(zero_opaque);
-
-    float acc[k_total_acc];
-    if constexpr (M == 1) {
-        float xf[8];
-        unpack_bf16x8(pdl_ldg_dep_u4(xu4 + tid), xf);
-#pragma unroll
-        for (int r = 0; r < RowsPerCta; ++r) {
-            float wf[8];
-            unpack_bf16x8(wv[r], wf);
-            float a = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
-            acc[r] = a;
-        }
-    } else {
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            float xf[8];
-            unpack_bf16x8(pdl_ldg_dep_u4(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid),
-                          xf);
-#pragma unroll
-            for (int r = 0; r < RowsPerCta; ++r) {
-                float wf[8];
-                unpack_bf16x8(wv[r], wf);
-                float a = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
-                acc[r * M + m] = a;
-            }
-        }
-    }
-
-    reduce_to_smem<k_total_acc>(acc, red, warp, lane);
-    if (warp == 0 && lane < k_total_acc) {
-        float s = 0.0f;
-#pragma unroll
-        for (int widx = 0; widx < 8; ++widx) s += red[widx * 32 + lane];
-        const int r = lane / M;
-        const int m = lane - r * M;
-        __stcg(ws_logits + static_cast<std::size_t>(m) * 256 + e0 + r, s);
-    }
-
-    if constexpr (M == 1) {
-        if (warp != 0) return;
-    }
-    uint32_t is_last = 0u;
-    if (warp == 0) {
-        __syncwarp();
-        if (lane == 0) {
-            uint32_t ticket;
-            // Acquire-release atomic orders prior ws_logits stores before last-CTA reads.
-            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                         : "=r"(ticket)
-                         : "l"(cnt_rt)
-                         : "memory");
-            is_last = ((ticket & (k_grid - 1u)) == (k_grid - 1u)) ? 1u : 0u;
-            if constexpr (M > 1) s_last = is_last;
-        }
-        if constexpr (M == 1) is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
-    }
-    if constexpr (M > 1) {
-        __syncthreads();
-        is_last = s_last;
-    }
-    if (is_last == 0u) return;
-
+    warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(tok) * 256,
+                             idx + static_cast<std::size_t>(tok) * 8,
+                             wts + static_cast<std::size_t>(tok) * 8);
     pdl_launch_dependents();
-    if (warp < M) {
-        warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
-                                 idx + static_cast<std::size_t>(warp) * 8,
-                                 wts + static_cast<std::size_t>(warp) * 8);
-    }
 }
 
-template <int MBlocks, int RowsPerCta, l2::Evict Evict>
+template <int MBlocks, int RowsPerCta, bool FusedTopk, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
-router_softmax_256_wide_kernel(const __nv_bfloat16* __restrict__ x,
-                               const __nv_bfloat16* __restrict__ w,
-                               const __nv_bfloat16* __restrict__ extra_w,
-                               __nv_bfloat16* __restrict__ extra_out,
-                               float* __restrict__ ws_logits, int active_m,
-                               uint32_t zero_opaque) {
+router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
+                                    const __nv_bfloat16* __restrict__ w,
+                                    const __nv_bfloat16* __restrict__ extra_w,
+                                    __nv_bfloat16* __restrict__ extra_out,
+                                    float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt,
+                                    int32_t* __restrict__ idx, float* __restrict__ wts,
+                                    int active_m, uint32_t zero_opaque) {
     static_assert(MBlocks == 1 || MBlocks == 2);
-    static_assert(RowsPerCta == 2 || RowsPerCta == 4);
+    static_assert(RowsPerCta == 1 || RowsPerCta == 2 || RowsPerCta == 4);
     constexpr int k_hidden_u4 = 256;
     constexpr int k_grid = 256 / RowsPerCta;
     constexpr int k_warps = 8;
     constexpr int k_steps = k_hidden_u4 / (k_warps * 4);
     // Stride 33 eliminates SMEM bank conflicts across warp reduction reads.
     __shared__ float sm[k_warps][RowsPerCta][33];
+    __shared__ uint32_t s_last;
 
     const int rank = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -475,14 +355,24 @@ router_softmax_256_wide_kernel(const __nv_bfloat16* __restrict__ x,
         return;
     }
 
-    constexpr int k_valid_t = RowsPerCta / 2;
-    if (t < k_valid_t) {
+    if constexpr (RowsPerCta == 1) {
+        if (t == 0) {
 #pragma unroll
-        for (int mb = 0; mb < MBlocks; ++mb) {
-            sm[warp][2 * t][mb * 16 + g] = acc[mb][0];
-            sm[warp][2 * t + 1][mb * 16 + g] = acc[mb][1];
-            sm[warp][2 * t][mb * 16 + g + 8] = acc[mb][2];
-            sm[warp][2 * t + 1][mb * 16 + g + 8] = acc[mb][3];
+            for (int mb = 0; mb < MBlocks; ++mb) {
+                sm[warp][0][mb * 16 + g] = acc[mb][0];
+                sm[warp][0][mb * 16 + g + 8] = acc[mb][2];
+            }
+        }
+    } else {
+        constexpr int k_valid_t = RowsPerCta / 2;
+        if (t < k_valid_t) {
+#pragma unroll
+            for (int mb = 0; mb < MBlocks; ++mb) {
+                sm[warp][2 * t][mb * 16 + g] = acc[mb][0];
+                sm[warp][2 * t + 1][mb * 16 + g] = acc[mb][1];
+                sm[warp][2 * t][mb * 16 + g + 8] = acc[mb][2];
+                sm[warp][2 * t + 1][mb * 16 + g + 8] = acc[mb][3];
+            }
         }
     }
     __syncthreads();
@@ -493,21 +383,43 @@ router_softmax_256_wide_kernel(const __nv_bfloat16* __restrict__ x,
         float sum = 0.0f;
 #pragma unroll
         for (int widx = 0; widx < k_warps; ++widx) sum += sm[widx][r][tok];
-        ws_logits[static_cast<std::size_t>(tok) * 256 + e0 + r] = sum;
+        if constexpr (FusedTopk) {
+            __stcg(ws_logits + static_cast<std::size_t>(tok) * 256 + e0 + r, sum);
+        } else {
+            ws_logits[static_cast<std::size_t>(tok) * 256 + e0 + r] = sum;
+        }
     }
-    pdl_launch_dependents();
-}
+    if constexpr (!FusedTopk) {
+        (void)cnt_rt;
+        (void)idx;
+        (void)wts;
+        (void)s_last;
+        pdl_launch_dependents();
+        return;
+    }
+    __syncthreads();
 
-__global__ void __launch_bounds__(32)
-router_softmax_256_wide_top8_kernel(const float* __restrict__ ws_logits,
-                                    int32_t* __restrict__ idx, float* __restrict__ wts,
-                                    uint32_t zero_opaque) {
-    const int tok = static_cast<int>(blockIdx.x);
-    pdl_wait_fenced(zero_opaque);
+    if (tid == 0) {
+        uint32_t ticket;
+        // Acquire-release atomic orders prior ws_logits stores before last-CTA reads.
+        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                     : "=r"(ticket)
+                     : "l"(cnt_rt)
+                     : "memory");
+        s_last = ((ticket & (k_grid - 1u)) == (k_grid - 1u)) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_last == 0u) {
+        pdl_launch_dependents();
+        return;
+    }
+
     pdl_launch_dependents();
-    warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(tok) * 256,
-                             idx + static_cast<std::size_t>(tok) * 8,
-                             wts + static_cast<std::size_t>(tok) * 8);
+    if (warp < active_m) {
+        warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
+                                 idx + static_cast<std::size_t>(warp) * 8,
+                                 wts + static_cast<std::size_t>(warp) * 8);
+    }
 }
 
 template <l2::Evict Evict>
@@ -591,24 +503,41 @@ router_extra_row_bf16_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-template <int M, l2::Evict Evict>
-void launch_router_softmax_256(const __nv_bfloat16* xp, const __nv_bfloat16* wp,
-                               const __nv_bfloat16* ex_w, __nv_bfloat16* ex_o, float* ws_logits,
-                               uint32_t* cnt_rt, std::size_t cnt_bytes, int32_t* idx, float* wts,
-                               int sms, bool use_pdl, Stream stream) {
+template <int MBlocks, l2::Evict Evict>
+void launch_router_softmax_256_mma(const __nv_bfloat16* xp, const __nv_bfloat16* wp,
+                                   const __nv_bfloat16* ex_w, __nv_bfloat16* ex_o, float* ws_logits,
+                                   uint32_t* cnt_rt, std::size_t cnt_bytes, int32_t* idx,
+                                   float* wts, int active_m, int sms, bool use_pdl, Stream stream) {
     const unsigned extra = ex_w != nullptr ? 1u : 0u;
-    if (sms > 128 && cnt_bytes >= 3u * sizeof(uint32_t)) {
-        launch_dense(router_softmax_256_fused_kernel<M, 1, Evict>, dim3(256u + extra), 256, 0, 1,
-                     false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt + 2, idx, wts,
-                     0u);
-    } else if ((M == 1 || sms >= 128) && cnt_bytes >= 2u * sizeof(uint32_t)) {
-        launch_dense(router_softmax_256_fused_kernel<M, 2, Evict>, dim3(128u + extra), 256, 0, 1,
-                     false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt + 1, idx, wts,
-                     0u);
-    } else {
-        launch_dense(router_softmax_256_fused_kernel<M, 4, Evict>, dim3(64u + extra), 256, 0, 1,
-                     false, use_pdl, stream, xp, wp, ex_w, ex_o, ws_logits, cnt_rt, idx, wts, 0u);
+    if constexpr (MBlocks == 1) {
+        if (active_m <= k_max_decode_m) {
+            if (sms > 128 && cnt_bytes >= 3u * sizeof(uint32_t)) {
+                launch_dense(router_softmax_256_mma_fused_kernel<1, 1, true, Evict>,
+                             dim3(256u + extra), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w,
+                             ex_o, ws_logits, cnt_rt + 2, idx, wts, active_m, 0u);
+            } else if (sms >= 128 && cnt_bytes >= 2u * sizeof(uint32_t)) {
+                launch_dense(router_softmax_256_mma_fused_kernel<1, 2, true, Evict>,
+                             dim3(128u + extra), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w,
+                             ex_o, ws_logits, cnt_rt + 1, idx, wts, active_m, 0u);
+            } else {
+                launch_dense(router_softmax_256_mma_fused_kernel<1, 4, true, Evict>,
+                             dim3(64u + extra), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w,
+                             ex_o, ws_logits, cnt_rt, idx, wts, active_m, 0u);
+            }
+            return;
+        }
     }
+    if (sms > 128) {
+        launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 2, false, Evict>,
+                     dim3(128u + extra), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                     ws_logits, nullptr, nullptr, nullptr, active_m, 0u);
+    } else {
+        launch_dense(router_softmax_256_mma_fused_kernel<MBlocks, 4, false, Evict>,
+                     dim3(64u + extra), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
+                     ws_logits, nullptr, nullptr, nullptr, active_m, 0u);
+    }
+    launch_dense(router_softmax_top8_256_kernel, dim3(static_cast<unsigned>(active_m)), 32, 0, 1,
+                 false, use_pdl, stream, ws_logits, idx, wts, 0u);
 }
 
 template <int M, l2::Evict Evict>
@@ -761,45 +690,19 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
             auto* wp = static_cast<const __nv_bfloat16*>(args.w_bf16);
             auto* ex_w = static_cast<const __nv_bfloat16*>(args.extra_row_w_bf16);
             auto* ex_o = static_cast<__nv_bfloat16*>(args.extra_row_out_bf16);
-            if (args.m > k_max_decode_m) {
-                const unsigned extra = ex_w != nullptr ? 1u : 0u;
-                const bool use_r2 = (facts.sms >= 128);
-                l2::dispatch_evict(use_l2, [&](auto ev_c) {
-                    constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
-                    if (use_r2) {
-                        if (args.m <= 16) {
-                            launch_dense(router_softmax_256_wide_kernel<1, 2, k_ev>,
-                                         dim3(128u + extra), 256, 0, 1, false, use_pdl, stream, xp,
-                                         wp, ex_w, ex_o, ws_logits, args.m, 0u);
-                        } else {
-                            launch_dense(router_softmax_256_wide_kernel<2, 2, k_ev>,
-                                         dim3(128u + extra), 256, 0, 1, false, use_pdl, stream, xp,
-                                         wp, ex_w, ex_o, ws_logits, args.m, 0u);
-                        }
-                    } else if (args.m <= 16) {
-                        launch_dense(router_softmax_256_wide_kernel<1, 4, k_ev>, dim3(64u + extra),
-                                     256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
-                                     ws_logits, args.m, 0u);
-                    } else {
-                        launch_dense(router_softmax_256_wide_kernel<2, 4, k_ev>, dim3(64u + extra),
-                                     256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
-                                     ws_logits, args.m, 0u);
-                    }
-                });
-                launch_dense(router_softmax_256_wide_top8_kernel,
-                             dim3(static_cast<unsigned>(args.m)), 32, 0, 1, false, use_pdl, stream,
-                             ws_logits, args.idx, args.wts, 0u);
-                return;
-            }
-            dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
-                l2::dispatch_evict(use_l2, [&](auto ev_c) {
-                    constexpr int k_m = decltype(mc)::value;
-                    constexpr l2::Evict k_ev = decltype(ev_c)::value;
-                    launch_router_softmax_256<k_m, k_ev>(xp, wp, ex_w, ex_o, ws_logits,
-                                                         args.workspace.counters,
-                                                         args.workspace.counter_bytes, args.idx,
-                                                         args.wts, facts.sms, use_pdl, stream);
-                });
+            l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
+                if (args.m <= 16) {
+                    launch_router_softmax_256_mma<1, k_ev>(
+                        xp, wp, ex_w, ex_o, ws_logits, args.workspace.counters,
+                        args.workspace.counter_bytes, args.idx, args.wts, args.m, facts.sms,
+                        use_pdl, stream);
+                } else {
+                    launch_router_softmax_256_mma<2, k_ev>(
+                        xp, wp, ex_w, ex_o, ws_logits, args.workspace.counters,
+                        args.workspace.counter_bytes, args.idx, args.wts, args.m, facts.sms,
+                        use_pdl, stream);
+                }
             });
             return;
         }

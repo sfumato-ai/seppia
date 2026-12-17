@@ -467,7 +467,11 @@ bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_ro
         return m >= 1 && m <= k_max_batch_decode_m && native_fused_weight_ok(w, true) &&
                silu_rows > 0 && tail_rows >= 0 && (silu_rows + tail_rows) == w.rows;
     }
-    if (m > k_max_decode_m || !can_prepare_q8_1(w, m)) return false;
+    const bool is_s8tc = (w.layout == weights::DenseLayout::s8tc_16x32 &&
+                          s8tc_supports_format(w.format) && w.row_map == nullptr);
+    if ((!is_s8tc && m > k_max_decode_m) || m > k_max_batch_decode_m || !can_prepare_q8_1(w, m)) {
+        return false;
+    }
     if (silu_rows <= 0 || (silu_rows & 31) != 0 || (silu_rows >> 5) > k_q8_max_blocks) {
         return false;
     }

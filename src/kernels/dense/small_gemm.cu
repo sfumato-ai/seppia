@@ -183,7 +183,7 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
 
 bool supports_small_gemm_hc_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
                                 int silu_rows, int tail_rows, int groups, int group_dim) noexcept {
-    if (m <= k_max_decode_m || m > k_hc_mix_max_m) return false;
+    if (m <= k_max_batch_decode_m || m > k_hc_mix_max_m) return false;
     if (groups != 4 || silu_rows != 256 || tail_rows < 0 || tail_rows > 32) return false;
     if ((silu_rows + tail_rows) != down_w.rows || down_w.rows > k_hc_mix_max_rows) return false;
     if (group_dim <= 0 || (group_dim & 31) != 0 || groups * group_dim != up_w.rows) return false;
