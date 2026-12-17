@@ -34,7 +34,8 @@ bool test_step_graph_key_and_buckets(const GpuContext& ctx) {
     ok &= (q4::pick_step_row_bucket(20, k_24g) == 20);
     ok &= (q4::pick_step_row_bucket(22, k_24g) == 24);
     ok &= (q4::pick_step_row_bucket(32, k_24g) == 32);
-    ok &= (q4::pick_step_row_bucket(48, k_24g) == 32);
+    ok &= (q4::pick_step_row_bucket(48, k_24g) == 48);
+    ok &= (q4::pick_step_row_bucket(60, k_24g) == 64);
     ok &= (q4::pick_step_row_bucket(40, k_48g) == 48);
     ok &= (q4::pick_step_row_bucket(60, k_48g) == 64);
 
@@ -43,18 +44,23 @@ bool test_step_graph_key_and_buckets(const GpuContext& ctx) {
     DeviceArray<q4k::SoloStepArgs> d_args(std::vector<q4k::SoloStepArgs>(1));
 
     const std::vector<q4::StepGraphKey> keys = {
-        {1, q4::StepHeadKind::pruned_argmax, q4::StepKind::linear_decode, 0},
-        {1, q4::StepHeadKind::pruned_argmax, q4::StepKind::linear_decode, q4::k_step_flag_paged},
-        {8, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_drafter_mega, 0},
-        {8, q4::StepHeadKind::pruned_topk, q4::StepKind::solo_verify_only, q4::k_step_flag_cvec_steer},
-        {16, q4::StepHeadKind::pruned_argmax, q4::StepKind::batch_verify, q4::k_step_flag_paged},
+        {1, q4::StepHeadKind::pruned_argmax, q4::StepKind::linear_decode, 0, 1},
+        {1, q4::StepHeadKind::pruned_argmax, q4::StepKind::linear_decode, q4::k_step_flag_paged, 1},
+        {8, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_drafter_mega, 0, 1},
+        {8, q4::StepHeadKind::pruned_topk, q4::StepKind::solo_verify_only,
+         static_cast<uint8_t>(q4::k_step_flag_cvec_steer | q4::k_step_flag_sparse_qsa), 1},
+        {16, q4::StepHeadKind::pruned_argmax, q4::StepKind::batch_verify, q4::k_step_flag_paged, 4},
+        {16, q4::StepHeadKind::pruned_argmax, q4::StepKind::batch_verify, q4::k_step_flag_paged, 8},
+        {16, q4::StepHeadKind::pruned_argmax, q4::StepKind::batch_verify,
+         static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 4},
         {20, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
-         static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_has_modifiers)},
+         static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_has_modifiers), 4},
         {20, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
          static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_has_modifiers |
-                              q4::k_step_flag_has_bitmask)},
-        {32, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
-         static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_cvec_steer)},
+                              q4::k_step_flag_has_bitmask),
+         4},
+        {48, q4::StepHeadKind::pruned_argmax, q4::StepKind::batch_verify,
+         static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_draft_ctx_proj), 8},
     };
     for (const q4::StepGraphKey& k : keys) {
         const auto r0 = model::capture_or_replay(cache, k, ctx.stream.get(), [&] {

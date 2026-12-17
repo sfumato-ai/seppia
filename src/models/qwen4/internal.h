@@ -56,12 +56,12 @@ inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 24;
-inline constexpr std::array<uint8_t, 7> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32};
+inline constexpr int k_step_graph_cache_cap = 64;
+inline constexpr std::array<uint8_t, 9> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 
 constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcept {
-    constexpr std::size_t k_48gb = std::size_t{46} << 30;
+    (void)vram_bytes;
     if (rows <= 1) return 1;
     if (rows <= 4) return 4;
     if (rows <= 8) return 8;
@@ -69,11 +69,8 @@ constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcep
     if (rows <= 20) return 20;
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
-    if (vram_bytes >= k_48gb) {
-        if (rows <= 48) return 48;
-        return 64;
-    }
-    return 32;
+    if (rows <= 48) return 48;
+    return 64;
 }
 
 enum class StepHeadKind : uint8_t {
@@ -93,12 +90,15 @@ inline constexpr uint8_t k_step_flag_paged = 1u << 0;
 inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
 inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
 inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
+inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
+inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
 
 struct StepGraphKey {
     uint8_t bucket_rows = 1;
     StepHeadKind head_kind = StepHeadKind::dense_logits;
     StepKind mode = StepKind::linear_decode;
     uint8_t flags = 0;
+    uint8_t bucket_slots = 1;
 
     constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
     constexpr bool has_cvec_steer() const noexcept {
@@ -109,6 +109,12 @@ struct StepGraphKey {
     }
     constexpr bool has_bitmask() const noexcept {
         return (flags & k_step_flag_has_bitmask) != 0u;
+    }
+    constexpr bool sparse_qsa() const noexcept {
+        return (flags & k_step_flag_sparse_qsa) != 0u;
+    }
+    constexpr bool draft_ctx_proj() const noexcept {
+        return (flags & k_step_flag_draft_ctx_proj) != 0u;
     }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
@@ -476,7 +482,9 @@ struct State {
     float* gdn_rec_base = nullptr;
     int64_t gdn_rec_layer_stride = 0;
     cuda::L2PersistPartition l2_persist_partition;
+    cuda::L2WindowSpec l2_persist_spec{};
     std::size_t l2_persist_window_bytes = 0;
+    bool l2_window_suspended = false;
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
@@ -584,6 +592,9 @@ struct State {
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;
     cuda::Event join_event;
+    cuda::OwnedStream draft_bg_stream;
+    cuda::Event draft_fork_event;
+    cuda::Event draft_join_event;
     cuda::Event ev_in_consumed;
     cuda::Event prefill_draft_event;
     bool prefill_draft_pending = false;
@@ -901,7 +912,11 @@ class Qwen4Runtime final : public ModelRuntime {
     void allocate_batch_state(const PoolConfig& cfg);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
     const int32_t* slot0_block_table() const noexcept;
-    uint8_t current_step_flags(bool paged) const noexcept;
+    bool wants_sparse_qsa(int max_kv_tokens) const noexcept;
+    bool can_overlap_draft_ctx_proj(int rows) const noexcept;
+    uint8_t current_step_flags(bool paged, bool sparse_qsa = false,
+                               bool draft_ctx_proj = false) const noexcept;
+    void set_l2_window_suspended(bool suspend) noexcept;
     void sync_pending_draft_prompt() noexcept;
 
     RuntimeConfig cfg_{};

@@ -577,8 +577,7 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
     for (auto& p : state_->host_slot_ple_prev) p.fill(-1);
     state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
 
-    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, 0.0f, std::min(max_rows, 32),
-                               k_graph_top_k);
+    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, 0.0f, max_rows, k_graph_top_k);
 }
 
 void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {

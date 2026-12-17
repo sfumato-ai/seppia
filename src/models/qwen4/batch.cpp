@@ -50,22 +50,49 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         return true;
     };
 
-    std::vector<uint8_t> row_buckets;
-    auto push_bucket = [&](int raw_rows) {
-        if (raw_rows <= 0) return;
-        const uint8_t b = pick_step_row_bucket(raw_rows, cfg_.facts.vram_bytes);
-        if (static_cast<int>(b) > state_->batch_logits_rows) return;
-        if (std::find(row_buckets.begin(), row_buckets.end(), b) == row_buckets.end()) {
-            row_buckets.push_back(b);
-        }
+    struct WarmPair {
+        uint8_t rows = 1;
+        uint8_t slots = 1;
     };
-    for (int s : slot_buckets) push_bucket(s);
-    for (int r : verify_row_buckets) push_bucket(r);
-    if (row_buckets.empty()) {
-        for (uint8_t b : k_step_row_buckets_24g) push_bucket(static_cast<int>(b));
+    std::vector<WarmPair> pairs;
+    auto push_pair = [&](int raw_rows, int raw_slots) {
+        if (raw_rows <= 0 || raw_slots <= 0) return;
+        const uint8_t br = pick_step_row_bucket(raw_rows, cfg_.facts.vram_bytes);
+        if (static_cast<int>(br) > state_->batch_logits_rows) return;
+        const int bs_i = std::min<int>(
+            static_cast<int>(br), models::pick_slot_bucket(raw_slots, state_->max_slots));
+        const auto bs = static_cast<uint8_t>(std::max(1, bs_i));
+        for (const WarmPair& p : pairs) {
+            if (p.rows == br && p.slots == bs) return;
+        }
+        pairs.push_back(WarmPair{br, bs});
+    };
+
+    std::vector<int> unique_slot_buckets;
+    for (int s : slot_buckets) {
+        if (s <= 0) continue;
+        const int sb = models::pick_slot_bucket(s, state_->max_slots);
+        if (std::find(unique_slot_buckets.begin(), unique_slot_buckets.end(), sb) ==
+            unique_slot_buckets.end()) {
+            unique_slot_buckets.push_back(sb);
+        }
+    }
+    if (unique_slot_buckets.empty()) {
+        for (int sb : {1, 2, 4, 8}) {
+            if (sb <= state_->max_slots) unique_slot_buckets.push_back(sb);
+        }
+    }
+    for (int sb : unique_slot_buckets) push_pair(sb, sb);
+    for (int sb : unique_slot_buckets) {
+        if (sb < 2) continue;
+        for (int r : verify_row_buckets) {
+            if (r >= sb && r <= sb * 8) push_pair(r, sb);
+        }
+    }
+    if (pairs.empty()) {
+        for (uint8_t b : k_step_row_buckets_24g) push_pair(static_cast<int>(b), static_cast<int>(b));
     }
 
-    const uint8_t flags = current_step_flags(true);
     const bool has_fast_head =
         state_->pruned_unembed.ready ||
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
@@ -76,11 +103,15 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     };
 
     Stream stream = stream_.get();
-    for (uint8_t bucket_rows : row_buckets) {
+    for (const WarmPair& p : pairs) {
+        const bool want_ctx_proj =
+            p.slots > 1 && can_overlap_draft_ctx_proj(static_cast<int>(p.rows));
+        const uint8_t flags = current_step_flags(true, false, want_ctx_proj);
         for (StepHeadKind hk : heads) {
             if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
+            if (hk == StepHeadKind::dense_logits && p.rows > p.slots && p.rows > 16) continue;
             if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return;
-            const StepGraphKey key{bucket_rows, hk, StepKind::batch_verify, flags};
+            const StepGraphKey key{p.rows, hk, StepKind::batch_verify, flags, p.slots};
             if (step_graphs_.contains(key)) continue;
             if (!has_warm_headroom()) return;
             const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
@@ -150,8 +181,11 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
             effective_req, state_->pruned_unembed.ready, supports_s8tc_q6k);
         const StepHeadKind head_kind = head_kind_from_sampler(sk);
+        set_l2_window_suspended(false);
         const bool paged = (slot0_block_table() != nullptr);
-        const StepGraphKey key{1, head_kind, StepKind::linear_decode, current_step_flags(paged)};
+        const bool sparse_qsa = wants_sparse_qsa(slot0.seq_tokens + 1);
+        const StepGraphKey key{1, head_kind, StepKind::linear_decode,
+                               current_step_flags(paged, sparse_qsa, false), 1};
         const bool allow_graph = effective_req.allow_graph && (!state_->has_ple || use_uva_ple);
         if (graphs_enabled_ && !allow_graph) {
             perf::state().note("batch_graph_bypass",
@@ -220,7 +254,8 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             : std::max({req.total_rows, req.active_slots, req.bucket_slots, 1});
     const uint8_t bucket_rows = pick_step_row_bucket(req_rows, cfg_.facts.vram_bytes);
     const int exec_rows = static_cast<int>(bucket_rows);
-    const int capture_slots = std::min(state_->max_slots, exec_rows);
+    const int capture_slots = std::min(
+        exec_rows, models::pick_slot_bucket(std::max(1, req.active_slots), state_->max_slots));
     SEPPIA_CHECK(req.active_slots >= 0 && req.active_slots <= capture_slots &&
                      capture_slots >= 1 && exec_rows <= state_->batch_logits_rows,
                  "qwen4::step_batch: bucket dimensions out of range");
@@ -295,10 +330,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         state_->l2_persist_window_bytes > 0 && capture_slots > 1 &&
         static_cast<std::size_t>(capture_slots) * per_slot_gdn_bytes * 10u >
             cfg_.facts.l2_bytes * 9u;
-    std::optional<Qwen4L2SuspendGuard> l2_suspend;
-    if (suspend_l2) {
-        l2_suspend.emplace(stream, state_->aux_stream ? state_->aux_stream.get() : nullptr, nullptr);
-    }
+    set_l2_window_suspended(suspend_l2);
 
     state_->batch_sampler.stage_request(effective_req, stream);
 
@@ -397,7 +429,17 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
         effective_req, state_->pruned_unembed.ready, supports_s8tc_q6k);
     const StepHeadKind head_kind = head_kind_from_sampler(sk);
-    uint8_t step_flags = current_step_flags(true);
+    int max_kv_tokens = 0;
+    for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
+        const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
+        if (slot_input.slot_id < 0) continue;
+        max_kv_tokens =
+            std::max(max_kv_tokens, slot_input.seq_tokens + 1 + slot_input.draft_tokens);
+    }
+    const bool sparse_qsa = wants_sparse_qsa(max_kv_tokens);
+    const bool overlap_ctx_proj =
+        req.record_taps && can_overlap_draft_ctx_proj(exec_rows);
+    uint8_t step_flags = current_step_flags(true, sparse_qsa, overlap_ctx_proj);
     if (head_kind == StepHeadKind::dense_logits) {
         if (sk.has_modifiers) step_flags |= k_step_flag_has_modifiers;
         if (sk.has_bitmask && effective_req.bitmasks_host != nullptr &&
@@ -405,7 +447,8 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             step_flags |= k_step_flag_has_bitmask;
         }
     }
-    const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify, step_flags};
+    const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify, step_flags,
+                           static_cast<uint8_t>(capture_slots)};
     const bool allow_graph = effective_req.allow_graph && (!state_->has_ple || use_uva_ple);
     if (graphs_enabled_ && !allow_graph) {
         perf::state().note("batch_graph_bypass",
@@ -413,6 +456,9 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     }
 
     const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &effective_req);
+    if (overlap_ctx_proj && drafter_ != nullptr && state_->dev_batch_taps != nullptr) {
+        drafter_->note_context_preprojected(state_->dev_batch_taps, exec_rows);
+    }
 
     const float* const logits_for_logprobs =
         (head_kind == StepHeadKind::dense_logits) ? state_->dev_batch_logits : nullptr;
