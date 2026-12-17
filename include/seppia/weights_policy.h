@@ -46,4 +46,13 @@ Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides&
 std::string summarize(const Policy& policy);
 uint64_t hash(const Policy& policy) noexcept;
 
+constexpr bool can_repack_dense_to_fp8(Storage st) noexcept {
+    return st == Storage::bf16 || st == Storage::f16 || st == Storage::f32 ||
+           st == Storage::q8_0;
+}
+
+constexpr bool can_repack_dense_to_fp8(DenseFormat fmt) noexcept {
+    return fmt == DenseFormat::bf16 || fmt == DenseFormat::q8_0;
+}
+
 }  // namespace seppia::weights

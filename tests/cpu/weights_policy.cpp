@@ -503,6 +503,25 @@ int main() {
         bad_m32.w13_scale = nullptr;
         SEPPIA_TEST_THROWS(validate_expert(bad_m32, 64, 64, 4, 2), std::runtime_error);
         SEPPIA_TEST_THROWS(validate_expert(ex_m32, 48, 64, 4, 2), std::runtime_error);
+
+        static_assert(can_repack_dense_to_fp8(Storage::bf16));
+        static_assert(can_repack_dense_to_fp8(Storage::f16));
+        static_assert(can_repack_dense_to_fp8(Storage::f32));
+        static_assert(can_repack_dense_to_fp8(Storage::q8_0));
+        static_assert(!can_repack_dense_to_fp8(Storage::q6_k));
+        static_assert(!can_repack_dense_to_fp8(Storage::q5_k));
+        static_assert(!can_repack_dense_to_fp8(Storage::q4_k));
+        static_assert(!can_repack_dense_to_fp8(Storage::q4_0));
+        static_assert(!can_repack_dense_to_fp8(Storage::iq4_xs));
+        static_assert(!can_repack_dense_to_fp8(Storage::fp8_e4m3));
+
+        static_assert(can_repack_dense_to_fp8(DenseFormat::bf16));
+        static_assert(can_repack_dense_to_fp8(DenseFormat::q8_0));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::q6_k));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::q5_k));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::q4_k));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::fp8));
+        static_assert(!can_repack_dense_to_fp8(DenseFormat::int4));
     }
 
     });
