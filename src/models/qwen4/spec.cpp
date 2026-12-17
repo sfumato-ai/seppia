@@ -293,6 +293,32 @@ SpecStats Qwen4Runtime::run_spec_decode(
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
                                            next_draft_seed(), stream_.get());
     queue_tree_meta(prop);
+    bool have_prev_tree_meta = false;
+    draft::TreeDraftMeta prev_tree_meta{};
+    float ema_exp_5 = 0.0f;
+    float ema_exp_8 = 0.0f;
+    float ema_depth7 = 0.0f;
+    int high_accept_streak = 0;
+    bool has_prev_sync_time = false;
+    std::chrono::steady_clock::time_point prev_sync_end{};
+    auto harvest_tree_meta_after_sync = [&]() noexcept {
+        if (!tree_meta_queued || state_->host_tree_meta_pinned == nullptr) return;
+        const draft::TreeDraftMeta meta = *state_->host_tree_meta_pinned;
+        tree_meta_queued = false;
+        if (meta.exp_tokens_5 <= 0.0f || meta.exp_tokens_8 <= 0.0f) return;
+        prev_tree_meta = meta;
+        if (!have_prev_tree_meta) {
+            ema_exp_5 = meta.exp_tokens_5;
+            ema_exp_8 = meta.exp_tokens_8;
+            ema_depth7 = meta.depth7_prob;
+            have_prev_tree_meta = true;
+        } else {
+            constexpr float k_meta_alpha = 0.35f;
+            ema_exp_5 += k_meta_alpha * (meta.exp_tokens_5 - ema_exp_5);
+            ema_exp_8 += k_meta_alpha * (meta.exp_tokens_8 - ema_exp_8);
+            ema_depth7 += k_meta_alpha * (meta.depth7_prob - ema_depth7);
+        }
+    };
     const kernels::gdn::HeadMap gdn_hm = first_gdn_head_map(*weights_);
     const int max_wide_rows =
         kv::is_sealed(state_->kv_fmt) ? k_max_decode_m
@@ -333,6 +359,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         const int rem_ctx = state_->max_ctx - pos;
         const int rem_gen = max_new_tokens - stats.generated_tokens;
+        const int rem_force =
+            constraint != nullptr ? constraint->remaining_before_forced_close() : -1;
+        const int rem_spec = (rem_force > 0) ? std::min(rem_gen, rem_force) : rem_gen;
         const int round_pos = pos;
         const std::span<const int32_t> forced_view =
             constraint != nullptr ? constraint->pending_forced_tokens()
@@ -447,6 +476,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             prop = drafter.propose(anchor, pos, sampler.params.temperature, next_draft_seed(),
                                    stream_.get());
             queue_tree_meta(prop);
+            high_accept_streak = 0;
+            has_prev_sync_time = false;
             if ((on_tokens && !on_tokens(emit_fspan)) ||
                 (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_fspan))) {
                 stats.drafter_synced = false;
@@ -474,40 +505,47 @@ SpecStats Qwen4Runtime::run_spec_decode(
                               (use_fast_greedy || use_fast_topk) && !kv::is_sealed(state_->kv_fmt) &&
                               max_wide_rows > k_max_decode_m;
         const int wide_k =
-            can_wide ? wide_policy.plan(drafter, wide_draft, max_wide_rows, rem_ctx, rem_gen,
+            can_wide ? wide_policy.plan(drafter, wide_draft, max_wide_rows, rem_ctx, rem_spec,
                                         sampler.params.temperature, constraint)
                      : 0;
         const bool is_wide = (wide_k >= wide_policy.min_wide_draft_tokens);
         bool is_tree = !is_wide && round_tree_ok && prop.tree_spec_dev != nullptr &&
-                       rem_ctx >= k_max_decode_m;
+                       rem_ctx >= k_max_decode_m && (rem_force < 0 || rem_force >= 2);
         bool is_cascade = false;
         int cascade_k = 0;
         int tree_m = k_max_decode_m;
         bool tree_spec_staged = false;
-        if (is_tree && prop.tree_meta_dev != nullptr && prop.tree_spec_5_dev != nullptr &&
-            state_->host_tree_meta_pinned != nullptr) {
+        if (is_tree && prop.tree_spec_5_dev != nullptr && have_prev_tree_meta) {
+            tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8);
+        }
+        constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
+        const bool want_cascade_probe =
+            is_tree && !may_activate && (use_fast_greedy || use_fast_topk) &&
+            !kv::is_sealed(state_->kv_fmt) && max_wide_rows >= k_cascade_bucket &&
+            rem_ctx >= k_cascade_bucket && rem_spec >= k_cascade_bucket &&
+            prop.tree_meta_dev != nullptr && state_->host_tree_meta_pinned != nullptr &&
+            high_accept_streak >= 2 && have_prev_tree_meta &&
+            prev_tree_meta.depth7_prob >= 0.45f &&
+            solo_draft_policy_.should_try_solo_cascade(ema_depth7, ema_exp_8);
+        if (want_cascade_probe) {
             if (!tree_meta_queued) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->host_tree_meta_pinned, prop.tree_meta_dev,
                                            sizeof(draft::TreeDraftMeta), cudaMemcpyDeviceToHost,
                                            stream_.get()));
+                tree_meta_queued = true;
             }
             cuda::sync_download(stream_.get());
-            tree_meta_queued = false;
-            const draft::TreeDraftMeta meta = *state_->host_tree_meta_pinned;
-            tree_m =
-                solo_draft_policy_.choose_solo_tree_rows(meta.exp_tokens_5, meta.exp_tokens_8);
-
-            constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
+            harvest_tree_meta_after_sync();
+            const draft::TreeDraftMeta& meta = prev_tree_meta;
             const int pass1_depth = meta.spine_len - 1;
             const bool can_cascade =
-                !may_activate && (use_fast_greedy || use_fast_topk) &&
-                !kv::is_sealed(state_->kv_fmt) && max_wide_rows >= k_cascade_bucket &&
-                rem_ctx >= k_cascade_bucket && rem_gen >= k_cascade_bucket &&
                 meta.spine_len >= 6 && meta.spine_len <= k_max_decode_m &&
                 solo_draft_policy_.should_try_solo_cascade(meta.depth7_prob, meta.exp_tokens_8);
             if (can_cascade) {
                 const void* const src_spec =
-                    (tree_m == k_evict_tree_m) ? prop.tree_spec_5_dev : prop.tree_spec_dev;
+                    (tree_m == k_evict_tree_m && prop.tree_spec_5_dev != nullptr)
+                        ? prop.tree_spec_5_dev
+                        : prop.tree_spec_dev;
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, src_spec,
                                            sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
                                            stream_.get()));
@@ -519,7 +557,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     sampler.params.temperature, next_draft_seed(), pass2_toks, pass2_confs,
                     stream_.get());
                 const int max_k2 = std::min({k2, k_cascade_bucket - meta.spine_len,
-                                             rem_ctx - meta.spine_len, rem_gen - meta.spine_len});
+                                             rem_ctx - meta.spine_len, rem_spec - meta.spine_len});
                 const int total_draft_k = pass1_depth + max_k2;
                 if (max_k2 >= 2 && total_draft_k >= k_max_decode_m) {
                     constexpr float k_cascade_pass2_discount = 0.78f;
@@ -550,7 +588,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 }
             }
         }
-        const bool use_mega = is_tree && !may_activate && can_mega_head && rem_gen >= tree_m;
+        const bool use_mega = is_tree && !may_activate && can_mega_head && rem_spec >= tree_m;
         const bool paged_slot0 = (slot0_block_table() != nullptr);
 
         int accepted = 0;
@@ -621,14 +659,23 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            stream_.get()));
             }
             cuda::sync_download(stream_.get());
+            const auto sync_now = std::chrono::steady_clock::now();
+            harvest_tree_meta_after_sync();
             if (replay.status != model::GraphReplay::captured) {
-                constexpr double k_fixed_draft_ms = 0.50;
                 const double verify_ms =
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - verify_t0)
-                        .count();
-                solo_draft_policy_.observe_cost(tree_m, verify_ms + k_fixed_draft_ms);
+                    std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
+                double round_ms = verify_ms;
+                if (has_prev_sync_time) {
+                    const double full_ms =
+                        std::chrono::duration<double, std::milli>(sync_now - prev_sync_end).count();
+                    if (full_ms >= verify_ms && full_ms <= verify_ms + 20.0) {
+                        round_ms = full_ms;
+                    }
+                }
+                solo_draft_policy_.observe_cost(tree_m, round_ms);
             }
+            prev_sync_end = sync_now;
+            has_prev_sync_time = true;
             state_->step_in_in_flight = false;
             const StepOutDev& out = *state_->step_io.out_host();
             accepted = std::clamp(out.solo_out.accept.accepted, 0, tree_m - 1);
@@ -649,7 +696,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 k_draft = cascade_k;
                 std::copy_n(wide_draft.data(), cascade_k, state_->host_draft_tokens_pinned);
             } else {
-                const int max_k_bound = std::min({k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+                const int max_k_bound = std::min({k_max_decode_m - 1, rem_ctx - 1, rem_spec - 1});
                 const int max_k = std::min(prop.max_tokens, max_k_bound);
                 k_draft = (prop.tree_spec_dev != nullptr || max_k <= 0)
                               ? 0
@@ -737,6 +784,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        sampler.params.temperature, next_draft_seed(),
                                        stream_.get());
                 queue_tree_meta(prop);
+                high_accept_streak = 0;
+                has_prev_sync_time = false;
                 if ((on_tokens && !on_tokens(verified)) ||
                     (hook != nullptr && hook->after_round && !hook->after_round(pos, verified))) {
                     stats.drafter_synced = false;
@@ -885,14 +934,23 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
                 next_tok = state_->host_accept_pinned->next;
             }
+            const auto sync_now = std::chrono::steady_clock::now();
+            harvest_tree_meta_after_sync();
             if (replay.status != model::GraphReplay::captured) {
-                constexpr double k_fixed_draft_ms = 0.50;
                 const double verify_ms =
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - verify_t0)
-                        .count();
-                solo_draft_policy_.observe_cost(exec_rows, verify_ms + k_fixed_draft_ms);
+                    std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
+                double round_ms = verify_ms;
+                if (has_prev_sync_time) {
+                    const double full_ms =
+                        std::chrono::duration<double, std::milli>(sync_now - prev_sync_end).count();
+                    if (full_ms >= verify_ms && full_ms <= verify_ms + 20.0) {
+                        round_ms = full_ms;
+                    }
+                }
+                solo_draft_policy_.observe_cost(exec_rows, round_ms);
             }
+            prev_sync_end = sync_now;
+            has_prev_sync_time = true;
             round_gdn_commit = {};
             round_gdn_commit.count = accepted + 1;
             for (int i = 0; i < round_gdn_commit.count; ++i) {
@@ -971,6 +1029,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (wide_proposed > 0) {
             drafter.on_wide_round(wide_proposed, keep_round_acc);
         }
+        high_accept_streak = (keep_round_acc >= 6) ? (high_accept_streak + 1) : 0;
 
         if (pre_terminal) {
             flush_pending_gdn_if_needed(stream_.get());

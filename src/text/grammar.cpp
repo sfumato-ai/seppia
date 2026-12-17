@@ -440,6 +440,22 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
 
     bool may_activate_mid_round() const noexcept override { return may_activate_within(64); }
 
+    int remaining_before_forced_close() const noexcept override {
+        int rem = -1;
+        if (phase_ == Phase::thinking && budget_tokens_ > 0) {
+            rem = std::max(0, budget_tokens_ - think_tokens_);
+        } else if (phase_ == Phase::waiting_open && budget_tokens_ > 0) {
+            rem = budget_tokens_ + 1;
+        }
+        if (inner_ != nullptr) {
+            const int inner_rem = inner_->remaining_before_forced_close();
+            if (inner_rem >= 0) {
+                rem = (rem >= 0) ? std::min(rem, inner_rem) : inner_rem;
+            }
+        }
+        return rem;
+    }
+
     std::span<const int32_t> pending_forced_tokens() const noexcept override {
         if (phase_ == Phase::forcing_close) {
             const std::vector<int32_t>& seq = active_force_sequence();

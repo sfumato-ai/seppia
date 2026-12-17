@@ -477,6 +477,13 @@ int Loop::max_slot_draft_tokens(const ActiveReq& active_req, int active_decode_c
             remaining_gen_tokens, static_cast<int>(active_req.req->forced_owned.size()) -
                                       static_cast<int>(active_req.req->committed_gen.size()));
     }
+    if (const TokenConstraint* const constraint = active_req.req->sampling.constraint.get();
+        constraint != nullptr) {
+        const int rem_force = constraint->remaining_before_forced_close();
+        if (rem_force >= 0) {
+            remaining_gen_tokens = std::min(remaining_gen_tokens, rem_force);
+        }
+    }
     const int remaining_ctx_tokens = runtime_.max_ctx_tokens() - active_req.seq_tokens;
     const int cap_tokens = std::min({drafter_max_tokens, remaining_gen_tokens - 1,
                                      remaining_ctx_tokens - 1,
@@ -1166,7 +1173,9 @@ void Loop::step_batched_decode() {
     const int page_tokens = kv_pool_.config().page_tokens;
     const draft::SlotCaps slot_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
     const int drafter_max_tokens = drafter_ ? drafter_->max_tokens() : 0;
-    const int max_verify_rows = models::floor_verify_bucket_rows(batch_spec_.max_spec_verify_rows);
+    constexpr int k_fused_batch_verify_cap = 32;
+    const int max_verify_rows = models::floor_verify_bucket_rows(
+        std::min(batch_spec_.max_spec_verify_rows, k_fused_batch_verify_cap));
     const int eff_verify_cap = draft::effective_verify_row_cap(
         active_decode_count, max_verify_rows, batch_spec_.has_offloaded_experts);
     const int max_neural_slots =

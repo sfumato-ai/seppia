@@ -252,7 +252,41 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
     SEPPIA_TEST_CHECK(online_plan.chosen_drafts[0] > online_plan.chosen_drafts[2]);
     SEPPIA_TEST_CHECK(online_plan.chosen_drafts[1] > online_plan.chosen_drafts[3]);
     SEPPIA_TEST_CHECK(online_plan.total_rows <= online_plan.verify_bucket_rows);
+    SEPPIA_TEST_CHECK(online_plan.verify_bucket_rows >= 20);
     SEPPIA_TEST_CHECK(online_plan.verify_bucket_rows <= 48);
+
+    const std::array<float, 6> mid_probs = {0.72f, 0.72f, 0.72f, 0.72f, 0.72f, 0.72f};
+    const std::array<draft::SlotDraftCandidate, 4> c4_mid = {{
+        {0, 6, 6, true, false, mid_probs.data()},
+        {1, 6, 6, true, false, mid_probs.data()},
+        {2, 6, 6, true, false, mid_probs.data()},
+        {3, 6, 6, true, false, mid_probs.data()},
+    }};
+    const draft::BatchWindowPlan c4_plan =
+        draft::plan_batch_window(c4_mid, 48, false, 0.15f, 8, &policy);
+    SEPPIA_TEST_CHECK(c4_plan.use_spec);
+    SEPPIA_TEST_CHECK(c4_plan.verify_bucket_rows >= 20);
+
+    const std::array<float, 6> tiny_probs = {0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
+    const std::array<draft::SlotDraftCandidate, 4> c4_tiny = {{
+        {0, 6, 6, true, false, tiny_probs.data()},
+        {1, 6, 6, true, false, tiny_probs.data()},
+        {2, 6, 6, true, false, tiny_probs.data()},
+        {3, 6, 6, true, false, tiny_probs.data()},
+    }};
+    const draft::BatchWindowPlan c4_tiny_plan =
+        draft::plan_batch_window(c4_tiny, 48, false, 0.15f, 8, &policy);
+    SEPPIA_TEST_CHECK(c4_tiny_plan.verify_bucket_rows < 20);
+
+    std::array<draft::SlotDraftCandidate, 8> c8_hi{};
+    for (int i = 0; i < 8; ++i) {
+        c8_hi[static_cast<std::size_t>(i)] = {i, 5, 5, true, false, hi_probs.data()};
+    }
+    const draft::BatchWindowPlan c8_plan =
+        draft::plan_batch_window(c8_hi, 48, false, 0.15f, 8, &policy);
+    SEPPIA_TEST_CHECK(c8_plan.use_spec);
+    SEPPIA_TEST_CHECK(c8_plan.verify_bucket_rows >= 32);
+    SEPPIA_TEST_CHECK(c8_plan.verify_bucket_rows <= 48);
 }
 
 }  // namespace

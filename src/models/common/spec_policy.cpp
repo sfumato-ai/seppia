@@ -21,7 +21,7 @@ constexpr double k_cascade_pass2_cost_frac = 0.05;
 constexpr double k_cascade_optimistic_gain = 4.2;
 constexpr double k_evict_probe_delta_tokens = 0.15;
 constexpr double k_evict_hysteresis = 1.05;
-constexpr double k_batch_probe_avg_prob = 0.50;
+constexpr double k_batch_probe_avg_prob = 0.20;
 
 constexpr std::array<float, DraftPolicy::k_chance_bins - 1> k_chance_edges = {
     0.30f, 0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 0.98f, 0.995f};
@@ -36,8 +36,8 @@ void build_prior_shape(bool has_offloaded_experts,
                        std::array<double, DraftPolicy::k_max_rows + 1>& shape) noexcept {
     constexpr double k_unhit_prob = 248.0 / 256.0;
     constexpr double k_one_hit = 1.0 - k_unhit_prob;
-    const double expert_slope = has_offloaded_experts ? 0.12 : 0.055;
-    const double row_slope = has_offloaded_experts ? 0.020 : 0.012;
+    const double expert_slope = has_offloaded_experts ? 0.12 : 0.035;
+    const double row_slope = has_offloaded_experts ? 0.020 : 0.008;
     shape[0] = 0.0;
     shape[1] = 1.0;
     double unhit_pow = k_unhit_prob;
@@ -80,7 +80,8 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
     if (candidate_count == 0) return out;
 
     const int floor_steps =
-        std::min(3, std::max(1, (row_cap - active_slots) / std::max(1, active_slots)));
+        std::min(active_slots == 4 ? 2 : 3,
+                 std::max(1, (row_cap - active_slots) / std::max(1, active_slots)));
     std::sort(candidates.begin(), candidates.begin() + candidate_count,
               [floor_steps](const StepCandidate& lhs, const StepCandidate& rhs) noexcept {
                   const bool lhs_floor = (lhs.step_index < floor_steps);
@@ -107,12 +108,16 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
 
     const int max_needed_bucket =
         std::min(row_cap, models::pick_verify_bucket_rows(active_slots + max_draft_rows));
+    const double avg_exp_drafts =
+        prefix_exp[static_cast<std::size_t>(max_draft_rows)] / static_cast<double>(active_slots);
     const int floor_bucket =
         (active_slots >= 5)
             ? std::min(max_needed_bucket,
                        models::pick_verify_bucket_rows(
                            std::min(row_cap, active_slots * (1 + floor_steps))))
-            : min_bucket_rows;
+            : ((active_slots == 4 && row_cap >= 20 && avg_exp_drafts >= 0.8)
+                   ? std::min(max_needed_bucket, 20)
+                   : min_bucket_rows);
     const int min_eval_bucket = std::max(min_bucket_rows, floor_bucket);
     std::array<int, models::k_verify_bucket_rows.size()> eval_buckets{};
     int eval_count = 0;

@@ -101,6 +101,7 @@ class TokenConstraint {
     virtual bool may_activate_within(int /*tokens*/) const noexcept {
         return may_activate_mid_round();
     }
+    virtual int remaining_before_forced_close() const noexcept { return -1; }
     virtual std::span<const int32_t> pending_forced_tokens() const noexcept { return {}; }
     virtual bool fill_bitmask(uint32_t* dst_words, int word_count) = 0;
     virtual bool try_accept(int32_t token) = 0;

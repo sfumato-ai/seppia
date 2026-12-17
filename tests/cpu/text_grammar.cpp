@@ -270,18 +270,22 @@ void test_thinking_guard_budget_and_loop_exact() {
     {
         auto c = engine.wrap_thinking_guard(raw_guard(4, 0), open_prefill, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 4);
         for (int i = 0; i < 3; ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
             SEPPIA_TEST_CHECK(!c->is_active());
+            SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3 - i);
         }
         SEPPIA_TEST_CHECK(c->try_accept(pool[3]));
         SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), -1);
         SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(!bit_allowed(mask, pool[0]));
         SEPPIA_TEST_CHECK(!c->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(c->try_accept(think_close));
         SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), -1);
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c));
     }
 
