@@ -1,4 +1,5 @@
 #include "kernels/attn/attn.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "l0_common.h"
 #include "models/inkling2/arch.h"
 #include "seppia/kv.h"
@@ -156,6 +157,127 @@ std::array<double, k_d> read_3region_row(const std::vector<uint8_t>& cache,
     const std::size_t off = (static_cast<std::size_t>(g) * k_w_ring + rslot) * k_d;
     for (int d = 0; d < k_d; ++d) out[d] = static_cast<double>(bf16_to_f32(win[off + d]));
     return out;
+}
+
+
+bool test_gqa_paged_seal2_logits(const GpuContext& ctx, int runs) {
+    static_assert(k_d == 128);
+    constexpr auto fmt = kv::Format::seal2;
+    constexpr attn::GqaShape shape{4, 1, 256};
+    constexpr int tokens = 384;
+    constexpr int pages = tokens / attn::k_kv_page_tokens;
+    constexpr int logical = kv::k_seal_sink_tokens / attn::k_kv_page_tokens;
+    constexpr int physical = pages - 1 - logical;
+    constexpr std::size_t half_bytes = 2 * 256 + 32;
+    constexpr std::size_t data_bytes = attn::gqa_seal_k_block_bytes(fmt, shape.head_dim);
+    constexpr std::size_t aux_bytes = attn::gqa_seal_aux_block_bytes(shape.head_dim);
+    const auto sink_bytes = attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim);
+    const auto win_bytes = attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim);
+    std::vector<int32_t> table(pages);
+    for (int p = 0; p < pages; ++p) table[p] = pages - 1 - p;
+    DeviceArray<int32_t> bt(table);
+    const auto input = [](uint32_t state) {
+        std::vector<float> values(tokens * shape.head_dim);
+        for (auto& value : values) {
+            state = state * 1664525u + 1013904223u;
+            value = static_cast<float>(static_cast<int>((state >> 16) & 255u) - 128) / 128.0f;
+        }
+        return to_bf16(values);
+    };
+    DeviceArray<uint16_t> k(input(0x12345678u)), v(input(0x87654321u));
+    DeviceArray<uint8_t> kc(pages * data_bytes), vc(pages * data_bytes), ac(pages * aux_bytes);
+    DeviceArray<uint8_t> ks(sink_bytes), vs(sink_bytes), kw(win_bytes), vw(win_bytes);
+    const auto snapshot = [&] {
+        ctx.sync();
+        const auto page = [](const DeviceArray<uint8_t>& cache, std::size_t bytes) {
+            const auto host = cache.download();
+            const auto first = host.begin() + static_cast<std::ptrdiff_t>(physical * bytes);
+            return std::vector<uint8_t>(first, first + static_cast<std::ptrdiff_t>(bytes));
+        };
+        return std::array{page(kc, data_bytes), page(vc, data_bytes), page(ac, aux_bytes)};
+    };
+    const auto logits = [](const auto& packed) {
+        std::array<double, k_blk> scores{};
+        for (int half = 0; half < shape.head_dim / k_d; ++half) {
+            const auto key = packed[0].begin() + static_cast<std::ptrdiff_t>(half * half_bytes);
+            const auto aux = packed[2].begin() + half * 144;
+            const std::vector<uint8_t> key_half(key, key + half_bytes), aux_half(aux, aux + 144);
+            std::array<double, k_d> query{};
+            for (int d = 0; d < k_d; ++d) query[d] = ((17 * d + 13 * half) % 31 - 15) / 16.0;
+            const auto rotated = rotate_seal_cpu(query);
+            for (int slot = 0; slot < k_blk; ++slot) {
+                const auto decoded = decode_sealed_row(key_half, aux_half, 2, false, 0, 0, slot);
+                for (int d = 0; d < k_d; ++d) scores[slot] += rotated[d] * decoded[d] / 16.0;
+            }
+        }
+        return scores;
+    };
+    attn::gqa_pack_kv({.format = fmt, .k = k.get(), .v = v.get(), .tokens = tokens,
+                       .k_cache = kc.get(), .v_cache = vc.get(), .aux_cache = ac.get(),
+                       .k_sink = ks.get(), .v_sink = vs.get(), .k_win = kw.get(), .v_win = vw.get(),
+                       .block_table = bt.get(), .max_pages = pages, .shape = shape}, ctx.stream.get());
+    const auto reference = snapshot();
+    const auto reference_logits = logits(reference);
+    SEPPIA_TEST_CHECK(std::all_of(reference_logits.begin(), reference_logits.end(),
+                                 [](double x) { return std::isfinite(x); }));
+    int bad_packs = 0, bad_logits = 0;
+    std::array<std::size_t, 3> max_diff{};
+    auto first_packed = reference;
+    auto constant_wrong = reference;
+    for (auto& bytes : constant_wrong) std::fill(bytes.begin(), bytes.end(), 1);
+    double max_logit_error = 0.0;
+    for (int run = 0; run < runs; ++run) {
+        kc.poison(0xff, ctx.stream.get());
+        vc.poison(0xff, ctx.stream.get());
+        ac.poison(0xff, ctx.stream.get());
+        attn::gqa_pack_kv_paged({.format = fmt, .k = k.get(), .v = v.get(), .tokens = tokens,
+                                 .block_table = bt.get(), .max_pages = pages,
+                                 .k_cache = kc.get(), .v_cache = vc.get(), .aux_cache = ac.get(),
+                                 .k_sink = ks.get(), .v_sink = vs.get(), .k_win = kw.get(),
+                                 .v_win = vw.get(), .shape = shape}, ctx.stream.get());
+        const auto actual = snapshot();
+        const auto actual_logits = logits(actual);
+        bad_packs += actual != reference;
+        bad_logits += actual_logits != reference_logits;
+        if (run == 0) first_packed = actual;
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            std::size_t diff = 0;
+            for (std::size_t j = 0; j < actual[i].size(); ++j) {
+                const bool differs = actual[i][j] != reference[i][j];
+                diff += differs;
+                constant_wrong[i][j] &= differs && actual[i][j] == first_packed[i][j];
+            }
+            max_diff[i] = std::max(max_diff[i], diff);
+        }
+        for (int slot = 0; slot < k_blk; ++slot) {
+            const double error = std::abs(actual_logits[slot] - reference_logits[slot]);
+            if (error > max_logit_error) {
+                max_logit_error = error;
+                std::printf("new max logit error: slot=%d ref=%.9g paged=%.9g error=%.9g\n",
+                            slot, reference_logits[slot], actual_logits[slot], error);
+            }
+        }
+    }
+    constexpr std::array<const char*, 3> regions{"K", "V", "aux"};
+    std::size_t constant_count = 0;
+    for (std::size_t i = 0; i < constant_wrong.size(); ++i) {
+        for (std::size_t j = 0; j < constant_wrong[i].size(); ++j) {
+            if (constant_wrong[i][j] == 0) continue;
+            if (constant_count < 8) {
+                std::printf("constant wrong byte: %s[%zu] ref=0x%02x paged=0x%02x (%d/%d runs)\n",
+                            regions[i], j, static_cast<unsigned>(reference[i][j]),
+                            static_cast<unsigned>(first_packed[i][j]), runs, runs);
+            }
+            ++constant_count;
+        }
+    }
+    std::printf("constant wrong byte positions: %zu\n", constant_count);
+    const bool ok = bad_packs == 0 && bad_logits == 0;
+    std::printf("%s gqa_paged_seal2_logits: packed fails=%d/%d, logits fails=%d/%d, "
+                "max differing K/V/aux bytes=%zu/%zu/%zu, max logit error=%.9g\n",
+                ok ? "PASS" : "FAIL", bad_packs, runs, bad_logits, runs,
+                max_diff[0], max_diff[1], max_diff[2], max_logit_error);
+    return ok;
 }
 
 void pack_sealed_chunk(const GpuContext& ctx, kv::Format fmt, const void* k_in, const void* v_in,
@@ -917,12 +1039,18 @@ bool test_seal_lut_exact(GpuContext& ctx) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_attn_seal", [] {
+    const bool paged_repro = argc > 1 && std::strcmp(argv[1], "--paged-seal2-repro") == 0;
+    return seppia::test::run("kernels_attn_seal", [paged_repro] {
         GpuContext ctx;
+        if (paged_repro) {
+            SEPPIA_TEST_CHECK(test_gqa_paged_seal2_logits(ctx, 100));
+            return;
+        }
         Rng rng(261202036ULL);
         bool ok = true;
+        ok &= test_gqa_paged_seal2_logits(ctx, 4);
         ok &= test_seal_lut_exact(ctx);
         ok &= test_seal_viterbi_b2_parity(ctx);
         ok &= test_pack_and_seal_step(ctx, rng);
