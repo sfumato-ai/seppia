@@ -476,8 +476,7 @@ __device__ __forceinline__ void gqa_sparse_softmax_tile(
 __device__ __forceinline__ int resolve_grouped_tok(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, const int32_t* __restrict__ blk_to_slot,
-    uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -501,20 +500,13 @@ __device__ __forceinline__ int resolve_grouped_tok(
         }
     }
     qmask_out = qm;
-    if (qm == 0u) return -1;
-    if (blk_to_slot != nullptr) {
-        const int b = tok >> cr_shift;
-        const int slot = blk_to_slot[b];
-        return slot >= 0 ? ((slot << cr_shift) | (tok & cr_mask)) : -1;
-    }
-    return tok;
+    return qm != 0u ? tok : -1;
 }
 
 __device__ __forceinline__ int resolve_grouped_tok_u8(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, const int32_t* __restrict__ blk_to_slot,
-    uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -538,13 +530,7 @@ __device__ __forceinline__ int resolve_grouped_tok_u8(
         }
     }
     qmask_out = qm;
-    if (qm == 0u) return -1;
-    if (blk_to_slot != nullptr) {
-        const int b = tok >> cr_shift;
-        const int slot = blk_to_slot[b];
-        return slot >= 0 ? ((slot << cr_shift) | (tok & cr_mask)) : -1;
-    }
-    return tok;
+    return qm != 0u ? tok : -1;
 }
 
 template <class Tag, bool IsV, class ResolveFn>
@@ -592,8 +578,7 @@ void launch_gqa_prefill_sparse_grouped_u8_fp8tc_120a(const GqaPrefill& args, int
 void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const uint16_t* k_bf16,
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
-                                                float scale_log2e, const int32_t* d_remap,
-                                                const int32_t* d_b2s, int g_offset,
+                                                float scale_log2e, int g_offset,
                                                 cudaStream_t stream);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,
