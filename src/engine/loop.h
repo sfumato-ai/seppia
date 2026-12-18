@@ -145,6 +145,7 @@ class Loop {
         const float* first_logits_dev = nullptr;
         int next_checkpoint_split_idx = 0;
         int highest_saved_split = 0;
+        int highest_created_split = 0;
         float slot_accept_ok = 2.4f;
         float slot_accept_trials = 4.0f;
 
@@ -179,6 +180,12 @@ class Loop {
         tier::Entry entry;
         std::vector<std::byte> blob;
         uint64_t key_hash = 0;
+    };
+
+    struct PendingSlot {
+        Loop& loop;
+        int32_t id;
+        ~PendingSlot() noexcept;
     };
 
     struct IdleSlot0 {

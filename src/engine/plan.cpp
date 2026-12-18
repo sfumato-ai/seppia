@@ -74,7 +74,9 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         in.use_multi_slot_spec && sp.supports_spec_verify() &&
         (std::min(sp.max_neural_spec_slots, in.draft_caps.max_neural_slots) > 0 ||
          std::min(sp.max_suffix_spec_slots, in.draft_caps.max_suffix_slots) > 0);
-    const bool has_ckpt_caps = sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0;
+    const bool has_ckpt_caps = sp.branch_mode == models::BranchMode::checkpointed &&
+                               sp.checkpoint_slots > 0 && sp.checkpoint_bytes > 0 &&
+                               in.requested_checkpoint_slots != 0;
     const std::size_t one_ckpt_bytes = has_ckpt_caps ? sp.checkpoint_bytes : 0;
 
     const auto target_verify_rows = [&](int s) noexcept -> int {
@@ -248,11 +250,14 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     }
 
     int ckpt_slots = 0;
-    if (fitted_slots > 1 && has_ckpt_caps && rem_vram >= sp.checkpoint_bytes) {
-        const std::size_t ckpt_budget = std::max(sp.checkpoint_bytes, rem_vram / 2);
-        ckpt_slots =
-            std::min(sp.checkpoint_slots, static_cast<int>(ckpt_budget / sp.checkpoint_bytes));
-        rem_vram -= static_cast<std::size_t>(ckpt_slots) * sp.checkpoint_bytes;
+    if (has_ckpt_caps && (in.requested_checkpoint_slots || fitted_slots > 1)) {
+        const int requested = in.requested_checkpoint_slots.value_or(sp.checkpoint_slots);
+        const int cap = std::clamp(requested, 0, sp.checkpoint_slots);
+        std::size_t budget = rem_vram;
+        if (!in.requested_checkpoint_slots && rem_vram >= sp.checkpoint_bytes) {
+            budget = std::max(sp.checkpoint_bytes, rem_vram / 2);
+        }
+        ckpt_slots = static_cast<int>(std::min<std::size_t>(cap, budget / sp.checkpoint_bytes));
     }
 
     out.pool.max_slots = fitted_slots;
@@ -275,6 +280,7 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
     }
     plan_in.draft_caps = drafter ? drafter->slot_caps() : draft::SlotCaps{};
     plan_in.requested_max_batch_slots = opts.requested_max_batch_slots;
+    plan_in.requested_checkpoint_slots = opts.requested_checkpoint_slots;
     plan_in.target_ctx_tokens = opts.target_ctx_tokens;
     plan_in.free_vram_bytes = opts.free_vram_bytes;
     plan_in.vram_reserve_bytes =

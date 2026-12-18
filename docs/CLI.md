@@ -72,6 +72,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--verify-pack` *(advanced)* | — | `false` | Verify SHA-256 checksums of all mounted Pack v3 archives before loading |
 | `--layer-policy SPEC` *(advanced)* | `SEPPIA_LAYER_POLICY` | — | Per-layer dense weight precision override (syntax below) |
 | `--quant-override-dir DIR` *(advanced)* | `SEPPIA_QUANT_OVERRIDE_DIR` | — | Directory containing GPTQ INT4 Safetensors per-layer overrides |
+| `--checkpoint-slots auto\|N` *(advanced)* | `SEPPIA_CHECKPOINT_SLOTS` | `auto` | Recurrent checkpoints in VRAM. `auto` fits checkpoints when multiple request slots fit. `0` disables them. `1`–`32` requests up to that many even with one active request, subject to model support and available VRAM. `--cache-isolation off` disables reuse. |
 | `--kv-grow [on\|off]`, `--no-kv-grow` | `SEPPIA_KV_GROW` | `on` | Elastic CUDA VMM KV cache growth on demand (`on/off/1/0/true/false`; bare `--kv-grow` sets `on`; `--no-kv-grow` aliases `off`) |
 | `--prompt-skip [on\|off]`, `--no-prompt-skip` *(advanced)* | `SEPPIA_PROMPT_SKIP` | `on` | Prefill tail-only prompt skip optimization |
 | `--multi-slot-spec [on\|off]`, `--no-multi-slot-spec` *(advanced)* | `SEPPIA_MULTI_SLOT_SPEC` | `on` | Multi-slot speculative decoding |
@@ -92,6 +93,12 @@ Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable; `_` in co
 | `vision` | `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` *(alias for `int4`)* | `SEPPIA_QUANT`, `SEPPIA_VISION_QUANT` |
 
 *Native Hugging Face block-128 FP8 checkpoints (such as `Qwen/Qwen4-35B-A3B-FP8`) auto-detect native `fp8_block` MoE experts, FP8 UVA PLE tables, and `tiktoken.model` automatically; set `--quant dense=fp8`, `--quant dense=mxfp8` (Blackwell `sm_120`), or `--quant dense=bf16` to select dense projection precision.*
+
+For one coding agent that retries or branches, keep up to four recurrent states while serving one request at a time. Each state shares its prefix KV pages. The startup log reports the fitted count as `ckpt`. Host and disk parking have separate budgets.
+
+```bash
+seppia serve "$MODEL" --max-batch 1 --checkpoint-slots 4 --cache-isolation tenant
+```
 
 ### `--layer-policy` Syntax
 

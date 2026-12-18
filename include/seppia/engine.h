@@ -314,6 +314,7 @@ struct Options {
     bool kv_grow = true;
     bool allow_prompt_skip = true;
     int max_batch_slots = 0;
+    std::optional<int> checkpoint_slots;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     int itl_target_ms = 0;
     bool use_multi_slot_spec = true;

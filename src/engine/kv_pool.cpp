@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace seppia {
 namespace {
@@ -221,6 +222,7 @@ void KvPool::release_checkpoint_locked(RadixNode& node) noexcept {
     checkpoint_owner_node_[static_cast<std::size_t>(node.checkpoint_slot)] = k_invalid_node;
     free_checkpoint_slots_.push_back(node.checkpoint_slot);
     node.checkpoint_slot = -1;
+    node.checkpoint_images.clear();
     node.is_intermediate_checkpoint = false;
 }
 
@@ -509,6 +511,10 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
     for (std::size_t i = 0; i < path_nodes.size(); ++i) {
         nodes_[static_cast<std::size_t>(path_nodes[i])].last_used_tick = tick;
         if (path_node_end_pages[i] >= best_pages) break;
+    }
+    if (best_ckpt_slot >= 0) {
+        const auto owner = checkpoint_owner_node_[static_cast<std::size_t>(best_ckpt_slot)];
+        nodes_[static_cast<std::size_t>(owner)].checkpoint_tick = ++checkpoint_clock_;
     }
     path_pages.resize(static_cast<std::size_t>(best_pages));
     return KvMatchResult{reused_tokens, best_ckpt_slot, best_tier_id, std::move(path_pages)};
@@ -821,6 +827,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
 
     RadixNode& target = nodes_[static_cast<std::size_t>(target_id)];
     target.last_used_tick = ++lru_clock_;
+    target.checkpoint_tick = ++checkpoint_clock_;
     if (target.checkpoint_slot >= 0) {
         target.is_intermediate_checkpoint = target.is_intermediate_checkpoint && is_intermediate;
         return KvCheckpointResult{target.checkpoint_slot, false, std::nullopt};
@@ -833,20 +840,19 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         free_checkpoint_slots_.pop_back();
     } else {
         int32_t victim_ckpt = -1;
-        bool victim_intermediate = false;
-        uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+        std::pair<int, uint64_t> victim_priority{};
+        const uint64_t fork_window = 2ULL * static_cast<uint64_t>(cfg_.checkpoint_slots);
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
             if (owner_id <= 0) continue;
             const RadixNode& owner = nodes_[static_cast<std::size_t>(owner_id)];
-            const bool better = (victim_ckpt < 0) ||
-                                (owner.is_intermediate_checkpoint && !victim_intermediate) ||
-                                (owner.is_intermediate_checkpoint == victim_intermediate &&
-                                 owner.last_used_tick < victim_tick);
-            if (better) {
+            const bool recent_fork = owner.child_count > 1 &&
+                                     checkpoint_clock_ - owner.checkpoint_tick <= fork_window;
+            const int rank = recent_fork ? 2 : (owner.is_intermediate_checkpoint ? 0 : 1);
+            const std::pair priority{rank, owner.checkpoint_tick};
+            if (victim_ckpt < 0 || priority < victim_priority) {
                 victim_ckpt = c;
-                victim_intermediate = owner.is_intermediate_checkpoint;
-                victim_tick = owner.last_used_tick;
+                victim_priority = priority;
             }
         }
         if (victim_ckpt < 0) return {};
@@ -880,6 +886,14 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
     res.checkpoint_slot = ckpt_id;
     res.is_newly_attached = true;
     return res;
+}
+
+void KvPool::discard_checkpoint(int32_t checkpoint_slot) {
+    std::lock_guard lock(mu_);
+    require_arg(checkpoint_slot >= 0 && checkpoint_slot < cfg_.checkpoint_slots,
+                "KvPool::discard_checkpoint: slot out of range");
+    const int32_t owner = checkpoint_owner_node_[static_cast<std::size_t>(checkpoint_slot)];
+    if (owner > 0) release_checkpoint_locked(nodes_[static_cast<std::size_t>(owner)]);
 }
 
 void KvPool::release_slot_locked(int32_t slot_id) {

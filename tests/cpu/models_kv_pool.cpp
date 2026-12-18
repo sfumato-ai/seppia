@@ -392,9 +392,41 @@ void test_leave_one_token_and_checkpointed_branch_mode() {
     SEPPIA_TEST_EQ(l2_hit.reused_tokens, 32);
     SEPPIA_TEST_EQ(l2_hit.checkpoint_slot, -1);
     SEPPIA_TEST_EQ(l2_hit.tier_store_id, uint64_t{777});
+    SEPPIA_TEST_CHECK(l2_hit.page_ids.empty());
 
     pool.detach_tier_entry(777u);
     SEPPIA_TEST_EQ(pool.match_prefix(p64).reused_tokens, 0);
+    pool.verify_invariants();
+}
+
+void test_shared_checkpoint_retirement() {
+    KvPoolConfig cfg{};
+    cfg.reserved_max_pages = cfg.mapped_pages = 128;
+    cfg.checkpoint_slots = 3;
+    cfg.branch_mode = models::BranchMode::checkpointed;
+    KvPool pool(cfg);
+    const auto root = make_tokens(64, 100);
+    auto a = root;
+    auto b = root;
+    a.resize(96, 1);
+    b.resize(96, 2);
+    insert_prompt(pool, 1, root, {}, 0, true);
+    insert_prompt(pool, 2, a, {}, 0, true);
+    insert_prompt(pool, 3, b, {}, 0, true);
+    a.push_back(3);
+    b.push_back(4);
+    const auto ma = pool.match_prefix(a);
+    const auto mb = pool.match_prefix(b);
+    SEPPIA_TEST_EQ(ma.reused_tokens, 96);
+    SEPPIA_TEST_EQ(mb.reused_tokens, 96);
+    SEPPIA_TEST_CHECK(std::equal(ma.page_ids.begin(), ma.page_ids.begin() + 4, mb.page_ids.begin()));
+    SEPPIA_TEST_CHECK(ma.page_ids.at(4) != mb.page_ids.at(4));
+    insert_prompt(pool, 4, make_tokens(48, 501), {}, 0, true);
+    SEPPIA_TEST_EQ(pool.match_prefix(a).reused_tokens, 64);
+    SEPPIA_TEST_EQ(pool.match_prefix(b).reused_tokens, 96);
+    for (int i = 0; i < 10; ++i) insert_prompt(pool, 5 + i, make_tokens(48, 600 + i), {}, 0, true);
+    SEPPIA_TEST_EQ(pool.match_prefix(b).reused_tokens, 0);
+    SEPPIA_TEST_EQ(pool.stats().checkpoint_slots_used, 3);
     pool.verify_invariants();
 }
 
@@ -939,6 +971,7 @@ int main() {
         test_two_image_identical_placeholder_isolation();
         test_tenant_isolation_modes();
         test_leave_one_token_and_checkpointed_branch_mode();
+        test_shared_checkpoint_retirement();
         test_32k_radix_lookup_latency();
         test_64_active_slots_and_preferred_slot();
         test_min_heap_lowest_page_allocation_and_tail_trim();

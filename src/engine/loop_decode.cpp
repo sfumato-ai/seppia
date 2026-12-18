@@ -152,6 +152,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     idle_slot0_ = {};
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
+    PendingSlot pending{*this, 0};
     kv_pool_.rebind_slot_request(0, req->id);
     sync_slot_pages(0);
     if (drafter_ != nullptr) {
@@ -189,6 +190,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
             nullptr, runtime_.stream());
     }
     active_.push_back(std::move(active_req));
+    pending.id = -1;
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
     return true;
 }

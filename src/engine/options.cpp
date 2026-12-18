@@ -203,6 +203,12 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
     tier.host_budget_bytes = bytes;
 }
 
+std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view spec) {
+    const std::string value = parse::ascii_lower(parse::trim_ascii(spec));
+    if (value == "auto") return std::nullopt;
+    return parse::number<int>(key, spec, value);
+}
+
 std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty VRAM budget");
@@ -562,6 +568,9 @@ Options options_from_env(Options base) {
             base.max_batch_slots = parse::number<int>("SEPPIA_MAX_BATCH", v, v);
         }
     }
+    if (const std::string v = env::str("SEPPIA_CHECKPOINT_SLOTS"); !v.empty()) {
+        base.checkpoint_slots = parse_checkpoint_slots("SEPPIA_CHECKPOINT_SLOTS", v);
+    }
     if (const std::string v = env::str("SEPPIA_CACHE_ISOLATION"); !v.empty()) {
         const auto parsed = tier::parse_cache_isolation(parse::ascii_lower(parse::trim_ascii(v)));
         if (!parsed.has_value()) {
@@ -584,6 +593,9 @@ void validate_options(const Options& options) {
     }
     if (options.max_batch_slots < 0 || options.max_batch_slots > 64) {
         throw std::invalid_argument("--max-batch must be in [0, 64] (0 = auto)");
+    }
+    if (options.checkpoint_slots && (*options.checkpoint_slots < 0 || *options.checkpoint_slots > 32)) {
+        throw std::invalid_argument("--checkpoint-slots must be auto or 0..32");
     }
     if (options.itl_target_ms < 0) {
         throw std::invalid_argument("--itl-target-ms must be non-negative");

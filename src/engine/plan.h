@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -22,6 +23,7 @@ struct PoolPlanInput {
     models::BatchSpec spec{};
     draft::SlotCaps draft_caps{};
     int requested_max_batch_slots = 0;
+    std::optional<int> requested_checkpoint_slots;
     int target_ctx_tokens = 0;
     std::size_t free_vram_bytes = 0;
     std::size_t vram_reserve_bytes = std::size_t{320} << 20;
@@ -43,6 +45,7 @@ static_assert(std::is_trivially_copyable_v<PoolPlanResult>);
 
 struct RuntimePoolOptions {
     int requested_max_batch_slots = 0;
+    std::optional<int> requested_checkpoint_slots;
     int plan_recommended_max_slots = 0;
     int target_ctx_tokens = 0;
     std::size_t free_vram_bytes = 0;

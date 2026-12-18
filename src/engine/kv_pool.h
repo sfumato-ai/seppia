@@ -162,6 +162,8 @@ class KvPool {
                                          std::span<const tier::ImageDigest> images = {},
                                          bool is_intermediate = false);
 
+    void discard_checkpoint(int32_t checkpoint_slot);
+
     bool attach_tier_entry(std::span<const int32_t> prefix_tokens,
                            std::span<const tier::ImageDigest> images, uint64_t tenant_ns,
                            uint64_t tier_store_id);
@@ -215,6 +217,7 @@ class KvPool {
         uint64_t tenant_ns = 0;
         uint64_t tier_store_id = 0;
         uint64_t last_used_tick = 0;
+        uint64_t checkpoint_tick = 0;
         bool is_alive = false;
         bool is_in_evict_queue = false;
         bool is_intermediate_checkpoint = false;
@@ -308,6 +311,7 @@ class KvPool {
     int active_slot_count_ = 0;
     int alive_radix_nodes_ = 0;
     uint64_t lru_clock_ = 0;
+    uint64_t checkpoint_clock_ = 0;
     uint64_t admit_clock_ = 0;
     uint64_t prefix_queries_ = 0;
     uint64_t prefix_hit_tokens_ = 0;

@@ -168,6 +168,7 @@ struct EngineFlags {
     std::string kv_disk_budget;
     int min_park_tokens = 256;
     std::string max_batch;
+    std::string checkpoint_slots;
     std::string cache_isolation;
     int itl_target_ms = 0;
     std::string multi_slot_spec;
