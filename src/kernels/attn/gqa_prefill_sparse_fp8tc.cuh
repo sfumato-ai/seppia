@@ -217,7 +217,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     auto resolve_row = [&](int tile, int row, uint32_t& qm) -> int {
         return resolve_grouped_tok_u8(tile, row, n_u_tiles, n_unique, blocks_per_tile, cr_shift,
                                       cr_mask, min_tail, max_kv_end, pos0, qi_base, n_q, kv_len,
-                                      u_list, nullptr, qm);
+                                      u_list, qm);
     };
 
     auto stage_k_tile64 = [&](int tile) {

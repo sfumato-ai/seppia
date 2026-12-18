@@ -502,7 +502,8 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
         d_v(to_bf16(randn_bf16(rng, total_ctx * k_hkv * k_d, 0.5))),
         d_q(to_bf16(randn_bf16(rng, tokens * k_hq * k_d, 0.5))),
         d_g(to_bf16(randn_bf16(rng, tokens * k_hq * k_d, 0.8))),
-        d_out_pre(tokens * k_hq * k_d), d_out_dec(tokens * k_hq * k_d);
+        d_out_pre(tokens * k_hq * k_d), d_out_dec(tokens * k_hq * k_d), d_out_rerun(tokens * k_hq * k_d),
+        d_out_pos_dev(tokens * k_hq * k_d), d_out_pos_dev_rerun(tokens * k_hq * k_d);
     DeviceArray<int32_t> d_sel(sel_blocks);
     PackedKv kv_buf(fmt, total_ctx);
     kv_buf.pack(gpu, fmt, d_k.get(), d_v.get(), total_ctx);
@@ -513,6 +514,16 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     pre.top_blocks = top_blocks; pre.compress_ratio = k_qsa_r; pre.budget_tokens = budget;
     pre.out = d_out_pre.get(); pre.shape = k_shape;
     attn::gqa_prefill(pre, gpu.stream.get());
+    pre.out = d_out_rerun.get();
+    attn::gqa_prefill(pre, gpu.stream.get());
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
+    if (pos0 >= budget) {
+        pre.pos0 = 0; pre.pos_dev = d_pos.get();
+        pre.out = d_out_pos_dev.get();
+        attn::gqa_prefill(pre, gpu.stream.get());
+        pre.out = d_out_pos_dev_rerun.get();
+        attn::gqa_prefill(pre, gpu.stream.get());
+    }
 
     const std::size_t dec_ws = attn::gqa_decode_scratch_bytes(8, k_shape);
     DeviceArray<uint8_t> d_ws(dec_ws);
@@ -536,6 +547,13 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     const double rel = rel_l2(got_pre, ref_dec), cos = cosine(got_pre, ref_dec);
     std::printf("  %s_%s ctx=%d pos0=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
                 std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, rel, cos);
+    SEPPIA_TEST_CHECK(bf16_download(d_out_rerun) == got_pre);
+    if (pos0 >= budget) {
+        const auto got_pos_dev = bf16_download(d_out_pos_dev);
+        std::printf("    pos_dev: pre_vs_dec rel=%.5f\n", rel_l2(got_pos_dev, ref_dec));
+        SEPPIA_TEST_CHECK(bf16_download(d_out_pos_dev_rerun) == got_pos_dev);
+        SEPPIA_TEST_CHECK(rel_l2(got_pos_dev, ref_dec) < (fmt == kv::Format::fp8 ? 0.035 : 1e-2));
+    }
     if (fmt == kv::Format::fp8) {
         SEPPIA_TEST_CHECK(rel < 0.035 && cos > 0.999);
     } else {
@@ -569,6 +587,16 @@ void test_gqa_sparse_prod_budget(const GpuContext& gpu, kv::Format fmt, int tota
     }
     check_sparse_prefill_vs_decode(gpu, fmt, total_ctx, pos0, k_budget, sel,
                                    disjoint_4q ? "gqa_sparse_prod_disj" : "gqa_sparse_prod", rng);
+}
+
+void test_gqa_sparse_overlap(const GpuContext& gpu, kv::Format fmt, int total_ctx, int pos0, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_budget = 2048, k_tb = k_budget / k_qsa_r;
+    std::vector<int32_t> sel(static_cast<std::size_t>(total_ctx - pos0) * k_tb, -1);
+    for (std::size_t row = 0; row < sel.size(); row += k_tb)
+        for (int blk = 0, n = 0; blk < pos0 / k_qsa_r && n < k_tb; ++blk)
+            if (rng.uniform() < 0.25) sel[row + n++] = blk;
+    check_sparse_prefill_vs_decode(gpu, fmt, total_ctx, pos0, k_budget, sel, "gqa_sparse_overlap", rng);
 }
 
 void test_gqa_seal_step_multilayer(const GpuContext& gpu, kv::Format fmt, int layers, uint64_t seed) {
@@ -1899,6 +1927,8 @@ int main(int argc, char** argv) {
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 2176, 1920, false, 310);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2176, 1920, false, 311);
         test_gqa_sparse_prod_budget(gpu, kv::Format::int8, 2176, 1920, false, 315);
+        test_gqa_sparse_overlap(gpu, kv::Format::bf16, 8448, 8192, 317);
+        test_gqa_sparse_overlap(gpu, kv::Format::seal4, 17003, 16968, 318);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
         test_gqa_seal_step_multilayer(gpu, kv::Format::seal2, 17, 420);
