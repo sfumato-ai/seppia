@@ -3421,6 +3421,23 @@ void test_loop_checkpoint_all_kv_formats() {
         SEPPIA_TEST_CHECK(st_ext.reuse == ReuseMode::checkpoint);
         SEPPIA_TEST_EQ(st_ext.reused_tokens, 1024);
 
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().checkpoint_slots_used, 2);
+        std::vector<int32_t> split_a(1100);
+        for (int i = 0; i < 1100; ++i) split_a[static_cast<std::size_t>(i)] = 2000 + (i % 900);
+        std::vector<int32_t> split_b = split_a;
+        split_b[1050] = 3999;
+        const auto generate_split = [&](const std::vector<int32_t>& ids) {
+            Prompt prompt{.ids = ids};
+            prompt.checkpoint_splits = {1024, 0, 0, 0};
+            prompt.checkpoint_split_count = 1;
+            return loop.generate(prompt, 2, Sampling{.temperature = 0.0f}, {},
+                                 [](std::span<const int32_t>) { return true; });
+        };
+        (void)generate_split(split_a);
+        const GenerateStats st_split = generate_split(split_b);
+        SEPPIA_TEST_CHECK(st_split.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(st_split.reused_tokens, 1024);
+
         loop.clear_caches();
         const KvPoolStats cleared = loop.kv_pool().stats();
         SEPPIA_TEST_EQ(cleared.free_pages, initial_free);

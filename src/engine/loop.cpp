@@ -595,7 +595,6 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         std::max(0, active_req.target_prefill_tokens - active_req.prefill_pos);
     int chunk = std::max(0, max_chunk_tokens);
     int split_to_save = 0;
-    bool split_is_intermediate = true;
     int next_split_idx = active_req.next_checkpoint_split_idx;
     const int page_tokens = kv_pool_.config().page_tokens;
     const image::GridSpec vision_grid = runtime_.vision_grid();
@@ -648,7 +647,6 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
             if (aligned_end <= end_next) {
                 if (aligned_end < end_next) chunk = aligned_end - active_req.prefill_pos;
                 split_to_save = aligned_end;
-                split_is_intermediate = false;
             }
         }
     }
@@ -659,7 +657,6 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         .next_pos = next_pos,
         .split_to_save = split_to_save,
         .next_split_idx = next_split_idx,
-        .split_is_intermediate = split_is_intermediate,
         .is_final = (next_pos >= active_req.target_prefill_tokens),
     };
 }
@@ -715,9 +712,8 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         }
         const std::span<const int32_t> split_prefix(
             active_req.all_tokens.data(), static_cast<std::size_t>(split.split_to_save));
-        const auto ck = kv_pool_.attach_checkpoint(
-            active_req.slot_id, split_prefix, active_req.req->image_digests,
-            split.split_is_intermediate);
+        const auto ck = kv_pool_.attach_checkpoint(active_req.slot_id, split_prefix,
+                                                   active_req.req->image_digests);
         if (ck.evicted.has_value()) {
             const uint64_t eff_tenant =
                 tier::effective_tenant_ns(cfg_.cache_isolation, active_req.req->tenant_ns);
