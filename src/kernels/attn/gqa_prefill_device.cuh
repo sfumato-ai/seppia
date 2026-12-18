@@ -45,6 +45,8 @@ static_assert(GqaSparseGroupedSmem<false>::k_bytes <= 33792);
 static_assert(GqaSparseGroupedSmem<true>::k_bytes <= 28672);
 static_assert(GqaSparseGroupedSmem<true>::k_buf_bytes == 4096 * sizeof(uint32_t));
 static_assert(GqaSparseGroupedSmem<false>::k_tile_bytes == k_pf_nw * 2 * k_gqa_d * sizeof(float));
+static_assert(GqaSparseGroupedSmem<false>::k_ulist_bytes ==
+              k_pf_nw * k_qsa_grouped_max_top_blocks * sizeof(uint32_t));
 
 inline constexpr int k_pf_u8_nw = 8;
 inline constexpr int k_pf_u8_nt = k_pf_u8_nw * 32;

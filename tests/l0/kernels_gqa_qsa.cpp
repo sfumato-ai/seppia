@@ -503,7 +503,8 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
         d_v(to_bf16(randn_bf16(rng, total_ctx * k_hkv * k_d, 0.5))),
         d_q(to_bf16(randn_bf16(rng, tokens * k_hq * k_d, 0.5))),
         d_g(to_bf16(randn_bf16(rng, tokens * k_hq * k_d, 0.8))),
-        d_out_pre(tokens * k_hq * k_d), d_out_dec(tokens * k_hq * k_d), d_out_rerun(tokens * k_hq * k_d);
+        d_out_pre(tokens * k_hq * k_d), d_out_dec(tokens * k_hq * k_d), d_out_rerun(tokens * k_hq * k_d),
+        d_out_pos_dev(tokens * k_hq * k_d), d_out_pos_dev_rerun(tokens * k_hq * k_d);
     DeviceArray<int32_t> d_sel(sel_blocks);
     PackedKv kv_buf(fmt, total_ctx);
     kv_buf.pack(gpu, fmt, d_k.get(), d_v.get(), total_ctx);
@@ -516,6 +517,14 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     attn::gqa_prefill(pre, gpu.stream.get());
     pre.out = d_out_rerun.get();
     attn::gqa_prefill(pre, gpu.stream.get());
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
+    if (pos0 >= budget) {
+        pre.pos0 = 0; pre.pos_dev = d_pos.get();
+        pre.out = d_out_pos_dev.get();
+        attn::gqa_prefill(pre, gpu.stream.get());
+        pre.out = d_out_pos_dev_rerun.get();
+        attn::gqa_prefill(pre, gpu.stream.get());
+    }
 
     const std::size_t dec_ws = attn::gqa_decode_scratch_bytes(8, k_shape);
     DeviceArray<uint8_t> d_ws(dec_ws);
@@ -540,6 +549,12 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     std::printf("  %s_%s ctx=%d pos0=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
                 std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, rel, cos);
     SEPPIA_TEST_CHECK(bf16_download(d_out_rerun) == got_pre);
+    if (pos0 >= budget) {
+        const auto got_pos_dev = bf16_download(d_out_pos_dev);
+        std::printf("    pos_dev: pre_vs_dec rel=%.5f\n", rel_l2(got_pos_dev, ref_dec));
+        SEPPIA_TEST_CHECK(bf16_download(d_out_pos_dev_rerun) == got_pos_dev);
+        SEPPIA_TEST_CHECK(rel_l2(got_pos_dev, ref_dec) < (fmt == kv::Format::fp8 ? 0.035 : 1e-2));
+    }
     if (fmt == kv::Format::fp8) {
         SEPPIA_TEST_CHECK(rel < 0.035 && cos > 0.999);
     } else {
