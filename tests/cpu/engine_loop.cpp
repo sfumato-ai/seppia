@@ -3373,6 +3373,24 @@ void test_loop_checkpoint_all_kv_formats() {
         SEPPIA_TEST_CHECK(st_ext.reuse == ReuseMode::checkpoint);
         SEPPIA_TEST_EQ(st_ext.reused_tokens, 1024);
 
+        std::vector<int32_t> marked_q1(1100), marked_q2(1100);
+        for (int i = 0; i < 1100; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            marked_q1[idx] = (i < 1024) ? 2000 + (i % 900) : 3000 + (i % 50);
+            marked_q2[idx] = (i < 1024) ? 2000 + (i % 900) : 3500 + (i % 50);
+        }
+        const auto generate_marked = [&](const std::vector<int32_t>& ids) {
+            Prompt marked{.ids = ids};
+            marked.checkpoint_splits = {1024, 0, 0, 0};
+            marked.checkpoint_split_count = 1;
+            return loop.generate(marked, 2, Sampling{.temperature = 0.0f}, {},
+                                 [](std::span<const int32_t>) { return true; });
+        };
+        (void)generate_marked(marked_q1);
+        const GenerateStats st_marked = generate_marked(marked_q2);
+        SEPPIA_TEST_CHECK(st_marked.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(st_marked.reused_tokens, 1024);
+
         loop.clear_caches();
         const KvPoolStats cleared = loop.kv_pool().stats();
         SEPPIA_TEST_EQ(cleared.free_pages, initial_free);
