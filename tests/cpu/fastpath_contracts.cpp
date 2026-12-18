@@ -1,8 +1,8 @@
 #include "cli/args.h"
-#include "core/os.h"
 #include "core/perf.h"
 #include "engine/fake.h"
 #include "engine/options.h"
+#include "engine/plan.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/batch.h"
 #include "models/common/head_policy.h"
@@ -16,7 +16,6 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
-#include <array>
 #include <atomic>
 #include <barrier>
 #include <cstdint>
@@ -33,17 +32,28 @@ using Json = nlohmann::json;
 
 struct ScopedStrictFastpathReset {
     bool prev = perf::strict_fastpath();
-    bool prev_echo = true;
     explicit ScopedStrictFastpathReset(bool strict_val) noexcept {
         perf::set_console_echo(false);
         perf::set_strict_fastpath(strict_val);
     }
     ~ScopedStrictFastpathReset() noexcept {
         perf::set_strict_fastpath(prev);
-        perf::set_console_echo(prev_echo);
+        perf::set_console_echo(true);
         perf::state().reset();
     }
 };
+
+bool strict_emit_throws(const perf::RequestScope& sc, std::string_view expected_substr) {
+    perf::set_strict_fastpath(true);
+    bool threw = false;
+    try {
+        perf::emit(sc, perf::Summary{});
+    } catch (const std::runtime_error& e) {
+        threw = std::string_view(e.what()).find(expected_substr) != std::string_view::npos;
+    }
+    perf::set_strict_fastpath(false);
+    return threw;
+}
 
 void test_registered_model_family_contracts() {
     const std::span<const models::Family> fams = models::families();
@@ -76,104 +86,21 @@ void test_registered_model_family_contracts() {
     SEPPIA_TEST_CHECK(checked_default_cfgs >= 3);
 }
 
-void test_mega_graph_gating_matrix_and_perf_reasons() {
+void test_mega_graph_head_policy_and_strict_fastpath() {
     ScopedStrictFastpathReset guard(false);
 
-    {
-        perf::state().reset();
-        const models::MegaGraphQuery base{};
-        const models::MegaGraphDecision d = models::eval_mega_graph_gate(base);
-        SEPPIA_TEST_CHECK(d.allow_mega);
-        SEPPIA_TEST_CHECK(!d.is_warn);
-        SEPPIA_TEST_EQ(std::string_view(d.reason), std::string_view(""));
+    const models::SoloConstraintGate unconstrained =
+        models::eval_solo_constraint_gate(nullptr, 64, 8, 15, 16);
+    SEPPIA_TEST_CHECK(!unconstrained.constrain_round);
+    SEPPIA_TEST_CHECK(unconstrained.allow_mega);
+    SEPPIA_TEST_CHECK(unconstrained.allow_wide);
+    SEPPIA_TEST_CHECK(unconstrained.allow_cascade);
 
-        perf::EnginePerf ep{};
-        perf::RequestScope sc(&ep);
-        models::record_mega_graph_decision(d);
-        const std::string line = perf::format_summary(sc, perf::Summary{});
-        SEPPIA_TEST_CHECK(line.find("mega_graph=ON(replays=1)") != std::string::npos);
-        SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
-    }
-
-    struct DisableCase {
-        const char* label;
-        models::MegaGraphQuery query;
-        const char* expected_reason;
-        bool expected_warn;
-    };
-
-    const auto make_case = [](const char* label, auto mutate, const char* expected_reason,
-                              bool expected_warn) {
-        models::MegaGraphQuery q{};
-        mutate(q);
-        return DisableCase{label, q, expected_reason, expected_warn};
-    };
-
-    const std::array<DisableCase, 12> cases = {{
-        make_case("embed_on_host", [](auto& q) { q.embed_on_host = true; }, "embed_on_host", true),
-        make_case("ple_without_uva", [](auto& q) { q.ple_without_uva = true; }, "ple_without_uva",
-                  true),
-        make_case("non_mega_head", [](auto& q) { q.can_mega_head = false; }, "non_mega_head", true),
-        make_case("softcap", [](auto& q) { q.has_softcap = true; }, "softcap", false),
-        make_case("seal_kv", [](auto& q) { q.is_sealed_kv = true; }, "seal_kv", false),
-        make_case("logit_modifiers", [](auto& q) { q.has_logit_modifiers = true; },
-                  "logit_modifiers", false),
-        make_case("top_k_zero_sampled",
-                  [](auto& q) {
-                      q.temperature = 0.8f;
-                      q.top_k = 0;
-                  },
-                  "top_k_out_of_range", false),
-        make_case("top_k_too_large",
-                  [](auto& q) {
-                      q.temperature = 0.8f;
-                      q.top_k = 128;
-                  },
-                  "top_k_out_of_range", false),
-        make_case("width_gt_8", [](auto& q) { q.verify_width = 16; }, "width_exceeds_mega", false),
-        make_case("slot_id_gt_0", [](auto& q) { q.slot_id = 1; }, "multislot", false),
-        make_case("constraint", [](auto& q) { q.constraint_blocks_mega = true; }, "constraint",
-                  false),
-        make_case("drafter_no_tree", [](auto& q) { q.drafter_supports_tree = false; },
-                  "drafter_no_tree", false),
-    }};
-
-    for (const DisableCase& tc : cases) {
-        perf::state().reset();
-        const models::MegaGraphDecision d = models::eval_mega_graph_gate(tc.query);
-        SEPPIA_TEST_CHECK(!d.allow_mega);
-        SEPPIA_TEST_CHECK(d.reason != nullptr && std::string_view(d.reason).size() > 0);
-        SEPPIA_TEST_EQ(std::string_view(d.reason), std::string_view(tc.expected_reason));
-        SEPPIA_TEST_EQ(d.is_warn, tc.expected_warn);
-
-        perf::EnginePerf ep{};
-        perf::RequestScope sc(&ep);
-        models::record_mega_graph_decision(d);
-        const std::string expected_token = std::string("mega_graph=OFF(") + tc.expected_reason + ")";
-        const std::string summary = perf::format_summary(sc, perf::Summary{});
-        const std::string warns = perf::format_warnings(sc);
-        SEPPIA_TEST_CHECK(summary.find(expected_token) != std::string::npos);
-        if (tc.expected_warn) {
-            SEPPIA_TEST_CHECK(warns.find(expected_token) != std::string::npos);
-        } else {
-            SEPPIA_TEST_CHECK(warns.empty());
-        }
-
-        perf::set_strict_fastpath(true);
-        bool threw = false;
-        try {
-            perf::emit(sc, perf::Summary{});
-        } catch (const std::runtime_error& e) {
-            threw = std::string_view(e.what()).find("strict_fastpath") != std::string_view::npos;
-        }
-        perf::set_strict_fastpath(false);
-        SEPPIA_TEST_EQ(threw, tc.expected_warn);
-    }
-
-    models::MegaGraphQuery sampled_ok{};
-    sampled_ok.temperature = 0.7f;
-    sampled_ok.top_k = 32;
-    SEPPIA_TEST_CHECK(models::eval_mega_graph_gate(sampled_ok).allow_mega);
+    const models::SoloConstraintGate short_rem =
+        models::eval_solo_constraint_gate(nullptr, 4, 8, 15, 16);
+    SEPPIA_TEST_CHECK(!short_rem.allow_mega);
+    SEPPIA_TEST_CHECK(!short_rem.allow_wide);
+    SEPPIA_TEST_CHECK(!short_rem.allow_cascade);
 
     models::HeadQuery hq{};
     hq.m = 8;
@@ -185,36 +112,57 @@ void test_mega_graph_gating_matrix_and_perf_reasons() {
     SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::dense_logits);
     hq.has_s8tc_q6k = true;
     SEPPIA_TEST_EQ(models::select_head_path(hq), models::HeadPath::s8tc_q6k_topk);
+
+    {
+        perf::EnginePerf ep{};
+        perf::RequestScope sc(&ep);
+        perf::state().record_mega_graph(true);
+        const std::string line = perf::format_summary(sc, perf::Summary{});
+        SEPPIA_TEST_CHECK(line.find("mega_graph=ON(replays=1)") != std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
+        SEPPIA_TEST_CHECK(!strict_emit_throws(sc, "strict_fastpath"));
+    }
+
+    {
+        perf::EnginePerf ep{};
+        perf::RequestScope sc(&ep);
+        perf::state().record_mega_graph(false, "constraint", false);
+        const std::string line = perf::format_summary(sc, perf::Summary{});
+        SEPPIA_TEST_CHECK(line.find("mega_graph=OFF(constraint)") != std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
+        SEPPIA_TEST_CHECK(!strict_emit_throws(sc, "strict_fastpath"));
+    }
+
+    {
+        perf::EnginePerf ep{};
+        perf::RequestScope sc(&ep);
+        perf::state().record_mega_graph(false, "non_mega_head", true);
+        const std::string line = perf::format_summary(sc, perf::Summary{});
+        const std::string warns = perf::format_warnings(sc);
+        SEPPIA_TEST_CHECK(line.find("mega_graph=OFF(non_mega_head)") != std::string::npos);
+        SEPPIA_TEST_CHECK(warns.find("mega_graph=OFF(non_mega_head)") != std::string::npos);
+        SEPPIA_TEST_CHECK(strict_emit_throws(sc, "mega_graph=OFF(non_mega_head)"));
+    }
 }
 
 void test_l2_persist_telemetry_strict_flag_and_http_exposure() {
     ScopedStrictFastpathReset guard(false);
 
     {
-        perf::state().reset();
         perf::EnginePerf ep{};
         perf::RequestScope sc(&ep);
         perf::state().l2_persist.hit(true);
-        const std::string line = perf::format_summary(sc, perf::Summary{});
-        SEPPIA_TEST_CHECK(line.find("l2_persist=ON") != std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_summary(sc, perf::Summary{}).find("l2_persist=ON") !=
+                          std::string::npos);
         SEPPIA_TEST_CHECK(perf::format_warnings(sc).empty());
 
         perf::state().l2_persist.hit(false, "apply_failed", true);
-        const std::string line_off = perf::format_summary(sc, perf::Summary{});
-        const std::string warns = perf::format_warnings(sc);
-        SEPPIA_TEST_CHECK(line_off.find("l2_persist=OFF(apply_failed)") != std::string::npos);
-        SEPPIA_TEST_CHECK(warns.find("l2_persist=OFF(apply_failed)") != std::string::npos);
-
-        perf::set_strict_fastpath(true);
-        bool threw = false;
-        try {
-            perf::emit(sc, perf::Summary{});
-        } catch (const std::runtime_error& e) {
-            threw = std::string_view(e.what()).find("l2_persist=OFF(apply_failed)") !=
-                    std::string_view::npos;
-        }
-        perf::set_strict_fastpath(false);
-        SEPPIA_TEST_CHECK(threw);
+        SEPPIA_TEST_CHECK(
+            perf::format_summary(sc, perf::Summary{}).find("l2_persist=OFF(apply_failed)") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(sc).find("l2_persist=OFF(apply_failed)") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(strict_emit_throws(sc, "l2_persist=OFF(apply_failed)"));
     }
 
     const auto parse_engine = [](std::initializer_list<const char*> args_in) {
@@ -263,10 +211,12 @@ void test_l2_persist_telemetry_strict_flag_and_http_exposure() {
         SEPPIA_TEST_EQ(stats.at("batch").at("max").get<int>(), 16);
 
         const auto mres = test::get_raw(ts.cli, "/metrics");
-        SEPPIA_TEST_CHECK(mres.body.find("seppia_perf_gate_active{model=\"contract-test\",gate=\"mega_graph\"} 1") !=
-                          std::string::npos);
-        SEPPIA_TEST_CHECK(mres.body.find("seppia_perf_gate_active{model=\"contract-test\",gate=\"l2_persist\"} 1") !=
-                          std::string::npos);
+        SEPPIA_TEST_CHECK(
+            mres.body.find("seppia_perf_gate_active{model=\"contract-test\",gate=\"mega_graph\"} 1") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            mres.body.find("seppia_perf_gate_active{model=\"contract-test\",gate=\"l2_persist\"} 1") !=
+            std::string::npos);
     }
 }
 
@@ -286,6 +236,17 @@ void test_batch_spec_contract_invariants() {
     SEPPIA_TEST_CHECK(ok.supports_batching());
 
     {
+        models::BatchSpec shrunk = ok;
+        shrunk.max_slots = 4;
+        shrunk.recommended_max_slots = 32;
+        SEPPIA_TEST_CHECK(models::validate_batch_spec(shrunk) == nullptr);
+        plan::PoolPlanInput in{};
+        in.spec = shrunk;
+        in.target_ctx_tokens = 1024;
+        in.free_vram_bytes = std::size_t{1} << 30;
+        SEPPIA_TEST_CHECK(plan::pool(in).pool.max_slots <= shrunk.max_slots);
+    }
+    {
         models::BatchSpec bad = ok;
         bad.supports_device_drafts = false;
         bad.supports_batch_trees = true;
@@ -293,7 +254,7 @@ void test_batch_spec_contract_invariants() {
     }
     {
         models::BatchSpec bad = ok;
-        bad.recommended_max_slots = 64;
+        bad.recommended_max_slots = 0;
         SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
     }
     {
@@ -337,10 +298,8 @@ void test_perf_gates_multithreaded_tsan() {
                 sync_point.arrive_and_wait();
                 for (int i = 0; i < k_iters; ++i) {
                     perf::RequestScope sc(&ep);
-                    models::MegaGraphQuery q{};
-                    if ((t + i) % 3 == 0) q.has_softcap = true;
-                    const models::MegaGraphDecision d = models::eval_mega_graph_gate(q);
-                    models::record_mega_graph_decision(d);
+                    const bool active = ((t + i) % 3) != 0;
+                    perf::state().record_mega_graph(active, active ? "" : "constraint", false);
                     perf::state().l2_persist.hit((t & 1) == 0, "disabled by profile", false);
                     const std::string s = perf::format_summary(sc, perf::Summary{});
                     if (s.find("mega_graph=") == std::string::npos ||
@@ -364,7 +323,7 @@ void test_perf_gates_multithreaded_tsan() {
 
 int main() {
     test_registered_model_family_contracts();
-    test_mega_graph_gating_matrix_and_perf_reasons();
+    test_mega_graph_head_policy_and_strict_fastpath();
     test_l2_persist_telemetry_strict_flag_and_http_exposure();
     test_batch_spec_contract_invariants();
     test_perf_gates_multithreaded_tsan();

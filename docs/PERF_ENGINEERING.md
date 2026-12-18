@@ -78,7 +78,7 @@ python3 scripts/perf_lint.py --report
 - `hot-stack-h2d`: `cudaMemcpyAsync(..., cudaMemcpyHostToDevice, ...)` inside hot model execution files (`forward`, `batch`, `spec`, `mtp`, `mtp_slots`, `decode`, `prefill`) copying from a local stack scalar, `const T&` host param, `std::array`, or `std::vector` instead of a persistent pinned/mapped host buffer.
 - `hot-device-buffer-alloc`: sized `cuda::DeviceBuffer(...)` construction inside hot model execution functions (hidden synchronous `cudaMalloc`/`cudaFree`).
 - `dead-l2-persist-member`: `L2PersistPartition` member declared in a model family header that is never constructed or applied via `apply_l2_access_window()`.
-- `silent-graph-disable`: silent `graphs_enabled_ = false`, `solo_drafter_mega = false`, or hardcoded `supports_device_drafts = false` without `perf::state()` reason telemetry.
+- `silent-graph-disable`: silent `graphs_enabled_ = false`, `solo_drafter_mega`/`use_mega = false`, or hardcoded `supports_device_drafts = false` without `perf::state()` reason telemetry.
 - `paged-runtime-missing-copy-kv-pages`: paged `ModelRuntime` overriding `set_slot_pages()` without overriding `copy_kv_pages()`.
 
 ### Zero-Pragma Cold-Path Helpers

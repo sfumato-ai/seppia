@@ -399,10 +399,27 @@ def test_model_fastpath_contract_rules() -> None:
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, host_toks.data(), 16, cudaMemcpyHostToDevice, s));",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, &tok, 4, cudaMemcpyHostToDevice, s));",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, &si.new_page_id, 4, cudaMemcpyHostToDevice, s));",
-                    "  StepInDev& in = stage_deferred_in();",
+                    "  StepInDev &in = stage_deferred_in();",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, &in.tree_spec, 64, cudaMemcpyHostToDevice, s));",
                     "  perf::state().note(\"pageable_h2d\", \"explicit fallback\");",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, host_toks.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "}",
+                    "void BadRuntime::decode_comment_bypass(int32_t tok, cudaStream_t s) {",
+                    "  // pageable_h2d comment must NOT suppress hot-stack-h2d",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &tok, 4, cudaMemcpyHostToDevice, s));",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/forward.cpp",
+            "\n".join(
+                [
+                    "void GoodRuntime::decode_staged(cudaStream_t s) {",
+                    "  StepInDev &in = stage_deferred_in();",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &in.tree_spec, 64, cudaMemcpyHostToDevice, s));",
                     "}",
                 ]
             )
@@ -455,7 +472,7 @@ def test_model_fastpath_contract_rules() -> None:
             + "\n",
         )
 
-        # 5. silent-graph-disable
+        # 5. silent-graph-disable (including comment-bypass resistance & use_mega = false)
         write_case(
             root,
             "src/models/badfam/batch.cpp",
@@ -465,8 +482,9 @@ def test_model_fastpath_contract_rules() -> None:
                     "  graphs_enabled_ = false;",
                     "}",
                     "void BadRuntime::step_batch(int slot_id) {",
+                    "  // perf::state().note(\"graph_bypass\", \"commented out must not silence\");",
                     "  if (slot_id > 0) graphs_enabled_ = false;",
-                    "  solo_drafter_mega = false;",
+                    "  use_mega = false;",
                     "}",
                     "BatchSpec BadRuntime::batch_spec() const {",
                     "  return BatchSpec{.supports_device_drafts = false};",
@@ -493,13 +511,14 @@ def test_model_fastpath_contract_rules() -> None:
             ("src/models/badfam/forward.cpp", 9),
             ("src/models/badfam/forward.cpp", 10),
             ("src/models/badfam/forward.cpp", 11),
+            ("src/models/badfam/forward.cpp", 19),
         ], by_rule
         assert by_rule.get("dead-l2-persist-member") == [("src/models/badfam/internal.h", 2)], by_rule
         assert by_rule.get("paged-runtime-missing-copy-kv-pages") == [("src/models/badfam/internal.h", 5)], by_rule
         assert by_rule.get("silent-graph-disable") == [
-            ("src/models/badfam/batch.cpp", 5),
             ("src/models/badfam/batch.cpp", 6),
-            ("src/models/badfam/batch.cpp", 9),
+            ("src/models/badfam/batch.cpp", 7),
+            ("src/models/badfam/batch.cpp", 10),
         ], by_rule
         assert not [f for f in findings if f.file.startswith("src/models/goodfam/")], findings
 

@@ -196,7 +196,6 @@ SETUP_FN_PREFIX_RE = re.compile(
     r"^(?:init_|allocate_|alloc_|ensure_|load_|upload_|reserve_|create_|setup_|build_|prepare_|warm_|make_)"
 )
 EAGER_FN_NAME_RE = re.compile(r"(?:^|::)(?:~|run_step_eager\b|.*_eager\b)")
-FUNC_DEF_HEADER_RE = re.compile(r"([A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{")
 MEMCPY_ASYNC_RE = re.compile(r"\bcudaMemcpyAsync\s*\(")
 DEVICE_BUF_ALLOC_RE = re.compile(
     r"\b(?:cuda::)?DeviceBuffer\s*(?:([A-Za-z_]\w*)\s*)?([({])"
@@ -205,8 +204,8 @@ STACK_CONTAINER_DECL_RE = re.compile(
     r"\bstd::(?:array|vector)\s*<[^;{}]+>\s+(?:const\s+)?([A-Za-z_]\w*)\b"
 )
 STACK_SCALAR_OR_REF_DECL_RE = re.compile(
-    r"(?:^|[;{}])\s*(?:const\s+)?(?:std::)?(?:int\d*_t|uint\d*_t|size_t|int|float|double|bool|char|long|short|auto|[A-Za-z_][\w:]*)"
-    r"(\s*[&*])?\s+(?:const\s+)?([A-Za-z_]\w*)\s*(?:=([^;{}]*)|[({;])"
+    r"(?:^|[;{}])\s*(?:const\s+)?(?:std::)?[A-Za-z_][\w:]*(?:\s*([&*])\s*|\s+)"
+    r"(?:const\s+)?([A-Za-z_]\w*)\s*(?:=([^;{}]*)|[({;])"
 )
 L2_PERSIST_MEMBER_RE = re.compile(r"\b(?:cuda::)?L2PersistPartition\s+([A-Za-z_]\w*)\s*(?:\{\s*\})?\s*;")
 L2_PERSIST_CTOR_RE = re.compile(r"\b(?:cuda::)?L2PersistPartition\s*\(\s*[^)\s]")
@@ -214,7 +213,7 @@ L2_APPLY_WINDOW_RE = re.compile(r"\bapply_l2_access_window\s*\(")
 SILENT_GRAPHS_OFF_RE = re.compile(
     r"\bgraphs_enabled_\s*=\s*(?:false\b|[^;\n]*\?[^:;\n]*:\s*false\b)"
 )
-SILENT_MEGA_OFF_RE = re.compile(r"\bsolo_drafter_mega\s*=\s*false\b")
+SILENT_MEGA_OFF_RE = re.compile(r"\b(?:solo_drafter_mega|use_mega)\s*=\s*false\b")
 SILENT_DEVICE_DRAFTS_OFF_RE = re.compile(
     r"(?:\.\s*supports_device_drafts\s*=\s*false\b|bool\s+supports_device_drafts\s*\([^)]*\)[^{;]*\{\s*return\s+false\s*;\s*\})"
 )
@@ -230,7 +229,7 @@ GRAPH_TELEMETRY_TOKENS = (
     "batch_tree.hit",
     "l2_persist.hit",
 )
-PINNED_REF_HINT_RE = re.compile(r"\b(?:pinned|stage_|in_host|out_host|host_buf|step_io)\b", re.IGNORECASE)
+PINNED_REF_HINT_RE = re.compile(r"\b(?:pinned|stage_\w*|in_host|out_host|host_buf|step_io)\b", re.IGNORECASE)
 SET_SLOT_PAGES_OVERRIDE_RE = re.compile(r"\bset_slot_pages\s*\([^)]*\)\s*override\b")
 COPY_KV_PAGES_OVERRIDE_RE = re.compile(r"\bcopy_kv_pages\s*\([^)]*\)\s*override\b")
 
@@ -868,11 +867,8 @@ def index_host_functions(masked: str) -> list[HostFunc]:
     while i < n:
         ch = masked[i]
         if ch == "{":
-            # Check if this '{' opens a function body (at namespace depth <= 2)
-            if depth <= 2:
-                header_lo = max(0, i - 640)
-                prefix = masked[header_lo:i]
-                # Trim back to last statement/block boundary
+            if depth <= 3:
+                prefix = masked[max(0, i - 640) : i]
                 cut = max(prefix.rfind(";"), prefix.rfind("}"), prefix.rfind("{"))
                 cand = prefix[cut + 1 :].strip()
                 if (
@@ -881,20 +877,19 @@ def index_host_functions(masked: str) -> list[HostFunc]:
                     and ")" in cand
                     and "(" in cand
                 ):
-                    close_p = cand.rfind(")")
-                    # Walk back to matching '('
+                    sig = re.sub(r"\)\s*(?:noexcept\s*)?:\s*.*$", ")", cand, flags=re.S)
+                    close_p = sig.rfind(")")
                     pdepth = 1
                     k = close_p - 1
                     while k >= 0 and pdepth > 0:
-                        if cand[k] == ")":
+                        if sig[k] == ")":
                             pdepth += 1
-                        elif cand[k] == "(":
+                        elif sig[k] == "(":
                             pdepth -= 1
                         k -= 1
                     if pdepth == 0:
                         open_p = k + 1
-                        before_p = cand[:open_p].rstrip()
-                        nm = re.search(r"([A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)*)\s*$", before_p)
+                        nm = re.search(r"([A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)*)\s*$", sig[:open_p].rstrip())
                         if nm:
                             qual = nm.group(1)
                             short = qual.rsplit("::", 1)[-1]
@@ -903,7 +898,7 @@ def index_host_functions(masked: str) -> list[HostFunc]:
                                 start_ln = masked.count("\n", 0, i) + 1
                                 end_ln = masked.count("\n", 0, body_end) + 1
                                 funcs.append(
-                                    HostFunc(qual, short, cand[open_p + 1 : close_p], i, body_end, start_ln, end_ln)
+                                    HostFunc(qual, short, sig[open_p + 1 : close_p], i, body_end, start_ln, end_ln)
                                 )
                                 i = body_end
                                 continue
@@ -970,13 +965,11 @@ def find_model_fastpath_hazards(
                     )
 
     host_funcs = index_host_functions(masked)
+    cf_lines = comment_free.split("\n")
 
-    # 2 & 3. hot-stack-h2d and hot-device-buffer-alloc in hot model execution files
     if fname in MODEL_HOT_BASENAMES:
-        # 2. hot-stack-h2d
         for m in MEMCPY_ASYNC_RE.finditer(masked):
-            open_pos = m.end() - 1
-            args, call_end = _split_call_args(masked, open_pos)
+            args, _ = _split_call_args(masked, m.end() - 1)
             if len(args) < 4 or "cudaMemcpyHostToDevice" not in args[3]:
                 continue
             ln = masked.count("\n", 0, m.start()) + 1
@@ -985,24 +978,21 @@ def find_model_fastpath_hazards(
             fn = _enclosing_host_func(host_funcs, m.start())
             if _is_setup_function(fn):
                 continue
-            # Explicit pageable fallback note within enclosing function marks an intentional fallback
             fn_lo = (fn.start_line - 1) if fn else 0
-            fn_hi = fn.end_line if fn else len(raw_lines)
+            fn_hi = min(len(cf_lines), fn.end_line if fn else len(cf_lines))
             note_lo = max(fn_lo, ln - 1 - 10)
             note_hi = min(fn_hi, ln - 1 + 3)
-            if any("pageable_h2d" in raw_lines[j] for j in range(note_lo, note_hi)):
+            if any("pageable_h2d" in cf_lines[j] for j in range(note_lo, note_hi)):
                 continue
 
             src = args[1].strip()
             body_prefix = masked[fn.body_start : m.start()] if fn else masked[: m.start()]
             params_str = fn.params if fn else ""
 
-            # Case A: local std::array / std::vector .data()
             dm = re.match(r"^([A-Za-z_]\w*)\s*\.\s*data\s*\(\s*\)", src)
             if dm:
                 var = dm.group(1)
-                stack_containers = {cm.group(1) for cm in STACK_CONTAINER_DECL_RE.finditer(body_prefix)}
-                if var in stack_containers:
+                if var in {cm.group(1) for cm in STACK_CONTAINER_DECL_RE.finditer(body_prefix)}:
                     findings.append(
                         Finding(
                             rel,
@@ -1014,13 +1004,11 @@ def find_model_fastpath_hazards(
                     )
                     continue
 
-            # Case B: &local or &local.field (excluding pointers/pinned staging references)
             am = re.match(r"^&\s*([A-Za-z_]\w*)((?:\.[A-Za-z_]\w*|\[[^\]]*\])*)$", src)
             if am:
                 var = am.group(1)
                 if PINNED_REF_HINT_RE.search(src) or var in ("state_", "scratch_", "weights_"):
                     continue
-                # Inspect local decl or param decl for `var`
                 is_pinned_ref = False
                 is_local_or_host_ref = False
                 for dm2 in STACK_SCALAR_OR_REF_DECL_RE.finditer(body_prefix):
@@ -1028,17 +1016,11 @@ def find_model_fastpath_hazards(
                         continue
                     ptr_or_ref = (dm2.group(1) or "").strip()
                     init_expr = (dm2.group(3) or "").strip()
-                    if ptr_or_ref == "*":
+                    if ptr_or_ref == "*" or (ptr_or_ref == "&" and PINNED_REF_HINT_RE.search(init_expr)):
                         is_pinned_ref = True
-                    elif ptr_or_ref == "&":
-                        if PINNED_REF_HINT_RE.search(init_expr):
-                            is_pinned_ref = True
-                        else:
-                            is_local_or_host_ref = True
                     else:
                         is_local_or_host_ref = True
                 if not is_local_or_host_ref and not is_pinned_ref:
-                    # Check if `var` is a by-value scalar/struct or const-ref host parameter of this function
                     pm = re.search(rf"(?:^|,)\s*([^,]*?)\b{re.escape(var)}\b\s*(?:=|,|$)", params_str)
                     if pm:
                         ptype = pm.group(1)
@@ -1057,18 +1039,11 @@ def find_model_fastpath_hazards(
                         )
                     )
 
-        # 3. hot-device-buffer-alloc
         for m in DEVICE_BUF_ALLOC_RE.finditer(masked):
             open_pos = m.end() - 1
             open_ch = m.group(2)
-            close_ch = ")" if open_ch == "(" else "}"
-            close_pos = _skip_balanced(masked, open_pos, open_ch, close_ch)
-            inner = masked[open_pos + 1 : max(open_pos + 1, close_pos - 1)].strip()
-            if not inner:
-                continue
-            # Skip function parameter/return declarations like `foo(cuda::DeviceBuffer buf)`
-            before = masked[max(0, m.start() - 32) : m.start()].rstrip()
-            if before.endswith(("std::vector<", "optional<", "unique_ptr<", "shared_ptr<")):
+            close_pos = _skip_balanced(masked, open_pos, open_ch, ")" if open_ch == "(" else "}")
+            if not masked[open_pos + 1 : max(open_pos + 1, close_pos - 1)].strip():
                 continue
             ln = masked.count("\n", 0, m.start()) + 1
             if is_allowed(raw_lines, ln - 1):
@@ -1086,47 +1061,32 @@ def find_model_fastpath_hazards(
                 )
             )
 
-    # 4. silent-graph-disable across model .cpp files
-    mk_lines = masked.split("\n")
-    line_offsets: list[int] = []
-    off = 0
-    for l in mk_lines:
-        line_offsets.append(off)
-        off += len(l) + 1
-
     def has_fn_telemetry(idx_line: int, fn: HostFunc | None) -> bool:
         lo = max((fn.start_line - 1) if fn else 0, idx_line - 10)
-        hi = min(fn.end_line if fn else len(raw_lines), idx_line + 8)
-        return any(any(tok in raw_lines[j] for tok in GRAPH_TELEMETRY_TOKENS) for j in range(lo, hi))
+        hi = min(len(cf_lines), fn.end_line if fn else len(cf_lines), idx_line + 8)
+        return any(any(tok in cf_lines[j] for tok in GRAPH_TELEMETRY_TOKENS) for j in range(lo, hi))
 
-    for idx, code in enumerate(mk_lines):
-        if not code.strip():
-            continue
-        ln = idx + 1
-        if is_allowed(raw_lines, idx):
-            continue
-        hit_kind: str | None = None
-        fn = _enclosing_host_func(host_funcs, line_offsets[idx])
-        if SILENT_GRAPHS_OFF_RE.search(code):
-            if fn is not None and EAGER_FN_NAME_RE.search(fn.qual_name):
+    for pat, kind, skip_eager in (
+        (SILENT_GRAPHS_OFF_RE, "graphs_enabled_ = false", True),
+        (SILENT_MEGA_OFF_RE, "solo_drafter_mega/use_mega = false", False),
+        (SILENT_DEVICE_DRAFTS_OFF_RE, "hardcoded supports_device_drafts = false", False),
+    ):
+        for m in pat.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
                 continue
-            if not has_fn_telemetry(idx, fn):
-                hit_kind = "graphs_enabled_ = false"
-        elif SILENT_MEGA_OFF_RE.search(code):
-            if not has_fn_telemetry(idx, fn):
-                hit_kind = "solo_drafter_mega = false"
-        elif SILENT_DEVICE_DRAFTS_OFF_RE.search(code):
-            if not has_fn_telemetry(idx, fn):
-                hit_kind = "hardcoded supports_device_drafts = false"
-        if hit_kind is not None:
-            findings.append(
-                Finding(
-                    rel,
-                    ln,
-                    "silent-graph-disable",
-                    f"silent fast-path disable ({hit_kind}) without perf::state() reason telemetry",
+            fn = _enclosing_host_func(host_funcs, m.start())
+            if skip_eager and fn is not None and EAGER_FN_NAME_RE.search(fn.qual_name):
+                continue
+            if not has_fn_telemetry(ln - 1, fn):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "silent-graph-disable",
+                        f"silent fast-path disable ({kind}) without perf::state() reason telemetry",
+                    )
                 )
-            )
 
     return findings
 
@@ -1145,49 +1105,36 @@ def find_family_tree_hazards(
     findings: list[Finding] = []
     for fam, rels in sorted(families.items()):
         fam_masked = "\n".join(masked_by_file[r] for r in rels)
-
-        # dead-l2-persist-member: L2PersistPartition declared in family header but never constructed or applied
-        has_l2_init = bool(L2_PERSIST_CTOR_RE.search(fam_masked)) or bool(L2_APPLY_WINDOW_RE.search(fam_masked))
-        if not has_l2_init:
-            for r in sorted(rels):
-                if not r.endswith(".h"):
-                    continue
+        headers = [r for r in sorted(rels) if r.endswith(".h")]
+        checks = (
+            (
+                bool(L2_PERSIST_CTOR_RE.search(fam_masked)) or bool(L2_APPLY_WINDOW_RE.search(fam_masked)),
+                L2_PERSIST_MEMBER_RE,
+                "dead-l2-persist-member",
+                lambda m: (
+                    f"L2PersistPartition member '{m.group(1)}' in family '{fam}' is never constructed or applied via apply_l2_access_window()"
+                ),
+            ),
+            (
+                bool(COPY_KV_PAGES_OVERRIDE_RE.search(fam_masked)),
+                SET_SLOT_PAGES_OVERRIDE_RE,
+                "paged-runtime-missing-copy-kv-pages",
+                lambda _m: (
+                    f"paged ModelRuntime in family '{fam}' overrides set_slot_pages() without overriding copy_kv_pages(); "
+                    "base no-op breaks reuse=checkpoint/parked tail-page copies"
+                ),
+            ),
+        )
+        for satisfied, pattern, rule, msg_fn in checks:
+            if satisfied:
+                continue
+            for r in headers:
                 mk = masked_by_file[r]
                 raw = raw_lines_by_file[r]
-                for m in L2_PERSIST_MEMBER_RE.finditer(mk):
+                for m in pattern.finditer(mk):
                     ln = mk.count("\n", 0, m.start()) + 1
-                    if is_allowed(raw, ln - 1):
-                        continue
-                    findings.append(
-                        Finding(
-                            r,
-                            ln,
-                            "dead-l2-persist-member",
-                            f"L2PersistPartition member '{m.group(1)}' in family '{fam}' is never constructed or applied via apply_l2_access_window()",
-                        )
-                    )
-
-        # paged-runtime-missing-copy-kv-pages: paged KV family overriding set_slot_pages must override copy_kv_pages
-        has_copy_kv_pages = bool(COPY_KV_PAGES_OVERRIDE_RE.search(fam_masked))
-        if not has_copy_kv_pages:
-            for r in sorted(rels):
-                if not r.endswith(".h"):
-                    continue
-                mk = masked_by_file[r]
-                raw = raw_lines_by_file[r]
-                for m in SET_SLOT_PAGES_OVERRIDE_RE.finditer(mk):
-                    ln = mk.count("\n", 0, m.start()) + 1
-                    if is_allowed(raw, ln - 1):
-                        continue
-                    findings.append(
-                        Finding(
-                            r,
-                            ln,
-                            "paged-runtime-missing-copy-kv-pages",
-                            f"paged ModelRuntime in family '{fam}' overrides set_slot_pages() without overriding copy_kv_pages(); "
-                            "base no-op breaks reuse=checkpoint/parked tail-page copies",
-                        )
-                    )
+                    if not is_allowed(raw, ln - 1):
+                        findings.append(Finding(r, ln, rule, msg_fn(m)))
     return findings
 
 

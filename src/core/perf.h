@@ -200,7 +200,6 @@ void set_sink(Sink sink);
 void set_console_echo(bool enabled);
 void set_strict_fastpath(bool enabled) noexcept;
 bool strict_fastpath() noexcept;
-void check_strict_fastpath(std::string_view warnings);
 
 struct Summary {
     std::string_view kv_format = "unknown";

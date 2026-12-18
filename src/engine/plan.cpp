@@ -269,6 +269,11 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
                                  const RuntimePoolOptions& opts) {
     PoolPlanInput plan_in{};
     plan_in.spec = runtime.batch_spec();
+    if (const char* const spec_err = models::validate_batch_spec(plan_in.spec);
+        spec_err != nullptr) {
+        throw std::invalid_argument(std::string("plan::init_runtime_pool: invalid BatchSpec: ") +
+                                    spec_err);
+    }
     if (opts.plan_recommended_max_slots > 0) {
         plan_in.spec.recommended_max_slots =
             std::min(plan_in.spec.recommended_max_slots, opts.plan_recommended_max_slots);

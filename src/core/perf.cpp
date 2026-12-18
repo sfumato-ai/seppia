@@ -142,10 +142,7 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
     if (log::format() == log::Format::json) {
         if (echo) log::emit("perf", summary_line);
         if (!warns.empty()) log::warn("[seppia:perf:warn] " + warns);
-        check_strict_fastpath(warns);
-        return;
-    }
-    if (echo) {
+    } else if (echo) {
         write_stderr(summary_line);
         if (!warns.empty()) {
             const std::string warn_line = "[seppia:perf:warn] " + warns;
@@ -155,7 +152,9 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
     } else if (!warns.empty()) {
         log::warn("[seppia:perf:warn] " + warns);
     }
-    check_strict_fastpath(warns);
+    if (!warns.empty() && active_sink().strict_fastpath.load(std::memory_order_acquire)) {
+        throw std::runtime_error("seppia: strict_fastpath violated: " + warns);
+    }
 }
 
 void add_capped_count(std::unordered_map<std::string, uint64_t>& counts, std::string_view tag,
@@ -481,12 +480,6 @@ void set_strict_fastpath(bool enabled) noexcept {
 
 bool strict_fastpath() noexcept {
     return active_sink().strict_fastpath.load(std::memory_order_acquire);
-}
-
-void check_strict_fastpath(std::string_view warnings) {
-    if (!warnings.empty() && strict_fastpath()) {
-        throw std::runtime_error("seppia: strict_fastpath violated: " + std::string(warnings));
-    }
 }
 
 std::string State::format_summary(const Summary& s) const {

@@ -120,8 +120,8 @@ constexpr const char* validate_batch_spec(const BatchSpec& s) noexcept {
     if (s.max_slots < 1) {
         return "max_slots must be >= 1";
     }
-    if (s.recommended_max_slots < 1 || s.recommended_max_slots > s.max_slots) {
-        return "recommended_max_slots must be in [1, max_slots]";
+    if (s.recommended_max_slots < 1) {
+        return "recommended_max_slots must be >= 1";
     }
     if (s.max_kv_pages < 0 || s.mapped_kv_pages < 0) {
         return "kv page counts must be non-negative";

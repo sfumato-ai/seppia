@@ -84,7 +84,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.max_ctx_tokens = ctx_tokens;
     cfg.cap_ctx_tokens = ctx_tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
-    if (resolved.options.strict_fastpath) perf::set_strict_fastpath(true);
+    perf::set_strict_fastpath(resolved.options.strict_fastpath);
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow;
     if (cfg.kv_grow && !cuda::vmm_supported()) {
