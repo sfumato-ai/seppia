@@ -752,6 +752,7 @@ bool test_back_to_back_pinned_flush_h2d_race(const GpuContext& ctx, Rng& rng) {
 }  // namespace
 
 int main() {
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     Rng rng(0x5E991A22ULL);
     bool ok = true;

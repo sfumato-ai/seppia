@@ -425,6 +425,7 @@ bool test_qsa_direct_kv_int8_parity(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     bool ok = true;
     ok &= test_step_graph_key_and_buckets(ctx);
