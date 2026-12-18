@@ -478,8 +478,7 @@ __device__ __forceinline__ void gqa_sparse_softmax_tile(
 __device__ __forceinline__ int resolve_grouped_tok(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, const int32_t* __restrict__ blk_to_slot,
-    uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -503,13 +502,7 @@ __device__ __forceinline__ int resolve_grouped_tok(
         }
     }
     qmask_out = qm;
-    if (qm == 0u) return -1;
-    if (blk_to_slot != nullptr) {
-        const int b = tok >> cr_shift;
-        const int slot = blk_to_slot[b];
-        return slot >= 0 ? ((slot << cr_shift) | (tok & cr_mask)) : -1;
-    }
-    return tok;
+    return qm != 0u ? tok : -1;
 }
 
 // 16B-chunk XOR swizzle spreads 8 consecutive 256B rows across all 32 banks for ldmatrix_x4.
@@ -530,9 +523,8 @@ __device__ __forceinline__ int swz_u8_64(int row, int chunk) {
 template <int MaxBmBlocks, int MaxUnique>
 __device__ __forceinline__ int build_sparse_u8_union_list(
     uint32_t* bitmap, uint32_t* u_list, uint32_t* s_bkt,
-    const int32_t* __restrict__ selected_blocks, const int32_t* __restrict__ remapped_blocks,
-    int qi_offset, int qi_base, int n_q, int kv_len, int top_blocks, int cr_shift, int cr_mask,
-    int tid, int warp, int lane) {
+    const int32_t* __restrict__ selected_blocks, int qi_base, int n_q, int kv_len, int top_blocks,
+    int cr_shift, int cr_mask, int tid, int warp, int lane) {
     const int max_bm_blks = min(MaxBmBlocks, ((kv_len + cr_mask) >> cr_shift) + 1);
     const int n_words = (max_bm_blks + 3) >> 2;
     for (int i = tid; i < n_words; i += k_pf_u8_nt) bitmap[i] = 0u;
@@ -540,11 +532,8 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
     __syncthreads();
 
     if (warp < n_q) {
-        const int qi = qi_base + warp;
         const int32_t* const row =
-            (remapped_blocks != nullptr)
-                ? (remapped_blocks + static_cast<std::size_t>(qi - qi_offset) * top_blocks)
-                : (selected_blocks + static_cast<std::size_t>(qi) * top_blocks);
+            selected_blocks + static_cast<std::size_t>(qi_base + warp) * top_blocks;
         const uint32_t bit = 1u << warp;
         for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
             const int blk = row[b_ord];
@@ -680,8 +669,7 @@ template <int KvTile = k_pf_u8_kv_tile>
 __device__ __forceinline__ int resolve_grouped_tok_u8(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, const int32_t* __restrict__ blk_to_slot,
-    uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -705,13 +693,7 @@ __device__ __forceinline__ int resolve_grouped_tok_u8(
         }
     }
     qmask_out = qm;
-    if (qm == 0u) return -1;
-    if (blk_to_slot != nullptr) {
-        const int b = tok >> cr_shift;
-        const int slot = blk_to_slot[b];
-        return slot >= 0 ? ((slot << cr_shift) | (tok & cr_mask)) : -1;
-    }
-    return tok;
+    return qm != 0u ? tok : -1;
 }
 
 template <class Tag, bool IsV, class ResolveFn>
@@ -759,8 +741,7 @@ void launch_gqa_prefill_sparse_grouped_u8_fp8tc_120a(const GqaPrefill& args, int
 void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const uint16_t* k_bf16,
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
-                                                float scale_log2e, const int32_t* d_remap,
-                                                const int32_t* d_b2s, int g_offset,
+                                                float scale_log2e, int g_offset,
                                                 cudaStream_t stream);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,

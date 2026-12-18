@@ -303,8 +303,7 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
         const int t = t0 + sub;
         if (t >= kv_len) break;
         const std::size_t dst_off =
-            (static_cast<std::size_t>(dst_t0 + sub) * out_kv_heads + out_g) *
-                k_gqa_d +
+            (static_cast<std::size_t>(dst_t0 + sub) * out_kv_heads + out_g) * k_gqa_d +
             h * 128 + 4 * lane;
         if (t < k_seal_sink) {
             *reinterpret_cast<uint2*>(k_out + dst_off) = __ldg(
@@ -360,8 +359,7 @@ struct SealSparseLayout {
         l.full_s2b_bytes = l.b2s_bytes;
         l.kv_per_slot_1h_bytes = std::size_t{2} * static_cast<std::size_t>(args.compress_ratio) *
                                  k_gqa_d * sizeof(uint16_t);
-        const std::size_t full_meta_bytes =
-            k_count_bytes + l.b2s_bytes + l.full_s2b_bytes + 256u;
+        const std::size_t full_meta_bytes = k_count_bytes + l.b2s_bytes + l.full_s2b_bytes + 256u;
         l.need_1h_bytes =
             full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) * l.kv_per_slot_1h_bytes;
         l.need_all_h_bytes = full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) *
@@ -426,8 +424,8 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
             CUDA_CHECK(cudaGetLastError());
 
             launch_gqa_prefill_sparse_grouped_bf16_rot(args, d_k_bf16, d_v_bf16, out_kv_heads,
-                                                       kv_len, gate_hs, gate_rs, scale_log2e,
-                                                       nullptr, nullptr, g, stream);
+                                                       kv_len, gate_hs, gate_rs, scale_log2e, g,
+                                                       stream);
         }
         return true;
     }

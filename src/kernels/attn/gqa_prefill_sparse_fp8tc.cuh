@@ -74,8 +74,8 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
     const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
-        reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, nullptr, qi_offset,
-        qi_base, n_q, kv_len, top_blocks, cr_shift, cr_mask, tid, warp, lane);
+        reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
+        top_blocks, cr_shift, cr_mask, tid, warp, lane);
 
     // Quantize each warp's 8 Q heads to E4M3 inside aliased s_k (16 KiB), then hoist into qb[8][2].
     {
@@ -145,7 +145,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     auto resolve_row = [&](int tile, int row, uint32_t& qm) -> int {
         return resolve_grouped_tok_u8(tile, row, n_u_tiles, n_unique, blocks_per_tile, cr_shift,
                                       cr_mask, min_tail, max_kv_end, pos0, qi_base, n_q, kv_len,
-                                      u_list, nullptr, qm);
+                                      u_list, qm);
     };
 
     // Resolve each row once per half-warp (16x fewer block_table loads) and cache ptok for V.

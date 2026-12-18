@@ -150,8 +150,8 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
     const int n_unique = build_sparse_u8_union_list<k_i8_max_bm_blocks, k_i8_max_unique>(
-        reinterpret_cast<uint32_t*>(smc), u_list, s_bkt, selected_blocks, nullptr, qi_offset,
-        qi_base, n_q, kv_len, top_blocks, cr_shift, cr_mask, tid, warp, lane);
+        reinterpret_cast<uint32_t*>(smc), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
+        top_blocks, cr_shift, cr_mask, tid, warp, lane);
     __syncthreads();
 
     {
@@ -249,7 +249,7 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
                 uint32_t qm_row = 0u;
                 const int tok = resolve_grouped_tok_u8<k_i8_kv_tile>(
                     tile, row, nu_tiles_s, n_uniq_s, bpt_s, cr_shift, cr_mask, mt_s, mke_s, pos0,
-                    qi_base, n_q, kv_len, u_list, nullptr, qm_row);
+                    qi_base, n_q, kv_len, u_list, qm_row);
                 ptok = (tok >= 0) ? gqa_map_tok(block_table, max_pages, tok) : -1;
                 s_ptok[row] = ptok;
                 s_qmask[row] = static_cast<uint8_t>(qm_row);
