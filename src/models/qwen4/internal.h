@@ -75,6 +75,13 @@ constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcep
     return 64;
 }
 
+constexpr uint8_t pick_solo_verify_rows(int rows, std::size_t vram_bytes) noexcept {
+    if (rows <= k_max_decode_m) {
+        return static_cast<uint8_t>(rows > 1 ? rows : 1);
+    }
+    return pick_step_row_bucket(rows, vram_bytes);
+}
+
 enum class StepHeadKind : uint8_t {
     pruned_argmax = 0,
     pruned_topk = 1,

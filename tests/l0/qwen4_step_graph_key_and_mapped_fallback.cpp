@@ -40,6 +40,17 @@ bool test_step_graph_key_and_buckets(const GpuContext& ctx) {
     ok &= (q4::pick_step_row_bucket(40, k_48g) == 48);
     ok &= (q4::pick_step_row_bucket(60, k_48g) == 64);
 
+    ok &= (q4::pick_solo_verify_rows(0, k_24g) == 1);
+    for (int m = 1; m <= q4::k_max_decode_m; ++m) {
+        ok &= (q4::pick_solo_verify_rows(m, k_24g) == static_cast<uint8_t>(m));
+    }
+    ok &= (q4::pick_solo_verify_rows(9, k_24g) == 16);
+    ok &= (q4::pick_solo_verify_rows(16, k_24g) == 16);
+    ok &= (q4::pick_solo_verify_rows(20, k_24g) == 20);
+    ok &= (q4::pick_solo_verify_rows(22, k_24g) == 24);
+    ok &= (q4::pick_solo_verify_rows(32, k_24g) == 32);
+    ok &= (q4::pick_solo_verify_rows(60, k_24g) == 64);
+
     model::GraphCache<q4::StepGraphKey, std::monostate, q4::k_step_graph_cache_cap> cache;
     DeviceArray<int64_t> d_pos(std::vector<int64_t>(2, 0));
     DeviceArray<q4k::SoloStepArgs> d_args(std::vector<q4k::SoloStepArgs>(1));
@@ -47,6 +58,11 @@ bool test_step_graph_key_and_buckets(const GpuContext& ctx) {
     const std::vector<q4::StepGraphKey> keys = {
         {1, q4::StepHeadKind::pruned_argmax, q4::StepKind::linear_decode, 0, 1},
         {1, q4::StepHeadKind::pruned_argmax, q4::StepKind::linear_decode, q4::k_step_flag_paged, 1},
+        {2, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only, 0, 1},
+        {3, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only, 0, 1},
+        {5, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only, 0, 1},
+        {6, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only, 0, 1},
+        {7, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only, 0, 1},
         {8, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_drafter_mega, 0, 1},
         {8, q4::StepHeadKind::pruned_topk, q4::StepKind::solo_verify_only,
          static_cast<uint8_t>(q4::k_step_flag_cvec_steer | q4::k_step_flag_sparse_qsa), 1},

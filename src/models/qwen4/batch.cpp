@@ -124,16 +124,29 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             if (!warm_key(StepGraphKey{1, hk, StepKind::linear_decode, solo_flags, 1})) return;
             if (drafter_ != nullptr && state_->gdn_stash_max_rows >= k_max_decode_m) {
-                for (const int solo_m : {k_evict_tree_m, k_max_decode_m}) {
-                    const uint8_t mega_flags =
-                        current_step_flags(true, false, can_overlap_draft_ctx_proj(solo_m));
-                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
-                                               StepKind::solo_drafter_mega, mega_flags, 1})) {
-                        return;
+                if (drafter_->supports_tree_mode()) {
+                    for (const int solo_m : {k_evict_tree_m, k_max_decode_m}) {
+                        const uint8_t mega_flags =
+                            current_step_flags(true, false, can_overlap_draft_ctx_proj(solo_m));
+                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
+                                                   StepKind::solo_drafter_mega, mega_flags, 1})) {
+                            return;
+                        }
+                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
+                                                   StepKind::solo_verify_only, mega_flags, 1})) {
+                            return;
+                        }
                     }
-                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
-                                               StepKind::solo_verify_only, mega_flags, 1})) {
-                        return;
+                } else {
+                    const int max_linear_m =
+                        std::clamp(drafter_->max_tokens() + 1, 2, k_max_decode_m);
+                    for (int solo_m = 2; solo_m <= max_linear_m; ++solo_m) {
+                        const uint8_t verify_flags =
+                            current_step_flags(true, false, can_overlap_draft_ctx_proj(solo_m));
+                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
+                                                   StepKind::solo_verify_only, verify_flags, 1})) {
+                            return;
+                        }
                     }
                 }
                 for (const int wide_rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32, 48}) {

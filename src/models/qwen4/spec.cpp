@@ -827,7 +827,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
 
             const int m = k_draft + 1;
-            const uint8_t bucket_rows = pick_step_row_bucket(m, cfg_.facts.vram_bytes);
+            const uint8_t bucket_rows = pick_solo_verify_rows(m, cfg_.facts.vram_bytes);
             const int exec_rows = static_cast<int>(bucket_rows);
             ensure_kv_capacity(round_pos + exec_rows);
 

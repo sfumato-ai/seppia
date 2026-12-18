@@ -785,11 +785,13 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
     };
 
     for (int m = 1; m <= std::min(cap_rows, k_max_decode_m); ++m) {
+        const auto br = static_cast<uint8_t>(m);
         for (StepHeadKind hk :
              {StepHeadKind::dense_logits, StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
-                probe(StepGraphKey{static_cast<uint8_t>(m), hk, StepKind::linear_decode, flags});
+                probe(StepGraphKey{br, hk, StepKind::linear_decode, flags});
+                probe(StepGraphKey{br, hk, StepKind::solo_verify_only, flags});
             }
         }
     }
@@ -798,8 +800,6 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
-                probe(StepGraphKey{static_cast<uint8_t>(k_evict_tree_m), hk,
-                                   StepKind::solo_verify_only, flags});
                 probe(StepGraphKey{static_cast<uint8_t>(k_evict_tree_m), hk,
                                    StepKind::solo_drafter_mega, flags});
             }
@@ -814,7 +814,7 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
              {StepHeadKind::dense_logits, StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
-                if (hk != StepHeadKind::dense_logits || static_cast<int>(br) <= k_max_decode_m) {
+                if (static_cast<int>(br) > k_max_decode_m && hk != StepHeadKind::dense_logits) {
                     probe(StepGraphKey{br, hk, StepKind::solo_verify_only, flags});
                 }
                 if (br == k_max_decode_m && hk != StepHeadKind::dense_logits) {
