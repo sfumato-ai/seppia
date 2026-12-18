@@ -589,6 +589,16 @@ void test_gqa_sparse_prod_budget(const GpuContext& gpu, kv::Format fmt, int tota
                                    disjoint_4q ? "gqa_sparse_prod_disj" : "gqa_sparse_prod", rng);
 }
 
+void test_gqa_sparse_overlap(const GpuContext& gpu, kv::Format fmt, int total_ctx, int pos0, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_budget = 2048, k_tb = k_budget / k_qsa_r;
+    std::vector<int32_t> sel(static_cast<std::size_t>(total_ctx - pos0) * k_tb, -1);
+    for (std::size_t row = 0; row < sel.size(); row += k_tb)
+        for (int blk = 0, n = 0; blk < pos0 / k_qsa_r && n < k_tb; ++blk)
+            if (rng.uniform() < 0.25) sel[row + n++] = blk;
+    check_sparse_prefill_vs_decode(gpu, fmt, total_ctx, pos0, k_budget, sel, "gqa_sparse_overlap", rng);
+}
+
 void test_gqa_seal_step_multilayer(const GpuContext& gpu, kv::Format fmt, int layers, uint64_t seed) {
     SEPPIA_TEST_CHECK(layers > 16 && layers <= kv::k_max_full_visits);
     Rng rng(seed);
@@ -1917,6 +1927,8 @@ int main(int argc, char** argv) {
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 2176, 1920, false, 310);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2176, 1920, false, 311);
         test_gqa_sparse_prod_budget(gpu, kv::Format::int8, 2176, 1920, false, 315);
+        test_gqa_sparse_overlap(gpu, kv::Format::bf16, 8448, 8192, 317);
+        test_gqa_sparse_overlap(gpu, kv::Format::seal4, 17003, 16968, 318);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
         test_gqa_seal_step_multilayer(gpu, kv::Format::seal2, 17, 420);
