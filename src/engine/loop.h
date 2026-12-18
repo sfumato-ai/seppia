@@ -160,7 +160,6 @@ class Loop {
         int next_pos = 0;
         int split_to_save = 0;
         int next_split_idx = 0;
-        bool split_is_intermediate = true;
         bool is_final = false;
     };
 
