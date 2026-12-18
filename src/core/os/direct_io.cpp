@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(O_DIRECT)
+#include <linux/aio_abi.h>
 #include <linux/io_uring.h>
 #include <sys/syscall.h>
 #endif
@@ -288,6 +289,65 @@ struct DirectUring {
         return true;
     }
 };
+
+struct DirectAio {
+    aio_context_t ctx_id = 0;
+    bool attempted = false;
+
+    DirectAio() noexcept = default;
+    ~DirectAio() noexcept { close(); }
+    DirectAio(const DirectAio&) = delete;
+    DirectAio& operator=(const DirectAio&) = delete;
+
+    void close() noexcept {
+        if (ctx_id != 0) ::syscall(__NR_io_destroy, ctx_id);
+        ctx_id = 0;
+    }
+
+    bool ensure_open() noexcept {
+        if (ctx_id != 0) return true;
+        if (attempted) return false;
+        attempted = true;
+        return ::syscall(__NR_io_setup, static_cast<unsigned int>(detail::k_direct_batch_max_ops),
+                         &ctx_id) == 0;
+    }
+
+    bool submit_chunk(int fd, std::size_t file_size, std::span<const DirectReadOp> batch,
+                      std::span<bool> ok_out) noexcept {
+        std::array<struct iocb, detail::k_direct_batch_max_ops> cbs{};
+        std::array<struct iocb*, detail::k_direct_batch_max_ops> cb_ptrs{};
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            cbs[i].aio_data = i;
+            cbs[i].aio_lio_opcode = IOCB_CMD_PREAD;
+            cbs[i].aio_fildes = static_cast<uint32_t>(fd);
+            cbs[i].aio_buf = reinterpret_cast<std::uintptr_t>(batch[i].aligned_dst);
+            cbs[i].aio_nbytes = batch[i].aligned_bytes;
+            cbs[i].aio_offset = static_cast<int64_t>(batch[i].aligned_offset_bytes);
+            cb_ptrs[i] = &cbs[i];
+            ok_out[i] = false;
+        }
+        long pending =
+            ::syscall(__NR_io_submit, ctx_id, static_cast<long>(batch.size()), cb_ptrs.data());
+        std::array<struct io_event, detail::k_direct_batch_max_ops> events{};
+        while (pending > 0) {
+            const long ret =
+                ::syscall(__NR_io_getevents, ctx_id, pending, pending, events.data(), nullptr);
+            if (ret < 0 && errno == EINTR) continue;
+            if (ret <= 0) break;
+            for (long k = 0; k < ret; ++k) {
+                const struct io_event& ev = events[static_cast<std::size_t>(k)];
+                const DirectReadOp& op = batch[ev.data];
+                const std::size_t expected =
+                    std::min(op.aligned_bytes, file_size - op.aligned_offset_bytes);
+                ok_out[ev.data] = ev.res >= 0 && static_cast<std::size_t>(ev.res) >= expected;
+            }
+            pending -= ret;
+        }
+        if (pending == 0) return true;
+        close();
+        return false;
+    }
+};
 #endif
 
 }  // namespace
@@ -413,12 +473,16 @@ void read_direct_batch_async(int fd, std::size_t file_size, std::size_t align,
                              std::span<const DirectReadOp> ops, DirectFallbackFn fallback,
                              const void* ctx) {
     thread_local DirectUring uring;
-    if (!uring.ensure_open()) {
+    thread_local DirectAio aio;
+    const bool use_uring = uring.ensure_open();
+    if (!use_uring && !aio.ensure_open()) {
         for (const DirectReadOp& op : ops) fallback(ctx, op);
         return;
     }
     const std::size_t max_req = std::size_t{0x7ffff000ULL} & ~(align - 1);
-    const std::size_t max_chunk = std::min<std::size_t>(k_direct_batch_max_ops, uring.max_batch);
+    const std::size_t max_chunk =
+        use_uring ? std::min<std::size_t>(k_direct_batch_max_ops, uring.max_batch)
+                  : k_direct_batch_max_ops;
     std::array<DirectReadOp, k_direct_batch_max_ops> chunk{};
     std::array<bool, k_direct_batch_max_ops> ok_mask{};
 
@@ -435,8 +499,10 @@ void read_direct_batch_async(int fd, std::size_t file_size, std::size_t align,
             chunk[n_chunk++] = op;
         }
         if (n_chunk == 0) continue;
-        if (!uring.submit_chunk(fd, file_size, std::span<const DirectReadOp>(chunk.data(), n_chunk),
-                                std::span<bool>(ok_mask.data(), n_chunk))) {
+        const std::span<const DirectReadOp> batch(chunk.data(), n_chunk);
+        const std::span<bool> ok(ok_mask.data(), n_chunk);
+        if (!(use_uring ? uring.submit_chunk(fd, file_size, batch, ok)
+                        : aio.submit_chunk(fd, file_size, batch, ok))) {
             for (std::size_t k = 0; k < n_chunk; ++k) fallback(ctx, chunk[k]);
             for (std::size_t i = idx; i < ops.size(); ++i) fallback(ctx, ops[i]);
             return;

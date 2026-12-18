@@ -18,6 +18,15 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 using namespace seppia;
@@ -376,6 +385,59 @@ void test_readonly_file_and_library() {
     SEPPIA_TEST_CHECK(os::open_library({"nonexistent_seppia_lib_xyz.so"}) == nullptr);
     SEPPIA_TEST_CHECK(os::library_symbol(nullptr, "sym") == nullptr);
 }
+
+#if defined(__linux__) && defined(__NR_io_uring_setup)
+void test_direct_batch_without_io_uring() {
+    constexpr std::size_t k_page = 4096;
+    constexpr std::size_t k_pages = 96;
+    test::TempDir tmp("os_direct_batch");
+    const auto p = tmp.child("pages.bin");
+    std::vector<uint8_t> payload(k_pages * k_page);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 251u + i / k_page) & 0xFFu);
+    }
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size()));
+    }
+
+    const pid_t pid = ::fork();
+    SEPPIA_TEST_CHECK(pid >= 0);
+    if (pid == 0) {
+        const auto reads_match = [&]() noexcept {
+            struct sock_filter refuse_io_uring[] = {
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            };
+            const struct sock_fprog prog{4, refuse_io_uring};
+            ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+
+            os::MappedFile mf(p);
+            auto* dst = static_cast<std::byte*>(os::alloc_host(payload.size()));
+            std::vector<os::DirectReadOp> ops(k_pages);
+            for (std::size_t i = 0; i < k_pages; ++i) {
+                ops[i] = os::DirectReadOp{(k_pages - 1 - i) * k_page, dst + i * k_page, k_page};
+            }
+            mf.read_direct_batch(ops);
+            for (std::size_t i = 0; i < k_pages; ++i) {
+                if (std::memcmp(dst + i * k_page, payload.data() + ops[i].aligned_offset_bytes,
+                                k_page) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        ::_exit(reads_match() ? 0 : 1);
+    }
+    int status = -1;
+    SEPPIA_TEST_EQ(::waitpid(pid, &status, 0), pid);
+    SEPPIA_TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
 
 void test_direct_writer_and_file_io() {
     test::TempDir tmp("os_direct_writer");
@@ -742,6 +804,9 @@ int main() {
         test_pin_quota_page_alignment();
         test_cgroup_mem_parsers_and_clamp();
         test_mapped_file_direct_and_cached();
+#if defined(__linux__) && defined(__NR_io_uring_setup)
+        test_direct_batch_without_io_uring();
+#endif
         test_direct_writer_and_file_io();
         test_atomic_replace();
         test_readonly_file_and_library();
