@@ -2769,11 +2769,14 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
+    const nn::MoE::Transfer transfer{state_->aux_stream.get(), state_->fork_event, state_->join_event};
+    const auto* pipeline = is_prefill ? &transfer : nullptr;
     const kernels::moe::cache::Table* const cache_ptr = cache.is_backed() ? &cache : nullptr;
     if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr)) {
         auto wts = c.alloc<float>(tokens, shape.top_k);
         auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
-        moe.prefill_routed(c, x, nullptr, down_buf, wts, {}, cache_ptr, RouterScore::softmax);
+        moe.prefill_routed(c, x, nullptr, down_buf, wts, {}, cache_ptr, RouterScore::softmax,
+                           nullptr, pipeline);
         kernels_q4::HcReadPrefillArgs ra{};
         ra.hc_state = hc_state.data;
         ra.tokens = tokens;
@@ -2789,7 +2792,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     }
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax);
+    moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax, nullptr, pipeline);
 
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,

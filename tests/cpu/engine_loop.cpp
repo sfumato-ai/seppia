@@ -1556,6 +1556,7 @@ void test_batch_draft_overlap_cancel_safety() {
         SEPPIA_TEST_EQ(emitted[2].size(), std::size_t{6});
         SEPPIA_TEST_CHECK(emitted[2] == expected_tokens(tags[2], k_prompt_len, 6));
         SEPPIA_TEST_CHECK(runtime.spec_verify_steps > 0);
+        std::lock_guard lock(drafter.mu_);
         SEPPIA_TEST_CHECK(drafter.neural_begin_calls > 0);
         SEPPIA_TEST_CHECK(!drafter.reset_slot_calls.empty());
     }
