@@ -18,6 +18,7 @@ Before editing `src/`, `include/`, or `tests/`, follow the core engineering guid
 | **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-PR / pre-merge structural & hygiene audit (`>= 250` lines, `>= 5` files, or arch/API change). |
 | **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | PR gatekeeper, fail-closed path router, and scorer (`0–10`). |
 | **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** | Any `.cu`/`.cuh` kernel edit: Cold-L2 Graph `% SOL`, dual-CUDA `0` hot spills, L2 eviction audit. |
+| **[GEMS_INDIANA_JONES](docs/HOUSE/GEMS_INDIANA_JONES.md)** | Read-only competing-engine & paper gem raids (`basalt`, `perence`, `Strata`, arXiv) + Booby-Trap mapping before Wave/Perf specs. |
 | **[THE_ISSUE_SURGEON](docs/HOUSE/THE_ISSUE_SURGEON.md)** | Issue triage, Iron Repro Law, and Class A/B/C/D Anti-Band-Aid fixes. |
 | **[THE_SEGFAULT_BUTCHER](docs/HOUSE/THE_SEGFAULT_BUTCHER.md)** | Adversarial bug hunts, live `nsys`/`ncu`/`compute-sanitizer`, OOM/race/leak audits. |
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Spec/architecture panel (run in parallel with the other 3 Auditors before coding). |
@@ -108,13 +109,25 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - **Physical host guard (`sfumato-guard`) & zero `/tmp` RAM waste:** Wrap every local build (`sfumato-guard build`) and heavy GPU/RAM run (`sfumato-guard gpu`) in `/home/lurenss/.local/bin/sfumato-guard` (separate `/tmp/sfumato_build.lock` + `/tmp/sfumato_gpu.lock` + atomic `/tmp/sfumato_admit.lock` with peer-aware `MemAvailable` admission, 14 GiB / 38 GiB cgroup cap, 0 swap, live host-RAM watchdog, `NVME_TMP=/mnt/stash4t/tmp`, automatic `CCACHE_BASEDIR` + C/C++/CUDA `ccache` launchers). Never place worktrees, build directories, or `--kv-disk` caches in `/tmp` (`tmpfs` = RAM); use NVMe (`/mnt/stash4t/seppia-wt/` locally; `/media/zuppif/Cancro/inkling-lab/` on 3090 serialized via `flock /tmp/seppia_3090_build.lock` and `flock /tmp/seppia_3090_gpu.lock`).
 - **Targeted `compute-sanitizer` only:** Run `--tool racecheck` or `--tool synccheck` only on focused L0 kernel tests (`test_kernels_*`, `test_models_lora_fold`) — never full multi-block lifecycle tests. Use `--tool memcheck` for lifecycle tests.
 
+## How We Work
+
+Full playbooks for every persona live in `docs/HOUSE/`. Follow the track that matches your task:
+
+- **Every change:** Run `premerge_gate.py --mode lint` and `cpu-tests` (plus targeted L0 tests and `check_spills.py --strict-hot` if you touched `.cu`/`.cuh`).
+- **Bugfix:** Follow `THE_ISSUE_SURGEON` — reproduce the failure first, fix the root cause (no band-aids), and prove it passes after (plus ASan, `5×` TSan, and `check_serve_identity.py` for model/server bugs).
+- **Model or kernel optimization:**
+  - **Before coding:** Profile (`nsys`/`ncu`) and benchmark quality+speed with [`truetok`](https://github.com/chenwainuo/truetok) (`--tier core`) — or reuse the latest saved `main` baseline if nothing changed since it was recorded.
+  - **While profiling:** Whenever `nsys`/`ncu` flags a hot kernel `< 30%` SOL or `> 10%` of step time, inspect its dispatch path (`src/nn/`, `src/kernels/`) and fix the cliff immediately.
+  - **After coding:** Prove **faster speed + zero quality drop** (`validate --compare-logits`, `truetok --tier core`, `0` hot spills on CUDA `12.8` & `13.4`, `0 MiB` VRAM/RSS leak) on **every real target GPU** (never validate `sm_120`/`sm_120a` PDL or Tensor Core edits only on `sm_89`). Escalate from local GPUs first (`sm_86` RTX 3090 / `sm_89` RTX 4090) → cloud Blackwell (`sm_120` RTX 5090) → `sm_120a` 96 GB (RTX PRO 6000) for full-VRAM / prod runs, testing the popular quants users actually run for each VRAM tier (for example, on 24 GB cards usually the most popular 4-bit GGUF/Unsloth quants; on 32–96 GB Blackwell usually official `FP8`/`MXFP4`/`NVFP4`).
+- **Large feature, new model, or multi-file wave (`>= 250` LOC or `>= 5` files):**
+  - **Before coding:** Use `GEMS_INDIANA_JONES` to audit competing engines and papers for proven ideas and dead-end booby traps → write a spec → pass all 4 `AUDITOR_*` personas (`>= 9.0/10`, `0` blockers). When running multiple tracks in parallel, give each worker its own worktree with `0%` file overlap.
+  - **Before merging:** Pass `BIG_CHIEF_UNSLOP` (`>= 9.0/10`) for structural and hygiene review.
+  - **New model or production launch:** Run `THE_SEGFAULT_BUTCHER` live torture tests (concurrency, aborts, bad inputs, leaks) before shipping.
+- **Every PR:** Save the new benchmark receipt in your local bench ledger (`INDEX.md`) so future passes reuse it as `BEFORE`, and put simple **BEFORE → AFTER** headline numbers right at the top of the PR description.
+
 ## Pre-Code and Test Discipline
 
 - Inspect actual current code paths, default values, metadata, and callers before editing rather than trusting prior summaries.
 - Register-audit every touched CUDA kernel at full production shapes with `cuobjdump` and `ptxas` (`scripts/check_spills.py --strict-hot`) for `0` spills and `0` SASS `STL`/`LDL` across CUDA `12.8` and `13.4`.
 - Keep all code portable across Linux GCC `-Wall -Wextra -Werror`, Windows MSVC `/W4`, and CUDA 12.8+ with no nested generic-lambda `constexpr` captures.
 - Every benchmark or comparison MUST be strictly apples-to-apples on identical task, inputs, context length, quantization mode, and measured hardware.
-- **Fail-Closed 6-Gate Sequence (Mandatory for Perf / Architecture PRs):**
-  1. **Pre-Code Gate:** Audit competing engines + live `nsys`/`ncu` roofline and pass the 3-Auditor paper gate (`>= 9.0 / 10`) before editing code.
-  2. **Static & Host Gates:** Clear `scripts/premerge_gate.py --mode lint` (`style_scan --strict`, `perf_lint --strict`, all script tests) plus `cpu-tests`, `cpu-asan`, and `5×` `cpu-tsan`.
-  3. **Silicon, Hygiene & Live Workload Gates:** Clear `0` hot spills across CUDA `12.8` + `13.4` (`check_spills.py --strict-hot`), `check_cuda_sanitizers.py`, `validate --compare-logits`, `0 MiB` VRAM/RSS leak (`profile_mem.py`), `BIG_CHIEF_UNSLOP` pre-PR audit, and live full-workload verification (solo + concurrent batching + long-context prefill/warm-TTFT) with `0` `[seppia:perf:warn]` and `< 5 ms` post-decode stall.
