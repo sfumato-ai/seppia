@@ -546,6 +546,9 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_CUDA_GRAPHS").empty()) {
         base.use_cuda_graphs = parse_env_bool("SEPPIA_CUDA_GRAPHS");
     }
+    if (!env::str("SEPPIA_STRICT_FASTPATH").empty()) {
+        base.strict_fastpath = parse_env_bool("SEPPIA_STRICT_FASTPATH");
+    }
     if (!env::str("SEPPIA_MULTI_SLOT_SPEC").empty()) {
         base.use_multi_slot_spec = parse_env_bool("SEPPIA_MULTI_SLOT_SPEC");
     }

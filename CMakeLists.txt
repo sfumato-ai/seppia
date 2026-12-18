@@ -858,6 +858,9 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_engine_host seppia_text seppia_model_qwen4_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_kv_pool tests/cpu/models_kv_pool.cpp seppia_engine_host)
   seppia_add_test(cpu spec_policy tests/cpu/spec_policy.cpp seppia_models_common_host)
+  seppia_add_test(cpu fastpath_contracts tests/cpu/fastpath_contracts.cpp seppia_engine_host seppia_serve seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_text httplib::httplib nlohmann_json::nlohmann_json)
+  target_sources(test_fastpath_contracts PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+                 "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp")
   seppia_add_test(cpu core_log_json tests/cpu/core_log_json.cpp seppia_core_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_stats_http tests/cpu/serve_stats_http.cpp seppia_serve httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_openai_spec tests/cpu/serve_openai_spec.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
@@ -914,6 +917,7 @@ if(SEPPIA_BUILD_TESTS)
     engine_loop
     grammar_async_spec_tsan
     models_kv_pool
+    fastpath_contracts
     PROPERTIES LABELS "cpu;mt"
   )
 

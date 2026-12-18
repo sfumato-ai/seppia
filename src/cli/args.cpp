@@ -650,6 +650,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_toggle("--cuda-graphs", "on|off", "CUDA graph capture and replay (default: on)",
                        &f.cuda_graphs, "on", is_toggle_token);
     ap.alias("--no-cuda-graphs", "--cuda-graphs", "off");
+    ap.advanced_toggle("--strict-fastpath", "on|off",
+                       "fail on any [seppia:perf:warn] fast-path drop or fallback (default: off)",
+                       &f.strict_fastpath, "on", is_toggle_token);
+    ap.alias("--no-strict-fastpath", "--strict-fastpath", "off");
 }
 
 Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool default_kv_disk) {
@@ -885,6 +889,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (ap.given("--cuda-graphs")) {
         opt.use_cuda_graphs = parse_toggle_bool("--cuda-graphs", f.cuda_graphs);
+    }
+    if (ap.given("--strict-fastpath")) {
+        opt.strict_fastpath = parse_toggle_bool("--strict-fastpath", f.strict_fastpath);
     }
     if (ap.given("--device")) opt.device_index = f.device;
 

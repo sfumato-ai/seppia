@@ -84,6 +84,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.max_ctx_tokens = ctx_tokens;
     cfg.cap_ctx_tokens = ctx_tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    if (resolved.options.strict_fastpath) perf::set_strict_fastpath(true);
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow;
     if (cfg.kv_grow && !cuda::vmm_supported()) {
@@ -823,7 +824,11 @@ class LiveEngine final : public Engine {
         PerfGates g{};
         g.decode_graph = engine_perf_.decode_graph.format();
         g.spec_graph = engine_perf_.spec_graph.format();
+        g.mega_graph = engine_perf_.mega_graph.format();
+        g.wide_suffix = engine_perf_.wide_suffix.format();
+        g.batch_tree = engine_perf_.batch_tree.format();
         g.l2_hints = engine_perf_.l2_hints.format();
+        g.l2_persist = engine_perf_.l2_persist.format();
         g.prefill_gemm_pin = engine_perf_.prefill_gemm_pin.format();
         g.sliding_l2_split = engine_perf_.sliding_l2_split.format();
         g.moe_mma = engine_perf_.moe_mma.format();

@@ -23,15 +23,15 @@ Every generation request writes one structured summary line to `stderr`:
 
 | Field | Meaning |
 |---|---|
-| `decode_graph`, `spec_graph` | CUDA Graph replay gates: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `ON`, `OFF(<reason>)`, or `N/A`. |
-| `l2_hints`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
+| `decode_graph`, `spec_graph`, `mega_graph`, `wide_suffix`, `batch_tree` | CUDA Graph / speculative fast-path gates: `ON(replays=N)`, `ON(replays=N,partial=<reason>)`, `ON`, `OFF(<reason>)`, or `N/A`. |
+| `l2_hints`, `l2_persist`, `prefill_gemm_pin`, `sliding_l2_split`, `moe_mma` | Hardware fast-path gates: `ON`, `OFF(<reason>)`, or `N/A`. |
 | `kv_format` | Active full-attention KV format (`bf16`, `fp8`, `int8`, `k8v4`, `int4`, `fp4`, `tq4`, `tq3`, `seal4`, `seal42`, `seal3`, `seal2`). |
 | `reuse`, `reused`, `prefilled` | Prefix cache hit mode (`extend`, `checkpoint`, `parked`, `none`) and token counts. |
 | `generated`, `accept` | Output tokens and average accepted tokens per speculative round. |
 | `prefill`, `decode`, `ttft`, `total` | Wall-clock stage durations in seconds (lower is better). |
 | `vram` | Live GPU VRAM usage over total device VRAM (`vram=X.XX/Y.YYGiB`, omitted when total is unavailable). |
 
-Whenever any fast-path gate unexpectedly drops to `OFF` or a fallback note fires, `seppia` emits a `[seppia:perf:warn]` line explaining why.
+Whenever any fast-path gate unexpectedly drops to `OFF` or a fallback note fires, `seppia` emits a `[seppia:perf:warn]` line explaining why. Pass `--strict-fastpath` (or `SEPPIA_STRICT_FASTPATH=1`) to fail fast with a `std::runtime_error` on any `[seppia:perf:warn]`.
 
 ### Adding a New Fallback Hook
 
@@ -74,6 +74,12 @@ python3 scripts/perf_lint.py --report
 - `layer-include-leak`: upward `#include` violations across `src/kernels/`, `src/lora/`, `src/nn/`, `src/text/`, and `src/models/common/` (excluding `src/models/common/registry.cpp`).
 - `model-leak-identifier`: model-specific predicates (`is_inkling*`, `is_qwen*`, `has_dspark*`, etc.) or hardcoded family identifiers/special-token names leaked into `src/kernels/`, `src/lora/`, `src/nn/`, `src/text/`, or `src/models/common/`.
 - `msvc-nested-lambda-capture`: nested generic-lambda `constexpr` captures in host code that fail on Windows MSVC / CUDA 12.8.
+- `host-embed-skip-trymap`: model `load*.cpp` pinning host embeddings (`try_pin` + `embed_on_host`) without trying UVA `cuda::try_map()` first.
+- `hot-stack-h2d`: `cudaMemcpyAsync(..., cudaMemcpyHostToDevice, ...)` inside hot model execution files (`forward`, `batch`, `spec`, `mtp`, `mtp_slots`, `decode`, `prefill`) copying from a local stack scalar, `const T&` host param, `std::array`, or `std::vector` instead of a persistent pinned/mapped host buffer.
+- `hot-device-buffer-alloc`: sized `cuda::DeviceBuffer(...)` construction inside hot model execution functions (hidden synchronous `cudaMalloc`/`cudaFree`).
+- `dead-l2-persist-member`: `L2PersistPartition` member declared in a model family header that is never constructed or applied via `apply_l2_access_window()`.
+- `silent-graph-disable`: silent `graphs_enabled_ = false`, `solo_drafter_mega = false`, or hardcoded `supports_device_drafts = false` without `perf::state()` reason telemetry.
+- `paged-runtime-missing-copy-kv-pages`: paged `ModelRuntime` overriding `set_slot_pages()` without overriding `copy_kv_pages()`.
 
 ### Zero-Pragma Cold-Path Helpers
 

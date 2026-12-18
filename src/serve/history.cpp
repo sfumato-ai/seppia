@@ -134,7 +134,11 @@ Json perf_gates_json(const PerfGates& g) {
     return Json{
         {"decode_graph", g.decode_graph},
         {"spec_graph", g.spec_graph},
+        {"mega_graph", g.mega_graph},
+        {"wide_suffix", g.wide_suffix},
+        {"batch_tree", g.batch_tree},
         {"l2_hints", g.l2_hints},
+        {"l2_persist", g.l2_persist},
         {"prefill_gemm_pin", g.prefill_gemm_pin},
         {"sliding_l2_split", g.sliding_l2_split},
         {"moe_mma", g.moe_mma},

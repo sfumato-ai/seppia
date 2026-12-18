@@ -29,6 +29,8 @@ def test_note_shadowing_scans_unmasked_strings() -> None:
                     'perf::state().note("decode_graph", "OFF(fallback)");',
                     'perf::state().note("l2_hints", "disabled");',
                     'perf::state().note("moe_mma", "off");',
+                    'perf::state().note("mega_graph", "off");',
+                    'perf::state().note("l2_persist", "off");',
                     'perf::state().note("decode_graph_error", "cudaErrorStreamCaptureUnsupported");',
                     '// perf::state().note("decode_graph", "comment_ignored");',
                 ]
@@ -37,7 +39,7 @@ def test_note_shadowing_scans_unmasked_strings() -> None:
         )
         findings = perf_lint.scan_file(bad, root=root)
         shadow = [f for f in findings if f.rule == "note-shadowing-perf-field"]
-        assert [f.line for f in shadow] == [1, 2, 3], f"expected lines [1, 2, 3], got {shadow}"
+        assert [f.line for f in shadow] == [1, 2, 3, 4, 5], f"expected lines [1..5], got {shadow}"
 
 
 def test_raw_seppia_perf_log() -> None:
@@ -345,6 +347,163 @@ def test_cuda_coherence_and_tok_gather_rules() -> None:
         assert by_rule.get("unguarded-tok-gather") == [20], f"tok-gather: {by_rule}"
 
 
+def test_model_fastpath_contract_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_fastpath_") as td:
+        root = Path(td)
+        # 1. host-embed-skip-trymap: bad (try_pin + embed_on_host without try_map) vs good (tries try_map first)
+        write_case(
+            root,
+            "src/models/badfam/load.cpp",
+            "\n".join(
+                [
+                    "void load_bad(Weights* w, std::size_t n) {",
+                    "  if (w->embed_on_host) {",
+                    "    if (auto pin = cuda::try_pin(n)) { w->embed_pinned = std::move(*pin); }",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/load.cpp",
+            "\n".join(
+                [
+                    "void load_good(Weights* w, std::size_t n) {",
+                    "  if (auto mapped = cuda::try_map(n)) {",
+                    "    w->embed_on_host = false;",
+                    "  } else if (auto pin = cuda::try_pin(n)) {",
+                    "    w->embed_on_host = true;",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+
+        # 2 & 3. hot-stack-h2d and hot-device-buffer-alloc (bad hot functions vs good setup/pinned/noted paths)
+        write_case(
+            root,
+            "src/models/badfam/forward.cpp",
+            "\n".join(
+                [
+                    "void BadRuntime::init_pool(std::size_t n, cudaStream_t s) {",
+                    "  state_->buf = cuda::DeviceBuffer(n);",
+                    "  std::vector<int32_t> init_v(4);",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, init_v.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "}",
+                    "void BadRuntime::prefill(int32_t tok, const SlotInput& si, cudaStream_t s) {",
+                    "  cuda::DeviceBuffer tmp(1024);",
+                    "  std::array<int32_t, 4> host_toks{};",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, host_toks.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &tok, 4, cudaMemcpyHostToDevice, s));",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &si.new_page_id, 4, cudaMemcpyHostToDevice, s));",
+                    "  StepInDev& in = stage_deferred_in();",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &in.tree_spec, 64, cudaMemcpyHostToDevice, s));",
+                    "  perf::state().note(\"pageable_h2d\", \"explicit fallback\");",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, host_toks.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+
+        # 4. dead-l2-persist-member + paged-runtime-missing-copy-kv-pages
+        write_case(
+            root,
+            "src/models/badfam/internal.h",
+            "\n".join(
+                [
+                    "struct State {",
+                    "  cuda::L2PersistPartition l2_persist_partition;",
+                    "};",
+                    "class BadRuntime : public ModelRuntime {",
+                    "  void set_slot_pages(int32_t slot_id, std::span<const int32_t> pages) override;",
+                    "};",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/internal.h",
+            "\n".join(
+                [
+                    "struct State {",
+                    "  cuda::L2PersistPartition l2_persist_partition;",
+                    "};",
+                    "class GoodRuntime : public ModelRuntime {",
+                    "  void set_slot_pages(int32_t slot_id, std::span<const int32_t> pages) override;",
+                    "  void copy_kv_pages(std::span<const int32_t> dst, std::span<const int32_t> src) override;",
+                    "};",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/goodfam.cpp",
+            "\n".join(
+                [
+                    "void GoodRuntime::init_l2(std::size_t n, cudaStream_t s) {",
+                    "  state_->l2_persist_partition = cuda::L2PersistPartition(n);",
+                    "  (void)cuda::apply_l2_access_window(s, spec);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+
+        # 5. silent-graph-disable
+        write_case(
+            root,
+            "src/models/badfam/batch.cpp",
+            "\n".join(
+                [
+                    "void BadRuntime::run_step_eager(int m) {",
+                    "  graphs_enabled_ = false;",
+                    "}",
+                    "void BadRuntime::step_batch(int slot_id) {",
+                    "  if (slot_id > 0) graphs_enabled_ = false;",
+                    "  solo_drafter_mega = false;",
+                    "}",
+                    "BatchSpec BadRuntime::batch_spec() const {",
+                    "  return BatchSpec{.supports_device_drafts = false};",
+                    "}",
+                    "void BadRuntime::step_with_note(int slot_id) {",
+                    "  if (slot_id > 0) {",
+                    '    perf::state().note("graph_bypass", "multislot");',
+                    "    graphs_enabled_ = false;",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[tuple[str, int]]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append((f.file, f.line))
+
+        assert by_rule.get("host-embed-skip-trymap") == [("src/models/badfam/load.cpp", 3)], by_rule
+        assert by_rule.get("hot-device-buffer-alloc") == [("src/models/badfam/forward.cpp", 7)], by_rule
+        assert by_rule.get("hot-stack-h2d") == [
+            ("src/models/badfam/forward.cpp", 9),
+            ("src/models/badfam/forward.cpp", 10),
+            ("src/models/badfam/forward.cpp", 11),
+        ], by_rule
+        assert by_rule.get("dead-l2-persist-member") == [("src/models/badfam/internal.h", 2)], by_rule
+        assert by_rule.get("paged-runtime-missing-copy-kv-pages") == [("src/models/badfam/internal.h", 5)], by_rule
+        assert by_rule.get("silent-graph-disable") == [
+            ("src/models/badfam/batch.cpp", 5),
+            ("src/models/badfam/batch.cpp", 6),
+            ("src/models/badfam/batch.cpp", 9),
+        ], by_rule
+        assert not [f for f in findings if f.file.startswith("src/models/goodfam/")], findings
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -369,9 +528,10 @@ def main() -> int:
     test_engine_loop_and_is_kernel_coverage()
     test_perf_lint_pdl_noncoherent_ldg()
     test_cuda_coherence_and_tok_gather_rules()
+    test_model_fastpath_contract_rules()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (12/12)")
+    print("PASS test_perf_lint (13/13)")
     return 0
 
 

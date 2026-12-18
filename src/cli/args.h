@@ -174,6 +174,7 @@ struct EngineFlags {
     std::string qcache_dir;
     std::string qcache;
     std::string cuda_graphs;
+    std::string strict_fastpath;
     int device = 0;
 };
 

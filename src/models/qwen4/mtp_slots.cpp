@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "models/common/weight_helpers.h"
 
 #include <algorithm>
@@ -136,7 +137,13 @@ void MtpDrafter::observe_slot(int32_t slot_id, int start_token_pos, std::span<co
     if (has_taps() && taps_bf16_dev == nullptr) return;
     const bool prev_graphs = graphs_enabled_;
     bind_slot_bank(slot_id);
-    if (slot_id > 0) graphs_enabled_ = false;
+    if (slot_id > 0) {
+        if (graphs_enabled_) {
+            perf::state().note("mtp_multislot_eager",
+                               "qwen4::mtp::observe_slot: slot_id > 0 running eager");
+        }
+        graphs_enabled_ = false;
+    }
     note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
     graphs_enabled_ = prev_graphs;
     bind_slot_bank(0);
@@ -157,7 +164,13 @@ void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
                 : nullptr;
         const bool prev_graphs = graphs_enabled_;
         bind_slot_bank(s.slot_id);
-        if (s.slot_id > 0) graphs_enabled_ = false;
+        if (s.slot_id > 0) {
+            if (graphs_enabled_) {
+                perf::state().note("mtp_multislot_eager",
+                                   "qwen4::mtp::observe_slots: slot_id > 0 running eager");
+            }
+            graphs_enabled_ = false;
+        }
         finish_round(accepted_token_ids.subspan(off, cnt), nullptr, taps_ptr, s.start_pos, stream);
         graphs_enabled_ = prev_graphs;
         bind_slot_bank(0);
@@ -181,6 +194,10 @@ void MtpDrafter::propose_slots(draft::Source source, std::span<const draft::Prop
         if (req.slot_id < 0 || req.slot_id >= slot_count_ || req.max_draft_tokens <= 0) continue;
         bind_slot_bank(req.slot_id);
         if (pending_hc_pos_ != req.token_pos - 1) continue;
+        if (req.slot_id > 0 && prev_graphs) {
+            perf::state().note("mtp_multislot_eager",
+                               "qwen4::mtp::propose_slots: slot_id > 0 running eager");
+        }
         graphs_enabled_ = (req.slot_id == 0) ? prev_graphs : false;
         set_sampling(req.top_k, req.top_p);
         const uint64_t seed = req.rng_seed + req.rng_counter;

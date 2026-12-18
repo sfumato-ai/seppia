@@ -121,6 +121,7 @@ struct EnginePerf {
     GraphStats wide_suffix;
     GraphStats batch_tree;
     Gate l2_hints;
+    Gate l2_persist;
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;
@@ -197,6 +198,9 @@ using Sink = std::function<void(const struct Summary&)>;
 
 void set_sink(Sink sink);
 void set_console_echo(bool enabled);
+void set_strict_fastpath(bool enabled) noexcept;
+bool strict_fastpath() noexcept;
+void check_strict_fastpath(std::string_view warnings);
 
 struct Summary {
     std::string_view kv_format = "unknown";
@@ -220,6 +224,7 @@ struct State {
     GraphStats wide_suffix;
     GraphStats batch_tree;
     Gate l2_hints;
+    Gate l2_persist;
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;

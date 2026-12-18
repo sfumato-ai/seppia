@@ -96,6 +96,58 @@ def discover_model(base_url: str, api_key: str, timeout_s: float) -> str:
     return "default"
 
 
+def fetch_server_stats(base_url: str, api_key: str, timeout_s: float) -> dict[str, Any] | None:
+    try:
+        obj, _ = _http_json(f"{base_url.rstrip('/')}/v1/stats", None, api_key, timeout_s)
+        return obj if isinstance(obj, dict) else None
+    except (ConnectionError, RuntimeError, ValueError, KeyError):
+        return None
+
+
+def _check_strict_perf(
+    stats: dict[str, Any] | None,
+    *,
+    expect_mega_graph: bool,
+    expect_l2_persist: bool,
+    failures: list[str],
+) -> bool:
+    if not isinstance(stats, dict):
+        failures.append("strict_perf: /v1/stats unavailable")
+        return False
+    gates = stats.get("perf_gates")
+    if not isinstance(gates, dict):
+        failures.append("strict_perf: /v1/stats missing perf_gates object")
+        return False
+    ok = True
+    notes = gates.get("fallback_notes") or []
+    if notes:
+        summary = ", ".join(f"{n.get('tag', '?')}(x{n.get('count', 1)})" for n in notes if isinstance(n, dict))
+        failures.append(f"strict_perf: non-zero fallback notes [{summary}]")
+        ok = False
+    dec = str(gates.get("decode_graph") or "")
+    if not dec.startswith("ON"):
+        failures.append(f"strict_perf: decode_graph={dec!r} (expected ON)")
+        ok = False
+    spec = str(gates.get("spec_graph") or "")
+    if spec and spec != "N/A" and not spec.startswith("ON"):
+        failures.append(f"strict_perf: spec_graph={spec!r} (expected ON or N/A)")
+        ok = False
+    mega = str(gates.get("mega_graph") or "")
+    if expect_mega_graph and not mega.startswith("ON"):
+        failures.append(f"strict_perf: mega_graph={mega!r} (expected ON)")
+        ok = False
+    l2p = str(gates.get("l2_persist") or "")
+    if expect_l2_persist and not l2p.startswith("ON"):
+        failures.append(f"strict_perf: l2_persist={l2p!r} (expected ON)")
+        ok = False
+    for gname in ("decode_graph", "spec_graph", "mega_graph", "batch_tree", "l2_hints", "l2_persist"):
+        val = str(gates.get(gname) or "")
+        if "partial=" in val:
+            failures.append(f"strict_perf: {gname}={val!r} dropped partially out of fast path")
+            ok = False
+    return ok
+
+
 def complete_one(base_url: str, model: str, prompt: str, *, max_tokens: int, seed: int, api_key: str, timeout_s: float) -> dict[str, Any]:
     payload = {
         "model": model,
@@ -256,6 +308,12 @@ def run_identity_suite(
     long_prompt_tokens: int = 1500,
     prefill_lengths: list[int] | None = None,
     compare_ref: dict[str, Any] | None = None,
+    require_concurrency: bool = True,
+    max_overlap_ratio: float = 0.85,
+    min_concurrency_solo_s: float = 0.04,
+    strict_perf: bool = False,
+    expect_mega_graph: bool = False,
+    expect_l2_persist: bool = False,
 ) -> dict[str, Any]:
     resolved_model = model or discover_model(base_url, api_key, timeout_s)
     base_prompts = list(prompts or DEFAULT_PROMPTS)
@@ -290,16 +348,30 @@ def run_identity_suite(
     first_wall_s = 0.0
     first_toks = 0
     first_tps = 0.0
+    concurrency_ok = True
     for idx, c in enumerate(levels):
         wave_prompts = active[:c]
         label = "batch" if len(levels) == 1 else f"batch_c{c}"
         ok, wave_batch, wall_s, toks, tps = _run_concurrent_wave(
             wave_prompts, solo, call, label, all_tags, failures
         )
+        solo_sum_s = sum(float(solo[name]["elapsed_s"]) for name, _ in wave_prompts)
+        overlap_ratio = round(wall_s / solo_sum_s, 3) if solo_sum_s > 0 else 0.0
+        speedup = round(solo_sum_s / wall_s, 2) if wall_s > 0 else 0.0
+        if require_concurrency and c > 1 and solo_sum_s >= min_concurrency_solo_s and overlap_ratio > max_overlap_ratio:
+            ok = False
+            concurrency_ok = False
+            failures.append(
+                f"concurrency[{label}]: wall={wall_s:.3f}s > {max_overlap_ratio:.2f} * solo_sum({solo_sum_s:.3f}s) "
+                f"(overlap={overlap_ratio:.2f}, speedup={speedup:.2f}x; C={c} ran serially!)"
+            )
         checks[label] = "PASS" if ok else "FAIL"
         batch_waves[f"c{c}"] = {
             "concurrency": c,
             "wall_s": round(wall_s, 3),
+            "solo_sum_s": round(solo_sum_s, 3),
+            "overlap_ratio": overlap_ratio,
+            "speedup": speedup,
             "completion_tokens": toks,
             "agg_tok_s": tps,
             "passed": ok,
@@ -365,6 +437,26 @@ def run_identity_suite(
             failures.append("compare_ref: no overlapping prompt keys found in reference JSON")
         checks["compare_ref"] = "PASS" if ref_ok else "FAIL"
 
+    # 6. Server /v1/stats batch capacity & strict fast-path gate
+    server_stats = fetch_server_stats(base_url, api_key, timeout_s)
+    if require_concurrency and max_c > 1:
+        if isinstance(server_stats, dict) and isinstance(server_stats.get("batch"), dict):
+            batch_max = int(server_stats["batch"].get("max") or 0)
+            if batch_max > 0 and batch_max < max_c:
+                concurrency_ok = False
+                failures.append(
+                    f"concurrency_cap: server /v1/stats batch.max={batch_max} < requested concurrency C={max_c}"
+                )
+        checks["concurrency"] = "PASS" if concurrency_ok else "FAIL"
+    if strict_perf or expect_mega_graph or expect_l2_persist:
+        perf_ok = _check_strict_perf(
+            server_stats,
+            expect_mega_graph=expect_mega_graph,
+            expect_l2_persist=expect_l2_persist,
+            failures=failures,
+        )
+        checks["strict_perf"] = "PASS" if perf_ok else "FAIL"
+
     return {
         "url": base_url,
         "model": resolved_model,
@@ -376,6 +468,7 @@ def run_identity_suite(
         "batch_completion_tokens": first_toks,
         "batch_agg_tok_s": first_tps,
         "batch_waves": batch_waves,
+        "server_stats": server_stats,
         "checks": checks,
         "solo": solo,
         "repeat": repeat_out,
@@ -396,8 +489,13 @@ def format_summary(rep: dict[str, Any]) -> str:
     waves = rep.get("batch_waves") or {}
     if waves:
         for w in waves.values():
+            extra = (
+                f", speedup={w['speedup']:.2f}x (overlap={w['overlap_ratio']:.2f})"
+                if "speedup" in w
+                else ""
+            )
             lines.append(
-                f"Batch C={w['concurrency']}: wall={w['wall_s']:.2f}s, tokens={w['completion_tokens']}, agg={w['agg_tok_s']:.1f} tok/s"
+                f"Batch C={w['concurrency']}: wall={w['wall_s']:.2f}s, tokens={w['completion_tokens']}, agg={w['agg_tok_s']:.1f} tok/s{extra}"
             )
     else:
         lines.append(
@@ -444,6 +542,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prompts-json", default=None, help="Optional JSON list of {name, prompt} overrides")
     ap.add_argument("--save-ref", default=None, help="Save greedy outputs JSON for cross-mode/cross-build compare")
     ap.add_argument("--compare-ref", default=None, help="Compare greedy outputs against a saved reference JSON")
+    ap.add_argument("--require-concurrency", action=argparse.BooleanOptionalAction, default=True, help="Assert true concurrent batching (batch.max >= C and wall < max_overlap_ratio * solo_sum)")
+    ap.add_argument("--max-overlap-ratio", type=float, default=0.85, help="Max allowed wall / sum(solo) ratio for C>1 waves (default: 0.85)")
+    ap.add_argument("--strict-perf", action="store_true", help="Assert /v1/stats reports 0 fallback notes and decode_graph=ON")
+    ap.add_argument("--expect-mega-graph", action="store_true", help="With /v1/stats, assert mega_graph=ON")
+    ap.add_argument("--expect-l2-persist", action="store_true", help="With /v1/stats, assert l2_persist=ON")
     ap.add_argument("--json", default=None, help="Write full JSON receipt to path")
     a = ap.parse_args(argv)
 
@@ -471,6 +574,11 @@ def main(argv: list[str] | None = None) -> int:
             long_prompt_tokens=a.long_prompt_tokens,
             prefill_lengths=prefill_lengths,
             compare_ref=compare_ref,
+            require_concurrency=a.require_concurrency,
+            max_overlap_ratio=a.max_overlap_ratio,
+            strict_perf=a.strict_perf,
+            expect_mega_graph=a.expect_mega_graph,
+            expect_l2_persist=a.expect_l2_persist,
         )
     except (ConnectionError, OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

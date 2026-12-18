@@ -17,6 +17,7 @@ def _make_nsys_db(
     path: Path,
     kernels: list[tuple[int, int, str, str, int]],
     runtimes: list[tuple[int, int, str]],
+    memcpys: list[tuple[int, int, int, int, int]] | None = None,
 ) -> Path:
     con = sqlite3.connect(str(path))
     con.executescript(
@@ -27,6 +28,13 @@ def _make_nsys_db(
         );
         CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (
             start INTEGER, end INTEGER, nameId INTEGER
+        );
+        CREATE TABLE ENUM_CUDA_MEMCPY_OPER (id INTEGER PRIMARY KEY, name TEXT, label TEXT);
+        CREATE TABLE ENUM_CUDA_MEM_KIND (id INTEGER PRIMARY KEY, name TEXT, label TEXT);
+        INSERT INTO ENUM_CUDA_MEMCPY_OPER VALUES (1, 'CUDA_MEMCPY_KIND_HTOD', 'Host-to-Device'), (2, 'CUDA_MEMCPY_KIND_DTOH', 'Device-to-Host'), (8, 'CUDA_MEMCPY_KIND_DTOD', 'Device-to-Device');
+        INSERT INTO ENUM_CUDA_MEM_KIND VALUES (0, 'CUDA_MEMOPR_MEMORY_KIND_PAGEABLE', 'Pageable'), (1, 'CUDA_MEMOPR_MEMORY_KIND_PINNED', 'Pinned'), (2, 'CUDA_MEMOPR_MEMORY_KIND_DEVICE', 'Device');
+        CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (
+            start INTEGER, end INTEGER, bytes INTEGER, copyKind INTEGER, srcKind INTEGER
         );
         """
     )
@@ -46,6 +54,11 @@ def _make_nsys_db(
         )
     for s, e, api in runtimes:
         con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?)", (s, e, sid(api)))
+    for s, e, nbytes, ckind, skind in memcpys or []:
+        con.execute(
+            "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, ?, ?, ?)",
+            (s, e, nbytes, ckind, skind),
+        )
     con.commit()
     con.close()
     return path
@@ -59,6 +72,7 @@ def _build_clean_trace(
     moe_up_us: int = 500,
     extra_decode_kernels: list[tuple[str, str, int, int]] | None = None,
     extra_decode_apis: list[tuple[str, int]] | None = None,
+    extra_decode_memcpys: list[tuple[int, int, int]] | None = None,
     include_init_prefill: bool = True,
 ) -> Path:
     kernels: list[tuple[int, int, str, str, int]] = []
@@ -109,7 +123,11 @@ def _build_clean_trace(
     for api, us in extra_decode_apis or []:
         runtimes.append((t - 500_000, t - 500_000 + us * 1000, api))
 
-    return _make_nsys_db(path, kernels, runtimes)
+    memcpys: list[tuple[int, int, int, int, int]] = []
+    for nbytes, ckind, skind in extra_decode_memcpys or []:
+        memcpys.append((t - 400_000, t - 390_000, nbytes, ckind, skind))
+
+    return _make_nsys_db(path, kernels, runtimes, memcpys)
 
 
 def test_clean_pass_with_warmup_and_initial_prefill_trimmed() -> None:
@@ -240,13 +258,50 @@ def test_middle_pct_and_error_handling() -> None:
         assert cnb.main(["--sqlite", str(Path(td) / "missing.sqlite")]) == 2
 
 
+def test_mega_graph_break_pageable_h2d_and_cuda_alloc() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_fastpath_") as td:
+        # Clean trace passes --expect-mega-graph with pinned H2D (srcKind=1) and 0 allocs
+        clean_db = _build_clean_trace(
+            Path(td) / "mega_clean.sqlite",
+            rounds=4,
+            layers=4,
+            extra_decode_memcpys=[(256, 1, 1)],  # HtoD from Pinned (srcKind=1) -> OK
+        )
+        assert cnb.main(["--sqlite", str(clean_db), "--layers", "4", "--expect-mega-graph", "--strict"]) == 0
+
+        # Broken trace: 2x graph launches/round (Mega-Graph split), pageable H2D (srcKind=0), cudaMalloc/cudaFree
+        broken_db = _build_clean_trace(
+            Path(td) / "mega_broken.sqlite",
+            rounds=4,
+            layers=4,
+            extra_decode_apis=[
+                ("cudaGraphLaunch_v10000", 20),
+                ("cudaGraphLaunch_v10000", 20),
+                ("cudaGraphLaunch_v10000", 20),
+                ("cudaGraphLaunch_v10000", 20),
+                ("cudaMalloc_v3020", 300),
+                ("cudaFree_v3020", 200),
+            ],
+            extra_decode_memcpys=[(64, 1, 0), (128, 1, 0)],  # HtoD from Pageable (srcKind=0)
+        )
+        rep = cnb.analyze_sqlite(broken_db, layers=4, expect_mega_graph=True)
+        gates = {v["gate"] for v in rep["violations"]}
+        assert {"mega_graph_break", "pageable_h2d", "cuda_alloc"} <= gates, f"got {gates}"
+        assert rep["graphs_per_round"] == 2.0
+        assert rep["api"]["pageable_h2d_count"] == 2
+        assert rep["api"]["pageable_h2d_bytes"] == 192
+        assert rep["api"]["cuda_alloc"] == 2
+        assert cnb.main(["--sqlite", str(broken_db), "--layers", "4", "--expect-mega-graph", "--strict"]) == 1
+
+
 def main() -> int:
     test_clean_pass_with_warmup_and_initial_prefill_trimmed()
     test_forbidden_fallback_kernels()
     test_live_graph_inst_device_sync_and_eager_storm()
     test_baseline_save_and_regression_diff()
     test_middle_pct_and_error_handling()
-    print("PASS test_check_nsys_budget (5/5)")
+    test_mega_graph_break_pageable_h2d_and_cuda_alloc()
+    print("PASS test_check_nsys_budget (6/6)")
     return 0
 
 

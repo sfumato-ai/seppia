@@ -8,6 +8,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/perf.h"
 #include "kernels/head/head.h"
 #include "models/common/model.h"
 #include "models/common/suffix.h"
@@ -155,6 +156,57 @@ inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* const
     g.allow_cascade = !g.may_activate_cascade && g.rem_spec >= cascade_bucket_rows;
     g.allow_mega = !g.may_activate_mega && g.rem_spec >= tree_m;
     return g;
+}
+
+struct MegaGraphQuery {
+    bool drafter_supports_tree = true;
+    bool embed_on_host = false;
+    bool has_softcap = false;
+    bool is_sealed_kv = false;
+    bool has_logit_modifiers = false;
+    bool ple_without_uva = false;
+    bool constraint_blocks_mega = false;
+    bool can_mega_head = true;
+    int verify_width = 8;
+    int max_mega_width = 8;
+    int slot_id = 0;
+    int top_k = 0;
+    int max_mega_top_k = 64;
+    float temperature = 0.0f;
+};
+
+struct MegaGraphDecision {
+    bool allow_mega = false;
+    bool is_warn = false;
+    const char* reason = "";
+};
+
+static_assert(std::is_trivially_copyable_v<MegaGraphQuery>);
+static_assert(!std::is_polymorphic_v<MegaGraphQuery>);
+static_assert(std::is_trivially_copyable_v<MegaGraphDecision>);
+static_assert(!std::is_polymorphic_v<MegaGraphDecision>);
+
+constexpr MegaGraphDecision eval_mega_graph_gate(const MegaGraphQuery& q) noexcept {
+    if (!q.drafter_supports_tree) return {false, false, "drafter_no_tree"};
+    if (q.slot_id > 0) return {false, false, "multislot"};
+    if (q.verify_width <= 0 || q.verify_width > q.max_mega_width) {
+        return {false, false, "width_exceeds_mega"};
+    }
+    if (q.embed_on_host) return {false, true, "embed_on_host"};
+    if (q.ple_without_uva) return {false, true, "ple_without_uva"};
+    if (q.is_sealed_kv) return {false, false, "seal_kv"};
+    if (q.has_softcap) return {false, false, "softcap"};
+    if (q.has_logit_modifiers) return {false, false, "logit_modifiers"};
+    if (q.temperature > 0.0f && (q.top_k <= 0 || q.top_k > q.max_mega_top_k)) {
+        return {false, false, "top_k_out_of_range"};
+    }
+    if (q.constraint_blocks_mega) return {false, false, "constraint"};
+    if (!q.can_mega_head) return {false, true, "non_mega_head"};
+    return {true, false, ""};
+}
+
+inline void record_mega_graph_decision(const MegaGraphDecision& d) {
+    perf::state().record_mega_graph(d.allow_mega, d.reason, d.is_warn);
 }
 
 inline bool match_wide_slice(std::span<const int32_t> target_tokens,

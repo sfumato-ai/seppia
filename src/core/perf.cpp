@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <format>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@ struct PerfSinkState {
     std::mutex mu;
     Sink sink;
     std::atomic<bool> echo{true};
+    std::atomic<bool> strict_fastpath{false};
 };
 
 PerfSinkState& active_sink() {
@@ -101,7 +103,7 @@ void record_fast_path(GraphStats& slot, bool active, std::string_view off_reason
 std::string format_summary_line(const Summary& s, std::string_view decode_str,
                                 std::string_view spec_str, std::string_view mega_str,
                                 std::string_view wide_suffix_str, std::string_view batch_tree_str,
-                                const Gate& l2, const Gate& prefill_pin,
+                                const Gate& l2, const Gate& l2_persist, const Gate& prefill_pin,
                                 const Gate& sliding_l2, const Gate& moe) {
     const double accept = s.spec_rounds > 0
                               ? static_cast<double>(s.spec_accepted_tokens) /
@@ -112,13 +114,13 @@ std::string format_summary_line(const Summary& s, std::string_view decode_str,
     const int safe_reused = std::clamp(s.reused_tokens, 0, safe_prompt);
     std::string line = std::format(
         "[seppia:perf] decode_graph={} spec_graph={} mega_graph={} wide_suffix={} batch_tree={} "
-        "l2_hints={} prefill_gemm_pin={} sliding_l2_split={} moe_mma={} kv_format={} reuse={} "
-        "reused={} prefilled={} generated={} accept={:.2f}/rnd prefill={:.3f}s decode={:.3f}s "
-        "ttft={:.3f}s total={:.3f}s",
+        "l2_hints={} l2_persist={} prefill_gemm_pin={} sliding_l2_split={} moe_mma={} kv_format={} "
+        "reuse={} reused={} prefilled={} generated={} accept={:.2f}/rnd prefill={:.3f}s "
+        "decode={:.3f}s ttft={:.3f}s total={:.3f}s",
         decode_str, spec_str, mega_str, wide_suffix_str, batch_tree_str, l2.format(),
-        prefill_pin.format(), sliding_l2.format(), moe.format(), s.kv_format, s.reuse_mode,
-        safe_reused, safe_prompt - safe_reused, s.generated_tokens, accept, s.prefill_s,
-        s.decode_s, s.ttft_s, total_s);
+        l2_persist.format(), prefill_pin.format(), sliding_l2.format(), moe.format(), s.kv_format,
+        s.reuse_mode, safe_reused, safe_prompt - safe_reused, s.generated_tokens, accept,
+        s.prefill_s, s.decode_s, s.ttft_s, total_s);
     if (s.vram_total_bytes > 0) {
         line += std::format(" vram={:.2f}/{:.2f}GiB",
                             static_cast<double>(s.vram_used_bytes) / k_gib_bytes,
@@ -140,6 +142,7 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
     if (log::format() == log::Format::json) {
         if (echo) log::emit("perf", summary_line);
         if (!warns.empty()) log::warn("[seppia:perf:warn] " + warns);
+        check_strict_fastpath(warns);
         return;
     }
     if (echo) {
@@ -152,6 +155,7 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
     } else if (!warns.empty()) {
         log::warn("[seppia:perf:warn] " + warns);
     }
+    check_strict_fastpath(warns);
 }
 
 void add_capped_count(std::unordered_map<std::string, uint64_t>& counts, std::string_view tag,
@@ -213,6 +217,10 @@ void Gate::hit(bool active, std::string_view off_reason, bool is_warn) {
         State& st = state();
         if (this == &st.l2_hints) {
             sc->engine_perf->l2_hints.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.l2_persist) {
+            sc->engine_perf->l2_persist.hit_direct(active, off_reason, is_warn);
             return;
         }
         if (this == &st.prefill_gemm_pin) {
@@ -369,6 +377,7 @@ void State::reset() {
     wide_suffix.reset();
     batch_tree.reset();
     l2_hints.reset();
+    l2_persist.reset();
     prefill_gemm_pin.reset();
     sliding_l2_split.reset();
     moe_mma.reset();
@@ -466,9 +475,23 @@ void set_console_echo(bool enabled) {
     active_sink().echo.store(enabled, std::memory_order_release);
 }
 
+void set_strict_fastpath(bool enabled) noexcept {
+    active_sink().strict_fastpath.store(enabled, std::memory_order_release);
+}
+
+bool strict_fastpath() noexcept {
+    return active_sink().strict_fastpath.load(std::memory_order_acquire);
+}
+
+void check_strict_fastpath(std::string_view warnings) {
+    if (!warnings.empty() && strict_fastpath()) {
+        throw std::runtime_error("seppia: strict_fastpath violated: " + std::string(warnings));
+    }
+}
+
 std::string State::format_summary(const Summary& s) const {
     return format_summary_line(s, decode_graph.format(), spec_graph.format(), mega_graph.format(),
-                               wide_suffix.format(), batch_tree.format(), l2_hints,
+                               wide_suffix.format(), batch_tree.format(), l2_hints, l2_persist,
                                prefill_gemm_pin, sliding_l2_split, moe_mma);
 }
 
@@ -485,6 +508,7 @@ std::string State::format_warnings() const {
         {"wide_suffix", &wide_suffix},
         {"batch_tree", &batch_tree},
         {"l2_hints", &l2_hints},
+        {"l2_persist", &l2_persist},
         {"prefill_gemm_pin", &prefill_gemm_pin},
         {"sliding_l2_split", &sliding_l2_split},
         {"moe_mma", &moe_mma},
@@ -534,6 +558,7 @@ std::string format_summary(const RequestScope& scope, const Summary& s) {
         format_scoped_graph(scope.batch_tree, ep ? &ep->batch_tree : &g.batch_tree);
     return format_summary_line(s, dec_str, spec_str, mega_str, wide_str, batch_str,
                                ep ? ep->l2_hints : g.l2_hints,
+                               ep ? ep->l2_persist : g.l2_persist,
                                ep ? ep->prefill_gemm_pin : g.prefill_gemm_pin,
                                ep ? ep->sliding_l2_split : g.sliding_l2_split,
                                ep ? ep->moe_mma : g.moe_mma);
@@ -569,6 +594,7 @@ std::string format_warnings(const RequestScope& scope) {
     if (scope.engine_perf != nullptr) {
         const std::pair<const char*, const Gate*> gates[] = {
             {"l2_hints", &scope.engine_perf->l2_hints},
+            {"l2_persist", &scope.engine_perf->l2_persist},
             {"prefill_gemm_pin", &scope.engine_perf->prefill_gemm_pin},
             {"sliding_l2_split", &scope.engine_perf->sliding_l2_split},
             {"moe_mma", &scope.engine_perf->moe_mma},

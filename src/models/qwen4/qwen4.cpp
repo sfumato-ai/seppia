@@ -531,10 +531,18 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                     state_->l2_persist_spec = spec;
                     state_->l2_persist_window_bytes = win_bytes;
                     state_->l2_window_suspended = false;
+                    perf::state().l2_persist.hit(true);
                 } else {
                     state_->l2_persist_partition.reset();
+                    perf::state().l2_persist.hit(false, "apply_failed", true);
                 }
             }
+        } else if (cfg_.profile.precision.paths.l2_persist != gpu::L2PersistMode::active_state) {
+            perf::state().l2_persist.hit(false, "disabled by profile", false);
+        } else if (per_slot_gdn_bytes * 10u > cfg_.facts.l2_bytes * 9u) {
+            perf::state().l2_persist.hit(false, "state exceeds L2", false);
+        } else {
+            perf::state().l2_persist.hit(false, "unavailable", false);
         }
     }
 

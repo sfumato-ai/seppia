@@ -110,6 +110,37 @@ struct BatchSpec {
 static_assert(std::is_trivially_copyable_v<BatchSpec>);
 static_assert(!std::is_polymorphic_v<BatchSpec>);
 
+constexpr const char* validate_batch_spec(const BatchSpec& s) noexcept {
+    if (s.page_tokens <= 0 || (s.page_tokens & (s.page_tokens - 1)) != 0) {
+        return "page_tokens must be a positive power of two";
+    }
+    if (s.min_prefix_align_tokens <= 0) {
+        return "min_prefix_align_tokens must be positive";
+    }
+    if (s.max_slots < 1) {
+        return "max_slots must be >= 1";
+    }
+    if (s.recommended_max_slots < 1 || s.recommended_max_slots > s.max_slots) {
+        return "recommended_max_slots must be in [1, max_slots]";
+    }
+    if (s.max_kv_pages < 0 || s.mapped_kv_pages < 0) {
+        return "kv page counts must be non-negative";
+    }
+    if (s.max_kv_pages > 0 && s.mapped_kv_pages > s.max_kv_pages) {
+        return "mapped_kv_pages exceeds max_kv_pages";
+    }
+    if (s.checkpoint_slots < 0) {
+        return "checkpoint_slots must be non-negative";
+    }
+    if (s.max_slots > 1 && s.kv_page_bytes == 0) {
+        return "multi-slot BatchSpec requires non-zero kv_page_bytes";
+    }
+    if (s.supports_batch_trees && !s.supports_device_drafts) {
+        return "supports_batch_trees requires supports_device_drafts";
+    }
+    return nullptr;
+}
+
 struct PoolConfig {
     int max_slots = 1;
     int reserved_kv_pages = 0;

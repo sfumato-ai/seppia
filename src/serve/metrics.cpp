@@ -269,10 +269,14 @@ void render_perf_gates(std::string& out, const std::vector<ModelSnapshot>& snaps
         if (!s.live.has_value()) continue;
         const std::string m = Metrics::escape_label(s.id);
         const PerfGates& g = s.live->perf_gates;
-        const std::array<std::pair<const char*, const std::string*>, 6> gates{{
+        const std::array<std::pair<const char*, const std::string*>, 10> gates{{
             {"decode_graph", &g.decode_graph},
             {"spec_graph", &g.spec_graph},
+            {"mega_graph", &g.mega_graph},
+            {"wide_suffix", &g.wide_suffix},
+            {"batch_tree", &g.batch_tree},
             {"l2_hints", &g.l2_hints},
+            {"l2_persist", &g.l2_persist},
             {"prefill_gemm_pin", &g.prefill_gemm_pin},
             {"sliding_l2_split", &g.sliding_l2_split},
             {"moe_mma", &g.moe_mma},

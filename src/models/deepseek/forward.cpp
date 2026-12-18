@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
@@ -278,6 +279,8 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
 
             kernels::moe::Workspace rws{route_ws_raw.data, route_ws_raw.bytes, nullptr, 0};
             kernels::moe::RouteWork work = kernels::moe::bind_route_work(rws, tokens, moe_layer.shape);
+            perf::state().note("pageable_h2d",
+                               "deepseek::run_layer_moe: NVMe wave pair tables use pageable H2D");
             CUDA_CHECK(cudaMemcpyAsync(work.pair_token, h_pair_tok.data(),
                                        n_sel * sizeof(int32_t), cudaMemcpyHostToDevice, c.stream));
             CUDA_CHECK(cudaMemcpyAsync(work.pair_dst, h_pair_dst.data(),
@@ -317,6 +320,8 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 const int32_t n_tiles = static_cast<int32_t>(wave_tiles.size());
                 SEPPIA_CHECK(n_tiles <= work.max_tiles,
                              "deepseek::run_layer_moe: wave tiles exceed RouteWork capacity");
+                perf::state().note("pageable_h2d",
+                                   "deepseek::run_layer_moe: NVMe wave tiles use pageable H2D");
                 CUDA_CHECK(cudaMemcpyAsync(work.tiles, wave_tiles.data(),
                                            wave_tiles.size() * sizeof(kernels::moe::TileDesc),
                                            cudaMemcpyHostToDevice, c.stream));

@@ -21,6 +21,7 @@ class MockState:
     def __init__(self, mode: str = "clean") -> None:
         self.mode = mode
         self.lock = threading.Lock()
+        self.serial_exec_lock = threading.Lock()
         self.in_flight = 0
         self.saw_concurrent = False
         self.prompt_calls: dict[str, int] = {}
@@ -46,6 +47,15 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
             if self.path == "/v1/models":
                 self._send_json(200, {"data": [{"id": "mock-qwen4"}]})
                 return
+            if self.path == "/v1/stats":
+                if state.mode == "serial_slots1":
+                    self._send_json(200, {"batch": {"current": 0, "max": 1}, "perf_gates": {"decode_graph": "ON(replays=10)", "spec_graph": "N/A", "mega_graph": "N/A", "l2_persist": "N/A", "fallback_notes": []}})
+                    return
+                if state.mode == "perf_warn":
+                    self._send_json(200, {"batch": {"current": 0, "max": 16}, "perf_gates": {"decode_graph": "ON(replays=10)", "spec_graph": "ON(replays=4)", "mega_graph": "OFF(non_mega_head)", "l2_persist": "OFF(apply_failed)", "fallback_notes": [{"tag": "pageable_h2d", "count": 2}]}})
+                    return
+                self._send_json(200, {"batch": {"current": 0, "max": 16}, "perf_gates": {"decode_graph": "ON(replays=16)", "spec_graph": "ON(replays=8)", "mega_graph": "ON(replays=8)", "l2_persist": "ON", "fallback_notes": []}})
+                return
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
@@ -68,7 +78,10 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 if after_batch:
                     state.post_batch_hit = True
             try:
-                if state.mode in ("clean", "batch_drift", "post_batch_crash", "stutter_c16", "slot_leak", "bad_json") and not after_batch:
+                if state.mode in ("serial_slots1", "serial_slow"):
+                    with state.serial_exec_lock:
+                        time.sleep(0.025)
+                elif state.mode in ("clean", "batch_drift", "post_batch_crash", "stutter_c16", "slot_leak", "bad_json", "perf_warn") and not after_batch:
                     time.sleep(0.015)
                     with state.lock:
                         if state.in_flight > 1:
@@ -235,6 +248,50 @@ def test_multi_concurrency_and_corruption_detectors() -> None:
             s.server_close()
 
 
+def test_concurrency_serialization_and_strict_perf() -> None:
+    # 1. Server locking batch_spec.max_slots=1 MUST fail C=4 even when outputs match!
+    srv_s1, url_s1, _ = _start_mock("serial_slots1")
+    srv_slow, url_slow, _ = _start_mock("serial_slow")
+    srv_warn, url_warn, _ = _start_mock("perf_warn")
+    srv_ok, url_ok, _ = _start_mock("clean")
+    try:
+        rep_s1 = csi.run_identity_suite(url_s1, concurrency=4, run_long_prompt=False)
+        assert not rep_s1["passed"], f"serial slots=1 must FAIL C=4: {rep_s1['checks']}"
+        assert rep_s1["checks"]["concurrency"] == "FAIL"
+        assert any("batch.max=1" in f for f in rep_s1["failures"]), rep_s1["failures"]
+        assert any("ran serially" in f for f in rep_s1["failures"]), rep_s1["failures"]
+
+        # Even if /v1/stats reports batch.max=16, wall-time serialization MUST fail!
+        rep_slow = csi.run_identity_suite(url_slow, concurrency=4, run_long_prompt=False)
+        assert not rep_slow["passed"], f"serialized wall-time must FAIL C=4: {rep_slow['checks']}"
+        assert any("ran serially" in f for f in rep_slow["failures"]), rep_slow["failures"]
+
+        # --strict-perf + --expect-mega-graph + --expect-l2-persist fails on warnings/OFF gates
+        rep_warn = csi.run_identity_suite(
+            url_warn,
+            concurrency=4,
+            run_long_prompt=False,
+            strict_perf=True,
+            expect_mega_graph=True,
+            expect_l2_persist=True,
+        )
+        assert not rep_warn["passed"] and rep_warn["checks"]["strict_perf"] == "FAIL"
+        assert any("pageable_h2d" in f for f in rep_warn["failures"]), rep_warn["failures"]
+        assert any("mega_graph=" in f for f in rep_warn["failures"]), rep_warn["failures"]
+        assert any("l2_persist=" in f for f in rep_warn["failures"]), rep_warn["failures"]
+
+        # Clean server passes --strict-perf --expect-mega-graph --expect-l2-persist
+        rc_ok = csi.main([
+            "--url", url_ok, "--concurrency", "4", "--no-long-prompt",
+            "--strict-perf", "--expect-mega-graph", "--expect-l2-persist",
+        ])
+        assert rc_ok == 0
+    finally:
+        for s in (srv_s1, srv_slow, srv_warn, srv_ok):
+            s.shutdown()
+            s.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -243,7 +300,8 @@ def main() -> int:
     test_long_prompt_failure_and_skip()
     test_compare_ref_drift_and_empty_ref()
     test_multi_concurrency_and_corruption_detectors()
-    print("PASS test_check_serve_identity (7/7)")
+    test_concurrency_serialization_and_strict_perf()
+    print("PASS test_check_serve_identity (8/8)")
     return 0
 
 

@@ -256,7 +256,11 @@ struct LoraAdapterInfo {
 struct PerfGates {
     std::string decode_graph;
     std::string spec_graph;
+    std::string mega_graph;
+    std::string wide_suffix;
+    std::string batch_tree;
     std::string l2_hints;
+    std::string l2_persist;
     std::string prefill_gemm_pin;
     std::string sliding_l2_split;
     std::string moe_mma;
@@ -310,6 +314,7 @@ struct Options {
     std::vector<LoraAdapterSpec> loras;
     int device_index = 0;
     bool use_cuda_graphs = true;
+    bool strict_fastpath = false;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
     bool allow_prompt_skip = true;

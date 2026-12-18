@@ -118,7 +118,7 @@ def _api_match(name: str, base: str) -> bool:
     return name == base or name.startswith(base + "_") or name.startswith(base + "With")
 
 
-def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30, warmup_gap_ms: float = 200.0, window_start_s: float | None = None, window_end_s: float | None = None, middle_pct: float = 100.0, include_initial_prefill: bool = False, idle_gap_us: float = 50.0, expect_pruned_head: bool = False, max_live_graph_inst: int = 0, max_device_sync: int = 0, max_event_sync_ms: float | None = None, max_eager_per_round: float = 25.0, max_decode_prefills: int = 0, min_gpu_busy_pct: float | None = None, max_idle_gap_ms: float | None = None, require_graph: bool = True, extra_forbid: list[str] | None = None, allow_patterns: list[str] | None = None, rules_json: Path | None = None) -> dict[str, Any]:
+def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30, warmup_gap_ms: float = 200.0, window_start_s: float | None = None, window_end_s: float | None = None, middle_pct: float = 100.0, include_initial_prefill: bool = False, idle_gap_us: float = 50.0, expect_pruned_head: bool = False, expect_mega_graph: bool = False, max_graphs_per_round: float | None = None, max_live_graph_inst: int = 0, max_device_sync: int = 0, max_cuda_alloc: int = 0, max_pageable_h2d: int = 0, max_event_sync_ms: float | None = None, max_eager_per_round: float = 25.0, max_decode_prefills: int = 0, min_gpu_busy_pct: float | None = None, max_idle_gap_ms: float | None = None, require_graph: bool = True, extra_forbid: list[str] | None = None, allow_patterns: list[str] | None = None, rules_json: Path | None = None) -> dict[str, Any]:
     if not sqlite_path.is_file():
         raise FileNotFoundError(f"SQLite file not found: {sqlite_path}")
     if layers <= 0 or gdn_layers <= 0:
@@ -176,17 +176,53 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
                         h["total_ms"] += dur_ms
                         h["kernels"][sn] = h["kernels"].get(sn, 0) + 1
 
-        api = {k: 0 for k in ("live_graph_inst", "device_sync", "event_sync", "stream_sync", "graph_launch", "eager_launch")}
+        api = {k: 0 for k in ("live_graph_inst", "device_sync", "event_sync", "stream_sync", "graph_launch", "eager_launch", "cuda_alloc")}
         api_ms = {f"{k}_ms": 0.0 for k in api}
         has_rt = _has_table(con, "CUPTI_ACTIVITY_KIND_RUNTIME")
         if has_rt:
             for nm, cnt, ns in con.execute("SELECT s.value, COUNT(*), COALESCE(SUM(r.end-r.start),0) FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON r.nameId=s.id WHERE r.start>=? AND r.start<=? GROUP BY s.value", (w0, w1)):
                 n, c, ms = str(nm or ""), int(cnt), float(ns) / 1e6
-                for key, bases in (("live_graph_inst", ("cudaGraphInstantiate",)), ("device_sync", ("cudaDeviceSynchronize",)), ("event_sync", ("cudaEventSynchronize",)), ("stream_sync", ("cudaStreamSynchronize",)), ("graph_launch", ("cudaGraphLaunch",)), ("eager_launch", ("cudaLaunchKernelExC", "cudaLaunchKernel"))):
+                for key, bases in (
+                    ("live_graph_inst", ("cudaGraphInstantiate",)),
+                    ("device_sync", ("cudaDeviceSynchronize",)),
+                    ("event_sync", ("cudaEventSynchronize",)),
+                    ("stream_sync", ("cudaStreamSynchronize",)),
+                    ("graph_launch", ("cudaGraphLaunch",)),
+                    ("eager_launch", ("cudaLaunchKernelExC", "cudaLaunchKernel")),
+                    ("cuda_alloc", ("cudaMalloc", "cudaFree", "cudaMallocAsync", "cudaFreeAsync", "cudaMallocManaged")),
+                ):
                     if any(_api_match(n, b) for b in bases):
                         api[key] += c
                         api_ms[f"{key}_ms"] += ms
                         break
+
+        has_memcpy = _has_table(con, "CUPTI_ACTIVITY_KIND_MEMCPY")
+        pageable_h2d_count = 0
+        pageable_h2d_bytes = 0
+        pageable_h2d_ms = 0.0
+        if has_memcpy:
+            mcols = _cols(con, "CUPTI_ACTIVITY_KIND_MEMCPY")
+            if {"start", "end", "copyKind", "srcKind"} <= mcols:
+                htod_kind = 1
+                pageable_kind = 0
+                if _has_table(con, "ENUM_CUDA_MEMCPY_OPER"):
+                    hit = con.execute("SELECT id FROM ENUM_CUDA_MEMCPY_OPER WHERE name='CUDA_MEMCPY_KIND_HTOD'").fetchone()
+                    if hit is not None:
+                        htod_kind = int(hit[0])
+                if _has_table(con, "ENUM_CUDA_MEM_KIND"):
+                    hit = con.execute("SELECT id FROM ENUM_CUDA_MEM_KIND WHERE name='CUDA_MEMOPR_MEMORY_KIND_PAGEABLE'").fetchone()
+                    if hit is not None:
+                        pageable_kind = int(hit[0])
+                b_expr = "COALESCE(SUM(bytes), 0)" if "bytes" in mcols else "0"
+                row = con.execute(
+                    f"SELECT COUNT(*), {b_expr}, COALESCE(SUM(end - start), 0) "
+                    "FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE start>=? AND start<=? AND copyKind=? AND srcKind=?",
+                    (w0, w1, htod_kind, pageable_kind),
+                ).fetchone()
+                if row is not None:
+                    pageable_h2d_count = int(row[0] or 0)
+                    pageable_h2d_bytes = int(row[1] or 0)
+                    pageable_h2d_ms = float(row[2] or 0) / 1e6
     finally:
         con.close()
 
@@ -199,6 +235,7 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
     rounds = (moe_up_cnt / float(layers)) if moe_up_cnt > 0 else float(api["graph_launch"])
     denom = rounds if rounds > 0.0 else 1.0
     eager_per_rnd = api["eager_launch"] / denom
+    graphs_per_rnd = api["graph_launch"] / denom
 
     gdn_pf, moe_pf = fhits.get("decode_prefill_gdn", {}).get("count", 0), fhits.get("decode_prefill_moe", {}).get("count", 0)
     storms = math.ceil(gdn_pf / float(gdn_layers)) if gdn_pf else (math.ceil(moe_pf / float(2 * layers)) if moe_pf else 0)
@@ -216,12 +253,20 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
         viols.append({"gate": "live_graph_inst", "detail": f"live cudaGraphInstantiate*={api['live_graph_inst']} ({api_ms['live_graph_inst_ms']:.2f} ms) > max {max_live_graph_inst}"})
     if api["device_sync"] > max_device_sync:
         viols.append({"gate": "device_sync", "detail": f"cudaDeviceSynchronize={api['device_sync']} ({api_ms['device_sync_ms']:.2f} ms) > max {max_device_sync}"})
+    if api["cuda_alloc"] > max_cuda_alloc:
+        viols.append({"gate": "cuda_alloc", "detail": f"cudaMalloc/cudaFree={api['cuda_alloc']} ({api_ms['cuda_alloc_ms']:.2f} ms) > max {max_cuda_alloc}"})
+    if has_memcpy and pageable_h2d_count > max_pageable_h2d:
+        viols.append({"gate": "pageable_h2d", "detail": f"pageable H2D memcpy={pageable_h2d_count} ({pageable_h2d_bytes} B, {pageable_h2d_ms:.2f} ms) > max {max_pageable_h2d}"})
     if max_event_sync_ms is not None and api_ms["event_sync_ms"] > max_event_sync_ms:
         viols.append({"gate": "event_sync_ms", "detail": f"cudaEventSynchronize={api_ms['event_sync_ms']:.2f} ms > max {max_event_sync_ms:.2f} ms"})
-    if has_rt and require_graph and krows and api["graph_launch"] == 0:
+    if has_rt and (require_graph or expect_mega_graph) and krows and api["graph_launch"] == 0:
         viols.append({"gate": "graph_inactive", "detail": f"cudaGraphLaunch=0 in decode window ({api['eager_launch']} eager launches)"})
-    if has_rt and eager_per_rnd > max_eager_per_round:
-        viols.append({"gate": "eager_per_round", "detail": f"eager_launches/round={eager_per_rnd:.1f} ({api['eager_launch']} / {rounds:.1f} rnds) > max {max_eager_per_round:.1f}"})
+    eff_max_graphs_per_round = max_graphs_per_round if max_graphs_per_round is not None else (1.25 if expect_mega_graph else None)
+    if has_rt and eff_max_graphs_per_round is not None and rounds > 0.0 and graphs_per_rnd > eff_max_graphs_per_round:
+        viols.append({"gate": "mega_graph_break", "detail": f"cudaGraphLaunch/round={graphs_per_rnd:.2f} ({api['graph_launch']} / {rounds:.1f} rnds) > max {eff_max_graphs_per_round:.2f} (fused Mega-Graph broke into multi-graph)"})
+    eff_max_eager = min(max_eager_per_round, 2.0) if expect_mega_graph else max_eager_per_round
+    if has_rt and eager_per_rnd > eff_max_eager:
+        viols.append({"gate": "eager_per_round", "detail": f"eager_launches/round={eager_per_rnd:.1f} ({api['eager_launch']} / {rounds:.1f} rnds) > max {eff_max_eager:.1f}"})
     if min_gpu_busy_pct is not None and gpu_busy_pct < min_gpu_busy_pct:
         viols.append({"gate": "gpu_busy_pct", "detail": f"gpu_busy={gpu_busy_pct:.1f}% < min {min_gpu_busy_pct:.1f}%"})
     if max_idle_gap_ms is not None and idle_max_ms > max_idle_gap_ms:
@@ -234,8 +279,8 @@ def analyze_sqlite(sqlite_path: Path, *, layers: int = 40, gdn_layers: int = 30,
         top_names = ", ".join(f"{k}={v}" for k, v in sorted(h["kernels"].items(), key=lambda kv: -kv[1])[:3])
         viols.append({"gate": f"forbidden:{h['rule']}", "detail": f"{h['rule']}: {h['count']} launches ({h['total_ms']:.2f} ms) — {h['reason']} [{top_names}]"})
 
-    api_out = {**api, **{k: round(v, 3) for k, v in api_ms.items()}, "has_runtime_table": has_rt}
-    return {"sqlite": str(sqlite_path), "window": win, "layers": layers, "gdn_layers": gdn_layers, "rounds": round(rounds, 3), "moe_up_launches": moe_up_cnt, "total_kernels": len(krows), "graph_kernels": graph_k, "eager_kernels": eager_k, "wall_ms_per_round": round(wall_ms / denom, 4), "gpu_ms_per_round": round(gpu_sum_ms / denom, 4), "gpu_sum_ms": round(gpu_sum_ms, 3), "gpu_busy_ms": round(busy_ns / 1e6, 3), "gpu_busy_pct": round(gpu_busy_pct, 2), "idle_gap_threshold_us": idle_gap_us, "idle_gaps_over_threshold": len(big_gaps), "idle_gaps_total_ms": round(sum(big_gaps) / 1e3, 3), "idle_gap_max_ms": round(idle_max_ms, 3), "eager_launches_per_round": round(eager_per_rnd, 2), "eager_kernels_per_round": round(eager_k / denom, 2), "decode_prefill_storms": storms, "api": api_out, "categories": cats, "top_kernels": top_k, "forbidden": flist, "violations": viols, "passed": len(viols) == 0}
+    api_out = {**api, **{k: round(v, 3) for k, v in api_ms.items()}, "has_runtime_table": has_rt, "has_memcpy_table": has_memcpy, "pageable_h2d_count": pageable_h2d_count, "pageable_h2d_bytes": pageable_h2d_bytes, "pageable_h2d_ms": round(pageable_h2d_ms, 3)}
+    return {"sqlite": str(sqlite_path), "window": win, "layers": layers, "gdn_layers": gdn_layers, "rounds": round(rounds, 3), "moe_up_launches": moe_up_cnt, "total_kernels": len(krows), "graph_kernels": graph_k, "eager_kernels": eager_k, "wall_ms_per_round": round(wall_ms / denom, 4), "gpu_ms_per_round": round(gpu_sum_ms / denom, 4), "gpu_sum_ms": round(gpu_sum_ms, 3), "gpu_busy_ms": round(busy_ns / 1e6, 3), "gpu_busy_pct": round(gpu_busy_pct, 2), "idle_gap_threshold_us": idle_gap_us, "idle_gaps_over_threshold": len(big_gaps), "idle_gaps_total_ms": round(sum(big_gaps) / 1e3, 3), "idle_gap_max_ms": round(idle_max_ms, 3), "graphs_per_round": round(graphs_per_rnd, 2), "eager_launches_per_round": round(eager_per_rnd, 2), "eager_kernels_per_round": round(eager_k / denom, 2), "decode_prefill_storms": storms, "api": api_out, "categories": cats, "top_kernels": top_k, "forbidden": flist, "violations": viols, "passed": len(viols) == 0}
 
 
 def compare_baseline(current: dict[str, Any], baseline: dict[str, Any], *, max_regress_pct: float = 3.0, min_regress_ms: float = 0.02) -> dict[str, Any]:
@@ -263,7 +308,7 @@ def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
         f"Window     : [{w['window_start_s']:.3f}s .. {w['window_end_s']:.3f}s] wall={w['wall_ms']:.2f} ms (middle={w['middle_pct']:.0f}%, init_prefill_trimmed={w['initial_prefill_trimmed_ms']:.2f} ms)",
         f"Rounds     : {r['rounds']:.1f} (moe_up={r['moe_up_launches']}/{r['layers']}) | wall={r['wall_ms_per_round']:.3f} ms/rnd | gpu_sum={r['gpu_ms_per_round']:.3f} ms/rnd",
         f"GPU Busy   : {r['gpu_busy_pct']:.1f}% ({r['gpu_busy_ms']:.2f}/{w['wall_ms']:.2f} ms) | gaps>{r['idle_gap_threshold_us']:.0f}us: {r['idle_gaps_over_threshold']} (sum={r['idle_gaps_total_ms']:.2f} ms, max={r['idle_gap_max_ms']:.2f} ms)",
-        f"CUDA API   : graph={a['graph_launch']} ({a['graph_launch_ms']:.2f} ms) | eager={a['eager_launch']} ({r['eager_launches_per_round']:.1f}/rnd; eager_k={r['eager_kernels']}) | inst={a['live_graph_inst']} | dev_sync={a['device_sync']} | ev_sync={a['event_sync']} ({a['event_sync_ms']:.2f} ms) | storms={r['decode_prefill_storms']}",
+        f"CUDA API   : graph={a['graph_launch']} ({r['graphs_per_round']:.2f}/rnd, {a['graph_launch_ms']:.2f} ms) | eager={a['eager_launch']} ({r['eager_launches_per_round']:.1f}/rnd; eager_k={r['eager_kernels']}) | inst={a['live_graph_inst']} | alloc={a['cuda_alloc']} | pageable_h2d={a['pageable_h2d_count']} | dev_sync={a['device_sync']} | ev_sync={a['event_sync']} ({a['event_sync_ms']:.2f} ms) | storms={r['decode_prefill_storms']}",
         "\nPer-Category Budget:\n  Category       Total ms     ms/rnd    GPU %    Calls",
     ] + [f"  {c:<12} {r['categories'][c]['total_ms']:10.2f} {r['categories'][c]['ms_per_round']:10.3f} {r['categories'][c]['pct_gpu']:7.2f}% {r['categories'][c]['count']:8d}" for c in CATEGORIES]
     out.append("\nTop-10 Kernels:\n  Kernel                                                 Cat         ms/rnd   GPU%   Calls  Eager")
@@ -291,8 +336,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-initial-prefill", action="store_true")
     ap.add_argument("--idle-gap-us", type=float, default=50.0)
     ap.add_argument("--expect-pruned-head", action="store_true")
+    ap.add_argument("--expect-mega-graph", action="store_true")
+    ap.add_argument("--max-graphs-per-round", type=float, default=None)
     ap.add_argument("--max-live-graph-inst", type=int, default=0)
     ap.add_argument("--max-device-sync", type=int, default=0)
+    ap.add_argument("--max-cuda-alloc", type=int, default=0)
+    ap.add_argument("--max-pageable-h2d", type=int, default=0)
     ap.add_argument("--max-event-sync-ms", type=float, default=None)
     ap.add_argument("--max-eager-per-round", type=float, default=25.0)
     ap.add_argument("--max-decode-prefills", type=int, default=0)
@@ -310,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict", action="store_true")
     a = ap.parse_args(argv)
     try:
-        rep = analyze_sqlite(Path(a.sqlite), layers=a.layers, gdn_layers=a.gdn_layers, warmup_gap_ms=a.warmup_gap_ms, window_start_s=a.window_start_s, window_end_s=a.window_end_s, middle_pct=a.middle_pct, include_initial_prefill=a.include_initial_prefill, idle_gap_us=a.idle_gap_us, expect_pruned_head=a.expect_pruned_head, max_live_graph_inst=a.max_live_graph_inst, max_device_sync=a.max_device_sync, max_event_sync_ms=a.max_event_sync_ms, max_eager_per_round=a.max_eager_per_round, max_decode_prefills=a.max_decode_prefills, min_gpu_busy_pct=a.min_gpu_busy_pct, max_idle_gap_ms=a.max_idle_gap_ms, require_graph=not a.no_require_graph, extra_forbid=a.forbid_pattern, allow_patterns=a.allow_pattern, rules_json=Path(a.rules_json) if a.rules_json else None)
+        rep = analyze_sqlite(Path(a.sqlite), layers=a.layers, gdn_layers=a.gdn_layers, warmup_gap_ms=a.warmup_gap_ms, window_start_s=a.window_start_s, window_end_s=a.window_end_s, middle_pct=a.middle_pct, include_initial_prefill=a.include_initial_prefill, idle_gap_us=a.idle_gap_us, expect_pruned_head=a.expect_pruned_head, expect_mega_graph=a.expect_mega_graph, max_graphs_per_round=a.max_graphs_per_round, max_live_graph_inst=a.max_live_graph_inst, max_device_sync=a.max_device_sync, max_cuda_alloc=a.max_cuda_alloc, max_pageable_h2d=a.max_pageable_h2d, max_event_sync_ms=a.max_event_sync_ms, max_eager_per_round=a.max_eager_per_round, max_decode_prefills=a.max_decode_prefills, min_gpu_busy_pct=a.min_gpu_busy_pct, max_idle_gap_ms=a.max_idle_gap_ms, require_graph=not a.no_require_graph, extra_forbid=a.forbid_pattern, allow_patterns=a.allow_pattern, rules_json=Path(a.rules_json) if a.rules_json else None)
     except (FileNotFoundError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
