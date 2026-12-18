@@ -257,7 +257,8 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
                                 const void* __restrict__ v_sink, const void* __restrict__ k_win,
                                 const void* __restrict__ v_win, int kv_heads, int g_base,
                                 int out_kv_heads, int kv_len, int boundary, int compress_ratio,
-                                int max_slots, const int32_t* __restrict__ slot_to_blk,
+                                int max_slots, bool is_block_indexed,
+                                const int32_t* __restrict__ slot_to_blk,
                                 const uint32_t* __restrict__ slot_count,
                                 const int32_t* __restrict__ block_table, int max_pages,
                                 uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
@@ -293,6 +294,7 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
     const int blk = slot_to_blk[slot];
     const int t0 = blk * compress_ratio;
     if (t0 >= kv_len) return;
+    const int dst_t0 = is_block_indexed ? t0 : slot * compress_ratio;
 
     int cached_bi = -1;
     float muk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -301,7 +303,7 @@ seal_unpack_sparse_slots_kernel(const void* __restrict__ k_cache, const void* __
         const int t = t0 + sub;
         if (t >= kv_len) break;
         const std::size_t dst_off =
-            (static_cast<std::size_t>(slot * compress_ratio + sub) * out_kv_heads + out_g) *
+            (static_cast<std::size_t>(dst_t0 + sub) * out_kv_heads + out_g) *
                 k_gqa_d +
             h * 128 + 4 * lane;
         if (t < k_seal_sink) {
@@ -342,7 +344,6 @@ struct SealSparseLayout {
     static constexpr std::size_t k_count_bytes = 256u;
     int n_qsa_blocks = 0;
     std::size_t b2s_bytes = 0;
-    std::size_t full_remap_bytes = 0;
     std::size_t full_s2b_bytes = 0;
     std::size_t kv_per_slot_1h_bytes = 0;
     std::size_t need_1h_bytes = 0;
@@ -356,13 +357,11 @@ struct SealSparseLayout {
         SealSparseLayout l{};
         l.n_qsa_blocks = (kv_len + args.compress_ratio - 1) / args.compress_ratio;
         l.b2s_bytes = align256(static_cast<std::size_t>(l.n_qsa_blocks) * sizeof(int32_t));
-        l.full_remap_bytes =
-            align256(static_cast<std::size_t>(args.tokens) * args.top_blocks * sizeof(int32_t));
         l.full_s2b_bytes = l.b2s_bytes;
         l.kv_per_slot_1h_bytes = std::size_t{2} * static_cast<std::size_t>(args.compress_ratio) *
                                  k_gqa_d * sizeof(uint16_t);
         const std::size_t full_meta_bytes =
-            k_count_bytes + l.b2s_bytes + l.full_remap_bytes + l.full_s2b_bytes + 256u;
+            k_count_bytes + l.b2s_bytes + l.full_s2b_bytes + 256u;
         l.need_1h_bytes =
             full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) * l.kv_per_slot_1h_bytes;
         l.need_all_h_bytes = full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) *
@@ -389,8 +388,6 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
         off += SealSparseLayout::k_count_bytes;
         auto* const d_b2s = reinterpret_cast<int32_t*>(base + off);
         off += l.b2s_bytes;
-        auto* const d_remap = reinterpret_cast<int32_t*>(base + off);
-        off += l.full_remap_bytes;
         auto* const d_s2b = reinterpret_cast<int32_t*>(base + off);
         off += l.full_s2b_bytes;
         const std::size_t half_elems = static_cast<std::size_t>(n_qsa_blocks) *
@@ -415,11 +412,6 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
                                                               n_qsa_blocks, d_b2s, d_s2b, d_count);
         CUDA_CHECK(cudaGetLastError());
 
-        const unsigned rgrid = static_cast<unsigned>((n_entries + 255) / 256);
-        seal_sparse_remap_kernel<<<rgrid, 256, 0, stream>>>(args.selected_blocks, n_entries,
-                                                            n_qsa_blocks, d_b2s, d_remap);
-        CUDA_CHECK(cudaGetLastError());
-
         const int u_slots = std::min(n_collect, n_qsa_blocks);
         const dim3 ugrid(static_cast<unsigned>((u_slots + 3) / 4),
                          static_cast<unsigned>(k_gqa_halves),
@@ -429,13 +421,13 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
             seal_unpack_sparse_slots_kernel<Tag><<<ugrid, k_unpack_nt, 0, stream>>>(
                 args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
                 args.v_win, args.shape.kv_heads, g, out_kv_heads, kv_len, boundary,
-                args.compress_ratio, n_qsa_blocks, d_s2b, d_count, args.block_table,
+                args.compress_ratio, n_qsa_blocks, true, d_s2b, d_count, args.block_table,
                 args.max_pages, d_k_bf16, d_v_bf16);
             CUDA_CHECK(cudaGetLastError());
 
             launch_gqa_prefill_sparse_grouped_bf16_rot(args, d_k_bf16, d_v_bf16, out_kv_heads,
                                                        kv_len, gate_hs, gate_rs, scale_log2e,
-                                                       d_remap, d_b2s, g, stream);
+                                                       nullptr, nullptr, g, stream);
         }
         return true;
     }
@@ -494,7 +486,8 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
             seal_unpack_sparse_slots_kernel<Tag><<<ugrid, k_unpack_nt, 0, stream>>>(
                 args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
                 args.v_win, args.shape.kv_heads, g, 1, kv_len, boundary, args.compress_ratio,
-                max_slots, d_s2b, d_count, args.block_table, args.max_pages, d_k_bf16, d_v_bf16);
+                max_slots, false, d_s2b, d_count, args.block_table, args.max_pages, d_k_bf16,
+                d_v_bf16);
             CUDA_CHECK(cudaGetLastError());
 
             launch_gqa_prefill_sparse_seal_cached(args, qb0, qb_n, kv_len, gate_hs, gate_rs,

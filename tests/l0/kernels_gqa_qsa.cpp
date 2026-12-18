@@ -502,7 +502,7 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
         d_v(to_bf16(randn_bf16(rng, total_ctx * k_hkv * k_d, 0.5))),
         d_q(to_bf16(randn_bf16(rng, tokens * k_hq * k_d, 0.5))),
         d_g(to_bf16(randn_bf16(rng, tokens * k_hq * k_d, 0.8))),
-        d_out_pre(tokens * k_hq * k_d), d_out_dec(tokens * k_hq * k_d);
+        d_out_pre(tokens * k_hq * k_d), d_out_dec(tokens * k_hq * k_d), d_out_rerun(tokens * k_hq * k_d);
     DeviceArray<int32_t> d_sel(sel_blocks);
     PackedKv kv_buf(fmt, total_ctx);
     kv_buf.pack(gpu, fmt, d_k.get(), d_v.get(), total_ctx);
@@ -512,6 +512,8 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     pre.tokens = tokens; pre.pos0 = pos0; pre.kv_len = total_ctx; pre.selected_blocks = d_sel.get();
     pre.top_blocks = top_blocks; pre.compress_ratio = k_qsa_r; pre.budget_tokens = budget;
     pre.out = d_out_pre.get(); pre.shape = k_shape;
+    attn::gqa_prefill(pre, gpu.stream.get());
+    pre.out = d_out_rerun.get();
     attn::gqa_prefill(pre, gpu.stream.get());
 
     const std::size_t dec_ws = attn::gqa_decode_scratch_bytes(8, k_shape);
@@ -536,6 +538,7 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     const double rel = rel_l2(got_pre, ref_dec), cos = cosine(got_pre, ref_dec);
     std::printf("  %s_%s ctx=%d pos0=%d: pre_vs_dec rel=%.5f cos=%.6f\n", label,
                 std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, rel, cos);
+    SEPPIA_TEST_CHECK(bf16_download(d_out_rerun) == got_pre);
     if (fmt == kv::Format::fp8) {
         SEPPIA_TEST_CHECK(rel < 0.035 && cos > 0.999);
     } else {
