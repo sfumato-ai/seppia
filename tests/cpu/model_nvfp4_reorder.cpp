@@ -1,7 +1,7 @@
 #include "core/safetensors.h"
 #include "kernels/common/iq_grids.h"
 #include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "test_support.h"
 
 #include <bit>

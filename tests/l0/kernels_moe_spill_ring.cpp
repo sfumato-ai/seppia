@@ -5,7 +5,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "kernels/moe/spill_ring.h"
-#include "models/common/spill_moe_host.h"
+#include "models/common/spill/host.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"
 

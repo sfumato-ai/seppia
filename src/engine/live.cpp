@@ -17,7 +17,7 @@
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "models/common/spec_policy.h"
+#include "models/common/spec/policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
 #include "models/nemochonk/nemochonk.h"

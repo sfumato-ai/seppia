@@ -1,5 +1,5 @@
 #include "models/common/dflash2_config.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2.h"

@@ -1,5 +1,5 @@
-#include "models/common/spec_helpers.h"
-#include "models/common/suffix_drafter.h"
+#include "models/common/spec/round.h"
+#include "models/common/spec/suffix_drafter.h"
 #include "models/inkling2/dspark.h"
 
 #include "core/cuda_check.h"
@@ -11,7 +11,7 @@
 #include "core/parse.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 #include "kernels/dense/dense.h"
 
 #include <cuda_runtime.h>

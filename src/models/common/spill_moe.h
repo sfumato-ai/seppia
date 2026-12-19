@@ -1,7 +1,7 @@
 #pragma once
 
 #include "kernels/common/expert_types.h"
-#include "models/common/spill_moe_host.h"
+#include "models/common/spill/host.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"

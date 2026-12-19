@@ -5,7 +5,8 @@
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
 #include "models/common/logprob_capture.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/draft_io.h"
+#include "models/common/spec/round.h"
 #include "models/qwen4/kernels.h"
 
 #include <cuda_runtime.h>

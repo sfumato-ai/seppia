@@ -1,7 +1,7 @@
 #include "models/qwen4/probe.h"
 
-#include "models/common/footprint_helpers.h"
-#include "models/common/probe_helpers.h"
+#include "models/common/footprint.h"
+#include "models/common/probe.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/prompt.h"
 

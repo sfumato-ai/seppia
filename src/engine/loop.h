@@ -4,7 +4,7 @@
 #include "engine/kv_pool.h"
 #include "engine/plan.h"
 #include "models/common/model.h"
-#include "models/common/spec_policy.h"
+#include "models/common/spec/policy.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 #include "seppia/tier.h"

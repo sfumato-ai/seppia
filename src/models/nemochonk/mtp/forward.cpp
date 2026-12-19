@@ -9,7 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "models/nemochonk/kernels.h"
 #include "seppia/vram.h"
 

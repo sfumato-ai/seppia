@@ -60,7 +60,6 @@ CASES = (
     Case("model-subdir-bad", "model_subdir_bad", ("--strict",), 1, ("model_family_allowlist",)),
     Case("model-subdir-ok", "model_subdir_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   6 dirty files")),
     Case("large-file-advisory-ok", "large_file_advisory", ("--strict",), 0, ("Large files (advisory only",)),
-    Case("stale-allowlist-bad", "stale_allowlist_bad", ("--strict", "--check-stale-allowlists"), 1, ("stale_allowlist",)),
 )
 
 
@@ -189,11 +188,8 @@ def make_repo(root: Path, layout: str) -> Path:
         return root
     if layout == "slop_filename_ok":
         attn = root / "src" / "kernels" / "attn"
-        common = root / "src" / "models" / "common"
         attn.mkdir(parents=True, exist_ok=True)
-        common.mkdir(parents=True, exist_ok=True)
         (attn / "gqa_common.cu").write_text(CLEAN_CU, encoding="utf-8")
-        (common / "exl3_helpers.cpp").write_text(CLEAN_CU, encoding="utf-8")
         return root
     if layout == "shared_family_bad":
         for rel in (
@@ -319,25 +315,28 @@ def main() -> int:
             failures += 1
             print(f"  out={out[:400]}")
 
+        sys.path.insert(0, str(GATE.parent))
+        import style_scan as ss  # noqa: E402
+
         checks += 1
         repo = make_repo(base / "stale-missing-detail", "stale_allowlist_bad")
-        json_path = base / "stale-missing-detail.json"
-        rc, out = run_gate(repo, ("--strict", "--check-stale-allowlists", "--json", "{json}"), json_path)
-        report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
+        orig_allow = ss.SLOP_FILENAME_ALLOWLIST
+        try:
+            ss.SLOP_FILENAME_ALLOWLIST = frozenset({"src/models/common/ghost_helpers.h"})
+            report = ss.scan_repo(repo, check_stale_allowlists=True)
+        finally:
+            ss.SLOP_FILENAME_ALLOWLIST = orig_allow
         has_missing = any(
             h["rule"] == "stale_allowlist" and "missing/deleted" in h["detail"]
             for files in report.get("slices", {}).values()
             for entry in files
             for h in entry["hits"]
         )
-        ok = rc == 1 and has_missing
-        print(f"{'PASS' if ok else 'FAIL'} stale-allowlist-missing: rc={rc} missing={has_missing}")
+        ok = report.get("rule_counts", {}).get("stale_allowlist", 0) == 1 and has_missing
+        print(f"{'PASS' if ok else 'FAIL'} stale-allowlist-missing: missing={has_missing}")
         if not ok:
             failures += 1
-            print(f"  out={out[:400]}")
-
-        sys.path.insert(0, str(GATE.parent))
-        import style_scan as ss  # noqa: E402
+            print(f"  report={report.get('rule_counts')}")
 
         checks += 1
         win_hits = ss.check_src_guardrails(r"src\models\alpha\weights.cpp", 10)

@@ -8,7 +8,7 @@
 #include "core/l2_window.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>

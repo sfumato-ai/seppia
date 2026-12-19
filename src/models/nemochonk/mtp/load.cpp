@@ -12,7 +12,7 @@
 #include "core/math.h"
 #include "kernels/dense/dense.h"
 #include "models/common/exl3_load.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"

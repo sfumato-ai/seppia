@@ -1,4 +1,4 @@
-#include "models/common/spec_policy.h"
+#include "models/common/spec/policy.h"
 
 #include <algorithm>
 #include <array>

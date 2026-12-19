@@ -1,7 +1,7 @@
 #include "core/os.h"
 #include "image/image.h"
 #include "models/common/registry.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/names.h"
 #include "models/deepseek/probe.h"

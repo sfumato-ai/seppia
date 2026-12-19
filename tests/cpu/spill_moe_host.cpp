@@ -1,7 +1,7 @@
 #include "core/convert.h"
 #include "core/os.h"
 #include "models/common/spill_moe.h"
-#include "models/common/spill_moe_host.h"
+#include "models/common/spill/host.h"
 #include "test_support.h"
 
 #include <algorithm>

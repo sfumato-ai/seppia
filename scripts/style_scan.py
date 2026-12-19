@@ -124,20 +124,8 @@ SHARED_FAMILY_DIRS: tuple[str, ...] = (
 LARGE_FILE_ADVISORY_CPP = 1000
 LARGE_FILE_ADVISORY_CUDA = 1500
 
-SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
-    "src/models/common/exl3_helpers.cpp",
-    "src/models/common/exl3_helpers.h",
-    "src/models/common/footprint_helpers.h",
-    "src/models/common/probe_helpers.h",
-    "src/models/common/spec_helpers.h",
-    "src/models/common/weight_helpers.h",
-})
-SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
-    "src/models/common/qwen_vision.cpp",
-    "src/models/common/qwen_vision.h",
-    "src/models/common/qwen_vision_kernels.cu",
-    "src/models/common/qwen_vision_kernels.h",
-})
+SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
+SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 
 

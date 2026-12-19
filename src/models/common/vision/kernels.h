@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::models::qwen_vk {
+namespace seppia::models::vision_kernels {
 
 inline constexpr int k_layers = 27;
 inline constexpr int k_hidden = 1152;
@@ -203,4 +203,4 @@ void merge_project(const float* h_f32, int tiles, int tiles_padded, gpu::VisionF
                    const MergeWeights& weights, const MergeScratch& scratch, uint16_t* out_bf16,
                    const BlasScratch& blas, Stream stream);
 
-}  // namespace seppia::models::qwen_vk
+}  // namespace seppia::models::vision_kernels

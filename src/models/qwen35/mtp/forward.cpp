@@ -10,8 +10,8 @@
 #include "kernels/head/topk_lm_head.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
-#include "models/common/hybrid_ops.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/hybrid.h"
+#include "models/common/weight_layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/memory.h"
-#include "models/common/qwen_vision_kernels.h"
+#include "models/common/vision/kernels.h"
 #include "models/common/vision.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
@@ -13,26 +13,26 @@
 #include <optional>
 #include <type_traits>
 
-namespace seppia::models::qwen_vision {
+namespace seppia::models::vision {
 
-struct QwenVisionConfig {
-    int layers = qwen_vk::k_layers;
-    int hidden = qwen_vk::k_hidden;
-    int heads = qwen_vk::k_heads;
-    int head_dim = qwen_vk::k_head_dim;
-    int patch_px = qwen_vk::k_patch_px;
-    int merge_size = qwen_vk::k_tile_px / qwen_vk::k_patch_px;
-    int mlp_dim = qwen_vk::k_mlp_dim;
-    int llm_hidden = qwen_vk::k_llm_hidden;
-    int pos_grid = qwen_vk::k_pos_grid;
-    float rope_theta = qwen_vk::k_rope_theta;
+struct VitMergerConfig {
+    int layers = vision_kernels::k_layers;
+    int hidden = vision_kernels::k_hidden;
+    int heads = vision_kernels::k_heads;
+    int head_dim = vision_kernels::k_head_dim;
+    int patch_px = vision_kernels::k_patch_px;
+    int merge_size = vision_kernels::k_tile_px / vision_kernels::k_patch_px;
+    int mlp_dim = vision_kernels::k_mlp_dim;
+    int llm_hidden = vision_kernels::k_llm_hidden;
+    int pos_grid = vision_kernels::k_pos_grid;
+    float rope_theta = vision_kernels::k_rope_theta;
 
-    static constexpr QwenVisionConfig standard_27l() noexcept { return {}; }
-    constexpr bool operator==(const QwenVisionConfig&) const noexcept = default;
+    static constexpr VitMergerConfig standard_27l() noexcept { return {}; }
+    constexpr bool operator==(const VitMergerConfig&) const noexcept = default;
 };
 
-static_assert(std::is_trivially_copyable_v<QwenVisionConfig>);
-static_assert(!std::is_polymorphic_v<QwenVisionConfig>);
+static_assert(std::is_trivially_copyable_v<VitMergerConfig>);
+static_assert(!std::is_polymorphic_v<VitMergerConfig>);
 
 struct VisionPrologueOffsets {
     std::size_t patch_w = 0;
@@ -83,11 +83,11 @@ struct VisionEpilogueOffsets {
     std::size_t proj_out_bias = 0;
 };
 
-struct VisionWeights {
+struct VitMergerWeights {
     gpu::VisionFormat format = gpu::VisionFormat::int8;
-    QwenVisionConfig config{};
+    VitMergerConfig config{};
     vision_host::WeightStorage storage;
-    std::array<float, qwen_vk::k_rope_freqs> inv_freq{};
+    std::array<float, vision_kernels::k_rope_freqs> inv_freq{};
     VisionPrologueOffsets prologue{};
     VisionLayerOffsets layer{};
     VisionEpilogueOffsets epilogue{};
@@ -106,17 +106,17 @@ bool has_vision_weights(const std::filesystem::path& path);
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path);
 
-class VisionEncoder {
+class VitMergerEncoder {
   public:
-    VisionEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
-                  const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
-                  bool allow_resident = false,
-                  QwenVisionConfig cfg = QwenVisionConfig::standard_27l());
+    VitMergerEncoder(const std::filesystem::path& path, const gpu::Facts& facts,
+                     const gpu::Paths& paths, gpu::VisionFormat fmt, Stream stream,
+                     bool allow_resident = false,
+                     VitMergerConfig cfg = VitMergerConfig::standard_27l());
 
     cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
 
     gpu::VisionFormat format() const noexcept { return weights_.format; }
-    const QwenVisionConfig& config() const noexcept { return weights_.config; }
+    const VitMergerConfig& config() const noexcept { return weights_.config; }
     bool is_resident() const noexcept { return weights_.is_resident(); }
     std::size_t host_bytes() const noexcept {
         return weights_.is_resident() ? 0 : weights_.total_bytes;
@@ -131,11 +131,11 @@ class VisionEncoder {
     Stream stream_ = nullptr;
     gpu::Facts facts_{};
     gpu::Paths paths_{};
-    VisionWeights weights_;
+    VitMergerWeights weights_;
     vision_host::LayerStreamer streamer_;
     cuda::DeviceBuffer work_;
     cuda::PinnedHost rgb_stage_;
     double last_encode_ms_ = 0.0;
 };
 
-}  // namespace seppia::models::qwen_vision
+}  // namespace seppia::models::vision

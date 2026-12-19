@@ -1,9 +1,9 @@
 #include "models/nemochonk/probe.h"
 
 #include "core/checkpoint.h"
-#include "models/common/exl3_helpers.h"
-#include "models/common/footprint_helpers.h"
-#include "models/common/probe_helpers.h"
+#include "models/common/exl3_host.h"
+#include "models/common/footprint.h"
+#include "models/common/probe.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/prompt.h"

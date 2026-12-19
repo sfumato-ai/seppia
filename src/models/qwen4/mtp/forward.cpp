@@ -8,7 +8,7 @@
 #include "kernels/head/topk_lm_head.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 

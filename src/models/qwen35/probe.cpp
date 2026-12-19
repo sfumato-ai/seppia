@@ -1,7 +1,7 @@
 #include "models/qwen35/probe.h"
 
-#include "models/common/footprint_helpers.h"
-#include "models/common/probe_helpers.h"
+#include "models/common/footprint.h"
+#include "models/common/probe.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/prompt.h"
 

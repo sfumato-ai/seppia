@@ -21,7 +21,7 @@
 #include "models/common/spill_moe.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/sampler.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
 #include "models/nemochonk/vision.h"

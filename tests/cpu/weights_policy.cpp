@@ -1,6 +1,6 @@
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "seppia/weights_policy.h"
 #include "test_support.h"
 #include "weights/repack_moe.h"

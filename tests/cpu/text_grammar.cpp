@@ -1,5 +1,5 @@
 #include "core/perf.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 #include "models/nemochonk/prompt.h"
 #include "text/chat.h"
 #include "text/grammar.h"

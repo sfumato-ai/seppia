@@ -1,6 +1,6 @@
 #include "engine/grammar_async.h"
 #include "engine/loop.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
 #include "text/grammar.h"

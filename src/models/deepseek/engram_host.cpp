@@ -1,7 +1,7 @@
 #include "models/deepseek/engram_host.h"
 
 #include "core/check.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "text/unicode.h"
 
 #include <algorithm>

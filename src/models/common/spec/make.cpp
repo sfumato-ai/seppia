@@ -2,7 +2,7 @@
 
 #include "core/check.h"
 #include "models/common/dflash2.h"
-#include "models/common/suffix_drafter.h"
+#include "models/common/spec/suffix_drafter.h"
 
 #include <filesystem>
 #include <memory>

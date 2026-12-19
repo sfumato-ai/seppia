@@ -4,9 +4,9 @@
 #include "core/heap.h"
 #include "core/memory.h"
 #include "models/common/graph.h"
-#include "models/common/spec_helpers.h"
-#include "models/common/suffix.h"
-#include "models/common/mtp_window.h"
+#include "models/common/spec/suffix_hybrid.h"
+#include "models/common/spec/suffix.h"
+#include "models/common/spec/window.h"
 #include "models/qwen4/internal.h"
 #include "seppia/draft.h"
 

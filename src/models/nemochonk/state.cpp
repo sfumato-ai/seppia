@@ -9,7 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/moe/moe.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
 

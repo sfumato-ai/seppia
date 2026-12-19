@@ -1,7 +1,7 @@
 #include "models/common/batch.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/spec_policy.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/policy.h"
+#include "models/common/spec/suffix.h"
 #include "test_support.h"
 
 #include <array>

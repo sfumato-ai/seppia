@@ -13,10 +13,10 @@
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "kernels/rope/rope.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 #include "models/qwen4/kernels.h"
 
 #include <cuda_runtime.h>
@@ -3639,8 +3639,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         for (int c_pos = 0; c_pos < full_len;) {
             if (img_idx < req.images.size() && c_pos == req.images[img_idx].token_pos) {
                 const PromptImage& im = req.images[img_idx++];
-                const int ny = math::ceil_div(im.height_px, qwen_vk::k_tile_px);
-                const int nx = math::ceil_div(im.width_px, qwen_vk::k_tile_px);
+                const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
+                const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
                 const int n_im = ny * nx;
                 for (int j = 0; j < n_im && c_pos + j < full_len; ++j) {
                     const std::size_t off = static_cast<std::size_t>(c_pos + j) * 3;

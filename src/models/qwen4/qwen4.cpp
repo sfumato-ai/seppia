@@ -10,8 +10,8 @@
 #include "core/perf.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/registry.h"
-#include "models/common/spec_policy.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/spec/policy.h"
+#include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -223,9 +223,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     if (cfg_.vision_mode != gpu::VisionMode::off) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = qwen_vision::find_vision_weights(cfg_.model_path);
+        if (!vpath.has_value()) vpath = vision::find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
-            vision_ = std::make_unique<qwen_vision::VisionEncoder>(
+            vision_ = std::make_unique<vision::VitMergerEncoder>(
                 *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
                 stream_.get());
         }

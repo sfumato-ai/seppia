@@ -10,7 +10,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
 
@@ -185,10 +185,10 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     if (cfg_.vision_mode != gpu::VisionMode::off) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = qwen_vision::find_vision_weights(cfg_.model_path);
+        if (!vpath.has_value()) vpath = vision::find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
             const bool allow_resident = (cfg_.vision_mode == gpu::VisionMode::resident);
-            vision_ = std::make_unique<qwen_vision::VisionEncoder>(
+            vision_ = std::make_unique<vision::VitMergerEncoder>(
                 *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
                 stream_.get(), allow_resident);
         }
@@ -608,8 +608,8 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         for (int c_pos = 0; c_pos < full_len;) {
             if (img_idx < req.images.size() && c_pos == req.images[img_idx].token_pos) {
                 const PromptImage& im = req.images[img_idx++];
-                const int ny = math::ceil_div(im.height_px, qwen_vk::k_tile_px);
-                const int nx = math::ceil_div(im.width_px, qwen_vk::k_tile_px);
+                const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
+                const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
                 const int n_im = ny * nx;
                 for (int j = 0; j < n_im && c_pos + j < full_len; ++j) {
                     const std::size_t off = static_cast<std::size_t>(c_pos + j) * 3u;

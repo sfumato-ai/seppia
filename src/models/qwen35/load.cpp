@@ -17,7 +17,7 @@
 #include "lora/lora.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/stage.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "weights/repack_moe.h"
 

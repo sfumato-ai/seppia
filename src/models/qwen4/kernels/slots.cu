@@ -1,5 +1,5 @@
 #include "models/qwen4/kernels.h"
-#include "models/common/hybrid_ops_device.cuh"
+#include "models/common/hybrid/kernels/device.cuh"
 
 #include "core/check.h"
 #include "core/cuda_check.h"

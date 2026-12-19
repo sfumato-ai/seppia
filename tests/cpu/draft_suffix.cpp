@@ -1,7 +1,7 @@
 #include "cli/history.h"
 #include "core/os.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "test_support.h"
 

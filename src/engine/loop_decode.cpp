@@ -3,7 +3,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "engine/grammar_async.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 
 #include <algorithm>
 #include <array>

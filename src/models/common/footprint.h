@@ -3,7 +3,7 @@
 #include "core/checkpoint.h"
 #include "core/math.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"

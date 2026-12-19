@@ -8,7 +8,7 @@
 #include "models/common/head_policy.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 #include "serve/http.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"

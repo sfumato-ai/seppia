@@ -3,7 +3,7 @@
 #include "core/arena.h"
 #include "core/heap.h"
 #include "core/memory.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/suffix_hybrid.h"
 #include "models/nemochonk/internal.h"
 #include "seppia/draft.h"
 

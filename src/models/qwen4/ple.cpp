@@ -4,7 +4,7 @@
 #include "core/check.h"
 #include "core/gguf.h"
 #include "core/math.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 
 #include <algorithm>
 #include <array>

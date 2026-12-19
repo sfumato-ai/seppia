@@ -9,7 +9,7 @@
 #include "core/perf.h"
 #include "lora/lora.h"
 #include "models/common/host_table.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "models/deepseek/names.h"
 
 #include <cuda_bf16.h>

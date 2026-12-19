@@ -7,7 +7,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
 #include <cuda_runtime.h>

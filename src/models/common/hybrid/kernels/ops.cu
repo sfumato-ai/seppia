@@ -1,5 +1,5 @@
-#include "models/common/hybrid_ops.h"
-#include "models/common/hybrid_ops_device.cuh"
+#include "models/common/hybrid.h"
+#include "models/common/hybrid/kernels/device.cuh"
 
 #include "core/check.h"
 #include "core/cuda_check.h"

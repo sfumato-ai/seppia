@@ -2,7 +2,7 @@
 
 #include "kernels/head/head.h"
 #include "models/common/sampler.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 #include "models/inkling2/arch.h"
 
 #include <algorithm>

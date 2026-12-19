@@ -9,7 +9,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/nvfp4_decode.h"
-#include "models/common/weight_helpers.h"
+#include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
 

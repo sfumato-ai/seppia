@@ -1,6 +1,6 @@
 #include "models/common/dflash2.h"
-#include "models/common/spec_helpers.h"
-#include "models/common/spec_policy.h"
+#include "models/common/spec/round.h"
+#include "models/common/spec/policy.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"

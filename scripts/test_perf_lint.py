@@ -674,8 +674,8 @@ def test_model_leak_muse_and_shared_layers() -> None:
         stale_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
         stale_files = {f.file for f in stale_hits if f.rule == "stale-model-leak-allowlist"}
         assert "src/edit/edit.h" in stale_files, f"expected stale allowlist for cleaned edit.h, got {stale_files}"
-        assert "src/models/common/qwen_vision.h" in stale_files, (
-            f"expected stale allowlist for missing qwen_vision.h, got {stale_files}"
+        assert "src/models/common/spec/make.cpp" in stale_files, (
+            f"expected stale allowlist for missing spec/make.cpp, got {stale_files}"
         )
 
 

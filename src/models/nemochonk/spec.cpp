@@ -6,8 +6,9 @@
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
-#include "models/common/spec_helpers.h"
-#include "models/common/spec_policy.h"
+#include "models/common/spec/draft_io.h"
+#include "models/common/spec/round.h"
+#include "models/common/spec/policy.h"
 
 #include <cuda_runtime.h>
 

@@ -1,6 +1,6 @@
 #include "core/checkpoint.h"
-#include "models/common/exl3_helpers.h"
-#include "models/common/footprint_helpers.h"
+#include "models/common/exl3_host.h"
+#include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "seppia/memory_plan.h"
 #include "test_support.h"

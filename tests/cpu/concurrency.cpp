@@ -10,7 +10,7 @@
 #include "kernels/common/attr_cache.h"
 #include "kernels/common/format_predicates.h"
 #include "models/common/model.h"
-#include "models/common/mtp_window.h"
+#include "models/common/spec/window.h"
 #include "models/qwen4/ple.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"

@@ -4,7 +4,7 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
-#include "models/common/hybrid_ops.h"
+#include "models/common/hybrid.h"
 #include "models/qwen4/arch.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"

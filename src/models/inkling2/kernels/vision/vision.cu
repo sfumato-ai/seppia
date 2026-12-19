@@ -4,7 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/mma.cuh"
-#include "models/common/vision_kernels.cuh"
+#include "models/common/vision/kernels/device.cuh"
 #include "models/inkling2/kernels/vision/vision.h"
 
 #include <cuda_runtime.h>

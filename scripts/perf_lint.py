@@ -60,11 +60,7 @@ PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/edit/edit.h": 1,
     "src/lora/stack_parse.cpp": 1,
-    "src/models/common/draft_make.cpp": 1,
-    "src/models/common/qwen_vision.cpp": 14,
-    "src/models/common/qwen_vision.h": 21,
-    "src/models/common/qwen_vision_kernels.cu": 63,
-    "src/models/common/qwen_vision_kernels.h": 1,
+    "src/models/common/spec/make.cpp": 1,
 }
 
 PERF_SHADOW_FIELDS = (

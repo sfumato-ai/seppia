@@ -1,5 +1,5 @@
 #include "core/os.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 
 #include "core/check.h"
 #include "core/math.h"

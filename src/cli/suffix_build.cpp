@@ -2,7 +2,7 @@
 #include "cli/commands.h"
 #include "cli/history.h"
 #include "core/os.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 #include "text/tokenizer.h"
 
 #include <algorithm>

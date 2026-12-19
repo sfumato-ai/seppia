@@ -1,4 +1,4 @@
-#include "models/common/footprint_helpers.h"
+#include "models/common/footprint.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"

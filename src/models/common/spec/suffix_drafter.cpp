@@ -1,4 +1,4 @@
-#include "models/common/suffix_drafter.h"
+#include "models/common/spec/suffix_drafter.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -7,7 +7,7 @@
 #include "core/perf.h"
 #include "core/stream.h"
 #include "models/common/batch.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 
 #include <cuda_runtime.h>
 

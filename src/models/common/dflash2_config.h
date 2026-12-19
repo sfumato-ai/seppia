@@ -3,7 +3,7 @@
 #include "core/check.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/topk_lm_head.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"

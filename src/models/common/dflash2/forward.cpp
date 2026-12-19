@@ -4,8 +4,8 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "models/common/spec_helpers.h"
-#include "models/common/suffix.h"
+#include "models/common/spec/suffix_hybrid.h"
+#include "models/common/spec/suffix.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime_api.h>

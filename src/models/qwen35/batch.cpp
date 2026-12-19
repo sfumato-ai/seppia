@@ -4,7 +4,8 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/draft_io.h"
+#include "models/common/spec/round.h"
 
 #include <cuda_runtime.h>
 

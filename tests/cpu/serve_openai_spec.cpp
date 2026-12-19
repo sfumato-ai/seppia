@@ -1,7 +1,7 @@
 #include "core/perf.h"
 #include "engine/fake.h"
 #include "inkling2_chat_fixture.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/chat.h"
 #include "serve/http.h"

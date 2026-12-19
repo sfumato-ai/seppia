@@ -7,7 +7,7 @@
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
 #include "models/common/registry.h"
-#include "models/common/spec_helpers.h"
+#include "models/common/spec/round.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/forward.h"
 #include "nn/ctx.h"

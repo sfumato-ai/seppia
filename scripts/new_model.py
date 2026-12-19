@@ -188,8 +188,8 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         f'#include "models/{f}/probe.h"\n\n'
         + _unit(
             [
-                "models/common/footprint_helpers.h",
-                "models/common/probe_helpers.h",
+                "models/common/footprint.h",
+                "models/common/probe.h",
                 f"models/{f}/arch.h",
                 f"models/{f}/prompt.h",
             ],
@@ -774,7 +774,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         "   )",
         f"   target_link_libraries(seppia_model_{f}_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)",
         f"   target_link_libraries(seppia_model_{f}_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)",
-        f"   # Also add seppia_model_{f}_host to seppia_models_common_host (PRIVATE) and seppia_engine_host (PUBLIC).",
+        f"   # Also add seppia_model_{f}_host to seppia_models_registry_host (PRIVATE) and seppia_engine_host (PUBLIC).",
         "",
         f"   seppia_static_library(seppia_model_{f}",
         *cuda_srcs,

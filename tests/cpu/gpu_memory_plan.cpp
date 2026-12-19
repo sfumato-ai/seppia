@@ -2,7 +2,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "gguf_writer.h"
-#include "models/common/footprint_helpers.h"
+#include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
