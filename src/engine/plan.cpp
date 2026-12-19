@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +20,31 @@ constexpr int k_itl_chunk_align_tokens = 256;
 constexpr std::size_t k_suffix_slot_est_bytes =
     static_cast<std::size_t>(draft::k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
     static_cast<std::size_t>(draft::k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
+
+PoolPlanInput build_pool_input(models::ModelRuntime& runtime, draft::Drafter* drafter,
+                               const RuntimePoolOptions& opts) {
+    PoolPlanInput plan_in{};
+    plan_in.spec = runtime.batch_spec();
+    if (const char* const spec_err = models::validate_batch_spec(plan_in.spec);
+        spec_err != nullptr) {
+        throw std::invalid_argument(std::string("plan::init_runtime_pool: invalid BatchSpec: ") +
+                                    spec_err);
+    }
+    if (opts.plan_recommended_max_slots > 0) {
+        plan_in.spec.recommended_max_slots =
+            std::min(plan_in.spec.recommended_max_slots, opts.plan_recommended_max_slots);
+    }
+    plan_in.draft_caps = drafter ? drafter->slot_caps() : draft::SlotCaps{};
+    plan_in.requested_max_batch_slots = opts.requested_max_batch_slots;
+    plan_in.target_ctx_tokens = opts.target_ctx_tokens;
+    plan_in.free_vram_bytes = opts.free_vram_bytes;
+    plan_in.vram_reserve_bytes =
+        vram::sat_add(opts.vram_floor_bytes, runtime.finalize_reserve_bytes());
+    plan_in.host_ram_available_bytes = opts.host_ram_available_bytes;
+    plan_in.kv_grow = opts.kv_grow;
+    plan_in.use_multi_slot_spec = opts.use_multi_slot_spec;
+    return plan_in;
+}
 
 }  // namespace
 
@@ -43,18 +69,19 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         sp.kv_page_bytes > 0
             ? vram::mul_div_floor(static_cast<std::size_t>(reserved_pages), sp.kv_page_bytes, 1)
             : 0;
-    const std::size_t kv_budget = std::min(avail_vram, target_kv_bytes);
-    std::size_t rem_vram = avail_vram - kv_budget;
-
+    std::size_t kv_budget = 0;
+    std::size_t rem_vram = 0;
     int initial_pages = reserved_pages;
-    if (sp.kv_page_bytes > 0) {
-        const int fit_pages = static_cast<int>(kv_budget / sp.kv_page_bytes);
-        if (!in.kv_grow) {
+    if (!in.kv_grow) {
+        kv_budget = std::min(avail_vram, target_kv_bytes);
+        rem_vram = avail_vram - kv_budget;
+        if (sp.kv_page_bytes > 0) {
+            const int fit_pages = static_cast<int>(kv_budget / sp.kv_page_bytes);
             reserved_pages = std::min(reserved_pages, std::max(1, fit_pages));
             initial_pages = reserved_pages;
-        } else {
-            initial_pages = std::min(reserved_pages, std::max(1, fit_pages));
         }
+    } else {
+        rem_vram = avail_vram;
     }
 
     const auto floor_verify_bucket = [](int rows) noexcept -> int {
@@ -132,6 +159,11 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         if (target_slots >= target_slot_floor) return target_slots;
         const int fit_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::fit);
         if (fit_slots > target_slots) return fit_slots;
+        const int minimal_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::minimal);
+        const int minimal_no_ckpt =
+            reserve_ckpt ? fit_slots_for(true, false, VerifyBudgetTier::minimal) : 0;
+        const int best_minimal = std::max(minimal_slots, minimal_no_ckpt);
+        if (best_minimal > target_slots) return best_minimal;
         if (target_slots > 1) return target_slots;
         return fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::minimal);
     };
@@ -250,6 +282,12 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         rem_vram -= static_cast<std::size_t>(ckpt_slots) * sp.checkpoint_bytes;
     }
 
+    if (in.kv_grow && sp.kv_page_bytes > 0) {
+        kv_budget = std::min(rem_vram, target_kv_bytes);
+        const int fit_pages = static_cast<int>(kv_budget / sp.kv_page_bytes);
+        initial_pages = std::min(reserved_pages, std::max(1, fit_pages));
+    }
+
     out.pool.max_slots = fitted_slots;
     out.pool.reserved_kv_pages = std::max(1, reserved_pages);
     out.pool.initial_kv_pages = std::clamp(initial_pages, 1, out.pool.reserved_kv_pages);
@@ -262,33 +300,49 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
 
 PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* drafter,
                                  const RuntimePoolOptions& opts) {
-    PoolPlanInput plan_in{};
-    plan_in.spec = runtime.batch_spec();
-    if (const char* const spec_err = models::validate_batch_spec(plan_in.spec);
-        spec_err != nullptr) {
-        throw std::invalid_argument(std::string("plan::init_runtime_pool: invalid BatchSpec: ") +
-                                    spec_err);
-    }
-    if (opts.plan_recommended_max_slots > 0) {
-        plan_in.spec.recommended_max_slots =
-            std::min(plan_in.spec.recommended_max_slots, opts.plan_recommended_max_slots);
-    }
-    plan_in.draft_caps = drafter ? drafter->slot_caps() : draft::SlotCaps{};
-    plan_in.requested_max_batch_slots = opts.requested_max_batch_slots;
-    plan_in.target_ctx_tokens = opts.target_ctx_tokens;
-    plan_in.free_vram_bytes = opts.free_vram_bytes;
-    plan_in.vram_reserve_bytes =
-        vram::sat_add(opts.vram_floor_bytes, runtime.finalize_reserve_bytes());
-    plan_in.host_ram_available_bytes = opts.host_ram_available_bytes;
-    plan_in.kv_grow = opts.kv_grow;
-    plan_in.use_multi_slot_spec = opts.use_multi_slot_spec;
-
+    const PoolPlanInput plan_in = build_pool_input(runtime, drafter, opts);
     const PoolPlanResult res = pool(plan_in);
     runtime.init_batch_pool(res.pool);
     if (drafter != nullptr) {
         drafter->init_slots(res.fitted_neural_slots, res.fitted_suffix_slots, runtime.stream());
     }
     return res;
+}
+
+std::size_t minimum_free_vram_bytes_for_requested_slots(models::ModelRuntime& runtime,
+                                                        draft::Drafter* drafter,
+                                                        const RuntimePoolOptions& opts) {
+    const PoolPlanInput base = build_pool_input(runtime, drafter, opts);
+    if (!base.kv_grow) return 0;
+    const int hw_max_slots = std::clamp(base.spec.max_slots, 1, models::k_max_active_slots);
+    const int target_slots =
+        base.requested_max_batch_slots == 0
+            ? std::clamp(base.spec.recommended_max_slots, 1, hw_max_slots)
+            : std::clamp(base.requested_max_batch_slots, 1, hw_max_slots);
+    if (target_slots <= 1) return 0;
+    const auto fits = [&](std::size_t avail) noexcept {
+        PoolPlanInput probe = base;
+        probe.free_vram_bytes = vram::sat_add(base.vram_reserve_bytes, avail);
+        return pool(probe).pool.max_slots >= target_slots;
+    };
+    if (fits(0)) return base.vram_reserve_bytes;
+    std::size_t lo = 0;
+    std::size_t hi = 1;
+    while (!fits(hi)) {
+        if (hi > (std::numeric_limits<std::size_t>::max() >> 1)) {
+            return std::numeric_limits<std::size_t>::max();
+        }
+        hi <<= 1;
+    }
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (fits(mid)) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return vram::sat_add(base.vram_reserve_bytes, lo);
 }
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,

@@ -788,19 +788,28 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         const plan::PoolPlanResult r4090 = plan::pool(in);
         SEPPIA_TEST_CHECK(r4090.pool.max_slots >= 8);
         SEPPIA_TEST_EQ(r4090.pool.reserved_kv_pages, k_pages_140k);
-        SEPPIA_TEST_EQ(r4090.pool.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(r4090.pool.initial_kv_pages >= 1);
+        SEPPIA_TEST_CHECK(r4090.pool.initial_kv_pages < k_pages_140k);
         SEPPIA_TEST_CHECK(r4090.pool.checkpoint_slots >= 1);
         SEPPIA_TEST_CHECK(r4090.pool.max_spec_verify_rows >= 32);
         SEPPIA_TEST_CHECK(!r4090.spec_verify_vram_clamped);
         SEPPIA_TEST_EQ(r4090.fitted_neural_slots, 8);
 
-        const std::size_t used =
-            static_cast<std::size_t>(r4090.pool.initial_kv_pages) * q4_spec.kv_page_bytes +
+        const std::size_t non_kv_used =
             static_cast<std::size_t>(r4090.pool.max_slots - 1) * q4_spec.slot_state_bytes +
             static_cast<std::size_t>(r4090.pool.checkpoint_slots) * q4_spec.checkpoint_bytes +
             static_cast<std::size_t>(r4090.pool.max_spec_verify_rows) * q4_spec.spec_verify_row_bytes +
             static_cast<std::size_t>(r4090.fitted_neural_slots - 1) * dflash2_caps.neural_slot_bytes;
-        SEPPIA_TEST_CHECK(used <= in.free_vram_bytes - in.vram_reserve_bytes);
+        const std::size_t avail = in.free_vram_bytes - in.vram_reserve_bytes;
+        const int expected_initial = std::min(
+            k_pages_140k,
+            static_cast<int>(std::max<std::size_t>(1, (avail - non_kv_used) / q4_spec.kv_page_bytes)));
+        SEPPIA_TEST_EQ(r4090.pool.initial_kv_pages, expected_initial);
+        const std::size_t used =
+            static_cast<std::size_t>(r4090.pool.initial_kv_pages) * q4_spec.kv_page_bytes +
+            non_kv_used;
+        SEPPIA_TEST_CHECK(used <= avail);
+        SEPPIA_TEST_CHECK(used + q4_spec.kv_page_bytes > avail);
     }
 
     {
@@ -916,6 +925,28 @@ void test_init_runtime_pool_single_shot_no_poison() {
     SEPPIA_TEST_EQ(drafter.init_slots_calls, 1);
     SEPPIA_TEST_EQ(drafter.last_neural_slots, res.fitted_neural_slots);
     SEPPIA_TEST_EQ(drafter.last_neural_slots, 8);
+
+    const int target_slots =
+        std::min(make_qwen4_capability_spec().recommended_max_slots, opts.plan_recommended_max_slots);
+    const std::size_t min_free =
+        plan::minimum_free_vram_bytes_for_requested_slots(runtime, &drafter, opts);
+    SEPPIA_TEST_CHECK(min_free > opts.vram_floor_bytes + runtime.finalize_reserve_override);
+    SEPPIA_TEST_CHECK(min_free <= opts.free_vram_bytes);
+    const plan::PoolPlanInput probe{
+        .spec = runtime.batch_spec(),
+        .draft_caps = drafter.caps_override,
+        .requested_max_batch_slots = opts.requested_max_batch_slots,
+        .target_ctx_tokens = opts.target_ctx_tokens,
+        .free_vram_bytes = min_free,
+        .vram_reserve_bytes = opts.vram_floor_bytes + runtime.finalize_reserve_override,
+        .host_ram_available_bytes = opts.host_ram_available_bytes,
+        .kv_grow = opts.kv_grow,
+        .use_multi_slot_spec = opts.use_multi_slot_spec,
+    };
+    SEPPIA_TEST_EQ(plan::pool(probe).pool.max_slots, target_slots);
+    plan::PoolPlanInput under = probe;
+    under.free_vram_bytes = min_free - 1;
+    SEPPIA_TEST_CHECK(plan::pool(under).pool.max_slots < target_slots);
 
     FakeBatchRuntime poisoned(make_qwen4_capability_spec(), k_ctx_140k);
     poisoned.finalize_reserve_override = 384u * k_mib;

@@ -308,7 +308,7 @@ class LiveEngine final : public Engine {
         const std::size_t vram_floor =
             !plan.cards.empty() ? plan.cards[0].vram_floor_bytes : std::size_t{0};
 
-        const plan::RuntimePoolOptions pool_opts{
+        plan::RuntimePoolOptions pool_opts{
             .requested_max_batch_slots = resolved.options.max_batch_slots,
             .plan_recommended_max_slots = plan.recommended_max_slots,
             .target_ctx_tokens = plan.fitted_ctx_tokens,
@@ -319,6 +319,21 @@ class LiveEngine final : public Engine {
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
+        const std::size_t min_free_for_slots =
+            plan::minimum_free_vram_bytes_for_requested_slots(*runtime_, drafter_.get(), pool_opts);
+        if (free_before_pool < min_free_for_slots) {
+            for (int iter = 0; iter < 16; ++iter) {
+                const std::size_t freed =
+                    runtime_->trim_moe_cache_for_pool(min_free_for_slots - free_before_pool);
+                if (freed == 0) break;
+                if (cudaMemGetInfo(&free_before_pool, &total_before_pool) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                if (free_before_pool >= min_free_for_slots) break;
+            }
+            pool_opts.free_vram_bytes = free_before_pool;
+        }
         const plan::PoolPlanResult plan_res =
             plan::init_runtime_pool(*runtime_, drafter_.get(), pool_opts);
         {
