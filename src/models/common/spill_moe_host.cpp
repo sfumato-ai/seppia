@@ -201,7 +201,15 @@ void LayerLruState::warm_slot(int slot, int32_t expert) {
     const auto su = static_cast<std::size_t>(slot);
     const auto eu = static_cast<std::size_t>(expert);
     if (expert_to_slot_[eu] == slot && slot_state_[su] == SlotState::resident) return;
-    if (expert_to_slot_[eu] >= 0) return;
+    if (expert_to_slot_[eu] >= 0 || slot_state_[su] == SlotState::in_flight) return;
+    if (promo_in_flight_) {
+        for (int s = 0; s < live_slots_; ++s) {
+            const auto idx = static_cast<std::size_t>(s);
+            if (slot_state_[idx] == SlotState::in_flight && slot_to_expert_[idx] == expert) {
+                return;
+            }
+        }
+    }
     const int32_t old_e = slot_to_expert_[su];
     if (old_e >= 0 && old_e < experts_ && expert_to_slot_[static_cast<std::size_t>(old_e)] == slot) {
         expert_to_slot_[static_cast<std::size_t>(old_e)] = -1;
@@ -210,7 +218,7 @@ void LayerLruState::warm_slot(int slot, int32_t expert) {
     expert_to_slot_[eu] = slot;
     slot_state_[su] = SlotState::resident;
     slot_stamp_[su] = ++stamp_clock_;
-    slot_looks_[su] = std::max(1, slot_looks_[su]);
+    slot_looks_[su] = std::max(1, std::min(cfg_.look_cap, use_count_[eu]));
     is_dirty_ = true;
 }
 

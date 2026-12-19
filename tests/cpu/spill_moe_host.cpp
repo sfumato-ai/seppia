@@ -223,12 +223,33 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[1], -1);
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[10], 1);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(1), 10);
+    warm_lru.warm_slot(0, 12);
+    SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[0], -1);
+    SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[12], 0);
+    SEPPIA_TEST_EQ(warm_lru.slot_looks(0), 1);
     warm_lru.warm_slot(3, 10);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[10], 1);
     warm_lru.warm_slot(-1, 11);
     warm_lru.warm_slot(3, 99);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
+
+    LayerLruState flight_lru(16, 2, LruPolicyConfig{.admit_uses = 1, .admit_margin = 0});
+    flight_lru.seed_initial(1);
+    flight_lru.resize_live_slots(2);
+    std::vector<PromoClaim> flight_claims;
+    const std::array<int32_t, 1> miss14{14};
+    flight_lru.observe_window(1, 1, miss14, 0, flight_claims);
+    SEPPIA_TEST_EQ(flight_claims.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(flight_claims[0].dst_slot, 1);
+    SEPPIA_TEST_EQ(flight_lru.slot_state(1), SlotState::in_flight);
+    flight_lru.warm_slot(1, 15);
+    SEPPIA_TEST_EQ(flight_lru.slot_state(1), SlotState::in_flight);
+    SEPPIA_TEST_EQ(flight_lru.slot_to_expert(1), 14);
+    SEPPIA_TEST_CHECK(flight_lru.has_promo_in_flight());
+    flight_lru.warm_slot(0, 14);
+    SEPPIA_TEST_EQ(flight_lru.slot_to_expert(0), 0);
+    SEPPIA_TEST_EQ(flight_lru.expert_to_slot()[14], -1);
 }
 
 void test_pe128_ranking() {
