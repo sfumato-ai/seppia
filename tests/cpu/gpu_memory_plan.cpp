@@ -1680,6 +1680,59 @@ void test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes() {
     const gpu::ModelFootprint fp_mtp = models::probe_footprint(det, in);
     SEPPIA_TEST_EQ(fp_mtp.drafter_bytes, std::size_t{12} << 20);
     SEPPIA_TEST_EQ(fp_mtp.static_dense_bytes, fp_no_draft.static_dense_bytes);
+
+    SEPPIA_TEST_CHECK(models::is_embedded_mtp_layer_tensor("blk.40.attn_q.weight", 40));
+    SEPPIA_TEST_CHECK(!models::is_embedded_mtp_layer_tensor("blk.39.attn_q.weight", 40));
+    SEPPIA_TEST_CHECK(!models::is_embedded_mtp_layer_tensor("layers.44.attention.wq.weight", 40));
+    SEPPIA_TEST_CHECK(!models::is_embedded_mtp_layer_tensor("layers.71.experts.0.w1.weight", 40));
+    SEPPIA_TEST_CHECK(
+        !models::is_embedded_mtp_layer_tensor("model.layers.44.mlp.experts.0.weight", 40));
+    SEPPIA_TEST_CHECK(models::is_drafter_tensor_name("language_model.mtp.norm.weight"));
+
+    const std::filesystem::path st_dir = tmp.child("sparse_st");
+    std::filesystem::create_directories(st_dir);
+    const std::vector<std::byte> tok_emb(std::size_t{64} * 32u * 2u, std::byte{0});
+    const std::vector<std::byte> d0(std::size_t{64} * 64u * 2u, std::byte{0});
+    const std::vector<std::byte> d68(std::size_t{128} * 64u * 2u, std::byte{0});
+    const std::vector<std::byte> e3(std::size_t{256} * 64u, std::byte{0});
+    const std::vector<std::byte> e71(std::size_t{1024} * 64u, std::byte{0});
+    const std::vector<std::byte> mtp_w(std::size_t{96} * 64u * 2u, std::byte{0});
+    const std::vector<std::byte> mtp_e(std::size_t{512} * 64u, std::byte{0});
+    const std::array<safetensors::WriteTensor, 7> st_tensors{{
+        {"tok_embeddings.weight", weights::Storage::bf16, {64, 32}, tok_emb},
+        {"layers.0.attention.wq.weight", weights::Storage::bf16, {64, 64}, d0},
+        {"layers.68.attention.wq.weight", weights::Storage::bf16, {128, 64}, d68},
+        {"layers.3.experts.0.w1.weight", weights::Storage::u8, {256, 64}, e3},
+        {"layers.71.experts.0.w1.weight", weights::Storage::u8, {1024, 64}, e71},
+        {"mtp_layers.0.attention.wq.weight", weights::Storage::bf16, {96, 64}, mtp_w},
+        {"mtp_layers.0.experts.0.w1.weight", weights::Storage::u8, {512, 64}, mtp_e},
+    }};
+    safetensors::write_file(st_dir / "model.safetensors", st_tensors);
+
+    ModelConfig sparse_cfg{};
+    sparse_cfg.num_layers = 40;
+    sparse_cfg.hidden = 3072;
+    sparse_cfg.vocab_size = 262144;
+    sparse_cfg.experts = 512;
+    sparse_cfg.top_k = 10;
+
+    gpu::Profile st_prof{};
+    st_prof.precision.dense = weights::DenseFormat::bf16;
+    st_prof.drafter = draft::Kind::none;
+    const gpu::ModelFootprint st_none = models::probe_standard_footprint(
+        st_dir, sparse_cfg, st_prof, {}, std::nullopt, std::nullopt, std::nullopt, false);
+    const std::size_t want_dense =
+        math::align_up(d0.size(), std::size_t{256}) + math::align_up(d68.size(), std::size_t{256});
+    const std::size_t want_mtp = math::align_up(mtp_w.size(), std::size_t{256}) +
+                                 math::align_up(mtp_e.size(), std::size_t{256});
+    SEPPIA_TEST_EQ(st_none.static_dense_bytes, want_dense);
+    SEPPIA_TEST_EQ(st_none.drafter_bytes, std::size_t{0});
+
+    st_prof.drafter = draft::Kind::mtp;
+    const gpu::ModelFootprint st_mtp = models::probe_standard_footprint(
+        st_dir, sparse_cfg, st_prof, {}, std::nullopt, std::nullopt, std::nullopt, true);
+    SEPPIA_TEST_EQ(st_mtp.static_dense_bytes, want_dense);
+    SEPPIA_TEST_EQ(st_mtp.drafter_bytes, want_mtp);
 }
 
 void test_host_budget_layer_packing_20g_win_32g_ram() {

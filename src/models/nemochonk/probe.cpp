@@ -157,8 +157,14 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     }
     const bool is_safetensors_ckpt = bundle_opt.has_value() && bundle_opt->gguf() == nullptr;
 
+    const bool use_online_mxfp8_est =
+        is_safetensors_ckpt && has_block_scaled &&
+        in.profile.precision.dense == weights::DenseFormat::mxfp8;
+    const bool use_qat_only_mxfp8_est =
+        is_safetensors_ckpt && has_block_scaled &&
+        in.profile.precision.dense == weights::DenseFormat::fp8;
     gpu::Profile probe_profile = in.profile;
-    if (is_safetensors_ckpt && !has_block_scaled &&
+    if (is_safetensors_ckpt && !use_online_mxfp8_est &&
         probe_profile.precision.dense != weights::DenseFormat::q8_0 &&
         probe_profile.precision.dense != weights::DenseFormat::q6_k) {
         probe_profile.precision.dense = weights::DenseFormat::bf16;
@@ -169,13 +175,20 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                                  in.ple_path, in.drafter_path, in.has_drafter);
     fp.supports_nvme_experts = false;
 
-    bool has_mtp = arch.mtp.enabled || (fp.drafter_bytes > 0);
-    if (!in.model_path.empty() && !has_mtp) {
-        has_mtp = bundle_has_mtp(in.model_path, arch.schedule.num_blocks());
-    }
-    const std::size_t extra_mtp_bytes = probe_extra_mtp_bytes(in, arch.schedule.num_blocks(), has_mtp);
-    if (extra_mtp_bytes > fp.drafter_bytes) {
-        fp.drafter_bytes = extra_mtp_bytes;
+    const bool wants_mtp_weights =
+        in.has_drafter && in.profile.drafter != draft::Kind::none &&
+        in.profile.drafter != draft::Kind::suffix && in.profile.drafter != draft::Kind::dflash2;
+    bool has_mtp = false;
+    if (wants_mtp_weights) {
+        has_mtp = arch.mtp.enabled || (fp.drafter_bytes > 0);
+        if (!in.model_path.empty() && !has_mtp) {
+            has_mtp = bundle_has_mtp(in.model_path, arch.schedule.num_blocks());
+        }
+        const std::size_t extra_mtp_bytes =
+            probe_extra_mtp_bytes(in, arch.schedule.num_blocks(), has_mtp);
+        if (extra_mtp_bytes > fp.drafter_bytes) {
+            fp.drafter_bytes = extra_mtp_bytes;
+        }
     }
 
     const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
@@ -251,17 +264,19 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         std::size_t est_slab = math::align_up(w1_slab + w2_slab, std::size_t{256});
         bool is_exl3 = false;
         bool has_mxfp4_scales = false;
-        const bool is_safetensors = bundle_opt.has_value() && bundle_opt->gguf() == nullptr;
-        if (is_safetensors) {
+        if (is_safetensors_ckpt) {
             std::size_t qat_bf16_bytes = 0;
             for (std::string_view nm : bundle_opt->names()) {
-                if (nm.ends_with(".qscale_weight")) {
+                if (use_qat_only_mxfp8_est && nm.ends_with(".qscale_weight") &&
+                    !is_drafter_tensor_name(nm) && !is_vision_tensor_name(nm)) {
                     const std::string wname =
                         std::string(nm.substr(0, nm.size() - std::string_view(".qscale_weight").size())) +
                         ".weight";
-                    if (const auto* wti = bundle_opt->find(wname);
-                        wti != nullptr && wti->storage == weights::Storage::bf16) {
-                        qat_bf16_bytes += wti->bytes;
+                    if (!is_head_tensor_name(wname) && !is_embed_tensor_name(wname)) {
+                        if (const auto* wti = bundle_opt->find(wname);
+                            wti != nullptr && wti->storage == weights::Storage::bf16) {
+                            qat_bf16_bytes += wti->bytes;
+                        }
                     }
                 }
                 if (!is_exl3 && nm.find(".experts.0.w1.trellis") != std::string_view::npos) {
@@ -280,15 +295,13 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                     has_mxfp4_scales = true;
                 }
             }
-            if (has_block_scaled &&
-                (in.profile.precision.dense == weights::DenseFormat::fp8 ||
-                 in.profile.precision.dense == weights::DenseFormat::mxfp8)) {
+            if (use_qat_only_mxfp8_est) {
                 const std::size_t saved = (qat_bf16_bytes * 15u) / 32u;
                 if (fp.static_dense_bytes > saved) fp.static_dense_bytes -= saved;
             }
         }
         const std::size_t expected_moe = static_cast<std::size_t>(arch.schedule.num_moe);
-        if (fp.moe_layers.empty() || (is_safetensors && fp.moe_layers.size() != expected_moe)) {
+        if (fp.moe_layers.empty() || (is_safetensors_ckpt && fp.moe_layers.size() != expected_moe)) {
             fp.moe_layers.clear();
             for (int b = 0; b < arch.schedule.num_blocks(); ++b) {
                 if (arch.schedule.blocks[static_cast<std::size_t>(b)].ffn != FfnKind::moe) continue;
@@ -301,7 +314,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 });
             }
         }
-        if (is_safetensors && !fp.moe_layers.empty()) {
+        if (is_safetensors_ckpt && !fp.moe_layers.empty()) {
             fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
         }
         fp.supports_mmap_experts = fp.supports_cpu_miss_compute;

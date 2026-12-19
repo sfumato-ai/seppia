@@ -136,7 +136,7 @@ inline bool is_vision_tensor_name(std::string_view name) noexcept {
 
 inline bool is_drafter_tensor_name(std::string_view name) noexcept {
     return name.starts_with("mtp.") || name.starts_with("model.mtp.") ||
-           name.starts_with("mtp_");
+           name.starts_with("language_model.mtp.") || name.starts_with("mtp_");
 }
 
 inline int parse_layer_index(std::string_view name) noexcept {
@@ -158,7 +158,7 @@ inline int parse_layer_index(std::string_view name) noexcept {
 }
 
 inline bool is_embedded_mtp_layer_tensor(std::string_view name, int num_layers) noexcept {
-    if (num_layers <= 0) return false;
+    if (num_layers <= 0 || !name.starts_with("blk.")) return false;
     return parse_layer_index(name) >= num_layers;
 }
 
@@ -368,8 +368,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
                         all_moe_mxfp4_row_major = false;
                     }
                 }
-                continue;
             }
+            continue;
         }
         fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
         if (bundle.gguf() != nullptr && ti->shape.size() == 2 &&
