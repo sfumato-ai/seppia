@@ -138,10 +138,7 @@ SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
     "src/models/common/qwen_vision_kernels.cu",
     "src/models/common/qwen_vision_kernels.h",
 })
-CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
-    "src/models/nemochonk/mtp_load.cpp",
-    "src/models/qwen4/mtp_slots.cpp",
-})
+CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 
 
 def _norm_rel(rel: str, pfx: str = "") -> str:

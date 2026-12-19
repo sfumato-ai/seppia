@@ -60,7 +60,6 @@ PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/edit/edit.h": 1,
     "src/lora/stack_parse.cpp": 1,
-    "src/models/common/dflash2_config.cpp": 1,
     "src/models/common/draft_make.cpp": 1,
     "src/models/common/qwen_vision.cpp": 14,
     "src/models/common/qwen_vision.h": 21,

@@ -366,6 +366,15 @@ class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
     bool stop_d1_enabled_ = true;
 };
 
+inline draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
+    draft::Proposal p{};
+    p.mode = draft::Mode::greedy_only;
+    p.tokens_dev = tokens_dev;
+    p.max_tokens = count;
+    p.host_count = count;
+    return p;
+}
+
 std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens);

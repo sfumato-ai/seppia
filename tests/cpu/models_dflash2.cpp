@@ -1,7 +1,8 @@
-#include "models/common/dflash2.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/spec_helpers.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
+#include "models/common/dflash2.h"
 #endif
 #include "seppia/draft.h"
 #include "test_support.h"

@@ -6,7 +6,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "models/common/dflash2.h"
+#include "kernels/head/topk_lm_head.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "nn/attn.h"
 #include "nn/head.h"
@@ -269,9 +269,9 @@ void Inkling2Runtime::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, in
         dense::gemv_topk(scratch_->out(1).xf, 1, k_hidden, weights_->unembed, k_vocab_unpadded,
                          top_k, stage_vals.data, stage_ids.data, cfg_.facts,
                          cfg_.profile.precision.paths, c.stream);
-        dflash2::kernels::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
-                                     0.0f, ids.data, vals.data, c.stream,
-                                     weights_->unembed.row_map);
+        head::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
+                         0.0f, ids.data, vals.data, c.stream,
+                         weights_->unembed.row_map);
     }
 }
 

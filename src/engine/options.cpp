@@ -2,7 +2,7 @@
 
 #include "core/os.h"
 #include "core/parse.h"
-#include "models/common/dflash2.h"
+#include "models/common/dflash2_config.h"
 
 #include <nlohmann/json.hpp>
 

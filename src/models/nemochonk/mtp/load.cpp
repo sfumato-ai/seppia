@@ -1,4 +1,9 @@
 #include "models/nemochonk/mtp.h"
+#include "core/bump.h"
+#include "core/perf.h"
+#include "seppia/vram.h"
+#include <cuda_bf16.h>
+#include <algorithm>
 
 #include "core/check.h"
 #include "core/checkpoint.h"
@@ -592,5 +597,189 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
     w->hash = math::hash_combine(rt.model_hash(), static_cast<uint64_t>(w->cfg.depth));
     return w;
 }
+
+
+namespace {
+
+kv::Format resolve_mtp_kv_format(kv::Format trunk_fmt, bool has_fp8) noexcept {
+    if (kv::is_sealed(trunk_fmt)) {
+        return has_fp8 ? kv::Format::fp8 : kv::Format::int8;
+    }
+    return trunk_fmt;
+}
+
+bool can_pack_draft_q4_0(const weights::Dense& src) noexcept {
+    if (src.data == nullptr || src.rows <= 0 || src.cols <= 0 || (src.cols % 32) != 0) return false;
+    if (src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) return false;
+    switch (src.format) {
+        case weights::DenseFormat::bf16:
+        case weights::DenseFormat::mxfp8:
+        case weights::DenseFormat::fp8:
+        case weights::DenseFormat::q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+
+}  // namespace
+
+MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, int max_ctx_tokens)
+    : rt_(rt),
+      weights_(load_mtp_weights(rt, settings, rt.stream())),
+      kv_fmt_(resolve_mtp_kv_format(rt.kv_format(), rt.facts().has_fp8)) {
+    const int req_depth =
+        settings.max_tokens_explicit && settings.max_tokens > 0
+            ? settings.max_tokens
+            : (weights_->cfg.depth > 0 ? weights_->cfg.depth : k_mtp_default_depth);
+    max_steps_ = std::clamp(req_depth, 1, k_max_decode_m - 1);
+    active_steps_ = max_steps_;
+    max_tokens_explicit_ = settings.max_tokens_explicit;
+    min_confidence_ = settings.min_confidence;
+    min_confidence_explicit_ = settings.min_confidence_explicit;
+    uint64_t fp = math::hash_combine(weights_->hash, static_cast<uint64_t>(max_steps_));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(kv_fmt_));
+    fingerprint_hash_ = fp;
+    alloc_kv_and_buffers(std::max(max_ctx_tokens, 64), rt.stream());
+}
+
+MtpDrafter::~MtpDrafter() noexcept {
+    if (rt_.stream() != nullptr) {
+        cuda::drain_teardown(rt_.stream());
+    }
+    rt_.invalidate_step_graphs();
+}
+
+
+void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
+    max_ctx_ = max_ctx_tokens;
+    const ModelConfig& m = rt_.config();
+    const KvLayerBytes kb = single_layer_kv_bytes(kv_fmt_, max_ctx_, m);
+
+    Bump b;
+    const std::size_t k_off = model::bump_offset(b, kb.k);
+    const std::size_t v_off = model::bump_offset(b, kb.v);
+    const std::size_t aux_off = kb.aux > 0 ? model::bump_offset(b, kb.aux) : 0;
+    const std::size_t pool_off = weights_->has_indexer ? model::bump_offset(b, kb.pool) : 0;
+
+    kv_total_bytes_ = b.offset;
+    kv_arena_ = cuda::Arena(kv_total_bytes_);
+    CUDA_CHECK(cudaMemsetAsync(kv_arena_.data(), 0, kv_total_bytes_, stream));
+    auto* base = static_cast<std::byte*>(kv_arena_.data());
+    kv_k_ = base + k_off;
+    kv_v_ = base + v_off;
+    kv_aux_ = kb.aux > 0 ? (base + aux_off) : nullptr;
+    idx_k_pool_ = weights_->has_indexer ? reinterpret_cast<uint8_t*>(base + pool_off) : nullptr;
+
+    Bump ib;
+    const std::size_t ptok_off = model::bump_offset(ib, k_max_decode_m * sizeof(int32_t));
+    const std::size_t pcnt_off = model::bump_offset(ib, sizeof(int32_t));
+    const std::size_t prob_off = model::bump_offset(ib, sizeof(float));
+    const std::size_t lh_off =
+        model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
+    const std::size_t clh_off =
+        model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
+    const std::size_t sh0_off =
+        model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
+    const std::size_t sh1_off =
+        model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
+    const std::size_t stok_off = model::bump_offset(ib, k_max_decode_m * sizeof(int32_t));
+    const std::size_t spos_off = model::bump_offset(ib, k_max_decode_m * 2u * sizeof(int64_t));
+    const std::size_t slog_off =
+        model::bump_offset(ib, static_cast<std::size_t>(m.vocab_size) * sizeof(float));
+    io_arena_ = cuda::Arena(ib.offset);
+    CUDA_CHECK(cudaMemsetAsync(io_arena_.data(), 0, ib.offset, stream));
+    auto* ibase = static_cast<std::byte*>(io_arena_.data());
+    dev_prop_tokens_ = reinterpret_cast<int32_t*>(ibase + ptok_off);
+    dev_prop_count_ = reinterpret_cast<int32_t*>(ibase + pcnt_off);
+    dev_step_prob_ = reinterpret_cast<float*>(ibase + prob_off);
+    dev_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + lh_off);
+    dev_ckpt_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + clh_off);
+    dev_step_h_[0] = reinterpret_cast<__nv_bfloat16*>(ibase + sh0_off);
+    dev_step_h_[1] = reinterpret_cast<__nv_bfloat16*>(ibase + sh1_off);
+    dev_step_tok_ = reinterpret_cast<int32_t*>(ibase + stok_off);
+    dev_step_pos_ = reinterpret_cast<int64_t*>(ibase + spos_off);
+    dev_logits_ = reinterpret_cast<float*>(ibase + slog_off);
+
+    const std::size_t h_stage_b =
+        math::align_up(sizeof(HostStepSlot) * k_host_stage_slots, k_align);
+    const std::size_t h_prob_b = math::align_up(sizeof(float), k_align);
+    auto hpin = cuda::try_pin(h_stage_b + h_prob_b);
+    SEPPIA_CHECK(hpin.has_value(), "nemochonk::mtp: failed to pin host IO buffer");
+    host_io_pinned_ = std::move(*hpin);
+    auto* hp = static_cast<std::byte*>(host_io_pinned_.data());
+    host_stage_ = reinterpret_cast<HostStepSlot*>(hp);
+    host_stage_idx_ = 0;
+    host_step_prob_ = reinterpret_cast<float*>(hp + h_stage_b);
+    cuda::sync_setup(stream);
+}
+
+void MtpDrafter::ensure_prompt_tok_cap(int tokens) {
+    if (tokens <= prompt_tok_cap_ && dev_prompt_toks_ != nullptr) return;
+    const int cap = std::max(tokens, 64);
+    prompt_tok_arena_ = cuda::Arena(static_cast<std::size_t>(cap) * sizeof(int32_t));
+    dev_prompt_toks_ = static_cast<int32_t*>(prompt_tok_arena_.data());
+    prompt_tok_cap_ = cap;
+}
+
+const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
+    if (draft_lm_head_.data != nullptr) return draft_lm_head_;
+    if (draft_head_q4_attempted_) return rt_.weights().lm_head;
+    draft_head_q4_attempted_ = true;
+
+    const weights::Dense& src = rt_.weights().lm_head;
+    if (!can_pack_draft_q4_0(src)) {
+        if (src.format == weights::DenseFormat::q4_0) {
+            kernels::dense::q8_1_prewarm_scratch(stream);
+        }
+        return src;
+    }
+
+    const std::size_t n_blocks =
+        static_cast<std::size_t>(src.rows) * static_cast<std::size_t>(src.cols / 32);
+    const std::size_t need_bytes = n_blocks * 18u;
+    constexpr std::size_t k_headroom_bytes = std::size_t{256} << 20;
+    const std::size_t usable =
+        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
+    if (usable < need_bytes) {
+        perf::state().note("mtp_q4_head_oom", "nemochonk::mtp: Q4_0 draft head skipped (low VRAM)");
+        return src;
+    }
+
+    const std::size_t s8tc_bytes =
+        kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, src.rows, src.cols);
+    const bool s8tc_eligible = (rt_.facts().cc_major >= 8 && s8tc_bytes > 0);
+    const bool use_s8tc = s8tc_eligible && (usable >= need_bytes + s8tc_bytes);
+
+    weights::Dense d{};
+    d.rows = src.rows;
+    d.cols = src.cols;
+    d.format = weights::DenseFormat::q4_0;
+    if (use_s8tc) {
+        cuda::Arena raw_tmp(need_bytes);
+        draft_head_q4_arena_ = cuda::Arena(s8tc_bytes);
+        kernels::dense::pack_dense_to_q4_0(src, raw_tmp.data(), stream);
+        kernels::dense::repack_to_s8tc(raw_tmp.data(), weights::DenseFormat::q4_0, src.rows,
+                                       src.cols, draft_head_q4_arena_.data(), stream);
+        cuda::sync_setup(stream);
+        d.layout = weights::DenseLayout::s8tc_16x32;
+        draft_head_q4_bytes_ = s8tc_bytes;
+    } else {
+        if (s8tc_eligible) {
+            perf::state().note("mtp_q4_head_row_major",
+                               "nemochonk::mtp: Q4_0 draft head fell back to row_major (low VRAM)");
+        }
+        draft_head_q4_arena_ = cuda::Arena(need_bytes);
+        kernels::dense::pack_dense_to_q4_0(src, draft_head_q4_arena_.data(), stream);
+        d.layout = weights::DenseLayout::row_major;
+        draft_head_q4_bytes_ = need_bytes;
+    }
+    kernels::dense::q8_1_prewarm_scratch(stream);
+    d.data = draft_head_q4_arena_.data();
+    draft_lm_head_ = d;
+    return draft_lm_head_;
+}
+
 
 }  // namespace seppia::models::nemochonk

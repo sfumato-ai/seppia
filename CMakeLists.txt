@@ -293,7 +293,7 @@ target_link_libraries(seppia_model_nemochonk_host PUBLIC seppia_core_host seppia
 target_link_libraries(seppia_model_nemochonk_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_models_common_host
-  src/models/common/dflash2_config.cpp
+  src/models/common/dflash2/config.cpp
   src/models/common/exl3_helpers.cpp
   src/models/common/expert_tier_policy.cpp
   src/models/common/host_table.cpp
@@ -533,6 +533,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/head/radix.cu
     src/kernels/head/select.cu
     src/kernels/head/slots.cu
+    src/kernels/head/topk_lm_head.cu
   )
   target_link_libraries(seppia_kernels_head PUBLIC seppia_kernels_common seppia_core_cuda)
 
@@ -635,9 +636,14 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_link(seppia_gpu_cuda PRIVATE seppia_kernels_common)
 
   seppia_static_library(seppia_models_common
-    src/models/common/dflash2.cpp
-    src/models/common/dflash2_kernels.cu
-    src/models/common/dflash2_slots.cpp
+    src/models/common/dflash2/forward.cpp
+    src/models/common/dflash2/graph.cpp
+    src/models/common/dflash2/load.cpp
+    src/models/common/dflash2/slots.cpp
+    src/models/common/dflash2/kernels/attn.cu
+    src/models/common/dflash2/kernels/gemv.cu
+    src/models/common/dflash2/kernels/q4_topk.cu
+    src/models/common/dflash2/kernels/select.cu
     src/models/common/draft_make.cpp
     src/models/common/exl3_load.cpp
     src/models/common/expert_tier.cpp
@@ -660,7 +666,8 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_model_inkling2
     src/models/inkling2/batch.cpp
-    src/models/inkling2/dspark.cpp
+    src/models/inkling2/dspark/forward.cpp
+    src/models/inkling2/dspark/load.cpp
     src/models/inkling2/forward.cpp
     src/models/inkling2/inkling2.cpp
     src/models/inkling2/load.cpp
@@ -706,7 +713,9 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen35/batch.cpp
     src/models/qwen35/forward.cpp
     src/models/qwen35/load.cpp
-    src/models/qwen35/mtp.cpp
+    src/models/qwen35/mtp/forward.cpp
+    src/models/qwen35/mtp/load.cpp
+    src/models/qwen35/mtp/slots.cpp
     src/models/qwen35/qwen35.cpp
     src/models/qwen35/state.cpp
   )
@@ -726,8 +735,9 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/kernels/ops.cu
     src/models/qwen4/kernels/slots.cu
     src/models/qwen4/load.cpp
-    src/models/qwen4/mtp.cpp
-    src/models/qwen4/mtp_slots.cpp
+    src/models/qwen4/mtp/forward.cpp
+    src/models/qwen4/mtp/load.cpp
+    src/models/qwen4/mtp/slots.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/spec.cpp
   )
@@ -741,7 +751,8 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_model_deepseek
     src/models/deepseek/deepseek.cpp
-    src/models/deepseek/dspark.cpp
+    src/models/deepseek/dspark/forward.cpp
+    src/models/deepseek/dspark/load.cpp
     src/models/deepseek/engram.cpp
     src/models/deepseek/forward.cpp
     src/models/deepseek/load.cpp
@@ -764,8 +775,9 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/nemochonk/batch.cpp
     src/models/nemochonk/decode.cpp
     src/models/nemochonk/load.cpp
-    src/models/nemochonk/mtp.cpp
-    src/models/nemochonk/mtp_load.cpp
+    src/models/nemochonk/mtp/forward.cpp
+    src/models/nemochonk/mtp/load.cpp
+    src/models/nemochonk/mtp/slots.cpp
     src/models/nemochonk/nemochonk.cpp
     src/models/nemochonk/prefill.cpp
     src/models/nemochonk/spec.cpp

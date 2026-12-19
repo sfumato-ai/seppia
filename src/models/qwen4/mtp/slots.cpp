@@ -1,4 +1,7 @@
 #include "models/qwen4/mtp.h"
+#include "kernels/attn/gqa_qsa.h"
+#include "kernels/norm/norm.h"
+#include "kernels/rope/rope.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -573,5 +576,333 @@ void MtpDrafter::propose_slots(draft::Source source, std::span<const draft::Prop
             slot_stride_tokens, stream);
     }
 }
+
+
+void MtpDrafter::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const int32_t* tok_dev,
+                                   std::span<const int32_t> host_tokens,
+                                   nn::Tensor<const __nv_bfloat16> hc_in, int pos0, int rope_pos0,
+                                   const int64_t* pos_dev) const {
+    const int hidden = rt_.model_.hidden;
+    const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * hidden;
+    const int kv_heads = rt_.model_.kv_heads;
+    const int head_dim = rt_.model_.head_dim;
+    const int rotary_dim = rt_.model_.effective_rotary_dim();
+    const LayerWeights& lw = weights_->layer;
+
+    auto sc = c.scope();
+    auto hc_state = c.alloc<__nv_bfloat16>(tokens, hc_dim);
+    emit_input_proj(c, tokens, tok_dev, host_tokens, nullptr, hc_in, hc_state);
+
+    const int qg_dim = rt_.model_.q_heads * head_dim * 2;
+    const int kv_dim = kv_heads * head_dim;
+    const auto kv_slice = (lw.qsa.qkv.data != nullptr)
+                              ? weights::slice_rows(lw.qsa.qkv, qg_dim, 2 * kv_dim)
+                              : std::nullopt;
+    const bool want_kv_q8 =
+        kv_slice.has_value()
+            ? kernels::dense::can_prepare_q8_1(*kv_slice, tokens)
+            : (lw.qsa.qkv.data != nullptr
+                   ? kernels::dense::can_prepare_q8_1(lw.qsa.qkv, tokens)
+                   : (kernels::dense::can_prepare_q8_1(lw.qsa.k, tokens) ||
+                      kernels::dense::can_prepare_q8_1(lw.qsa.v, tokens)));
+
+    bool x_q8 = false;
+    auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, nullptr, false, want_kv_q8, nullptr, 0,
+                            -1, x_q8);
+
+    nn::Tensor<__nv_bfloat16> k{};
+    nn::Tensor<__nv_bfloat16> v{};
+    if (kv_slice.has_value()) {
+        auto kv = rt_.run_linear_bf16_prepared(c, *kv_slice, x, x_q8);
+        if (tokens == 1) {
+            k = {kv.data, 1, kv_dim};
+            v = {kv.data ? (kv.data + kv_dim) : nullptr, 1, kv_dim};
+        } else {
+            k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
+            v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
+            if (!c.is_measuring()) {
+                kernels_q4::split_cols_bf16(kv.data, k.data, v.data, tokens, kv_dim, kv_dim,
+                                            c.stream);
+            }
+        }
+    } else if (lw.qsa.qkv.data != nullptr) {
+        auto qkv = rt_.run_linear_bf16_prepared(c, lw.qsa.qkv, x, x_q8);
+        auto qg_unused = c.alloc<__nv_bfloat16>(tokens, qg_dim);
+        k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
+        v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
+        if (!c.is_measuring()) {
+            kernels_q4::split_qkv_bf16(qkv.data, qg_unused.data, k.data, v.data, tokens, qg_dim,
+                                       kv_dim, kv_dim, c.stream);
+        }
+    } else {
+        k = rt_.run_linear_bf16_prepared(c, lw.qsa.k, x, x_q8);
+        v = rt_.run_linear_bf16_prepared(c, lw.qsa.v, x, x_q8);
+    }
+
+    if (!c.is_measuring()) {
+        kernels::norm::rms_norm(k.data, lw.qsa.k_norm, tokens * kv_heads, head_dim,
+                                rt_.model_.rms_norm_eps, k.data, c.stream);
+
+        kernels::rope::Args ra{};
+        ra.q = k.data;
+        ra.k = nullptr;
+        ra.tokens = tokens;
+        ra.q_heads = kv_heads;
+        ra.kv_heads = 0;
+        ra.pos_offset = pos_dev != nullptr ? 0 : rope_pos0;
+        ra.positions = pos_dev != nullptr ? (pos_dev + 1) : nullptr;
+        ra.pos_stride = 0;
+        ra.params.theta = rt_.model_.rope_theta;
+        ra.params.head_dim = head_dim;
+        ra.params.rotary_dim = rotary_dim;
+        kernels::rope::apply_neox(ra, c.stream);
+
+        kernels::attn::GqaPackKv pk{};
+        pk.format = kv_fmt_;
+        pk.k = k.data;
+        pk.v = v.data;
+        pk.tokens = tokens;
+        pk.pos0 = pos_dev != nullptr ? 0 : pos0;
+        pk.pos_dev = pos_dev;
+        pk.k_cache = slot_kv_k(slot_id);
+        pk.v_cache = slot_kv_v(slot_id);
+        pk.aux_cache = slot_kv_aux(slot_id);
+        pk.shape = kernels::attn::GqaShape{
+            .q_heads = rt_.model_.q_heads,
+            .kv_heads = kv_heads,
+            .head_dim = head_dim,
+        };
+        kernels::attn::gqa_pack_kv(pk, c.stream);
+    }
+}
+
+void MtpDrafter::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots,
+                                    const int32_t* tok_dev, nn::Tensor<const __nv_bfloat16> hc_in,
+                                    const kernels::SlotInput* slots_dev,
+                                    const int64_t* rope_off_dev) const {
+    const int hidden = rt_.model_.hidden;
+    const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * hidden;
+    const int kv_heads = rt_.model_.kv_heads;
+    const int head_dim = rt_.model_.head_dim;
+    const int rotary_dim = rt_.model_.effective_rotary_dim();
+    const LayerWeights& lw = weights_->layer;
+
+    auto sc = c.scope();
+    auto hc_state = c.alloc<__nv_bfloat16>(total_rows, hc_dim);
+    emit_input_proj(c, total_rows, tok_dev, {}, nullptr, hc_in, hc_state);
+
+    const int qg_dim = rt_.model_.q_heads * head_dim * 2;
+    const int kv_dim = kv_heads * head_dim;
+    const auto kv_slice = (lw.qsa.qkv.data != nullptr)
+                              ? weights::slice_rows(lw.qsa.qkv, qg_dim, 2 * kv_dim)
+                              : std::nullopt;
+    const bool want_kv_q8 =
+        kv_slice.has_value()
+            ? kernels::dense::can_prepare_q8_1(*kv_slice, total_rows)
+            : (lw.qsa.qkv.data != nullptr
+                   ? kernels::dense::can_prepare_q8_1(lw.qsa.qkv, total_rows)
+                   : (kernels::dense::can_prepare_q8_1(lw.qsa.k, total_rows) ||
+                      kernels::dense::can_prepare_q8_1(lw.qsa.v, total_rows)));
+
+    bool x_q8 = false;
+    auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, nullptr, false, want_kv_q8, nullptr, 0,
+                            -1, x_q8);
+
+    const __nv_bfloat16* k_src = nullptr;
+    const __nv_bfloat16* v_src = nullptr;
+    int k_stride = kv_dim;
+    int v_stride = kv_dim;
+    if (kv_slice.has_value()) {
+        auto kv = rt_.run_linear_bf16_prepared(c, *kv_slice, x, x_q8);
+        k_src = kv.data;
+        v_src = kv.data ? (kv.data + kv_dim) : nullptr;
+        k_stride = v_stride = 2 * kv_dim;
+    } else if (lw.qsa.qkv.data != nullptr) {
+        auto qkv = rt_.run_linear_bf16_prepared(c, lw.qsa.qkv, x, x_q8);
+        k_src = qkv.data ? (qkv.data + qg_dim) : nullptr;
+        v_src = qkv.data ? (qkv.data + qg_dim + kv_dim) : nullptr;
+        k_stride = v_stride = qg_dim + 2 * kv_dim;
+    } else {
+        auto k = rt_.run_linear_bf16_prepared(c, lw.qsa.k, x, x_q8);
+        auto v = rt_.run_linear_bf16_prepared(c, lw.qsa.v, x, x_q8);
+        k_src = k.data;
+        v_src = v.data;
+    }
+
+    if (!c.is_measuring()) {
+        const kernels_q4::QsaDirectKvStore kv_store{
+            .k_cache = kv_k_,
+            .v_cache = kv_v_,
+            .aux_cache = kv_aux_,
+            .kv_fmt = kv_fmt_,
+            .block_tables = dev_slot_block_tables_,
+            .max_pages_per_slot = max_pages_per_slot_,
+            .k_page_stride_bytes = kv_k_page_stride_,
+            .v_page_stride_bytes = kv_v_page_stride_,
+            .aux_page_stride_bytes = kv_aux_page_stride_,
+        };
+        kernels_q4::qsa_qkv_prep_slots_bf16(
+            nullptr, 0, k_src, k_stride, v_src, v_stride, nullptr, lw.qsa.k_norm, nullptr, nullptr,
+            nullptr, slots_dev, bucket_slots, total_rows, 0, kv_heads, head_dim, rotary_dim,
+            rt_.model_.rms_norm_eps, rt_.model_.rope_theta, true, c.stream, &kv_store, nullptr,
+            rope_off_dev);
+    }
+}
+
+void MtpDrafter::emit_batch_propose(nn::Ctx& c, int exec_slots, int steps, int draft_vocab,
+                                    bool stochastic) const {
+    const int hd = hc_dim();
+    auto sc = c.scope();
+    auto first_hc = c.alloc<__nv_bfloat16>(exec_slots, hd);
+    if (!c.is_measuring()) {
+        kernels_q4::mtp_gather_slot_hc(dev_slot_pending_hc_, batch_params_dev_->in.pending_hc_slots,
+                                       exec_slots, hd, first_hc.data, c.stream);
+    }
+    for (int j = 0; j < steps; ++j) {
+        const int32_t* tok_ptr = nullptr;
+        if (j == 0) {
+            tok_ptr = batch_params_dev_->in.anchor_tokens;
+        } else {
+            if (!c.is_measuring()) {
+                kernels_q4::mtp_gather_step_tokens(batch_params_dev_->out.draft_tokens, exec_slots,
+                                                   k_max_mtp_steps, j - 1, dev_batch_step_toks_,
+                                                   c.stream);
+            }
+            tok_ptr = dev_batch_step_toks_;
+        }
+        const nn::Tensor<const __nv_bfloat16> hc_in =
+            (j == 0) ? nn::Tensor<const __nv_bfloat16>(first_hc)
+                     : nn::Tensor<const __nv_bfloat16>{dev_hc_cur_, exec_slots, hd};
+        emit_step(c, exec_slots, j, tok_ptr, nullptr, hc_in, nullptr,
+                  batch_params_dev_->in.step_slots[j], batch_params_dev_->in.slot_rope_pos_offset,
+                  draft_vocab, stochastic);
+    }
+}
+
+void MtpDrafter::run_kv_pairs_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                                   const __nv_bfloat16* hc_rows_dev, int abs_pos0, Stream stream) {
+    const int total = static_cast<int>(tokens.size());
+    if (total <= 0) return;
+    const auto& st = slot_states_[static_cast<std::size_t>(slot_id)];
+    const int cell0 = st.window.cell_of(abs_pos0);
+    SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= st.window.max_ctx,
+                 "qwen4::mtp: KV pairs exceed max_ctx");
+    const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * rt_.model_.hidden;
+    const int rope_delta = (slot_id == 0) ? static_cast<int>(rt_.state_->rope_pos_delta) : 0;
+    auto s = static_cast<cudaStream_t>(stream);
+
+    int done = 0;
+    while (done < total) {
+        const int n = std::min(k_mtp_kv_chunk, total - done);
+        if (tok_stage_in_flight_) {
+            cuda::sync_stage(tok_stage_done_);
+            tok_stage_in_flight_ = false;
+        }
+        for (int i = 0; i < n; ++i) {
+            host_tok_stage_[i] =
+                draft::sanitize_token_id(tokens[static_cast<std::size_t>(done + i)], image_token_id());
+        }
+        const int32_t* tok_dev = nullptr;
+        if (!rt_.weights_->embed_on_host) {
+            CUDA_CHECK(cudaMemcpyAsync(dev_tok_in_, host_tok_stage_,
+                                       static_cast<std::size_t>(n) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, s));
+            tok_stage_done_.record(s);
+            tok_stage_in_flight_ = true;
+            tok_dev = dev_tok_in_;
+        }
+        const std::span<const int32_t> stage_span(host_tok_stage_, static_cast<std::size_t>(n));
+        const __nv_bfloat16* hc_chunk =
+            hc_rows_dev + static_cast<std::size_t>(done) * static_cast<std::size_t>(hc_dim);
+        nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
+        emit_kv_only_slot(c, slot_id, n, tok_dev, stage_span, {hc_chunk, n, hc_dim}, cell0 + done,
+                          abs_pos0 + done + rope_delta, nullptr);
+        done += n;
+    }
+}
+
+void MtpDrafter::note_prompt_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                                  const uint16_t* taps_bf16_dev, int start_token_pos,
+                                  Stream stream) {
+    const int n = static_cast<int>(tokens.size());
+    if (n <= 0 || taps_bf16_dev == nullptr || slot_id < 0 || slot_id >= slot_count_) return;
+    if (kv_k_ == nullptr) {
+        allocate_kv_pool(std::max(max_ctx_tokens_, rt_.state_->max_ctx), slot_count_, stream);
+    }
+    observe_tokens(tokens);
+
+    auto& st = slot_states_[static_cast<std::size_t>(slot_id)];
+    const int skip = st.window.reanchor_for_prompt(start_token_pos, n);
+    const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * rt_.model_.hidden;
+    const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
+    auto s = static_cast<cudaStream_t>(stream);
+
+    if (skip == 0 && start_token_pos > 0 && st.pending_hc_pos == start_token_pos - 1 &&
+        st.window.contains(start_token_pos - 1)) {
+        const std::array<int32_t, 1> first_tok{tokens[0]};
+        run_kv_pairs_slot(slot_id, first_tok, slot_pending_hc(slot_id), start_token_pos - 1,
+                          stream);
+    }
+
+    const int pair_start = skip;
+    const int pair_count = n - 1 - pair_start;
+    if (pair_count > 0) {
+        const int abs_pos0 = start_token_pos + pair_start;
+        const int take = std::min(pair_count, st.window.remaining_from(abs_pos0));
+        if (take > 0) {
+            run_kv_pairs_slot(
+                slot_id,
+                tokens.subspan(static_cast<std::size_t>(pair_start + 1),
+                               static_cast<std::size_t>(take)),
+                hc_rows + static_cast<std::size_t>(pair_start) * static_cast<std::size_t>(hc_dim),
+                abs_pos0, stream);
+        }
+    }
+
+    const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpyAsync(
+        slot_pending_hc(slot_id),
+        hc_rows + static_cast<std::size_t>(n - 1) * static_cast<std::size_t>(hc_dim), row_bytes,
+        cudaMemcpyDeviceToDevice, s));
+    st.pending_hc_pos = start_token_pos + n - 1;
+}
+
+void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                             int start_token_pos, Stream stream) {
+    note_prompt_slot(0, tokens, taps_bf16_dev, start_token_pos, stream);
+}
+
+void MtpDrafter::finish_round_slot(int32_t slot_id, std::span<const int32_t> accepted_tokens,
+                                   const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                                   Stream stream) {
+    if (verified_taps_bf16_dev == nullptr || slot_id < 0 || slot_id >= slot_count_) return;
+    const int keep_acc = static_cast<int>(accepted_tokens.size());
+    const int cell0 = first_accepted_pos - 1;
+    const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * rt_.model_.hidden;
+    const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
+
+    if (keep_acc > 0) {
+        commit_verified_kv_slot(slot_id, accepted_tokens, verified_taps_bf16_dev, cell0, stream);
+    }
+
+    const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpyAsync(
+        slot_pending_hc(slot_id),
+        hc_rows + static_cast<std::size_t>(keep_acc) * static_cast<std::size_t>(hc_dim), row_bytes,
+        cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
+    slot_states_[static_cast<std::size_t>(slot_id)].pending_hc_pos = cell0 + keep_acc;
+}
+
+void MtpDrafter::finish_round(std::span<const int32_t> accepted_tokens, const int32_t*,
+                              const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                              Stream stream) {
+    finish_round_slot(0, accepted_tokens, verified_taps_bf16_dev, first_accepted_pos, stream);
+}
+
 
 }  // namespace seppia::models::qwen4

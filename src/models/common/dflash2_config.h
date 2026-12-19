@@ -1,0 +1,271 @@
+#pragma once
+
+#include "core/check.h"
+#include "kernels/common/tree_spec.h"
+#include "kernels/head/topk_lm_head.h"
+#include "models/common/suffix.h"
+#include "seppia/draft.h"
+#include "seppia/gpu_facts.h"
+#include "seppia/types.h"
+#include "seppia/weights.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace seppia::dflash2 {
+
+inline constexpr int k_max_block_size = 16;
+inline constexpr int k_max_batch_draft_slots = 16;
+inline constexpr int k_max_batch_draft_rows = 64;
+inline constexpr int k_max_batch_draft_graphs = 64;
+inline constexpr int k_max_batch_layers = 16;
+inline constexpr float k_draft_temp_scale = 0.80f;
+inline constexpr int k_max_top_k = seppia::kernels::head::k_topk_max_k;
+inline constexpr int k_max_selector_rank = 1024;
+inline constexpr int k_max_conv_taps = 4;
+inline constexpr int k_ctx_chunk_rows = 256;
+inline constexpr int k_topk_chunks = seppia::kernels::head::k_topk_chunks;
+inline constexpr int k_q6k_topk_max_blocks = seppia::kernels::head::k_q6k_topk_max_blocks;
+inline constexpr std::size_t k_q4_tile_bytes = 288;
+inline constexpr int k_q4_topk_max_blocks = 256;
+inline constexpr int k_q4_max_top_k = 16;
+inline constexpr int k_shortlist_tier0 = 98304;
+inline constexpr int k_shortlist_hot_slots = 512;
+inline constexpr int k_max_shortlist_tiers = 4;
+inline constexpr std::size_t k_compact_q4_vram_headroom_bytes = std::size_t{256} << 20;
+inline constexpr int k_exl3_shortlist_hot_strips = 64;
+inline constexpr int k_exl3_shortlist_tail_strips = 4;
+inline constexpr int k_exl3_shortlist_tier0_strips = 324;
+inline constexpr int k_exl3_shortlist_tier1_strips = 640;
+inline constexpr int k_exl3_shortlist_tier2_strips = 1152;
+static_assert((k_exl3_shortlist_hot_strips & (k_exl3_shortlist_hot_strips - 1)) == 0,
+              "k_exl3_shortlist_hot_strips must be a power of two");
+static_assert(k_exl3_shortlist_hot_strips <= k_shortlist_hot_slots,
+              "k_exl3_shortlist_hot_strips must fit inside hot_ring_");
+
+using seppia::kernels::head::q6k_topk_blocks;
+
+constexpr std::size_t q4_lm_head_bytes(int rows, int cols) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
+    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) *
+           k_q4_tile_bytes;
+}
+
+constexpr int q4_topk_blocks(int prefix_vocab) noexcept {
+    if (prefix_vocab <= 0) return 0;
+    const int tiles = (prefix_vocab + 15) / 16;
+    return tiles < k_q4_topk_max_blocks ? tiles : k_q4_topk_max_blocks;
+}
+
+constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
+    if (hot_count <= 0) return 0;
+    const int blocks = (hot_count + 3) / 4;
+    return blocks < 128 ? blocks : 128;
+}
+
+struct ShortlistTierPlan {
+    std::array<int, k_max_shortlist_tiers> vocabs{};
+    int count = 0;
+};
+
+constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_top_k) noexcept {
+    ShortlistTierPlan plan{};
+    if (valid_vocab <= 0) return plan;
+    constexpr int k_min_margin = 4096;
+    constexpr int k_min_step = 8192;
+    constexpr int k_align = 4096;
+    const bool can_prune = (valid_vocab > k_shortlist_tier0 + k_min_margin) &&
+                           (k_shortlist_tier0 > k_shortlist_hot_slots + selector_top_k);
+    if (!can_prune) {
+        plan.vocabs[0] = valid_vocab;
+        plan.count = 1;
+        return plan;
+    }
+    auto push_tier = [&](int v) {
+        if (plan.count >= k_max_shortlist_tiers - 1) return;
+        if (v <= k_shortlist_hot_slots + selector_top_k) return;
+        if (v > valid_vocab - k_min_margin) return;
+        if (plan.count > 0 &&
+            v < plan.vocabs[static_cast<std::size_t>(plan.count - 1)] + k_min_step) {
+            return;
+        }
+        plan.vocabs[static_cast<std::size_t>(plan.count++)] = v;
+    };
+    const int t0 = k_shortlist_tier0;
+    const int t1 = t0 * 2;
+    push_tier(t0);
+    push_tier(t1);
+    const int prev = plan.vocabs[static_cast<std::size_t>(plan.count - 1)];
+    const int mid = ((prev + valid_vocab) / 2) & ~(k_align - 1);
+    push_tier(mid);
+    plan.vocabs[static_cast<std::size_t>(plan.count++)] = valid_vocab;
+    return plan;
+}
+
+constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
+                                       std::size_t vram_reserve_bytes,
+                                       std::size_t compact_q4_bytes) noexcept {
+    if (compact_q4_bytes == 0) return false;
+    std::size_t rem = avail_vram_bytes;
+    for (const std::size_t need :
+         {vram_reserve_bytes, compact_q4_bytes, k_compact_q4_vram_headroom_bytes}) {
+        if (rem < need) return false;
+        rem -= need;
+    }
+    return true;
+}
+
+constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
+    if (active_slots <= 0 || max_slots <= 0) return 0;
+    int b = 1;
+    if (active_slots <= 1) b = 1;
+    else if (active_slots <= 2) b = 2;
+    else if (active_slots <= 4) b = 4;
+    else if (active_slots <= 8) b = 8;
+    else b = k_max_batch_draft_slots;
+    if (b > max_slots) b = max_slots;
+    return b < active_slots ? active_slots : b;
+}
+
+constexpr int batch_block_size(int active_slots, int verify_row_cap, int max_block,
+                               bool has_offloaded_experts = false) noexcept {
+    if (active_slots <= 1) return max_block;
+    const int eff_cap_rows = (verify_row_cap > 0) ? verify_row_cap : 48;
+    int want = eff_cap_rows / active_slots;
+    const int slot_cap = active_slots >= 9 ? (has_offloaded_experts ? 3 : 4)
+                       : active_slots >= 5 ? (has_offloaded_experts ? 4 : 6)
+                       : active_slots == 4 ? (has_offloaded_experts ? 5 : 7)
+                       : active_slots == 3 ? (has_offloaded_experts ? 6 : 8)
+                                           : (has_offloaded_experts ? 7 : 8);
+    if (want > slot_cap) want = slot_cap;
+    const int row_cap = k_max_batch_draft_rows / active_slots;
+    if (want > row_cap) want = row_cap;
+    if (want < 2) want = 2;
+    return want < max_block ? want : max_block;
+}
+
+enum class SoftcapMode : uint8_t {
+    before_correction = 0,
+    after_correction = 1,
+};
+
+struct Config {
+    int hidden_size = 0;
+    int intermediate_size = 0;
+    int num_layers = 0;
+    int num_attention_heads = 0;
+    int num_kv_heads = 0;
+    int head_dim = 0;
+    int vocab_size = 0;
+    int valid_vocab_size = 0;
+    int num_target_layers = 0;
+    int sliding_window = 0;
+    bool use_sliding_window = false;
+    bool is_causal = false;
+    float rms_norm_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+
+    int block_size = 8;
+    int32_t mask_token_id = 0;
+    int conv_kernel_size = 0;
+    int conv_group_size = 0;
+    int selector_rank = 0;
+    int selector_top_k = 16;
+    float final_logit_softcapping = 0.0f;
+    float output_multiplier = 1.0f;
+    SoftcapMode softcap_mode = SoftcapMode::before_correction;
+    bool shift_label = false;
+    std::vector<int> target_layer_ids;
+
+    int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
+    int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
+    int q_dim() const noexcept { return num_attention_heads * head_dim; }
+    int kv_dim() const noexcept { return num_kv_heads * head_dim; }
+    int conv_num_groups() const noexcept {
+        return conv_group_size > 0 ? hidden_size / conv_group_size : 0;
+    }
+    int conv_proj_out() const noexcept { return 2 * conv_kernel_size * conv_num_groups(); }
+    int effective_ring_slots(int max_ctx_tokens) const noexcept;
+    void validate() const;
+};
+
+inline void validate_shared_weights(const Config& cfg, const draft::SharedWeights& shared) {
+    SEPPIA_CHECK(shared.embed.data != nullptr && shared.unembed.data != nullptr,
+                 "dflash2: missing shared target weights");
+    SEPPIA_CHECK(shared.embed.cols == cfg.hidden_size && shared.unembed.cols == cfg.hidden_size,
+                 "dflash2: shared target hidden_size mismatch");
+    SEPPIA_CHECK(cfg.mask_token_id < shared.embed.rows,
+                 "dflash2: mask_token_id exceeds target embedding rows");
+    SEPPIA_CHECK(shared.unembed.rows <= cfg.vocab_size,
+                 "dflash2: target unembed rows exceed drafter vocab_size");
+}
+
+inline constexpr std::size_t k_codebook_vram_headroom_bytes = std::size_t{512} << 20;
+
+struct CodebookLayout {
+    std::size_t pred_data_off_bytes = 0;
+    std::size_t pred_scale_off_bytes = 0;
+    std::size_t succ_data_off_bytes = 0;
+    std::size_t succ_scale_off_bytes = 0;
+    std::size_t scale_bytes = 0;
+    std::size_t total_bytes = 0;
+};
+
+CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt);
+
+constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
+                                         std::size_t avail_vram_bytes,
+                                         std::size_t vram_reserve_bytes,
+                                         std::size_t dflash_base_vram_bytes,
+                                         std::size_t codebook_bytes) noexcept {
+    if (explicit_pref.has_value()) return *explicit_pref;
+    std::size_t rem = avail_vram_bytes;
+    for (const std::size_t need :
+         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes,
+          k_codebook_vram_headroom_bytes}) {
+        if (rem < need) return true;
+        rem -= need;
+    }
+    return false;
+}
+
+Config parse_config_json(std::string_view json_text);
+Config load_config(const std::filesystem::path& checkpoint_dir);
+std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
+bool is_dflash2_checkpoint(const std::filesystem::path& path);
+std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path);
+bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
+                          const std::filesystem::path& model_path);
+
+inline constexpr int k_suffix_hint_min_match_len = 6;
+inline constexpr int k_suffix_wide_min_match_len = 12;
+
+struct SuffixHint {
+    int32_t match_len = 0;
+    int32_t count = 0;
+    int32_t tokens[seppia::kernels::k_max_tree_nodes - 1]{};
+};
+
+static_assert(std::is_trivially_copyable_v<SuffixHint>);
+static_assert(!std::is_polymorphic_v<SuffixHint>);
+
+struct TreeSuffixPlan {
+    int wide_tokens = 0;
+    SuffixHint hint{};
+};
+
+static_assert(std::is_trivially_copyable_v<TreeSuffixPlan>);
+static_assert(!std::is_polymorphic_v<TreeSuffixPlan>);
+
+TreeSuffixPlan plan_tree_suffix(const draft::SuffixIndex& suffix, int tree_wide_win,
+                                int wide_max_tokens, std::span<int32_t> out_tokens,
+                                int32_t placeholder_id = 0, int vocab_size = 0) noexcept;
+
+}  // namespace seppia::dflash2
