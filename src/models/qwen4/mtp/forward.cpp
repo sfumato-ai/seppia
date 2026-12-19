@@ -24,8 +24,6 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr int k_conf_top_k = 8;
-constexpr std::size_t k_stage_conf_off = math::align_up(sizeof(MtpStepStage), std::size_t{64});
-constexpr std::size_t k_host_conf_off = 2048;
 
 int32_t* conf_ids_dev(MtpStepStage* stage) noexcept {
     return reinterpret_cast<int32_t*>(reinterpret_cast<std::byte*>(stage) + k_stage_conf_off);

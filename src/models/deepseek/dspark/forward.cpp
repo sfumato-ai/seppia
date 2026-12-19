@@ -392,11 +392,12 @@ void DeepSeekDSpark::run_block_head(int pos_base, int n_out, float temperature, 
         }
     }
 
-    const auto* meta_dev = mapped_meta_
-                               ? static_cast<const DSparkStepMeta*>(mapped_meta_.device_ptr())
-                               : static_cast<const DSparkStepMeta*>(meta_dev_.data());
-    CUDA_CHECK(cudaMemcpyAsync(prop_count_dev_.data(), &meta_dev->n_out, sizeof(int32_t),
-                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(
+        prop_count_dev_.data(),
+        mapped_meta_ ? &static_cast<const DSparkStepMeta*>(mapped_meta_.data())->n_out
+                     : &meta_ptr->n_out,
+        sizeof(int32_t), mapped_meta_ ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice,
+        stream));
 }
 
 draft::Proposal DeepSeekDSpark::propose(int32_t anchor_token, int token_pos, float temperature,

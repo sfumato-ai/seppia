@@ -27,8 +27,6 @@ constexpr int k_adaptive_mtp_steps = 6;
 constexpr float k_default_mtp_tau = 0.65f;
 constexpr int k_mtp_suffix_t1_min_len = 8;
 constexpr float k_mtp_d1_t1_min_conf = 0.45f;
-constexpr std::size_t k_stage_conf_off = math::align_up(sizeof(MtpStepStage), std::size_t{64});
-constexpr std::size_t k_host_conf_off = 2048;
 
 bool is_strong_suffix(const draft::SuffixMatch& m, bool stochastic) noexcept {
     return stochastic ? (m.count >= 2 && m.match_len >= k_mtp_suffix_t1_min_len) : m.is_strong();

@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -371,14 +372,13 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
         CUDA_CHECK(cudaMemsetAsync(tap_ring_dev_.data(), 0, tap_ring_dev_.bytes(), stream));
         CUDA_CHECK(cudaMemsetAsync(tap_committed_dev_.data(), 0, tap_committed_dev_.bytes(), stream));
         CUDA_CHECK(cudaMemsetAsync(prop_count_dev_.data(), 0, sizeof(int32_t), stream));
-        if (weights_->conf_proj == nullptr) {
-            std::array<float, k_dspark_max_draft> ones;
-            ones.fill(1.0f);
-            CUDA_CHECK(cudaMemcpyAsync(prop_conf_dev_.data(), ones.data(),
-                                       ones.size() * sizeof(float), cudaMemcpyHostToDevice,
-                                       stream));
-            cuda::sync_setup(stream);
-        }
+    }
+    if (weights_->conf_proj == nullptr) {
+        std::array<float, k_dspark_max_draft> ones;
+        ones.fill(1.0f);
+        CUDA_CHECK(cudaMemcpyAsync(prop_conf_dev_.data(), ones.data(),
+                                   ones.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        cuda::sync_setup(stream);
     }
 }
 

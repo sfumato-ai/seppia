@@ -2,6 +2,7 @@
 
 #include "core/graph.h"
 #include "core/heap.h"
+#include "core/math.h"
 #include "core/memory.h"
 #include "core/stream.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -85,6 +86,30 @@ class Dspark final : public DeviceDrafter {
     bool pdl_enabled() const noexcept { return enable_pdl_; }
 
   private:
+    static constexpr int k_local_slots =
+        kernels::draft::k_window + kernels::draft::k_block_tokens;
+    static constexpr int k_commit_piece = 512;
+    static constexpr int k_note_stage_tokens = 1024;
+    static constexpr bool k_global_fp8 = true;
+    static constexpr std::size_t k_global_slot_bytes =
+        std::size_t(kernels::draft::k_kv_dim) * (k_global_fp8 ? 1 : 2);
+    static constexpr std::size_t k_local_ring_bytes =
+        std::size_t(kernels::draft::k_window) * kernels::draft::k_kv_dim * 2;
+    static constexpr std::size_t k_blas_ws_bytes = std::size_t{2} << 20;
+    static constexpr std::size_t k_note_ids_off = 0;
+    static constexpr std::size_t k_note_ids_bytes =
+        std::size_t(k_note_stage_tokens) * sizeof(int32_t);
+    static constexpr std::size_t k_note_seg_off =
+        math::align_up(k_note_ids_off + k_note_ids_bytes, 256);
+    static constexpr std::size_t k_note_seg_bytes = 256;
+    static constexpr std::size_t k_note_w1_off =
+        math::align_up(k_note_seg_off + k_note_seg_bytes, 256);
+    static constexpr std::size_t k_note_w1_bytes =
+        std::size_t(k_note_stage_tokens) * kernels::draft::k_rank * sizeof(uint16_t);
+    static constexpr std::size_t k_note_stage_bytes =
+        math::align_up(k_note_w1_off + k_note_w1_bytes, 256);
+    static constexpr bool is_local_layer(int layer) noexcept { return layer != 1; }
+
     struct Layer {
         const uint16_t* in_norm = nullptr;
         const uint16_t* post_norm = nullptr;

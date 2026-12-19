@@ -23,31 +23,11 @@ namespace {
 namespace kd = kernels::draft;
 namespace kdense = kernels::dense;
 
-constexpr int k_hidden = kd::k_hidden;
-constexpr int k_local_slots = kd::k_window + kd::k_block_tokens;
-constexpr int k_commit_piece = 512;
-constexpr int k_note_stage_tokens = 1024;
-constexpr bool k_global_fp8 = true;
-constexpr std::size_t k_global_slot_bytes = std::size_t(kd::k_kv_dim) * (k_global_fp8 ? 1 : 2);
-constexpr std::size_t k_local_ring_bytes = std::size_t(kd::k_window) * kd::k_kv_dim * 2;
 constexpr std::size_t k_checkpoint_head_bytes =
-    4 * k_local_ring_bytes + 2 * std::size_t(kd::k_window) * sizeof(int32_t) +
-    std::size_t(k_hidden) * sizeof(uint16_t);
-constexpr std::size_t k_blas_ws_bytes = std::size_t{2} << 20;
-constexpr std::size_t k_heap_va_reserve_bytes = std::size_t{2} << 30;
-constexpr int k_special_token_begin = 199990;
+    4 * std::size_t(kd::k_window) * kd::k_kv_dim * 2 +
+    2 * std::size_t(kd::k_window) * sizeof(int32_t) +
+    std::size_t(kd::k_hidden) * sizeof(uint16_t);
 constexpr float k_default_min_confidence = 0.8f;
-
-constexpr std::size_t k_note_ids_off = 0;
-constexpr std::size_t k_note_ids_bytes = std::size_t(k_note_stage_tokens) * sizeof(int32_t);
-constexpr std::size_t k_note_seg_off = math::align_up(k_note_ids_off + k_note_ids_bytes, 256);
-constexpr std::size_t k_note_seg_bytes = 256;
-constexpr std::size_t k_note_w1_off = math::align_up(k_note_seg_off + k_note_seg_bytes, 256);
-constexpr std::size_t k_note_w1_bytes =
-    std::size_t(k_note_stage_tokens) * kd::k_rank * sizeof(uint16_t);
-constexpr std::size_t k_note_stage_bytes = math::align_up(k_note_w1_off + k_note_w1_bytes, 256);
-
-constexpr bool is_local_layer(int layer) noexcept { return layer != 1; }
 
 }  // namespace
 

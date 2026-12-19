@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace seppia::dflash2::kernels {
 namespace {
@@ -31,10 +32,7 @@ using seppia::kernels::pdl_ldg_dep_bf16;
 using seppia::kernels::pdl_ldg_dep_f32;
 using seppia::kernels::pdl_ldg_dep_f32x2;
 using seppia::kernels::pdl_ldg_dep_f32x4;
-using seppia::kernels::pdl_ldg_dep_i32;
-using seppia::kernels::pdl_ldg_dep_u4;
 using seppia::kernels::pdl_wait_fenced;
-using seppia::kernels::warp_reduce_max;
 using seppia::kernels::warp_reduce_sum;
 
 __global__ void __launch_bounds__(256)

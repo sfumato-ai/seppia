@@ -37,7 +37,6 @@ using seppia::kernels::pdl_launch_dependents;
 using seppia::kernels::pdl_ldg_dep_bf16;
 using seppia::kernels::pdl_ldg_dep_f32;
 using seppia::kernels::pdl_ldg_dep_i32;
-using seppia::kernels::pdl_ldg_dep_u4;
 using seppia::kernels::pdl_wait_fenced;
 using seppia::kernels::warp_reduce_max;
 using seppia::kernels::warp_reduce_sum;
