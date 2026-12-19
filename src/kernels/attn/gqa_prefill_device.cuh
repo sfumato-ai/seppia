@@ -602,32 +602,34 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
     if (n_unique < 2 * b_per_sub) return n_unique;
 
     // Group by half-CTA mask (both first -> locks softmax max early; lo4/hi4 interleaved by sub).
+    const auto bucket_of = [](uint32_t entry) {
+        return ((entry & 0xF0u) == 0u) ? 1 : (((entry & 0x0Fu) == 0u) ? 2 : 0);
+    };
     if (tid < 3) s_bkt[tid] = 0u;
     __syncthreads();
-    for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
-        const uint32_t m = u_list[i] & 0xFFu;
-        const int cls = ((m & 0xF0u) == 0u) ? 1 : (((m & 0x0Fu) == 0u) ? 2 : 0);
-        atomicAdd(&s_bkt[cls], 1u);
-    }
+    for (int i = tid; i < n_unique; i += k_pf_u8_nt) atomicAdd(&s_bkt[bucket_of(u_list[i])], 1u);
     __syncthreads();
     const int n_both = static_cast<int>(s_bkt[0]);
     const int n_lo = static_cast<int>(s_bkt[1]);
     const int n_hi = static_cast<int>(s_bkt[2]);
     if (n_lo + n_hi < 2 * b_per_sub) return n_unique;
 
-    if (tid == 0) {
-        s_bkt[3] = 0u;
-        s_bkt[4] = static_cast<uint32_t>(n_both);
-        s_bkt[5] = static_cast<uint32_t>(n_both + n_lo);
-    }
-    __syncthreads();
     uint32_t* const tmp = bitmap;
-    for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
-        const uint32_t e = u_list[i];
-        const uint32_t m = e & 0xFFu;
-        const int cls = ((m & 0xF0u) == 0u) ? 1 : (((m & 0x0Fu) == 0u) ? 2 : 0);
-        const uint32_t dst = atomicAdd(&s_bkt[3 + cls], 1u);
-        tmp[dst] = e;
+    // One warp ranks the list by ballot: an atomicAdd scatter orders each bucket by a race.
+    if (warp == 0) {
+        uint32_t pos[3] = {0u, static_cast<uint32_t>(n_both), static_cast<uint32_t>(n_both + n_lo)};
+        const uint32_t lower_lanes = (1u << lane) - 1u;
+        for (int base = 0; base < n_unique; base += 32) {
+            const bool is_listed = base + lane < n_unique;
+            const uint32_t entry = is_listed ? u_list[base + lane] : 0u;
+            const int bucket = is_listed ? bucket_of(entry) : -1;
+#pragma unroll
+            for (int b = 0; b < 3; ++b) {
+                const uint32_t bal = __ballot_sync(0xFFFFFFFFu, bucket == b);
+                if (bucket == b) tmp[pos[b] + __popc(bal & lower_lanes)] = entry;
+                pos[b] += __popc(bal);
+            }
+        }
     }
     __syncthreads();
 
