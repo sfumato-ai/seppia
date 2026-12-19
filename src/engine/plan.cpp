@@ -163,14 +163,12 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         const int target_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::target);
         if (target_slots >= target_slot_floor) return target_slots;
         const int fit_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::fit);
-        if (fit_slots > target_slots) return fit_slots;
         const int minimal_slots = fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::minimal);
         const int minimal_no_ckpt =
             reserve_ckpt ? fit_slots_for(true, false, VerifyBudgetTier::minimal) : 0;
-        const int best_minimal = std::max(minimal_slots, minimal_no_ckpt);
-        if (best_minimal > target_slots) return best_minimal;
-        if (target_slots > 1) return target_slots;
-        return fit_slots_for(true, reserve_ckpt, VerifyBudgetTier::minimal);
+        const int fallback =
+            std::max({target_slots, fit_slots, minimal_slots, minimal_no_ckpt});
+        return std::min(target_slot_floor, fallback);
     };
 
     int fitted_slots = 1;
