@@ -156,6 +156,10 @@ class MtpDrafter final : public draft::Drafter {
     std::vector<int32_t> ckpt_tokens_;
     bool has_last_h_ = false;
     bool ckpt_has_last_h_ = false;
+    int last_propose_kv_pos_ = -1;
+    int32_t last_propose_anchor_ = -1;
+    int ckpt_last_propose_kv_pos_ = -1;
+    int32_t ckpt_last_propose_anchor_ = -1;
 };
 
 class MtpHybridDrafter final : public SuffixHybridMixin<MtpDrafter> {

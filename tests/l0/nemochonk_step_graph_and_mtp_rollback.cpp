@@ -5,6 +5,7 @@
 #include "models/nemochonk/internal.h"
 #include "models/nemochonk/load.h"
 #include "nn/ctx.h"
+#include "nn/head.h"
 #include "nn/linear.h"
 
 #include <cuda_bf16.h>
@@ -46,6 +47,21 @@ void test_step_graph_key_and_io_fallback() {
     k2.step_kind = nc::StepKind::mtp_propose;
     k2.mtp_steps = 3;
     SEPPIA_TEST_CHECK(!(k1 == k2));
+
+    nc::StepGraphKey k_q4 = k2;
+    k_q4.flags |= static_cast<uint16_t>(nc::k_step_mtp_q4_head);
+    SEPPIA_TEST_CHECK(!(k2 == k_q4));
+
+    nc::StepGraphKey k_keys{};
+    k_keys.bucket_rows = 2;
+    k_keys.bucket_slots = 1;
+    k_keys.head_kind = nc::StepHeadKind::none;
+    k_keys.step_kind = nc::StepKind::mtp_propose;
+    k_keys.mtp_steps = 0;
+    SEPPIA_TEST_CHECK(!(k_keys == k_q4));
+    nc::StepGraphKey k_keys_last = k_keys;
+    k_keys_last.mtp_steps = 1;
+    SEPPIA_TEST_CHECK(!(k_keys == k_keys_last));
 
     SEPPIA_TEST_EQ(nc::pick_step_row_bucket(1), 1);
     SEPPIA_TEST_EQ(nc::pick_step_row_bucket(3), 4);
@@ -213,6 +229,110 @@ void test_stacked_proj_group_q8_0_equivalence(const GpuContext& gpu) {
     }
 }
 
+void test_mtp_q4_s8tc_draft_head_graph_parity(const GpuContext& gpu) {
+    Rng rng(606);
+    const gpu::Facts& facts = gpu.facts;
+    const gpu::Paths& paths = gpu.paths;
+    const Stream stream = gpu.stream.get();
+    const int vocab = 512;
+    const int cols = 256;
+
+    std::vector<uint16_t> host_w(static_cast<std::size_t>(vocab) * cols);
+    for (uint16_t& v : host_w) v = seppia::f32_to_bf16(static_cast<float>(0.25 * rng.normal()));
+    const int peak_row = 137;
+    std::vector<uint16_t> host_x(static_cast<std::size_t>(cols));
+    for (int k = 0; k < cols; ++k) {
+        const float xv = static_cast<float>(0.5 * rng.normal());
+        host_x[static_cast<std::size_t>(k)] = seppia::f32_to_bf16(xv);
+        host_w[static_cast<std::size_t>(peak_row) * cols + k] = seppia::f32_to_bf16(xv * 2.0f);
+    }
+
+    auto d_w = upload(host_w);
+    auto d_x = upload(host_x);
+    weights::Dense bf16_head{};
+    bf16_head.data = d_w.data();
+    bf16_head.rows = vocab;
+    bf16_head.cols = cols;
+    bf16_head.format = weights::DenseFormat::bf16;
+    bf16_head.layout = weights::DenseLayout::row_major;
+
+    const std::size_t q4_raw_bytes =
+        static_cast<std::size_t>(vocab) * static_cast<std::size_t>(cols / 32) * 18u;
+    const std::size_t s8tc_bytes =
+        kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, vocab, cols);
+    SEPPIA_TEST_CHECK(s8tc_bytes > 0);
+
+    cuda::Arena q4_raw(q4_raw_bytes);
+    cuda::Arena q4_s8tc(s8tc_bytes);
+    kernels::dense::pack_dense_to_q4_0(bf16_head, q4_raw.data(), stream);
+    kernels::dense::repack_to_s8tc(q4_raw.data(), weights::DenseFormat::q4_0, vocab, cols,
+                                   q4_s8tc.data(), stream);
+    kernels::dense::q8_1_prewarm_scratch(stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    weights::Dense q4_head{};
+    q4_head.data = q4_s8tc.data();
+    q4_head.rows = vocab;
+    q4_head.cols = cols;
+    q4_head.format = weights::DenseFormat::q4_0;
+    q4_head.layout = weights::DenseLayout::s8tc_16x32;
+
+    cuda::DeviceBuffer d_ref_logits(static_cast<std::size_t>(vocab) * sizeof(float));
+    cuda::DeviceBuffer d_q4_logits(static_cast<std::size_t>(vocab) * sizeof(float));
+    nn::Tensor<const __nv_bfloat16> tx{static_cast<const __nv_bfloat16*>(d_x.data()), 1, cols};
+    nn::Tensor<float> ref_out{static_cast<float*>(d_ref_logits.data()), 1, vocab};
+    nn::Tensor<float> q4_out{static_cast<float*>(d_q4_logits.data()), 1, vocab};
+
+    nn::LmHead ref_lm{bf16_head, &facts, &paths};
+    nn::LmHead q4_lm{q4_head, &facts, &paths};
+    nn::Ctx m_ref = nn::Ctx::measure();
+    ref_lm.forward(m_ref, tx, ref_out);
+    nn::Ctx m_q4 = nn::Ctx::measure();
+    q4_lm.forward(m_q4, tx, q4_out);
+    cuda::Arena ws(std::max<std::size_t>({m_ref.total_bytes(), m_q4.total_bytes(), 4096}));
+
+    nn::Ctx rc = nn::Ctx::over(ws.data(), ws.capacity_bytes(), stream);
+    ref_lm.forward(rc, tx, ref_out);
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(static_cast<cudaStream_t>(stream),
+                                      cudaStreamCaptureModeThreadLocal));
+    nn::Ctx gc = nn::Ctx::over(ws.data(), ws.capacity_bytes(), stream);
+    q4_lm.forward(gc, tx, q4_out);
+    CUDA_CHECK(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(exec, static_cast<cudaStream_t>(stream)));
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+
+    std::vector<float> h_ref(static_cast<std::size_t>(vocab));
+    std::vector<float> h_q4(static_cast<std::size_t>(vocab));
+    CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref_logits.data(), h_ref.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_q4.data(), d_q4_logits.data(), h_q4.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+
+    int ref_arg = 0;
+    int q4_arg = 0;
+    double dot = 0.0;
+    double nr = 0.0;
+    double nq = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        const auto ui = static_cast<std::size_t>(i);
+        if (h_ref[ui] > h_ref[static_cast<std::size_t>(ref_arg)]) ref_arg = i;
+        if (h_q4[ui] > h_q4[static_cast<std::size_t>(q4_arg)]) q4_arg = i;
+        dot += static_cast<double>(h_ref[ui]) * static_cast<double>(h_q4[ui]);
+        nr += static_cast<double>(h_ref[ui]) * static_cast<double>(h_ref[ui]);
+        nq += static_cast<double>(h_q4[ui]) * static_cast<double>(h_q4[ui]);
+    }
+    const double cos_sim = dot / std::sqrt(nr * nq);
+    SEPPIA_TEST_EQ(ref_arg, peak_row);
+    SEPPIA_TEST_EQ(q4_arg, peak_row);
+    SEPPIA_TEST_CHECK(cos_sim > 0.99);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -226,5 +346,6 @@ int main(int argc, char** argv) {
         test_step_graph_key_and_io_fallback();
         test_stacked_proj_group_equivalence(fast_mode, gpu);
         test_stacked_proj_group_q8_0_equivalence(gpu);
+        test_mtp_q4_s8tc_draft_head_graph_parity(gpu);
     });
 }
