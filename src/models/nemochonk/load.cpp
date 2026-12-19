@@ -253,6 +253,38 @@ struct LoaderContext {
         lora_applied.insert(stem);
     }
 
+    weights::Dense finish_dequant_dense(cuda::Heap& heap, std::string_view canonical,
+                                        const weights::Dense& src, int rows, int cols,
+                                        bool reorder_gdp_updates, int gdp_heads, int gdp_head_dim) {
+        const std::size_t elems =
+            checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+                              "quant dense elems");
+        const std::size_t bf16_bytes =
+            checked_mul_bytes(elems, sizeof(uint16_t), "quant dense bf16");
+        if (!reorder_gdp_updates) {
+            void* dst = heap.alloc(bf16_bytes, model::k_align_bytes);
+            kernels::dense::dequant_rows(src, dst, stream);
+            cuda::sync_setup(stream);
+            maybe_fold_lora_bf16(canonical, dst, rows, cols);
+            return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
+                                  weights::DenseFormat::bf16};
+        }
+        cuda::DeviceBuffer bf16_dev(bf16_bytes);
+        kernels::dense::dequant_rows(src, bf16_dev.data(), stream);
+        std::vector<uint16_t> bf16_host(elems);
+        CUDA_CHECK(cudaMemcpyAsync(bf16_host.data(), bf16_dev.data(), bf16_bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        cuda::sync_setup(stream);
+        std::vector<uint16_t> reordered(elems);
+        reorder_updates_bf16(bf16_host.data(), reordered.data(), gdp_heads, arch.num_householder,
+                             gdp_head_dim, cols);
+        void* dst = upload_raw_bytes(heap, reordered.data(), bf16_bytes, stream);
+        cuda::sync_setup(stream);
+        maybe_fold_lora_bf16(canonical, dst, rows, cols);
+        return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
+                              weights::DenseFormat::bf16};
+    }
+
     weights::Dense load_dense(cuda::Heap& heap, std::string_view canonical, int rows, int cols,
                               bool is_gdp_block, bool gdp_lacks_gate_scales,
                               std::vector<uint8_t>* out_mxfp8_linear_scales = nullptr,
@@ -261,14 +293,24 @@ struct LoaderContext {
         if (out_mxfp8_linear_scales != nullptr) out_mxfp8_linear_scales->clear();
         const bool lora_hit = has_lora(canonical);
 
-        if (!is_gguf && !lora_hit) {
+        if (!is_gguf) {
             const std::string exl3_stem = resolve_exl3_stem(canonical);
             if (!exl3_stem.empty() && model::has_exl3_module(bundle, exl3_stem)) {
-                auto alloc_gpu = [&](std::size_t bytes) -> void* {
-                    return heap.alloc(bytes, model::k_align_bytes);
+                if (!lora_hit) {
+                    auto alloc_gpu = [&](std::size_t bytes) -> void* {
+                        return heap.alloc(bytes, model::k_align_bytes);
+                    };
+                    return model::exl3_load_dense(bundle, uploader, alloc_gpu, stream, exl3_stem,
+                                                  rows, cols);
+                }
+                cuda::Heap tmp_exl3 = cuda::Heap::make_fallback();
+                auto alloc_tmp = [&](std::size_t bytes) -> void* {
+                    return tmp_exl3.alloc(bytes, model::k_align_bytes);
                 };
-                return model::exl3_load_dense(bundle, uploader, alloc_gpu, stream, exl3_stem, rows,
-                                              cols);
+                const weights::Dense exl3_w = model::exl3_load_dense(
+                    bundle, uploader, alloc_tmp, stream, exl3_stem, rows, cols);
+                return finish_dequant_dense(heap, canonical, exl3_w, rows, cols,
+                                            reorder_gdp_updates, gdp_heads, gdp_head_dim);
             }
         }
 
@@ -278,8 +320,8 @@ struct LoaderContext {
         const checkpoint::TensorInfo* ti = bundle.find(raw_name);
         SEPPIA_CHECK(ti != nullptr, "nemochonk::load: missing tensor " + raw_name);
 
-        if (is_gguf && !lora_hit && !reorder_gdp_updates) {
-            if (const auto df = model::storage_to_dense(ti->storage); df.has_value()) {
+        if (const auto df = model::storage_to_dense(ti->storage); df.has_value()) {
+            if (is_gguf && !lora_hit && !reorder_gdp_updates) {
                 if (*df == weights::DenseFormat::q8_0) {
                     const std::size_t elems =
                         checked_mul_bytes(static_cast<std::size_t>(rows),
@@ -300,11 +342,69 @@ struct LoaderContext {
                 stream_tensor_to_dev(bundle, *ti, dst, uploader, stream);
                 return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0, *df};
             }
+            const std::size_t elems =
+                checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+                                  "quant dense elems");
+            cuda::DeviceBuffer raw_tmp(ti->bytes);
+            stream_tensor_to_dev(bundle, *ti, raw_tmp.data(), uploader, stream);
+            cuda::DeviceBuffer split_tmp;
+            weights::Dense src{raw_tmp.data(), nullptr, nullptr, nullptr, rows, cols, 0, *df};
+            if (*df == weights::DenseFormat::q8_0) {
+                SEPPIA_CHECK((cols % 32) == 0,
+                             "nemochonk::load: q8_0 requires cols % 32 == 0 for " + raw_name);
+                const std::size_t n_blk = elems / 32u;
+                SEPPIA_CHECK(ti->bytes == n_blk * 34u,
+                             "nemochonk::load: q8_0 byte size mismatch for " + raw_name);
+                const std::size_t qs_aligned = math::align_up(elems, std::size_t{256});
+                const std::size_t ds_bytes = n_blk * sizeof(uint16_t);
+                split_tmp = cuda::DeviceBuffer(qs_aligned + ds_bytes);
+                auto* qs_ptr = static_cast<std::byte*>(split_tmp.data());
+                std::byte* ds_ptr = qs_ptr + qs_aligned;
+                kernels::dense::split_q8_0(raw_tmp.data(), n_blk, qs_ptr, ds_ptr, stream);
+                src = weights::Dense{qs_ptr, ds_ptr, nullptr, nullptr, rows, cols, 0,
+                                     weights::DenseFormat::q8_0};
+            }
+            return finish_dequant_dense(heap, canonical, src, rows, cols, reorder_gdp_updates,
+                                        gdp_heads, gdp_head_dim);
         }
 
         const std::string scale_canon =
             std::string(lora::strip_weight_suffix(canonical)) + ".qscale";
         const checkpoint::TensorInfo* scale_ti = !is_gguf ? find_canonical(scale_canon) : nullptr;
+
+        if (!is_gguf && ti->storage == weights::Storage::u8 && scale_ti != nullptr &&
+            scale_ti->storage == weights::Storage::u8 && (cols % 32) == 0) {
+            const std::size_t expect_w =
+                checked_mul_bytes(static_cast<std::size_t>(rows),
+                                  static_cast<std::size_t>(cols / 2), "mxfp4 dense bytes");
+            const std::size_t expect_s =
+                checked_mul_bytes(static_cast<std::size_t>(rows),
+                                  static_cast<std::size_t>(cols / 32), "mxfp4 dense scales");
+            SEPPIA_CHECK(ti->bytes == expect_w && scale_ti->bytes == expect_s,
+                         "nemochonk::load: mxfp4 dense size mismatch for " + raw_name);
+            std::vector<uint8_t> raw_w(expect_w);
+            std::vector<uint8_t> raw_s(expect_s);
+            bundle.read_bytes(ti->name, raw_w.data(), raw_w.size());
+            bundle.read_bytes(scale_ti->name, raw_s.data(), raw_s.size());
+            std::vector<std::byte> packed(
+                checked_mul_bytes(expect_s, std::size_t{17}, "mxfp4 dense packed"));
+            repack_mxfp4_even_odd_to_split_half(raw_w.data(), raw_s.data(), packed.data(), rows,
+                                                cols);
+            if (!lora_hit && !reorder_gdp_updates) {
+                void* dst = upload_raw_bytes(heap, packed.data(), packed.size(), stream);
+                cuda::sync_setup(stream);
+                return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
+                                      weights::DenseFormat::mxfp4};
+            }
+            cuda::DeviceBuffer raw_tmp(packed.size());
+            CUDA_CHECK(cudaMemcpyAsync(raw_tmp.data(), packed.data(), packed.size(),
+                                       cudaMemcpyHostToDevice, stream));
+            const weights::Dense src{raw_tmp.data(), nullptr, nullptr, nullptr, rows, cols, 0,
+                                     weights::DenseFormat::mxfp4};
+            return finish_dequant_dense(heap, canonical, src, rows, cols, reorder_gdp_updates,
+                                        gdp_heads, gdp_head_dim);
+        }
+
         const bool bf16_excluded =
             is_bf16_excluded_from_mxfp8(canonical, is_gdp_block, gdp_lacks_gate_scales);
 
@@ -335,14 +435,43 @@ struct LoaderContext {
         }
 
         std::vector<uint16_t> bf16_host;
-        if (ti->storage == weights::Storage::fp8_e4m3 && scale_ti != nullptr && (cols % 32) == 0) {
-            const std::size_t n_groups = static_cast<std::size_t>(rows) *
-                                         static_cast<std::size_t>(cols / 32);
-            const std::vector<float> qscale = read_tensor_f32(bundle, scale_ti->name, n_groups);
+        if (ti->storage == weights::Storage::fp8_e4m3 && scale_ti != nullptr) {
+            const std::size_t elems =
+                checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+                                  "fp8 dense elems");
+            SEPPIA_CHECK(ti->bytes == elems,
+                         "nemochonk::load: fp8 dense size mismatch for " + raw_name);
             std::vector<uint8_t> fp8_raw(ti->bytes);
             bundle.read_bytes(ti->name, fp8_raw.data(), fp8_raw.size());
-            bf16_host.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
-            dequant_f8_e4m3_to_bf16(fp8_raw.data(), qscale.data(), bf16_host.data(), rows, cols);
+            bf16_host.resize(elems);
+            const std::size_t scale_elems = tensor_numel(*scale_ti);
+            const std::size_t n_groups = (cols % 32) == 0
+                                             ? (static_cast<std::size_t>(rows) *
+                                                static_cast<std::size_t>(cols / 32))
+                                             : 0u;
+            if (n_groups > 0 && scale_elems == n_groups) {
+                const std::vector<float> qscale = read_tensor_f32(bundle, scale_ti->name, n_groups);
+                dequant_f8_e4m3_to_bf16(fp8_raw.data(), qscale.data(), bf16_host.data(), rows,
+                                        cols);
+            } else if (scale_elems == 1u || scale_elems == static_cast<std::size_t>(rows)) {
+                const std::vector<float> scales =
+                    read_tensor_f32(bundle, scale_ti->name, scale_elems);
+                for (int r = 0; r < rows; ++r) {
+                    const float s = (scale_elems == 1u) ? scales[0]
+                                                        : scales[static_cast<std::size_t>(r)];
+                    SEPPIA_CHECK(std::isfinite(s),
+                                 "nemochonk::load: non-finite fp8 scale for " + raw_name);
+                    const std::size_t row_off =
+                        static_cast<std::size_t>(r) * static_cast<std::size_t>(cols);
+                    for (int c = 0; c < cols; ++c) {
+                        const std::size_t idx = row_off + static_cast<std::size_t>(c);
+                        bf16_host[idx] = seppia::f32_to_bf16(seppia::fp8_e4m3_to_f32(fp8_raw[idx]) * s);
+                    }
+                }
+            } else {
+                SEPPIA_CHECK(false,
+                             "nemochonk::load: unsupported fp8 scale shape for " + scale_ti->name);
+            }
         } else {
             bf16_host = read_tensor_bf16(bundle, raw_name, rows, cols);
         }

@@ -178,6 +178,31 @@ void test_kron_and_small_strip(Rng& rng, const GpuContext& gpu) {
     check_err(bf16_download(dw), ref, 1.0 / 64.0, "kron_swap_small_strip");
 }
 
+void test_zero_delta_bit_exact(Rng& rng, const GpuContext& gpu, void* scratch,
+                               std::size_t scratch_bytes) {
+    const int rows = 128;
+    const int cols = 256;
+    const int rank = 8;
+    const auto w_bf = rand_bf16_bits(rng, static_cast<std::size_t>(rows) * cols, 0.5);
+    const auto a = rand_bf16_bits(rng, static_cast<std::size_t>(rank) * cols, 0.25);
+    const std::vector<uint16_t> b_zero(static_cast<std::size_t>(rows) * rank, 0u);
+
+    DeviceArray<uint16_t> dw(w_bf);
+    DeviceArray<uint16_t> da(a);
+    DeviceArray<uint16_t> db(b_zero);
+    const lora::Factors f =
+        lora::Factors::make_lora(da.get(), db.get(), rank, rows, 1.0f, 1.0f, 1.0f);
+    lora::fold_bf16(dw.get(), rows, cols, std::span<const lora::Factors>(&f, 1), gpu.stream.get(),
+                    scratch, scratch_bytes);
+    gpu.sync();
+
+    const std::vector<uint16_t> got_bits = dw.download();
+    SEPPIA_TEST_EQ(got_bits.size(), w_bf.size());
+    for (std::size_t i = 0; i < w_bf.size(); ++i) {
+        SEPPIA_TEST_EQ(got_bits[i], w_bf[i]);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -189,5 +214,6 @@ int main() {
         test_lora_ranks(rng, gpu, scratch.data(), scratch.capacity_bytes());
         test_stacking_and_row_offset(rng, gpu, scratch.data(), scratch.capacity_bytes());
         test_kron_and_small_strip(rng, gpu);
+        test_zero_delta_bit_exact(rng, gpu, scratch.data(), scratch.capacity_bytes());
     });
 }

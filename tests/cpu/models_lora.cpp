@@ -413,6 +413,42 @@ void test_invalid_metadata_alpha_rejected() {
                              "__metadata__.ss_network_alpha");
 }
 
+void test_verify_all_applied() {
+    test::TempDir tmp("seppia_lora_verify_applied");
+    const std::filesystem::path p = tmp.child("multi.safetensors");
+    const auto a_bytes = to_bf16_bytes(std::vector<float>(static_cast<std::size_t>(2 * 8), 0.25f));
+    const auto b_bytes = to_bf16_bytes(std::vector<float>(static_cast<std::size_t>(4 * 2), 0.5f));
+    const std::vector<safetensors::WriteTensor> tensors = {
+        {"layers.3.self_attn.q_proj.lora_A.weight", weights::Storage::bf16, {2, 8}, a_bytes},
+        {"layers.3.self_attn.q_proj.lora_B.weight", weights::Storage::bf16, {4, 2}, b_bytes},
+        {"layers.3.mlp.shared_expert.down_proj.lora_A.weight", weights::Storage::bf16, {2, 8},
+         a_bytes},
+        {"layers.3.mlp.shared_expert.down_proj.lora_B.weight", weights::Storage::bf16, {4, 2},
+         b_bytes},
+    };
+    safetensors::write_file(p, tensors, {{"alpha", "2"}});
+
+    const lora::Linear linears[] = {
+        {"model.language_model.layers.3.self_attn.q_proj.weight", 4, 8},
+        {"model.language_model.layers.3.mlp.shared_expert.down_proj.weight", 4, 8},
+    };
+    const lora::File files[] = {{p, 1.0f, lora::Apply::fold}};
+    const lora::Stack st = lora::open(files, linears);
+    const auto targets = lora::matched_targets(st, lora::Apply::fold);
+    SEPPIA_TEST_EQ(targets.size(), std::size_t{2});
+
+    std::unordered_set<std::string> applied;
+    applied.insert(
+        std::string(lora::strip_prefixes("model.language_model.layers.3.self_attn.q_proj.weight")));
+    expect_throws_containing(
+        [&] { lora::verify_all_applied(st, lora::Apply::fold, applied, "qwen35 load"); },
+        "layers.3.mlp.shared_expert.down_proj.weight");
+
+    applied.insert(std::string(
+        lora::strip_prefixes("model.language_model.layers.3.mlp.shared_expert.down_proj.weight")));
+    lora::verify_all_applied(st, lora::Apply::fold, applied, "qwen35 load");
+}
+
 }  // namespace
 
 int main() {
@@ -424,5 +460,6 @@ int main() {
         test_invalid_inputs_rejected();
         test_metadata_alpha_fallback_and_precedence();
         test_invalid_metadata_alpha_rejected();
+        test_verify_all_applied();
     });
 }
