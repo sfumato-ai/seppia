@@ -110,6 +110,31 @@ CLUSTER_ARRIVE_RELAXED_RE = re.compile(r"\bbarrier\.cluster\.arrive\.relaxed\b")
 SPLITK_RELAXED_DONE_RE = re.compile(
     r"\batomicAdd\s*\(\s*[^,;\n)]*\b(?:done|split_done|done_ctas)\b"
 )
+SYS_RELEASE_RE = re.compile(
+    r"\b__threadfence_system\s*\(|\bst\.release\.sys\b|\bfence(?:\.sc|\.acq_rel)?\.sys\b|\batom\.[^\s;\"']*\.sys\b"
+)
+SYS_ACQUIRE_RE = re.compile(
+    r"\bld\.acquire\.sys\b|\bfence(?:\.sc|\.acq_rel)?\.sys\b|\batom\.[^\s;\"']*\.sys\b"
+)
+SYS_WEAK_LOAD_RE = re.compile(
+    r"\b(__ldcv|__ldcg|__ldg)\s*\(|\bld\.global\.(?:cv|cg|ca)\b"
+)
+HOST_MAPPED_NAME_RE = re.compile(
+    r"(?:^|_)(?:host|mapped|bell|doorbell|mailbox|pinned)(?:$|_)", re.IGNORECASE
+)
+SYS_ADDR_MEMBER_RE = re.compile(
+    r"&\s*([A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*->\s*[A-Za-z_]\w*"
+)
+PTR_ALIAS_DECL_RE = re.compile(
+    r"\b(?:const\s+)?(?:volatile\s+)?[A-Za-z_][\w:<>]*\s*\*\s*(?:__restrict__\s+)?([A-Za-z_]\w*)\s*=\s*([^;]+);"
+)
+PLAIN_PTR_STORE_RE = re.compile(
+    r"(?:"
+    r"(?P<arrow>[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*->\s*[A-Za-z_]\w*"
+    r"|(?P<subexpr>[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*\[[^\]\n;]+\]"
+    r"|\*\s*(?P<deref>[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)"
+    r")\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)"
+)
 TOK_ID_LOAD_RE = re.compile(
     r"\b(tok\w*)\s*=\s*[^;\n]*(?:\btokens\b|\btoken_ids\b|\bdev_tokens\b|\bids\b)"
 )
@@ -732,6 +757,40 @@ def _is_cuda_call_checked(masked: str, call_start: int, open_paren_pos: int) -> 
     return False
 
 
+def _collect_sys_helpers(funcs: list[CudaFunc], comment_free: str) -> tuple[set[str], set[str]]:
+    """Find __device__ helpers that transitively perform .sys release or acquire operations."""
+    dev_bodies: dict[str, str] = {}
+    for fn in funcs:
+        if fn.kind == "__device__":
+            dev_bodies[fn.name] = comment_free[fn.body_start : fn.body_end]
+
+    rel_helpers = {nm for nm, body in dev_bodies.items() if SYS_RELEASE_RE.search(body)}
+    acq_helpers = {nm for nm, body in dev_bodies.items() if SYS_ACQUIRE_RE.search(body)}
+    changed = True
+    while changed:
+        changed = False
+        for nm, body in dev_bodies.items():
+            if nm not in rel_helpers and any(re.search(rf"\b{re.escape(h)}\s*\(", body) for h in rel_helpers):
+                rel_helpers.add(nm)
+                changed = True
+            if nm not in acq_helpers and any(re.search(rf"\b{re.escape(h)}\s*\(", body) for h in acq_helpers):
+                acq_helpers.add(nm)
+                changed = True
+    return rel_helpers, acq_helpers
+
+
+def _expr_is_host_mapped(expr: str, sys_bases: set[str], host_aliases: set[str]) -> bool:
+    norm = re.sub(r"\s+", "", expr)
+    if norm in sys_bases or norm in host_aliases:
+        return True
+    parts = [p for p in re.split(r"\.|->", norm) if p]
+    if not parts:
+        return False
+    if parts[0] in host_aliases:
+        return True
+    return any(HOST_MAPPED_NAME_RE.search(p) for p in parts)
+
+
 def find_cuda_kernel_hazards(
     rel: str,
     funcs: list[CudaFunc],
@@ -739,8 +798,19 @@ def find_cuda_kernel_hazards(
     masked: str,
     raw_lines: list[str],
 ) -> list[Finding]:
-    """Detect cluster relaxed barriers after DSMEM stores, relaxed split-K done atomics, and unguarded token gathers."""
+    """Detect cluster relaxed barriers after DSMEM stores, relaxed split-K done atomics, .sys mapped-host races, and unguarded token gathers."""
     findings: list[Finding] = []
+    sys_rel_helpers, sys_acq_helpers = _collect_sys_helpers(funcs, comment_free)
+    sys_rel_call_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(h) for h in sorted(sys_rel_helpers)) + r")\s*\(")
+        if sys_rel_helpers
+        else None
+    )
+    sys_acq_call_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(h) for h in sorted(sys_acq_helpers)) + r")\s*\(")
+        if sys_acq_helpers
+        else None
+    )
     for fn in funcs:
         body_cf = comment_free[fn.body_start : fn.body_end]
         body_mk = masked[fn.body_start : fn.body_end]
@@ -778,6 +848,73 @@ def find_cuda_kernel_hazards(
 
         if fn.kind != "__global__":
             continue
+
+        rel_positions = [m.start() for m in SYS_RELEASE_RE.finditer(body_cf)]
+        if sys_rel_call_re is not None:
+            rel_positions.extend(m.start() for m in sys_rel_call_re.finditer(body_mk))
+        is_sys_acq = bool(SYS_ACQUIRE_RE.search(body_cf)) or (
+            sys_acq_call_re is not None and bool(sys_acq_call_re.search(body_mk))
+        )
+
+        if is_sys_acq:
+            for weak_m in SYS_WEAK_LOAD_RE.finditer(body_cf):
+                ln = masked.count("\n", 0, fn.body_start + weak_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                tok = weak_m.group(1) or weak_m.group(0)
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "sys-acquire-weak-load",
+                        f"{tok} in .sys-synchronized {fn.name}(); "
+                        "use ld.relaxed.sys.global.* / ld.acquire.sys.global.* for GPU<-CPU mapped-host reads",
+                    )
+                )
+
+        if rel_positions:
+            last_rel_pos = max(rel_positions)
+            sys_bases: set[str] = set()
+            for helper_re in (sys_rel_call_re, sys_acq_call_re):
+                if helper_re is None:
+                    continue
+                for cm in helper_re.finditer(body_mk):
+                    call_args, _ = _split_call_args(body_mk, cm.end() - 1)
+                    for arg in call_args:
+                        for am in SYS_ADDR_MEMBER_RE.finditer(arg):
+                            sys_bases.add(re.sub(r"\s+", "", am.group(1)))
+            host_aliases: set[str] = set()
+            for decl_m in PTR_ALIAS_DECL_RE.finditer(body_mk, 0, last_rel_pos):
+                alias = decl_m.group(1)
+                rhs = decl_m.group(2)
+                rhs_idents = re.findall(r"[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*", rhs)
+                if any(_expr_is_host_mapped(id_expr, sys_bases, host_aliases) for id_expr in rhs_idents):
+                    host_aliases.add(alias)
+            for st_m in PLAIN_PTR_STORE_RE.finditer(body_mk, 0, last_rel_pos):
+                if st_m.group("deref"):
+                    stmt_start = max(
+                        body_mk.rfind(";", 0, st_m.start()),
+                        body_mk.rfind("{", 0, st_m.start()),
+                        body_mk.rfind("}", 0, st_m.start()),
+                    ) + 1
+                    prefix = body_mk[stmt_start : st_m.start()].strip()
+                    if prefix and not prefix.endswith(")") and prefix != "else":
+                        continue
+                base = st_m.group("arrow") or st_m.group("subexpr") or st_m.group("deref") or ""
+                if not base or not _expr_is_host_mapped(base, sys_bases, host_aliases):
+                    continue
+                ln = masked.count("\n", 0, fn.body_start + st_m.start()) + 1
+                if is_allowed(raw_lines, ln - 1):
+                    continue
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "sys-release-plain-store",
+                        f"plain store to mapped-host '{base}' before .sys release in {fn.name}(); "
+                        "use st.relaxed.sys.global.* before __threadfence_system()/st.release.sys",
+                    )
+                )
         seen_tok_vars: set[str] = set()
         for tok_m in TOK_ID_LOAD_RE.finditer(body_mk):
             tok_var = tok_m.group(1)

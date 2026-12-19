@@ -523,6 +523,91 @@ def test_model_fastpath_contract_rules() -> None:
         assert not [f for f in findings if f.file.startswith("src/models/goodfam/")], findings
 
 
+def test_sys_mapped_host_coherence_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_sys_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/kernels/moe/bad_ring.cu",
+            "\n".join(
+                [
+                    "__device__ uint32_t load_acq(const uint32_t* p) {",
+                    '    uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;',
+                    "}",
+                    "__device__ void store_rel(uint32_t* p, uint32_t v) {",
+                    '    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__global__ void ring_publish(Args a, int tid) {",
+                    "    a.dev_scratch[tid] = tid;",
+                    "    *a.seq_dev = 1u;",
+                    "    a.ids_host_dev[tid] = tid;",
+                    "    float* dst = a.x_host_dev + tid;",
+                    "    dst[0] = 1.0f;",
+                    "    a.ctrl->meta = 42u;",
+                    "    *a.ctrl = 7u;",
+                    "    __threadfence_system();",
+                    "    store_rel(&a.ctrl->ticket, 1u);",
+                    "}",
+                    "__global__ void ring_consume(Args a, int tid) {",
+                    "    while (load_acq(&a.ctrl->done) == 0u) {}",
+                    "    float x = __ldcv(a.out_host_dev + tid);",
+                    "    float y = __ldg(a.out_host_dev + tid + 1);",
+                    "    a.out_gpu[tid] = x + y;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        bad_hits, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[int]] = {}
+        for f in bad_hits:
+            if f.file == "src/kernels/moe/bad_ring.cu":
+                by_rule.setdefault(f.rule, []).append(f.line)
+        assert by_rule.get("sys-release-plain-store") == [10, 12, 13, 14], by_rule
+        assert by_rule.get("sys-acquire-weak-load") == [20, 21], by_rule
+
+        bad.unlink()
+        good = write_case(
+            root,
+            "src/kernels/moe/good_ring.cu",
+            "\n".join(
+                [
+                    "__device__ uint32_t load_acq(const uint32_t* p) {",
+                    '    uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;',
+                    "}",
+                    "__device__ void store_rel(uint32_t* p, uint32_t v) {",
+                    '    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__device__ void store_sys_f32(float* p, float v) {",
+                    '    asm volatile("st.relaxed.sys.global.f32 [%0], %1;" :: "l"(p), "f"(v));',
+                    "}",
+                    "__device__ void store_sys_u32(uint32_t* p, uint32_t v) {",
+                    '    asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__device__ float load_sys_f32(const float* p) {",
+                    '    float v; asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p)); return v;',
+                    "}",
+                    "__global__ void ring_publish(Args a, int tid) {",
+                    "    a.dev_scratch[tid] = tid;",
+                    "    float* dst = a.x_host_dev + tid;",
+                    "    store_sys_f32(dst, 1.0f);",
+                    "    store_sys_u32(&a.ctrl->meta, 42u);",
+                    "    __threadfence_system();",
+                    "    store_rel(&a.ctrl->ticket, 1u);",
+                    "}",
+                    "__global__ void ring_consume(Args a, int tid) {",
+                    "    while (load_acq(&a.ctrl->done) == 0u) {}",
+                    "    float x = load_sys_f32(a.out_host_dev + tid);",
+                    "    a.out_gpu[tid] = x;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        good_hits, _ = perf_lint.scan_tree(root)
+        assert not good_hits, f"clean .sys ring should pass with 0 violations, got {good_hits}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -548,9 +633,10 @@ def main() -> int:
     test_perf_lint_pdl_noncoherent_ldg()
     test_cuda_coherence_and_tok_gather_rules()
     test_model_fastpath_contract_rules()
+    test_sys_mapped_host_coherence_rules()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (13/13)")
+    print("PASS test_perf_lint (14/14)")
     return 0
 
 
