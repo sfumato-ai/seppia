@@ -66,7 +66,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--max-batch auto\|N` | `SEPPIA_MAX_BATCH` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |
 | `--cache-isolation {global,tenant,off}` | `SEPPIA_CACHE_ISOLATION` | `global` | KV prefix cache isolation mode |
 | `--itl-target-ms N` *(advanced)* | `SEPPIA_ITL_TARGET_MS` | `0` (off) | Target inter-token latency in ms for chunked prefill (`0` disables) |
-| `--ple-path PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path |
+| `--ple-path PATH`, `--ple PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path (`--ple` aliases `--ple-path`) |
 | `--ple-io {auto,direct,mmap,ram}` *(advanced)* | `SEPPIA_PLE_IO` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto` prefers pinned UVA RAM -> `mmap` -> `direct`; `direct` forces batched async `O_DIRECT` SSD streaming; `mmap` uses OS page cache; `ram` pins in host RAM via UVA) |
 | `--ple-cache auto\|off\|SIZE` *(advanced)* | `SEPPIA_PLE_CACHE` | `auto` | Bounded direct-mapped host-RAM cache for `io=direct` SSD-streamed PLE tables (`auto` sizes up to `min(spare/4, 2 GiB, table/4)`, `off`/`none`/`0` disables, bare integer is MiB, or specify a unit like `512mb`/`1gb`) |
 | `--extra-weights PATH` *(advanced)* | — | — | Additional weight overlay file or directory (GGUF, Safetensors, or Pack v3; repeatable) |
@@ -231,6 +231,7 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--unsafe-admin-no-auth` *(advanced)* | — | `false` | Explicitly allow non-loopback `--admin-host` with no admin key |
 | `--model ID=PATH[:cards=0]` | — | — | Repeatable multi-model catalog entry (mutually exclusive with positional `MODEL`) |
 | `--models-config JSON` | — | — | JSON catalog file describing multiple models (mutually exclusive with positional `MODEL`) |
+| `--models-preset INI` | `SEPPIA_MODELS_PRESET` | — | Load models from an INI preset (see [Model presets](#model-presets)); mutually exclusive with positional `MODEL`, `--model`, and `--models-config` |
 | `--max-loaded-models N` | — | `1` | Maximum simultaneously loaded models (`>= 1`) |
 | `--model-cache SIZE\|off` | — | `off` | Linux VMM RAM parking budget for evicted models (explicit unit suffix required, e.g. `4G`, `512M`, or `off`/`0`) |
 | `--queue-timeout-s S` | — | `60` | Max wait seconds for queued model swap (`> 0`) |
@@ -255,6 +256,71 @@ In addition to all [Engine](#2-engine--model-loading-flags), [Drafter](#3-specul
 | `--log-level LEVEL` | — | `INFO` | Server log verbosity: `TRACE`, `DEBUG`, `INFO`, `WARN` (`WARNING`), `ERROR`, `OFF` (case-insensitive) |
 | `--hud` | — | `false` | Live terminal telemetry panel instead of per-request log lines (requires a TTY) |
 | `--banner [on\|off]`, `--no-banner` *(advanced)* | `SEPPIA_BANNER` | `on` | Startup banner and load progress HUD (`--no-banner` aliases `--banner off`) |
+
+### Model presets
+
+`seppia serve --models-preset FILE` serves several models from one INI file. Section names are model ids, `[*]` holds shared options, and keys are long flag names without `--`.
+
+```ini
+; seppia serve --models-preset models.ini --port 8080
+version = 1
+
+; Shared defaults: every section inherits these unless it sets its own.
+[*]
+ctx = 32768
+temperature = 0.7
+top-p = 0.95
+; Server-wide preset keys (only valid in [*]).
+load-on-startup = coder
+cache-isolation = tenant
+
+; Qwen4: fixed long context, PLE n-gram table, embeddings in host RAM, 2-bit KV,
+; native MTP drafter (family default).
+[coder]
+model = /models/Qwen4-35B-A3B-UD-IQ4_NL.gguf
+ple = /models/Qwen4-35B-A3B.ngram.gguf
+ctx = 131072
+embed-host = on
+quant = kv=seal2
+temperature = 0.2
+top-p = 0.5
+repeat-penalty = 1.05
+
+; Inkling-2-Mini exposed as "writer": context sized from free VRAM, k8v4 KV (Inkling only).
+; Its default DSpark drafter (= spec) needs BF16 embeddings, which GGUF quants lack.
+[inkling-2-mini]
+model = /models/Inkling-2-Mini-UD-IQ4_XS.gguf
+alias = writer
+ctx = auto
+drafter = none
+quant = kv=k8v4
+temperature = 1.1
+top-k = 40
+min-p = 0.05
+presence-penalty = 0.3
+
+; Same Qwen4 weights as a strict variant: GPU 0, short context, no drafter, greedy.
+[qwen4-strict]
+model = /models/Qwen4-35B-A3B-UD-IQ4_NL.gguf
+cards = 0
+ctx = 8192
+drafter = none
+max-model-len = 4096
+temperature = 0.0
+```
+
+| Rule | Behavior |
+| :--- | :--- |
+| Precedence | Command line > model section > `[*]` |
+| Keys | Any per-model engine flag. Plain aliases resolve to their flag (`ple` sets `--ple-path`); value aliases such as `no-<flag>` are rejected (write `<flag> = off`) |
+| Sampling | `temperature`, `top-p`, `top-k`, `min-p`, penalties, and `max-model-len` apply per model and show in `/v1/models` as `sampling_defaults` |
+| Section-only keys | `model` (required), `id`/`alias` (rename), `cards = N` (single GPU index; cannot be combined with `device` in one section) |
+| `[*]`-only keys | `load-on-startup = ID`, `cache-isolation` (server-wide; `--cache-isolation` on the command line wins; `--zdr` forces `off`) |
+| Lazy start | Without `load-on-startup` no model loads at startup and `/ready` reports ready; each model loads on its first request. `/ready` stays ready even if a model later fails to load: the load error is returned to the request that triggered it |
+| Server-wide flags | `host`, `port`, `api-key`, `qcache`, ... are rejected in the file and set on the command line |
+| Paths | Relative paths and `~` are used as written, relative to the current directory; `~` is not expanded |
+| File syntax | Duplicate `[*]` or sections, `version` inside a section, and NUL bytes are rejected; UTF-8 BOM and CRLF are accepted |
+| Not llama.cpp-compatible | Keys are seppia long flag names (no `c`/`ngl`/`hf`/short forms); `chat-template` is unsupported |
 
 ---
 

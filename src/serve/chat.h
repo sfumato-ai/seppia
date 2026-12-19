@@ -49,6 +49,7 @@ struct ServerOptions {
     std::string cors_origin = "*";
     bool zdr = false;
     bool initially_ready = true;
+    bool lazy_models = false;
     std::string admin_host = "127.0.0.1";
     int admin_port = 0;
     bool separate_admin_listener = false;

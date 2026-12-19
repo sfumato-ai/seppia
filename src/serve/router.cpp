@@ -547,6 +547,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         snap.device_indices = r.slot->spec.device_indices;
         snap.max_model_len = r.handle ? r.handle->max_model_len : r.slot->spec.max_model_len;
         snap.created = r.slot->created;
+        snap.sampling_defaults = r.slot->spec.sampling_defaults;
         snap.has_vision = r.handle && r.handle->engine ? r.handle->engine->has_vision() : false;
         snap.vision_grid = r.handle && r.handle->engine ? r.handle->engine->vision_grid()
                                                         : image::GridSpec{};

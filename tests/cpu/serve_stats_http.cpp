@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -247,6 +248,74 @@ void test_queue_full_503() {
     }
     cv.notify_all();
     first.join();
+}
+
+void test_lazy_start_is_ready() {
+    for (const bool lazy : {false, true}) {
+        serve::ModelSpec spec;
+        spec.id = "unloaded-model";
+        serve::ModelRouter router(std::vector<serve::ModelSpec>{spec}, serve::RouterOptions{});
+        serve::ServerOptions opts;
+        opts.lazy_models = lazy;
+        serve::Server server(router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+        const Json ready = get_json(cli, "/ready", lazy ? 200 : 503);
+        SEPPIA_TEST_EQ(ready.at("ready").get<bool>(), lazy);
+        SEPPIA_TEST_EQ(ready.at("models_ready").get<int>(), 0);
+        const Json health = get_json(cli, "/health");
+        SEPPIA_TEST_EQ(health.at("status").get<std::string>(), lazy ? "ok" : "loading");
+        server.stop();
+    }
+}
+
+void test_per_model_sampling_defaults() {
+    const text::ChatFormat fmt = make_inkling2_test_format();
+    FakeEngine cold(make_reply_cfg("cold", fmt, inkling_reply("", "a")));
+    FakeEngine hot(make_reply_cfg("hot", fmt, inkling_reply("", "b")));
+    serve::ModelSpec cold_spec;
+    cold_spec.id = "cold";
+    cold_spec.sampling_defaults.temperature = 0.2f;
+    cold_spec.sampling_defaults.top_p = 0.5f;
+    serve::ModelSpec hot_spec;
+    hot_spec.id = "hot";
+    hot_spec.sampling_defaults.temperature = 1.1f;
+    hot_spec.sampling_defaults.top_k = 40;
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 2;
+    serve::ModelRouter router(std::vector<serve::ModelSpec>{cold_spec, hot_spec}, ropts);
+    router.adopt_loaded("cold", std::make_unique<BorrowedEngine>(cold), fmt);
+    router.adopt_loaded("hot", std::make_unique<BorrowedEngine>(hot), fmt);
+    serve::ServerOptions opts;
+    opts.sampling.temperature = 0.7f;
+    serve::Server server(router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    const Json cold_card = get_json(cli, "/v1/models/cold").at("sampling_defaults");
+    SEPPIA_TEST_CHECK(std::abs(cold_card.at("temperature").get<float>() - 0.2f) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::abs(cold_card.at("top_p").get<float>() - 0.5f) < 1e-6f);
+    const Json hot_card = get_json(cli, "/v1/models/hot").at("sampling_defaults");
+    SEPPIA_TEST_CHECK(std::abs(hot_card.at("temperature").get<float>() - 1.1f) < 1e-6f);
+    SEPPIA_TEST_EQ(hot_card.at("top_k").get<int>(), 40);
+
+    (void)post_json(cli, "/v1/chat/completions", chat_req("cold", "hi", {{"stream", false}}));
+    (void)post_json(cli, "/v1/chat/completions", chat_req("hot", "hi", {{"stream", false}}));
+    const Sampling cold_used = cold.calls().back().sampling;
+    const Sampling hot_used = hot.calls().back().sampling;
+    SEPPIA_TEST_CHECK(std::abs(cold_used.temperature - 0.2f) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::abs(cold_used.top_p - 0.5f) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::abs(hot_used.temperature - 1.1f) < 1e-6f);
+    SEPPIA_TEST_EQ(hot_used.top_k.value_or(0), 40);
+
+    (void)post_json(cli, "/v1/chat/completions",
+                    chat_req("cold", "hi", {{"stream", false}, {"temperature", 0.9}}));
+    SEPPIA_TEST_CHECK(std::abs(cold.calls().back().sampling.temperature - 0.9f) < 1e-6f);
+    server.stop();
 }
 
 void test_max_images_truncation() {
@@ -1141,6 +1210,8 @@ int main() {
     return seppia::test::run("serve_stats_http", [] {
         test_http_endpoints_and_completions();
         test_queue_full_503();
+        test_lazy_start_is_ready();
+        test_per_model_sampling_defaults();
         test_max_images_truncation();
         test_adversarial_http_and_sse_boundaries();
         test_qwen_tool_calls_http();

@@ -1,6 +1,7 @@
 #include "cli/args.h"
 #include "serve/auth.h"
 #include "cli/doctor.h"
+#include "cli/models_preset.h"
 #include "cli/opencode.h"
 #include "cli/warm.h"
 #include "core/log.h"
@@ -1532,6 +1533,159 @@ void test_tela_cli_ux_and_safety() {
     }
 }
 
+
+void test_models_preset() {
+    const cli::PresetFile file = cli::parse_preset_ini(
+        "version = 1\n"
+        "; comment\n"
+        "[*]\n"
+        "ctx = 8192\n"
+        "quant = kv=k8v4\n"
+        "temperature = 0.3\n"
+        "load-on-startup = big-model\n"
+        "cache-isolation = tenant\n"
+        "\n"
+        "[fast]\n"
+        "model = /m/a\n"
+        "ctx = 4096\n"
+        "spec = true\n"
+        "cards = 1\n"
+        "[big]\n"
+        "model = /m/b\n"
+        "id = big-model\n"
+        "drafter = none\n"
+        "ple = /m/ngram\n"
+        "drafter-tokens = 5\n"
+        "cuda_graphs = off\n"
+        "top-p = 0.8\n"
+        "temperature = 0.6\n");
+    SEPPIA_TEST_EQ(file.models.size(), std::size_t{2});
+
+    const auto resolve = [&](std::initializer_list<const char*> cli_args) {
+        cli::ServeFlags sf;
+        cli::ArgParser ap("seppia serve", "t");
+        cli::add_flags(ap, sf);
+        std::vector<const char*> av{"seppia"};
+        av.insert(av.end(), cli_args.begin(), cli_args.end());
+        ap.parse_or_throw(static_cast<int>(av.size()), const_cast<char**>(av.data()));
+        return cli::resolve_preset(file, ap);
+    };
+    const auto has = [](const cli::PresetModel& m, const std::string& tok) {
+        return std::find(m.tokens.begin(), m.tokens.end(), tok) != m.tokens.end();
+    };
+
+    const cli::PresetPlan plan = resolve({"--models-preset", "x.ini"});
+    SEPPIA_TEST_EQ(plan.load_on_startup, std::string("big-model"));
+    SEPPIA_TEST_CHECK(plan.cache_isolation == tier::CacheIsolation::tenant);
+    auto m = plan.models;
+    SEPPIA_TEST_EQ(m.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(m[0].id, std::string("fast"));
+    SEPPIA_TEST_EQ(m[1].id, std::string("big-model"));
+    SEPPIA_TEST_CHECK(has(m[0], "--ctx=4096") && !has(m[0], "--ctx=8192"));
+    SEPPIA_TEST_CHECK(has(m[1], "--ctx=8192"));
+    SEPPIA_TEST_CHECK(has(m[0], "--quant=kv=k8v4") && has(m[0], "--spec"));
+    SEPPIA_TEST_CHECK(has(m[1], "--drafter=none") && has(m[1], "--cuda-graphs=off"));
+    SEPPIA_TEST_CHECK(has(m[1], "--ple-path=/m/ngram") && has(m[1], "--draft-tokens=5"));
+    SEPPIA_TEST_EQ(m[0].cards, (std::vector<int>{1}));
+    SEPPIA_TEST_CHECK(has(m[0], "--temperature=0.3") && has(m[0], "--cache-isolation=tenant"));
+    SEPPIA_TEST_CHECK(has(m[1], "--temperature=0.6") && !has(m[1], "--temperature=0.3"));
+    SEPPIA_TEST_CHECK(has(m[1], "--top-p=0.8") && !has(m[0], "--top-p=0.8"));
+
+    m = resolve({"--temperature", "1.0", "--cache-isolation", "off"}).models;
+    SEPPIA_TEST_CHECK(!has(m[0], "--temperature=0.3") && !has(m[1], "--temperature=0.6"));
+    SEPPIA_TEST_CHECK(!has(m[0], "--cache-isolation=tenant") && has(m[1], "--top-p=0.8"));
+
+    m = resolve({"--ctx", "2048", "--drafter", "dspark"}).models;
+    SEPPIA_TEST_CHECK(!has(m[0], "--ctx=4096") && !has(m[1], "--ctx=8192"));
+    SEPPIA_TEST_CHECK(!has(m[1], "--drafter=none") && !has(m[0], "--spec"));
+
+    m = resolve({"--quant", "dense=q4"}).models;
+    SEPPIA_TEST_CHECK(has(m[0], "--quant=kv=k8v4") && has(m[1], "--quant=kv=k8v4"));
+    SEPPIA_TEST_CHECK(has(m[0], "--ctx=4096"));
+
+    m = resolve({"--ple", "/cli/ngram"}).models;
+    SEPPIA_TEST_CHECK(!has(m[1], "--ple-path=/m/ngram"));
+
+    {
+        cli::ServeFlags sf;
+        cli::ArgParser ap("seppia serve", "t");
+        cli::add_flags(ap, sf);
+        const cli::PresetPlan lazy = cli::resolve_preset(cli::parse_preset_ini("[a]\nmodel=/m\n"), ap);
+        SEPPIA_TEST_CHECK(lazy.load_on_startup.empty() && !lazy.cache_isolation.has_value());
+    }
+
+    const auto bad = [](const char* text) {
+        const cli::PresetFile f = cli::parse_preset_ini(text);
+        cli::ServeFlags sf;
+        cli::ArgParser ap("seppia serve", "t");
+        cli::add_flags(ap, sf);
+        (void)cli::resolve_preset(f, ap);
+    };
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nport=9\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nnonsense=1\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nqcache=on\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nno-prompt-skip=true\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nctx=1\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[*]\nmodel=/m\n[a]\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nspec=maybe\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\nload-on-startup=a\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\ncache-isolation=tenant\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[a]\nmodel=/m\ncards=1\ndevice=0\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[*]\nload-on-startup=nope\n[a]\nmodel=/m\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS(bad("[*]\ncache-isolation=bogus\n[a]\nmodel=/m\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini(""), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a]\n[a]\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a]\njunk\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("x=1\n[a]\n"), std::invalid_argument);
+
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini(std::string("[a]\nmodel=/m/abc") + '\0' + "def\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[*]\nctx=1\n[a]\nmodel=/m\n[*]\n"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cli::parse_preset_ini("[a]\nmodel=/m\nversion=1\n"), std::invalid_argument);
+    const cli::PresetFile bom = cli::parse_preset_ini("\xEF\xBB\xBFversion = 1\r\n[a]\r\nmodel = /m\r\n");
+    SEPPIA_TEST_EQ(bom.models.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(bom.models[0].entries[0].value, std::string("/m"));
+
+    {
+        const cli::PresetFile pf = cli::parse_preset_ini(
+            "[*]\nctx = 4096\n[a]\nmodel = /nonexistent/a.gguf\ntemperature = 0.3\ncards = 1\n"
+            "[b]\nmodel = /nonexistent/b.gguf\ntemperature = 0.6\ntop-k = 40\n");
+        const auto specs_for = [&](std::initializer_list<const char*> cli_args, bool zdr = false) {
+            cli::ServeFlags sf;
+            cli::ArgParser ap("seppia serve", "t");
+            cli::add_flags(ap, sf);
+            std::vector<const char*> av{"seppia"};
+            av.insert(av.end(), cli_args.begin(), cli_args.end());
+            ap.parse_or_throw(static_cast<int>(av.size()), const_cast<char**>(av.data()));
+            std::vector<std::string> tokens;
+            for (const char* a : cli_args) tokens.emplace_back(a);
+            return cli::build_preset_specs(cli::resolve_preset(pf, ap), ap, tokens, zdr);
+        };
+        auto specs = specs_for({"--models-preset", "x.ini"});
+        SEPPIA_TEST_EQ(specs.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(std::abs(specs[0].sampling_defaults.temperature - 0.3f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::abs(specs[1].sampling_defaults.temperature - 0.6f) < 1e-6f);
+        SEPPIA_TEST_CHECK(!specs[0].sampling_defaults.top_k.has_value());
+        SEPPIA_TEST_EQ(specs[1].sampling_defaults.top_k.value_or(0), 40);
+        SEPPIA_TEST_EQ(specs[0].device_indices, (std::vector<int>{1}));
+        SEPPIA_TEST_EQ(specs[0].engine_options.device_index, 1);
+        SEPPIA_TEST_EQ(specs[1].device_indices, (std::vector<int>{0}));
+
+        specs = specs_for({"--models-preset", "x.ini", "--temperature", "1.0", "--device", "0"});
+        SEPPIA_TEST_CHECK(std::abs(specs[0].sampling_defaults.temperature - 1.0f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::abs(specs[1].sampling_defaults.temperature - 1.0f) < 1e-6f);
+        SEPPIA_TEST_EQ(specs[0].device_indices, (std::vector<int>{0}));
+
+        specs = specs_for({"--models-preset", "x.ini"}, true);
+        SEPPIA_TEST_CHECK(specs[0].engine_options.cache_isolation == tier::CacheIsolation::off);
+        SEPPIA_TEST_CHECK(specs[0].engine_options.tier.host_mode == tier::HostMode::disabled);
+    }
+
+    char a0[] = "seppia", a1[] = "--models-preset=f.ini", a2[] = "--ctx", a3[] = "1k", a4[] = "--models-preset",
+         a5[] = "g.ini";
+    char* av[] = {a0, a1, a2, a3, a4, a5};
+    SEPPIA_TEST_EQ(cli::strip_catalog_args(6, av), (std::vector<std::string>{"--ctx", "1k"}));
+}
+
 }  // namespace
 
 int main() {
@@ -1553,5 +1707,6 @@ int main() {
         test_serve_cli_flags_and_listen_parse();
         test_r3_batching_cli_flags();
         test_tela_cli_ux_and_safety();
+        test_models_preset();
     });
 }
