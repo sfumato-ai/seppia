@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Self-tests for scripts/new_model.py; verifies exact layouts + style_scan & perf_lint pass."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+NEW_MODEL = SCRIPTS_DIR / "new_model.py"
+STYLE_SCAN = SCRIPTS_DIR / "style_scan.py"
+PERF_LINT = SCRIPTS_DIR / "perf_lint.py"
+
+STUB_CPP = """\
+namespace seppia {
+
+int seed_value() {
+    return 0;
+}
+
+}  // namespace seppia
+"""
+
+
+def seed_minimal_repo(root: Path) -> None:
+    for rel in (
+        "src/kernels/stub.cu",
+        "src/nn/stub.cpp",
+        "src/text/stub.cpp",
+        "src/models/common/stub.cpp",
+    ):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(STUB_CPP, encoding="utf-8")
+
+
+def run_cmd(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+
+def collect_model_and_test_files(root: Path, family: str) -> set[str]:
+    found: set[str] = set()
+    fam_dir = root / "src" / "models" / family
+    if fam_dir.is_dir():
+        for p in fam_dir.rglob("*"):
+            if p.is_file():
+                found.add(p.relative_to(root).as_posix())
+    cpu_test = root / "tests" / "cpu" / f"models_{family}.cpp"
+    if cpu_test.is_file():
+        found.add(cpu_test.relative_to(root).as_posix())
+    return found
+
+
+def assert_linters_clean(root: Path, label: str) -> None:
+    ss = run_cmd([sys.executable, str(STYLE_SCAN), str(root), "--include-tests", "--strict", "--strict-cosmetic"])
+    assert ss.returncode == 0, f"{label}: style_scan failed:\n{ss.stdout}\n{ss.stderr}"
+    pl = run_cmd([sys.executable, str(PERF_LINT), "--strict", "--root", str(root)])
+    assert pl.returncode == 0, f"{label}: perf_lint failed:\n{pl.stdout}\n{pl.stderr}"
+
+
+def test_validation_and_dry_run() -> None:
+    with tempfile.TemporaryDirectory(prefix="new_model_val_") as td:
+        root = Path(td)
+        for bad in ("common", "BadName", "1model", "foo-bar", "kernels"):
+            proc = run_cmd([sys.executable, str(NEW_MODEL), bad, "--arch", "dense", "--root", str(root)])
+            assert proc.returncode != 0, f"invalid family '{bad}' should fail, got rc=0"
+
+        dry = run_cmd([
+            sys.executable,
+            str(NEW_MODEL),
+            "solaris",
+            "--arch",
+            "dense",
+            "--drafter",
+            "dflash2",
+            "--root",
+            str(root),
+            "--dry-run",
+        ])
+        assert dry.returncode == 0, f"dry-run failed:\n{dry.stdout}\n{dry.stderr}"
+        assert not (root / "src" / "models" / "solaris").exists(), "dry-run must not write files"
+        for marker in (
+            "include/seppia/types.h",
+            "src/models/common/model.h",
+            "src/models/common/registry.cpp",
+            "src/engine/live.cpp",
+            "CMakeLists.txt",
+            "seppia_models_common_host",
+        ):
+            assert marker in dry.stdout, f"missing registration snippet for {marker}"
+
+
+def assert_template_invariants(root: Path, family: str, is_moe: bool) -> None:
+    fam_dir = root / "src" / "models" / family
+    probe_cpp = (fam_dir / "probe.cpp").read_text(encoding="utf-8")
+    assert probe_cpp.index(".chat_dialect") < probe_cpp.index(".probe_footprint"), (
+        f"{family}: Family designated initializers must match declaration order"
+    )
+    internal_h = (fam_dir / "internal.h").read_text(encoding="utf-8")
+    assert "nn::RmsNorm<__nv_bfloat16>" in internal_h, f"{family}: RmsNorm must specify template arg"
+    assert "PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;" in internal_h
+    assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
+    prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
+    assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
+    cpu_test = (root / "tests" / "cpu" / f"models_{family}.cpp").read_text(encoding="utf-8")
+    assert f'seppia::test::run("models_{family}"' in cpu_test
+    if is_moe:
+        load_host = (fam_dir / "load_host.cpp").read_text(encoding="utf-8")
+        assert "plan.has_spilled_experts" in load_host and "plan.spill_experts" not in load_host
+        assert "plan.has_spilled_experts" in cpu_test and "plan.spill_experts" not in cpu_test
+
+
+def test_scaffold_combinations_and_linters() -> None:
+    cases = [
+        (
+            "dense_minimal",
+            "acme",
+            ["--arch", "dense"],
+            {
+                "src/models/acme/arch.h",
+                "src/models/acme/probe.h",
+                "src/models/acme/probe.cpp",
+                "src/models/acme/prompt.h",
+                "src/models/acme/prompt.cpp",
+                "src/models/acme/names.h",
+                "src/models/acme/names.cpp",
+                "src/models/acme/acme.h",
+                "src/models/acme/acme.cpp",
+                "src/models/acme/internal.h",
+                "src/models/acme/load.cpp",
+                "src/models/acme/state.cpp",
+                "src/models/acme/forward.cpp",
+                "tests/cpu/models_acme.cpp",
+            },
+        ),
+        (
+            "moe_mtp_vision_multiphase",
+            "helios",
+            ["--arch", "moe", "--drafter", "mtp", "--vision", "--multi-phase-forward"],
+            {
+                "src/models/helios/arch.h",
+                "src/models/helios/probe.h",
+                "src/models/helios/probe.cpp",
+                "src/models/helios/prompt.h",
+                "src/models/helios/prompt.cpp",
+                "src/models/helios/names.h",
+                "src/models/helios/names.cpp",
+                "src/models/helios/load_host.h",
+                "src/models/helios/load_host.cpp",
+                "src/models/helios/helios.h",
+                "src/models/helios/helios.cpp",
+                "src/models/helios/internal.h",
+                "src/models/helios/load.cpp",
+                "src/models/helios/state.cpp",
+                "src/models/helios/decode.cpp",
+                "src/models/helios/prefill.cpp",
+                "src/models/helios/mtp.h",
+                "src/models/helios/mtp/load.cpp",
+                "src/models/helios/mtp/forward.cpp",
+                "src/models/helios/mtp/slots.cpp",
+                "src/models/helios/spec.cpp",
+                "src/models/helios/vision.h",
+                "src/models/helios/vision.cpp",
+                "tests/cpu/models_helios.cpp",
+            },
+        ),
+        (
+            "moe_dspark",
+            "orion",
+            ["--arch", "moe", "--drafter", "dspark"],
+            {
+                "src/models/orion/arch.h",
+                "src/models/orion/probe.h",
+                "src/models/orion/probe.cpp",
+                "src/models/orion/prompt.h",
+                "src/models/orion/prompt.cpp",
+                "src/models/orion/names.h",
+                "src/models/orion/names.cpp",
+                "src/models/orion/load_host.h",
+                "src/models/orion/load_host.cpp",
+                "src/models/orion/orion.h",
+                "src/models/orion/orion.cpp",
+                "src/models/orion/internal.h",
+                "src/models/orion/load.cpp",
+                "src/models/orion/state.cpp",
+                "src/models/orion/forward.cpp",
+                "src/models/orion/dspark.h",
+                "src/models/orion/dspark/load.cpp",
+                "src/models/orion/dspark/forward.cpp",
+                "src/models/orion/spec.cpp",
+                "tests/cpu/models_orion.cpp",
+            },
+        ),
+        (
+            "dense_dflash2_vision",
+            "vega",
+            ["--arch", "dense", "--drafter", "dflash2", "--vision"],
+            {
+                "src/models/vega/arch.h",
+                "src/models/vega/probe.h",
+                "src/models/vega/probe.cpp",
+                "src/models/vega/prompt.h",
+                "src/models/vega/prompt.cpp",
+                "src/models/vega/names.h",
+                "src/models/vega/names.cpp",
+                "src/models/vega/vega.h",
+                "src/models/vega/vega.cpp",
+                "src/models/vega/internal.h",
+                "src/models/vega/load.cpp",
+                "src/models/vega/state.cpp",
+                "src/models/vega/forward.cpp",
+                "src/models/vega/spec.cpp",
+                "src/models/vega/vision.h",
+                "src/models/vega/vision.cpp",
+                "tests/cpu/models_vega.cpp",
+            },
+        ),
+    ]
+
+    for label, family, flags, expected in cases:
+        with tempfile.TemporaryDirectory(prefix=f"new_model_{label}_") as td:
+            root = Path(td)
+            seed_minimal_repo(root)
+            proc = run_cmd([sys.executable, str(NEW_MODEL), family, *flags, "--root", str(root)])
+            assert proc.returncode == 0, f"{label}: scaffold failed:\n{proc.stdout}\n{proc.stderr}"
+            got = collect_model_and_test_files(root, family)
+            assert got == expected, f"{label}: file mismatch\n  missing={expected - got}\n  extra={got - expected}"
+            assert_template_invariants(root, family, is_moe=("moe" in flags))
+            assert_linters_clean(root, label)
+
+            dup = run_cmd([sys.executable, str(NEW_MODEL), family, *flags, "--root", str(root)])
+            assert dup.returncode != 0, f"{label}: duplicate scaffold must fail cleanly"
+
+
+def main() -> int:
+    test_validation_and_dry_run()
+    test_scaffold_combinations_and_linters()
+    print("PASS test_new_model (5/5)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

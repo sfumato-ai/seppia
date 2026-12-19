@@ -53,6 +53,16 @@ CASES = (
     Case("canonical-model-bad", "canonical_model_bad", ("--strict",), 1, ("canonical_filename",)),
     Case("canonical-serve-bad", "canonical_serve_bad", ("--strict",), 1, ("canonical_filename",)),
     Case("canonical-native-bad", "canonical_native_bad", ("--strict",), 1, ("canonical_filename",)),
+    Case("slop-filename-bad", "slop_filename_bad", ("--strict",), 1, ("slop_filename",)),
+    Case("slop-filename-ok", "slop_filename_ok", ("--strict",), 0, ("1_kernels", "0 /   1 dirty files")),
+    Case("shared-family-bad", "shared_family_bad", ("--strict",), 1, ("shared_family_filename",)),
+    Case("shared-family-ok", "shared_family_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   3 dirty files")),
+    Case("model-subdir-bad", "model_subdir_bad", ("--strict",), 1, ("model_family_allowlist",)),
+    Case("model-subdir-ok", "model_subdir_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   6 dirty files")),
+    Case("loc-ratchet-bad", "loc_ratchet_bad", ("--strict",), 1, ("file_loc_ratchet",)),
+    Case("loc-ratchet-ok", "loc_ratchet_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   1 dirty files")),
+    Case("loc-allowlist-growth-bad", "loc_allowlist_growth_bad", ("--strict",), 1, ("file_loc_ratchet",)),
+    Case("stale-allowlist-bad", "stale_allowlist_bad", ("--strict", "--check-stale-allowlists"), 1, ("stale_allowlist",)),
 )
 
 
@@ -167,6 +177,102 @@ def make_repo(root: Path, layout: str) -> Path:
         fam.mkdir(parents=True, exist_ok=True)
         (fam / "weights.cpp").write_text(CLEAN_CU, encoding="utf-8")
         return root
+    if layout == "slop_filename_bad":
+        for rel in (
+            "src/models/common/foo_helpers.cpp",
+            "src/nn/math_utils.cpp",
+            "src/core/junk_misc.cpp",
+            "src/kernels/moe/bar_helper.cu",
+            "src/models/common/bar_common.cpp",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "slop_filename_ok":
+        attn = root / "src" / "kernels" / "attn"
+        common = root / "src" / "models" / "common"
+        attn.mkdir(parents=True, exist_ok=True)
+        common.mkdir(parents=True, exist_ok=True)
+        (attn / "gqa_common.cu").write_text(CLEAN_CU, encoding="utf-8")
+        (common / "exl3_helpers.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "shared_family_bad":
+        for rel in (
+            "src/models/common/qwen4_ops.cpp",
+            "src/models/common/muse_attn.cpp",
+            "src/nn/deepseek_norm.cpp",
+            "src/kernels/moe/nemochonk_route.cu",
+            "src/lora/inkling_keys.cpp",
+            "src/edit/llama_edit.cpp",
+            "src/text/gemma_chat.cpp",
+            "src/models/common/dspark_cache.cpp",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "shared_family_ok":
+        common = root / "src" / "models" / "common"
+        fam = root / "src" / "models" / "qwen4"
+        common.mkdir(parents=True, exist_ok=True)
+        fam.mkdir(parents=True, exist_ok=True)
+        (common / "dflash2_ops.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (common / "museum_ops.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        (fam / "qwen4.cpp").write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "model_subdir_bad":
+        for rel in (
+            "src/models/alpha/mtp_load.cpp",
+            "src/models/alpha/mtp_slots.cpp",
+            "src/models/alpha/dspark_slots.cpp",
+            "src/models/alpha/misc/foo.cpp",
+            "src/models/alpha/mtp/mtp_load.cpp",
+            "src/models/alpha/dspark/sub/foo.cpp",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "model_subdir_ok":
+        for rel in (
+            "src/models/alpha/mtp/load.cpp",
+            "src/models/alpha/mtp/forward.cpp",
+            "src/models/alpha/mtp/slots.cpp",
+            "src/models/alpha/dspark/load.cpp",
+            "src/models/alpha/dspark/forward.cpp",
+            "src/models/alpha/kernels/ops.cu",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(CLEAN_CU, encoding="utf-8")
+        return root
+    if layout == "loc_ratchet_bad":
+        fam = root / "src" / "models" / "alpha"
+        kdir = root / "src" / "kernels" / "dense"
+        fam.mkdir(parents=True, exist_ok=True)
+        kdir.mkdir(parents=True, exist_ok=True)
+        (fam / "big.cpp").write_text("namespace seppia {\n" + "\n" * 999 + "}\n", encoding="utf-8")
+        (kdir / "big.cu").write_text("namespace seppia {\n" + "\n" * 1499 + "}\n", encoding="utf-8")
+        return root
+    if layout == "loc_ratchet_ok":
+        fam = root / "src" / "models" / "alpha"
+        kdir = root / "src" / "kernels" / "dense"
+        fam.mkdir(parents=True, exist_ok=True)
+        kdir.mkdir(parents=True, exist_ok=True)
+        (fam / "ok.cpp").write_text("namespace seppia {\n" + "\n" * 998 + "}\n", encoding="utf-8")
+        (kdir / "ok.cu").write_text("namespace seppia {\n" + "\n" * 1498 + "}\n", encoding="utf-8")
+        return root
+    if layout == "loc_allowlist_growth_bad":
+        cli = root / "src" / "cli"
+        cli.mkdir(parents=True, exist_ok=True)
+        (cli / "args.cpp").write_text("namespace seppia {\n" + "\n" * 1023 + "}\n", encoding="utf-8")
+        return root
+    if layout == "stale_allowlist_bad":
+        cli = root / "src" / "cli"
+        cli.mkdir(parents=True, exist_ok=True)
+        (cli / "args.cpp").write_text("namespace seppia {\n" + "\n" * 498 + "}\n", encoding="utf-8")
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -196,21 +302,64 @@ def main() -> int:
                 failures += 1
                 print(f"  missing={missing} json_ok={json_ok}\n  out={out[:400]}")
 
-        for cid, layout, expected_hits in (
-            ("canonical-model-bad-count", "canonical_model_bad", 13),
-            ("canonical-serve-bad-count", "canonical_serve_bad", 4),
+        for cid, layout, rule, expected_hits in (
+            ("canonical-model-bad-count", "canonical_model_bad", "canonical_filename", 13),
+            ("canonical-serve-bad-count", "canonical_serve_bad", "canonical_filename", 4),
+            ("slop-filename-bad-count", "slop_filename_bad", "slop_filename", 5),
+            ("shared-family-bad-count", "shared_family_bad", "shared_family_filename", 8),
+            ("model-subdir-canonical-count", "model_subdir_bad", "canonical_filename", 3),
+            ("model-subdir-allowlist-count", "model_subdir_bad", "model_family_allowlist", 3),
+            ("loc-ratchet-bad-count", "loc_ratchet_bad", "file_loc_ratchet", 2),
+            ("loc-allowlist-growth-count", "loc_allowlist_growth_bad", "file_loc_ratchet", 1),
         ):
             checks += 1
             repo = make_repo(base / cid, layout)
             json_path = base / f"{cid}.json"
             rc, out = run_gate(repo, ("--strict", "--json", "{json}"), json_path)
             report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
-            got = report.get("rule_counts", {}).get("canonical_filename", 0)
+            got = report.get("rule_counts", {}).get(rule, 0)
             ok = rc == 1 and got == expected_hits
-            print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} canonical_filename={got} expected={expected_hits}")
+            print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} {rule}={got} expected={expected_hits}")
             if not ok:
                 failures += 1
                 print(f"  out={out[:400]}")
+
+        checks += 1
+        repo = make_repo(base / "stale-shrink-detail", "stale_allowlist_bad")
+        json_path = base / "stale-shrink-detail.json"
+        rc, out = run_gate(repo, ("--strict", "--check-stale-allowlists", "--json", "{json}"), json_path)
+        report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
+        cli_hits = [
+            h
+            for entry in report.get("slices", {}).get("3_core_engine_cli", [])
+            if entry["file"] == "src/cli/args.cpp"
+            for h in entry["hits"]
+        ]
+        has_shrink = any(h["rule"] == "stale_allowlist" and "<= 1000 cap" in h["detail"] for h in cli_hits)
+        has_missing = any(
+            h["rule"] == "stale_allowlist" and "missing/deleted" in h["detail"]
+            for files in report.get("slices", {}).values()
+            for entry in files
+            for h in entry["hits"]
+        )
+        ok = rc == 1 and has_shrink and has_missing
+        print(f"{'PASS' if ok else 'FAIL'} stale-allowlist-shrink-and-missing: rc={rc} shrink={has_shrink} missing={has_missing}")
+        if not ok:
+            failures += 1
+            print(f"  cli_hits={cli_hits}\n  out={out[:400]}")
+
+        sys.path.insert(0, str(GATE.parent))
+        import style_scan as ss  # noqa: E402
+
+        checks += 1
+        win_hits = ss.check_src_guardrails(r"src\models\alpha\weights.cpp", 10)
+        win_ok = any(h["rule"] == "canonical_filename" for h in win_hits)
+        win_sub = ss.check_src_guardrails(r"src\models\alpha\misc\foo.cpp", 10)
+        win_sub_ok = any(h["rule"] == "model_family_allowlist" for h in win_sub)
+        ok = win_ok and win_sub_ok
+        print(f"{'PASS' if ok else 'FAIL'} windows-backslash-paths: canonical={win_ok} subdir={win_sub_ok}")
+        if not ok:
+            failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

@@ -34,7 +34,8 @@ Keep the layer dependency DAG strictly acyclic:
 
 - Put one primitive per file pair in `src/nn/`: `tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `embedding.{h,cpp}`, `attn.{h,cpp}`, `moe.{h,cpp}`, `head.{h,cpp}`.
 - Keep `src/models/common/`, `src/lora/`, `src/edit/`, and `src/text/` 100% model-agnostic with zero family includes (only `src/models/common/registry.cpp` registers families).
-- Put each LLM family in `src/models/<family>/` with family-only kernels in `src/models/<family>/kernels/`.
+- Put each LLM family in `src/models/<family>/` with family-only kernels in `src/models/<family>/kernels/` and uniform drafter subdirs `mtp/{load,forward,slots}.cpp` or `dspark/{load,forward}.cpp` (zero `*_helpers.*`/`*_utils.*`/`*_misc.*` files anywhere in `src/`).
+- **Mandatory scaffold for new model families:** Always initialize any new family with `python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]` before writing family code.
 - Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
 
 ## Pre-Merge Gates & SOTA Verification Matrix
@@ -68,7 +69,13 @@ Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semant
 - Uncached `getenv()` or `std::getenv()` anywhere in `src/` or `include/` outside `src/cli/`, `src/engine/options.cpp`, and `src/core/os/` (`hot-getenv`).
 - Mutable `__device__` global mailboxes in `src/kernels/` (`static-device-mailbox`). Pass caller-owned `Arena` workspace pointers instead.
 - Unbounded `PinnedHost`, `MappedHost`, `cudaHostRegister`, `cudaHostAlloc`, or `cudaMallocHost` allocations without checking `ram_available_bytes`, `ram_total_bytes`, `budget`, or `cuda::try_pin()` (`unbounded-pin`).
-- Upward layer includes across `kernels/`, `lora/`, `nn/`, `text/`, or `models/common/` (`layer-include-leak`), model-specific predicates/identifiers leaked into shared layers (`model-leak-identifier`), and nested generic-lambda `constexpr` captures in host code that break MSVC/CUDA 12.8 (`msvc-nested-lambda-capture`).
+- Upward layer includes across `kernels/`, `lora/`, `nn/`, `edit/`, `text/`, or `models/common/` (`layer-include-leak`), model-specific predicates/identifiers (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) leaked into shared layers (`kernels/`, `nn/`, `text/`, `lora/`, `edit/`, and `models/common/` excl. `registry.cpp` & `model.h`) (`model-leak-identifier`), hot-path hazards inside `src/models/<family>/{mtp,dspark}/{forward,slots}.cpp`, and nested generic-lambda `constexpr` captures in host code that break MSVC/CUDA 12.8 (`msvc-nested-lambda-capture`).
+
+Mechanical structural & layout gates blocked by `scripts/style_scan.py . --include-tests --strict`:
+- `slop_filename`: bans `_(helpers?|utils?|misc).(h|hpp|cuh|cpp|cu)` under `src/` and `*_common.*` inside `common/` (shrinking legacy allowlist enforced by `stale_allowlist`).
+- `shared_family_filename`: bans model-family stem prefixes (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) in `src/{models/common,nn,kernels,lora,edit,text}/`.
+- `canonical_filename` & `model_family_allowlist`: enforces canonical filenames (`mtp/{load,forward,slots}.cpp`, `dspark/{load,forward}.cpp`, banning `mtp_load.*`, `mtp_slots.*`, `dspark_slots.*`, and non-canonical family subdirs outside `kernels/`, `mtp/`, `dspark/`).
+- `file_loc_ratchet` & `stale_allowlist`: enforces `1,000` LOC (`.h/.cpp`) / `1,500` LOC (`.cu/.cuh`) caps for new/unlisted `src/` files and a shrinking allowlist for untouched legacy monoliths (`+1` LOC growth, shrinking `<= cap`, or deleting an allowlisted file without removing its entry fails `--strict`).
 
 Review requirement enforced by runtime `[seppia:perf]` and code review:
 - Never add silent fast-path fallbacks such as graph bypass, non-fused path, or pageable copy without `perf::state().note(...)`.
@@ -121,7 +128,7 @@ Full playbooks for every persona live in `docs/HOUSE/`. Follow the track that ma
   - **While profiling:** Whenever `nsys`/`ncu` flags a hot kernel `< 30%` SOL or `> 10%` of step time, inspect its dispatch path (`src/nn/`, `src/kernels/`) and fix the cliff immediately.
   - **After coding:** Prove **faster speed + zero quality drop** (`validate --compare-logits`, `truetok --tier core`, `0` hot spills on CUDA `12.8` & `13.4`, `0 MiB` VRAM/RSS leak) on **every real target GPU** (never validate `sm_120`/`sm_120a` PDL or Tensor Core edits only on `sm_89`). Escalate from local GPUs first (`sm_86` RTX 3090 / `sm_89` RTX 4090) → cloud Blackwell (`sm_120` RTX 5090) → `sm_120a` 96 GB (RTX PRO 6000) for full-VRAM / prod runs, testing the popular quants users actually run for each VRAM tier (for example, on 24 GB cards usually the most popular 4-bit GGUF/Unsloth quants; on 32–96 GB Blackwell usually official `FP8`/`MXFP4`/`NVFP4`).
 - **Large feature, new model, or multi-file wave (`>= 250` LOC or `>= 5` files):**
-  - **Before coding:** Use `GEMS_INDIANA_JONES` to audit competing engines and papers for proven ideas and dead-end booby traps → write a spec → pass all 4 `AUDITOR_*` personas (`>= 9.0/10`, `0` blockers). When running multiple tracks in parallel, give each worker its own worktree with `0%` file overlap.
+  - **Before coding:** Use `GEMS_INDIANA_JONES` to audit competing engines and papers for proven ideas and dead-end booby traps → write a spec → pass all 4 `AUDITOR_*` personas (`>= 9.0/10`, `0` blockers). For any new model family, scaffold the directory first with `python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]`. When running multiple tracks in parallel, give each worker its own worktree with `0%` file overlap.
   - **Before merging (MANDATORY final gate):** Run `BIG_CHIEF_UNSLOP` (`>= 9.0/10`) **LAST on the final SHA** — strictly after all live GPU tests and integration fixes (`Build → Live GPU tests & fixes → FINAL BIG_CHIEF_UNSLOP → Open PR / CI → Merge`). Any commit pushed after `BIG_CHIEF_UNSLOP` invalidates sign-off and requires a re-audit.
   - **New model or production launch:** Run `THE_SEGFAULT_BUTCHER` live torture tests (concurrency, aborts, bad inputs, leaks) before shipping.
 - **Every PR:** Save the new benchmark receipt in your local bench ledger (`INDEX.md`) so future passes reuse it as `BEFORE`, and put simple **BEFORE → AFTER** headline numbers right at the top of the PR description.

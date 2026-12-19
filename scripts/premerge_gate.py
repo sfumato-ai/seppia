@@ -93,6 +93,7 @@ def step_lint() -> None:
     self_tests = [
         "scripts/test_perf_lint.py",
         "scripts/test_style_scan.py",
+        "scripts/test_new_model.py",
         "scripts/test_check_spills.py",
         "scripts/test_check_cuda_sanitizers.py",
         "scripts/test_check_nsys_budget.py",

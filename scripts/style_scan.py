@@ -7,7 +7,7 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"}
 TEXT_EXTS = {".md", ".txt", ".py", ".sh", ".cmake", ".yml", ".yaml", ".json"}
@@ -77,6 +77,8 @@ CPP_KEYWORDS = {
 }
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
     "weights.h": "load.h",
     "weights.cpp": "load.cpp",
@@ -89,8 +91,14 @@ CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
     "prompt_format.cpp": "prompt.cpp",
     "name_map.h": "names.h",
     "name_map.cpp": "names.cpp",
-    "dspark_load.h": "fold into dspark.h",
-    "dspark_load.cpp": "fold into dspark.cpp",
+    "dspark_load.h": "dspark/load.h",
+    "dspark_load.cpp": "dspark/load.cpp",
+    "dspark_slots.h": "dspark/slots.h",
+    "dspark_slots.cpp": "dspark/slots.cpp",
+    "mtp_load.h": "mtp/load.h",
+    "mtp_load.cpp": "mtp/load.cpp",
+    "mtp_slots.h": "mtp/slots.h",
+    "mtp_slots.cpp": "mtp/slots.cpp",
 }
 CANONICAL_SERVE_FILENAME_DENYLIST: dict[str, str] = {
     "async_server.h": "reactor.h",
@@ -98,19 +106,108 @@ CANONICAL_SERVE_FILENAME_DENYLIST: dict[str, str] = {
     "stats_history.h": "history.h",
     "stats_history.cpp": "history.cpp",
 }
+ALLOWED_MODEL_SUBDIRS: frozenset[str] = frozenset({"kernels", "mtp", "dspark"})
+SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|cu|c)$", re.IGNORECASE)
+COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
+SHARED_FAMILY_STEM_RE = re.compile(
+    r"^(?:qwen|nemochonk|deepseek|inkling|llama|mistral|minimax|dspark|(?:muse|gemma)(?:[^a-z]|$))",
+    re.IGNORECASE,
+)
+SHARED_FAMILY_DIRS: tuple[str, ...] = (
+    "src/models/common/",
+    "src/nn/",
+    "src/kernels/",
+    "src/lora/",
+    "src/edit/",
+    "src/text/",
+)
+LOC_CAP_CPP = 1000
+LOC_CAP_CUDA = 1500
+
+SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
+    "src/models/common/exl3_helpers.cpp",
+    "src/models/common/exl3_helpers.h",
+    "src/models/common/footprint_helpers.h",
+    "src/models/common/probe_helpers.h",
+    "src/models/common/spec_helpers.h",
+    "src/models/common/weight_helpers.h",
+})
+SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
+    "src/models/common/qwen_vision.cpp",
+    "src/models/common/qwen_vision.h",
+    "src/models/common/qwen_vision_kernels.cu",
+    "src/models/common/qwen_vision_kernels.h",
+})
+CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
+    "src/models/nemochonk/mtp_load.cpp",
+    "src/models/qwen4/mtp_slots.cpp",
+})
+LOC_ALLOWLIST: dict[str, int] = {
+    "src/cli/args.cpp": 1024,
+    "src/core/os/mem.cpp": 1008,
+    "src/core/os/net.cpp": 1057,
+    "src/engine/kv_pool.cpp": 1223,
+    "src/engine/loop.cpp": 1243,
+    "src/engine/loop_decode.cpp": 1930,
+    "src/gpu/memory_plan.cpp": 1490,
+    "src/kernels/attn/gqa_prefill_sparse.cu": 1523,
+    "src/kernels/dense/mx_decode.cu": 1644,
+    "src/kernels/gdn/prefill.cu": 1554,
+    "src/kernels/gdn/recurrent.cu": 2200,
+    "src/kernels/gdn/slots.cu": 2179,
+    "src/kernels/head/pruned_unembed.cu": 3539,
+    "src/models/common/dflash2.cpp": 2907,
+    "src/models/common/dflash2_kernels.cu": 5389,
+    "src/models/common/hybrid_ops.cu": 1848,
+    "src/models/common/spill_moe.cpp": 1637,
+    "src/models/common/spill_moe_host.cpp": 1471,
+    "src/models/deepseek/deepseek.cpp": 1126,
+    "src/models/inkling2/dspark.cpp": 1401,
+    "src/models/inkling2/forward.cpp": 2061,
+    "src/models/inkling2/load.cpp": 1216,
+    "src/models/inkling2/spec.cpp": 1227,
+    "src/models/nemochonk/decode.cpp": 1592,
+    "src/models/nemochonk/load.cpp": 2029,
+    "src/models/nemochonk/state.cpp": 1053,
+    "src/models/qwen35/batch.cpp": 1422,
+    "src/models/qwen35/forward.cpp": 1708,
+    "src/models/qwen35/load.cpp": 2466,
+    "src/models/qwen35/mtp.cpp": 1258,
+    "src/models/qwen35/state.cpp": 1284,
+    "src/models/qwen4/forward.cpp": 3913,
+    "src/models/qwen4/internal.h": 1052,
+    "src/models/qwen4/kernels/hc_cluster.cu": 1889,
+    "src/models/qwen4/load.cpp": 3584,
+    "src/models/qwen4/mtp.cpp": 1967,
+    "src/models/qwen4/qwen4.cpp": 1235,
+    "src/models/qwen4/spec.cpp": 1131,
+    "src/models/qwen4/state.cpp": 1014,
+    "src/serve/chat.cpp": 1052,
+    "src/serve/reactor.cpp": 1216,
+    "src/text/chat_stream.cpp": 1154,
+    "src/text/grammar.cpp": 1447,
+    "src/text/tokenizer.cpp": 1185,
+}
+
+
+def _norm_rel(rel: str, pfx: str = "") -> str:
+    norm = rel.replace("\\", "/")
+    norm_pfx = pfx.replace("\\", "/")
+    return norm[len(norm_pfx):] if norm_pfx and norm.startswith(norm_pfx) else norm
 
 
 def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
-    trimmed = rel[len(pfx):] if pfx and rel.startswith(pfx) else rel
-    parts = Path(trimmed).parts
+    trimmed = _norm_rel(rel, pfx)
+    parts = PurePosixPath(trimmed).parts
     if len(parts) == 4 and parts[0:2] == ("src", "models") and parts[2] != "common":
+        if trimmed in CANONICAL_FILENAME_ALLOWLIST:
+            return None
         replacement = CANONICAL_MODEL_FILENAME_DENYLIST.get(parts[3])
         if replacement:
-            action = replacement if replacement.startswith("fold into ") else f"use '{replacement}'"
             return {
                 "line": 1,
                 "rule": "canonical_filename",
-                "detail": f"non-canonical model family filename '{parts[3]}' ({action})",
+                "detail": f"non-canonical model family filename '{parts[3]}' (use '{replacement}')",
             }
     if len(parts) == 3 and parts[0:2] == ("src", "serve"):
         replacement = CANONICAL_SERVE_FILENAME_DENYLIST.get(parts[2])
@@ -121,6 +218,92 @@ def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
                 "detail": f"non-canonical serve filename '{parts[2]}' (use '{replacement}')",
             }
     return None
+
+
+def check_src_guardrails(
+    rel: str,
+    loc: int,
+    pfx: str = "",
+    check_stale_allowlists: bool = False,
+) -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    hits: list[dict] = []
+    fn_hit = check_canonical_filename(trimmed)
+    if fn_hit is not None:
+        hits.append(fn_hit)
+
+    if not trimmed.startswith("src/"):
+        return hits
+
+    path = PurePosixPath(trimmed)
+    parts = path.parts
+    name = path.name
+    suffix = path.suffix.lower()
+
+    if len(parts) >= 5 and parts[0:2] == ("src", "models") and parts[2] != "common":
+        subdir = parts[3]
+        if subdir not in ALLOWED_MODEL_SUBDIRS:
+            hits.append({
+                "line": 1,
+                "rule": "model_family_allowlist",
+                "detail": f"non-canonical model family subdir '{subdir}/' (only kernels/, mtp/, dspark/ allowed)",
+            })
+        elif subdir in ("mtp", "dspark"):
+            if len(parts) > 5:
+                hits.append({
+                    "line": 1,
+                    "rule": "model_family_allowlist",
+                    "detail": f"nested subdir inside src/models/{parts[2]}/{subdir}/ not allowed",
+                })
+            elif path.stem.lower().startswith(subdir + "_"):
+                hits.append({
+                    "line": 1,
+                    "rule": "model_family_allowlist",
+                    "detail": f"stuttering filename '{name}' inside {subdir}/ (drop '{subdir}_' prefix)",
+                })
+
+    is_slop = bool(SLOP_FILENAME_RE.search(name))
+    is_common_stutter = len(parts) >= 3 and parts[-2] == "common" and bool(COMMON_STUTTER_RE.search(name))
+    if (is_slop or is_common_stutter) and trimmed not in SLOP_FILENAME_ALLOWLIST:
+        reason = "redundant '_common' inside common/" if is_common_stutter else "slop suffix (_helper/_util/_misc)"
+        hits.append({
+            "line": 1,
+            "rule": "slop_filename",
+            "detail": f"forbidden filename '{name}' ({reason})",
+        })
+
+    if trimmed.startswith(SHARED_FAMILY_DIRS):
+        if SHARED_FAMILY_STEM_RE.search(path.stem) and trimmed not in SHARED_FAMILY_FILENAME_ALLOWLIST:
+            hits.append({
+                "line": 1,
+                "rule": "shared_family_filename",
+                "detail": f"model-family prefix in shared layer filename '{name}'",
+            })
+
+    if suffix in CPP_EXTS:
+        cap = LOC_CAP_CUDA if suffix in {".cu", ".cuh"} else LOC_CAP_CPP
+        if trimmed in LOC_ALLOWLIST:
+            max_loc = LOC_ALLOWLIST[trimmed]
+            if loc > max_loc:
+                hits.append({
+                    "line": 1,
+                    "rule": "file_loc_ratchet",
+                    "detail": f"{loc} LOC exceeds LOC_ALLOWLIST cap {max_loc} (target <= {cap})",
+                })
+            elif check_stale_allowlists and loc <= cap:
+                hits.append({
+                    "line": 1,
+                    "rule": "stale_allowlist",
+                    "detail": f"{loc} LOC is now <= {cap} cap; remove stale entry from LOC_ALLOWLIST",
+                })
+        elif loc > cap:
+            hits.append({
+                "line": 1,
+                "rule": "file_loc_ratchet",
+                "detail": f"{loc} LOC exceeds {cap}-LOC cap (split along natural domain/phase seam)",
+            })
+
+    return hits
 
 
 def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
@@ -588,9 +771,16 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
     return dead
 
 
-def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = False, diff_base: str | None = None) -> dict:
+def scan_repo(
+    root: Path,
+    include_tests: bool = False,
+    strict_cosmetic: bool = False,
+    diff_base: str | None = None,
+    check_stale_allowlists: bool | None = None,
+) -> dict:
     slices = build_slices(root)
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
+    check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == REPO_ROOT)
     changed = git_changed_files(root, diff_base) if diff_base else None
     slice_files: dict[str, list[dict]] = collections.defaultdict(list)
     totals: dict[str, int] = collections.Counter()
@@ -601,6 +791,7 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
     body_hashes: dict[str, list[tuple[str, int, str]]] = collections.defaultdict(list)
     all_text_corpus: list[str] = []
     candidate_assets: list[str] = []
+    seen_src_files: set[str] = set()
     two_space_files = 0
     four_space_files = 0
 
@@ -634,15 +825,16 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
         hits: list[dict] = []
         if is_cpp:
+            trimmed_rel = rel[len(pfx):] if pfx and rel.startswith(pfx) else rel
+            if trimmed_rel.startswith("src/"):
+                seen_src_files.add(trimmed_rel)
             style = detect_indent_style(lines)
             if style == 2:
                 two_space_files += 1
             elif style == 4:
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
-            fn_hit = check_canonical_filename(rel, pfx)
-            if fn_hit is not None:
-                hits.append(fn_hit)
+            hits.extend(check_src_guardrails(rel, len(lines), pfx, check_stale_allowlists=check_stale))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
@@ -650,6 +842,26 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
         if hits:
             slice_files[sl].append({"file": rel, "loc": len(lines), "hit_count": len(hits), "hits": hits})
+
+    if check_stale:
+        stale_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+        for allowlist_name, entries in (
+            ("SLOP_FILENAME_ALLOWLIST", SLOP_FILENAME_ALLOWLIST),
+            ("SHARED_FAMILY_FILENAME_ALLOWLIST", SHARED_FAMILY_FILENAME_ALLOWLIST),
+            ("CANONICAL_FILENAME_ALLOWLIST", CANONICAL_FILENAME_ALLOWLIST),
+            ("LOC_ALLOWLIST", LOC_ALLOWLIST.keys()),
+        ):
+            for entry_rel in sorted(entries):
+                if entry_rel not in seen_src_files:
+                    full_rel = f"{pfx}{entry_rel}"
+                    stale_by_file[full_rel].append({
+                        "line": 1,
+                        "rule": "stale_allowlist",
+                        "detail": f"missing/deleted file listed in {allowlist_name}; remove stale entry",
+                    })
+        for full_rel, shs in sorted(stale_by_file.items()):
+            sl_stale = classify_slice(full_rel, slices) or "2_models_nn_text"
+            slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
 
     repo_is_2space = two_space_files >= four_space_files
     drop_rules = set()
@@ -801,6 +1013,7 @@ def main() -> int:
     ap.add_argument("--include-tests", action="store_true")
     ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming / long_func hits")
     ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead fixture/header/source is found")
+    ap.add_argument("--check-stale-allowlists", action="store_true", default=None, help="Enforce stale allowlist checks even outside REPO_ROOT")
     ap.add_argument("--diff", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (still indexes whole repo for duplicates)")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub PR comment markdown")
     ap.add_argument("--json", dest="json_out")
@@ -812,6 +1025,7 @@ def main() -> int:
         include_tests=args.include_tests,
         strict_cosmetic=args.strict_cosmetic,
         diff_base=args.diff_base,
+        check_stale_allowlists=args.check_stale_allowlists,
     )
     scanned = sum(v for k, v in report["totals"].items() if k.endswith("_total_files"))
     if not scanned:

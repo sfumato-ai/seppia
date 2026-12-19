@@ -615,6 +615,103 @@ def test_sys_mapped_host_coherence_rules() -> None:
         assert not good_hits, f"clean .sys ring should pass with 0 violations, got {good_hits}"
 
 
+def test_model_leak_muse_and_shared_layers() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_leak_") as td:
+        root = Path(td)
+        for rel in (
+            "src/kernels/norm/bad.cu",
+            "src/nn/bad.cpp",
+            "src/text/bad.cpp",
+            "src/models/common/bad.cpp",
+            "src/lora/bad.cpp",
+            "src/edit/bad.cpp",
+        ):
+            p = write_case(
+                root,
+                rel,
+                "\n".join(
+                    [
+                        "bool f(int x) {",
+                        "  if (is_muse_arch(x)) return true;",
+                        "  if (museum_count > 0) return false;",
+                        "  return muse_scale > 0;",
+                        "}",
+                    ]
+                )
+                + "\n",
+            )
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "model-leak-identifier"]
+            assert [f.line for f in hits] == [2, 4], f"{rel} expected [2, 4], got {hits}"
+
+        for rel in ("src/models/common/registry.cpp", "src/models/common/model.h"):
+            p = write_case(root, rel, "enum class ArchFamily { qwen4, muse, nemochonk };\n")
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "model-leak-identifier"]
+            assert not hits, f"{rel} must be exempt from model-leak-identifier, got {hits}"
+
+        legacy_ok = write_case(
+            root,
+            "src/edit/edit.h",
+            "void parse(const ModelConfig& cfg = ModelConfig::inkling2_mini());\n",
+        )
+        assert not [f for f in perf_lint.scan_file(legacy_ok, root=root) if f.rule == "model-leak-identifier"]
+
+        legacy_grown = write_case(
+            root,
+            "src/edit/edit.h",
+            "\n".join(
+                [
+                    "void parse(const ModelConfig& cfg = ModelConfig::inkling2_mini());",
+                    "void parse2(const ModelConfig& cfg = ModelConfig::qwen4_default());",
+                ]
+            )
+            + "\n",
+        )
+        grown_hits = [f for f in perf_lint.scan_file(legacy_grown, root=root) if f.rule == "model-leak-identifier"]
+        assert [f.line for f in grown_hits] == [2], f"expected grown hit on line 2, got {grown_hits}"
+
+        legacy_clean = write_case(root, "src/edit/edit.h", "void parse(const ModelConfig& cfg);\n")
+        assert legacy_clean.is_file()
+        stale_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
+        stale_files = {f.file for f in stale_hits if f.rule == "stale-model-leak-allowlist"}
+        assert "src/edit/edit.h" in stale_files, f"expected stale allowlist for cleaned edit.h, got {stale_files}"
+        assert "src/models/common/qwen_vision.h" in stale_files, (
+            f"expected stale allowlist for missing qwen_vision.h, got {stale_files}"
+        )
+
+
+def test_model_subdir_hot_paths() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_subdir_hot_") as td:
+        root = Path(td)
+        hot_body = "\n".join(
+            [
+                "void step(int32_t tok, cudaStream_t s) {",
+                "  cuda::DeviceBuffer tmp(1024);",
+                "  CUDA_CHECK(cudaMemcpyAsync(dst, &tok, 4, cudaMemcpyHostToDevice, s));",
+                "}",
+            ]
+        ) + "\n"
+        for rel in (
+            "src/models/badfam/mtp/forward.cpp",
+            "src/models/badfam/mtp/slots.cpp",
+            "src/models/badfam/dspark/forward.cpp",
+            "src/models/badfam/dspark/slots.cpp",
+        ):
+            p = write_case(root, rel, hot_body)
+            rules = {f.rule for f in perf_lint.scan_file(p, root=root)}
+            assert "hot-device-buffer-alloc" in rules and "hot-stack-h2d" in rules, (
+                f"{rel} must be scanned as hot path, got {rules}"
+            )
+        for rel in (
+            "src/models/badfam/mtp/load.cpp",
+            "src/models/badfam/dspark/load.cpp",
+        ):
+            p = write_case(root, rel, hot_body)
+            rules = {f.rule for f in perf_lint.scan_file(p, root=root)}
+            assert "hot-device-buffer-alloc" not in rules and "hot-stack-h2d" not in rules, (
+                f"{rel} must be excluded from hot-path checks, got {rules}"
+            )
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -641,9 +738,11 @@ def main() -> int:
     test_cuda_coherence_and_tok_gather_rules()
     test_model_fastpath_contract_rules()
     test_sys_mapped_host_coherence_rules()
+    test_model_leak_muse_and_shared_layers()
+    test_model_subdir_hot_paths()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (14/14)")
+    print("PASS test_perf_lint (16/16)")
     return 0
 
 

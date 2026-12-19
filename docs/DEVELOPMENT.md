@@ -18,8 +18,8 @@ src/
 ├── edit/              # Model-agnostic activation ablation/steering parser and uploader (edit.h, parse.cpp, upload.cpp)
 ├── nn/                # Composable primitives: one primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, embedding, attn, moe, head)
 ├── models/
-│   ├── common/        # 100% model-agnostic runtime (model.h, registry, graph.h, stage.h, pruned_head.h, vision, dflash2, logprob_{capture,math}, qcache, nvfp4_reorder, suffix)
-│   └── <family>/      # Self-contained model family folder (inkling2/, qwen4/, deepseek/) + family-only kernels/
+│   ├── common/        # 100% model-agnostic runtime (root seams + 5 cohesive subdirs: dflash2/, spill/, spec/, vision/, hybrid/; zero *_helpers.*)
+│   └── <family>/      # Self-contained model family folder (scaffolded via scripts/new_model.py) + kernels/, mtp/, dspark/ subdirs only
 ├── tier/              # KV and weight residency tiers (slab, disk, host_ram, make)
 ├── engine/            # Session lifecycle, scheduler, options, validate, fake, live
 ├── text/              # Tokenizer, Jinja chat templates, streaming UTF-8, XGrammar
@@ -37,7 +37,13 @@ Rules of thumb:
 
 ## Adding a New LLM Family
 
-1. **Create `src/models/<family>/`** following the **[Canonical `src/models/<family>/` File Map](CODING_STYLE.md#2-architecture--layer-boundaries)** (`enforced by perf_lint.py` `family-kernel-dir` and `style_scan.py` `canonical_filename`): `<family>.{h,cpp}`, `arch.h`, `internal.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, `load.{h,cpp}` (+ optional CPU-only `load_host.{h,cpp}`), `state.{h,cpp}`, `forward.{h,cpp}` (or `decode.cpp` + `prefill.cpp`), optional `batch.cpp`/`spec.cpp`/`vision.{h,cpp}`, and **all** family `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
+1. **Scaffold the canonical family skeleton first** using `scripts/new_model.py` (mandatory — enforces the **[Canonical `src/models/<family>/` File Map](CODING_STYLE.md#2-architecture--layer-boundaries)** and passes `style_scan.py --strict` + `perf_lint.py --strict` out of the box):
+
+```bash
+python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]
+```
+
+This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward,slots}.cpp` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp`, optional `vision.{h,cpp}`), and `tests/cpu/models_<family>.cpp`, and prints exact copy-pasteable registration snippets for `include/seppia/types.h`, `src/models/common/model.h`, `src/models/common/registry.cpp`, `src/engine/live.cpp`, and `CMakeLists.txt`. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
 2. **Use `nn::Ctx` for single-source-of-truth scratch sizing and execution.** Run the exact same forward function once with `nn::Ctx::measure()` to compute peak bytes, allocate once in a `cuda::Arena`, and execute with `nn::Ctx::over(ptr, bytes, stream)`:
 
 ```cpp

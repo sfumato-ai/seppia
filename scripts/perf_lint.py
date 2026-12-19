@@ -15,7 +15,7 @@ import argparse
 import re
 import sys
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,12 +48,25 @@ PIN_DIRS = (
 )
 KERNEL_NN_DIRS = ("src/kernels/", "src/nn/")
 TEXT_DIRS = ("src/text/",)
+LORA_DIRS = ("src/lora/",)
+EDIT_DIRS = ("src/edit/",)
 COMMON_MODELS_DIR = "src/models/common/"
 REGISTRY_FILE = "src/models/common/registry.cpp"
+MODEL_H_FILE = "src/models/common/model.h"
 GETENV_ALLOWED_PREFIXES = ("src/cli/", "src/engine/options.cpp", "src/core/os.", "src/core/os/")
 LT_ALLOWED_FILES = {"src/kernels/blas/blas.cpp"}
 RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
+MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
+    "src/edit/edit.h": 1,
+    "src/lora/stack_parse.cpp": 1,
+    "src/models/common/dflash2_config.cpp": 1,
+    "src/models/common/draft_make.cpp": 1,
+    "src/models/common/qwen_vision.cpp": 14,
+    "src/models/common/qwen_vision.h": 21,
+    "src/models/common/qwen_vision_kernels.cu": 63,
+    "src/models/common/qwen_vision_kernels.h": 1,
+}
 
 PERF_SHADOW_FIELDS = (
     "decode_graph",
@@ -195,23 +208,24 @@ LAYER_INCLUDE_LEAK_RE = {
     "kernels": re.compile(r'#\s*include\s*["<](?:lora/|nn/|models/|engine/|serve/|cli/|text/)'),
     "lora": re.compile(r'#\s*include\s*["<](?:nn/|models/|engine/|serve/|cli/|text/)'),
     "nn": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|cli/|text/)'),
+    "edit": re.compile(r'#\s*include\s*["<](?:models/|engine/|serve/|cli/|text/)'),
     "text": re.compile(r'#\s*include\s*["<](?:kernels/|lora/|nn/|models/|engine/|serve/|cli/)'),
     "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|serve/|cli/)'),
 }
 MODEL_PRED_LEAK_RE = re.compile(
-    r"\b(?:is|has)_(?:inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma\w*|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*)\s*(?:\(|=)",
+    r"\b(?:is|has)_(?:inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma\w*|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|muse\w*)\s*(?:\(|=)",
     re.IGNORECASE,
 )
 MODEL_NAME_LEAK_RE = re.compile(
     r"(?<![A-Za-z0-9])("
-    r"inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*|$)|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|"
+    r"inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*)?|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|muse(?:[0-9_]\w*)?|"
     r"unused_200054|content_model_end_sampling|content_invoke_tool\w*"
     r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 TEXT_MODEL_NAME_LEAK_RE = re.compile(
     r"(?<![A-Za-z0-9])("
-    r"inkling\w*|qwen4\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*|$)|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|"
+    r"inkling\w*|qwen4\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*)?|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|muse(?:[0-9_]\w*)?|"
     r"unused_200054|content_model_end_sampling|content_invoke_tool\w*|"
     r"message_model|message_user|message_system|message_tool|end_message|"
     r"im_start|im_end|image_pad|\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\]"
@@ -220,8 +234,10 @@ TEXT_MODEL_NAME_LEAK_RE = re.compile(
 )
 
 MODEL_HOT_BASENAMES = frozenset(
-    {"forward.cpp", "batch.cpp", "spec.cpp", "mtp.cpp", "mtp_slots.cpp", "decode.cpp", "prefill.cpp"}
+    {"forward.cpp", "batch.cpp", "spec.cpp", "mtp.cpp", "mtp_slots.cpp", "slots.cpp", "decode.cpp", "prefill.cpp"}
 )
+MODEL_SUBDIR_HOT_DIRS = frozenset({"mtp", "dspark"})
+MODEL_SUBDIR_HOT_BASENAMES = frozenset({"forward.cpp", "slots.cpp"})
 SETUP_FN_PREFIX_RE = re.compile(
     r"^(?:init_|allocate_|alloc_|ensure_|load_|upload_|reserve_|create_|setup_|build_|prepare_|warm_|make_)"
 )
@@ -1078,11 +1094,13 @@ def find_model_fastpath_hazards(
     raw_lines: list[str],
 ) -> list[Finding]:
     """Check model-family fast-path contracts: UVA embed, stack H2D, hot DeviceBuffer, silent graph disables."""
-    parts = Path(rel).parts
+    norm_rel = rel.replace("\\", "/")
+    path_rel = PurePosixPath(norm_rel)
+    parts = path_rel.parts
     if not (len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common"):
         return []
-    fname = Path(rel).name
-    if Path(rel).suffix != ".cpp":
+    fname = path_rel.name
+    if path_rel.suffix != ".cpp":
         return []
 
     findings: list[Finding] = []
@@ -1109,7 +1127,10 @@ def find_model_fastpath_hazards(
     host_funcs = index_host_functions(masked)
     cf_lines = comment_free.split("\n")
 
-    if fname in MODEL_HOT_BASENAMES:
+    is_model_hot = (len(parts) == 4 and fname in MODEL_HOT_BASENAMES) or (
+        len(parts) == 5 and parts[3] in MODEL_SUBDIR_HOT_DIRS and parts[4] in MODEL_SUBDIR_HOT_BASENAMES
+    )
+    if is_model_hot:
         for m in MEMCPY_ASYNC_RE.finditer(masked):
             args, _ = _split_call_args(masked, m.end() - 1)
             if len(args) < 4 or "cudaMemcpyHostToDevice" not in args[3]:
@@ -1240,7 +1261,7 @@ def find_family_tree_hazards(
     """Cross-file per-family structural checks: dead L2PersistPartition members & missing copy_kv_pages."""
     families: dict[str, list[str]] = {}
     for rel in masked_by_file:
-        parts = Path(rel).parts
+        parts = PurePosixPath(rel.replace("\\", "/")).parts
         if len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common":
             families.setdefault(parts[2], []).append(rel)
 
@@ -1319,11 +1340,23 @@ def layer_of(rel: str) -> str | None:
         return "lora"
     if rel.startswith("src/nn/"):
         return "nn"
+    if rel.startswith("src/edit/"):
+        return "edit"
     if rel.startswith("src/text/"):
         return "text"
     if rel.startswith(COMMON_MODELS_DIR) and rel != REGISTRY_FILE:
         return "common"
     return None
+
+
+def is_model_leak_checked_file(rel: str) -> bool:
+    return (
+        rel.startswith(KERNEL_NN_DIRS)
+        or rel.startswith(TEXT_DIRS)
+        or rel.startswith(LORA_DIRS)
+        or rel.startswith(EDIT_DIRS)
+        or (rel.startswith(COMMON_MODELS_DIR) and rel not in {REGISTRY_FILE, MODEL_H_FILE})
+    )
 
 
 def scan_file(
@@ -1348,11 +1381,12 @@ def scan_file(
     is_pin = rel.startswith(PIN_DIRS)
     is_getenv_forbidden = not rel.startswith(GETENV_ALLOWED_PREFIXES)
     is_kernel = rel.startswith("src/kernels/") or "/kernels/" in rel or path.suffix in {".cu", ".cuh"}
-    is_kernel_nn = rel.startswith(KERNEL_NN_DIRS)
     is_text = rel.startswith(TEXT_DIRS)
+    is_model_leak_checked = is_model_leak_checked_file(rel)
+    model_leak_hits: list[Finding] = []
     layer = layer_of(rel)
     dev_spans = device_ranges or []
-    parts = Path(rel).parts
+    parts = PurePosixPath(rel).parts
     if (
         len(parts) >= 4
         and parts[0:2] == ("src", "models")
@@ -1386,17 +1420,9 @@ def scan_file(
                 out.append(
                     Finding(rel, ln, "layer-include-leak", f"forbidden upper-layer include '{m.group(0).strip()}' in {layer}")
                 )
-        if is_kernel_nn or is_text:
-            if m := MODEL_PRED_LEAK_RE.search(no_comment):
-                out.append(
-                    Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in {layer}")
-                )
-            else:
-                name_re = TEXT_MODEL_NAME_LEAK_RE if is_text else MODEL_NAME_LEAK_RE
-                if m := name_re.search(no_comment):
-                    out.append(
-                        Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in {layer}")
-                    )
+        if is_model_leak_checked:
+            if hit := _find_model_leak_line_hit(rel, ln, no_comment, is_text, layer):
+                model_leak_hits.append(hit)
         if DEVICE_SYNC_RE.search(code):
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if rel not in RAW_HOST_PIN_ALLOWED_FILES and (m := RAW_HOST_PIN_RE.search(code)):
@@ -1460,12 +1486,41 @@ def scan_file(
                     "raw [seppia:perf] log outside src/core/perf.cpp; route through perf::state()",
                 )
             )
+    if model_leak_hits:
+        cap = MODEL_LEAK_LEGACY_ALLOWLIST.get(rel, 0)
+        if len(model_leak_hits) > cap:
+            out.extend(model_leak_hits[cap:])
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
     out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
     return out
 
 
-def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
+def _find_model_leak_line_hit(rel: str, ln: int, no_comment: str, is_text: bool, layer: str | None) -> Finding | None:
+    if m := MODEL_PRED_LEAK_RE.search(no_comment):
+        return Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in {layer}")
+    name_re = TEXT_MODEL_NAME_LEAK_RE if is_text else MODEL_NAME_LEAK_RE
+    if m := name_re.search(no_comment):
+        return Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in {layer}")
+    return None
+
+
+def _count_model_leak_hits(rel: str, lines: list[str], cf_lines: list[str], mk_lines: list[str]) -> int:
+    if not is_model_leak_checked_file(rel):
+        return 0
+    is_text = rel.startswith(TEXT_DIRS)
+    layer = layer_of(rel)
+    count = 0
+    for idx in range(len(lines)):
+        code = mk_lines[idx] if idx < len(mk_lines) else ""
+        if not code.strip() or is_allowed(lines, idx):
+            continue
+        nc = cf_lines[idx] if idx < len(cf_lines) else ""
+        if _find_model_leak_line_hit(rel, idx + 1, nc, is_text, layer) is not None:
+            count += 1
+    return count
+
+
+def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> tuple[list[Finding], dict[str, int]]:
     counts = {
         "kernel_files": 0,
         "nn_files": 0,
@@ -1632,6 +1687,35 @@ def scan_tree(root: Path = ROOT) -> tuple[list[Finding], dict[str, int]]:
                         )
                     )
     findings.extend(find_family_tree_hazards(masked_by_file, raw_lines_by_file))
+    check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == ROOT)
+    if check_stale:
+        scanned_rels = {rel for _, rel in files}
+        for allow_rel in sorted(MODEL_LEAK_LEGACY_ALLOWLIST):
+            if allow_rel not in scanned_rels:
+                findings.append(
+                    Finding(
+                        allow_rel,
+                        1,
+                        "stale-model-leak-allowlist",
+                        "deleted/renamed file still listed in MODEL_LEAK_LEGACY_ALLOWLIST; remove stale entry",
+                    )
+                )
+            else:
+                hits = _count_model_leak_hits(
+                    allow_rel,
+                    raw_lines_by_file[allow_rel],
+                    cf_by_file[allow_rel].split("\n"),
+                    masked_by_file[allow_rel].split("\n"),
+                )
+                if hits == 0:
+                    findings.append(
+                        Finding(
+                            allow_rel,
+                            1,
+                            "stale-model-leak-allowlist",
+                            "file now has 0 model-leak-identifier hits; remove stale entry from MODEL_LEAK_LEGACY_ALLOWLIST",
+                        )
+                    )
     return findings, counts
 
 
