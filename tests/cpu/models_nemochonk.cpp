@@ -661,24 +661,23 @@ void test_moe_spill_slots_match_memory_plan() {
         const nc::MoeSpillSlotPlan resolved =
             nc::resolve_moe_spill_slots(plan, sched, k_experts, k_top_k);
         SEPPIA_TEST_CHECK(resolved.is_spilled);
-        SEPPIA_TEST_EQ(resolved.floor_slots, 0);
 
         std::size_t planned_total = 0;
         std::size_t resolved_total = 0;
-        const int expect_fs = req.max_decode_m * k_top_k;
+        const int expect_live = req.max_decode_m * k_top_k;
+        int min_resolved_lru = k_experts;
         for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
-            SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, expect_fs);
-            SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i],
-                           plan.expert_layers[i].fetch_scratch_slots);
-            SEPPIA_TEST_CHECK(resolved.layer_fetch_scratch_slots[i] +
-                                  resolved.layer_vram_slots[i] <
-                              k_experts);
-            planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots +
-                                                      plan.expert_layers[i].fetch_scratch_slots);
-            resolved_total += static_cast<std::size_t>(resolved.layer_vram_slots[i] +
-                                                       resolved.layer_fetch_scratch_slots[i]);
+            SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, 0);
+            SEPPIA_TEST_EQ(plan.expert_layers[i].min_live_slots, expect_live);
+            SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i], 0);
+            SEPPIA_TEST_CHECK(resolved.layer_vram_slots[i] < k_experts);
+            min_resolved_lru = std::min(min_resolved_lru, resolved.layer_vram_slots[i]);
+            planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots);
+            resolved_total += static_cast<std::size_t>(resolved.layer_vram_slots[i]);
         }
         SEPPIA_TEST_EQ(resolved_total, planned_total);
+        SEPPIA_TEST_EQ(resolved.floor_slots, std::min(min_resolved_lru, expect_live));
+        SEPPIA_TEST_CHECK(resolved.floor_slots > 0);
     }
 
     gpu::MemoryPlan zero_lru_plan{};

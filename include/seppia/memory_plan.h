@@ -141,6 +141,7 @@ struct LayerExpertPlan {
     int layer = 0;
     int fetch_scratch_slots = 0;
     int primary_vram_slots = 0;
+    int min_live_slots = 0;
     int peer_device_id = -1;
     int peer_vram_slots = 0;
     int ram_slots = 0;

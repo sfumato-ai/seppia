@@ -280,7 +280,7 @@ void test_hardware_and_issue192_matrix() {
         const gpu::MemoryPlan plan = gpu::plan_memory(devs, h31, r3080_fp, req);
         assert_plan_conservation(plan, devs, r3080_fp);
         SEPPIA_TEST_CHECK(plan.is_embed_host);
-        SEPPIA_TEST_EQ(plan.recommended_max_slots, 1);
+        SEPPIA_TEST_EQ(plan.recommended_max_slots, 2);
     }
 
     for (std::size_t vram_gib : {12u, 24u, 32u, 96u}) {
@@ -1136,14 +1136,14 @@ void test_extreme_low_vram_decode_m() {
 
     const auto p4_m8 = gpu::plan_memory(devs, host, fp, make_req(4, 8));
     SEPPIA_TEST_CHECK(!p4_m8.is_feasible);
-    SEPPIA_TEST_CHECK(p4_m8.reject_reason.find("fetch_scratch") != std::string::npos);
+    SEPPIA_TEST_CHECK(p4_m8.reject_reason.find("active-slot floor") != std::string::npos);
 
     const auto p4_m1 = gpu::plan_memory(devs, host, fp, make_req(4, 1));
     assert_plan_conservation(p4_m1, devs, fp);
 
     const auto p6_m8 = gpu::plan_memory(devs, host, fp, make_req(6, 8));
     SEPPIA_TEST_CHECK(!p6_m8.is_feasible);
-    SEPPIA_TEST_CHECK(p6_m8.reject_reason.find("fetch_scratch") != std::string::npos);
+    SEPPIA_TEST_CHECK(p6_m8.reject_reason.find("active-slot floor") != std::string::npos);
 
     const auto p6_m1 = gpu::plan_memory(devs, host, fp, make_req(6, 1));
     assert_plan_conservation(p6_m1, devs, fp);
@@ -1153,8 +1153,21 @@ void test_extreme_low_vram_decode_m() {
     const auto p8_m1 = gpu::plan_memory(devs, host, fp, make_req(8, 1));
     assert_plan_conservation(p8_m8, devs, fp);
     assert_plan_conservation(p8_m1, devs, fp);
-    SEPPIA_TEST_CHECK(p8_m1.expert_layers[0].primary_vram_slots >
-                      p8_m8.expert_layers[0].primary_vram_slots);
+    SEPPIA_TEST_EQ(p8_m1.expert_layers[0].primary_vram_slots,
+                   p8_m8.expert_layers[0].primary_vram_slots);
+    for (const auto& lp : p8_m8.expert_layers) {
+        if (lp.primary_vram_slots >= 256) continue;
+        SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);
+        SEPPIA_TEST_EQ(lp.min_live_slots, 64);
+        SEPPIA_TEST_CHECK(lp.primary_vram_slots >= lp.min_live_slots);
+    }
+    for (const auto& lp : p8_m1.expert_layers) {
+        if (lp.primary_vram_slots >= 256) continue;
+        SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);
+        SEPPIA_TEST_EQ(lp.min_live_slots, 8);
+    }
+    const auto js = nlohmann::json::parse(gpu::format_plan(p8_m8, true));
+    SEPPIA_TEST_CHECK(js.at("expert_layers").at(0).contains("min_live_slots"));
 }
 
 void test_ple_io_modes_planning() {

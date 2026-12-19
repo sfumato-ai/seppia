@@ -239,8 +239,8 @@ std::size_t kv_bytes_for_pages(const KvFormatFootprint& kvf, int pages) noexcept
                          vram::mul_div_floor(static_cast<std::size_t>(pages), kvf.bytes_per_page, 1));
 }
 
-int compute_fetch_scratch_slots(const LayerExpertFootprint& l, int max_decode_m,
-                                SpillMode spill_mode) noexcept {
+int compute_min_live_slots(const LayerExpertFootprint& l, int max_decode_m,
+                           SpillMode spill_mode) noexcept {
     if (spill_mode == SpillMode::hybrid) return 0;
     if (l.experts <= 1 || l.top_k <= 0) return 0;
     const std::size_t want = static_cast<std::size_t>(max_decode_m) * static_cast<std::size_t>(l.top_k);
@@ -646,8 +646,7 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
     for (std::size_t i = 0; i < n; ++i) {
         if (on_peer[i]) continue;
         unplaced.push_back(i);
-        const int fs =
-            compute_fetch_scratch_slots(fp.moe_layers[i], req.max_decode_m, eff_spill_mode);
+        const int fs = compute_min_live_slots(fp.moe_layers[i], req.max_decode_m, eff_spill_mode);
         layers_out[i].fetch_scratch_slots = fs;
         const std::size_t fs_bytes =
             vram::mul_div_floor(static_cast<std::size_t>(fs), fp.moe_layers[i].expert_slab_bytes, 1);
@@ -657,7 +656,7 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
 
     const std::size_t primary_budget = primary_moe_avail;
     if (mandatory_bytes > primary_budget) {
-        err_out = "insufficient primary VRAM for MoE fetch_scratch + VMM overhead (need " +
+        err_out = "insufficient primary VRAM for MoE active-slot floor + VMM overhead (need " +
                   format_mib(mandatory_bytes) + " MiB, available " + format_mib(primary_budget) +
                   " MiB, deficit " + format_mib(mandatory_bytes - primary_budget) + " MiB)";
         return false;
@@ -687,6 +686,18 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
             vram::sat_add(slots_bytes, is_spilled ? layer_vmm_overhead : 0);
         cards_out[0].expert_vram_bytes = vram::sat_add(cards_out[0].expert_vram_bytes, layer_vram);
         cards_out[0].expert_slots_total += slots_on_card;
+    }
+    for (std::size_t idx : unplaced) {
+        LayerExpertPlan& lp = layers_out[idx];
+        const LayerExpertFootprint& l = fp.moe_layers[idx];
+        if (lp.primary_vram_slots >= l.experts) continue;
+        if (eff_spill_mode == SpillMode::hybrid) {
+            lp.min_live_slots = std::min(lp.primary_vram_slots, l.top_k);
+        } else {
+            lp.min_live_slots = lp.fetch_scratch_slots;
+            lp.primary_vram_slots += lp.fetch_scratch_slots;
+            lp.fetch_scratch_slots = 0;
+        }
     }
     return true;
 }
@@ -984,7 +995,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                 const std::size_t layer_vmm_overhead = spilled_layer_vmm_overhead_bytes(fp);
                 for (const LayerExpertFootprint& l : fp.moe_layers) {
                     const int fs =
-                        compute_fetch_scratch_slots(l, req.max_decode_m, pre_spill_dec.mode);
+                        compute_min_live_slots(l, req.max_decode_m, pre_spill_dec.mode);
                     mand_moe = vram::sat_add(
                         mand_moe,
                         vram::sat_add(vram::mul_div_floor(static_cast<std::size_t>(fs),
@@ -1085,15 +1096,13 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         const LayerExpertPlan& lp = plan.expert_layers[i];
         if (lp.peer_vram_slots > 0) continue;
         if (lp.primary_vram_slots < l.experts) {
-            const int floor_slots =
-                (eff_spill_mode == SpillMode::hybrid) ? std::min(lp.primary_vram_slots, l.top_k) : 0;
+            const int floor_slots = std::min(lp.primary_vram_slots, lp.min_live_slots);
             const int reclaim_slots = lp.primary_vram_slots - floor_slots;
             const std::size_t lru_bytes = vram::mul_div_floor(
                 static_cast<std::size_t>(reclaim_slots), l.expert_slab_bytes, 1);
             reclaimable_lru_bytes = vram::sat_add(reclaimable_lru_bytes, lru_bytes);
             const std::size_t keep_bytes = vram::mul_div_floor(
-                static_cast<std::size_t>(lp.fetch_scratch_slots + floor_slots),
-                l.expert_slab_bytes, 1);
+                static_cast<std::size_t>(floor_slots), l.expert_slab_bytes, 1);
             min_moe_vram_bytes = vram::sat_add(
                 min_moe_vram_bytes, vram::sat_add(keep_bytes, layer_vmm_overhead));
         } else {
@@ -1428,6 +1437,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
                 {"layer", l.layer},
                 {"fetch_scratch_slots", l.fetch_scratch_slots},
                 {"primary_vram_slots", l.primary_vram_slots},
+                {"min_live_slots", l.min_live_slots},
                 {"peer_device_id", l.peer_device_id},
                 {"peer_vram_slots", l.peer_vram_slots},
                 {"ram_slots", l.ram_slots},

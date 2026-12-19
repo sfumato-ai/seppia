@@ -493,6 +493,7 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
     std::vector<bool> layer_spilled(static_cast<std::size_t>(num_moe), false);
     std::size_t total_planned_lru = 0;
     int spilled_count = 0;
+    int max_live_floor = 0;
     bool any_fetch_scratch = false;
 
     for (int mi = 0; mi < num_moe; ++mi) {
@@ -516,6 +517,7 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
         out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)] = fs;
         out.layer_vram_slots[static_cast<std::size_t>(mi)] = lru;
         total_planned_lru += static_cast<std::size_t>(lru);
+        max_live_floor = std::max(max_live_floor, std::clamp(matched->min_live_slots, 0, lru));
         if (fs > 0) any_fetch_scratch = true;
         ++spilled_count;
     }
@@ -575,8 +577,10 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
     }
     if (plan.resolved_spill_mode == SpillMode::hybrid) {
         out.floor_slots = std::min(final_min_lru, std::max(1, top_k));
+    } else if (any_fetch_scratch) {
+        out.floor_slots = 0;
     } else {
-        out.floor_slots = any_fetch_scratch ? 0 : std::min(final_min_lru, 1);
+        out.floor_slots = std::min(final_min_lru, max_live_floor > 0 ? max_live_floor : 1);
     }
     return out;
 }
