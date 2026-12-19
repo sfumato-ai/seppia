@@ -969,11 +969,11 @@ bool sysfs_gpu_has_translating_iommu(const fs::path& sysfs_pci_root) noexcept {
     try {
         std::error_code ec;
         if (!fs::is_directory(sysfs_pci_root, ec) || ec) return false;
-        for (const auto& entry :
-             fs::directory_iterator(sysfs_pci_root, fs::directory_options::skip_permission_denied,
-                                    ec)) {
-            if (ec) break;
-            const fs::path dev_dir = entry.path();
+        for (fs::directory_iterator it(sysfs_pci_root,
+                                       fs::directory_options::skip_permission_denied, ec),
+             end;
+             !ec && it != end; it.increment(ec)) {
+            const fs::path& dev_dir = it->path();
             const auto vendor = read_sysfs_hex_u32(dev_dir / "vendor");
             if (!vendor.has_value() || *vendor != k_nvidia_vendor_id) continue;
             const auto pci_class = read_sysfs_hex_u32(dev_dir / "class");

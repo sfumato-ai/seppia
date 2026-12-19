@@ -838,6 +838,11 @@ void test_iommu_gpu_detection() {
     };
 
     SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(root / "nonexistent_sysfs"));
+    {
+        const fs::path not_a_dir = root / "not_a_dir";
+        test::write_text_file(not_a_dir, "file\n");
+        SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(not_a_dir));
+    }
 
     {
         const fs::path pci = root / "dma_vga";
@@ -865,6 +870,12 @@ void test_iommu_gpu_detection() {
         write_pci_dev(pci, "pci_03_00_0", "0x1002\n", "0x030000\n", "DMA\n");
         write_pci_dev(pci, "pci_04_00_0", "0x8086\n", "0x030000\n", "DMA-FQ\n");
         write_pci_dev(pci, "pci_05_00_0", "0x10de\n", "0x03\n", "DMA\n");
+        write_pci_dev(pci, "pci_06_00_0", "0x10de\n", "0x0300\n", "DMA\n");
+        write_pci_dev(pci, "pci_07_00_0", "0x10de\n", "0x03000000\n", "DMA\n");
+        write_pci_dev(pci, "pci_08_00_0", "10de\n", "0x030000\n", "DMA\n");
+        write_pci_dev(pci, "pci_09_00_0", "0x10dg\n", "0x030000\n", "DMA\n");
+        write_pci_dev(pci, "pci_0a_00_0", "0x\n", "0x030000\n", "DMA\n");
+        write_pci_dev(pci, "pci_0b_00_0", "0x100000000\n", "0x030000\n", "DMA\n");
         SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(pci));
     }
     {
@@ -873,8 +884,33 @@ void test_iommu_gpu_detection() {
         write_pci_dev(pci, "pci_02_00_0", "0x10de\n", "0x030200\n", "DMA-FQ\n");
         SEPPIA_TEST_CHECK(sysfs_gpu_has_translating_iommu(pci));
     }
+#if !defined(_WIN32)
+    {
+        const fs::path pci = root / "symlinks_and_broken";
+        const fs::path backing = root / "symlink_backing";
+        const fs::path group_dir = backing / "iommu_group_7";
+        const fs::path real_dev = backing / "real_gpu";
+        test::write_text_file(group_dir / "type", "DMA-FQ\n");
+        test::write_text_file(real_dev / "vendor", "0x10de\n");
+        test::write_text_file(real_dev / "class", "0x030000\n");
+        fs::create_directory_symlink(group_dir, real_dev / "iommu_group");
 
+        write_pci_dev(pci, "pci_00_00_0", "0x10de\n", "0x030000\n", nullptr);
+        fs::create_directory_symlink(backing / "dangling_group",
+                                     pci / "pci_00_00_0" / "iommu_group");
+        fs::create_directory_symlink(backing / "dangling_dev", pci / "pci_00_00_1");
+        SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(pci));
+
+        fs::create_directory_symlink(real_dev, pci / "pci_01_00_0");
+        SEPPIA_TEST_CHECK(sysfs_gpu_has_translating_iommu(pci));
+    }
+#endif
+
+#if !defined(__linux__)
+    SEPPIA_TEST_CHECK(!os::has_translating_gpu_iommu());
+#else
     (void)os::has_translating_gpu_iommu();
+#endif
 }
 
 }  // namespace
