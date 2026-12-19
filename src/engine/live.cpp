@@ -321,7 +321,7 @@ class LiveEngine final : public Engine {
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const int target_slots =
             plan::batch_slots_target(*runtime_, drafter_.get(), pool_opts);
-        if (target_slots > 1) {
+        if (pool_opts.kv_grow && target_slots > 1) {
             const std::size_t min_free_for_slots =
                 plan::minimum_free_vram_bytes_for_requested_slots(*runtime_, drafter_.get(),
                                                                    pool_opts);
