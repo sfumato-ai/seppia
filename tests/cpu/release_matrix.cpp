@@ -379,6 +379,35 @@ const BuiltFixture& find_fixture(const std::vector<BuiltFixture>& fixtures, std:
     throw test::Failure("unknown fixture id: " + std::string(id));
 }
 
+gpu::PlanRequest make_plan_req(int ctx, kv::Format fmt, bool drafter = false, int batch = 1,
+                               SpillMode spill = SpillMode::auto_pick, int max_decode_m = 8) {
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
+    req.kv_format = fmt;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.has_drafter = drafter;
+    req.max_batch_slots = batch;
+    req.max_decode_m = max_decode_m;
+    req.spill_mode = spill;
+    return req;
+}
+
+KvPoolConfig make_kv_pool_cfg(kv::Format fmt, models::BranchMode bmode, int max_slots, int pages,
+                              int grow_step, int ckpt_slots) noexcept {
+    KvPoolConfig cfg{};
+    cfg.page_tokens = 16;
+    cfg.min_prefix_align_tokens = 16;
+    cfg.max_slots = max_slots;
+    cfg.reserved_max_pages = pages;
+    cfg.mapped_pages = pages;
+    cfg.grow_step_pages = grow_step;
+    cfg.checkpoint_slots = ckpt_slots;
+    cfg.branch_mode = bmode;
+    cfg.kv_format = fmt;
+    return cfg;
+}
+
 double avg_resident_slots(const gpu::MemoryPlan& plan) noexcept {
     if (plan.expert_layers.empty()) return 0.0;
     double sum = 0.0;
@@ -430,6 +459,10 @@ void check_memory_conservation(CheckLog& log, std::string_view label, const gpu:
             lp.nvme_slots == 0) {
             log.check(lp.fetch_scratch_slots == 0, "inv1_conservation",
                       std::string(label) + ": resident layer has non-zero fetch_scratch_slots");
+        } else if (lp.primary_vram_slots == lf.experts && lp.peer_vram_slots == 0 &&
+                   lp.ram_slots == lf.experts && lp.nvme_slots == 0) {
+            log.check(lp.fetch_scratch_slots == 0, "inv1_conservation",
+                      std::string(label) + ": elastic_full layer has non-zero fetch_scratch_slots");
         } else if (lp.peer_vram_slots == lf.experts) {
             log.check(lp.primary_vram_slots == 0 && lp.ram_slots == 0 && lp.nvme_slots == 0,
                       "inv1_conservation",
@@ -440,10 +473,8 @@ void check_memory_conservation(CheckLog& log, std::string_view label, const gpu:
                       std::string(label) + ": spilled layer fetch+primary >= experts");
             log.check(lp.ram_slots + lp.nvme_slots == lf.experts, "inv1_conservation",
                       std::string(label) + ": spilled layer ram+nvme != experts");
-            if (plan.resolved_spill_mode == SpillMode::hybrid) {
-                log.check(lp.fetch_scratch_slots == 0, "inv1_conservation",
-                          std::string(label) + ": hybrid spill has fetch_scratch_slots != 0");
-            }
+            log.check(lp.fetch_scratch_slots == 0, "inv1_conservation",
+                      std::string(label) + ": spilled layer has fetch_scratch_slots != 0");
         }
         ram_sum += static_cast<std::size_t>(lp.ram_slots) * lf.expert_slab_bytes;
     }
@@ -630,14 +661,8 @@ void test_invariant2_feasibility_contract(CheckLog& log,
 
     for (std::string_view fid : {"q4_iq4xs", "q4_q4km"}) {
         for (int ctx : {65536, 262144}) {
-            gpu::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
-            req.kv_format = kv::Format::int8;
-            req.is_kv_format_explicit = true;
-            req.kv_grow = true;
-            req.has_drafter = true;
-            req.max_decode_m = 8;
-            const auto p = run_plan(find_fixture(fixtures, fid), "20g_wddm_3080", "win_32g", req);
+            const auto p = run_plan(find_fixture(fixtures, fid), "20g_wddm_3080", "win_32g",
+                                    make_plan_req(ctx, kv::Format::int8, true));
             log.check(p.is_feasible, "inv2_win20g_32g_ram",
                       std::string(fid) + " + dflash2 ctx=" + std::to_string(ctx) +
                           " on Win 20G+32G RAM infeasible: " + p.reject_reason);
@@ -646,14 +671,8 @@ void test_invariant2_feasibility_contract(CheckLog& log,
 
     for (std::string_view gpu_name : {"24g_3090_sm86", "24g_4090_sm89"}) {
         for (kv::Format fmt : {kv::Format::seal2, kv::Format::seal4, kv::Format::seal42}) {
-            gpu::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
-            req.kv_format = fmt;
-            req.is_kv_format_explicit = true;
-            req.kv_grow = true;
-            req.has_drafter = true;
-            req.max_decode_m = 8;
-            const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), gpu_name, "linux_64g", req);
+            const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), gpu_name, "linux_64g",
+                                    make_plan_req(1048576, fmt, true));
             log.check(p.is_feasible, "inv2_24g_1m_seal",
                       "q4_iq4xs + dflash2 1M kv=" + std::string(kv::name_of(fmt)) + " on " +
                           std::string(gpu_name) + " infeasible: " + p.reject_reason);
@@ -662,14 +681,8 @@ void test_invariant2_feasibility_contract(CheckLog& log,
 
     for (bool drafter : {false, true}) {
         for (kv::Format fmt : {kv::Format::int8, kv::Format::seal4}) {
-            gpu::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
-            req.kv_format = fmt;
-            req.is_kv_format_explicit = true;
-            req.kv_grow = true;
-            req.has_drafter = drafter;
-            req.max_decode_m = 8;
-            const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), "12g_4070", "linux_32g", req);
+            const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), "12g_4070", "linux_32g",
+                                    make_plan_req(65536, fmt, drafter));
             log.check(p.is_feasible, "inv2_12g_32g_qwen4",
                       "q4_iq4xs drafter=" + std::string(drafter ? "on" : "off") + " kv=" +
                           std::string(kv::name_of(fmt)) + " on 12G+32G infeasible: " +
@@ -678,13 +691,7 @@ void test_invariant2_feasibility_contract(CheckLog& log,
     }
 
     for (std::string_view gpu_name : {"24g_3090_sm86", "24g_4090_sm89", "32g_5090_sm120"}) {
-        gpu::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
-        req.kv_format = kv::Format::fp8;
-        req.is_kv_format_explicit = true;
-        req.kv_grow = true;
-        req.max_decode_m = 8;
-        req.spill_mode = SpillMode::auto_pick;
+        const auto req = make_plan_req(65536, kv::Format::fp8);
         const auto p_mx = run_plan(find_fixture(fixtures, "nc_mxfp4"), gpu_name, "linux_32g", req);
         log.check(p_mx.is_feasible, "inv2_mistral5_mxfp4",
                   "nc_mxfp4 on " + std::string(gpu_name) + " + 32G RAM infeasible: " +
@@ -704,27 +711,16 @@ void test_invariant2_feasibility_contract(CheckLog& log,
     }
 
     for (kv::Format fmt : {kv::Format::int8, kv::Format::seal4}) {
-        gpu::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
-        req.kv_format = fmt;
-        req.is_kv_format_explicit = true;
-        req.kv_grow = true;
-        req.max_decode_m = 8;
-        req.spill_mode = SpillMode::hybrid;
-        const auto p = run_plan(find_fixture(fixtures, "nc_mxfp4"), "12g_4070", "linux_64g", req);
+        const auto p = run_plan(find_fixture(fixtures, "nc_mxfp4"), "12g_4070", "linux_64g",
+                                make_plan_req(65536, fmt, false, 1, SpillMode::hybrid));
         log.check(p.is_feasible, "inv2_12g_64g_mistral5",
                   "nc_mxfp4 12G+64G kv=" + std::string(kv::name_of(fmt)) + " infeasible: " +
                       p.reject_reason);
     }
 
     for (std::string_view fid : {"q4_nvfp4_mo", "q4_nvfp4_ct", "q36_nvfp4"}) {
-        gpu::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
-        req.kv_format = kv::Format::fp8;
-        req.is_kv_format_explicit = true;
-        req.kv_grow = true;
-        req.max_decode_m = 8;
-        const auto p = run_plan(find_fixture(fixtures, fid), "32g_5090_sm120", "linux_64g", req);
+        const auto p = run_plan(find_fixture(fixtures, fid), "32g_5090_sm120", "linux_64g",
+                                make_plan_req(262144, kv::Format::fp8));
         log.check(p.is_feasible, "inv2_32g_blackwell_nvfp4",
                   std::string(fid) + " on 32G sm_120 infeasible: " + p.reject_reason);
         if (p.is_feasible) {
@@ -734,15 +730,8 @@ void test_invariant2_feasibility_contract(CheckLog& log,
     }
 
     for (std::string_view fid : {"q4_bf16", "q4_fp8", "q4_mxfp8", "q36_fp8", "nc_mxfp4"}) {
-        gpu::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
-        req.kv_format = kv::Format::fp8;
-        req.is_kv_format_explicit = true;
-        req.kv_grow = true;
-        req.max_batch_slots = 8;
-        req.max_decode_m = 8;
-        const auto p =
-            run_plan(find_fixture(fixtures, fid), "96g_pro6000_sm120a", "linux_128g", req);
+        const auto p = run_plan(find_fixture(fixtures, fid), "96g_pro6000_sm120a", "linux_128g",
+                                make_plan_req(262144, kv::Format::fp8, false, 8));
         log.check(p.is_feasible, "inv2_96g_pro6000",
                   std::string(fid) + " on 96G PRO 6000 infeasible: " + p.reject_reason);
         if (p.is_feasible) {
@@ -916,12 +905,27 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         log.check(p_hyb.is_feasible && p_gpu.is_feasible, "inv3_spill_dominance",
                   "nc_mxfp4 hybrid/gpu plan failed");
         if (p_hyb.is_feasible && p_gpu.is_feasible) {
-            log.check(avg_resident_slots(p_hyb) >= avg_resident_slots(p_gpu),
+            log.check(p_hyb.cards[0].vram_floor_bytes >= 1536 * k_mib, "inv3_spill_dominance",
+                      "nc_mxfp4 hybrid vram_floor (" +
+                          std::to_string(p_hyb.cards[0].vram_floor_bytes / k_mib) +
+                          " MiB) < 1536 MiB");
+            log.check(p_hyb.cards[0].vram_floor_bytes >= p_gpu.cards[0].vram_floor_bytes,
+                      "inv3_spill_dominance", "nc_mxfp4 hybrid vram_floor < gpu vram_floor");
+            log.check(p_hyb.kv_elastic_reclaimable_bytes > p_gpu.kv_elastic_reclaimable_bytes,
                       "inv3_spill_dominance",
-                      "nc_mxfp4 hybrid avg slots (" + std::to_string(avg_resident_slots(p_hyb)) +
-                          ") < gpu avg slots (" + std::to_string(avg_resident_slots(p_gpu)) + ")");
-            log.check(p_hyb.kv_elastic_reclaimable_bytes >= p_gpu.kv_elastic_reclaimable_bytes,
-                      "inv3_spill_dominance", "nc_mxfp4 hybrid reclaimable < gpu reclaimable");
+                      "nc_mxfp4 hybrid reclaimable (" +
+                          std::to_string(p_hyb.kv_elastic_reclaimable_bytes / k_mib) +
+                          " MiB) <= gpu reclaimable (" +
+                          std::to_string(p_gpu.kv_elastic_reclaimable_bytes / k_mib) + " MiB)");
+            const std::size_t hyb_budget =
+                p_hyb.cards[0].expert_vram_bytes + p_hyb.cards[0].vram_floor_bytes;
+            const std::size_t gpu_budget =
+                p_gpu.cards[0].expert_vram_bytes + p_gpu.cards[0].vram_floor_bytes;
+            const std::size_t slab_tol =
+                nc.footprint.moe_layers.size() * nc.footprint.moe_layers[0].expert_slab_bytes;
+            log.check(hyb_budget + slab_tol >= gpu_budget, "inv3_spill_dominance",
+                      "nc_mxfp4 hybrid expert_vram+floor (" + std::to_string(hyb_budget / k_mib) +
+                          " MiB) fell behind gpu (" + std::to_string(gpu_budget / k_mib) + " MiB)");
         }
 
         gpu::PlanRequest r_q6 = r_hyb;
@@ -1246,17 +1250,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
                     "/slots=" + std::to_string(max_slots);
 
                 {
-                    KvPoolConfig cfg{};
-                    cfg.page_tokens = k_page_tokens;
-                    cfg.min_prefix_align_tokens = k_page_tokens;
-                    cfg.max_slots = max_slots;
-                    cfg.reserved_max_pages = 1024;
-                    cfg.mapped_pages = 1024;
-                    cfg.grow_step_pages = 64;
-                    cfg.checkpoint_slots = 4;
-                    cfg.branch_mode = bmode;
-                    cfg.kv_format = fmt;
-                    KvPool pool(cfg);
+                    KvPool pool(make_kv_pool_cfg(fmt, bmode, max_slots, 1024, 64, 4));
 
                     const auto turn1 = make_seq(k_turn1_tokens, 1000);
                     const int32_t s1 = pool.admit_slot(1, {}, k_turn1_pages, 0);
@@ -1301,17 +1295,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
                 }
 
                 if (max_slots >= 4) {
-                    KvPoolConfig cfg{};
-                    cfg.page_tokens = k_page_tokens;
-                    cfg.min_prefix_align_tokens = k_page_tokens;
-                    cfg.max_slots = max_slots;
-                    cfg.reserved_max_pages = 1024;
-                    cfg.mapped_pages = 1024;
-                    cfg.grow_step_pages = 64;
-                    cfg.checkpoint_slots = 4;
-                    cfg.branch_mode = bmode;
-                    cfg.kv_format = fmt;
-                    KvPool pool(cfg);
+                    KvPool pool(make_kv_pool_cfg(fmt, bmode, max_slots, 1024, 64, 4));
 
                     constexpr int k_shared_toks = 2048;
                     constexpr int k_shared_pages = k_shared_toks / k_page_tokens;
@@ -1373,17 +1357,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
                 }
 
                 {
-                    KvPoolConfig cfg{};
-                    cfg.page_tokens = k_page_tokens;
-                    cfg.min_prefix_align_tokens = k_page_tokens;
-                    cfg.max_slots = std::max(2, max_slots);
-                    cfg.reserved_max_pages = 160;
-                    cfg.mapped_pages = 160;
-                    cfg.grow_step_pages = 16;
-                    cfg.checkpoint_slots = 3;
-                    cfg.branch_mode = bmode;
-                    cfg.kv_format = fmt;
-                    KvPool pool(cfg);
+                    KvPool pool(make_kv_pool_cfg(fmt, bmode, std::max(2, max_slots), 160, 16, 3));
 
                     const auto pc = make_seq(1024, 5000);
                     const std::span<const int32_t> parent_p(pc.data(), 512);
@@ -1425,17 +1399,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
                 }
 
                 {
-                    KvPoolConfig cfg{};
-                    cfg.page_tokens = k_page_tokens;
-                    cfg.min_prefix_align_tokens = k_page_tokens;
-                    cfg.max_slots = std::max(2, max_slots);
-                    cfg.reserved_max_pages = 256;
-                    cfg.mapped_pages = 256;
-                    cfg.grow_step_pages = 32;
-                    cfg.checkpoint_slots = 2;
-                    cfg.branch_mode = bmode;
-                    cfg.kv_format = fmt;
-                    KvPool pool(cfg);
+                    KvPool pool(make_kv_pool_cfg(fmt, bmode, std::max(2, max_slots), 256, 32, 2));
                     const int initial_free = pool.stats().free_pages;
 
                     const auto p512 = make_seq(512, 8000);
@@ -1502,20 +1466,14 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
         solo_in.kv_grow = true;
         const plan::PoolPlanResult solo_plan = plan::pool(solo_in);
 
-        KvPoolConfig coupled_cfg{};
-        coupled_cfg.page_tokens = k_page_tokens;
-        coupled_cfg.min_prefix_align_tokens = k_page_tokens;
-        coupled_cfg.max_slots = solo_plan.pool.max_slots;
-        coupled_cfg.reserved_max_pages = 1024;
-        coupled_cfg.mapped_pages = 1024;
-        coupled_cfg.grow_step_pages = 64;
-        coupled_cfg.checkpoint_slots = solo_plan.pool.checkpoint_slots;
-        coupled_cfg.branch_mode = models::BranchMode::checkpointed;
-        coupled_cfg.kv_format = fmt;
-        KvPool coupled_pool(coupled_cfg);
+        KvPool coupled_pool(make_kv_pool_cfg(fmt, models::BranchMode::checkpointed,
+                                             solo_plan.pool.max_slots, 1024, 64,
+                                             solo_plan.pool.checkpoint_slots));
 
         const auto turn1 = make_seq(k_turn1_tokens, 6000);
         const int32_t s1 = coupled_pool.admit_slot(1, {}, k_turn1_pages, 0);
+        log.check(s1 >= 0, "inv6_coupled_solo_plan_reuse",
+                  "kv=" + std::string(fmt_name) + ": solo coupled admit failed");
         if (s1 >= 0) {
             (void)coupled_pool.seal_pages(s1, turn1, {}, false);
             (void)coupled_pool.attach_checkpoint(s1, turn1, {}, false);

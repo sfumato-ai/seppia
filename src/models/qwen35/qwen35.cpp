@@ -314,7 +314,7 @@ uint8_t Qwen35Runtime::current_step_flags(bool paged, bool has_mods, bool has_ma
                                           bool draft_ctx_proj) const noexcept {
     uint8_t f = 0;
     if (paged) f |= k_step_flag_paged;
-    if (state_->has_cvec_steer) f |= k_step_flag_cvec_steer;
+    if (edit_plan_.is_active()) f |= k_step_flag_cvec_steer;
     if (has_mods) f |= k_step_flag_has_modifiers;
     if (has_mask) f |= k_step_flag_has_bitmask;
     if (draft_ctx_proj) f |= k_step_flag_draft_ctx_proj;
@@ -361,33 +361,6 @@ void Qwen35Runtime::ensure_taps_capacity(int rows, int slots) {
     state_->dev_taps = reinterpret_cast<uint16_t*>(state_->taps_arena.data());
     state_->taps_capacity_rows = new_rows;
     state_->taps_capacity_slots = new_slots;
-}
-
-void Qwen35Runtime::ensure_cvec_uploaded() {
-    state_->cvec_dirs.assign(static_cast<std::size_t>(model_.num_layers), nullptr);
-    state_->has_cvec_steer = false;
-    if (!edit_plan_.is_active()) return;
-
-    const std::size_t vec_bytes = static_cast<std::size_t>(model_.hidden) * sizeof(float);
-    int active_layers = 0;
-    for (int il = 0; il < model_.num_layers && il < static_cast<int>(edit_plan_.mlp.size()); ++il) {
-        if (edit_plan_.mlp[static_cast<std::size_t>(il)].has_steer()) ++active_layers;
-    }
-    if (active_layers == 0) return;
-
-    const std::size_t stride = math::align_up(vec_bytes, model::k_align_bytes);
-    state_->cvec_arena = cuda::Arena(static_cast<std::size_t>(active_layers) * stride);
-    auto* base = static_cast<std::byte*>(state_->cvec_arena.data());
-    int cursor = 0;
-    for (int il = 0; il < model_.num_layers && il < static_cast<int>(edit_plan_.mlp.size()); ++il) {
-        const edit::Visit& v = edit_plan_.mlp[static_cast<std::size_t>(il)];
-        if (!v.has_steer()) continue;
-        float* dst = reinterpret_cast<float*>(base + static_cast<std::size_t>(cursor++) * stride);
-        CUDA_CHECK(cudaMemcpyAsync(dst, v.steer_vec, vec_bytes, cudaMemcpyHostToDevice,
-                                   stream_.get()));
-        state_->cvec_dirs[static_cast<std::size_t>(il)] = dst;
-    }
-    state_->has_cvec_steer = true;
 }
 
 void Qwen35Runtime::wait_step_in_consumed() {

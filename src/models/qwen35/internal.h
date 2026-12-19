@@ -414,10 +414,6 @@ struct State {
     int taps_capacity_slots = 0;
     cuda::Arena mrope_arena;
 
-    cuda::Arena cvec_arena;
-    std::vector<const float*> cvec_dirs;
-    bool has_cvec_steer = false;
-
     StepIoBuffer step_io{};
     cuda::PinnedHost prefill_tok_pinned;
     std::array<int32_t*, 2> host_prefill_tokens{nullptr, nullptr};
@@ -598,7 +594,6 @@ class Qwen35Runtime final : public ModelRuntime {
     void ensure_decode_scratch();
     void ensure_prefill_scratch(int chunk_tokens, int max_kv_len);
     void ensure_taps_capacity(int rows, int slots);
-    void ensure_cvec_uploaded();
     void ensure_pool_initialized();
     void wait_step_in_consumed();
     void stage_embed_if_host(std::span<const int32_t> tokens, Stream stream);

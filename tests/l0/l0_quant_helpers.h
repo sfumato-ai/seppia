@@ -292,6 +292,7 @@ struct DenseMat {
     weights::DenseFormat fmt = weights::DenseFormat::bf16;
     int group_elems = 0;
     bool has_zeros = false;
+    float global_scale = 1.0f;
     std::vector<double> ref_vals;
     std::vector<uint8_t> raw_host;
     std::vector<float> row_scales;
@@ -310,6 +311,7 @@ struct DenseMat {
         d.cols = cols;
         d.group_elems = group_elems;
         d.format = fmt;
+        d.global_scale = global_scale;
         return d;
     }
 
@@ -420,6 +422,64 @@ inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fm
         m.data.emplace(as_bytes_vec(words));
         m.scales.emplace(as_bytes_vec(scales));
         if (with_zeros) m.zeros.emplace(zeros);
+    } else if (fmt == weights::DenseFormat::mxfp8) {
+        const int sc_cols = (cols + 31) / 32;
+        std::vector<uint8_t> codes(sz(rows, cols));
+        std::vector<uint8_t> sc(sz(rows, sc_cols));
+        for (uint8_t& s : sc) s = static_cast<uint8_t>(124 + (rng.next() % 5));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 1.2));
+                codes[sz(r, cols) + sz(c)] = code;
+                const float s = ue8m0_to_f32(sc[sz(r, sc_cols) + sz(c >> 5)]);
+                m.ref_vals[sz(r, cols) + sz(c)] =
+                    static_cast<double>(fp8_e4m3_to_f32(code)) * static_cast<double>(s);
+            }
+        }
+        m.data.emplace(codes);
+        m.scales.emplace(sc);
+    } else if (fmt == weights::DenseFormat::fp8_block) {
+        const int sc_rows = (rows + 127) / 128;
+        const int sc_cols = (cols + 127) / 128;
+        std::vector<uint8_t> codes(sz(rows, cols));
+        std::vector<float> sc(sz(sc_rows, sc_cols));
+        for (float& v : sc) v = static_cast<float>(rng.uniform(0.05, 0.25));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 1.2));
+                codes[sz(r, cols) + sz(c)] = code;
+                m.ref_vals[sz(r, cols) + sz(c)] =
+                    static_cast<double>(fp8_e4m3_to_f32(code)) *
+                    static_cast<double>(sc[sz(r >> 7, sc_cols) + sz(c >> 7)]);
+            }
+        }
+        m.data.emplace(codes);
+        m.scales.emplace(as_bytes_vec(sc));
+    } else if (fmt == weights::DenseFormat::nvfp4) {
+        m.global_scale = 0.25f;
+        const int sc_cols = cols / 16;
+        std::vector<uint8_t> codes(sz(rows, cols / 2));
+        std::vector<uint8_t> sc(sz(rows, sc_cols));
+        for (int r = 0; r < rows; ++r) {
+            for (int sb = 0; sb < sc_cols; ++sb) {
+                const uint8_t sb_byte =
+                    f32_to_e4m3(static_cast<float>(rng.uniform(0.25, 2.0))) & 0x7Fu;
+                sc[sz(r, sc_cols) + sz(sb)] = sb_byte;
+                const double s = static_cast<double>(fp8_e4m3_to_f32(sb_byte)) *
+                                 static_cast<double>(m.global_scale) * 0.5;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t lo = static_cast<uint8_t>(rng.next() & 0xFu);
+                    const uint8_t hi = static_cast<uint8_t>(rng.next() & 0xFu);
+                    codes[sz(r, cols / 2) + sz(sb * 8 + j)] = static_cast<uint8_t>(lo | (hi << 4));
+                    m.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j + 0)] =
+                        static_cast<double>(kernels::mxfp4_value(lo)) * s;
+                    m.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j + 1)] =
+                        static_cast<double>(kernels::mxfp4_value(hi)) * s;
+                }
+            }
+        }
+        m.data.emplace(codes);
+        m.scales.emplace(sc);
     } else {
         const weights::Storage st = gguf_storage_of(fmt);
         const std::size_t row_bytes = weights::storage_bytes(st, sz(cols)).value();
@@ -467,6 +527,21 @@ inline DenseMat make_q8_split_dense(Rng& rng, int rows, int cols, double sd) {
     m.data.emplace(qs);
     m.scales.emplace(ds);
     return m;
+}
+
+inline std::vector<double> matmul_ref(const std::vector<float>& x, int m, int k,
+                                      const std::vector<double>& w, int n) {
+    std::vector<double> out(sz(m, n), 0.0);
+    for (int mi = 0; mi < m; ++mi) {
+        for (int r = 0; r < n; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < k; ++c) {
+                s += static_cast<double>(x[sz(mi, k) + sz(c)]) * w[sz(r, k) + sz(c)];
+            }
+            out[sz(mi, n) + sz(r)] = s;
+        }
+    }
+    return out;
 }
 
 }  // namespace seppia::test::l0

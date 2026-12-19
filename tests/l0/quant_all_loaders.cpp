@@ -33,95 +33,6 @@ using namespace seppia::test::l0;
 namespace kdense = seppia::kernels::dense;
 namespace kmoe = seppia::kernels::moe;
 
-struct MxDense {
-    int rows = 0;
-    int cols = 0;
-    weights::DenseFormat fmt = weights::DenseFormat::mxfp8;
-    float global_scale = 1.0f;
-    std::vector<double> ref_vals;
-    std::optional<DeviceArray<uint8_t>> data;
-    std::optional<DeviceArray<uint8_t>> scales;
-
-    weights::Dense desc() const noexcept {
-        weights::Dense w{};
-        w.data = data->get();
-        w.scales = scales ? scales->get() : nullptr;
-        w.rows = rows;
-        w.cols = cols;
-        w.format = fmt;
-        w.global_scale = global_scale;
-        return w;
-    }
-};
-
-MxDense make_mx_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt) {
-    MxDense h{};
-    h.rows = rows;
-    h.cols = cols;
-    h.fmt = fmt;
-    h.ref_vals.resize(sz(rows, cols));
-    if (fmt == weights::DenseFormat::mxfp8) {
-        const int sc_cols = (cols + 31) / 32;
-        std::vector<uint8_t> codes(sz(rows, cols));
-        std::vector<uint8_t> sc(sz(rows, sc_cols));
-        for (uint8_t& s : sc) s = static_cast<uint8_t>(124 + (rng.next() % 5));
-        for (int r = 0; r < rows; ++r) {
-            for (int c = 0; c < cols; ++c) {
-                const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 1.2));
-                codes[sz(r, cols) + sz(c)] = code;
-                const float s = ue8m0_to_f32(sc[sz(r, sc_cols) + sz(c >> 5)]);
-                h.ref_vals[sz(r, cols) + sz(c)] =
-                    static_cast<double>(fp8_e4m3_to_f32(code)) * static_cast<double>(s);
-            }
-        }
-        h.data.emplace(codes);
-        h.scales.emplace(sc);
-    } else if (fmt == weights::DenseFormat::fp8_block) {
-        const int sc_rows = (rows + 127) / 128;
-        const int sc_cols = (cols + 127) / 128;
-        std::vector<uint8_t> codes(sz(rows, cols));
-        std::vector<float> sc(sz(sc_rows, sc_cols));
-        for (float& v : sc) v = static_cast<float>(rng.uniform(0.05, 0.25));
-        for (int r = 0; r < rows; ++r) {
-            for (int c = 0; c < cols; ++c) {
-                const uint8_t code = f32_to_e4m3(static_cast<float>(rng.normal() * 1.2));
-                codes[sz(r, cols) + sz(c)] = code;
-                h.ref_vals[sz(r, cols) + sz(c)] =
-                    static_cast<double>(fp8_e4m3_to_f32(code)) *
-                    static_cast<double>(sc[sz(r >> 7, sc_cols) + sz(c >> 7)]);
-            }
-        }
-        h.data.emplace(codes);
-        h.scales.emplace(as_bytes_vec(sc));
-    } else {
-        h.global_scale = 0.25f;
-        const int sc_cols = cols / 16;
-        std::vector<uint8_t> codes(sz(rows, cols / 2));
-        std::vector<uint8_t> sc(sz(rows, sc_cols));
-        for (int r = 0; r < rows; ++r) {
-            for (int sb = 0; sb < sc_cols; ++sb) {
-                const uint8_t sb_byte =
-                    f32_to_e4m3(static_cast<float>(rng.uniform(0.25, 2.0))) & 0x7Fu;
-                sc[sz(r, sc_cols) + sz(sb)] = sb_byte;
-                const double s = static_cast<double>(fp8_e4m3_to_f32(sb_byte)) *
-                                 static_cast<double>(h.global_scale) * 0.5;
-                for (int j = 0; j < 8; ++j) {
-                    const uint8_t lo = static_cast<uint8_t>(rng.next() & 0xFu);
-                    const uint8_t hi = static_cast<uint8_t>(rng.next() & 0xFu);
-                    codes[sz(r, cols / 2) + sz(sb * 8 + j)] = static_cast<uint8_t>(lo | (hi << 4));
-                    h.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j + 0)] =
-                        static_cast<double>(kernels::mxfp4_value(lo)) * s;
-                    h.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j + 1)] =
-                        static_cast<double>(kernels::mxfp4_value(hi)) * s;
-                }
-            }
-        }
-        h.data.emplace(codes);
-        h.scales.emplace(sc);
-    }
-    return h;
-}
-
 float decode_mcg_state(uint32_t s) noexcept {
     const uint32_t x = ((s * weights::k_exl3_mcg_mult) & 0x8FFF8FFFu) ^ 0x3B603B60u;
     const float lo = f16_to_f32(static_cast<uint16_t>(x & 0xFFFFu));
@@ -198,21 +109,6 @@ std::vector<double> reconstruct_exl3_ref(const std::vector<uint32_t>& trellis,
     return w_nk;
 }
 
-std::vector<double> matmul_ref(const std::vector<float>& x, int m, int k,
-                               const std::vector<double>& w, int n) {
-    std::vector<double> out(sz(m, n), 0.0);
-    for (int mi = 0; mi < m; ++mi) {
-        for (int r = 0; r < n; ++r) {
-            double s = 0.0;
-            for (int c = 0; c < k; ++c) {
-                s += static_cast<double>(x[sz(mi, k) + sz(c)]) * w[sz(r, k) + sz(c)];
-            }
-            out[sz(mi, n) + sz(r)] = s;
-        }
-    }
-    return out;
-}
-
 void run_linear_parity(const GpuContext& gpu, Rng& rng, const char* tag, const weights::Dense& w,
                        const std::vector<double>& ref_w, double max_rel) {
     nn::Linear lin{};
@@ -257,26 +153,22 @@ void test_all11_linear_and_slice_rows(const GpuContext& gpu, Rng& rng) {
         run_linear_parity(gpu, rng, tag, *sl_opt, sub_ref, max_rel);
     };
 
-    for (F fmt : {F::bf16, F::fp8, F::mxfp4, F::q4_k, F::q5_k, F::q6_k, F::iq4_xs}) {
+    for (F fmt : {F::bf16, F::fp8, F::fp8_block, F::mxfp8, F::nvfp4, F::mxfp4, F::q4_k, F::q5_k,
+                  F::q6_k, F::iq4_xs}) {
         const DenseMat dm = make_dense(rng, k_rows, k_cols, fmt, 0.25);
         const std::string nm(weights::name_of(fmt));
-        run_linear_parity(gpu, rng, nm.c_str(), dm.desc(), dm.ref_vals, 2.5e-2);
-        check_slice(("slice_" + nm).c_str(), dm.desc(), dm.ref_vals, 16, 64, 2.5e-2);
+        const double max_rel =
+            (fmt == F::fp8_block || fmt == F::mxfp8 || fmt == F::nvfp4) ? 3.0e-2 : 2.5e-2;
+        run_linear_parity(gpu, rng, nm.c_str(), dm.desc(), dm.ref_vals, max_rel);
+        if (fmt != F::fp8_block) {
+            check_slice(("slice_" + nm).c_str(), dm.desc(), dm.ref_vals, 16, 64, max_rel);
+        }
     }
 
     {
         const DenseMat q8 = make_q8_split_dense(rng, k_rows, k_cols, 0.25);
         run_linear_parity(gpu, rng, "q8_0_split", q8.desc(), q8.ref_vals, 2.5e-2);
         check_slice("slice_q8_0", q8.desc(), q8.ref_vals, 16, 64, 2.5e-2);
-    }
-
-    for (F fmt : {F::fp8_block, F::mxfp8, F::nvfp4}) {
-        const MxDense mx = make_mx_dense(rng, k_rows, k_cols, fmt);
-        const std::string nm(weights::name_of(fmt));
-        run_linear_parity(gpu, rng, nm.c_str(), mx.desc(), mx.ref_vals, 3.0e-2);
-        if (fmt != F::fp8_block) {
-            check_slice(("slice_" + nm).c_str(), mx.desc(), mx.ref_vals, 16, 64, 3.0e-2);
-        }
     }
 
     {

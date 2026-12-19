@@ -346,6 +346,8 @@ def compare_against_baseline(
         return [
             f"baseline schema_version={baseline_doc.get('schema_version')!r} != {SCHEMA_VERSION}"
         ]
+    if baseline_doc.get("dry_run"):
+        return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
     base_cases = baseline_doc.get("cases")
     if not isinstance(base_cases, dict) or not base_cases:
         return ["baseline JSON missing non-empty 'cases' object"]
@@ -715,6 +717,47 @@ def _run_two_turn_reuse(
     return res
 
 
+def _is_graph_ok(val: Any, *, required: bool) -> bool:
+    s = str(val or "N/A")
+    if s == "N/A":
+        return not required
+    return s.startswith("ON") and "partial=" not in s
+
+
+def _worst_graph(a: Any, b: Any, *, required: bool) -> str:
+    return str(a) if not _is_graph_ok(a, required=required) else str(b)
+
+
+def _worst_reuse(a: Any, b: Any) -> str:
+    return str(a) if str(a) not in ("extend", "checkpoint", "parked") else str(b)
+
+
+def _merge_two_turn_pair(
+    model_id: str,
+    kv_format: str,
+    key_a: str,
+    ra: dict[str, Any],
+    key_b: str,
+    rb: dict[str, Any],
+    *,
+    include_reuse: bool = True,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "model_id": model_id,
+        "kv_format": kv_format,
+        "prefill_tok_s": min(ra["prefill_tok_s"], rb["prefill_tok_s"]),
+        "decode_tok_s": min(ra["decode_tok_s"], rb["decode_tok_s"]),
+        "decode_graph": _worst_graph(ra["decode_graph"], rb["decode_graph"], required=True),
+        "spec_graph": _worst_graph(ra.get("spec_graph", "N/A"), rb.get("spec_graph", "N/A"), required=False),
+        "perf_warns": sorted(set(ra["perf_warns"] + rb["perf_warns"])),
+        "sub_cases": {key_a: ra, key_b: rb},
+    }
+    if include_reuse:
+        out["reuse_mode"] = _worst_reuse(ra["reuse_mode"], rb["reuse_mode"])
+        out["reused_pct"] = min(ra["reused_pct"], rb["reused_pct"])
+    return out
+
+
 def _run_case(
     spec: dict[str, Any],
     *,
@@ -767,17 +810,7 @@ def _run_case(
         r42 = _run_two_turn_reuse(
             seppia_bin, manifest["qwen4_iq4xs"], ["--quant", "kv=seal42", "--ctx", "65536", "--strict-fastpath"], port, "seal42", "qwen4_iq4xs"
         )
-        return {
-            "model_id": "qwen4_iq4xs",
-            "kv_format": "seal4+seal42",
-            "reuse_mode": r4["reuse_mode"] if r4["reuse_mode"] != "none" else r42["reuse_mode"],
-            "reused_pct": min(r4["reused_pct"], r42["reused_pct"]),
-            "prefill_tok_s": min(r4["prefill_tok_s"], r42["prefill_tok_s"]),
-            "decode_tok_s": min(r4["decode_tok_s"], r42["decode_tok_s"]),
-            "decode_graph": r4["decode_graph"] if r4["decode_graph"].startswith("ON") else r42["decode_graph"],
-            "perf_warns": sorted(set(r4["perf_warns"] + r42["perf_warns"])),
-            "sub_cases": {"seal4": r4, "seal42": r42},
-        }
+        return _merge_two_turn_pair("qwen4_iq4xs", "seal4+seal42", "seal4", r4, "seal42", r42)
 
     if cid == "A5_kv_k8v4_tq4":
         rk = _run_two_turn_reuse(
@@ -786,17 +819,7 @@ def _run_case(
         rt = _run_two_turn_reuse(
             seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=tq4", "--ctx", "32768", "--strict-fastpath"], port, "tq4", "inkling2_q4km"
         )
-        return {
-            "model_id": "inkling2_q4km",
-            "kv_format": "k8v4+tq4",
-            "reuse_mode": rk["reuse_mode"] if rk["reuse_mode"] != "none" else rt["reuse_mode"],
-            "reused_pct": min(rk["reused_pct"], rt["reused_pct"]),
-            "prefill_tok_s": min(rk["prefill_tok_s"], rt["prefill_tok_s"]),
-            "decode_tok_s": min(rk["decode_tok_s"], rt["decode_tok_s"]),
-            "decode_graph": rk["decode_graph"] if rk["decode_graph"].startswith("ON") else rt["decode_graph"],
-            "perf_warns": sorted(set(rk["perf_warns"] + rt["perf_warns"])),
-            "sub_cases": {"k8v4": rk, "tq4": rt},
-        }
+        return _merge_two_turn_pair("inkling2_q4km", "k8v4+tq4", "k8v4", rk, "tq4", rt)
 
     if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
         budget_gb = 20 if cid == "B1_tight_20g_qwen4" else 12
@@ -837,14 +860,9 @@ def _run_case(
             "fp8",
             "mistral5_q4kxl",
         )
-        return {
-            "model_id": "mistral5_mxfp4+q4kxl",
-            "decode_tok_s": min(r_mx["decode_tok_s"], r_q4["decode_tok_s"]),
-            "prefill_tok_s": min(r_mx["prefill_tok_s"], r_q4["prefill_tok_s"]),
-            "decode_graph": r_mx["decode_graph"],
-            "perf_warns": sorted(set(r_mx["perf_warns"] + r_q4["perf_warns"])),
-            "sub_cases": {"mxfp4_12g": r_mx, "q4kxl_24g": r_q4},
-        }
+        return _merge_two_turn_pair(
+            "mistral5_mxfp4+q4kxl", "fp8", "mxfp4_12g", r_mx, "q4kxl_24g", r_q4
+        )
 
     if cid == "C1_batch3_kvgrow_identity":
         extra = [
@@ -882,6 +900,15 @@ def _run_case(
 
     if cid == "D1_quant_lora_ctrlvec":
         probe_prompt = "State 17 * 23 as a single integer and nothing else."
+        warns: list[str] = []
+
+        def run_probe(model_path: Path, extra_args: list[str]) -> str:
+            with managed_server(seppia_bin, model_path, ["--ctx", "8192", *extra_args], port) as (url, log_path):
+                out_text = _chat_completion(url, probe_prompt, max_tokens=32)
+                log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            warns.extend(parse_perf_lines(log_text)["perf_warns"])
+            return out_text
+
         with tempfile.TemporaryDirectory(prefix="seppia_gate_d1_") as tmp_s:
             tmp = Path(tmp_s)
             lora_zero = write_synthetic_lora_safetensors(tmp / "lora_zero", zero_delta=True)
@@ -889,26 +916,21 @@ def _run_case(
             cv_path = tmp / "ctrlvec.gguf"
             write_synthetic_control_vector_gguf(cv_path)
 
-            with managed_server(seppia_bin, manifest["qwen36_fp8_or_nvfp4"], ["--ctx", "8192"], port) as (url, _):
-                base_q36 = _chat_completion(url, probe_prompt, max_tokens=32)
-            with managed_server(seppia_bin, manifest["qwen36_fp8_or_nvfp4"], ["--ctx", "8192", "--lora", f"{lora_zero}:1.0"], port) as (url, _):
-                zero_q36 = _chat_completion(url, probe_prompt, max_tokens=32)
-            with managed_server(seppia_bin, manifest["qwen36_fp8_or_nvfp4"], ["--ctx", "8192", "--lora", f"{lora_active}:1.0"], port) as (url, _):
-                act_q36 = _chat_completion(url, probe_prompt, max_tokens=32)
-
-            with managed_server(seppia_bin, manifest["qwen4_iq4xs"], ["--ctx", "8192"], port) as (url, _):
-                base_q4 = _chat_completion(url, probe_prompt, max_tokens=32)
-            with managed_server(seppia_bin, manifest["qwen4_iq4xs"], ["--ctx", "8192", "--control-vector", f"{cv_path}:0.0"], port) as (url, _):
-                zero_cv = _chat_completion(url, probe_prompt, max_tokens=32)
-            with managed_server(seppia_bin, manifest["qwen4_iq4xs"], ["--ctx", "8192", "--control-vector", f"{cv_path}:0.5"], port) as (url, _):
-                act_cv = _chat_completion(url, probe_prompt, max_tokens=32)
+            q36 = manifest["qwen36_fp8_or_nvfp4"]
+            q4 = manifest["qwen4_iq4xs"]
+            base_q36 = run_probe(q36, [])
+            zero_q36 = run_probe(q36, ["--lora", f"{lora_zero}:1.0"])
+            act_q36 = run_probe(q36, ["--lora", f"{lora_active}:1.0"])
+            base_q4 = run_probe(q4, [])
+            zero_cv = run_probe(q4, ["--control-vector", f"{cv_path}:0.0"])
+            act_cv = run_probe(q4, ["--control-vector", f"{cv_path}:0.5"])
 
         return {
             "lora_zero_delta_exact": base_q36 == zero_q36 and bool(base_q36.strip()),
             "lora_active_ok": bool(act_q36.strip()),
             "ctrlvec_zero_delta_exact": base_q4 == zero_cv and bool(base_q4.strip()),
             "ctrlvec_active_ok": bool(act_cv.strip()),
-            "perf_warns": [],
+            "perf_warns": sorted(set(warns)),
         }
 
     if cid == "E1_mem_leak_and_quality":
@@ -977,7 +999,42 @@ def _run_case(
                 m_tt = TRUETOK_SCORE_RE.search(tt.stdout)
                 if m_tt:
                     out["truetok_core_score"] = float(m_tt.group(1))
-            if with_nsys and shutil.which("nsys"):
+            if with_nsys:
+                trace_prefix = Path(tmp_s) / "e1_nsys"
+                nsys_p = subprocess.run(
+                    [
+                        str(ROOT / "scripts" / "profile_nsys.sh"),
+                        "-o", str(trace_prefix),
+                        "--",
+                        str(seppia_bin),
+                        "bench",
+                        str(manifest["qwen4_iq4xs"]),
+                        "--drafter", "dflash2",
+                        "--drafter-path", str(manifest["qwen4_dflash2"]),
+                        "--suite", "smoke",
+                        "--limit", "1",
+                        "--runs", "1",
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                sqlite_path = Path(f"{trace_prefix}.sqlite")
+                if nsys_p.returncode != 0 or not sqlite_path.is_file():
+                    raise RuntimeError(f"profile_nsys.sh failed (rc={nsys_p.returncode}): {nsys_p.stderr[-400:]}")
+                bud_p = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts" / "check_nsys_budget.py"),
+                        "--sqlite", str(sqlite_path),
+                        "--strict",
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                if bud_p.returncode != 0:
+                    raise RuntimeError(f"check_nsys_budget.py failed (rc={bud_p.returncode}): {bud_p.stderr[-400:]}")
                 out["nsys_checked"] = True
             return out
 
@@ -1090,6 +1147,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_truetok and not args.dry_run and not shutil.which("truetok"):
         print("ERROR: --require-truetok set but 'truetok' is not in PATH", file=sys.stderr)
         return 2
+    if args.with_nsys and not args.dry_run and not shutil.which("nsys") and not Path("/usr/local/cuda/bin/nsys").is_file():
+        print("ERROR: --with-nsys set but 'nsys' is not installed", file=sys.stderr)
+        return 2
 
     baseline_doc: dict[str, Any] | None = None
     if args.compare_baseline:
@@ -1146,11 +1206,10 @@ def main(argv: list[str] | None = None) -> int:
             cases=cases_out,
             failures=[],
         )
-        for out_p in (args.out, args.record_baseline):
-            if out_p:
-                p = Path(out_p)
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        if args.out:
+            p = Path(args.out)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         print(f"RELEASE GATE DRY-RUN OK: {len(runnable)} planned, {len(skipped)} skipped (tier={args.tier})")
         return 0
 

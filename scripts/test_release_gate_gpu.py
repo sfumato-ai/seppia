@@ -206,6 +206,31 @@ class ReleaseGateGpuTests(unittest.TestCase):
         del c["C1_batch3_kvgrow_identity"]
         self.assertTrue(any("missing from current run" in f for f in gate.compare_against_baseline(c, SAMPLE_BASELINE)))
 
+        # 12. Dry-run baseline JSON must be rejected fail-closed
+        dry_base = dict(SAMPLE_BASELINE, dry_run=True)
+        self.assertTrue(any("dry-run" in f for f in gate.compare_against_baseline(clone(), dry_base)))
+
+    def test_merge_two_turn_pair_fails_closed_on_second_subcase(self) -> None:
+        good = {
+            "reuse_mode": "extend",
+            "reused_pct": 99.1,
+            "prefill_tok_s": 10000.0,
+            "decode_tok_s": 120.0,
+            "decode_graph": "ON(replays=64)",
+            "spec_graph": "ON(replays=16)",
+            "perf_warns": [],
+        }
+        bad_graph = dict(good, decode_graph="OFF(eager_fallback)")
+        merged_g = gate._merge_two_turn_pair("m", "a+b", "a", good, "b", bad_graph)
+        self.assertEqual(merged_g["decode_graph"], "OFF(eager_fallback)")
+        self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A4_kv_seal4_seal42", merged_g)))
+
+        bad_reuse = dict(good, reuse_mode="none", reused_pct=0.0)
+        merged_r = gate._merge_two_turn_pair("m", "a+b", "a", good, "b", bad_reuse)
+        self.assertEqual(merged_r["reuse_mode"], "none")
+        self.assertEqual(merged_r["reused_pct"], 0.0)
+        self.assertTrue(any("reuse_mode" in f for f in gate.evaluate_case_floors("A5_kv_k8v4_tq4", merged_r)))
+
     def test_release_fail_closed_vs_quick_allow_missing_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="seppia_test_gate_") as tmp_s:
             tmp = Path(tmp_s)

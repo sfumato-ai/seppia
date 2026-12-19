@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -156,7 +157,7 @@ std::vector<double> ink_attend_ref(const std::vector<float>& q, const std::vecto
                 const int dist = qp - kp;
                 const bool valid = kp >= 0 && dist >= 0 && (window == 0 || dist < window);
                 if (!valid) {
-                    scores[static_cast<std::size_t>(j)] = -INFINITY;
+                    scores[static_cast<std::size_t>(j)] = -std::numeric_limits<double>::infinity();
                     continue;
                 }
                 const std::size_t k_off = (static_cast<std::size_t>(j) * k_ink_hkv + g) * k_ink_d;
@@ -176,7 +177,7 @@ std::vector<double> ink_attend_ref(const std::vector<float>& q, const std::vecto
             std::array<double, k_ink_d> acc{};
             for (int j = 0; j < kv_len; ++j) {
                 const double s = scores[static_cast<std::size_t>(j)];
-                if (s == -INFINITY) continue;
+                if (s == -std::numeric_limits<double>::infinity()) continue;
                 const double e = std::exp(s - mx);
                 den += e;
                 const std::size_t v_off = (static_cast<std::size_t>(j) * k_ink_hkv + g) * k_ink_d;
@@ -190,6 +191,21 @@ std::vector<double> ink_attend_ref(const std::vector<float>& q, const std::vecto
         }
     }
     return out;
+}
+
+std::vector<float> make_ink_proj_gate_sink(Rng& rng, int tokens) {
+    std::vector<float> proj(static_cast<std::size_t>(tokens) * k_ink_r, 0.0f);
+    for (int t = 0; t < tokens; ++t) {
+        for (int c = 0; c < k_ink_hq * k_ink_d; ++c) {
+            proj[static_cast<std::size_t>(t) * k_ink_r + k_ink_off_gate + c] =
+                round_bf16_f32(static_cast<float>(rng.normal()));
+        }
+        for (int h = 0; h < k_ink_hq; ++h) {
+            proj[static_cast<std::size_t>(t) * k_ink_r + k_ink_off_sink + h] =
+                round_bf16_f32(static_cast<float>(rng.normal() * 1.5));
+        }
+    }
+    return proj;
 }
 
 void test_inkling2_all12_kv(const GpuContext& ctx, Rng& rng) {
@@ -234,17 +250,7 @@ void test_inkling2_all12_kv(const GpuContext& ctx, Rng& rng) {
         const auto q_pre = randn_bf16(rng, static_cast<std::size_t>(pre_t) * k_ink_hq * k_ink_d, 1.0);
         const auto rel_pre =
             randn_bf16(rng, static_cast<std::size_t>(pre_t) * k_ink_hq * k_ink_ext, 1.0);
-        std::vector<float> proj_pre(static_cast<std::size_t>(pre_t) * k_ink_r, 0.0f);
-        for (int t = 0; t < pre_t; ++t) {
-            for (int c = 0; c < k_ink_hq * k_ink_d; ++c) {
-                proj_pre[static_cast<std::size_t>(t) * k_ink_r + k_ink_off_gate + c] =
-                    round_bf16_f32(static_cast<float>(rng.normal()));
-            }
-            for (int h = 0; h < k_ink_hq; ++h) {
-                proj_pre[static_cast<std::size_t>(t) * k_ink_r + k_ink_off_sink + h] =
-                    round_bf16_f32(static_cast<float>(rng.normal() * 1.5));
-            }
-        }
+        const auto proj_pre = make_ink_proj_gate_sink(rng, pre_t);
         DeviceArray<uint16_t> dq(to_bf16(q_pre)), drel(to_bf16(rel_pre)),
             dproj_pre(to_bf16(proj_pre)),
             dout_pre(static_cast<std::size_t>(pre_t) * k_ink_hq * k_ink_d);
@@ -475,17 +481,7 @@ void test_inkling2_swa_ring(const GpuContext& ctx, Rng& rng) {
     const auto q_in = randn_bf16(rng, static_cast<std::size_t>(tokens) * k_ink_hq * k_ink_d, 1.0);
     const auto rel_in =
         randn_bf16(rng, static_cast<std::size_t>(tokens) * k_ink_hq * k_ink_ext, 1.0);
-    std::vector<float> proj_in(static_cast<std::size_t>(tokens) * k_ink_r, 0.0f);
-    for (int t = 0; t < tokens; ++t) {
-        for (int c = 0; c < k_ink_hq * k_ink_d; ++c) {
-            proj_in[static_cast<std::size_t>(t) * k_ink_r + k_ink_off_gate + c] =
-                round_bf16_f32(static_cast<float>(rng.normal()));
-        }
-        for (int h = 0; h < k_ink_hq; ++h) {
-            proj_in[static_cast<std::size_t>(t) * k_ink_r + k_ink_off_sink + h] =
-                round_bf16_f32(static_cast<float>(rng.normal() * 1.5));
-        }
-    }
+    const auto proj_in = make_ink_proj_gate_sink(rng, tokens);
     DeviceArray<uint16_t> dq(to_bf16(q_in)), drel(to_bf16(rel_in)), dproj(to_bf16(proj_in)),
         dout(static_cast<std::size_t>(tokens) * k_ink_hq * k_ink_d);
 
@@ -785,17 +781,7 @@ void test_gqa_seal_paged_partial_tail(const GpuContext& ctx, Rng& rng) {
     for (kv::Format fmt :
          {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
         perf::state().reset();
-        const std::size_t k_pb =
-            attn::gqa_seal_k_block_bytes(fmt, shape.head_dim) * shape.kv_heads;
-        const std::size_t v_pb =
-            attn::gqa_seal_v_block_bytes(fmt, shape.head_dim) * shape.kv_heads;
-        const std::size_t aux_pb =
-            attn::gqa_seal_aux_block_bytes(shape.head_dim) * shape.kv_heads;
-        DeviceArray<uint8_t> ck(k_pages * k_pb), cv(k_pages * v_pb), caux(k_pages * aux_pb);
-        DeviceArray<uint16_t> sk(attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2),
-            sv(attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2),
-            wk(attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2),
-            wv(attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2);
+        GqaKvBuffers kv_buf(fmt, k_pages * attn::k_kv_page_tokens, shape);
 
         const std::array<int, 3> chunks = {131, 200, 186};
         int cur = 0;
@@ -808,13 +794,7 @@ void test_gqa_seal_paged_partial_tail(const GpuContext& ctx, Rng& rng) {
             pg.pos0 = cur;
             pg.block_table = d_bt.get();
             pg.max_pages = k_pages;
-            pg.k_cache = ck.get();
-            pg.v_cache = cv.get();
-            pg.aux_cache = caux.get();
-            pg.k_sink = sk.get();
-            pg.v_sink = sv.get();
-            pg.k_win = wk.get();
-            pg.v_win = wv.get();
+            kv_buf.bind(pg, fmt);
             pg.shape = shape;
             attn::gqa_pack_kv_paged(pg, ctx.stream.get());
             cur += c;
@@ -827,13 +807,7 @@ void test_gqa_seal_paged_partial_tail(const GpuContext& ctx, Rng& rng) {
         attn::GqaPrefill gp{};
         gp.q = d_q.get();
         gp.format = fmt;
-        gp.k_cache = ck.get();
-        gp.v_cache = cv.get();
-        gp.aux_cache = caux.get();
-        gp.k_sink = sk.get();
-        gp.v_sink = sv.get();
-        gp.k_win = wk.get();
-        gp.v_win = wv.get();
+        kv_buf.bind(gp, fmt);
         gp.tokens = tail_q;
         gp.pos0 = pos0;
         gp.kv_len = k_total;

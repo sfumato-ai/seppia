@@ -33,72 +33,6 @@ using namespace seppia::test::l0;
 namespace kdense = seppia::kernels::dense;
 namespace ek = seppia::models::deepseek::ek;
 
-struct Nvfp4Base {
-    int rows = 0;
-    int cols = 0;
-    float global_scale = 0.25f;
-    std::vector<double> ref_vals;
-    std::optional<DeviceArray<uint8_t>> data;
-    std::optional<DeviceArray<uint8_t>> scales;
-
-    weights::Dense desc() const noexcept {
-        weights::Dense w{};
-        w.data = data->get();
-        w.scales = scales->get();
-        w.rows = rows;
-        w.cols = cols;
-        w.format = weights::DenseFormat::nvfp4;
-        w.global_scale = global_scale;
-        return w;
-    }
-};
-
-Nvfp4Base make_nvfp4_base(Rng& rng, int rows, int cols) {
-    Nvfp4Base h{};
-    h.rows = rows;
-    h.cols = cols;
-    h.ref_vals.resize(sz(rows, cols));
-    const int sc_cols = cols / 16;
-    std::vector<uint8_t> codes(sz(rows, cols / 2));
-    std::vector<uint8_t> sc(sz(rows, sc_cols));
-    for (int r = 0; r < rows; ++r) {
-        for (int sb = 0; sb < sc_cols; ++sb) {
-            const uint8_t sb_byte =
-                f32_to_e4m3(static_cast<float>(rng.uniform(0.25, 2.0))) & 0x7Fu;
-            sc[sz(r, sc_cols) + sz(sb)] = sb_byte;
-            const double s = static_cast<double>(fp8_e4m3_to_f32(sb_byte)) *
-                             static_cast<double>(h.global_scale) * 0.5;
-            for (int j = 0; j < 8; ++j) {
-                const uint8_t lo = static_cast<uint8_t>(rng.next() & 0xFu);
-                const uint8_t hi = static_cast<uint8_t>(rng.next() & 0xFu);
-                codes[sz(r, cols / 2) + sz(sb * 8 + j)] = static_cast<uint8_t>(lo | (hi << 4));
-                h.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j + 0)] =
-                    static_cast<double>(kernels::mxfp4_value(lo)) * s;
-                h.ref_vals[sz(r, cols) + sz(sb * 16 + 2 * j + 1)] =
-                    static_cast<double>(kernels::mxfp4_value(hi)) * s;
-            }
-        }
-    }
-    h.data.emplace(codes);
-    h.scales.emplace(sc);
-    return h;
-}
-
-std::vector<double> matmul_ref(const std::vector<float>& x, int m, int k,
-                               const std::vector<double>& w, int n) {
-    std::vector<double> out(sz(m, n), 0.0);
-    for (int mi = 0; mi < m; ++mi) {
-        for (int r = 0; r < n; ++r) {
-            double s = 0.0;
-            for (int c = 0; c < k; ++c) {
-                s += static_cast<double>(x[sz(mi, k) + sz(c)]) * w[sz(r, k) + sz(c)];
-            }
-            out[sz(mi, n) + sz(r)] = s;
-        }
-    }
-    return out;
-}
-
 std::vector<float> run_linear(const GpuContext& gpu, const weights::Dense& w,
                               const DeviceArray<uint16_t>& d_x, int m) {
     nn::Linear lin{};
@@ -135,7 +69,8 @@ void verify_quant_lora_fold(const GpuContext& gpu, Rng& rng, const char* tag,
 
     double base_ss = 0.0;
     for (double v : base_ref) base_ss += v * v;
-    const double base_rms = std::sqrt(base_ss / std::max<std::size_t>(base_ref.size(), 1u));
+    const double base_rms =
+        std::sqrt(base_ss / static_cast<double>(std::max<std::size_t>(base_ref.size(), 1u)));
     const double ab_sd = std::sqrt(std::max(base_rms, 0.1) * 0.6 / std::sqrt(static_cast<double>(k_rank)));
     const auto a_f = randn_bf16(rng, sz(k_rank, cols), ab_sd);
     const auto b_f = randn_bf16(rng, sz(rows, k_rank), ab_sd);
@@ -201,8 +136,9 @@ void verify_quant_lora_fold(const GpuContext& gpu, Rng& rng, const char* tag,
     const auto y_restored = run_linear(gpu, base_w, d_x, k_m);
     double restore_drift = 0.0;
     for (std::size_t i = 0; i < y_base.size(); ++i) {
-        restore_drift = std::max(restore_drift,
-                                 std::fabs(static_cast<double>(y_restored[i]) - y_base[i]));
+        restore_drift = std::max(
+            restore_drift,
+            std::fabs(static_cast<double>(y_restored[i]) - static_cast<double>(y_base[i])));
     }
     SEPPIA_TEST_EQ(restore_drift, 0.0);
 
@@ -216,7 +152,7 @@ void test_quantized_lora_folding_and_file_roundtrip(const GpuContext& gpu, Rng& 
     DeviceArray<uint8_t> fold_scratch(std::size_t{4} << 20);
 
     using F = weights::DenseFormat;
-    for (F fmt : {F::bf16, F::fp8, F::mxfp4, F::q4_k, F::q5_k, F::q6_k, F::iq4_xs}) {
+    for (F fmt : {F::bf16, F::fp8, F::nvfp4, F::mxfp4, F::q4_k, F::q5_k, F::q6_k, F::iq4_xs}) {
         const DenseMat dm = make_dense(rng, k_rows, k_cols, fmt, 0.25);
         verify_quant_lora_fold(gpu, rng, std::string(weights::name_of(fmt)).c_str(), dm.desc(),
                                dm.ref_vals, fmt != F::bf16, fold_scratch.get(),
@@ -226,12 +162,6 @@ void test_quantized_lora_folding_and_file_roundtrip(const GpuContext& gpu, Rng& 
     {
         const DenseMat q8 = make_q8_split_dense(rng, k_rows, k_cols, 0.25);
         verify_quant_lora_fold(gpu, rng, "q8_0", q8.desc(), q8.ref_vals, true, fold_scratch.get(),
-                               fold_scratch.bytes());
-    }
-
-    {
-        const Nvfp4Base nv = make_nvfp4_base(rng, k_rows, k_cols);
-        verify_quant_lora_fold(gpu, rng, "nvfp4", nv.desc(), nv.ref_vals, true, fold_scratch.get(),
                                fold_scratch.bytes());
     }
 
@@ -278,7 +208,8 @@ void test_quantized_lora_folding_and_file_roundtrip(const GpuContext& gpu, Rng& 
         double max_diff = 0.0;
         for (std::size_t i = 0; i < got.size(); ++i) {
             max_diff = std::max(
-                max_diff, std::fabs(static_cast<double>(got[i]) - bf16_to_f32(w0_bits[i])));
+                max_diff, std::fabs(static_cast<double>(got[i]) -
+                                    static_cast<double>(bf16_to_f32(w0_bits[i]))));
         }
         SEPPIA_TEST_CHECK(max_diff > 0.05);
         std::printf("  lora_file safetensors roundtrip: fb=%zu max_weight_delta=%.4f\n", fb,
@@ -366,6 +297,11 @@ void test_steering_all5_family_contracts(const GpuContext& gpu, Rng& rng) {
             SEPPIA_TEST_CHECK(vp.has_steer() && vn.has_steer());
             SEPPIA_TEST_EQ(vp.steer_alpha, 1.0f);
             SEPPIA_TEST_EQ(vn.steer_alpha, 1.0f);
+            SEPPIA_TEST_EQ(reinterpret_cast<uintptr_t>(vp.steer_vec) % 16u, uintptr_t{0});
+            SEPPIA_TEST_EQ(reinterpret_cast<uintptr_t>(vn.steer_vec) % 16u, uintptr_t{0});
+            cudaPointerAttributes attr{};
+            CUDA_CHECK(cudaPointerGetAttributes(&attr, vp.steer_vec));
+            SEPPIA_TEST_EQ(attr.type, cudaMemoryTypeDevice);
 
             DeviceArray<uint16_t> d_pos(h_base_bits), d_neg(h_base_bits), d_unloaded(h_base_bits);
             ek::add_steer_bf16(d_pos.get(), vp.steer_vec, k_tokens, hidden, gpu.stream.get());
@@ -392,7 +328,8 @@ void test_steering_all5_family_contracts(const GpuContext& gpu, Rng& rng) {
             double unload_drift = 0.0;
             for (std::size_t i = 0; i < y_unloaded.size(); ++i) {
                 unload_drift = std::max(
-                    unload_drift, std::fabs(static_cast<double>(y_unloaded[i]) - h_base[i]));
+                    unload_drift,
+                    std::fabs(static_cast<double>(y_unloaded[i]) - static_cast<double>(h_base[i])));
             }
             SEPPIA_TEST_CHECK(delta_norm > 0.25);
             SEPPIA_TEST_CHECK(err_pos < 1e-2 && err_neg < 1e-2);
@@ -512,7 +449,8 @@ void test_inkling2_mix_steer_and_ablation(const GpuContext& gpu, Rng& rng) {
             dot_clean += static_cast<double>(y_clean[idx]) * static_cast<double>(ad[sz(d)]);
             dot_abl += static_cast<double>(y_abl[idx]) * static_cast<double>(ad[sz(d)]);
             unload_drift = std::max(
-                unload_drift, std::fabs(static_cast<double>(y_unloaded[idx]) - y_clean[idx]));
+                unload_drift, std::fabs(static_cast<double>(y_unloaded[idx]) -
+                                        static_cast<double>(y_clean[idx])));
         }
         max_abl_dot = std::max(max_abl_dot, std::fabs(dot_abl));
         for (int d = 0; d < hidden; ++d) {
@@ -520,7 +458,8 @@ void test_inkling2_mix_steer_and_ablation(const GpuContext& gpu, Rng& rng) {
             const double expected = static_cast<double>(y_clean[idx]) -
                                     dot_clean * static_cast<double>(ad[sz(d)]) +
                                     0.6 * static_cast<double>(sv[sz(d)]);
-            max_comb_err = std::max(max_comb_err, std::fabs(y_comb[idx] - expected));
+            max_comb_err =
+                std::max(max_comb_err, std::fabs(static_cast<double>(y_comb[idx]) - expected));
         }
     }
     SEPPIA_TEST_CHECK(max_abl_dot < 1e-3);

@@ -810,7 +810,6 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->sampler.init(model_.vocab_size, state_->max_slots, state_->batch_logits_rows, 0.0f,
                          kernels::head::pruned::k_max_batch_rows, k_graph_top_k);
 
-    ensure_cvec_uploaded();
     if (num_taps_ > 0) ensure_taps_capacity(state_->batch_logits_rows, num_taps_);
     state_->batch_pool_initialized = true;
     ensure_decode_scratch();

@@ -1161,10 +1161,8 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
         const bool want_next_q8 =
             has_next &&
             layer_wants_input_q8(weights_->layers[static_cast<std::size_t>(il + 1)], tokens);
-        const float* cvec_dir =
-            (key.has_cvec_steer() && static_cast<std::size_t>(il) < state_->cvec_dirs.size())
-                ? state_->cvec_dirs[static_cast<std::size_t>(il)]
-                : nullptr;
+        const edit::Visit mlp_edit = key.has_cvec_steer() ? edit_plan_.mlp_at(il) : edit::Visit{};
+        const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, false, active_rows_dev,
                       want_next_q8, x_q8_ready, cvec_dir);
 
@@ -1537,10 +1535,8 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
             (il + 1 < model_.num_layers)
                 ? weights_->layers[static_cast<std::size_t>(il + 1)].input_norm
                 : weights_->final_norm;
-        const float* cvec_dir =
-            (state_->has_cvec_steer && static_cast<std::size_t>(il) < state_->cvec_dirs.size())
-                ? state_->cvec_dirs[static_cast<std::size_t>(il)]
-                : nullptr;
+        const edit::Visit mlp_edit = edit_plan_.mlp_at(il);
+        const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         bool next_q8 = false;
         run_moe_block(c, lw.moe, post_norm_buf, h, next_norm_w, x_norm, true, nullptr, false,
                       next_q8, cvec_dir);
