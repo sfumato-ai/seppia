@@ -147,6 +147,36 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream,
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
 
+std::size_t Qwen4Runtime::trim_moe_cache_for_pool(std::size_t need_bytes) {
+    if (!weights_ || weights_->moe_cache_slot_bytes == 0 ||
+        weights_->moe_cache_live_slots <= weights_->moe_cache_floor_slots) {
+        return 0;
+    }
+    const int live_before = weights_->moe_cache_live_slots;
+    const int floor_slots = weights_->moe_cache_floor_slots;
+    const std::size_t per_slot = weights_->moe_cache_slot_bytes;
+    const std::size_t slots_needed =
+        need_bytes / per_slot + (need_bytes % per_slot != 0 ? 1 : 0);
+    const int want_drop = static_cast<int>(std::min<std::size_t>(
+        static_cast<std::size_t>(live_before - floor_slots), slots_needed));
+    const int target = std::max(floor_slots, live_before - want_drop);
+    if (target >= live_before) return 0;
+    (void)weights_->set_moe_cache_slots(target, stream_.get(), nullptr);
+    clear_all_graphs();
+    const int dropped = live_before - weights_->moe_cache_live_slots;
+    if (dropped <= 0) return 0;
+    char msg[192];
+    std::snprintf(msg, sizeof(msg),
+                  "qwen4: pool-trim moe-cache %d -> %d/%d slots (need %zu MiB, floor %d)",
+                  live_before, weights_->moe_cache_live_slots, model_.experts, need_bytes >> 20,
+                  floor_slots);
+    try {
+        log::info(msg);
+    } catch (...) {
+    }
+    return static_cast<std::size_t>(dropped) * per_slot;
+}
+
 Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : ModelConfig::qwen4_35b_a3b()),

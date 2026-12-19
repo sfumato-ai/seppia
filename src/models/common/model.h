@@ -266,6 +266,7 @@ class ModelRuntime {
 
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
+    virtual std::size_t trim_moe_cache_for_pool(std::size_t /*need_bytes*/) { return 0; }
     virtual void clear_caches() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
     virtual SpillStats spill_stats() const noexcept { return {}; }

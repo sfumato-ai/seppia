@@ -826,6 +826,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
+    std::size_t trim_moe_cache_for_pool(std::size_t need_bytes) override;
     int grow_kv_pages(int target_pages) override;
     int shrink_kv_pages(int target_pages) override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;

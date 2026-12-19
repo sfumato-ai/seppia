@@ -2661,6 +2661,7 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
     std::size_t vram = 0;
     int cached = 0;
     int min_lru_slots = 0;
+    int max_live_floor = 0;
     bool has_fetch_scratch = false;
     w.moe_cache_planes.reserve(w.layers.size() * 2);
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
@@ -2677,6 +2678,9 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
         vram += b;
         min_lru_slots =
             (cached == 0) ? lp.primary_vram_slots : std::min(min_lru_slots, lp.primary_vram_slots);
+        const int layer_floor =
+            std::clamp(lp.min_live_slots, 0, std::max(0, lp.primary_vram_slots));
+        max_live_floor = std::max(max_live_floor, layer_floor);
         if (lp.fetch_scratch_slots > 0) has_fetch_scratch = true;
         ++cached;
     }
@@ -2684,7 +2688,8 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
     if (cached == 0) return;
     w.moe_cache_max_slots = min_lru_slots;
     w.moe_cache_live_slots = min_lru_slots;
-    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(1, min_lru_slots);
+    const int default_floor = max_live_floor > 0 ? max_live_floor : std::min(1, min_lru_slots);
+    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::clamp(default_floor, 0, min_lru_slots);
     char msg[224];
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",

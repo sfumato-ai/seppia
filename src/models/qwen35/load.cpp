@@ -1842,6 +1842,7 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     }
     int cached = 0;
     int min_lru_slots = 0;
+    int max_live_floor = 0;
     bool has_fetch_scratch = false;
     w.moe_cache_planes.reserve(w.layers.size() * 2u);
     for (LayerWeights& lw : w.layers) {
@@ -1856,6 +1857,9 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
         }
         min_lru_slots =
             (cached == 0) ? lp.primary_vram_slots : std::min(min_lru_slots, lp.primary_vram_slots);
+        const int layer_floor =
+            std::clamp(lp.min_live_slots, 0, std::max(0, lp.primary_vram_slots));
+        max_live_floor = std::max(max_live_floor, layer_floor);
         if (lp.fetch_scratch_slots > 0) has_fetch_scratch = true;
         ++cached;
     }
@@ -1863,7 +1867,8 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     if (cached == 0) return;
     w.moe_cache_max_slots = min_lru_slots;
     w.moe_cache_live_slots = min_lru_slots;
-    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, k_top_k);
+    const int default_floor = max_live_floor > 0 ? max_live_floor : std::min(min_lru_slots, k_top_k);
+    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::clamp(default_floor, 0, min_lru_slots);
 }
 
 }  // namespace
