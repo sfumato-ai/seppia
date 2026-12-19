@@ -40,6 +40,7 @@ constexpr std::size_t k_kib = std::size_t{1} << 10;
 constexpr std::size_t k_mib = std::size_t{1} << 20;
 constexpr std::size_t k_gib = std::size_t{1} << 30;
 
+#ifdef SEPPIA_ENABLE_CUDA
 constexpr const char* k_qwen4_dflash2_json = R"({
   "hidden_size": 2048,
   "vocab_size": 248320,
@@ -137,6 +138,7 @@ constexpr const char* k_inkling_dflash2_json = R"({
   "use_sliding_window": true,
   "vocab_size": 201024
 })";
+#endif
 
 struct CheckLog {
     struct Entry {
