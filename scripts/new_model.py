@@ -742,6 +742,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
     cuda_libs = [
         f"     seppia_model_{f}_host",
         "     seppia_models_common",
+        "     seppia_models_registry_host",
         "     seppia_lora",
         "     seppia_nn",
     ]
@@ -782,7 +783,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f"   target_link_libraries(seppia_model_{f} PUBLIC",
         *cuda_libs,
         "   )",
-        f"   # Also add seppia_model_{f} to seppia_engine (PUBLIC).",
+        f"   # Also add seppia_model_{f} to seppia_engine_cuda (PUBLIC).",
         "",
         f"   seppia_add_test(cpu models_{f} tests/cpu/models_{f}.cpp seppia_model_{f}_host seppia_models_common_host seppia_gpu_host)",
     ])

@@ -88,6 +88,7 @@ def test_validation_and_dry_run() -> None:
             "src/engine/live.cpp",
             "CMakeLists.txt",
             "seppia_models_common_host",
+            "seppia_models_registry_host",
         ):
             assert marker in dry.stdout, f"missing registration snippet for {marker}"
 

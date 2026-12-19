@@ -19,7 +19,6 @@
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
-#include "models/common/sampler.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
 #include "models/inkling2/arch.h"

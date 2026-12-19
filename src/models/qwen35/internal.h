@@ -21,7 +21,6 @@
 #include "models/common/pruned_head.h"
 #include "models/common/vision/vit_merger.h"
 #include "models/common/sampler.h"
-#include "models/common/sampler.h"
 #include "models/common/spec/policy.h"
 #include "models/common/spill_moe.h"
 #include "models/qwen35/arch.h"
