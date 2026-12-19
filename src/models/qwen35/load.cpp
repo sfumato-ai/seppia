@@ -349,7 +349,7 @@ class WeightLoader {
 
     bool has_lora(std::string_view name) const noexcept {
         return lora_stack_ != nullptr &&
-               lora::factor_bytes(*lora_stack_, lora::Apply::fold, name) > 0;
+               lora::has_entries(*lora_stack_, lora::Apply::fold, name);
     }
 
     void flush() {
@@ -1140,83 +1140,14 @@ class WeightLoader {
         return out;
     }
 
-    weights::Dense load_nvfp4_dense(const std::string& w_name, const std::string& sc_name,
-                                    const std::string& gs_name, int rows, int cols,
-                                    bool invert_global, std::string_view tag,
-                                    bool repack_to_fp8 = false) {
-        SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
-                     "qwen35 load: nvfp4 dense requires cols % 16 == 0 for " + std::string(tag));
-        const checkpoint::TensorInfo& tp = bundle_.require(w_name);
-        const checkpoint::TensorInfo& ts = bundle_.require(sc_name);
-        const std::size_t expect_w =
-            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
-        const std::size_t expect_s =
-            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
-        SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
-                     "qwen35 load: nvfp4 dense size mismatch for " + std::string(tag));
-        const std::vector<float> gs = bundle_.read_f32(gs_name);
-        SEPPIA_CHECK(gs.size() == 1u && std::isfinite(gs[0]) && gs[0] > 0.0f,
-                     "qwen35 load: invalid nvfp4 global scale for " + std::string(tag));
-        const float global_scale = invert_global ? (1.0f / gs[0]) : gs[0];
-        if (repack_to_fp8 && rows >= 32 && (cols % 16) == 0) {
-            const std::size_t w_aligned = math::align_up(expect_w, std::size_t{256});
-            const std::size_t raw_need = w_aligned + math::align_up(expect_s, std::size_t{256});
-            const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-            cuda::DeviceBuffer temp_raw;
-            auto* raw_base = static_cast<std::byte*>(
-                acquire_stage(s8tc_stage_, raw_need, k_quant_stage_cap_bytes, temp_raw));
-            const std::array<cuda::UploadSlice, 2> slices{{
-                {tp.mapped, tp.file_offset, tp.bytes, raw_base, tp.mapped ? nullptr : tp.data},
-                {ts.mapped, ts.file_offset, ts.bytes, raw_base + w_aligned,
-                 ts.mapped ? nullptr : ts.data},
-            }};
-            uploader_.upload(slices, stream_);
-            weights::Dense src{};
-            src.data = raw_base;
-            src.scales = raw_base + w_aligned;
-            src.rows = rows;
-            src.cols = cols;
-            src.format = weights::DenseFormat::nvfp4;
-            src.global_scale = global_scale;
-            void* fp8_w = heap_.alloc(elems, 256);
-            void* fp8_sc = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
-            kernels::dense::dequant_fp8_rows(src, fp8_w, static_cast<float*>(fp8_sc), stream_);
-            if (temp_raw) cuda::sync_setup(stream_);
-            return weights::Dense{fp8_w, fp8_sc, nullptr, nullptr, rows, cols, 0,
-                                  weights::DenseFormat::fp8};
-        }
-        weights::Dense out{};
-        out.data = raw_upload(tp);
-        out.scales = raw_upload(ts);
-        out.rows = rows;
-        out.cols = cols;
-        out.format = weights::DenseFormat::nvfp4;
-        out.global_scale = global_scale;
-        return out;
-    }
-
-    void dequant_nvfp4_to_bf16(const std::string& w_name, const std::string& sc_name,
-                               const std::string& gs_name, int rows, int cols, bool invert_global,
-                               std::string_view tag, void* wbf_ptr, cuda::DeviceBuffer& temp_raw) {
-        SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
-                     "qwen35 load: nvfp4 LoRA base requires cols % 16 == 0 for " +
-                         std::string(tag));
-        const checkpoint::TensorInfo& tp = bundle_.require(w_name);
-        const checkpoint::TensorInfo& ts = bundle_.require(sc_name);
-        const std::size_t expect_w =
-            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
-        const std::size_t expect_s =
-            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
-        SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
-                     "qwen35 load: nvfp4 LoRA base size mismatch for " + std::string(tag));
-        const std::vector<float> gs = bundle_.read_f32(gs_name);
-        SEPPIA_CHECK(gs.size() == 1u && std::isfinite(gs[0]) && gs[0] > 0.0f,
-                     "qwen35 load: invalid nvfp4 LoRA global scale for " + std::string(tag));
-        const float global_scale = invert_global ? (1.0f / gs[0]) : gs[0];
-        const std::size_t w_aligned = math::align_up(expect_w, std::size_t{256});
-        const std::size_t raw_need = w_aligned + math::align_up(expect_s, std::size_t{256});
+    weights::Dense stage_nvfp4_dense(const checkpoint::TensorInfo& tp,
+                                     const checkpoint::TensorInfo& ts, int rows, int cols,
+                                     float global_scale, cuda::DeviceBuffer& retained_stage,
+                                     cuda::DeviceBuffer& temp_raw) {
+        const std::size_t w_aligned = math::align_up(tp.bytes, std::size_t{256});
+        const std::size_t raw_need = w_aligned + math::align_up(ts.bytes, std::size_t{256});
         auto* raw_base = static_cast<std::byte*>(
-            acquire_stage(lora_raw_stage_, raw_need, k_quant_stage_cap_bytes, temp_raw));
+            acquire_stage(retained_stage, raw_need, k_quant_stage_cap_bytes, temp_raw));
         const std::array<cuda::UploadSlice, 2> slices{{
             {tp.mapped, tp.file_offset, tp.bytes, raw_base, tp.mapped ? nullptr : tp.data},
             {ts.mapped, ts.file_offset, ts.bytes, raw_base + w_aligned,
@@ -1230,6 +1161,70 @@ class WeightLoader {
         src.cols = cols;
         src.format = weights::DenseFormat::nvfp4;
         src.global_scale = global_scale;
+        return src;
+    }
+
+    float validate_nvfp4_tensors(const std::string& w_name, const std::string& sc_name,
+                                 const std::string& gs_name, int rows, int cols, bool invert_global,
+                                 std::string_view tag, const checkpoint::TensorInfo*& out_tp,
+                                 const checkpoint::TensorInfo*& out_ts) {
+        SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
+                     "qwen35 load: nvfp4 dense requires cols % 16 == 0 for " + std::string(tag));
+        const checkpoint::TensorInfo& tp = bundle_.require(w_name);
+        const checkpoint::TensorInfo& ts = bundle_.require(sc_name);
+        const std::size_t expect_w =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
+        const std::size_t expect_s =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
+        SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
+                     "qwen35 load: nvfp4 dense size mismatch for " + std::string(tag));
+        const std::vector<float> gs = bundle_.read_f32(gs_name);
+        SEPPIA_CHECK(gs.size() == 1u && std::isfinite(gs[0]) && gs[0] > 0.0f,
+                     "qwen35 load: invalid nvfp4 global scale for " + std::string(tag));
+        out_tp = &tp;
+        out_ts = &ts;
+        return invert_global ? (1.0f / gs[0]) : gs[0];
+    }
+
+    weights::Dense load_nvfp4_dense(const std::string& w_name, const std::string& sc_name,
+                                    const std::string& gs_name, int rows, int cols,
+                                    bool invert_global, std::string_view tag,
+                                    bool repack_to_fp8 = false) {
+        const checkpoint::TensorInfo* tp = nullptr;
+        const checkpoint::TensorInfo* ts = nullptr;
+        const float global_scale =
+            validate_nvfp4_tensors(w_name, sc_name, gs_name, rows, cols, invert_global, tag, tp, ts);
+        if (repack_to_fp8 && rows >= 32 && (cols % 16) == 0) {
+            const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+            cuda::DeviceBuffer temp_raw;
+            const weights::Dense src = stage_nvfp4_dense(*tp, *ts, rows, cols, global_scale,
+                                                         s8tc_stage_, temp_raw);
+            void* fp8_w = heap_.alloc(elems, 256);
+            void* fp8_sc = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
+            kernels::dense::dequant_fp8_rows(src, fp8_w, static_cast<float*>(fp8_sc), stream_);
+            if (temp_raw) cuda::sync_setup(stream_);
+            return weights::Dense{fp8_w, fp8_sc, nullptr, nullptr, rows, cols, 0,
+                                  weights::DenseFormat::fp8};
+        }
+        weights::Dense out{};
+        out.data = raw_upload(*tp);
+        out.scales = raw_upload(*ts);
+        out.rows = rows;
+        out.cols = cols;
+        out.format = weights::DenseFormat::nvfp4;
+        out.global_scale = global_scale;
+        return out;
+    }
+
+    void dequant_nvfp4_to_bf16(const std::string& w_name, const std::string& sc_name,
+                               const std::string& gs_name, int rows, int cols, bool invert_global,
+                               std::string_view tag, void* wbf_ptr, cuda::DeviceBuffer& temp_raw) {
+        const checkpoint::TensorInfo* tp = nullptr;
+        const checkpoint::TensorInfo* ts = nullptr;
+        const float global_scale =
+            validate_nvfp4_tensors(w_name, sc_name, gs_name, rows, cols, invert_global, tag, tp, ts);
+        const weights::Dense src = stage_nvfp4_dense(*tp, *ts, rows, cols, global_scale,
+                                                     lora_raw_stage_, temp_raw);
         kernels::dense::dequant_rows(src, wbf_ptr, stream_);
     }
 
@@ -1317,6 +1312,10 @@ class WeightLoader {
             } else {
                 const auto fmt = model::storage_to_dense(t.storage);
                 SEPPIA_CHECK(fmt.has_value(), "qwen35 load: unsupported LoRA base format for " + nm);
+                const auto expect_b = weights::storage_bytes(
+                    t.storage, static_cast<std::size_t>(cols), static_cast<std::size_t>(rows));
+                SEPPIA_CHECK(expect_b.has_value() && t.bytes == *expect_b,
+                             "qwen35 load: quantized LoRA base size mismatch for " + nm);
                 const std::size_t raw_a = math::align_up(t.bytes, std::size_t{256});
                 const std::size_t split_a =
                     (*fmt == weights::DenseFormat::q8_0)
@@ -1331,8 +1330,6 @@ class WeightLoader {
                 weights::Dense src{raw_base, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
                 if (*fmt == weights::DenseFormat::q8_0) {
                     const std::size_t n_blk = elems / 32u;
-                    SEPPIA_CHECK(t.bytes == n_blk * 34u,
-                                 "qwen35 load: q8_0 LoRA base size mismatch for " + nm);
                     std::byte* qs = raw_base + raw_a;
                     kernels::dense::split_q8_0(raw_base, n_blk, qs, qs + elems, stream_);
                     src = weights::Dense{qs, qs + elems, nullptr, nullptr, rows, cols, 0,
