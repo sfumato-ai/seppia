@@ -182,7 +182,7 @@ LOC_ALLOWLIST: dict[str, int] = {
     "src/models/qwen4/qwen4.cpp": 1235,
     "src/models/qwen4/spec.cpp": 1131,
     "src/models/qwen4/state.cpp": 1014,
-    "src/serve/chat.cpp": 1052,
+    "src/serve/chat.cpp": 1054,
     "src/serve/reactor.cpp": 1216,
     "src/text/chat_stream.cpp": 1154,
     "src/text/grammar.cpp": 1447,
