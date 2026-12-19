@@ -473,7 +473,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     const int tail_copy_tokens =
         tier_hit ? 0 : (static_cast<int>(match.checkpoint_tail_pages.size()) * page_tokens);
     const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
-    const int admit_need_tokens = unmatched + tail_copy_tokens;
+    const int admit_need_tokens =
+        tier_hit ? static_cast<int>(full_tokens.size()) : (unmatched + tail_copy_tokens);
     const int initial_extra_pages =
         tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
 
@@ -502,14 +503,31 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     const int32_t slot_id =
         kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns, pref_slot);
     if (slot_id < 0) return false;
+    struct AdmitSlotGuard {
+        KvPool& pool;
+        int32_t id = -1;
+        ~AdmitSlotGuard() noexcept {
+            if (id >= 0) {
+                try {
+                    pool.release_slot(id);
+                } catch (...) {
+                }
+            }
+        }
+    } slot_guard{kv_pool_, slot_id};
     invalidate_pending_batch_draft_slot(slot_id);
 
     int start_pos = l1_reused;
     tier::Location reuse_location = tier::Location::host_ram;
     if (tier_hit) {
         const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
-        const bool ok = ops_.restore_pages(
-            tier_hit->id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
+        bool ok = false;
+        try {
+            ok = ops_.restore_pages(
+                tier_hit->id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
+        } catch (...) {
+            ok = false;
+        }
         if (ok) {
             start_pos = tier_hit->matched_tokens;
             reuse = ReuseMode::parked;
@@ -527,6 +545,12 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                 }
             }
         } else {
+            if (store_ != nullptr) {
+                try {
+                    store_->remove(tier_hit->id);
+                } catch (...) {
+                }
+            }
             kv_pool_.detach_tier_entry(tier_hit->id);
             kv_pool_.trim_tail_pages(slot_id, 0);
             std::vector<int32_t> fresh;
@@ -582,6 +606,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     active_.push_back(std::move(ar));
+    slot_guard.id = -1;
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
     return true;
 }
