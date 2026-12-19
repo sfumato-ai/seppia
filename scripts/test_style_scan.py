@@ -59,9 +59,7 @@ CASES = (
     Case("shared-family-ok", "shared_family_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   3 dirty files")),
     Case("model-subdir-bad", "model_subdir_bad", ("--strict",), 1, ("model_family_allowlist",)),
     Case("model-subdir-ok", "model_subdir_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   6 dirty files")),
-    Case("loc-ratchet-bad", "loc_ratchet_bad", ("--strict",), 1, ("file_loc_ratchet",)),
-    Case("loc-ratchet-ok", "loc_ratchet_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   1 dirty files")),
-    Case("loc-allowlist-growth-bad", "loc_allowlist_growth_bad", ("--strict",), 1, ("file_loc_ratchet",)),
+    Case("large-file-advisory-ok", "large_file_advisory", ("--strict",), 0, ("Large files (advisory only",)),
     Case("stale-allowlist-bad", "stale_allowlist_bad", ("--strict", "--check-stale-allowlists"), 1, ("stale_allowlist",)),
 )
 
@@ -247,7 +245,7 @@ def make_repo(root: Path, layout: str) -> Path:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(CLEAN_CU, encoding="utf-8")
         return root
-    if layout == "loc_ratchet_bad":
+    if layout == "large_file_advisory":
         fam = root / "src" / "models" / "alpha"
         kdir = root / "src" / "kernels" / "dense"
         fam.mkdir(parents=True, exist_ok=True)
@@ -255,23 +253,10 @@ def make_repo(root: Path, layout: str) -> Path:
         (fam / "big.cpp").write_text("namespace seppia {\n" + "\n" * 999 + "}\n", encoding="utf-8")
         (kdir / "big.cu").write_text("namespace seppia {\n" + "\n" * 1499 + "}\n", encoding="utf-8")
         return root
-    if layout == "loc_ratchet_ok":
-        fam = root / "src" / "models" / "alpha"
-        kdir = root / "src" / "kernels" / "dense"
-        fam.mkdir(parents=True, exist_ok=True)
-        kdir.mkdir(parents=True, exist_ok=True)
-        (fam / "ok.cpp").write_text("namespace seppia {\n" + "\n" * 998 + "}\n", encoding="utf-8")
-        (kdir / "ok.cu").write_text("namespace seppia {\n" + "\n" * 1498 + "}\n", encoding="utf-8")
-        return root
-    if layout == "loc_allowlist_growth_bad":
-        cli = root / "src" / "cli"
-        cli.mkdir(parents=True, exist_ok=True)
-        (cli / "args.cpp").write_text("namespace seppia {\n" + "\n" * 1023 + "}\n", encoding="utf-8")
-        return root
     if layout == "stale_allowlist_bad":
         cli = root / "src" / "cli"
         cli.mkdir(parents=True, exist_ok=True)
-        (cli / "args.cpp").write_text("namespace seppia {\n" + "\n" * 498 + "}\n", encoding="utf-8")
+        (cli / "args.cpp").write_text("namespace seppia {\n}\n", encoding="utf-8")
         return root
     raise AssertionError(f"unknown layout {layout}")
 
@@ -309,8 +294,6 @@ def main() -> int:
             ("shared-family-bad-count", "shared_family_bad", "shared_family_filename", 8),
             ("model-subdir-canonical-count", "model_subdir_bad", "canonical_filename", 3),
             ("model-subdir-allowlist-count", "model_subdir_bad", "model_family_allowlist", 3),
-            ("loc-ratchet-bad-count", "loc_ratchet_bad", "file_loc_ratchet", 2),
-            ("loc-allowlist-growth-count", "loc_allowlist_growth_bad", "file_loc_ratchet", 1),
         ):
             checks += 1
             repo = make_repo(base / cid, layout)
@@ -325,28 +308,33 @@ def main() -> int:
                 print(f"  out={out[:400]}")
 
         checks += 1
-        repo = make_repo(base / "stale-shrink-detail", "stale_allowlist_bad")
-        json_path = base / "stale-shrink-detail.json"
+        repo = make_repo(base / "large-file-advisory-json", "large_file_advisory")
+        json_path = base / "large-file-advisory-json.json"
+        rc, out = run_gate(repo, ("--strict", "--json", "{json}"), json_path)
+        report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
+        lf_files = {lf["file"] for lf in report.get("large_files", [])}
+        ok = rc == 0 and lf_files == {"src/models/alpha/big.cpp", "src/kernels/dense/big.cu"}
+        print(f"{'PASS' if ok else 'FAIL'} large-file-advisory-json: rc={rc} files={sorted(lf_files)}")
+        if not ok:
+            failures += 1
+            print(f"  out={out[:400]}")
+
+        checks += 1
+        repo = make_repo(base / "stale-missing-detail", "stale_allowlist_bad")
+        json_path = base / "stale-missing-detail.json"
         rc, out = run_gate(repo, ("--strict", "--check-stale-allowlists", "--json", "{json}"), json_path)
         report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
-        cli_hits = [
-            h
-            for entry in report.get("slices", {}).get("3_core_engine_cli", [])
-            if entry["file"] == "src/cli/args.cpp"
-            for h in entry["hits"]
-        ]
-        has_shrink = any(h["rule"] == "stale_allowlist" and "<= 1000 cap" in h["detail"] for h in cli_hits)
         has_missing = any(
             h["rule"] == "stale_allowlist" and "missing/deleted" in h["detail"]
             for files in report.get("slices", {}).values()
             for entry in files
             for h in entry["hits"]
         )
-        ok = rc == 1 and has_shrink and has_missing
-        print(f"{'PASS' if ok else 'FAIL'} stale-allowlist-shrink-and-missing: rc={rc} shrink={has_shrink} missing={has_missing}")
+        ok = rc == 1 and has_missing
+        print(f"{'PASS' if ok else 'FAIL'} stale-allowlist-missing: rc={rc} missing={has_missing}")
         if not ok:
             failures += 1
-            print(f"  cli_hits={cli_hits}\n  out={out[:400]}")
+            print(f"  out={out[:400]}")
 
         sys.path.insert(0, str(GATE.parent))
         import style_scan as ss  # noqa: E402

@@ -121,8 +121,8 @@ SHARED_FAMILY_DIRS: tuple[str, ...] = (
     "src/edit/",
     "src/text/",
 )
-LOC_CAP_CPP = 1000
-LOC_CAP_CUDA = 1500
+LARGE_FILE_ADVISORY_CPP = 1000
+LARGE_FILE_ADVISORY_CUDA = 1500
 
 SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
     "src/models/common/exl3_helpers.cpp",
@@ -142,52 +142,6 @@ CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset({
     "src/models/nemochonk/mtp_load.cpp",
     "src/models/qwen4/mtp_slots.cpp",
 })
-LOC_ALLOWLIST: dict[str, int] = {
-    "src/cli/args.cpp": 1024,
-    "src/core/os/mem.cpp": 1008,
-    "src/core/os/net.cpp": 1057,
-    "src/engine/kv_pool.cpp": 1223,
-    "src/engine/loop.cpp": 1243,
-    "src/engine/loop_decode.cpp": 1930,
-    "src/gpu/memory_plan.cpp": 1490,
-    "src/kernels/attn/gqa_prefill_sparse.cu": 1523,
-    "src/kernels/dense/mx_decode.cu": 1644,
-    "src/kernels/gdn/prefill.cu": 1554,
-    "src/kernels/gdn/recurrent.cu": 2200,
-    "src/kernels/gdn/slots.cu": 2179,
-    "src/kernels/head/pruned_unembed.cu": 3539,
-    "src/models/common/dflash2.cpp": 2864,
-    "src/models/common/dflash2_kernels.cu": 5389,
-    "src/models/common/hybrid_ops.cu": 1848,
-    "src/models/common/spill_moe.cpp": 1637,
-    "src/models/common/spill_moe_host.cpp": 1471,
-    "src/models/deepseek/deepseek.cpp": 1126,
-    "src/models/inkling2/dspark.cpp": 1401,
-    "src/models/inkling2/forward.cpp": 2061,
-    "src/models/inkling2/load.cpp": 1216,
-    "src/models/inkling2/spec.cpp": 1227,
-    "src/models/nemochonk/decode.cpp": 1592,
-    "src/models/nemochonk/load.cpp": 2029,
-    "src/models/nemochonk/mtp.cpp": 1069,
-    "src/models/nemochonk/state.cpp": 1053,
-    "src/models/qwen35/batch.cpp": 1422,
-    "src/models/qwen35/forward.cpp": 1708,
-    "src/models/qwen35/load.cpp": 2466,
-    "src/models/qwen35/mtp.cpp": 1258,
-    "src/models/qwen35/state.cpp": 1284,
-    "src/models/qwen4/forward.cpp": 3913,
-    "src/models/qwen4/kernels/hc_cluster.cu": 1889,
-    "src/models/qwen4/load.cpp": 3584,
-    "src/models/qwen4/mtp.cpp": 1898,
-    "src/models/qwen4/qwen4.cpp": 1235,
-    "src/models/qwen4/spec.cpp": 1131,
-    "src/models/qwen4/state.cpp": 1014,
-    "src/serve/chat.cpp": 1054,
-    "src/serve/reactor.cpp": 1216,
-    "src/text/chat_stream.cpp": 1154,
-    "src/text/grammar.cpp": 1447,
-    "src/text/tokenizer.cpp": 1185,
-}
 
 
 def _norm_rel(rel: str, pfx: str = "") -> str:
@@ -222,10 +176,11 @@ def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
 
 def check_src_guardrails(
     rel: str,
-    loc: int,
+    loc: int = 0,
     pfx: str = "",
     check_stale_allowlists: bool = False,
 ) -> list[dict]:
+    _ = (loc, check_stale_allowlists)
     trimmed = _norm_rel(rel, pfx)
     hits: list[dict] = []
     fn_hit = check_canonical_filename(trimmed)
@@ -238,7 +193,6 @@ def check_src_guardrails(
     path = PurePosixPath(trimmed)
     parts = path.parts
     name = path.name
-    suffix = path.suffix.lower()
 
     if len(parts) >= 5 and parts[0:2] == ("src", "models") and parts[2] != "common":
         subdir = parts[3]
@@ -278,29 +232,6 @@ def check_src_guardrails(
                 "line": 1,
                 "rule": "shared_family_filename",
                 "detail": f"model-family prefix in shared layer filename '{name}'",
-            })
-
-    if suffix in CPP_EXTS:
-        cap = LOC_CAP_CUDA if suffix in {".cu", ".cuh"} else LOC_CAP_CPP
-        if trimmed in LOC_ALLOWLIST:
-            max_loc = LOC_ALLOWLIST[trimmed]
-            if loc > max_loc:
-                hits.append({
-                    "line": 1,
-                    "rule": "file_loc_ratchet",
-                    "detail": f"{loc} LOC exceeds LOC_ALLOWLIST cap {max_loc} (target <= {cap})",
-                })
-            elif check_stale_allowlists and loc <= cap:
-                hits.append({
-                    "line": 1,
-                    "rule": "stale_allowlist",
-                    "detail": f"{loc} LOC is now <= {cap} cap; remove stale entry from LOC_ALLOWLIST",
-                })
-        elif loc > cap:
-            hits.append({
-                "line": 1,
-                "rule": "file_loc_ratchet",
-                "detail": f"{loc} LOC exceeds {cap}-LOC cap (split along natural domain/phase seam)",
             })
 
     return hits
@@ -792,6 +723,7 @@ def scan_repo(
     all_text_corpus: list[str] = []
     candidate_assets: list[str] = []
     seen_src_files: set[str] = set()
+    large_files: list[dict] = []
     two_space_files = 0
     four_space_files = 0
 
@@ -828,6 +760,9 @@ def scan_repo(
             trimmed_rel = rel[len(pfx):] if pfx and rel.startswith(pfx) else rel
             if trimmed_rel.startswith("src/"):
                 seen_src_files.add(trimmed_rel)
+                thresh = LARGE_FILE_ADVISORY_CUDA if Path(rel).suffix.lower() in {".cu", ".cuh"} else LARGE_FILE_ADVISORY_CPP
+                if len(lines) > thresh and (changed is None or rel in changed):
+                    large_files.append({"file": rel, "loc": len(lines), "threshold": thresh})
             style = detect_indent_style(lines)
             if style == 2:
                 two_space_files += 1
@@ -849,7 +784,6 @@ def scan_repo(
             ("SLOP_FILENAME_ALLOWLIST", SLOP_FILENAME_ALLOWLIST),
             ("SHARED_FAMILY_FILENAME_ALLOWLIST", SHARED_FAMILY_FILENAME_ALLOWLIST),
             ("CANONICAL_FILENAME_ALLOWLIST", CANONICAL_FILENAME_ALLOWLIST),
-            ("LOC_ALLOWLIST", LOC_ALLOWLIST.keys()),
         ):
             for entry_rel in sorted(entries):
                 if entry_rel not in seen_src_files:
@@ -935,6 +869,7 @@ def scan_repo(
         "dead_goldens": dead_goldens,
         "dead_headers": dead_headers,
         "dead_sources": dead_sources,
+        "large_files": sorted(large_files, key=lambda x: -x["loc"]),
         "dup_blocks": [
             {"pair": list(pair), "samples": samples}
             for pair, samples in sorted(dup_blocks_by_pair.items(), key=lambda kv: -len(kv[1]))[:25]
@@ -1086,6 +1021,11 @@ def main() -> int:
     print(f"\nCross-file 7-line copy-paste pairs: {len(report['dup_blocks'])}")
     for b in report["dup_blocks"][:10]:
         print(f"  {b['pair'][0]} <-> {b['pair'][1]}")
+
+    if report.get("large_files"):
+        print(f"\nLarge files (advisory only — split into <folder>/{{a,b,c}} only along clean semantic seams): {len(report['large_files'])}")
+        for lf in report["large_files"][:10]:
+            print(f"  {lf['file']}: {lf['loc']} LOC (>{lf['threshold']})")
 
     for sl, files in report["slices"].items():
         if not files:

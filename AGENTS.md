@@ -75,8 +75,8 @@ Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semant
 Mechanical structural & layout gates blocked by `scripts/style_scan.py . --include-tests --strict`:
 - `slop_filename`: bans `_(helpers?|utils?|misc).(h|hpp|cuh|cpp|cu)` under `src/` and `*_common.*` inside `common/` (shrinking legacy allowlist enforced by `stale_allowlist`).
 - `shared_family_filename`: bans model-family stem prefixes (`qwen`, `nemochonk`, `deepseek`, `inkling`, `muse`, `llama`, `mistral`, `gemma`, `minimax`, `dspark`) in `src/{models/common,nn,kernels,lora,edit,text}/`.
-- `canonical_filename` & `model_family_allowlist`: enforces canonical filenames (`mtp/{load,forward,slots}.cpp`, `dspark/{load,forward}.cpp`, banning `mtp_load.*`, `mtp_slots.*`, `dspark_slots.*`, and non-canonical family subdirs outside `kernels/`, `mtp/`, `dspark/`).
-- `file_loc_ratchet` & `stale_allowlist`: enforces `1,000` LOC (`.h/.cpp`) / `1,500` LOC (`.cu/.cuh`) caps for new/unlisted `src/` files and a shrinking allowlist for untouched legacy monoliths (`+1` LOC growth, shrinking `<= cap`, or deleting an allowlisted file without removing its entry fails `--strict`).
+- `canonical_filename` & `model_family_allowlist` & `stale_allowlist`: enforces canonical filenames (`mtp/{load,forward,slots}.cpp`, `dspark/{load,forward}.cpp`, banning `mtp_load.*`, `mtp_slots.*`, `dspark_slots.*`, and non-canonical family subdirs outside `kernels/`, `mtp/`, `dspark/`) and deletes retired entries from structural allowlists.
+- **No hard per-file LOC ceiling (`large_files` advisory only):** `style_scan.py` reports files `> 1,000` LOC (`.h/.cpp`) or `> 1,500` LOC (`.cu/.cuh`) as an informational `"worth a look"` prompt without failing `--strict` CI. Split a large file into `<folder>/{a,b,c}` only when clean semantic sub-parts exist; if keeping a cohesive model/kernel file together is clearer, pay the file-size tax instead of making artificial splits.
 
 Review requirement enforced by runtime `[seppia:perf]` and code review:
 - Never add silent fast-path fallbacks such as graph bypass, non-fused path, or pageable copy without `perf::state().note(...)`.
