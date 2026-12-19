@@ -99,13 +99,24 @@ class MtpDrafter final : public draft::Drafter {
                           int dsa_horizon_blocks = 0);
 
   private:
+    struct HostStepSlot {
+        int32_t tok[k_max_decode_m];
+        int64_t pos[k_max_decode_m * 2];
+        int32_t prop_count;
+    };
+    static constexpr int k_host_stage_slots = 16;
+
+    HostStepSlot& next_host_stage() noexcept;
+    void upload_step_tokens(std::span<const int32_t> tokens, Stream stream);
+    void upload_step_pos_pair(int64_t pos, Stream stream);
+    void upload_prop_count(int count, Stream stream);
     void alloc_kv_and_buffers(int max_ctx_tokens, Stream stream);
     void ensure_prompt_tok_cap(int tokens);
     const weights::Dense& ensure_draft_lm_head(Stream stream);
     void feed_pairs(const int32_t* tok_dev, const __nv_bfloat16* h_dev, int count, int start_kv_pos,
                     bool is_prefill, Stream stream);
-    void run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps, float temperature,
-                           uint64_t seed, Stream stream);
+    int run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps, float temperature,
+                          uint64_t seed, Stream stream);
 
     NemochonkRuntime& rt_;
     std::unique_ptr<MtpWeights> weights_;
@@ -138,9 +149,8 @@ class MtpDrafter final : public draft::Drafter {
     int32_t* dev_prompt_toks_ = nullptr;
     int prompt_tok_cap_ = 0;
     cuda::PinnedHost host_io_pinned_;
-    int32_t* host_step_tok_ = nullptr;
-    int32_t* host_prop_count_ = nullptr;
-    int64_t* host_step_pos_ = nullptr;
+    HostStepSlot* host_stage_ = nullptr;
+    uint32_t host_stage_idx_ = 0;
     float* host_step_prob_ = nullptr;
     int32_t* dev_prop_tokens_ = nullptr;
     int32_t* dev_prop_count_ = nullptr;

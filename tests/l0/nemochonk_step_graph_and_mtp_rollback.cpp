@@ -1,5 +1,6 @@
 #include "core/arena.h"
 #include "core/convert.h"
+#include "core/graph.h"
 #include "core/heap.h"
 #include "l0_common.h"
 #include "models/nemochonk/internal.h"
@@ -11,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -230,8 +232,9 @@ void test_stacked_proj_group_q8_0_equivalence(const GpuContext& gpu) {
 }
 
 void test_mtp_q4_s8tc_draft_head_graph_parity(const GpuContext& gpu) {
-    Rng rng(606);
     const gpu::Facts& facts = gpu.facts;
+    if (facts.cc_major < 8) return;
+    Rng rng(606);
     const gpu::Paths& paths = gpu.paths;
     const Stream stream = gpu.stream.get();
     const int vocab = 512;
@@ -289,23 +292,19 @@ void test_mtp_q4_s8tc_draft_head_graph_parity(const GpuContext& gpu) {
     ref_lm.forward(m_ref, tx, ref_out);
     nn::Ctx m_q4 = nn::Ctx::measure();
     q4_lm.forward(m_q4, tx, q4_out);
-    cuda::Arena ws(std::max<std::size_t>({m_ref.total_bytes(), m_q4.total_bytes(), 4096}));
+    cuda::Arena ws(std::max(std::max(m_ref.total_bytes(), m_q4.total_bytes()), std::size_t{4096}));
 
     nn::Ctx rc = nn::Ctx::over(ws.data(), ws.capacity_bytes(), stream);
     ref_lm.forward(rc, tx, ref_out);
 
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t exec = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(static_cast<cudaStream_t>(stream),
-                                      cudaStreamCaptureModeThreadLocal));
-    nn::Ctx gc = nn::Ctx::over(ws.data(), ws.capacity_bytes(), stream);
-    q4_lm.forward(gc, tx, q4_out);
-    CUDA_CHECK(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph));
-    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-    CUDA_CHECK(cudaGraphLaunch(exec, static_cast<cudaStream_t>(stream)));
+    cuda::Graph graph;
+    graph.capture(stream, [&] {
+        nn::Ctx gc = nn::Ctx::over(ws.data(), ws.capacity_bytes(), stream);
+        q4_lm.forward(gc, tx, q4_out);
+    });
+    graph.instantiate();
+    graph.launch(stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
-    CUDA_CHECK(cudaGraphExecDestroy(exec));
-    CUDA_CHECK(cudaGraphDestroy(graph));
 
     std::vector<float> h_ref(static_cast<std::size_t>(vocab));
     std::vector<float> h_q4(static_cast<std::size_t>(vocab));

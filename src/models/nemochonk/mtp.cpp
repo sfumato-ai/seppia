@@ -69,7 +69,42 @@ MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, in
     alloc_kv_and_buffers(std::max(max_ctx_tokens, 64), rt.stream());
 }
 
-MtpDrafter::~MtpDrafter() noexcept = default;
+MtpDrafter::~MtpDrafter() noexcept {
+    if (rt_.stream() != nullptr) {
+        cuda::drain_teardown(rt_.stream());
+    }
+    rt_.invalidate_step_graphs();
+}
+
+MtpDrafter::HostStepSlot& MtpDrafter::next_host_stage() noexcept {
+    HostStepSlot& slot = host_stage_[host_stage_idx_ & (k_host_stage_slots - 1u)];
+    ++host_stage_idx_;
+    return slot;
+}
+
+void MtpDrafter::upload_step_tokens(std::span<const int32_t> tokens, Stream stream) {
+    SEPPIA_CHECK(tokens.size() <= static_cast<std::size_t>(k_max_decode_m),
+                 "nemochonk::mtp: step token count exceeds k_max_decode_m");
+    HostStepSlot& slot = next_host_stage();
+    std::copy(tokens.begin(), tokens.end(), slot.tok);
+    CUDA_CHECK(cudaMemcpyAsync(dev_step_tok_, slot.tok, tokens.size() * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+}
+
+void MtpDrafter::upload_step_pos_pair(int64_t pos, Stream stream) {
+    HostStepSlot& slot = next_host_stage();
+    slot.pos[0] = pos;
+    slot.pos[1] = pos;
+    CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, slot.pos, 2u * sizeof(int64_t),
+                               cudaMemcpyHostToDevice, stream));
+}
+
+void MtpDrafter::upload_prop_count(int count, Stream stream) {
+    HostStepSlot& slot = next_host_stage();
+    slot.prop_count = count;
+    CUDA_CHECK(cudaMemcpyAsync(dev_prop_count_, &slot.prop_count, sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+}
 
 void MtpDrafter::set_active_steps(int steps) noexcept {
     active_steps_ = std::clamp(steps, 0, max_steps_);
@@ -144,21 +179,16 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     dev_step_pos_ = reinterpret_cast<int64_t*>(ibase + spos_off);
     dev_logits_ = reinterpret_cast<float*>(ibase + slog_off);
 
-    const std::size_t h_tok_b = math::align_up(sizeof(int32_t) * k_max_decode_m, k_align);
-    const std::size_t h_cnt_b = math::align_up(sizeof(int32_t), k_align);
-    const std::size_t h_pos_b = math::align_up(sizeof(int64_t) * k_max_decode_m * 2u, k_align);
+    const std::size_t h_stage_b =
+        math::align_up(sizeof(HostStepSlot) * k_host_stage_slots, k_align);
     const std::size_t h_prob_b = math::align_up(sizeof(float), k_align);
-    auto hpin = cuda::try_pin(h_tok_b + h_cnt_b + h_pos_b + h_prob_b);
+    auto hpin = cuda::try_pin(h_stage_b + h_prob_b);
     SEPPIA_CHECK(hpin.has_value(), "nemochonk::mtp: failed to pin host IO buffer");
     host_io_pinned_ = std::move(*hpin);
     auto* hp = static_cast<std::byte*>(host_io_pinned_.data());
-    host_step_tok_ = reinterpret_cast<int32_t*>(hp);
-    hp += h_tok_b;
-    host_prop_count_ = reinterpret_cast<int32_t*>(hp);
-    hp += h_cnt_b;
-    host_step_pos_ = reinterpret_cast<int64_t*>(hp);
-    hp += h_pos_b;
-    host_step_prob_ = reinterpret_cast<float*>(hp);
+    host_stage_ = reinterpret_cast<HostStepSlot*>(hp);
+    host_stage_idx_ = 0;
+    host_step_prob_ = reinterpret_cast<float*>(hp + h_stage_b);
     cuda::sync_setup(stream);
 }
 
@@ -176,14 +206,19 @@ const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
     draft_head_q4_attempted_ = true;
 
     const weights::Dense& src = rt_.weights().lm_head;
-    if (!can_pack_draft_q4_0(src)) return src;
+    if (!can_pack_draft_q4_0(src)) {
+        if (src.format == weights::DenseFormat::q4_0) {
+            kernels::dense::q8_1_prewarm_scratch(stream);
+        }
+        return src;
+    }
 
     const std::size_t n_blocks =
         static_cast<std::size_t>(src.rows) * static_cast<std::size_t>(src.cols / 32);
     const std::size_t need_bytes = n_blocks * 18u;
-    constexpr std::size_t k_headroom = std::size_t{256} << 20;
+    constexpr std::size_t k_headroom_bytes = std::size_t{256} << 20;
     const std::size_t usable =
-        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom);
+        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
     if (usable < need_bytes) {
         perf::state().note("mtp_q4_head_oom", "nemochonk::mtp: Q4_0 draft head skipped (low VRAM)");
         return src;
@@ -191,39 +226,35 @@ const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
 
     const std::size_t s8tc_bytes =
         kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, src.rows, src.cols);
-    const bool use_s8tc =
-        (rt_.facts().cc_major >= 8 && s8tc_bytes > 0 && usable >= need_bytes + s8tc_bytes);
+    const bool s8tc_eligible = (rt_.facts().cc_major >= 8 && s8tc_bytes > 0);
+    const bool use_s8tc = s8tc_eligible && (usable >= need_bytes + s8tc_bytes);
 
-    if (use_s8tc) {
-        cuda::Arena raw_tmp(need_bytes);
-        kernels::dense::pack_dense_to_q4_0(src, raw_tmp.data(), stream);
-        draft_head_q4_arena_ = cuda::Arena(s8tc_bytes);
-        kernels::dense::repack_to_s8tc(raw_tmp.data(), weights::DenseFormat::q4_0, src.rows,
-                                       src.cols, draft_head_q4_arena_.data(), stream);
-        cuda::sync_setup(stream);
-        kernels::dense::q8_1_prewarm_scratch(stream);
-        weights::Dense d{};
-        d.data = draft_head_q4_arena_.data();
-        d.rows = src.rows;
-        d.cols = src.cols;
-        d.format = weights::DenseFormat::q4_0;
-        d.layout = weights::DenseLayout::s8tc_16x32;
-        draft_lm_head_ = d;
-        draft_head_q4_bytes_ = s8tc_bytes;
-        return draft_lm_head_;
-    }
-
-    draft_head_q4_arena_ = cuda::Arena(need_bytes);
-    kernels::dense::pack_dense_to_q4_0(src, draft_head_q4_arena_.data(), stream);
-    kernels::dense::q8_1_prewarm_scratch(stream);
     weights::Dense d{};
-    d.data = draft_head_q4_arena_.data();
     d.rows = src.rows;
     d.cols = src.cols;
     d.format = weights::DenseFormat::q4_0;
-    d.layout = weights::DenseLayout::row_major;
+    if (use_s8tc) {
+        cuda::Arena raw_tmp(need_bytes);
+        draft_head_q4_arena_ = cuda::Arena(s8tc_bytes);
+        kernels::dense::pack_dense_to_q4_0(src, raw_tmp.data(), stream);
+        kernels::dense::repack_to_s8tc(raw_tmp.data(), weights::DenseFormat::q4_0, src.rows,
+                                       src.cols, draft_head_q4_arena_.data(), stream);
+        cuda::sync_setup(stream);
+        d.layout = weights::DenseLayout::s8tc_16x32;
+        draft_head_q4_bytes_ = s8tc_bytes;
+    } else {
+        if (s8tc_eligible) {
+            perf::state().note("mtp_q4_head_row_major",
+                               "nemochonk::mtp: Q4_0 draft head fell back to row_major (low VRAM)");
+        }
+        draft_head_q4_arena_ = cuda::Arena(need_bytes);
+        kernels::dense::pack_dense_to_q4_0(src, draft_head_q4_arena_.data(), stream);
+        d.layout = weights::DenseLayout::row_major;
+        draft_head_q4_bytes_ = need_bytes;
+    }
+    kernels::dense::q8_1_prewarm_scratch(stream);
+    d.data = draft_head_q4_arena_.data();
     draft_lm_head_ = d;
-    draft_head_q4_bytes_ = need_bytes;
     return draft_lm_head_;
 }
 
@@ -604,10 +635,7 @@ void MtpDrafter::feed_pairs(const int32_t* tok_dev, const __nv_bfloat16* h_dev, 
                            !rt_.weights().embed_on_host && tok_dev == dev_step_tok_ &&
                            (h_dev == dev_last_h_ || h_dev == rt_.state().dev_y_final);
     if (use_graph) {
-        host_step_pos_[0] = static_cast<int64_t>(start_kv_pos);
-        host_step_pos_[1] = static_cast<int64_t>(start_kv_pos);
-        CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, host_step_pos_, 2u * sizeof(int64_t),
-                                   cudaMemcpyHostToDevice, stream));
+        upload_step_pos_pair(static_cast<int64_t>(start_kv_pos), stream);
         StepGraphKey key{};
         key.bucket_rows = static_cast<uint8_t>(count);
         key.bucket_slots = 1;
@@ -654,14 +682,12 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
 
     if (start_token_pos > 0 && has_last_h_) {
         const int32_t t0 = tokens[0];
-        *host_step_tok_ = t0;
-        CUDA_CHECK(cudaMemcpyAsync(dev_step_tok_, host_step_tok_, sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
+        upload_step_tokens(std::span<const int32_t>(&t0, 1), stream);
         if (rt_.weights().embed_on_host) {
             nn::Ctx ec = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                        rt_.state().decode_scratch.capacity_bytes(), stream);
             nn::Embedding{rt_.weights().embed, nullptr, &rt_.paths(), m.rms_norm_eps}.forward_host(
-                ec, std::span<const int32_t>(host_step_tok_, 1),
+                ec, std::span<const int32_t>(&t0, 1),
                 nn::Tensor<__nv_bfloat16>{rt_.state().dev_embed_stage, 1, m.hidden});
         }
         feed_pairs(dev_step_tok_, dev_last_h_, 1, start_token_pos - 1, false, stream);
@@ -702,19 +728,16 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
     has_last_h_ = true;
 }
 
-void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps,
-                                   float temperature, uint64_t seed, Stream stream) {
-    if (steps <= 0 || !has_last_h_ || base_kv_pos + steps > max_ctx_) {
-        *host_prop_count_ = 0;
-        CUDA_CHECK(cudaMemcpyAsync(dev_prop_count_, host_prop_count_, sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        return;
+int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps,
+                                  float temperature, uint64_t seed, Stream stream) {
+    if (steps <= 0 || base_kv_pos < 0 || !has_last_h_ || base_kv_pos + steps > max_ctx_) {
+        last_propose_kv_pos_ = -1;
+        upload_prop_count(0, stream);
+        return 0;
     }
 
     const ModelConfig& m = rt_.config();
-    *host_step_tok_ = anchor_token;
-    CUDA_CHECK(cudaMemcpyAsync(dev_step_tok_, host_step_tok_, sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream));
+    upload_step_tokens(std::span<const int32_t>(&anchor_token, 1), stream);
 
     const bool sparse = weights_->has_indexer && (base_kv_pos + steps > m.indexer_budget);
     const uint8_t h_bucket = sparse ? pick_dsa_horizon_bucket(base_kv_pos + steps, max_ctx_) : 0;
@@ -738,14 +761,9 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
                                                             m.hidden});
             }
             if (d > 0) {
-                *host_step_tok_ = cur_tok;
-                CUDA_CHECK(cudaMemcpyAsync(dev_step_tok_, host_step_tok_, sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, stream));
+                upload_step_tokens(std::span<const int32_t>(&cur_tok, 1), stream);
             }
-            host_step_pos_[0] = static_cast<int64_t>(base_kv_pos + d);
-            host_step_pos_[1] = static_cast<int64_t>(base_kv_pos + d);
-            CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, host_step_pos_, 2u * sizeof(int64_t),
-                                       cudaMemcpyHostToDevice, stream));
+            upload_step_pos_pair(static_cast<int64_t>(base_kv_pos + d), stream);
 
             const __nv_bfloat16* h_in = (d == 0) ? dev_last_h_ : dev_step_h_[d & 1];
             const bool use_step_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host;
@@ -787,10 +805,8 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
         }
         last_propose_kv_pos_ = base_kv_pos;
         last_propose_anchor_ = anchor_token;
-        *host_prop_count_ = actual_steps;
-        CUDA_CHECK(cudaMemcpyAsync(dev_prop_count_, host_prop_count_, sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-        return;
+        upload_prop_count(actual_steps, stream);
+        return actual_steps;
     }
 
     const bool greedy = (temperature <= 0.0f);
@@ -805,11 +821,12 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
 
     const bool use_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host && greedy;
     if (use_graph) {
+        HostStepSlot& pos_slot = next_host_stage();
         for (int d = 0; d < steps; ++d) {
-            host_step_pos_[2 * d] = static_cast<int64_t>(base_kv_pos + d);
-            host_step_pos_[2 * d + 1] = static_cast<int64_t>(base_kv_pos + d);
+            pos_slot.pos[2 * d] = static_cast<int64_t>(base_kv_pos + d);
+            pos_slot.pos[2 * d + 1] = static_cast<int64_t>(base_kv_pos + d);
         }
-        CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, host_step_pos_,
+        CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, pos_slot.pos,
                                    static_cast<std::size_t>(steps) * 2u * sizeof(int64_t),
                                    cudaMemcpyHostToDevice, stream));
         StepGraphKey key{};
@@ -845,9 +862,7 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
                                   nn::Tensor<__nv_bfloat16>{rt_.state().dev_embed_stage, 1,
                                                             m.hidden});
                 if (d > 0) {
-                    *host_step_tok_ = cur_tok;
-                    CUDA_CHECK(cudaMemcpyAsync(dev_step_tok_, host_step_tok_, sizeof(int32_t),
-                                               cudaMemcpyHostToDevice, stream));
+                    upload_step_tokens(std::span<const int32_t>(&cur_tok, 1), stream);
                 }
             } else {
                 tok_in = (d == 0) ? dev_step_tok_ : (dev_prop_tokens_ + d - 1);
@@ -884,22 +899,20 @@ void MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int st
 
     last_propose_kv_pos_ = base_kv_pos;
     last_propose_anchor_ = anchor_token;
-    *host_prop_count_ = steps;
-    CUDA_CHECK(cudaMemcpyAsync(dev_prop_count_, host_prop_count_, sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream));
+    upload_prop_count(steps, stream);
+    return steps;
 }
 
 draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
                                     uint64_t seed, Stream stream) {
-    const int steps = std::min(active_steps_, max_ctx_ - token_pos);
-    run_propose_chain(anchor_token, token_pos - 1, std::max(0, steps), temperature, seed, stream);
+    const int steps = std::max(0, std::min(active_steps_, max_ctx_ - token_pos));
+    const int proposed =
+        run_propose_chain(anchor_token, token_pos - 1, steps, temperature, seed, stream);
     draft::Proposal p{};
     p.tokens_dev = dev_prop_tokens_;
     p.count_dev = dev_prop_count_;
-    p.max_tokens = std::max(0, steps);
-    p.host_count = (min_confidence_explicit_ && min_confidence_ > 0.0f && temperature <= 0.0f)
-                       ? *host_prop_count_
-                       : std::max(0, steps);
+    p.max_tokens = steps;
+    p.host_count = proposed;
     return p;
 }
 
@@ -937,31 +950,29 @@ void MtpDrafter::finish_round(std::span<const int32_t> accepted_tokens,
     std::copy(accepted_tokens.begin(), accepted_tokens.end(),
               ctx_tokens_.begin() + static_cast<std::ptrdiff_t>(first_accepted_pos));
 
-    if (verified_taps_bf16_dev == nullptr) return;
-
-    const ModelConfig& m = rt_.config();
-    const auto* h_ptr = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
-    const std::size_t row_bytes = static_cast<std::size_t>(m.hidden) * sizeof(uint16_t);
-
     const bool anchor_kv_cached =
         (first_accepted_pos > 0 && has_last_h_ &&
          last_propose_kv_pos_ == first_accepted_pos - 1 &&
          last_propose_anchor_ == accepted_tokens[0]);
     last_propose_kv_pos_ = -1;
 
+    if (verified_taps_bf16_dev == nullptr) return;
+
+    const ModelConfig& m = rt_.config();
+    const auto* h_ptr = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
+    const std::size_t row_bytes = static_cast<std::size_t>(m.hidden) * sizeof(uint16_t);
+
     if (first_accepted_pos > 0 && has_last_h_) {
         if (anchor_kv_cached) {
             kv_pos_ = first_accepted_pos;
         } else {
             const int32_t t0 = accepted_tokens[0];
-            *host_step_tok_ = t0;
-            CUDA_CHECK(cudaMemcpyAsync(dev_step_tok_, host_step_tok_, sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, stream));
+            upload_step_tokens(std::span<const int32_t>(&t0, 1), stream);
             if (rt_.weights().embed_on_host) {
                 nn::Ctx ec = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                            rt_.state().decode_scratch.capacity_bytes(), stream);
                 nn::Embedding{rt_.weights().embed, nullptr, &rt_.paths(), m.rms_norm_eps}
-                    .forward_host(ec, std::span<const int32_t>(host_step_tok_, 1),
+                    .forward_host(ec, std::span<const int32_t>(&t0, 1),
                                   nn::Tensor<__nv_bfloat16>{rt_.state().dev_embed_stage, 1,
                                                             m.hidden});
             }
@@ -974,10 +985,7 @@ void MtpDrafter::finish_round(std::span<const int32_t> accepted_tokens,
         const int32_t* tok_src =
             accepted_tokens_dev != nullptr ? (accepted_tokens_dev + 1) : nullptr;
         if (tok_src == nullptr) {
-            std::copy_n(accepted_tokens.data() + 1, pairs, host_step_tok_);
-            CUDA_CHECK(cudaMemcpyAsync(dev_step_tok_, host_step_tok_,
-                                       static_cast<std::size_t>(pairs) * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, stream));
+            upload_step_tokens(accepted_tokens.subspan(1, static_cast<std::size_t>(pairs)), stream);
             tok_src = dev_step_tok_;
         }
         if (rt_.weights().embed_on_host) {
