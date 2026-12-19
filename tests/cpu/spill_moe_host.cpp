@@ -204,6 +204,31 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(seed_lru.use_count(7), 2);
     SEPPIA_TEST_EQ(settle_claims.size(), std::size_t{1});
     SEPPIA_TEST_EQ(settle_claims[0].new_expert, 7);
+
+    LayerLruState warm_lru(16, 4);
+    warm_lru.seed_initial(2);
+    const std::array<int32_t, 1> bump0{0};
+    std::vector<PromoClaim> warm_claims;
+    for (int i = 0; i < 4; ++i) warm_lru.observe_window(1, 1, bump0, 0, warm_claims);
+    const int looks0_before = warm_lru.slot_looks(0);
+    warm_lru.resize_live_slots(4);
+    warm_lru.clear_dirty();
+    warm_lru.warm_slot(2, 9);
+    SEPPIA_TEST_CHECK(warm_lru.is_dirty());
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(2), 9);
+    SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[9], 2);
+    SEPPIA_TEST_EQ(warm_lru.slot_state(2), SlotState::resident);
+    SEPPIA_TEST_EQ(warm_lru.slot_looks(0), looks0_before);
+    warm_lru.warm_slot(1, 10);
+    SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[1], -1);
+    SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[10], 1);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(1), 10);
+    warm_lru.warm_slot(3, 10);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
+    SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[10], 1);
+    warm_lru.warm_slot(-1, 11);
+    warm_lru.warm_slot(3, 99);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
 }
 
 void test_pe128_ranking() {
@@ -856,6 +881,72 @@ void test_prefill_span_plan_and_contiguous_runs() {
     SEPPIA_TEST_EQ(runs[3].dst_offset, std::size_t{6});
     SEPPIA_TEST_EQ(runs[3].src_offset, std::size_t{20});
     SEPPIA_TEST_EQ(runs[3].count, std::size_t{3});
+
+    const PrefillSpanPlan borrow_32k_large_spill =
+        plan_prefill_span_with_vmm_borrow(PrefillBorrowInput{
+            .prompt_tokens = 32768,
+            .chunk_tokens = 4096,
+            .per_token_state_bytes = k_tok_bytes,
+            .free_span_bytes = 0,
+            .net_borrowable_vmm_bytes = std::size_t{8} << 30,
+            .off_gpu_pass_bytes = std::size_t{30} << 30,
+            .layer_count = 28,
+        });
+    SEPPIA_TEST_EQ(borrow_32k_large_spill.span_tokens, 32768);
+    SEPPIA_TEST_EQ(borrow_32k_large_spill.chunks_per_span, 8);
+    SEPPIA_TEST_EQ(borrow_32k_large_spill.state_bytes, std::size_t{32768} * k_tok_bytes);
+
+    const PrefillSpanPlan borrow_64k_large_spill =
+        plan_prefill_span_with_vmm_borrow(PrefillBorrowInput{
+            .prompt_tokens = 65536,
+            .chunk_tokens = 4096,
+            .per_token_state_bytes = k_tok_bytes,
+            .free_span_bytes = 0,
+            .net_borrowable_vmm_bytes = std::size_t{8} << 30,
+            .off_gpu_pass_bytes = std::size_t{30} << 30,
+            .layer_count = 28,
+        });
+    SEPPIA_TEST_EQ(borrow_64k_large_spill.span_tokens, 65536);
+    SEPPIA_TEST_EQ(borrow_64k_large_spill.chunks_per_span, 16);
+
+    const PrefillSpanPlan borrow_tiny_spill =
+        plan_prefill_span_with_vmm_borrow(PrefillBorrowInput{
+            .prompt_tokens = 32768,
+            .chunk_tokens = 4096,
+            .per_token_state_bytes = k_tok_bytes,
+            .free_span_bytes = 0,
+            .net_borrowable_vmm_bytes = std::size_t{8} << 30,
+            .off_gpu_pass_bytes = std::size_t{384} << 20,
+            .layer_count = 28,
+        });
+    SEPPIA_TEST_CHECK(borrow_tiny_spill.span_tokens < 32768);
+    SEPPIA_TEST_CHECK(borrow_tiny_spill.chunks_per_span >= 2);
+
+    const PrefillSpanPlan borrow_capped =
+        plan_prefill_span_with_vmm_borrow(PrefillBorrowInput{
+            .prompt_tokens = 65536,
+            .chunk_tokens = 4096,
+            .per_token_state_bytes = k_tok_bytes,
+            .free_span_bytes = std::size_t{256} << 20,
+            .net_borrowable_vmm_bytes = std::size_t{1024} << 20,
+            .off_gpu_pass_bytes = std::size_t{30} << 30,
+            .layer_count = 28,
+        });
+    SEPPIA_TEST_CHECK(borrow_capped.state_bytes <= (std::size_t{1280} << 20));
+    SEPPIA_TEST_EQ((65536 + borrow_capped.span_tokens - 1) / borrow_capped.span_tokens, 2);
+
+    const PrefillSpanPlan borrow_no_vmm =
+        plan_prefill_span_with_vmm_borrow(PrefillBorrowInput{
+            .prompt_tokens = 16384,
+            .chunk_tokens = 2048,
+            .per_token_state_bytes = k_tok_bytes,
+            .free_span_bytes = std::size_t{360} << 20,
+            .net_borrowable_vmm_bytes = 0,
+            .off_gpu_pass_bytes = std::size_t{30} << 30,
+            .layer_count = 28,
+        });
+    SEPPIA_TEST_EQ(borrow_no_vmm.span_tokens, 8192);
+    SEPPIA_TEST_EQ(borrow_no_vmm.chunks_per_span, 4);
 }
 
 }  // namespace

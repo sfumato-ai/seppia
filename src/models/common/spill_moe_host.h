@@ -60,6 +60,7 @@ class LayerLruState {
     void reset(int experts, int slots, LruPolicyConfig cfg = {});
     void seed_initial(int live_slots);
     void seed_experts(std::span<const int32_t> experts);
+    void warm_slot(int slot, int32_t expert);
     void resize_live_slots(int new_live_slots);
 
     void begin_spec_window();

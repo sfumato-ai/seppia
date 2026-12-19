@@ -196,6 +196,24 @@ void LayerLruState::seed_experts(std::span<const int32_t> experts) {
     is_dirty_ = true;
 }
 
+void LayerLruState::warm_slot(int slot, int32_t expert) {
+    if (slot < 0 || slot >= live_slots_ || expert < 0 || expert >= experts_) return;
+    const auto su = static_cast<std::size_t>(slot);
+    const auto eu = static_cast<std::size_t>(expert);
+    if (expert_to_slot_[eu] == slot && slot_state_[su] == SlotState::resident) return;
+    if (expert_to_slot_[eu] >= 0) return;
+    const int32_t old_e = slot_to_expert_[su];
+    if (old_e >= 0 && old_e < experts_ && expert_to_slot_[static_cast<std::size_t>(old_e)] == slot) {
+        expert_to_slot_[static_cast<std::size_t>(old_e)] = -1;
+    }
+    slot_to_expert_[su] = expert;
+    expert_to_slot_[eu] = slot;
+    slot_state_[su] = SlotState::resident;
+    slot_stamp_[su] = ++stamp_clock_;
+    slot_looks_[su] = std::max(1, slot_looks_[su]);
+    is_dirty_ = true;
+}
+
 void LayerLruState::resize_live_slots(int new_live_slots) {
     const int clamped = std::clamp(new_live_slots, 0, capacity_slots_);
     if (clamped < live_slots_) {

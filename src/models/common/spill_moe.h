@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -67,6 +68,78 @@ constexpr PrefillSpanPlan plan_prefill_span(int prompt_tokens, int chunk_tokens,
                            ? (static_cast<std::size_t>(plan.span_tokens) * per_token_state_bytes)
                            : std::size_t{0};
     return plan;
+}
+
+struct PrefillBorrowInput {
+    int prompt_tokens = 0;
+    int chunk_tokens = 0;
+    std::size_t per_token_state_bytes = 0;
+    std::size_t free_span_bytes = 0;
+    std::size_t net_borrowable_vmm_bytes = 0;
+    std::size_t off_gpu_pass_bytes = 0;
+    std::size_t layer_count = 0;
+};
+static_assert(std::is_trivially_copyable_v<PrefillBorrowInput>);
+
+constexpr PrefillSpanPlan plan_prefill_span_with_vmm_borrow(
+    const PrefillBorrowInput& in) noexcept {
+    const PrefillSpanPlan base = plan_prefill_span(
+        in.prompt_tokens, in.chunk_tokens, in.per_token_state_bytes, in.free_span_bytes);
+    if (base.span_tokens <= 0 || in.prompt_tokens <= base.chunk_tokens ||
+        in.per_token_state_bytes == 0 || in.net_borrowable_vmm_bytes == 0 ||
+        in.layer_count <= 2u) {
+        return base;
+    }
+    const int base_passes = (in.prompt_tokens + base.span_tokens - 1) / base.span_tokens;
+    if (base_passes <= 1) return base;
+
+    const std::size_t max_budget_bytes =
+        in.free_span_bytes <=
+                (std::numeric_limits<std::size_t>::max() - in.net_borrowable_vmm_bytes)
+            ? (in.free_span_bytes + in.net_borrowable_vmm_bytes)
+            : std::numeric_limits<std::size_t>::max();
+    const std::size_t max_fit_raw = max_budget_bytes / in.per_token_state_bytes;
+    const int max_fit_tokens =
+        max_fit_raw >= static_cast<std::size_t>(in.prompt_tokens)
+            ? in.prompt_tokens
+            : static_cast<int>(max_fit_raw);
+    if (max_fit_tokens <= base.span_tokens) return base;
+
+    PrefillSpanPlan best = base;
+    double best_cost =
+        static_cast<double>(base_passes) * static_cast<double>(in.off_gpu_pass_bytes);
+
+    for (int passes = base_passes - 1; passes >= 1; --passes) {
+        const int balanced = (in.prompt_tokens + passes - 1) / passes;
+        if (balanced > max_fit_tokens) break;
+        const int aligned_up =
+            ((balanced + base.chunk_tokens - 1) / base.chunk_tokens) * base.chunk_tokens;
+        const int chosen =
+            (aligned_up <= max_fit_tokens) ? std::min(in.prompt_tokens, aligned_up) : balanced;
+        const int span_tokens = std::clamp(chosen, base.chunk_tokens, in.prompt_tokens);
+        const int chunks_per_span = (span_tokens + base.chunk_tokens - 1) / base.chunk_tokens;
+        const std::size_t state_bytes =
+            (chunks_per_span >= 2)
+                ? (static_cast<std::size_t>(span_tokens) * in.per_token_state_bytes)
+                : std::size_t{0};
+        const std::size_t net_borrow_bytes =
+            state_bytes > in.free_span_bytes ? (state_bytes - in.free_span_bytes) : std::size_t{0};
+        const double gross_borrow_bytes =
+            (static_cast<double>(net_borrow_bytes) * static_cast<double>(in.layer_count)) /
+            static_cast<double>(in.layer_count - 2u);
+        const double cost =
+            static_cast<double>(passes) *
+                (static_cast<double>(in.off_gpu_pass_bytes) + gross_borrow_bytes) +
+            gross_borrow_bytes;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best.span_tokens = span_tokens;
+            best.chunk_tokens = base.chunk_tokens;
+            best.chunks_per_span = chunks_per_span;
+            best.state_bytes = state_bytes;
+        }
+    }
+    return best;
 }
 
 template <class Fn>
