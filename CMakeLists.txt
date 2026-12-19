@@ -186,6 +186,7 @@ seppia_static_library(seppia_core_host
   src/core/os/cpu.cpp
   src/core/os/direct_io.cpp
   src/core/os/fs.cpp
+  src/core/os/iommu.cpp
   src/core/os/mapped.cpp
   src/core/os/mem.cpp
   src/core/os/net.cpp
