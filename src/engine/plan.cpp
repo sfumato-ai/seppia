@@ -46,16 +46,21 @@ PoolPlanInput build_pool_input(models::ModelRuntime& runtime, draft::Drafter* dr
     return plan_in;
 }
 
+int requested_slots_for(const PoolPlanInput& in) noexcept {
+    const models::BatchSpec& sp = in.spec;
+    const int hw_max_slots = std::clamp(sp.max_slots, 1, models::k_max_active_slots);
+    return in.requested_max_batch_slots == 0
+               ? std::clamp(sp.recommended_max_slots, 1, hw_max_slots)
+               : std::clamp(in.requested_max_batch_slots, 1, hw_max_slots);
+}
+
 }  // namespace
 
 PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     PoolPlanResult out{};
     const models::BatchSpec& sp = in.spec;
     const int page_tokens = sp.page_tokens > 0 ? sp.page_tokens : 16;
-    const int hw_max_slots = std::clamp(sp.max_slots, 1, models::k_max_active_slots);
-    const int req_slots = in.requested_max_batch_slots == 0
-                              ? std::clamp(sp.recommended_max_slots, 1, hw_max_slots)
-                              : std::clamp(in.requested_max_batch_slots, 1, hw_max_slots);
+    const int req_slots = requested_slots_for(in);
 
     const std::size_t avail_vram =
         in.free_vram_bytes > in.vram_reserve_bytes ? (in.free_vram_bytes - in.vram_reserve_bytes) : 0;
@@ -314,11 +319,7 @@ std::size_t minimum_free_vram_bytes_for_requested_slots(models::ModelRuntime& ru
                                                         const RuntimePoolOptions& opts) {
     const PoolPlanInput base = build_pool_input(runtime, drafter, opts);
     if (!base.kv_grow) return 0;
-    const int hw_max_slots = std::clamp(base.spec.max_slots, 1, models::k_max_active_slots);
-    const int target_slots =
-        base.requested_max_batch_slots == 0
-            ? std::clamp(base.spec.recommended_max_slots, 1, hw_max_slots)
-            : std::clamp(base.requested_max_batch_slots, 1, hw_max_slots);
+    const int target_slots = requested_slots_for(base);
     if (target_slots <= 1) return 0;
     const auto fits = [&](std::size_t avail) noexcept {
         PoolPlanInput probe = base;
@@ -343,6 +344,18 @@ std::size_t minimum_free_vram_bytes_for_requested_slots(models::ModelRuntime& ru
         }
     }
     return vram::sat_add(base.vram_reserve_bytes, lo);
+}
+
+int batch_slots_target(models::ModelRuntime& runtime, draft::Drafter* drafter,
+                       const RuntimePoolOptions& opts) {
+    const PoolPlanInput plan_in = build_pool_input(runtime, drafter, opts);
+    return requested_slots_for(plan_in);
+}
+
+int fitted_batch_slots(models::ModelRuntime& runtime, draft::Drafter* drafter,
+                       const RuntimePoolOptions& opts) {
+    const PoolPlanInput plan_in = build_pool_input(runtime, drafter, opts);
+    return pool(plan_in).pool.max_slots;
 }
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,

@@ -62,6 +62,12 @@ std::size_t minimum_free_vram_bytes_for_requested_slots(models::ModelRuntime& ru
                                                         draft::Drafter* drafter,
                                                         const RuntimePoolOptions& opts);
 
+int batch_slots_target(models::ModelRuntime& runtime, draft::Drafter* drafter,
+                       const RuntimePoolOptions& opts);
+
+int fitted_batch_slots(models::ModelRuntime& runtime, draft::Drafter* drafter,
+                       const RuntimePoolOptions& opts);
+
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
               int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision,
               const image::GridSpec& vision_grid, bool supports_logprobs,

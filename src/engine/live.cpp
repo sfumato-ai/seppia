@@ -319,18 +319,36 @@ class LiveEngine final : public Engine {
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
-        const std::size_t min_free_for_slots =
-            plan::minimum_free_vram_bytes_for_requested_slots(*runtime_, drafter_.get(), pool_opts);
-        if (free_before_pool < min_free_for_slots) {
-            for (int iter = 0; iter < 16; ++iter) {
-                const std::size_t freed =
-                    runtime_->trim_moe_cache_for_pool(min_free_for_slots - free_before_pool);
-                if (freed == 0) break;
+        const int target_slots =
+            plan::batch_slots_target(*runtime_, drafter_.get(), pool_opts);
+        if (target_slots > 1) {
+            const std::size_t min_free_for_slots =
+                plan::minimum_free_vram_bytes_for_requested_slots(*runtime_, drafter_.get(),
+                                                                   pool_opts);
+            const auto refresh_free = [&]() {
                 if (cudaMemGetInfo(&free_before_pool, &total_before_pool) != cudaSuccess) {
                     (void)cudaGetLastError();
+                    return false;
+                }
+                return true;
+            };
+            if (free_before_pool < min_free_for_slots) {
+                for (int iter = 0; iter < 16; ++iter) {
+                    const std::size_t freed =
+                        runtime_->trim_moe_cache_for_pool(min_free_for_slots - free_before_pool);
+                    if (freed == 0) break;
+                    if (!refresh_free() || free_before_pool >= min_free_for_slots) break;
+                }
+            }
+            for (int iter = 0; iter < 64; ++iter) {
+                pool_opts.free_vram_bytes = free_before_pool;
+                if (plan::fitted_batch_slots(*runtime_, drafter_.get(), pool_opts) >=
+                    target_slots) {
                     break;
                 }
-                if (free_before_pool >= min_free_for_slots) break;
+                const std::size_t freed = runtime_->trim_moe_cache_for_pool(1);
+                if (freed == 0) break;
+                if (!refresh_free()) break;
             }
             pool_opts.free_vram_bytes = free_before_pool;
         }

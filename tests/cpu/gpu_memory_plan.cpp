@@ -145,6 +145,9 @@ void assert_plan_conservation(const gpu::MemoryPlan& plan,
     for (std::size_t l = 0; l < fp.moe_layers.size(); ++l) {
         const auto& lp = plan.expert_layers[l];
         const auto& lf = fp.moe_layers[l];
+        SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);
+        SEPPIA_TEST_CHECK(lp.min_live_slots >= 0);
+        SEPPIA_TEST_CHECK(lp.min_live_slots <= lp.primary_vram_slots);
         if (lp.primary_vram_slots == lf.experts && lp.peer_vram_slots == 0 &&
             lp.ram_slots == 0 && lp.nvme_slots == 0) {
             SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);
@@ -1391,6 +1394,7 @@ void test_wave2c_hybrid_spill_mode_and_weighted_slots() {
             const auto& lp = p_hyb.expert_layers[i];
             if (lp.primary_vram_slots < lf.experts) {
                 const int floor_s = std::min(lp.primary_vram_slots, lf.top_k);
+                SEPPIA_TEST_EQ(lp.min_live_slots, floor_s);
                 expected_reclaim +=
                     static_cast<std::size_t>(lp.primary_vram_slots - floor_s) * lf.expert_slab_bytes;
             }

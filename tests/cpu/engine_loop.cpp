@@ -948,6 +948,41 @@ void test_init_runtime_pool_single_shot_no_poison() {
     under.free_vram_bytes = min_free - 1;
     SEPPIA_TEST_CHECK(plan::pool(under).pool.max_slots < target_slots);
 
+    {
+        plan::RuntimePoolOptions req4 = opts;
+        req4.requested_max_batch_slots = 4;
+        req4.free_vram_bytes = 128u * k_mib;
+        const std::size_t reserve = opts.vram_floor_bytes + runtime.finalize_reserve_override;
+        const std::size_t min4 =
+            plan::minimum_free_vram_bytes_for_requested_slots(runtime, &drafter, req4);
+        SEPPIA_TEST_EQ(plan::batch_slots_target(runtime, &drafter, req4), 4);
+        SEPPIA_TEST_CHECK(min4 > reserve);
+        plan::RuntimePoolOptions probe4 = req4;
+        probe4.free_vram_bytes = min4 - 1;
+        SEPPIA_TEST_CHECK(plan::fitted_batch_slots(runtime, &drafter, probe4) < 4);
+        probe4.free_vram_bytes = min4;
+        SEPPIA_TEST_CHECK(plan::fitted_batch_slots(runtime, &drafter, probe4) >= 4);
+        for (std::size_t extra = 0; extra <= 256u * k_mib; extra += 16u * k_mib) {
+            probe4.free_vram_bytes = min4 + extra;
+            int steps = 0;
+            while (plan::fitted_batch_slots(runtime, &drafter, probe4) < 4 && steps < 16) {
+                probe4.free_vram_bytes += 16u * k_mib;
+                ++steps;
+            }
+            SEPPIA_TEST_CHECK(plan::fitted_batch_slots(runtime, &drafter, probe4) >= 4);
+            SEPPIA_TEST_CHECK(steps < 16);
+        }
+        plan::RuntimePoolOptions ng = req4;
+        ng.kv_grow = false;
+        SEPPIA_TEST_EQ(plan::minimum_free_vram_bytes_for_requested_slots(runtime, &drafter, ng),
+                       std::size_t{0});
+        plan::RuntimePoolOptions one = req4;
+        one.requested_max_batch_slots = 1;
+        SEPPIA_TEST_EQ(plan::minimum_free_vram_bytes_for_requested_slots(runtime, &drafter, one),
+                       std::size_t{0});
+        SEPPIA_TEST_EQ(plan::batch_slots_target(runtime, &drafter, one), 1);
+    }
+
     FakeBatchRuntime poisoned(make_qwen4_capability_spec(), k_ctx_140k);
     poisoned.finalize_reserve_override = 384u * k_mib;
     poisoned.finalize_ctx_and_graphs(k_ctx_140k);

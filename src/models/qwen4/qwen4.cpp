@@ -155,9 +155,10 @@ std::size_t Qwen4Runtime::trim_moe_cache_for_pool(std::size_t need_bytes) {
     const int live_before = weights_->moe_cache_live_slots;
     const int floor_slots = weights_->moe_cache_floor_slots;
     const std::size_t per_slot = weights_->moe_cache_slot_bytes;
+    const std::size_t slots_needed =
+        need_bytes / per_slot + (need_bytes % per_slot != 0 ? 1 : 0);
     const int want_drop = static_cast<int>(std::min<std::size_t>(
-        static_cast<std::size_t>(live_before - floor_slots),
-        (need_bytes + per_slot - 1) / per_slot));
+        static_cast<std::size_t>(live_before - floor_slots), slots_needed));
     const int target = std::max(floor_slots, live_before - want_drop);
     if (target >= live_before) return 0;
     (void)weights_->set_moe_cache_slots(target, stream_.get(), nullptr);
