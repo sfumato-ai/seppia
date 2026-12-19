@@ -2,6 +2,7 @@
 #include "cli/banner.h"
 #include "cli/commands.h"
 #include "cli/hud.h"
+#include "cli/models_preset.h"
 #include "cli/sampling_defaults.h"
 #include "cli/sfumato_ui.h"
 #include "core/log.h"
@@ -24,7 +25,9 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -229,65 +232,55 @@ int serve(int argc, char** argv) {
 
     try {
         Options base_options = build_engine_options(ap, f.engine);
-        if (f.zdr) {
-            base_options.tier.host_mode = tier::HostMode::disabled;
-            base_options.tier.host_budget_bytes = 0;
-            base_options.tier.disk_dir.reset();
-            base_options.tier.disk_budget_bytes.reset();
-            base_options.cache_isolation = tier::CacheIsolation::off;
-        }
+        if (f.zdr) apply_zdr(base_options);
 
-        const bool multi_model_cli = !f.models.empty() || !f.models_config.empty();
+        const bool has_catalog_args = !f.engine.model.empty() || !f.models.empty() || !f.models_config.empty();
+        if (f.models_preset.empty() && !ap.given("--models-preset") && !has_catalog_args) {
+            f.models_preset = env::str("SEPPIA_MODELS_PRESET");
+        }
+        const bool use_preset = !f.models_preset.empty();
+        if (use_preset && has_catalog_args) {
+            std::cerr << "seppia serve: error: --models-preset cannot be combined with a positional MODEL, "
+                         "--model, or --models-config\n";
+            return 2;
+        }
+        std::optional<PresetPlan> preset_plan;
+        if (use_preset) {
+            preset_plan = resolve_preset(parse_preset_ini(os::read_text(os::path_from_utf8(f.models_preset))), ap);
+            if (preset_plan->cache_isolation.has_value() && !ap.given("--cache-isolation") && !f.zdr) {
+                base_options.cache_isolation = *preset_plan->cache_isolation;
+            }
+        }
+        const bool lazy_start = use_preset && preset_plan->load_on_startup.empty();
+        const bool multi_model_cli = use_preset || !f.models.empty() || !f.models_config.empty();
         if (!multi_model_cli && base_options.model_path.empty()) {
-            std::cerr << ap.usage() << "seppia serve: error: MODEL path or --model/--models-config is required\n";
+            std::cerr << ap.usage()
+                      << "seppia serve: error: MODEL path or --model/--models-config/--models-preset is required\n";
             return 2;
         }
         if (f.engine.gpu_plan) return run_gpu_plan_dry_run(base_options, false);
 
         const auto t_start = std::chrono::steady_clock::now();
-        sampling::Defaults model_sampling{};
-        if (!base_options.model_path.empty()) {
-            model_sampling = sampling::load(base_options.model_path);
-            if (model_sampling.origin == sampling::Origin::builtin) {
-                try {
-                    const models::DetectedModel det = models::detect_model(base_options.model_path);
-                    if (const models::Family* fam = models::find_family(det.family);
-                        fam != nullptr && fam->default_sampling != nullptr) {
-                        model_sampling.values = fam->default_sampling();
-                    }
-                } catch (...) {
-                }
-            }
-        }
-        Sampling default_sampling = model_sampling.values;
-        if (ap.given("--temperature")) default_sampling.temperature = static_cast<float>(f.temperature);
-        if (ap.given("--top-p")) default_sampling.top_p = static_cast<float>(f.top_p);
-        if (ap.given("--top-k")) {
-            default_sampling.top_k = f.top_k > 0 ? std::optional<int>(f.top_k) : std::nullopt;
-        }
-        if (ap.given("--min-p")) default_sampling.min_p = static_cast<float>(f.min_p);
-        if (ap.given("--presence-penalty")) {
-            default_sampling.presence_penalty = static_cast<float>(f.presence_penalty);
-        }
-        if (ap.given("--frequency-penalty")) {
-            default_sampling.frequency_penalty = static_cast<float>(f.frequency_penalty);
-        }
-        if (ap.given("--repeat-penalty")) {
-            default_sampling.repeat_penalty = static_cast<float>(f.repeat_penalty);
-        }
-        if (ap.given("--repeat-last-n")) default_sampling.repeat_last_n = f.repeat_last_n;
-        const bool cli_sampling = ap.given("--temperature") || ap.given("--top-p") || ap.given("--top-k") ||
-                                  ap.given("--min-p") || ap.given("--presence-penalty") ||
-                                  ap.given("--frequency-penalty") || ap.given("--repeat-penalty") ||
-                                  ap.given("--repeat-last-n");
+        const ResolvedSampling resolved = resolve_sampling(ap, f, base_options);
+        const sampling::Defaults& model_sampling = resolved.model;
+        const Sampling& default_sampling = resolved.values;
+        const bool cli_sampling = resolved.cli;
 
         std::vector<serve::ModelSpec> specs;
-        if (!f.models_config.empty()) {
-            specs = load_models_config_file(f.models_config, base_options, f.max_model_len,
-                                            default_sampling);
-        }
-        for (const std::string& raw : f.models) {
-            specs.push_back(parse_model_cli_spec(raw, base_options, f.max_model_len, default_sampling));
+        if (use_preset) {
+            specs = build_preset_specs(*preset_plan, ap, strip_catalog_args(argc, argv), f.zdr);
+            const auto startup = std::find_if(specs.begin(), specs.end(), [&](const serve::ModelSpec& m) {
+                return m.id == preset_plan->load_on_startup;
+            });
+            if (startup != specs.end()) std::rotate(specs.begin(), startup, startup + 1);
+        } else {
+            if (!f.models_config.empty()) {
+                specs = load_models_config_file(f.models_config, base_options, f.max_model_len,
+                                                default_sampling);
+            }
+            for (const std::string& raw : f.models) {
+                specs.push_back(parse_model_cli_spec(raw, base_options, f.max_model_len, default_sampling));
+            }
         }
 
         serve::RouterOptions router_opts;
@@ -332,7 +325,7 @@ int serve(int argc, char** argv) {
 
             router = std::make_unique<serve::ModelRouter>(specs, router_opts, factory);
             router->adopt_loaded(specs[0].id, std::move(engine), fmt);
-        } else {
+        } else if (!lazy_start) {
             router = std::make_unique<serve::ModelRouter>(specs, router_opts, factory);
             const serve::RouterResult lr = router->load(specs[0].id);
             if (!lr.ok()) throw std::runtime_error("failed to load initial model: " + lr.detail);
@@ -341,6 +334,8 @@ int serve(int argc, char** argv) {
                 vision_grid = snap->vision_grid;
                 has_vision = snap->has_vision;
             }
+        } else {
+            router = std::make_unique<serve::ModelRouter>(specs, router_opts, factory);
         }
 
         serve::ServerOptions srv_opts;
@@ -358,8 +353,9 @@ int serve(int argc, char** argv) {
             parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
         srv_opts.max_model_len = f.max_model_len;
         srv_opts.model_id = specs[0].id;
-        srv_opts.sampling = default_sampling;
-        srv_opts.images.enabled = has_vision;
+        srv_opts.sampling = use_preset ? specs[0].sampling_defaults : default_sampling;
+        srv_opts.lazy_models = lazy_start;
+        srv_opts.images.enabled = has_vision || use_preset;
         srv_opts.images.limits.max_tokens = f.image_max_tokens;
         srv_opts.images.limits.tile_px = vision_grid.tile_px;
         srv_opts.images.limits.grid = vision_grid;
@@ -392,7 +388,7 @@ int serve(int argc, char** argv) {
         }
         const std::string url = "http://" + f.host + ":" + std::to_string(server.port());
         const bool use_hud = f.hud && os::is_tty_stdout();
-        if (show_banner && !use_hud) print_banner(initial_stats, url, has_colour());
+        if (show_banner && !use_hud && !lazy_start) print_banner(initial_stats, url, has_colour());
 
         Hud panel;
         if (f.hud && !os::is_tty_stdout()) {
@@ -424,11 +420,22 @@ int serve(int argc, char** argv) {
         } else if (!api_key.empty()) {
             log::info("API key required on protected API/admin routes");
         }
-        log::info("seppia serve: ready model=" + server.model_id() + " url=" + url +
-                  " ready_s=" + std::to_string(initial_stats.ready_s));
-        log::info("sampling defaults (" + std::string(sampling::label(model_sampling.origin)) +
-                  (cli_sampling ? " + CLI flags" : "") + "): " +
-                  sampling::describe(srv_opts.sampling));
+        if (lazy_start) {
+            log::info("seppia serve: no model loaded; each of " + std::to_string(specs.size()) +
+                      " models loads on its first request url=" + url);
+        } else {
+            log::info("seppia serve: ready model=" + server.model_id() + " url=" + url +
+                      " ready_s=" + std::to_string(initial_stats.ready_s));
+        }
+        if (use_preset) {
+            for (const serve::ModelSpec& spec : specs) {
+                log::info("sampling defaults [" + spec.id + "]: " + sampling::describe(spec.sampling_defaults));
+            }
+        } else {
+            log::info("sampling defaults (" + std::string(sampling::label(model_sampling.origin)) +
+                      (cli_sampling ? " + CLI flags" : "") + "): " +
+                      sampling::describe(srv_opts.sampling));
+        }
 
         bool listened = true;
         std::thread listener([&] {

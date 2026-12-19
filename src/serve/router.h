@@ -141,6 +141,7 @@ struct ModelSnapshot {
     std::vector<int> device_indices;
     int max_model_len = 0;
     int64_t created = 0;
+    Sampling sampling_defaults{};
     bool has_vision = false;
     image::GridSpec vision_grid{};
     int active_leases = 0;

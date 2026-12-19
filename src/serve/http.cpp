@@ -182,6 +182,7 @@ struct Server::Impl {
     const int configured_admin_port;
     const bool has_admin_listener;
     const bool zdr;
+    const bool lazy_models;
     const int stats_interval_ms;
     const AsyncServerOptions http_opts;
     std::atomic<ServerPhase> phase;
@@ -208,6 +209,7 @@ struct Server::Impl {
           configured_admin_port(options.admin_port),
           has_admin_listener(options.admin_port > 0 || options.separate_admin_listener),
           zdr(options.zdr),
+          lazy_models(options.lazy_models),
           stats_interval_ms(options.stats_history_interval_ms),
           http_opts(options.http),
           phase(options.initially_ready ? ServerPhase::ready : ServerPhase::loading),
@@ -475,7 +477,8 @@ struct Server::Impl {
         const bool is_draining =
             (cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped);
         const int ready_models = router.ready_count();
-        const bool is_ready = (cur_phase == ServerPhase::ready && ready_models > 0);
+        const bool is_ready =
+            (cur_phase == ServerPhase::ready && (ready_models > 0 || lazy_models));
 
         if (p == "/livez") {
             return make_json_response(200, Json{{"status", "ok"}, {"alive", true}}, std::move(hdrs));

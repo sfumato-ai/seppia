@@ -65,6 +65,11 @@ class ArgParser {
     void parse_or_throw(int argc, char** argv);
     void parse(int argc, char** argv);
     bool given(std::string_view name) const noexcept;
+    bool has_option(std::string_view name) const noexcept;
+    std::string canonical_name(std::string_view name) const;
+    bool is_flag_option(std::string_view name) const noexcept;
+    bool is_repeatable_option(std::string_view name) const noexcept;
+    std::vector<std::string> conflicts_with(std::string_view name) const;
 
     std::string usage() const;
     std::string help(bool all = false) const;
@@ -107,6 +112,7 @@ class ArgParser {
                     std::vector<std::string> choices, bool required);
     const Arg* lookup(std::string_view name) const noexcept;
     Arg* find(std::string_view name) noexcept;
+    const Arg* find(std::string_view name) const noexcept;
     const Alias* find_alias(std::string_view name) const noexcept;
     void store(Arg& arg, const std::string& value);
     void check_groups(const Arg& arg) const;
@@ -186,6 +192,7 @@ struct ServeFlags {
     std::string model_id;
     std::vector<std::string> models;
     std::string models_config;
+    std::string models_preset;
     std::string model_cache;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";

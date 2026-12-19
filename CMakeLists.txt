@@ -795,6 +795,7 @@ if(SEPPIA_ENABLE_CUDA)
       src/cli/history.cpp
       src/cli/hud.cpp
       src/cli/main.cpp
+      src/cli/models_preset.cpp
       src/cli/opencode.cpp
       src/cli/plan.cpp
       src/cli/plan_core.cpp
@@ -926,6 +927,8 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu engine_options tests/cpu/engine_options.cpp seppia_engine_host seppia_serve seppia_model_qwen4_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_engine_options PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp"
+                 "${PROJECT_SOURCE_DIR}/src/cli/models_preset.cpp"
+                 "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/warm.cpp" "${PROJECT_SOURCE_DIR}/src/cli/opencode.cpp")
   seppia_add_test(cpu cli_sampling_defaults tests/cpu/cli_sampling_defaults.cpp seppia_core_host nlohmann_json::nlohmann_json)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")

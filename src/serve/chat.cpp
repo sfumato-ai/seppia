@@ -432,7 +432,7 @@ Json ChatService::model_card(const ModelSnapshot& snap) const {
         {"input_modalities",
          (image_options_.enabled && snap.has_vision) ? Json::array({"text", "image"})
                                                      : Json::array({"text"})},
-        {"sampling_defaults", sampling_defaults_json(sampling_defaults_)},
+        {"sampling_defaults", sampling_defaults_json(snap.sampling_defaults)},
     };
 }
 
@@ -479,12 +479,15 @@ Json ChatService::live_stats_json() const {
             if (!s.id.empty()) live.model_id = s.id;
             if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = s.max_model_len;
             out = stats_json(live, s.queue);
+            out["sampling_defaults"] = sampling_defaults_json(s.sampling_defaults);
             found = true;
             break;
         }
     }
-    if (!found) out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{});
-    out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_);
+    if (!found) {
+        out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{});
+        out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_);
+    }
     return out;
 }
 
@@ -530,7 +533,7 @@ void ChatService::handle_count_tokens(
             const ImageOptions img_opts = effective_image_options(image_options_, *acq.lease->engine);
             const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = false};
             const ChatRequest parsed = parse_request(
-                chat_body, acq.lease->fmt, acq.lease->max_model_len, sampling_defaults_, img_opts,
+                chat_body, acq.lease->fmt, acq.lease->max_model_len, acq.lease->sampling_defaults, img_opts,
                 opts);
             handle.send(make_json_response(
                 200, Json{{"input_tokens", static_cast<int>(parsed.prompt_ids.size())}},
@@ -614,7 +617,7 @@ bool ChatService::parse_protocol_request(
     try {
         if (protocol == ApiProtocol::legacy_completions) {
             parsed = parse_completions_request(body, lease->fmt, lease->max_model_len,
-                                               sampling_defaults_,
+                                               lease->sampling_defaults,
                                                lease->engine->supports_prompt_logprobs());
             return true;
         }
@@ -633,7 +636,7 @@ bool ChatService::parse_protocol_request(
             .check_room = true,
             .cache_plan = cache_plan.count > 0 ? &cache_plan : nullptr,
         };
-        parsed = parse_request(chat_body, lease->fmt, lease->max_model_len, sampling_defaults_,
+        parsed = parse_request(chat_body, lease->fmt, lease->max_model_len, lease->sampling_defaults,
                                img_opts, opts);
 
         std::shared_ptr<TokenConstraint> inner;

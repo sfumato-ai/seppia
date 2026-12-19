@@ -20,6 +20,12 @@
 namespace seppia::cli {
 namespace {
 
+template <class Args>
+auto* find_named(Args& args, std::string_view name) noexcept {
+    const auto it = std::find_if(args.begin(), args.end(), [&](const auto& a) { return a.name == name; });
+    return it == args.end() ? nullptr : &*it;
+}
+
 std::string upper_metavar(std::string_view name) {
     if (name.starts_with("--")) name.remove_prefix(2);
     std::string out = parse::ascii_upper(name);
@@ -200,12 +206,9 @@ const ArgParser::Arg* ArgParser::lookup(std::string_view name) const noexcept {
     return nullptr;
 }
 
-ArgParser::Arg* ArgParser::find(std::string_view name) noexcept {
-    for (Arg& a : args_) {
-        if (a.name == name) return &a;
-    }
-    return nullptr;
-}
+ArgParser::Arg* ArgParser::find(std::string_view name) noexcept { return find_named(args_, name); }
+
+const ArgParser::Arg* ArgParser::find(std::string_view name) const noexcept { return find_named(args_, name); }
 
 const ArgParser::Alias* ArgParser::find_alias(std::string_view name) const noexcept {
     for (const Alias& a : aliases_) {
@@ -416,6 +419,34 @@ bool ArgParser::given(std::string_view name) const noexcept {
     return a != nullptr && a->given;
 }
 
+bool ArgParser::has_option(std::string_view name) const noexcept { return find(name) != nullptr; }
+
+std::string ArgParser::canonical_name(std::string_view name) const {
+    const Alias* al = find_alias(name);
+    return al != nullptr && !al->value ? al->canonical : std::string(name);
+}
+
+bool ArgParser::is_flag_option(std::string_view name) const noexcept {
+    const Arg* a = find(name);
+    return a != nullptr && is_flag(*a);
+}
+
+bool ArgParser::is_repeatable_option(std::string_view name) const noexcept {
+    const Arg* a = find(name);
+    return a != nullptr && std::holds_alternative<std::vector<std::string>*>(a->target);
+}
+
+std::vector<std::string> ArgParser::conflicts_with(std::string_view name) const {
+    std::vector<std::string> out;
+    for (const Group& g : groups_) {
+        if (std::find(g.names.begin(), g.names.end(), name) == g.names.end()) continue;
+        for (const std::string& other : g.names) {
+            if (other != name) out.push_back(other);
+        }
+    }
+    return out;
+}
+
 std::string ArgParser::usage() const {
     std::string out = "usage: " + prog_;
     for (const Positional& p : positionals_) {
@@ -603,6 +634,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        &f.prompt_skip, "on", is_toggle_token);
     ap.alias("--no-prompt-skip", "--prompt-skip", "off");
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
+    ap.alias("--ple", "--ple-path");
     ap.advanced_option("--ple-io", "{" + join_names(k_ple_io_names) + "}",
                        "PLE n-gram table I/O mode (default: auto)", &f.ple_io,
                        enum_choices(k_ple_io_names));

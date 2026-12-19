@@ -118,6 +118,10 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     add_admin_and_obs_flags(ap, f);
     ap.option("--model", "ID=PATH[:cards=0]", "repeatable multi-model catalog entry", &f.models);
     ap.option("--models-config", "JSON", "JSON catalog file describing multiple models", &f.models_config);
+    ap.option("--models-preset", "INI",
+              "llama.cpp-style INI preset: one [section] per model, [*] for shared options "
+              "(env: SEPPIA_MODELS_PRESET)",
+              &f.models_preset);
     ap.option("--max-loaded-models", "N", "maximum simultaneously loaded models (default: 1)",
               &f.max_loaded_models);
     ap.option("--model-cache", "SIZE|off",
