@@ -62,7 +62,7 @@ struct ServerOptions {
 };
 
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
-                              int reserve_tokens) noexcept;
+                              int reserve_tokens, bool has_tools = false) noexcept;
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
 uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,

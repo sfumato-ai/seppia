@@ -8,6 +8,7 @@
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
 #include "models/nemochonk/prompt.h"
+#include "nemochonk_chat_fixture.h"
 #include "seppia/kv.h"
 #include "test_chat_format.h"
 #include "test_support.h"
@@ -558,6 +559,40 @@ void test_tekken_chat_template_and_tool_fallback() {
     SEPPIA_TEST_EQ(comp.content, std::string("  Hello"));
 }
 
+void test_nemochonk_preserve_thinking_multiturn() {
+    const text::ChatFormat fmt = seppia::test::make_nemochonk_chat_format();
+    const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(
+        R"([{"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+    const nlohmann::ordered_json msgs = nlohmann::ordered_json::parse(R"([
+        {"role":"user","content":"Turn 1"},
+        {"role":"assistant","reasoning_content":"First turn reasoning","content":"First answer"},
+        {"role":"user","content":"Turn 2"},
+        {"role":"assistant","reasoning_content":"Second turn reasoning","content":[{"type":"text","text":"Second answer"}]},
+        {"role":"user","content":"Turn 3"},
+        {"role":"assistant","reasoning_content":"Active tool reasoning","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.py\"}"}}]},
+        {"role":"tool","tool_call_id":"c1","content":"ok"}
+    ])");
+
+    const text::RenderedPrompt def = fmt.render(msgs, tools, text::ChatOptions{});
+    SEPPIA_TEST_CHECK(def.text.find("[THINK]First turn reasoning[/THINK]") != std::string::npos);
+    SEPPIA_TEST_CHECK(def.text.find("[THINK]Second turn reasoning[/THINK]") != std::string::npos);
+    SEPPIA_TEST_CHECK(def.text.find("[THINK]Active tool reasoning[/THINK]") != std::string::npos);
+
+    text::ChatOptions explicit_true{};
+    explicit_true.template_kwargs = nlohmann::ordered_json{{"preserve_thinking", true}};
+    const text::RenderedPrompt kept = fmt.render(msgs, tools, explicit_true);
+    SEPPIA_TEST_EQ(kept.text, def.text);
+
+    text::ChatOptions explicit_false{};
+    explicit_false.template_kwargs = nlohmann::ordered_json{{"preserve_thinking", false}};
+    const text::RenderedPrompt stripped = fmt.render(msgs, tools, explicit_false);
+    SEPPIA_TEST_CHECK(stripped.text.find("[THINK]First turn reasoning[/THINK]") == std::string::npos);
+    SEPPIA_TEST_CHECK(stripped.text.find("[THINK]Second turn reasoning[/THINK]") == std::string::npos);
+    SEPPIA_TEST_CHECK(stripped.text.find("First answer") != std::string::npos);
+    SEPPIA_TEST_CHECK(stripped.text.find("Second answer") != std::string::npos);
+    SEPPIA_TEST_CHECK(stripped.text.find("[THINK]Active tool reasoning[/THINK]") != std::string::npos);
+}
+
 void test_jinja_unary_minus_after_keywords() {
     const std::array<std::string_view, 4> specials = {"<unk>", "<s>", "</s>", "[INST]"};
     const text::Tokenizer tok =
@@ -746,6 +781,7 @@ int main() {
     test_names_and_probe();
     test_nemochonk_concurrent_host_paths();
     test_tekken_chat_template_and_tool_fallback();
+    test_nemochonk_preserve_thinking_multiturn();
     test_jinja_unary_minus_after_keywords();
     test_moe_spill_slots_match_memory_plan();
     return 0;

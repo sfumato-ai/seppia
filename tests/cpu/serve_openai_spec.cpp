@@ -946,18 +946,66 @@ class ConstraintDrivingEngine final : public Engine {
 };
 
 void test_thinking_answer_reserve_and_loop_guard() {
-    struct BudgetCase { int max_tok; std::optional<int> req; int reserve; int expect; };
+    struct BudgetCase {
+        int max_tok;
+        std::optional<int> req;
+        int reserve;
+        bool has_tools;
+        int expect;
+    };
     for (const BudgetCase& tc : {
-             BudgetCase{0, std::nullopt, 512, 0}, {1, std::nullopt, 512, 0}, {2, std::nullopt, 512, 0},
-             {7, std::nullopt, 512, 0}, {8, std::nullopt, 512, 4}, {16, std::nullopt, 512, 8},
-             {32, std::nullopt, 512, 16}, {64, std::nullopt, 512, 32}, {128, std::nullopt, 512, 64},
-             {256, std::nullopt, 512, 171}, {512, std::nullopt, 512, 342}, {600, std::nullopt, 512, 400},
-             {1024, std::nullopt, 256, 768}, {1024, std::nullopt, 512, 683},
-             {2048, std::nullopt, 512, 1536}, {2048, std::nullopt, 0, 0},
-             {4096, std::nullopt, 512, 3584}, {4096, std::nullopt, 2000, 2731}, {4096, std::nullopt, 0, 0},
-             {256, 100, 512, 100}, {256, 256, 512, 0}, {256, 500, 512, 0}, {256, 0, 512, 0}, {256, -4, 512, 0},
+             BudgetCase{0, std::nullopt, 512, false, 0},
+             {1, std::nullopt, 512, false, 0},
+             {2, std::nullopt, 512, false, 0},
+             {7, std::nullopt, 512, false, 0},
+             {8, std::nullopt, 512, false, 4},
+             {16, std::nullopt, 512, false, 8},
+             {32, std::nullopt, 512, false, 16},
+             {64, std::nullopt, 512, false, 32},
+             {128, std::nullopt, 512, false, 64},
+             {256, std::nullopt, 512, false, 171},
+             {512, std::nullopt, 512, false, 342},
+             {600, std::nullopt, 512, false, 400},
+             {1024, std::nullopt, 256, false, 768},
+             {1024, std::nullopt, 512, false, 683},
+             {2048, std::nullopt, 512, false, 1536},
+             {2048, std::nullopt, 0, false, 0},
+             {3072, std::nullopt, 512, false, 2560},
+             {4096, std::nullopt, 512, false, 3584},
+             {4096, std::nullopt, 2000, false, 2731},
+             {4096, std::nullopt, 0, false, 0},
+             {256, 100, 512, false, 100},
+             {256, 256, 512, false, 0},
+             {256, 500, 512, false, 0},
+             {256, 0, 512, false, 0},
+             {256, -4, 512, false, 0},
+             {0, std::nullopt, 512, true, 0},
+             {7, std::nullopt, 512, true, 0},
+             {8, std::nullopt, 512, true, 4},
+             {16, std::nullopt, 512, true, 8},
+             {64, std::nullopt, 512, true, 32},
+             {256, std::nullopt, 512, true, 171},
+             {512, std::nullopt, 512, true, 342},
+             {1024, std::nullopt, 512, true, 683},
+             {1536, std::nullopt, 512, true, 1024},
+             {2048, std::nullopt, 512, true, 1366},
+             {3072, std::nullopt, 512, true, 2048},
+             {4096, std::nullopt, 512, true, 3072},
+             {8192, std::nullopt, 512, true, 7168},
+             {4096, std::nullopt, 2000, true, 2731},
+             {6000, std::nullopt, 2000, true, 4000},
+             {3072, std::nullopt, 0, true, 0},
+             {3072, 2800, 512, true, 2800},
+             {3072, 3072, 512, true, 0},
+             {3072, 0, 512, true, 0},
          }) {
-        SEPPIA_TEST_EQ(serve::effective_thinking_budget(tc.max_tok, tc.req, tc.reserve), tc.expect);
+        SEPPIA_TEST_EQ(
+            serve::effective_thinking_budget(tc.max_tok, tc.req, tc.reserve, tc.has_tools),
+            tc.expect);
+        if (!tc.has_tools) {
+            SEPPIA_TEST_EQ(serve::effective_thinking_budget(tc.max_tok, tc.req, tc.reserve),
+                           tc.expect);
+        }
     }
 
     const text::ChatFormat fmt = make_qwen4_chat_format();
@@ -1009,9 +1057,25 @@ void test_thinking_answer_reserve_and_loop_guard() {
         opts.thinking_loop_ngram_tokens = 8;
         TestServer ts(make_reply_cfg("qwen4-guard", fmt, "ok</think>answer<|im_end|>", 32768), fmt, opts);
 
+        const Json oai_tools = Json::parse(
+            R"([{"type":"function","function":{"name":"write_file","description":"Write","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+        const Json anth_tools = Json::parse(
+            R"([{"name":"write_file","description":"Write","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}])");
+        const Json resp_tools = Json::parse(
+            R"([{"type":"function","name":"write_file","description":"Write","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}])");
+
         struct ReqCase { const char* path; Json body; int expected_budget; };
         for (const ReqCase& tc : {
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 2048}}), 1536},
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 3072}}), 2560},
+                 ReqCase{"/v1/chat/completions",
+                         chat_req("qwen4-guard", "hi", {{"max_tokens", 3072}, {"tools", oai_tools}}), 2048},
+                 ReqCase{"/v1/chat/completions",
+                         chat_req("qwen4-guard", "hi", {{"max_tokens", 3072}, {"tools", oai_tools}, {"tool_choice", "none"}}), 2560},
+                 ReqCase{"/v1/chat/completions",
+                         chat_req("qwen4-guard", "hi", {{"max_tokens", 3072}, {"tools", Json::array()}}), 2560},
+                 ReqCase{"/v1/chat/completions",
+                         chat_req("qwen4-guard", "hi", {{"max_tokens", 3072}, {"tools", oai_tools}, {"thinking_budget_tokens", 2800}}), 2800},
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 512}}), 342},
                  ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 64}}), 32},
@@ -1024,10 +1088,14 @@ void test_thinking_answer_reserve_and_loop_guard() {
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 256}, {"reasoning_effort", "none"}}), 0},
                  ReqCase{"/v1/messages", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
                  ReqCase{"/v1/messages",
+                         chat_req("qwen4-guard", "hi", {{"max_tokens", 3072}, {"tools", anth_tools}}), 2048},
+                 ReqCase{"/v1/messages",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 128}, {"thinking", {{"type", "enabled"}, {"budget_tokens", 6}}}}), 6},
                  ReqCase{"/v1/messages",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 128}, {"thinking", {{"type", "disabled"}}}}), 0},
                  ReqCase{"/v1/responses", {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 1024}}, 683},
+                 ReqCase{"/v1/responses",
+                         {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 3072}, {"tools", resp_tools}}, 2048},
                  ReqCase{"/v1/responses",
                          {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 64}, {"reasoning", {{"effort", "none"}}}}, 0},
              }) {
@@ -1090,6 +1158,12 @@ void test_thinking_answer_reserve_and_loop_guard() {
         TestServer ts(make_reply_cfg("qwen4-optout", fmt, "ok</think>answer<|im_end|>", 32768), fmt, opt_out);
         (void)post_json(ts.cli, "/v1/chat/completions",
                         chat_req("qwen4-optout", "hi", {{"max_tokens", 2048}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+
+        const Json oai_tools = Json::parse(
+            R"([{"type":"function","function":{"name":"write_file","description":"Write","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-optout", "hi", {{"max_tokens", 3072}, {"tools", oai_tools}}));
         SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
     }
 

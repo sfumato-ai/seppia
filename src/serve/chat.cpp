@@ -644,8 +644,10 @@ bool ChatService::parse_protocol_request(
                 parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
                 parsed.enable_thinking, parsed.prefill_ids);
         }
+        const bool has_tools = parsed.tools.is_array() && !parsed.tools.empty();
         const int budget = effective_thinking_budget(
-            parsed.max_new_tokens, parsed.thinking_budget_tokens, thinking_answer_reserve_tokens_);
+            parsed.max_new_tokens, parsed.thinking_budget_tokens,
+            thinking_answer_reserve_tokens_, has_tools);
         if (parsed.enable_thinking && (budget > 0 || thinking_loop_ngram_tokens_ > 0)) {
             const text::ThinkingGuardOptions guard{
                 .budget_tokens = budget,

@@ -407,15 +407,20 @@ std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf) {
 }
 
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
-                              int reserve_tokens) noexcept {
+                              int reserve_tokens, bool has_tools) noexcept {
     if (max_new_tokens <= 0) return 0;
     if (explicit_budget.has_value()) {
         return (*explicit_budget > 0 && *explicit_budget < max_new_tokens) ? *explicit_budget : 0;
     }
     if (reserve_tokens > 0 && max_new_tokens >= 8) {
+        constexpr int k_tool_min_reserve_tokens = 1024;
+        const int target_reserve =
+            has_tools ? std::max(reserve_tokens,
+                                 std::min(max_new_tokens / 3, k_tool_min_reserve_tokens))
+                      : reserve_tokens;
         const int min_res = std::min(64, max_new_tokens / 2);
         const int eff_reserve = std::min(
-            {reserve_tokens, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
+            {target_reserve, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
         return max_new_tokens - eff_reserve;
     }
     return 0;
