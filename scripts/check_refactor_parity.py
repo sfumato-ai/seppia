@@ -30,16 +30,23 @@ MSVC_OPT_RE = re.compile(r"^/O[012bdgistxy][0-9\-]?$")
 MSVC_ARCH_FP_RE = re.compile(r"^/(?:arch|fp):[A-Za-z0-9._-]+$", re.IGNORECASE)
 DEFINE_RE = re.compile(r"^[-/]D([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$")
 MAXRREG_RE = re.compile(r"^--?maxrregcount[=:]?(\d+)$")
+FP_FLAG_RE = re.compile(
+    r"^(?:-fno-.+|-ffast-math|-ffp-contract=.+|-funsafe-math-optimizations|-ffinite-math-only"
+    r"|-freciprocal-math|-fassociative-math|-frounding-math|-ftrapping-math"
+    r"|--?(?:fmad|ftz|prec-div|prec-sqrt)(?:=.+)?)$"
+)
+WRAPPER_FLAGS = frozenset({"-Xcompiler", "--compiler-options", "-Xptxas", "--ptxas-options"})
+WRAPPER_FLAG_PREFIXES = ("-Xcompiler=", "--compiler-options=", "-Xptxas=", "--ptxas-options=")
 
 COMMENT_OR_STR_RE = re.compile(r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/)')
-PERF_NOTE_RE = re.compile(r"\bperf::state\s*\(\s*\)\s*\.\s*note\s*\(")
-NVTX_RE = re.compile(r"\b(?:SEPPIA_NVTX\w*|nvtxRange\w*)")
-REG_MODEL_RE = re.compile(r"\b(?:REGISTER_MODEL\w*|register_family|register_model)\b")
+PERF_NOTE_RE = re.compile(r"\bperf::state\s*\(\s*\)\s*\.\s*note(?:_engine)?\s*\(")
+NVTX_RE = re.compile(r"\b(?:perf::Range|nvtx::\w+|SEPPIA_NVTX\w*|NVTX_RANGE\w*|ScopedRange|nvtxRange\w*)\b")
+REG_MODEL_RE = re.compile(r"\b(?:REGISTER_MODEL\w*|register_family|register_factory|register_model)\b")
 IFDEF_LINE_RE = re.compile(r"^\s*#\s*(?:(?:ifdef|ifndef)\b|if\b.*\bdefined\b)")
 INCLUDE_GUARD_RE = re.compile(r"^\s*#\s*ifndef\s+(?:SEPPIA_)?[A-Z0-9_]+_H(?:PP|UH)?_?\s*$")
 
 CTEST_LINE_RE = re.compile(r"^\s*Test\s+#\d+:\s+(.+?)\s*$")
-ANON_NS_DEMANGLED_RE = re.compile(r"(?:\(anonymous namespace\)|_GLOBAL__N_[A-Za-z0-9_]+)::")
+ANON_NS_DEMANGLED_RE = re.compile(r"(?:\(anonymous namespace\)|_GLOBAL__N_[A-Za-z0-9_.]+)::")
 NM_LINE_RE = re.compile(r"^[0-9a-fA-F]+\s+([A-Za-z?])\s+(.+)$")
 INTERNAL_SYM_TOKENS = ("(anonymous namespace)", "{lambda", ".cold", ".constprop", ".isra", ".part", ".lto_priv", "[clone ")
 CONSERVED_MARKERS = ("perf_note", "nvtx", "register_model")
@@ -79,6 +86,45 @@ def to_repo_rel(raw_file: str, repo_root: Path, raw_dir: str = "") -> str | None
     return None
 
 
+def _split_win_cmd(cmd: str) -> list[str]:
+    toks: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    i, n = 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\":
+            bs = 0
+            while i + bs < n and cmd[i + bs] == "\\":
+                bs += 1
+            if i + bs < n and cmd[i + bs] == '"':
+                buf.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    buf.append('"')
+                    i += bs + 1
+                else:
+                    i += bs
+            else:
+                buf.append("\\" * bs)
+                i += bs
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            i += 1
+            continue
+        if ch.isspace() and not in_quote:
+            if buf:
+                toks.append("".join(buf))
+                buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        toks.append("".join(buf))
+    return toks
+
+
 def _tokenize_command(entry: dict) -> list[str]:
     if isinstance(entry.get("arguments"), list):
         return [str(x) for x in entry["arguments"]]
@@ -86,26 +132,59 @@ def _tokenize_command(entry: dict) -> list[str]:
     if not cmd:
         return []
     win = os.name == "nt" or bool(WIN_PATH_IN_CMD_RE.search(cmd))
-    toks = shlex.split(cmd, posix=not win)
-    return [t[1:-1] if win and len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t for t in toks]
+    return _split_win_cmd(cmd) if win else shlex.split(cmd, posix=True)
 
 
-def extract_critical_flags(tokens: list[str]) -> list[str]:
-    out: set[str] = set()
+def _expand_wrapper_flags(tokens: list[str]) -> list[str]:
+    expanded: list[str] = []
     i, n = 0, len(tokens)
     while i < n:
         tok = tokens[i]
         i += 1
+        payload: str | None = None
+        if tok in WRAPPER_FLAGS and i < n:
+            payload, i = tokens[i], i + 1
+        else:
+            for pfx in WRAPPER_FLAG_PREFIXES:
+                if tok.startswith(pfx):
+                    payload = tok[len(pfx):]
+                    break
+        if payload is not None:
+            expanded.extend(p for p in re.split(r"[\s,]+", payload.strip("\"'")) if p)
+        else:
+            expanded.append(tok)
+    return expanded
+
+
+def extract_critical_flags(tokens: list[str]) -> list[str]:
+    expanded = _expand_wrapper_flags(tokens)
+    out: set[str] = set()
+    i, n = 0, len(expanded)
+    while i < n:
+        tok = expanded[i]
+        i += 1
         if tok in ("-D", "/D") and i < n:
-            tok, i = tok + tokens[i], i + 1
-        elif tok in ("-maxrregcount", "--maxrregcount") and i < n and tokens[i].isdigit():
-            out.add(f"-maxrregcount={tokens[i]}")
+            tok, i = tok + expanded[i], i + 1
+        elif tok in ("-maxrregcount", "--maxrregcount") and i < n and expanded[i].isdigit():
+            out.add(f"-maxrregcount={expanded[i]}")
+            i += 1
+            continue
+        elif tok in ("-gencode", "--generate-code") and i < n:
+            out.add(f"--generate-code={expanded[i]}")
+            i += 1
+            continue
+        elif tok in ("-arch", "--gpu-architecture") and i < n:
+            out.add(f"--gpu-architecture={expanded[i]}")
             i += 1
             continue
 
         if m := MAXRREG_RE.match(tok):
             out.add(f"-maxrregcount={m.group(1)}")
-        elif (tok.startswith("-m") and len(tok) > 2) or (tok.startswith("-fno-") and len(tok) > 5):
+        elif tok.startswith(("-gencode=", "--generate-code=")):
+            out.add("--generate-code=" + tok.split("=", 1)[1])
+        elif tok.startswith(("-arch=", "--gpu-architecture=")):
+            out.add("--gpu-architecture=" + tok.split("=", 1)[1])
+        elif (tok.startswith("-m") and len(tok) > 2) or FP_FLAG_RE.match(tok):
             out.add(tok)
         elif tok in ("--use_fast_math", "-use_fast_math"):
             out.add("--use_fast_math")
@@ -132,10 +211,15 @@ def collect_compile_flags(repo_root: Path, build_dir: Path | None) -> dict[str, 
 
 
 def strip_cpp_comments(text: str) -> str:
-    return COMMENT_OR_STR_RE.sub(
-        lambda m: "" if m.group(0).startswith("//") else ("\n" * m.group(0).count("\n") if m.group(0).startswith("/*") else m.group(0)),
-        text,
-    )
+    def _repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        if s.startswith("//"):
+            return ""
+        if s.startswith("/*"):
+            return "\n" * s.count("\n")
+        return '""' if s.startswith('"') else "''"
+
+    return COMMENT_OR_STR_RE.sub(_repl, text)
 
 
 def collect_source_markers(repo_root: Path, scopes: list[str]) -> dict[str, int]:
@@ -214,7 +298,7 @@ def collect_exported_symbols(build_dir: Path | None, binary_arg: str | None, nm_
     nm = nm_arg or shutil.which("nm")
     if bin_path is None or not nm:
         return None
-    proc = subprocess.run([nm, "-C", "--defined-only", str(bin_path)], capture_output=True, text=True, errors="replace")
+    proc = subprocess.run([nm, "-C", "--defined-only", str(bin_path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         return None
     syms = sorted({
@@ -241,7 +325,7 @@ def parse_rename_map(raw_items: list[str]) -> dict[str, list[str]]:
         targets = [norm_posix_path(p.strip()) for p in rhs.split(",") if p.strip()]
         if not old_n or not targets:
             raise ValueError(f"invalid --rename-map '{item}' (empty source or target)")
-        mapping.setdefault(old_n, []).extend(targets)
+        mapping[old_n] = list(dict.fromkeys([*mapping.get(old_n, []), *targets]))
     return mapping
 
 
@@ -250,29 +334,35 @@ def compare_snapshots(
     after: dict,
     rename_map: dict[str, list[str]],
     allow_reg_delta: bool = False,
-    allow_new_tests: bool = False,
     strict_symbols: bool = False,
 ) -> tuple[bool, list[str]]:
     lines: list[str] = []
     ok = True
+    checked = 0
 
     b_flags, a_flags = before.get("compile_flags") or {}, after.get("compile_flags") or {}
     if b_flags:
-        errs: list[str] = []
-        for old_p, old_fl in sorted(b_flags.items()):
-            for new_p in rename_map.get(old_p, [old_p]):
-                if new_p not in a_flags:
-                    errs.append(f"  missing TU: {old_p} -> {new_p}")
-                elif a_flags[new_p] != old_fl:
-                    tag = f"{old_p} -> {new_p}" if new_p != old_p else old_p
-                    errs.append(f"  flag drift in {tag}: missing={sorted(set(old_fl) - set(a_flags[new_p]))} added={sorted(set(a_flags[new_p]) - set(old_fl))}")
-        ok &= not errs
-        lines.extend([f"[FAIL] compile_flags: {len(errs)} violation(s) across {len(b_flags)} TU(s)", *errs[:30]] if errs else [f"[PASS] compile_flags: {len(b_flags)} TU(s) conserved"])
+        checked += 1
+        if not a_flags:
+            ok = False
+            lines.append(f"[FAIL] compile_flags: present in before ({len(b_flags)} TU(s)) but missing/empty in after")
+        else:
+            errs: list[str] = []
+            for old_p, old_fl in sorted(b_flags.items()):
+                for new_p in rename_map.get(old_p, [old_p]):
+                    if new_p not in a_flags:
+                        errs.append(f"  missing TU: {old_p} -> {new_p}")
+                    elif a_flags[new_p] != old_fl:
+                        tag = f"{old_p} -> {new_p}" if new_p != old_p else old_p
+                        errs.append(f"  flag drift in {tag}: missing={sorted(set(old_fl) - set(a_flags[new_p]))} added={sorted(set(a_flags[new_p]) - set(old_fl))}")
+            ok &= not errs
+            lines.extend([f"[FAIL] compile_flags: {len(errs)} violation(s) across {len(b_flags)} TU(s)", *errs[:30]] if errs else [f"[PASS] compile_flags: {len(b_flags)} TU(s) conserved"])
     else:
         lines.append("[SKIP] compile_flags: not present in before snapshot")
 
     b_kern, a_kern = before.get("cuda_kernels"), after.get("cuda_kernels")
     if b_kern is not None:
+        checked += 1
         if a_kern is None:
             ok = False
             lines.append(f"[FAIL] cuda_kernels: present in before ({len(b_kern)}) but missing in after")
@@ -294,6 +384,7 @@ def compare_snapshots(
 
     b_tests, a_tests = before.get("ctest_tests"), after.get("ctest_tests")
     if b_tests is not None:
+        checked += 1
         if a_tests is None:
             ok = False
             lines.append(f"[FAIL] ctest_tests: present in before ({len(b_tests)}) but missing in after")
@@ -302,36 +393,59 @@ def compare_snapshots(
             lines.append(f"[FAIL] ctest_tests: {len(missing_t)} dropped test(s): {missing_t[:20]}")
         else:
             added_t = sorted(set(a_tests) - set(b_tests))
-            extra = f" (+{len(added_t)} new)" if added_t and not allow_new_tests else ""
+            extra = f" (+{len(added_t)} new)" if added_t else ""
             lines.append(f"[PASS] ctest_tests: {len(b_tests)}/{len(b_tests)} test(s) conserved{extra}")
     else:
         lines.append("[SKIP] ctest_tests: not present in before snapshot")
 
-    b_m, a_m = before.get("source_markers") or {}, after.get("source_markers") or {}
-    if b_m and a_m:
-        errs = [f"  {k}: before={int(b_m.get(k, 0))} after={int(a_m.get(k, 0))} (delta={int(a_m.get(k, 0)) - int(b_m.get(k, 0)):+d})" for k in CONSERVED_MARKERS if int(b_m.get(k, 0)) != int(a_m.get(k, 0))]
-        ok &= not errs
-        if errs:
-            lines.extend([f"[FAIL] source_markers: {len(errs)} marker count mismatch(es)", *errs])
+    b_m, a_m = before.get("source_markers"), after.get("source_markers")
+    if b_m:
+        checked += 1
+        if not a_m:
+            ok = False
+            lines.append("[FAIL] source_markers: present in before but missing/empty in after")
+        elif int(b_m.get("files_scanned", 0)) > 0 and int(a_m.get("files_scanned", 0)) == 0:
+            ok = False
+            lines.append(f"[FAIL] source_markers: before scanned {int(b_m['files_scanned'])} file(s) but after scanned 0")
         else:
-            summary = ", ".join(f"{k}={b_m.get(k, 0)}" for k in CONSERVED_MARKERS)
-            lines.append(f"[PASS] source_markers: {summary} (ifdef_guard={b_m.get('ifdef_guard', 0)}->{a_m.get('ifdef_guard', 0)}, code_lines={b_m.get('total_code_lines', 0)}->{a_m.get('total_code_lines', 0)})")
+            errs = [f"  {k}: before={int(b_m.get(k, 0))} after={int(a_m.get(k, 0))} (delta={int(a_m.get(k, 0)) - int(b_m.get(k, 0)):+d})" for k in CONSERVED_MARKERS if int(b_m.get(k, 0)) != int(a_m.get(k, 0))]
+            ok &= not errs
+            if errs:
+                lines.extend([f"[FAIL] source_markers: {len(errs)} marker count mismatch(es)", *errs])
+            else:
+                summary = ", ".join(f"{k}={b_m.get(k, 0)}" for k in CONSERVED_MARKERS)
+                lines.append(f"[PASS] source_markers: {summary} (ifdef_guard={b_m.get('ifdef_guard', 0)}->{a_m.get('ifdef_guard', 0)}, code_lines={b_m.get('total_code_lines', 0)}->{a_m.get('total_code_lines', 0)})")
     else:
-        lines.append("[SKIP] source_markers: not present in both snapshots")
+        lines.append("[SKIP] source_markers: not present in before snapshot")
 
     b_sym, a_sym = before.get("exported_symbols"), after.get("exported_symbols")
-    if b_sym and a_sym:
-        b_set, a_set = set(b_sym.get("seppia_T", [])), set(a_sym.get("seppia_T", []))
-        missing_s = sorted(b_set - a_set)
-        if missing_s and strict_symbols:
-            ok = False
-            lines.extend([f"[FAIL] exported_symbols: {len(missing_s)} missing seppia:: T symbol(s)", *(f"  missing symbol: {s}" for s in missing_s[:20])])
-        elif missing_s:
-            lines.append(f"[INFO] exported_symbols: {len(b_set)}->{len(a_set)} seppia:: T symbols ({len(missing_s)} renamed/removed; pass --strict-symbols to fail)")
+    if b_sym:
+        checked += 1
+        if not a_sym:
+            if strict_symbols:
+                ok = False
+                lines.append(f"[FAIL] exported_symbols: present in before ({len(b_sym.get('seppia_T', []))}) but missing in after")
+            else:
+                lines.append("[INFO] exported_symbols: present in before but missing in after (pass --strict-symbols to fail)")
         else:
-            lines.append(f"[PASS] exported_symbols: {len(b_set)} seppia:: T symbols conserved")
+            b_set, a_set = set(b_sym.get("seppia_T", [])), set(a_sym.get("seppia_T", []))
+            missing_s = sorted(b_set - a_set)
+            if missing_s and strict_symbols:
+                ok = False
+                lines.extend([f"[FAIL] exported_symbols: {len(missing_s)} missing seppia:: T symbol(s)", *(f"  missing symbol: {s}" for s in missing_s[:20])])
+            elif missing_s:
+                lines.append(f"[INFO] exported_symbols: {len(b_set)}->{len(a_set)} seppia:: T symbols ({len(missing_s)} renamed/removed; pass --strict-symbols to fail)")
+            else:
+                lines.append(f"[PASS] exported_symbols: {len(b_set)} seppia:: T symbols conserved")
+    elif strict_symbols:
+        ok = False
+        lines.append("[FAIL] exported_symbols: --strict-symbols requested but missing in before snapshot")
     else:
-        lines.append("[SKIP] exported_symbols: not present in both snapshots")
+        lines.append("[SKIP] exported_symbols: not present in before snapshot")
+
+    if checked == 0:
+        ok = False
+        lines.append("[FAIL] compare: no checkable conservation sections present in before snapshot")
 
     return ok, lines
 
@@ -357,7 +471,6 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--after", required=True, help="After-refactor snapshot JSON")
     cp.add_argument("--rename-map", action="append", default=[], help="TU rename/split mapping: old=new or old=new1,new2 (repeatable)")
     cp.add_argument("--allow-reg-delta", action="store_true", help="Allow CUDA kernel register count changes (still blocks spill regressions)")
-    cp.add_argument("--allow-new-tests", action="store_true", help="Quietly allow newly added CTest targets")
     cp.add_argument("--strict-symbols", action="store_true", help="Fail if any defined seppia:: T symbol disappears")
 
     args = ap.parse_args(argv)
@@ -395,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"check_refactor_parity: {exc}", file=sys.stderr)
         return 2
-    ok, report = compare_snapshots(before, after, rename_map, args.allow_reg_delta, args.allow_new_tests, args.strict_symbols)
+    ok, report = compare_snapshots(before, after, rename_map, args.allow_reg_delta, args.strict_symbols)
     print("\n".join(report))
     return 0 if ok else 1
 
