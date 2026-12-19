@@ -172,9 +172,16 @@ void run_gpu_suite(bool fast_mode) {
         const fs::path direct_path = tmp.child("direct_probe.bin");
         const std::vector<std::byte> direct_data =
             make_pattern_bytes((std::size_t{4} << 20) + 4096, 42);
-        test::detail::write_bytes_file(direct_path, direct_data);
+        std::FILE* direct_file = os::open_file_write(direct_path);
+        SEPPIA_TEST_CHECK(direct_file != nullptr);
+        SEPPIA_TEST_EQ(std::fwrite(direct_data.data(), 1, direct_data.size(), direct_file),
+                       direct_data.size());
+        SEPPIA_TEST_EQ(std::fflush(direct_file), 0);
+        os::sync_file(direct_file, direct_path);
+        std::fclose(direct_file);
         const os::MappedFile direct_mf(direct_path);
         direct_mf.advise_dontneed();
+        const bool is_cold = !direct_mf.is_cached(0, direct_data.size());
 
         test::ScopedEnv low_ram("SEPPIA_HOST_RAM_MB", "10");
         cuda::OwnedStream stream = cuda::OwnedStream::create();
@@ -183,7 +190,7 @@ void run_gpu_suite(bool fast_mode) {
         load::LoadPlan plan;
         plan.add_device(&direct_mf, 0, direct_data.size(), d_buf.data(), dev0);
         const auto res = uploader.execute(plan, stream.get(), dev0, true, true);
-        if (direct_mf.direct_align_bytes() > 0) {
+        if (is_cold && direct_mf.direct_align_bytes() > 0) {
             SEPPIA_TEST_CHECK(res.used_direct_io && !res.fell_back_to_buffered);
             SEPPIA_TEST_CHECK(perf::state().format_warnings().find("loader_buffered_io") ==
                               std::string::npos);
