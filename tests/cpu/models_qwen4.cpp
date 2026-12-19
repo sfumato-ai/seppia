@@ -204,6 +204,27 @@ void test_ple_hash_parity() {
         q4::hash_tokens(pp, cur, prev, dst);
     }
     SEPPIA_TEST_CHECK(step_rows == rows);
+
+    const std::array<int8_t, 6> linear_parents{-1, 0, 1, 2, 3, 4};
+    std::array<int32_t, 6 * 16> linear_tree_rows{};
+    q4::hash_tokens(pp, toks, {}, linear_tree_rows, linear_parents);
+    SEPPIA_TEST_CHECK(linear_tree_rows == rows);
+
+    const std::array<int32_t, 2> tree_prev{11, 22};
+    const std::array<int32_t, 5> tree_toks{100, 200, 300, 400, 500};
+    const std::array<int8_t, 5> tree_parents{-1, 0, 1, 0, 3};
+    std::array<int32_t, 5 * 16> tree_rows{};
+    q4::hash_tokens(pp, tree_toks, tree_prev, tree_rows, tree_parents);
+
+    const std::array<int32_t, 3> branch_a{100, 200, 300};
+    const std::array<int32_t, 3> branch_b{100, 400, 500};
+    std::array<int32_t, 3 * 16> exp_a{};
+    std::array<int32_t, 3 * 16> exp_b{};
+    q4::hash_tokens(pp, branch_a, tree_prev, exp_a);
+    q4::hash_tokens(pp, branch_b, tree_prev, exp_b);
+    SEPPIA_TEST_CHECK(std::equal(exp_a.begin(), exp_a.begin() + 3 * 16, tree_rows.begin()));
+    SEPPIA_TEST_CHECK(std::equal(exp_b.begin() + 16, exp_b.begin() + 3 * 16,
+                                 tree_rows.begin() + 3 * 16));
 }
 
 void test_memory_math_and_profiles() {

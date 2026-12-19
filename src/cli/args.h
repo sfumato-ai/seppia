@@ -44,7 +44,7 @@ class ArgParser {
     void option(std::string name, std::string metavar, std::string help, double* out,
                 bool required = false);
     void toggle(std::string name, std::string metavar, std::string help, std::string* out,
-                std::string bare, Accepts accepts);
+                std::string bare, Accepts accepts, Accepts positional_accepts = {});
 
     void advanced_flag(std::string name, std::string help, bool* out);
     void advanced_toggle(std::string name, std::string metavar, std::string help, std::string* out,
@@ -82,6 +82,7 @@ class ArgParser {
         bool advanced = false;
         std::optional<std::string> bare;
         Accepts accepts;
+        Accepts positional_accepts;
     };
 
     struct Alias {
@@ -102,12 +103,19 @@ class ArgParser {
         std::vector<std::string> names;
     };
 
+    struct ResolvedOption {
+        Arg* arg = nullptr;
+        std::optional<std::string> forced;
+        bool aliased = false;
+    };
+
     static bool is_flag(const Arg& arg) noexcept { return std::holds_alternative<bool*>(arg.target); }
     void add_option(std::string name, std::string metavar, std::string help, Target target,
                     std::vector<std::string> choices, bool required);
     const Arg* lookup(std::string_view name) const noexcept;
     Arg* find(std::string_view name) noexcept;
     const Alias* find_alias(std::string_view name) const noexcept;
+    ResolvedOption resolve_option(std::string_view token) noexcept;
     void store(Arg& arg, const std::string& value);
     void check_groups(const Arg& arg) const;
     void finish(const std::vector<std::string>& unrecognized) const;

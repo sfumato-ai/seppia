@@ -177,7 +177,8 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
 }
 
 void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
-                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows) noexcept {
+                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows,
+                 std::span<const int8_t> tree_parents) noexcept {
     const int n_tokens = static_cast<int>(tokens.size());
     const int n_gram = params.ngram_size;
     const int n_heads = params.n_heads;
@@ -185,6 +186,7 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
     const int32_t eos = params.eos_token_id;
     const int32_t fallback_tok = params.image_token_id != 0 ? params.image_token_id : eos;
     const int n_prev = static_cast<int>(prev_tokens.size());
+    const bool use_tree = !tree_parents.empty();
 
     for (int i = 0; i < n_tokens; ++i) {
         std::array<int64_t, k_max_ple_ngram> ctx{};
@@ -192,13 +194,24 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
         ctx[0] = cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(fallback_tok);
 
         bool cut = false;
+        int node = i;
+        int prev_back = 0;
         for (int s = 1; s < n_gram; ++s) {
             int32_t t = -1;
             if (!cut) {
-                if (i >= s) {
-                    t = tokens[static_cast<std::size_t>(i - s)];
+                if (node >= 0) {
+                    if (use_tree) {
+                        const int p = static_cast<int>(tree_parents[static_cast<std::size_t>(node)]);
+                        node = (p >= 0 && p < n_tokens && p != node) ? p : -1;
+                    } else {
+                        --node;
+                    }
+                }
+                if (node >= 0) {
+                    t = tokens[static_cast<std::size_t>(node)];
                 } else {
-                    const int prev_idx = n_prev - (s - i);
+                    ++prev_back;
+                    const int prev_idx = n_prev - prev_back;
                     if (prev_idx >= 0 && prev_idx < n_prev) {
                         t = prev_tokens[static_cast<std::size_t>(prev_idx)];
                     }
@@ -219,10 +232,12 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
             const int base = (n - 2) * per_gram;
             for (int g = 0; g < per_gram; ++g) {
                 const int h = base + g;
+                if (h >= n_heads) break;
                 const uint64_t row =
                     (mixed % params.head_vocab_sizes[static_cast<std::size_t>(h)]) +
                     params.head_offsets[static_cast<std::size_t>(h)];
-                out_rows[static_cast<std::size_t>(i * n_heads + h)] = static_cast<int32_t>(row);
+                out_rows[static_cast<std::size_t>(i) * static_cast<std::size_t>(n_heads) +
+                         static_cast<std::size_t>(h)] = static_cast<int32_t>(row);
             }
         }
     }

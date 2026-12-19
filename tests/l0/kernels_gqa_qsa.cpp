@@ -2257,6 +2257,260 @@ void test_gqa_sparse_softmax_tile_skip(const GpuContext& gpu, kv::Format fmt, ui
     }
 }
 
+void test_qsa_long_ctx_pos_dev_wide_select(GpuContext& gpu, int ctx_tokens, int m) {
+    const int max_blocks = ctx_tokens / k_qsa_r;
+    const int top_blocks = 512;
+    const int budget_tokens = top_blocks * k_qsa_r;
+    const int pos0 = ctx_tokens - m;
+    const std::size_t q_elems = static_cast<std::size_t>(m) * k_qsa_hq * k_qsa_d;
+    std::vector<float> q_h(q_elems, 0.0f);
+    for (int r = 0; r < m; ++r) {
+        for (int h = 0; h < k_qsa_hq; ++h) {
+            q_h[(static_cast<std::size_t>(r) * k_qsa_hq + h) * k_qsa_d + 0] = 1.0f;
+        }
+    }
+    constexpr uint8_t k_fp8_one = 0x38u;
+    const std::size_t pool_elems = static_cast<std::size_t>(max_blocks) * k_qsa_d;
+    std::vector<uint8_t> pool_h(pool_elems, 0u);
+    std::vector<int> planted;
+    planted.reserve(static_cast<std::size_t>(top_blocks));
+    const int stride = std::max(1, (max_blocks - 64) / top_blocks);
+    for (int i = 0; i < top_blocks; ++i) {
+        const int b = 16 + i * stride;
+        planted.push_back(b);
+        pool_h[static_cast<std::size_t>(b) * k_qsa_d + 0] = k_fp8_one;
+    }
+
+    DeviceArray<uint16_t> d_q(to_bf16(q_h));
+    DeviceArray<uint8_t> d_pool(pool_h);
+    const std::vector<int64_t> pos_v = {static_cast<int64_t>(pos0)};
+    DeviceArray<int64_t> d_pos(pos_v);
+    DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m) * top_blocks);
+    DeviceArray<int32_t> d_cnt(static_cast<std::size_t>(m));
+
+    const std::size_t full_ws_bytes = attn::qsa_index_select_scratch_bytes(m, max_blocks);
+    const std::size_t score_bytes =
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    DeviceArray<uint8_t> d_ws(full_ws_bytes);
+
+    attn::QsaIndexSelect args{};
+    args.q_idx = d_q.get();
+    args.k_pool_fp8 = d_pool.get();
+    args.m = m;
+    args.q_heads = k_qsa_hq;
+    args.head_dim = k_qsa_d;
+    args.compress_ratio = k_qsa_r;
+    args.budget_tokens = budget_tokens;
+    args.pos0 = 0;
+    args.pos_dev = d_pos.get();
+    args.max_blocks = max_blocks;
+    args.scratch = d_ws.get();
+    args.scratch_bytes = score_bytes - 4096;
+    args.selected_blocks = d_sel.get();
+    args.selected_counts = d_cnt.get();
+    SEPPIA_TEST_THROWS(attn::qsa_index_select(args, gpu.stream.get()), std::runtime_error);
+
+    args.scratch_bytes = full_ws_bytes;
+    attn::qsa_index_select(args, gpu.stream.get());
+    gpu.sync();
+
+    const auto sel_h = d_sel.download();
+    const auto cnt_h = d_cnt.download();
+    for (int r = 0; r < m; ++r) {
+        SEPPIA_TEST_EQ(cnt_h[static_cast<std::size_t>(r)], top_blocks);
+        std::vector<int32_t> row(sel_h.begin() + static_cast<std::ptrdiff_t>(r) * top_blocks,
+                                 sel_h.begin() + static_cast<std::ptrdiff_t>(r + 1) * top_blocks);
+        std::sort(row.begin(), row.end());
+        SEPPIA_TEST_EQ(static_cast<int>(row.size()), top_blocks);
+        for (int i = 0; i < top_blocks; ++i) {
+            SEPPIA_TEST_EQ(row[static_cast<std::size_t>(i)], planted[static_cast<std::size_t>(i)]);
+        }
+    }
+    std::printf("  qsa_long_ctx_pos_dev_wide_select (ctx=%d m=%d blocks=%d): OK\n", ctx_tokens, m,
+                max_blocks);
+}
+
+void test_gqa_paged_seal_b2_and_wide_commit(GpuContext& gpu, uint64_t seed) {
+    constexpr kv::Format k_fmt = kv::Format::seal2;
+    constexpr int k_chunk0 = 2048;
+    constexpr int k_chunk1 = 512;
+    constexpr int k_wide = 48;
+    constexpr int k_total = k_chunk0 + k_chunk1 + k_wide;
+    const int n_pages = static_cast<int>(kv::blocks(k_fmt, k_total));
+
+    Rng rng(seed);
+    auto k_h = randn_bf16(rng, static_cast<std::size_t>(k_total) * k_hkv * k_d, 0.5);
+    auto v_h = randn_bf16(rng, static_cast<std::size_t>(k_total) * k_hkv * k_d, 0.5);
+    DeviceArray<uint16_t> d_k(to_bf16(k_h));
+    DeviceArray<uint16_t> d_v(to_bf16(v_h));
+
+    std::vector<int32_t> bt_h(static_cast<std::size_t>(n_pages));
+    std::iota(bt_h.begin(), bt_h.end(), 0);
+    DeviceArray<int32_t> d_bt(bt_h);
+
+    SealBuffers ref(k_fmt, k_total);
+    SealBuffers paged(k_fmt, k_total);
+    const std::size_t tok_stride = static_cast<std::size_t>(k_hkv) * k_d;
+
+    auto pack_ref = [&](int pos0, int toks) {
+        attn::GqaPackKv pk{};
+        pk.format = k_fmt;
+        pk.k = d_k.get() + static_cast<std::size_t>(pos0) * tok_stride;
+        pk.v = d_v.get() + static_cast<std::size_t>(pos0) * tok_stride;
+        pk.tokens = toks;
+        pk.pos0 = pos0;
+        pk.k_cache = ref.k_cache.get();
+        pk.v_cache = ref.v_cache.get();
+        pk.aux_cache = ref.aux_cache.get();
+        pk.k_sink = ref.k_sink.get();
+        pk.v_sink = ref.v_sink.get();
+        pk.k_win = ref.k_win.get();
+        pk.v_win = ref.v_win.get();
+        pk.shape = k_shape;
+        attn::gqa_pack_kv(pk, gpu.stream.get());
+    };
+    auto pack_paged = [&](int pos0, int toks) {
+        attn::GqaPackKvPaged pk{};
+        pk.format = k_fmt;
+        pk.k = d_k.get() + static_cast<std::size_t>(pos0) * tok_stride;
+        pk.v = d_v.get() + static_cast<std::size_t>(pos0) * tok_stride;
+        pk.tokens = toks;
+        pk.pos0 = pos0;
+        pk.block_table = d_bt.get();
+        pk.max_pages = n_pages;
+        pk.k_cache = paged.k_cache.get();
+        pk.v_cache = paged.v_cache.get();
+        pk.aux_cache = paged.aux_cache.get();
+        pk.k_sink = paged.k_sink.get();
+        pk.v_sink = paged.v_sink.get();
+        pk.k_win = paged.k_win.get();
+        pk.v_win = paged.v_win.get();
+        pk.shape = k_shape;
+        attn::gqa_pack_kv_paged(pk, gpu.stream.get());
+    };
+
+    pack_ref(0, k_chunk0);
+    pack_ref(k_chunk0, k_chunk1);
+    pack_paged(0, k_chunk0);
+    pack_paged(k_chunk0, k_chunk1);
+    gpu.sync();
+
+    const int sealed_blks_01 = kv::seal_boundary(k_chunk0 + k_chunk1) / kv::k_seal_block_tokens;
+    const std::size_t kb_01 =
+        static_cast<std::size_t>(sealed_blks_01) * k_hkv * attn::gqa_seal_k_block_bytes(k_fmt, k_d);
+    const std::size_t vb_01 =
+        static_cast<std::size_t>(sealed_blks_01) * k_hkv * attn::gqa_seal_v_block_bytes(k_fmt, k_d);
+    const std::size_t ab_01 =
+        static_cast<std::size_t>(sealed_blks_01) * k_hkv * attn::gqa_seal_aux_block_bytes(k_d);
+    const auto ref_k0 = ref.k_cache.download();
+    const auto pg_k0 = paged.k_cache.download();
+    const auto ref_v0 = ref.v_cache.download();
+    const auto pg_v0 = paged.v_cache.download();
+    const auto ref_a0 = ref.aux_cache.download();
+    const auto pg_a0 = paged.aux_cache.download();
+    SEPPIA_TEST_CHECK(std::equal(ref_k0.begin(), ref_k0.begin() + static_cast<std::ptrdiff_t>(kb_01),
+                                 pg_k0.begin()));
+    SEPPIA_TEST_CHECK(std::equal(ref_v0.begin(), ref_v0.begin() + static_cast<std::ptrdiff_t>(vb_01),
+                                 pg_v0.begin()));
+    SEPPIA_TEST_CHECK(std::equal(ref_a0.begin(), ref_a0.begin() + static_cast<std::ptrdiff_t>(ab_01),
+                                 pg_a0.begin()));
+    SEPPIA_TEST_CHECK(ref.k_sink.download() == paged.k_sink.download());
+    SEPPIA_TEST_CHECK(ref.v_sink.download() == paged.v_sink.download());
+    SEPPIA_TEST_CHECK(ref.k_win.download() == paged.k_win.download());
+    SEPPIA_TEST_CHECK(ref.v_win.download() == paged.v_win.download());
+
+    pack_ref(k_chunk0 + k_chunk1, k_wide);
+    DeviceArray<uint16_t> d_stash(static_cast<std::size_t>(k_wide) * 2 * k_hkv * k_d);
+    const std::vector<kernels::SlotInput> slots_h = {kernels::SlotInput{
+        .slot_id = 0,
+        .token_id = 0,
+        .seq_tokens = k_chunk0 + k_chunk1,
+        .new_page_id = -1,
+        .new_logical_page = -1,
+        .draft_tokens = k_wide - 1,
+        .offset_rows = 0,
+    }};
+    const std::vector<int32_t> acc_h = {k_wide};
+    DeviceArray<kernels::SlotInput> d_slots(slots_h);
+    DeviceArray<int32_t> d_acc(acc_h);
+
+    attn::GqaPackKvSlots pks{};
+    pks.format = k_fmt;
+    pks.k = d_k.get() + static_cast<std::size_t>(k_chunk0 + k_chunk1) * tok_stride;
+    pks.v = d_v.get() + static_cast<std::size_t>(k_chunk0 + k_chunk1) * tok_stride;
+    pks.slots_dev = d_slots.get();
+    pks.bucket_slots = 1;
+    pks.max_rows = k_wide;
+    pks.block_tables = d_bt.get();
+    pks.max_pages_per_slot = n_pages;
+    pks.k_cache = paged.k_cache.get();
+    pks.v_cache = paged.v_cache.get();
+    pks.aux_cache = paged.aux_cache.get();
+    pks.k_sink_base = paged.k_sink.get();
+    pks.v_sink_base = paged.v_sink.get();
+    pks.k_win_base = paged.k_win.get();
+    pks.v_win_base = paged.v_win.get();
+    pks.seal_kv_stash = d_stash.get();
+    pks.shape = k_shape;
+    attn::gqa_pack_kv_slots(pks, gpu.stream.get());
+
+    attn::GqaSealStepSlots ss{};
+    ss.format = k_fmt;
+    ss.layers = 1;
+    ss.slots_dev = d_slots.get();
+    ss.slot_accepted_dev = d_acc.get();
+    ss.bucket_slots = 1;
+    ss.block_tables = d_bt.get();
+    ss.max_pages_per_slot = n_pages;
+    ss.k_cache[0] = paged.k_cache.get();
+    ss.v_cache[0] = paged.v_cache.get();
+    ss.aux_cache[0] = paged.aux_cache.get();
+    ss.k_win_base[0] = paged.k_win.get();
+    ss.v_win_base[0] = paged.v_win.get();
+    ss.shape = k_shape;
+    attn::gqa_seal_step_slots(ss, gpu.stream.get());
+
+    attn::GqaSealCommitSlots sc{};
+    sc.layers = 1;
+    sc.slots_dev = d_slots.get();
+    sc.slot_accepted_dev = d_acc.get();
+    sc.bucket_slots = 1;
+    sc.seal_kv_stash[0] = d_stash.get();
+    sc.k_sink_base[0] = paged.k_sink.get();
+    sc.v_sink_base[0] = paged.v_sink.get();
+    sc.k_win_base[0] = paged.k_win.get();
+    sc.v_win_base[0] = paged.v_win.get();
+    sc.shape = k_shape;
+    attn::gqa_seal_commit_slots(sc, gpu.stream.get());
+    gpu.sync();
+
+    const int sealed_blks_all = kv::seal_boundary(k_total) / kv::k_seal_block_tokens;
+    const std::size_t kb_all =
+        static_cast<std::size_t>(sealed_blks_all) * k_hkv * attn::gqa_seal_k_block_bytes(k_fmt, k_d);
+    const std::size_t vb_all =
+        static_cast<std::size_t>(sealed_blks_all) * k_hkv * attn::gqa_seal_v_block_bytes(k_fmt, k_d);
+    const std::size_t ab_all =
+        static_cast<std::size_t>(sealed_blks_all) * k_hkv * attn::gqa_seal_aux_block_bytes(k_d);
+    const auto ref_k1 = ref.k_cache.download();
+    const auto pg_k1 = paged.k_cache.download();
+    const auto ref_v1 = ref.v_cache.download();
+    const auto pg_v1 = paged.v_cache.download();
+    const auto ref_a1 = ref.aux_cache.download();
+    const auto pg_a1 = paged.aux_cache.download();
+    SEPPIA_TEST_CHECK(std::equal(ref_k1.begin(), ref_k1.begin() + static_cast<std::ptrdiff_t>(kb_all),
+                                 pg_k1.begin()));
+    SEPPIA_TEST_CHECK(std::equal(ref_v1.begin(), ref_v1.begin() + static_cast<std::ptrdiff_t>(vb_all),
+                                 pg_v1.begin()));
+    SEPPIA_TEST_CHECK(std::equal(ref_a1.begin(), ref_a1.begin() + static_cast<std::ptrdiff_t>(ab_all),
+                                 pg_a1.begin()));
+    SEPPIA_TEST_CHECK(ref.k_sink.download() == paged.k_sink.download());
+    SEPPIA_TEST_CHECK(ref.v_sink.download() == paged.v_sink.download());
+    SEPPIA_TEST_CHECK(ref.k_win.download() == paged.k_win.download());
+    SEPPIA_TEST_CHECK(ref.v_win.download() == paged.v_win.download());
+    std::printf("  gqa_paged_seal_b2_and_wide_commit (total=%d wide=%d): bit-exact OK\n", k_total,
+                k_wide);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2396,5 +2650,7 @@ int main(int argc, char** argv) {
         run_qsa_batch_append_parity(gpu, 4, 4, 17, 32, {32, 7, 1, 32, 19, 32}, true, 445);
         test_qsa_speculative_append_save_tail_false(gpu, 446);
         test_gqa_outlier_dynamic_range(gpu);
+        test_qsa_long_ctx_pos_dev_wide_select(gpu, 310000, 33);
+        test_gqa_paged_seal_b2_and_wide_commit(gpu, 461);
     });
 }

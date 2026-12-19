@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/perf.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/tree_spec.h"
 #include "models/common/logprob_capture.h"
 #include "models/common/spec/draft_io.h"
@@ -63,6 +64,91 @@ std::pair<const int32_t*, const float*> slice_topk_rows(nn::Ctx& c, const State&
                                  static_cast<std::size_t>(req_k) * sizeof(float), rows,
                                  cudaMemcpyDeviceToDevice, s));
     return {p_ids.data, p_vals.data};
+}
+
+void stage_ple_tree_async(State& st, const Weights& w, const kernels::TreeSpec* dev_tree_spec,
+                          kernels::TreeSpec* host_tree_spec_buf,
+                          std::span<const int32_t> prev_tokens, int tree_m,
+                          Stream compute_stream) {
+    if (!st.has_ple || tree_m <= 0) return;
+    SEPPIA_CHECK(tree_m <= kernels::k_max_tree_nodes && tree_m <= st.ple_max_stage_tokens,
+                 "qwen4: tree_m exceeds PLE staging capacity");
+    st.ple_prefetch.wait_slot(0);
+    st.ple_prefetch.wait_slot(1);
+    const Stream copy_stream = st.ple_copy_stream.get();
+    st.ple_consumed_event[1].record(compute_stream);
+    st.ple_consumed_event[1].wait(copy_stream);
+    CUDA_CHECK(cudaMemcpyAsync(host_tree_spec_buf, dev_tree_spec, sizeof(kernels::TreeSpec),
+                               cudaMemcpyDeviceToHost, copy_stream));
+    st.ple_ready_event[1].record(copy_stream);
+    cuda::sync_stage(st.ple_ready_event[1]);
+
+    if (st.ple_host_in_flight[0]) {
+        cuda::sync_stage(st.ple_host_done[0]);
+        st.ple_host_in_flight[0] = false;
+    }
+    const PleParams& pp = w.ple_table.params();
+    const std::size_t n_rows = static_cast<std::size_t>(tree_m) * static_cast<std::size_t>(pp.n_heads);
+    std::array<int32_t, static_cast<std::size_t>(kernels::k_max_tree_nodes) * k_max_ple_heads>
+        row_ids{};
+    const std::span<int32_t> ids(row_ids.data(), n_rows);
+    hash_tokens(
+        pp, std::span<const int32_t>(host_tree_spec_buf->tokens, static_cast<std::size_t>(tree_m)),
+        prev_tokens, ids,
+        std::span<const int8_t>(host_tree_spec_buf->parent, static_cast<std::size_t>(tree_m)));
+    std::byte* const host_dst = st.ple_host_ring[0].data();
+    w.ple_table.gather_rows_raw(ids, host_dst);
+    if (st.ple_dev_in_use[0]) {
+        st.ple_consumed_event[0].wait(copy_stream);
+        st.ple_dev_in_use[0] = false;
+    }
+    st.ple_dev_raw[0].copy_from_host_async(host_dst, n_rows * st.ple_row_bytes, copy_stream);
+    st.ple_ready_event[0].record(copy_stream);
+    st.ple_host_done[0].record(copy_stream);
+    st.ple_host_in_flight[0] = true;
+    st.ple_active_slot = 0;
+    st.ple_ready_event[0].wait(compute_stream);
+}
+
+void commit_solo_seal_wide_slots(State& st, const ModelConfig& model, int keep_tokens,
+                                 Stream stream) {
+    if (!kv::is_sealed(st.kv_fmt) || st.num_full <= 0 || keep_tokens <= 0) return;
+    static_assert(k_max_step_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+    *st.host_flush_gdn_accepted_pinned = keep_tokens;
+    CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_gdn_accepted, st.host_flush_gdn_accepted_pinned,
+                               sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    if (st.ev_flush_gdn_h2d_done) {
+        st.ev_flush_gdn_h2d_done.record(stream);
+        st.flush_gdn_h2d_in_flight = true;
+    }
+    const int n_full = st.num_full;
+    const kernels::attn::GqaShape shape{
+        .q_heads = model.q_heads, .kv_heads = model.kv_heads, .head_dim = model.head_dim};
+    kernels::attn::GqaSealStepSlots seal_step{
+        .format = st.kv_fmt, .layers = n_full, .slots_dev = st.dev_flush_gdn_slots,
+        .slot_accepted_dev = st.dev_flush_gdn_accepted, .bucket_slots = 1,
+        .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
+        .k_page_stride_bytes = st.kv_k_page_stride, .v_page_stride_bytes = st.kv_v_page_stride,
+        .aux_page_stride_bytes = st.kv_aux_page_stride,
+        .win_slot_stride_bytes = st.win_slot_stride, .shape = shape};
+    std::copy_n(st.kv_k, n_full, seal_step.k_cache);
+    std::copy_n(st.kv_v, n_full, seal_step.v_cache);
+    std::copy_n(st.kv_aux, n_full, seal_step.aux_cache);
+    std::copy_n(st.kv_k_win, n_full, seal_step.k_win_base);
+    std::copy_n(st.kv_v_win, n_full, seal_step.v_win_base);
+    kernels::attn::gqa_seal_step_slots(seal_step, stream);
+
+    kernels::attn::GqaSealCommitSlots seal_commit{
+        .layers = n_full, .slots_dev = st.dev_flush_gdn_slots,
+        .slot_accepted_dev = st.dev_flush_gdn_accepted, .slot_commits_dev = nullptr,
+        .bucket_slots = 1, .sink_slot_stride_bytes = st.sink_slot_stride,
+        .win_slot_stride_bytes = st.win_slot_stride, .shape = shape};
+    std::copy_n(st.seal_kv_stash.data(), n_full, seal_commit.seal_kv_stash);
+    std::copy_n(st.kv_k_sink, n_full, seal_commit.k_sink_base);
+    std::copy_n(st.kv_v_sink, n_full, seal_commit.v_sink_base);
+    std::copy_n(st.kv_k_win, n_full, seal_commit.k_win_base);
+    std::copy_n(st.kv_v_win, n_full, seal_commit.v_win_base);
+    kernels::attn::gqa_seal_commit_slots(seal_commit, stream);
 }
 
 }  // namespace
@@ -255,13 +341,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
         !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= k_graph_top_k;
     const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
-    const bool tree_ple_ok = !state_->has_ple || ple_uva;
+    const bool tree_ple_ok = !state_->has_ple || ple_uva || static_cast<bool>(state_->ple_copy_stream);
     const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
                                       tree_ple_ok && tree_kv_ok && !modifier.is_active() &&
                                       (supports_fast_greedy || supports_fast_topk);
     if (drafter.supports_tree_mode() && !supports_tree_verify) {
         const char* reason = weights_->embed_on_host ? "embed_on_host (UVA unavailable)"
-                           : !tree_ple_ok            ? "PLE without UVA"
+                           : !tree_ple_ok            ? "PLE copy stream unavailable"
                            : !tree_kv_ok             ? "unsupported KV format"
                            : modifier.is_active()    ? "active logit modifiers"
                                                      : "head path requires dense logits";
@@ -320,9 +406,19 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
     };
     const kernels::gdn::HeadMap gdn_hm = first_gdn_head_map(*weights_);
-    const int max_wide_rows =
-        kv::is_sealed(state_->kv_fmt) ? k_max_decode_m
-                                      : std::min(state_->gdn_stash_max_rows, k_max_step_rows);
+    const bool seal_wide_ready =
+        !kv::is_sealed(state_->kv_fmt) || state_->num_full == 0 ||
+        (slot0_block_table() != nullptr && state_->dev_flush_gdn_slots != nullptr &&
+         state_->host_flush_gdn_slots_pinned != nullptr &&
+         state_->dev_flush_gdn_accepted != nullptr &&
+         state_->host_flush_gdn_accepted_pinned != nullptr && state_->seal_kv_stash[0] != nullptr);
+    int max_wide_rows = k_max_decode_m;
+    if (seal_wide_ready) {
+        const int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
+        for (uint8_t br : k_step_row_buckets_48g) {
+            if (static_cast<int>(br) <= raw_wide_cap) max_wide_rows = static_cast<int>(br);
+        }
+    }
 
     std::array<int32_t, k_max_step_rows + 1> batch_tokens{};
     std::array<int32_t, k_max_step_rows + 1> committed{};
@@ -505,7 +601,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         };
         std::array<int32_t, k_max_step_rows> wide_draft{};
         const bool can_wide = pre_gate.allow_wide && (use_fast_greedy || use_fast_topk) &&
-                              !kv::is_sealed(state_->kv_fmt) && max_wide_rows > k_max_decode_m;
+                              seal_wide_ready && max_wide_rows > k_max_decode_m;
         const int wide_k =
             can_wide ? wide_policy.plan(drafter, wide_draft, max_wide_rows, rem_ctx, rem_spec,
                                         sampler.params.temperature, constraint)
@@ -515,8 +611,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             perf::state().record_wide_suffix(true);
         } else if (!can_wide && rem_gen > wide_policy.min_wide_draft_tokens) {
             const char* const wide_off =
-                kv::is_sealed(state_->kv_fmt)
-                    ? "sealed_kv"
+                !seal_wide_ready
+                    ? "sealed_kv_unpaged"
                     : (max_wide_rows <= k_max_decode_m
                            ? "row_cap"
                            : ((constrain_round || pre_gate.may_activate_wide) ? "constraint"
@@ -535,7 +631,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
         const bool want_cascade_probe =
             is_tree && pre_gate.allow_cascade && (use_fast_greedy || use_fast_topk) &&
-            !kv::is_sealed(state_->kv_fmt) && max_wide_rows >= k_cascade_bucket &&
+            seal_wide_ready && max_wide_rows >= k_cascade_bucket &&
             rem_ctx >= k_cascade_bucket &&
             prop.tree_meta_dev != nullptr && state_->host_tree_meta_pinned != nullptr &&
             high_accept_streak >= 2 && have_prev_tree_meta &&
@@ -622,6 +718,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int32_t next_tok = 0;
         int wide_proposed = 0;
         bool tree_ctx_preproj = false;
+        bool solo_seal_wide = false;
         kernels::TreeCommit round_gdn_commit{};
         int next_gdn_bank = 0;
 
@@ -649,6 +746,17 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
                                            stream_.get()));
             }
+            if (state_->has_ple && !ple_uva) {
+                kernels::TreeSpec* const host_tree_buf =
+                    state_->host_batch_slot_trees_pinned != nullptr
+                        ? state_->host_batch_slot_trees_pinned
+                        : &in.tree_spec;
+                stage_ple_tree_async(
+                    *state_, *weights_, state_->dev_tree_spec, host_tree_buf,
+                    std::span<const int32_t>(in.ple_prev,
+                                             static_cast<std::size_t>(ple_prev_count(*weights_))),
+                    tree_m, stream_.get());
+            }
             state_->cur_pos = round_pos;
 
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
@@ -663,6 +771,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
             };
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay = run_step_graph(key, true);
+            if (state_->has_ple && !ple_uva) {
+                state_->ple_consumed_event[0].record(stream_.get());
+                state_->ple_dev_in_use[0] = true;
+            }
 
             if (!use_mega) {
                 if (use_fast_greedy) {
@@ -876,6 +988,27 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 use_fast_greedy ? StepHeadKind::pruned_argmax
                                 : (use_fast_topk ? StepHeadKind::pruned_topk
                                                  : StepHeadKind::dense_logits);
+            solo_seal_wide = kv::is_sealed(state_->kv_fmt) && exec_rows > k_max_decode_m &&
+                             paged_slot0 && state_->num_full > 0 && seal_wide_ready;
+            if (solo_seal_wide) {
+                if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
+                    cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
+                    state_->flush_gdn_h2d_in_flight = false;
+                }
+                state_->host_flush_gdn_slots_pinned[0] = kernels::SlotInput{
+                    .slot_id = 0,
+                    .token_id = anchor,
+                    .seq_tokens = round_pos,
+                    .new_page_id = -1,
+                    .new_logical_page = -1,
+                    .draft_tokens = exec_rows - 1,
+                    .offset_rows = 0,
+                };
+                CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_gdn_slots,
+                                           state_->host_flush_gdn_slots_pinned,
+                                           sizeof(kernels::SlotInput), cudaMemcpyHostToDevice,
+                                           stream_.get()));
+            }
             const bool overlap_ctx_proj =
                 need_dflash_taps && can_overlap_draft_ctx_proj(exec_rows);
             const uint8_t step_flags = current_step_flags(
@@ -1065,6 +1198,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             commit_solo_non_gdn_deferred(keep_acc + 1, round_pos, is_tree, need_dflash_taps,
                                          stream_.get());
+            if (solo_seal_wide) {
+                commit_solo_seal_wide_slots(*state_, model_, keep_acc + 1, stream_.get());
+            }
         }
 
         shift_slot_ple_prev(

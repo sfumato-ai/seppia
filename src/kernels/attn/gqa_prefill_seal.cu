@@ -1,6 +1,7 @@
 #include "kernels/attn/gqa_prefill_device.cuh"
 
 #include "core/memory.h"
+#include "core/perf.h"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +16,7 @@ constexpr int k_unpack_nw = 4;
 constexpr int k_unpack_nt = k_unpack_nw * 32;
 constexpr std::size_t k_unpack_default_cap_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_unpack_sparse_cap_bytes = std::size_t{96} << 20;
-constexpr std::size_t k_unpack_sparse_max_bytes = std::size_t{512} << 20;
+constexpr std::size_t k_unpack_sparse_max_bytes = std::size_t{640} << 20;
 constexpr std::size_t k_unpack_min_headroom_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_unpack_large_headroom_bytes = std::size_t{256} << 20;
 
@@ -149,7 +150,7 @@ UnpackScratchView seal_unpack_scratch_ex(std::size_t min_bytes, std::size_t want
     }
     const std::size_t max_large_b =
         avail_total > k_unpack_large_headroom_bytes
-            ? std::min(avail_total - k_unpack_large_headroom_bytes, avail_total / 4u)
+            ? std::min(avail_total - k_unpack_large_headroom_bytes, k_unpack_sparse_max_bytes)
             : 0;
     const std::size_t budget_b =
         std::min(max_base_b, std::max(k_unpack_sparse_cap_bytes, max_large_b));
@@ -441,6 +442,12 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
     const int max_slots = static_cast<int>(avail / (l.kv_per_slot_1h_bytes + sizeof(int32_t)));
     if (max_slots < args.top_blocks) return false;
 
+    perf::state().note(
+        "seal_unpack_fallback",
+        can_group_sparse(args)
+            ? "sparse unpack scratch below 1-head grouped budget; using 1q/CTA k_q_batch=512"
+            : "sparse config incompatible with grouped unpack; using 1q/CTA k_q_batch=512");
+
     auto* const base = static_cast<char*>(scratch);
     std::size_t off = 0;
     auto* const d_count = reinterpret_cast<uint32_t*>(base + off);
@@ -518,15 +525,20 @@ bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs
         });
         return true;
     }
-    if (args.selected_blocks != nullptr && args.top_blocks > 0 &&
-        args.pos0 >= args.budget_tokens && args.tokens >= 8) {
+    const bool sparse_unpack_eligible =
+        args.selected_blocks != nullptr && args.top_blocks > 0 &&
+        args.pos0 >= args.budget_tokens && args.tokens >= 8;
+    if (sparse_unpack_eligible) {
         const SealSparseLayout layout = SealSparseLayout::plan(args, kv_len);
         const std::size_t want_bytes =
             std::min(layout.need_all_h_bytes, k_unpack_sparse_max_bytes);
-        UnpackScratchView sp{args.scratch, args.scratch_bytes};
-        if (sp.ptr == nullptr || sp.bytes < k_unpack_default_cap_bytes) {
-            sp = seal_unpack_scratch_ex(k_unpack_default_cap_bytes,
-                                        std::max(want_bytes, k_unpack_sparse_cap_bytes), stream);
+        const std::size_t min_grouped_bytes =
+            std::min(layout.need_1h_bytes, k_unpack_sparse_max_bytes);
+        UnpackScratchView sp{args.scratch, args.scratch != nullptr ? args.scratch_bytes : 0};
+        if (sp.ptr == nullptr || sp.bytes < std::max(k_unpack_default_cap_bytes, min_grouped_bytes)) {
+            UnpackScratchView grown = seal_unpack_scratch_ex(
+                k_unpack_default_cap_bytes, std::max(want_bytes, k_unpack_sparse_cap_bytes), stream);
+            if (grown.ptr != nullptr && grown.bytes > sp.bytes) sp = grown;
         }
         if (sp.ptr != nullptr) {
             bool ran = false;
@@ -538,6 +550,10 @@ bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs
             });
             if (ran) return true;
         }
+    }
+    if (need_bytes > 0 || sparse_unpack_eligible) {
+        perf::state().note("seal_unpack_fallback",
+                           "unpack scratch unavailable; falling back to inline sealed prefill");
     }
     return false;
 }

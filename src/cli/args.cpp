@@ -174,10 +174,11 @@ void ArgParser::option(std::string name, std::string metavar, std::string help, 
 }
 
 void ArgParser::toggle(std::string name, std::string metavar, std::string help, std::string* out,
-                       std::string bare, Accepts accepts) {
+                       std::string bare, Accepts accepts, Accepts positional_accepts) {
     add_option(std::move(name), std::move(metavar), std::move(help), out, {}, false);
     args_.back().bare = std::move(bare);
     args_.back().accepts = std::move(accepts);
+    args_.back().positional_accepts = std::move(positional_accepts);
 }
 
 void ArgParser::alias(std::string alias, std::string name, std::optional<std::string> value) {
@@ -212,6 +213,23 @@ const ArgParser::Alias* ArgParser::find_alias(std::string_view name) const noexc
         if (a.name == name) return &a;
     }
     return nullptr;
+}
+
+ArgParser::ResolvedOption ArgParser::resolve_option(std::string_view token) noexcept {
+    auto lookup_exact = [&](std::string_view name) noexcept -> ResolvedOption {
+        if (Arg* arg = find(name)) return {arg, std::nullopt, false};
+        if (const Alias* al = find_alias(name)) {
+            return {find(al->canonical), al->value, true};
+        }
+        return {};
+    };
+    ResolvedOption res = lookup_exact(token);
+    if (!res.arg && token.starts_with("--") && token.find('_') != std::string_view::npos) {
+        std::string normalized(token);
+        std::replace(normalized.begin() + 2, normalized.end(), '_', '-');
+        res = lookup_exact(normalized);
+    }
+    return res;
 }
 
 std::string ArgParser::suggest(std::string_view token) const {
@@ -314,28 +332,10 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
             inline_value = token.substr(eq + 1);
             token.resize(eq);
         }
-        Arg* arg = find(token);
-        std::optional<std::string> forced;
-        bool aliased = false;
-        if (!arg) {
-            if (const Alias* al = find_alias(token)) {
-                arg = find(al->canonical);
-                forced = al->value;
-                aliased = true;
-            }
-        }
-        if (!arg && token.starts_with("--") && token.find('_') != std::string::npos) {
-            std::string normalized = token;
-            std::replace(normalized.begin() + 2, normalized.end(), '_', '-');
-            arg = find(normalized);
-            if (!arg) {
-                if (const Alias* al = find_alias(normalized)) {
-                    arg = find(al->canonical);
-                    forced = al->value;
-                    aliased = true;
-                }
-            }
-        }
+        ResolvedOption resolved = resolve_option(token);
+        Arg* arg = resolved.arg;
+        std::optional<std::string> forced = std::move(resolved.forced);
+        const bool aliased = resolved.aliased;
         if (!arg) {
             unrecognized.push_back(argv[i]);
             continue;
@@ -353,7 +353,49 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
         } else if (inline_value.has_value()) {
             store(*arg, *inline_value);
         } else if (arg->bare.has_value() && !aliased) {
-            if (i + 1 < argc && arg->accepts && arg->accepts(argv[i + 1])) {
+            auto count_remaining_positionals = [&](int start_idx) -> std::size_t {
+                std::size_t rem = 0;
+                bool tail_pos = false;
+                for (int j = start_idx; j < argc; ++j) {
+                    std::string t = argv[j];
+                    if (!tail_pos && t == "--") {
+                        tail_pos = true;
+                        continue;
+                    }
+                    if (tail_pos || !is_option_token(t)) {
+                        ++rem;
+                        continue;
+                    }
+                    bool has_inline = false;
+                    if (const std::size_t eq = t.find('='); t.starts_with("--") && eq != std::string::npos) {
+                        has_inline = true;
+                        t.resize(eq);
+                    }
+                    const ResolvedOption next = resolve_option(t);
+                    if (!next.arg || next.forced.has_value() || has_inline || is_flag(*next.arg)) {
+                        continue;
+                    }
+                    if (next.arg->bare.has_value() && !next.aliased) {
+                        if (j + 1 < argc && next.arg->accepts && next.arg->accepts(argv[j + 1])) {
+                            ++j;
+                        }
+                    } else if (j + 1 < argc && !is_option_token(argv[j + 1])) {
+                        ++j;
+                    }
+                }
+                return rem;
+            };
+            bool take_next = false;
+            if (i + 1 < argc) {
+                if (arg->accepts && arg->accepts(argv[i + 1])) {
+                    take_next = true;
+                } else if (arg->positional_accepts && arg->positional_accepts(argv[i + 1])) {
+                    const std::size_t need_pos =
+                        next_pos < positionals_.size() ? (positionals_.size() - next_pos) : 0;
+                    take_next = (need_pos == 0) || (count_remaining_positionals(i + 2) >= need_pos);
+                }
+            }
+            if (take_next) {
                 store(*arg, argv[++i]);
             } else {
                 store(*arg, *arg->bare);
@@ -523,10 +565,17 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               &f.drafter_path);
     ap.option("--suffix-corpus", "PATH", "Tier-2 suffix corpus from 'seppia suffix-build' (.bin)",
               &f.suffix_corpus);
-    ap.toggle("--vision", "auto|on|off|resident|dynamic",
-              "vision tower mode (use --vision-path or --vision=PATH for explicit weights)",
-              &f.vision, "on", [](std::string_view v) {
+    ap.toggle("--vision", "auto|on|off|resident|dynamic|PATH",
+              "vision tower mode or explicit mmproj path (or use --vision-path)",
+              &f.vision, "on",
+              [](std::string_view v) {
                   return one_of(v, {"auto", "on", "off", "resident", "dynamic", "1", "0", "true", "false"});
+              },
+              [](std::string_view v) {
+                  if (v.empty() || v.starts_with('-')) return false;
+                  if (parse::ascii_lower(v).ends_with(".gguf")) return true;
+                  std::error_code ec;
+                  return std::filesystem::exists(os::path_from_utf8(v), ec);
               });
     ap.alias("--no-vision", "--vision", "off");
     ap.option("--vision-path", "PATH", "explicit mmproj-*.gguf or Safetensors vision encoder path",
@@ -703,7 +752,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             } else if (comp == "drafter" || comp == "draft") {
                 opt.overrides.draft = parse::named("--quant", raw, k_drafter_quant_names, fmt);
             } else if (comp == "kv") {
-                opt.overrides.kv = parse::named("--quant", raw, kv::k_format_names, fmt);
+                const auto parsed_kv = kv::parse(fmt);
+                opt.overrides.kv = parsed_kv.has_value()
+                                       ? *parsed_kv
+                                       : parse::named("--quant", raw, kv::k_format_names, fmt);
             } else if (comp == "vision") {
                 opt.overrides.vision = parse::named("--quant", raw, gpu::k_vision_format_names, fmt);
             } else {

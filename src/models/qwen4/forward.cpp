@@ -557,18 +557,7 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
         return;
     }
 
-    kernels::attn::GqaSealCommitSlots seal_commit{
-        .layers = n_full, .slots_dev = slots_dev, .slot_accepted_dev = accepted_dev,
-        .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
-        .sink_slot_stride_bytes = st.sink_slot_stride, .win_slot_stride_bytes = st.win_slot_stride,
-        .shape = shape};
-    std::copy_n(st.seal_kv_stash.data(), n_full, seal_commit.seal_kv_stash);
-    std::copy_n(st.kv_k_sink, n_full, seal_commit.k_sink_base);
-    std::copy_n(st.kv_v_sink, n_full, seal_commit.v_sink_base);
-    std::copy_n(st.kv_k_win, n_full, seal_commit.k_win_base);
-    std::copy_n(st.kv_v_win, n_full, seal_commit.v_win_base);
-    kernels::attn::gqa_seal_commit_slots(seal_commit, stream);
-
+    static_assert(k_max_spec_verify_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
     kernels::attn::GqaSealStepSlots seal_step{
         .format = st.kv_fmt, .layers = n_full, .slots_dev = slots_dev,
         .slot_accepted_dev = accepted_dev, .bucket_slots = capture_slots,
@@ -582,6 +571,18 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     std::copy_n(st.kv_k_win, n_full, seal_step.k_win_base);
     std::copy_n(st.kv_v_win, n_full, seal_step.v_win_base);
     kernels::attn::gqa_seal_step_slots(seal_step, stream);
+
+    kernels::attn::GqaSealCommitSlots seal_commit{
+        .layers = n_full, .slots_dev = slots_dev, .slot_accepted_dev = accepted_dev,
+        .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
+        .sink_slot_stride_bytes = st.sink_slot_stride, .win_slot_stride_bytes = st.win_slot_stride,
+        .shape = shape};
+    std::copy_n(st.seal_kv_stash.data(), n_full, seal_commit.seal_kv_stash);
+    std::copy_n(st.kv_k_sink, n_full, seal_commit.k_sink_base);
+    std::copy_n(st.kv_v_sink, n_full, seal_commit.v_sink_base);
+    std::copy_n(st.kv_k_win, n_full, seal_commit.k_win_base);
+    std::copy_n(st.kv_v_win, n_full, seal_commit.v_win_base);
+    kernels::attn::gqa_seal_commit_slots(seal_commit, stream);
 }
 
 kernels::gdn::DeferredBanks make_gdn_deferred_banks(const State& st, int gdn_idx,
@@ -724,6 +725,73 @@ bool qsa_run_batch_decode(nn::Ctx& c, const State& st, const LayerWeights& lw,
         c.stream);
 }
 
+bool qsa_run_solo_seal_wide(nn::Ctx& c, const State& st, const LayerWeights& lw,
+                            const ModelConfig& model, const QsaDims& d,
+                            const kernels::attn::GqaShape& shape, int full_idx,
+                            const QsaProjViews& proj, int tokens, int pos0, const int64_t* pos_dev,
+                            const int32_t* mrope_thw, bool any_sparse, int sms, __nv_bfloat16* q,
+                            __nv_bfloat16* k, __nv_bfloat16* v, __nv_bfloat16* q_idx,
+                            __nv_bfloat16* k_idx, __nv_bfloat16* attn_out, int32_t* q8_qs,
+                            float* q8_ds) {
+    const bool use_sparse = any_sparse && d.top_blocks > 0;
+    auto sel_blocks = use_sparse ? c.alloc<int32_t>(tokens, d.top_blocks) : nn::Tensor<int32_t>{};
+    auto sel_ws = use_sparse ? c.alloc_ws(kernels::attn::qsa_index_select_slots_scratch_bytes(
+                                   tokens, st.max_qsa_blocks))
+                             : nn::Workspace{};
+    auto dec_ws = c.alloc_ws(kernels::attn::gqa_decode_paged_scratch_bytes(tokens, shape));
+    if (c.is_measuring()) return false;
+
+    const __nv_bfloat16* const gate_ptr = proj.qg ? (proj.qg + d.head_dim) : nullptr;
+    const int gate_hs = 2 * d.head_dim;
+    const int gate_rs = proj.qg_row_stride;
+    const int64_t rope_pos0 = static_cast<int64_t>(pos0) + st.rope_pos_delta;
+    qsa_prep_qkv(c, lw, model, d, proj, proj.qg, proj.k_src, proj.v_src, q, k, v, tokens,
+                 rope_pos0, pos_dev, mrope_thw, nullptr);
+    qsa_prep_idx(c, lw, model, d, proj, proj.idx_src, q_idx, k_idx, tokens, pos0, pos_dev,
+                 use_sparse, nullptr);
+
+    void* const seal_stash = st.seal_kv_stash[static_cast<std::size_t>(full_idx)];
+    kernels::attn::gqa_pack_kv_slots(
+        {.format = st.kv_fmt, .k = k, .v = v, .slots_dev = st.dev_flush_gdn_slots,
+         .bucket_slots = 1, .max_rows = tokens, .block_tables = st.dev_block_tables,
+         .max_pages_per_slot = st.max_pages_per_slot, .k_cache = st.kv_k[full_idx],
+         .v_cache = st.kv_v[full_idx], .aux_cache = st.kv_aux[full_idx],
+         .k_page_stride_bytes = st.kv_k_page_stride, .v_page_stride_bytes = st.kv_v_page_stride,
+         .aux_page_stride_bytes = st.kv_aux_page_stride, .k_sink_base = st.kv_k_sink[full_idx],
+         .v_sink_base = st.kv_v_sink[full_idx], .sink_slot_stride_bytes = st.sink_slot_stride,
+         .k_win_base = st.kv_k_win[full_idx], .v_win_base = st.kv_v_win[full_idx],
+         .win_slot_stride_bytes = st.win_slot_stride, .seal_kv_stash = seal_stash, .shape = shape},
+        c.stream);
+    if (use_sparse) {
+        kernels::attn::qsa_index_select_slots(
+            {.q_idx = q_idx, .k_pool_fp8 = st.qsa_k_pool[full_idx],
+             .block_tables = st.dev_block_tables, .max_pages_per_slot = st.max_pages_per_slot,
+             .slots_dev = st.dev_flush_gdn_slots, .bucket_slots = 1, .max_rows = tokens,
+             .q_heads = d.idx_q_heads, .head_dim = d.idx_hd, .compress_ratio = d.idx_ratio,
+             .budget_tokens = d.idx_budget, .max_blocks = st.max_qsa_blocks,
+             .read_only_verify = true, .scratch = sel_ws.data, .scratch_bytes = sel_ws.bytes,
+             .selected_blocks = sel_blocks.data, .selected_counts = nullptr, .sort_output = false},
+            c.stream);
+    }
+    return kernels::attn::gqa_decode_paged(
+        {.q = q, .gate = gate_ptr, .gate_head_stride = gate_hs, .gate_row_stride = gate_rs,
+         .format = st.kv_fmt, .k_cache = st.kv_k[full_idx], .v_cache = st.kv_v[full_idx],
+         .aux_cache = st.kv_aux[full_idx], .k_page_stride_bytes = st.kv_k_page_stride,
+         .v_page_stride_bytes = st.kv_v_page_stride, .aux_page_stride_bytes = st.kv_aux_page_stride,
+         .k_sink_base = st.kv_k_sink[full_idx], .v_sink_base = st.kv_v_sink[full_idx],
+         .sink_slot_stride_bytes = st.sink_slot_stride, .k_win_base = st.kv_k_win[full_idx],
+         .v_win_base = st.kv_v_win[full_idx], .win_slot_stride_bytes = st.win_slot_stride,
+         .seal_kv_stash = seal_stash, .block_tables = st.dev_block_tables,
+         .max_pages_per_slot = st.max_pages_per_slot, .slots_dev = st.dev_flush_gdn_slots,
+         .slot_trees = nullptr, .bucket_slots = 1, .max_rows = tokens,
+         .selected_blocks = use_sparse ? sel_blocks.data : nullptr,
+         .top_blocks = use_sparse ? d.top_blocks : 0, .compress_ratio = d.idx_ratio,
+         .budget_tokens = d.idx_budget, .read_only_verify = true, .scratch = dec_ws.data,
+         .scratch_bytes = dec_ws.bytes, .out = attn_out, .q8_qs = q8_qs, .q8_ds = q8_ds,
+         .shape = shape, .sms = sms},
+        c.stream);
+}
+
 void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                             const ModelConfig& model, const QsaDims& d,
                             const kernels::attn::GqaShape& shape, int full_idx,
@@ -740,7 +808,11 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
     if (c.is_measuring()) {
         if (d.top_blocks > 0) {
             auto sel_sc = c.scope();
-            (void)c.alloc_ws(qsa_select_ws_bytes(tokens, st.max_qsa_blocks, l2_bytes));
+            const std::size_t ws_bytes =
+                (pos_dev != nullptr || tokens <= k_max_step_rows)
+                    ? kernels::attn::qsa_index_select_scratch_bytes(tokens, st.max_qsa_blocks)
+                    : qsa_select_ws_bytes(tokens, st.max_qsa_blocks, l2_bytes);
+            (void)c.alloc_ws(ws_bytes);
         }
         return;
     }
@@ -782,7 +854,11 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
                 pos_dev ? st.max_qsa_blocks
                         : std::min(st.max_qsa_blocks, (sl.start_pos + sl.tokens) / d.idx_ratio);
             if (blocks_for_alloc > 0) {
-                auto sel_ws = c.alloc_ws(qsa_select_ws_bytes(sl.tokens, blocks_for_alloc, l2_bytes));
+                const std::size_t sel_ws_bytes =
+                    (pos_dev != nullptr)
+                        ? kernels::attn::qsa_index_select_scratch_bytes(sl.tokens, blocks_for_alloc)
+                        : qsa_select_ws_bytes(sl.tokens, blocks_for_alloc, l2_bytes);
+                auto sel_ws = c.alloc_ws(sel_ws_bytes);
                 const std::size_t u16_row_bytes =
                     kernels::attn::qsa_prefill_u16_row_bytes(blocks_for_alloc);
                 const std::size_t f32_row_bytes =
@@ -2188,11 +2264,23 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     bool attn_q8_ready = false;
     const bool want_o_q8 =
         !is_prefill && hc_write == nullptr && kernels::dense::can_prepare_q8_1(lw.qsa.o, tokens);
+    const bool solo_seal_wide =
+        !is_prefill && batch_slots == nullptr && tokens > kernels::attn::k_gqa_max_m &&
+        deferred != nullptr && kv::is_sealed(state_->kv_fmt) &&
+        (c.is_measuring() ||
+         (block_table != nullptr && state_->dev_flush_gdn_slots != nullptr &&
+          state_->seal_kv_stash[static_cast<std::size_t>(full_idx)] != nullptr));
     if (!is_prefill && batch_slots != nullptr) {
         const auto q8 = q8_scratch_if(want_o_q8 && !c.is_measuring());
         attn_q8_ready = qsa_run_batch_decode(
             c, *state_, lw, model_, d, shape, full_idx, proj, *batch_slots, tokens, any_sparse,
             fork_idx, main_stream, cfg_.facts.sms, q.data, k.data, v.data, q_idx.data, k_idx.data,
+            attn_out.data, q8.qs, q8.ds);
+    } else if (solo_seal_wide) {
+        const auto q8 = q8_scratch_if(want_o_q8 && !c.is_measuring());
+        attn_q8_ready = qsa_run_solo_seal_wide(
+            c, *state_, lw, model_, d, shape, full_idx, proj, tokens, pos0, pos_dev, mrope_thw,
+            any_sparse, cfg_.facts.sms, q.data, k.data, v.data, q_idx.data, k_idx.data,
             attn_out.data, q8.qs, q8.ds);
     } else if (!is_prefill && tokens <= kernels::attn::k_gqa_max_m) {
         const SlotKvViews kv = slot_kv_views(*state_, full_idx, slot_id);
@@ -2972,7 +3060,15 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         }
     }
 
-    if (!is_batch && !c.is_measuring()) seal_step_all_layers(rows, bt0, c.stream);
+    static_assert(k_max_decode_m == kernels::attn::k_gqa_max_m);
+    const bool solo_seal_wide =
+        !is_batch && is_deferred && kv::is_sealed(state_->kv_fmt) && rows > k_max_decode_m &&
+        key.paged() && state_->num_full > 0 && state_->dev_block_tables != nullptr &&
+        state_->max_pages_per_slot > 0 && state_->dev_flush_gdn_slots != nullptr &&
+        state_->seal_kv_stash[0] != nullptr;
+    if (!is_batch && !solo_seal_wide && !c.is_measuring()) {
+        seal_step_all_layers(rows, bt0, c.stream);
+    }
 
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
     uint16_t* const head_taps = (last_slot >= 0) ? taps_out : nullptr;

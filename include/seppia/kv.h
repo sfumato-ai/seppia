@@ -277,6 +277,9 @@ struct CacheView {
 static_assert(std::is_trivially_copyable_v<CacheView>);
 
 constexpr std::string_view name_of(Format fmt) noexcept { return lookup_name(k_format_names, fmt); }
-constexpr std::optional<Format> parse(std::string_view s) noexcept { return lookup_value(k_format_names, s); }
+constexpr std::optional<Format> parse(std::string_view s) noexcept {
+    if (s == "q8_0") return Format::int8;
+    return lookup_value(k_format_names, s);
+}
 
 }  // namespace seppia::kv

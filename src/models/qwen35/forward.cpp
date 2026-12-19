@@ -1326,22 +1326,8 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
                     kernels::attn::gqa_compact_kv_slots(cargs, c.stream);
                 }
             } else {
-                kernels::attn::GqaSealCommitSlots scargs{
-                    .layers = n_full,
-                    .slots_dev = bs->slots_dev,
-                    .slot_accepted_dev = state_->sampler.slot_accepted_tokens_dev(),
-                    .slot_commits_dev = commits_dev,
-                    .bucket_slots = bs->bucket_slots,
-                    .sink_slot_stride_bytes = state_->sink_slot_stride_bytes,
-                    .win_slot_stride_bytes = state_->win_slot_stride_bytes,
-                    .shape = gshape,
-                };
-                std::copy_n(state_->seal_kv_stash.data(), n_full, scargs.seal_kv_stash);
-                std::copy_n(state_->k_sink.data(), n_full, scargs.k_sink_base);
-                std::copy_n(state_->v_sink.data(), n_full, scargs.v_sink_base);
-                std::copy_n(state_->k_win.data(), n_full, scargs.k_win_base);
-                std::copy_n(state_->v_win.data(), n_full, scargs.v_win_base);
-                kernels::attn::gqa_seal_commit_slots(scargs, c.stream);
+                static_assert(k_max_spec_verify_rows <=
+                              kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
                 kernels::attn::GqaSealStepSlots ssargs{
                     .format = state_->kv_fmt,
                     .layers = n_full,
@@ -1362,6 +1348,23 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
                 std::copy_n(state_->k_win.data(), n_full, ssargs.k_win_base);
                 std::copy_n(state_->v_win.data(), n_full, ssargs.v_win_base);
                 kernels::attn::gqa_seal_step_slots(ssargs, c.stream);
+
+                kernels::attn::GqaSealCommitSlots scargs{
+                    .layers = n_full,
+                    .slots_dev = bs->slots_dev,
+                    .slot_accepted_dev = state_->sampler.slot_accepted_tokens_dev(),
+                    .slot_commits_dev = commits_dev,
+                    .bucket_slots = bs->bucket_slots,
+                    .sink_slot_stride_bytes = state_->sink_slot_stride_bytes,
+                    .win_slot_stride_bytes = state_->win_slot_stride_bytes,
+                    .shape = gshape,
+                };
+                std::copy_n(state_->seal_kv_stash.data(), n_full, scargs.seal_kv_stash);
+                std::copy_n(state_->k_sink.data(), n_full, scargs.k_sink_base);
+                std::copy_n(state_->v_sink.data(), n_full, scargs.v_sink_base);
+                std::copy_n(state_->k_win.data(), n_full, scargs.k_win_base);
+                std::copy_n(state_->v_win.data(), n_full, scargs.v_win_base);
+                kernels::attn::gqa_seal_commit_slots(scargs, c.stream);
             }
         }
     }

@@ -256,6 +256,8 @@ void test_cli_quant_flags() {
     {
         SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=tq4"}).overrides.kv == kv::Format::tq4);
         SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=tq3"}).overrides.kv == kv::Format::tq3);
+        SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=q8_0"}).overrides.kv == kv::Format::int8);
+        SEPPIA_TEST_CHECK(kv::parse("q8_0") == kv::Format::int8);
         cli::ArgParser ap("seppia", "test");
         cli::EngineFlags flags{};
         cli::add_engine_flags(ap, flags);
@@ -1482,6 +1484,48 @@ void test_tela_cli_ux_and_safety() {
             {"seppia", "model", "--vision", "dynamic", "--vision-path", "/m/mmproj.gguf"});
         SEPPIA_TEST_CHECK(vdp.overrides.vision_mode == gpu::VisionMode::dynamic &&
                           vdp.vision_path == std::filesystem::path("/m/mmproj.gguf"));
+        const Options vsp_before = parse_engine_args(
+            {"seppia", "--vision", "/path/to/mmproj.gguf", "/path/to/model.gguf"});
+        SEPPIA_TEST_CHECK(vsp_before.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vsp_before.vision_path == std::filesystem::path("/path/to/mmproj.gguf") &&
+                          vsp_before.model_path == std::filesystem::path("/path/to/model.gguf"));
+        const Options vsp_after = parse_engine_args(
+            {"seppia", "/path/to/model.gguf", "--vision", "/path/to/mmproj.gguf"});
+        SEPPIA_TEST_CHECK(vsp_after.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vsp_after.vision_path == std::filesystem::path("/path/to/mmproj.gguf") &&
+                          vsp_after.model_path == std::filesystem::path("/path/to/model.gguf"));
+        const Options vsp_dir = parse_engine_args(
+            {"seppia", "/path/to/model.gguf", "--vision", mdir_s.c_str()});
+        SEPPIA_TEST_CHECK(vsp_dir.overrides.vision_mode == gpu::VisionMode::resident &&
+                          vsp_dir.vision_path == mdir.path() &&
+                          vsp_dir.model_path == std::filesystem::path("/path/to/model.gguf"));
+        const Options von_model = parse_engine_args({"seppia", "--vision", "on", "model.gguf"});
+        SEPPIA_TEST_CHECK(von_model.overrides.vision_mode == gpu::VisionMode::resident &&
+                          !von_model.vision_path.has_value() &&
+                          von_model.model_path == std::filesystem::path("model.gguf"));
+        const Options voff_model = parse_engine_args({"seppia", "--vision", "off", "model.gguf"});
+        SEPPIA_TEST_CHECK(voff_model.overrides.vision_mode == gpu::VisionMode::off &&
+                          !voff_model.vision_path.has_value() &&
+                          voff_model.model_path == std::filesystem::path("model.gguf"));
+        const Options vauto_model = parse_engine_args({"seppia", "--vision", "auto", "model.gguf"});
+        SEPPIA_TEST_CHECK(!vauto_model.overrides.vision_mode.has_value() &&
+                          !vauto_model.vision_path.has_value() &&
+                          vauto_model.model_path == std::filesystem::path("model.gguf"));
+        const Options vdyn_model = parse_engine_args({"seppia", "--vision", "dynamic", "model.gguf"});
+        SEPPIA_TEST_CHECK(vdyn_model.overrides.vision_mode == gpu::VisionMode::dynamic &&
+                          !vdyn_model.vision_path.has_value() &&
+                          vdyn_model.model_path == std::filesystem::path("model.gguf"));
+        const Options vbare_guard_u = parse_engine_args(
+            {"seppia", "--vision", "/path/to/model.gguf", "--prefill_chunk", "512"});
+        SEPPIA_TEST_CHECK(vbare_guard_u.overrides.vision_mode == gpu::VisionMode::resident &&
+                          !vbare_guard_u.vision_path.has_value() &&
+                          vbare_guard_u.model_path == std::filesystem::path("/path/to/model.gguf") &&
+                          vbare_guard_u.overrides.prefill_chunk_tokens == 512);
+        const Options veq_path = parse_engine_args(
+            {"seppia", "--vision=/path/to/mmproj.gguf", "/path/to/model.gguf"});
+        SEPPIA_TEST_CHECK(veq_path.overrides.vision_mode == gpu::VisionMode::resident &&
+                          veq_path.vision_path == std::filesystem::path("/path/to/mmproj.gguf") &&
+                          veq_path.model_path == std::filesystem::path("/path/to/model.gguf"));
         SEPPIA_TEST_THROWS(
             (void)parse_engine_args({"seppia", "model", "--vision", "off", "--vision-path", "/m/mmproj.gguf"}),
             cli::ArgError);
