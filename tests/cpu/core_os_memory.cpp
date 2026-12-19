@@ -812,6 +812,71 @@ void test_cgroup_mem_parsers_and_clamp() {
     SEPPIA_TEST_EQ(zero_host.available_bytes, std::size_t{0});
 }
 
+void test_iommu_gpu_detection() {
+    namespace fs = std::filesystem;
+    using os::detail::is_translating_iommu_type;
+    using os::detail::sysfs_gpu_has_translating_iommu;
+
+    SEPPIA_TEST_CHECK(is_translating_iommu_type("DMA"));
+    SEPPIA_TEST_CHECK(is_translating_iommu_type("DMA-FQ\n"));
+    SEPPIA_TEST_CHECK(is_translating_iommu_type("  DMA-FQ \r\n"));
+    SEPPIA_TEST_CHECK(!is_translating_iommu_type("identity\n"));
+    SEPPIA_TEST_CHECK(!is_translating_iommu_type("blocked"));
+    SEPPIA_TEST_CHECK(!is_translating_iommu_type("unmanaged"));
+    SEPPIA_TEST_CHECK(!is_translating_iommu_type("DMA-FQ-extra"));
+    SEPPIA_TEST_CHECK(!is_translating_iommu_type(""));
+
+    test::TempDir tmp("os_iommu");
+    const fs::path& root = tmp.path();
+
+    auto write_pci_dev = [](const fs::path& pci_root, const char* bdf, const char* vendor,
+                            const char* pci_class, const char* iommu_type) {
+        const fs::path dev = pci_root / bdf;
+        if (vendor != nullptr) test::write_text_file(dev / "vendor", vendor);
+        if (pci_class != nullptr) test::write_text_file(dev / "class", pci_class);
+        if (iommu_type != nullptr) test::write_text_file(dev / "iommu_group" / "type", iommu_type);
+    };
+
+    SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(root / "nonexistent_sysfs"));
+
+    {
+        const fs::path pci = root / "dma_vga";
+        write_pci_dev(pci, "pci_01_00_0", "0x10de\n", "0x030000\n", "DMA\n");
+        SEPPIA_TEST_CHECK(sysfs_gpu_has_translating_iommu(pci));
+    }
+    {
+        const fs::path pci = root / "dma_fq_3d";
+        write_pci_dev(pci, "pci_02_00_0", "0X10DE\r\n", "0x030200\n", "DMA-FQ\n");
+        SEPPIA_TEST_CHECK(sysfs_gpu_has_translating_iommu(pci));
+    }
+    {
+        const fs::path pci = root / "identity_only";
+        write_pci_dev(pci, "pci_01_00_0", "0x10de\n", "0x030000\n", "identity\n");
+        SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(pci));
+    }
+    {
+        const fs::path pci = root / "missing_iommu_group";
+        write_pci_dev(pci, "pci_01_00_0", "0x10de\n", "0x030000\n", nullptr);
+        SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(pci));
+    }
+    {
+        const fs::path pci = root / "ignored_devices";
+        write_pci_dev(pci, "pci_01_00_1", "0x10de\n", "0x040300\n", "DMA-FQ\n");
+        write_pci_dev(pci, "pci_03_00_0", "0x1002\n", "0x030000\n", "DMA\n");
+        write_pci_dev(pci, "pci_04_00_0", "0x8086\n", "0x030000\n", "DMA-FQ\n");
+        write_pci_dev(pci, "pci_05_00_0", "0x10de\n", "0x03\n", "DMA\n");
+        SEPPIA_TEST_CHECK(!sysfs_gpu_has_translating_iommu(pci));
+    }
+    {
+        const fs::path pci = root / "multi_gpu_mixed";
+        write_pci_dev(pci, "pci_01_00_0", "0x10de\n", "0x030000\n", "identity\n");
+        write_pci_dev(pci, "pci_02_00_0", "0x10de\n", "0x030200\n", "DMA-FQ\n");
+        SEPPIA_TEST_CHECK(sysfs_gpu_has_translating_iommu(pci));
+    }
+
+    (void)os::has_translating_gpu_iommu();
+}
+
 }  // namespace
 
 int main() {
@@ -826,6 +891,7 @@ int main() {
         test_pin_headroom_policy();
         test_pin_quota_page_alignment();
         test_cgroup_mem_parsers_and_clamp();
+        test_iommu_gpu_detection();
         test_mapped_file_direct_and_cached();
         test_direct_writer_and_file_io();
         test_atomic_replace();

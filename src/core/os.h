@@ -310,6 +310,7 @@ void free_aligned(void* ptr) noexcept;
 
 void* alloc_host(std::size_t bytes);
 void* alloc_host_huge(std::size_t bytes);
+bool has_translating_gpu_iommu() noexcept;
 void free_host(void* ptr, std::size_t bytes) noexcept;
 void* reserve_host(std::size_t bytes);
 void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes);
@@ -352,6 +353,9 @@ struct Pagefile {
 
 std::optional<wchar_t> pagefile_drive(std::wstring_view nt_path) noexcept;
 std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept;
+
+bool is_translating_iommu_type(std::string_view type) noexcept;
+bool sysfs_gpu_has_translating_iommu(const std::filesystem::path& sysfs_pci_root) noexcept;
 
 }  // namespace detail
 
