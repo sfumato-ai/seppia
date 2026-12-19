@@ -54,3 +54,19 @@ Violating any of these five laws is an immediate rejection.
   - Never compute worklist slot indices via `atomicAdd` independently across multiple CTAs (single-CTA worklist or deterministic rank only).
   - Gate `ld.relaxed.gpu.global` (`pdl_load_gpu_relaxed_*`) strictly on `__CUDA_ARCH__ >= 900` — never emit `LDG.E.STRONG.GPU` L1-bypassing loads on `sm_86`/`sm_89` inside inner MMA loops.
 - Never keep clever PTX, extra template instantiations, or complex launch heuristics that fail to beat baseline empirically. Revert immediately.
+
+---
+
+## Virtuous Roofline Loop & Stop Circuit-Breakers
+
+Never stop just because a pass beat the previous baseline. After every kernel/model optimization merges, audit **`nsys` (`GPU Busy %` + top-3 hot kernels) + `ncu` (`% DRAM/Compute SOL` + top stalls)** on **every real target GPU** (mounting persistent cloud model + `ccache >= 4.10` volumes so cloud runs never waste time re-downloading or cold-compiling) and record `GPU Busy %`, `Effective HBM %`, and top-kernel `% SOL` in your bench ledger (`INDEX.md`) and PR summary:
+
+- **Exit Gates (loop on the #1 remaining ms/tok bottleneck if ANY is red):**
+  1. Effective decode HBM SOL `>= 80%` (resident VRAM workloads).
+  2. `GPU Busy >= 95%` with `0` decode idle gaps `> 50 µs`.
+  3. Concurrent `C=4` batch scaling `>= 2.5×` over solo.
+  4. Zero hot kernels taking `> 10%` of step time while sitting `< 70%` DRAM/TC SOL.
+- **Hard Stop Circuit-Breakers (prevents infinite loops):**
+  1. **Diminishing returns:** Stop immediately if a profiling-driven pass delivers `< 2%` real end-to-end speedup.
+  2. **Pass cap:** Never run more than `3` consecutive optimization passes on a model/GPU without reporting the BEFORE → AFTER curve.
+  3. **Hardware wall:** Stop and declare hardware-bound once `ncu` proves top kernels are `>= 80%` DRAM/TC SOL (or launch-bound at `>= 95%` GPU Busy).
