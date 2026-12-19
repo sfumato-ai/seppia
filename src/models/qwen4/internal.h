@@ -305,7 +305,8 @@ struct HcPrefillPlan {
 };
 
 HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens, int hidden,
-                              int hc_count, int hc_lowrank, const gpu::Facts& facts) noexcept;
+                              int hc_count, int hc_lowrank, const gpu::Facts& facts,
+                              const gpu::Paths& paths) noexcept;
 
 inline bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
     if (tokens <= 0 || tokens > kernels::dense::k_max_batch_decode_m) return false;

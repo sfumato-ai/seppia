@@ -1,3 +1,4 @@
+#include "kernels/dense/dense.h"
 #include "nn/attn.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -682,10 +683,158 @@ void test_nn_quant_act_selection_measure_and_chunking() {
         SEPPIA_TEST_THROWS(lin.forward(mc, x192, y, &bad_shape), std::runtime_error);
 
         nn::QuantAct no_src = qa;
-        no_src.source_valid = false;
+        no_src.has_bf16_source = false;
         const auto w_bf16 = make_w(weights::DenseFormat::bf16, 2048, 2048);
         nn::Linear lin_bf16{.w = w_bf16, .facts = &sm89, .paths = &paths};
         SEPPIA_TEST_THROWS(lin_bf16.forward(mc, x192, y, &no_src), std::runtime_error);
+    }
+}
+
+void test_nn_quant_act_fused_invariant_sweep() {
+    alignas(16) std::byte d0[64]{};
+    alignas(16) std::byte d1[64]{};
+    alignas(16) float s0[4]{1.0f, 1.0f, 1.0f, 1.0f};
+
+    struct Profile {
+        gpu::Facts facts{};
+        gpu::Paths paths{};
+    };
+    std::array<Profile, 4> profiles{};
+    profiles[0].facts.cc_major = 8;
+    profiles[0].facts.cc_minor = 6;
+    profiles[1].facts.cc_major = 8;
+    profiles[1].facts.cc_minor = 9;
+    profiles[1].facts.has_fp8 = true;
+    profiles[2].facts.cc_major = 12;
+    profiles[2].facts.cc_minor = 0;
+    profiles[2].facts.has_fp8 = true;
+    profiles[2].facts.has_block_scaled_mma = true;
+    profiles[2].facts.smem_block_optin_bytes = 101376;
+    profiles[2].paths.dense_mma = gpu::DenseMmaPath::bf16_dequant;
+    profiles[3] = profiles[2];
+    profiles[3].paths.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
+
+    {
+        weights::Dense w_fp8{};
+        w_fp8.data = d0;
+        w_fp8.scales = s0;
+        w_fp8.rows = 256;
+        w_fp8.cols = 8192;
+        w_fp8.format = weights::DenseFormat::fp8;
+        w_fp8.layout = weights::DenseLayout::row_major;
+
+        for (int m : {33, 48, 49, 63, 64}) {
+            const bool block_wins =
+                kernels::dense::supports_block_gemm_120a(w_fp8, m, profiles[3].facts, profiles[3].paths);
+#ifdef SEPPIA_HAS_SM120A
+            SEPPIA_TEST_EQ(block_wins, m < 64);
+#else
+            SEPPIA_TEST_CHECK(!block_wins);
+#endif
+            const nn::QuantActKind pref =
+                nn::preferred_quant_act_kind(w_fp8, m, profiles[3].facts, profiles[3].paths);
+            SEPPIA_TEST_EQ(pref, block_wins ? nn::QuantActKind::none : nn::QuantActKind::fp8);
+            SEPPIA_TEST_EQ(nn::supports_fused_quant_act(w_fp8, m, nn::QuantActKind::fp8,
+                                                        profiles[3].facts, profiles[3].paths),
+                           !block_wins);
+
+            nn::Ctx mc = nn::Ctx::measure();
+            nn::Linear lin{.w = w_fp8, .facts = &profiles[3].facts, .paths = &profiles[3].paths};
+            const auto y = mc.alloc<__nv_bfloat16>(m, w_fp8.rows);
+            const nn::QuantAct qa = nn::QuantAct::fused(nn::QuantActKind::fp8, d0, s0, m, w_fp8.cols);
+            if (block_wins) {
+                SEPPIA_TEST_THROWS(lin.forward(mc, {nullptr, m, w_fp8.cols}, y, &qa),
+                                   std::runtime_error);
+                lin.forward(mc, {reinterpret_cast<const __nv_bfloat16*>(d0), m, w_fp8.cols}, y);
+            } else {
+                lin.forward(mc, {nullptr, m, w_fp8.cols}, y, &qa);
+            }
+
+            SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_fp8, m, profiles[2].facts, profiles[2].paths),
+                           nn::QuantActKind::fp8);
+            SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_fp8, m, profiles[1].facts, profiles[1].paths),
+                           nn::QuantActKind::fp8);
+        }
+    }
+
+    constexpr std::array<std::pair<int, int>, 4> k_shapes{{
+        {256, 8192},
+        {2048, 2048},
+        {64, 256},
+        {1, 2048},
+    }};
+    constexpr std::array<int, 18> k_ms{
+        1, 8, 9, 15, 16, 17, 32, 33, 48, 49, 63, 64, 96, 127, 128, 192, 512, 2048};
+    constexpr std::array<nn::QuantActKind, 5> k_kinds{
+        nn::QuantActKind::mxfp8, nn::QuantActKind::fp8, nn::QuantActKind::int8,
+        nn::QuantActKind::q8_tc, nn::QuantActKind::q8_small};
+
+    auto make_dense = [&](weights::DenseFormat fmt, weights::DenseLayout layout, int rows, int cols) {
+        weights::Dense w{};
+        w.data = d0;
+        w.rows = rows;
+        w.cols = cols;
+        w.format = fmt;
+        w.layout = layout;
+        if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8 ||
+            fmt == weights::DenseFormat::fp8_block || fmt == weights::DenseFormat::nvfp4) {
+            w.scales = s0;
+        } else if (fmt == weights::DenseFormat::int4) {
+            w.scales = s0;
+            w.group_elems = 128;
+        } else if (fmt == weights::DenseFormat::mxfp8 || fmt == weights::DenseFormat::mxfp8_block32) {
+            w.scales = d1;
+            w.swizzled_scales = d1;
+        } else if (fmt == weights::DenseFormat::exl3) {
+            w.scales = s0;
+            w.exl3_bits = 4;
+            w.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+        }
+        return w;
+    };
+
+    auto verify_weight = [&](const Profile& prof, const weights::Dense& w) {
+        nn::Linear lin{.w = w, .facts = &prof.facts, .paths = &prof.paths};
+        for (int m : k_ms) {
+            const nn::QuantActKind pref =
+                nn::preferred_quant_act_kind(w, m, prof.facts, prof.paths);
+            if (pref != nn::QuantActKind::none) {
+                SEPPIA_TEST_CHECK(
+                    nn::supports_fused_quant_act(w, m, pref, prof.facts, prof.paths));
+            }
+            for (nn::QuantActKind k : k_kinds) {
+                const bool ok = nn::supports_fused_quant_act(w, m, k, prof.facts, prof.paths);
+                nn::Ctx mc = nn::Ctx::measure();
+                const auto y = mc.alloc<__nv_bfloat16>(m, w.rows);
+                const bool has_sum =
+                    (k == nn::QuantActKind::q8_small) && kernels::dense::q8_1_needs_sum(w.format);
+                const std::size_t ws_bytes =
+                    (k == nn::QuantActKind::q8_small)
+                        ? kernels::dense::small_gemm_q8_scratch_bytes(m, w.cols)
+                        : 0;
+                const nn::QuantAct qa = nn::QuantAct::fused(k, d0, s0, m, w.cols, ws_bytes, has_sum);
+                if (ok) {
+                    lin.forward(mc, {nullptr, m, w.cols}, y, &qa);
+                } else {
+                    SEPPIA_TEST_THROWS(lin.forward(mc, {nullptr, m, w.cols}, y, &qa),
+                                       std::runtime_error);
+                }
+            }
+        }
+    };
+
+    for (const Profile& prof : profiles) {
+        for (const auto& [name, fmt] : weights::k_dense_names) {
+            (void)name;
+            const auto spec = weights::dense_spec(fmt);
+            for (const auto& [rows, cols] : k_shapes) {
+                verify_weight(prof, make_dense(fmt, weights::DenseLayout::row_major, rows, cols));
+                if (spec.s8tc_tile_bytes > 0) {
+                    verify_weight(prof,
+                                  make_dense(fmt, weights::DenseLayout::s8tc_16x32, rows, cols));
+                }
+            }
+        }
     }
 }
 
@@ -702,5 +851,6 @@ int main() {
         test_measure_embedding_attn_moe_head();
         test_pruned_unembed_eligibility();
         test_nn_quant_act_selection_measure_and_chunking();
+        test_nn_quant_act_fused_invariant_sweep();
     });
 }

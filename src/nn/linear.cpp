@@ -256,7 +256,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                                (use_w8a8 && reuse_int8) || (use_q8_tc && reuse_q8_tc) ||
                                (use_small_q8 && reuse_small_q8);
     if (has_prefill_act && !uses_prequant) {
-        SEPPIA_CHECK(prefill_act->source_valid, "nn::Linear: fallback requires valid BF16 source");
+        SEPPIA_CHECK(prefill_act->has_bf16_source, "nn::Linear: fallback requires valid BF16 source");
     }
 
     const bool w_native_i8 = use_w8a8 && (lin.w.format == weights::DenseFormat::int8);
@@ -282,7 +282,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     }
 
     auto require_bf16_source = [&]() {
-        SEPPIA_CHECK(x.data != nullptr && (prefill_act == nullptr || prefill_act->source_valid),
+        SEPPIA_CHECK(x.data != nullptr && (prefill_act == nullptr || prefill_act->has_bf16_source),
                      "nn::Linear: fallback requires valid BF16 source");
     };
 
@@ -418,7 +418,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 }
                 if (pad_y_fp8) (void)c.alloc<__nv_bfloat16>(m_pad, fp8_n_pad);
             }
-            if ((use_fp8 || use_mxfp8_lt) && (prefill_act == nullptr || prefill_act->source_valid)) {
+            if ((use_fp8 || use_mxfp8_lt) && (prefill_act == nullptr || prefill_act->has_bf16_source)) {
                 auto fb_sc = c.scope();
                 (void)c.alloc<__nv_bfloat16>(out_cols, in_cols);
             }
@@ -638,6 +638,32 @@ QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const g
         default:
             return QuantActKind::none;
     }
+}
+
+bool supports_fused_quant_act(const weights::Dense& w, int rows, QuantActKind kind,
+                              const gpu::Facts& facts, const gpu::Paths& paths) noexcept {
+    if (rows <= 0 || w.rows <= 0 || w.cols <= 0 || w.data == nullptr ||
+        kind == QuantActKind::none) {
+        return false;
+    }
+    const QuantAct probe = QuantAct::fused(kind, nullptr, nullptr, rows, w.cols);
+    const LinearPath path = pick_linear_path(w, rows, facts, paths, true, &probe);
+    switch (kind) {
+        case QuantActKind::mxfp8:
+            return path == LinearPath::mxfp8_lt && rows >= kernels::dense::k_mxfp8_lt_min_m;
+        case QuantActKind::fp8:
+            return (path == LinearPath::native_fp8 || path == LinearPath::fp8_dequant) &&
+                   rows >= 16;
+        case QuantActKind::int8:
+            return path == LinearPath::w8a8;
+        case QuantActKind::q8_tc:
+            return path == LinearPath::q8_tc;
+        case QuantActKind::q8_small:
+            return path == LinearPath::small_gemm_q8;
+        case QuantActKind::none:
+            return false;
+    }
+    return false;
 }
 
 QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,

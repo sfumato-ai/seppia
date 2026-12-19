@@ -49,14 +49,6 @@ bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
     return true;
 }
 
-bool is_native_fp8_prefill_w(const weights::Dense& w, int m) noexcept {
-    return w.format == weights::DenseFormat::fp8 &&
-           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
-           w.scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
-           m > kernels::dense::k_fp8_a16_max_m && w.rows >= 64 && w.cols >= 256 &&
-           (w.cols % 16) == 0;
-}
-
 nn::QuantActKind gdn_out_fused_quant_kind(const weights::Dense& w, int tokens,
                                           const gpu::Facts& facts,
                                           const gpu::Paths& paths) noexcept {
@@ -850,7 +842,8 @@ void qsa_run_prefill_slices(nn::Ctx& c, const State& st, const LayerWeights& lw,
 }  // namespace
 
 HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens, int hidden,
-                              int hc_count, int hc_lowrank, const gpu::Facts& facts) noexcept {
+                              int hc_count, int hc_lowrank, const gpu::Facts& facts,
+                              const gpu::Paths& paths) noexcept {
     HcPrefillPlan plan{};
     if (tokens < k_hc_prefill_min_tokens || hc.norm == nullptr ||
         !kernels_q4::supports_hc_read_prefill(hidden, hc_count) ||
@@ -884,14 +877,11 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
     }
     if (plan.sep_inject_linear) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::none;
-    } else if (is_native_fp8_prefill_w(plan.down_w, tokens) && facts.has_fp8) {
+    } else if (nn::supports_fused_quant_act(plan.down_w, tokens, nn::QuantActKind::fp8, facts,
+                                            paths)) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::fp8;
-    } else if (plan.down_w.format == weights::DenseFormat::int8 &&
-               plan.down_w.layout == weights::DenseLayout::row_major &&
-               plan.down_w.row_map == nullptr && plan.down_w.scales != nullptr &&
-               plan.down_w.zeros == nullptr && plan.down_w.group_elems == 0 &&
-               facts.cc_major >= 8 && (plan.down_w.cols % 32) == 0 &&
-               (reinterpret_cast<std::uintptr_t>(plan.down_w.data) & 15u) == 0u) {
+    } else if (nn::supports_fused_quant_act(plan.down_w, tokens, nn::QuantActKind::int8, facts,
+                                            paths)) {
         plan.quant_mode = kernels_q4::HcPrefillQuant::int8;
     }
     plan.supported = true;
@@ -1180,8 +1170,8 @@ HcPrefillCache Qwen4Runtime::init_hc_prefill_cache(nn::Ctx& c, int tokens) const
     bool needs_xq = false;
     bool needs_xn_bf16 = false;
     auto check_hc = [&](const HcWeights& hc, bool need_inject) noexcept {
-        const HcPrefillPlan p =
-            plan_hc_prefill(hc, need_inject, tokens, hidden, hc_count, hc_lowrank, cfg_.facts);
+        const HcPrefillPlan p = plan_hc_prefill(hc, need_inject, tokens, hidden, hc_count,
+                                                hc_lowrank, cfg_.facts, cfg_.profile.precision.paths);
         if (!p.supported) return false;
         if (p.quant_mode == kernels_q4::HcPrefillQuant::none) {
             needs_xn_bf16 = true;
@@ -1227,7 +1217,7 @@ void Qwen4Runtime::emit_hc_read_prefill(nn::Ctx& c, kernels_q4::HcReadPrefillArg
     const HcPrefillPlan next_plan =
         (next_hc != nullptr)
             ? plan_hc_prefill(*next_hc, need_next_inject, tokens, hidden, hc_count,
-                              eff_hc_lowrank(model_), cfg_.facts)
+                              eff_hc_lowrank(model_), cfg_.facts, cfg_.profile.precision.paths)
             : HcPrefillPlan{};
     const bool do_read = (next_hc != nullptr && next_plan.supported);
     const int next_slot = flip_inj_slot ? (hc_cache.inj_slot ^ 1) : hc_cache.inj_slot;
@@ -1282,7 +1272,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     if (hc_cache != nullptr) {
         const bool need_inject = (inject_out != nullptr);
         const HcPrefillPlan plan =
-            plan_hc_prefill(hc, need_inject, tokens, hidden, hc_count, hc_lowrank, cfg_.facts);
+            plan_hc_prefill(hc, need_inject, tokens, hidden, hc_count, hc_lowrank, cfg_.facts,
+                            cfg_.profile.precision.paths);
         if (plan.supported) {
             if (!hc_cache->valid) {
                 kernels_q4::HcReadPrefillArgs ra{};
@@ -1293,20 +1284,12 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
 
             auto raw_lo = c.alloc<__nv_bfloat16>(tokens, plan.down_w.rows);
             if (plan.quant_mode == kernels_q4::HcPrefillQuant::fp8) {
-                const nn::QuantAct qa{.kind = nn::QuantActKind::fp8,
-                                      .data = hc_cache->xq,
-                                      .scales = hc_cache->xs,
-                                      .rows = tokens,
-                                      .cols = hc_dim,
-                                      .source_valid = false};
+                const nn::QuantAct qa = nn::QuantAct::fused(
+                    nn::QuantActKind::fp8, hc_cache->xq, hc_cache->xs, tokens, hc_dim);
                 make_linear(plan.down_w).forward(c, {nullptr, tokens, hc_dim}, raw_lo, &qa);
             } else if (plan.quant_mode == kernels_q4::HcPrefillQuant::int8) {
-                const nn::QuantAct qa{.kind = nn::QuantActKind::int8,
-                                      .data = hc_cache->xq,
-                                      .scales = hc_cache->xs,
-                                      .rows = tokens,
-                                      .cols = hc_dim,
-                                      .source_valid = false};
+                const nn::QuantAct qa = nn::QuantAct::fused(
+                    nn::QuantActKind::int8, hc_cache->xq, hc_cache->xs, tokens, hc_dim);
                 make_linear(plan.down_w).forward(c, {nullptr, tokens, hc_dim}, raw_lo, &qa);
             } else {
                 const nn::Tensor<const __nv_bfloat16> xn_view{hc_cache->xn_bf16, tokens, hc_dim};
@@ -1939,12 +1922,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                 m_pad, shape.v_heads, shape.head_dim, shape.rms_eps, out_fp8.data, out_sc.data,
                 c.stream);
         }
-        qx_out = {.kind = nn::QuantActKind::fp8,
-                  .data = out_fp8.data,
-                  .scales = out_sc.data,
-                  .rows = tokens,
-                  .cols = val_dim,
-                  .source_valid = false};
+        qx_out = nn::QuantAct::fused(nn::QuantActKind::fp8, out_fp8.data, out_sc.data, tokens,
+                                     val_dim);
         norm_done = true;
     } else if (out_qkind == nn::QuantActKind::int8) {
         auto out_i8 = c.alloc<int8_t>(tokens, val_dim);
@@ -1954,12 +1933,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                 core_out.data, z_in, use_strided_z ? z_stride : val_dim, lw.gdn.norm_w, tokens,
                 shape.v_heads, shape.head_dim, shape.rms_eps, out_i8.data, out_sc.data, c.stream);
         }
-        qx_out = {.kind = nn::QuantActKind::int8,
-                  .data = out_i8.data,
-                  .scales = out_sc.data,
-                  .rows = tokens,
-                  .cols = val_dim,
-                  .source_valid = false};
+        qx_out = nn::QuantAct::fused(nn::QuantActKind::int8, out_i8.data, out_sc.data, tokens,
+                                     val_dim);
         norm_done = true;
     }
 

@@ -225,9 +225,11 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
         f89.cc_major = 8;
         f89.cc_minor = 9;
         f89.has_fp8 = true;
+        f89.has_block_scaled_mma = false;
+        const gpu::Paths p89{};
 
         for (int t = 1; t <= 63; ++t) {
-            const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89);
+            const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89, p89);
             if (t <= 32) {
                 SEPPIA_TEST_CHECK(!plan.supported);
             } else {
@@ -236,10 +238,37 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
             }
         }
 
+        gpu::Facts f120a = ctx.facts;
+        f120a.cc_major = 12;
+        f120a.cc_minor = 0;
+        f120a.has_fp8 = true;
+        f120a.has_block_scaled_mma = true;
+        f120a.smem_block_optin_bytes = 101376;
+        gpu::Paths p120a{};
+        p120a.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
+        for (int t : {33, 48, 49, 63, 64}) {
+            const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f120a, p120a);
+            SEPPIA_TEST_CHECK(plan.supported);
+            const bool block_wins =
+                dense::supports_block_gemm_120a(plan.down_w, t, f120a, p120a);
+            SEPPIA_TEST_EQ(plan.quant_mode,
+                           block_wins ? q4k::HcPrefillQuant::none : q4k::HcPrefillQuant::fp8);
+            nn::Ctx mc = nn::Ctx::measure();
+            nn::Linear lin{.w = plan.down_w, .facts = &f120a, .paths = &p120a};
+            const auto raw_lo = mc.alloc<__nv_bfloat16>(t, plan.down_w.rows);
+            if (plan.quant_mode == q4k::HcPrefillQuant::fp8) {
+                const nn::QuantAct qa =
+                    nn::QuantAct::fused(nn::QuantActKind::fp8, d0, sc, t, k_hc_dim);
+                lin.forward(mc, {nullptr, t, k_hc_dim}, raw_lo, &qa);
+            } else {
+                lin.forward(mc, {reinterpret_cast<const __nv_bfloat16*>(d0), t, k_hc_dim}, raw_lo);
+            }
+        }
+
         hc.down.format = weights::DenseFormat::int8;
         hc.up.format = weights::DenseFormat::int8;
         for (int t : {8, 9, 15, 16, 17, 32, 33, 48, 63}) {
-            const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89);
+            const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89, p89);
             SEPPIA_TEST_EQ(plan.supported, t >= 9);
             if (t >= 9) SEPPIA_TEST_EQ(plan.quant_mode, q4k::HcPrefillQuant::int8);
         }
@@ -249,7 +278,7 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
         hc.up.format = weights::DenseFormat::bf16;
         hc.up.scales = nullptr;
         for (int t : {8, 9, 32, 33, 63}) {
-            const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89);
+            const auto plan = q4::plan_hc_prefill(hc, true, t, k_hidden, k_hc, k_lr, f89, p89);
             SEPPIA_TEST_EQ(plan.supported, t >= 9);
             if (t >= 9) SEPPIA_TEST_EQ(plan.quant_mode, q4k::HcPrefillQuant::none);
         }

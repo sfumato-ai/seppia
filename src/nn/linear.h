@@ -27,15 +27,24 @@ struct QuantAct {
     int rows = 0;
     int cols = 0;
     bool has_sum = false;
-    bool source_valid = true;
+    bool has_bf16_source = true;
 
     constexpr bool valid() const noexcept { return kind != QuantActKind::none; }
+
+    static constexpr QuantAct fused(QuantActKind kind, const void* data, const void* scales,
+                                    int rows, int cols, std::size_t ws_bytes = 0,
+                                    bool has_sum = false) noexcept {
+        return QuantAct{kind, data, scales, ws_bytes, rows, cols, has_sum, false};
+    }
 };
 static_assert(std::is_trivially_copyable_v<QuantAct>);
 static_assert(!std::is_polymorphic_v<QuantAct>);
 
 QuantActKind preferred_quant_act_kind(const weights::Dense& w, int rows, const gpu::Facts& facts,
                                       const gpu::Paths& paths) noexcept;
+
+bool supports_fused_quant_act(const weights::Dense& w, int rows, QuantActKind kind,
+                              const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
 
 QuantAct prepare_quant_act(Ctx& c, Tensor<const __nv_bfloat16> x,
                            std::span<const weights::Dense* const> ws, const gpu::Facts& facts,
