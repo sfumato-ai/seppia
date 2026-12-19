@@ -1,0 +1,1565 @@
+#include "core/math.h"
+#include "core/safetensors.h"
+#include "engine/kv_pool.h"
+#include "engine/plan.h"
+#include "models/common/batch.h"
+#include "models/common/dflash2_config.h"
+#include "models/common/footprint.h"
+#include "models/common/registry.h"
+#include "seppia/draft.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/memory_plan.h"
+#include "seppia/vram.h"
+#include "test_support.h"
+#ifdef SEPPIA_HAS_CUDA
+#include "models/common/dflash2.h"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <limits>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+
+constexpr std::size_t k_kib = std::size_t{1} << 10;
+constexpr std::size_t k_mib = std::size_t{1} << 20;
+constexpr std::size_t k_gib = std::size_t{1} << 30;
+
+constexpr const char* k_qwen4_dflash2_json = R"({
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "draft_vocab_size": 248320,
+  "max_position_embeddings": 1048576,
+  "num_hidden_layers": 5,
+  "model_type": "qwen3",
+  "tie_word_embeddings": false,
+  "intermediate_size": 6144,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "use_gemma_norm": false,
+  "num_attention_heads": 16,
+  "attention_bias": false,
+  "is_causal": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "rope_theta": 10000000,
+  "rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default"
+  },
+  "attention_sink_bias": false,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "block_size": 8,
+  "num_target_layers": null,
+  "has_embed_tokens": false,
+  "dflash_config": {
+    "block_size": 8,
+    "target_layer_ids": [19, 23, 27, 31, 35],
+    "num_target_layers": null,
+    "mask_token_id": 248077,
+    "mask_token": "<|MASK|>",
+    "attention_mode": "gqa",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "output_multiplier": 1.0,
+    "final_logit_softcapping": null,
+    "projector_type": null,
+    "attention_sink_bias": false,
+    "attention_value_scale": null
+  },
+  "architectures": ["DFlash2DraftModel"],
+  "torch_dtype": "bfloat16"
+})";
+
+constexpr const char* k_inkling_dflash2_json = R"({
+  "architectures": ["DFlash2DraftModel"],
+  "attention_bias": false,
+  "dflash_config": {
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "final_logit_softcapping": 30.0,
+    "mask_token_id": 200056,
+    "selector_rank": 256,
+    "selector_softcap_mode": "after_correction",
+    "selector_top_k": 16,
+    "target_layer_ids": [5, 23, 41, 48]
+  },
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 2304,
+  "intermediate_size": 6912,
+  "is_causal": false,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "num_attention_heads": 32,
+  "num_hidden_layers": 5,
+  "num_key_value_heads": 8,
+  "num_target_layers": 48,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+    "rope_theta": 10000.0,
+    "rope_type": "default"
+  },
+  "sliding_window": 2048,
+  "tie_word_embeddings": false,
+  "use_sliding_window": true,
+  "vocab_size": 201024
+})";
+
+struct CheckLog {
+    struct Entry {
+        std::string section;
+        std::string message;
+    };
+    std::vector<Entry> failures;
+    std::size_t total_checks = 0;
+
+    void check(bool cond, std::string_view section, const std::string& msg) {
+        ++total_checks;
+        if (!cond) {
+            failures.push_back(Entry{std::string(section), msg});
+        }
+    }
+};
+
+struct VramTier {
+    std::string_view name;
+    std::size_t total_gib;
+    std::size_t free_gib;
+    int cc_major;
+    int cc_minor;
+    int sms;
+    bool has_fp8;
+    bool has_block_scaled;
+    bool is_wddm;
+};
+
+struct HostTier {
+    std::string_view name;
+    std::size_t total_gib;
+    std::size_t avail_gib;
+    bool is_windows;
+    bool supports_avx2;
+    int usable_cores;
+};
+
+struct CheckpointSpec {
+    std::string_view id;
+    models::ArchFamily family;
+    int moe_layers;
+    int experts;
+    int top_k;
+    std::size_t static_dense_mib;
+    std::size_t embed_mib;
+    std::size_t lm_head_mib;
+    std::size_t lm_head_q6_mib;
+    std::size_t expert_slab_kib;
+    bool supports_cpu_miss;
+    bool supports_mmap;
+    bool supports_nvme;
+    std::size_t aux_mmap_mib;
+    bool has_lowbit_gguf_dense;
+    bool has_gguf_quant_dense;
+    std::size_t drafter_mib;
+};
+
+struct BuiltFixture {
+    CheckpointSpec spec{};
+    gpu::ModelFootprint footprint{};
+};
+
+gpu::DeviceSnapshot make_device(const VramTier& tier) {
+    gpu::DeviceSnapshot dev{};
+    dev.device_id = 0;
+    dev.total_vram_bytes = tier.total_gib * k_gib;
+    dev.cuda_free_bytes = tier.free_gib * k_gib;
+    dev.nvml_free_bytes = tier.free_gib * k_gib;
+    dev.has_nvml_free = true;
+    dev.is_wddm = tier.is_wddm;
+    dev.is_unified_memory = false;
+    dev.supports_p2p_to_primary = false;
+    dev.is_blas_prewarmed = true;
+    dev.facts.cc_major = tier.cc_major;
+    dev.facts.cc_minor = tier.cc_minor;
+    dev.facts.sms = tier.sms;
+    dev.facts.vram_bytes = tier.total_gib * k_gib;
+    dev.facts.has_fp8 = tier.has_fp8;
+    dev.facts.has_block_scaled_mma = tier.has_block_scaled;
+    dev.facts.has_l2_evict_first = true;
+    dev.facts.has_coop_launch = true;
+    return dev;
+}
+
+gpu::HostSnapshot make_host(const HostTier& tier) {
+    gpu::HostSnapshot host{};
+    host.mem.total_bytes = tier.total_gib * k_gib;
+    host.mem.available_bytes = tier.avail_gib * k_gib;
+    host.mem.commit_available_bytes = tier.avail_gib * k_gib;
+    host.pinned_bytes = 0;
+    host.pin_limit_bytes = default_host_pin_limit_bytes(host.mem.total_bytes, tier.is_windows);
+    host.pin_headroom_bytes = tier.is_windows ? (std::size_t{2} * k_gib) : (std::size_t{1} * k_gib);
+    host.page_bytes = 4096;
+    host.has_pin_limit_override = false;
+    host.is_windows = tier.is_windows;
+    host.supports_avx2 = tier.supports_avx2;
+    host.usable_physical_cores = tier.usable_cores;
+    return host;
+}
+
+constexpr std::array<VramTier, 9> k_vram_tiers{{
+    {"10g_wddm_3080", 10, 9, 8, 6, 68, false, false, true},
+    {"12g_4070", 12, 11, 8, 9, 46, true, false, false},
+    {"16g_4080", 16, 15, 8, 9, 76, true, false, false},
+    {"20g_linux", 20, 19, 8, 9, 108, true, false, false},
+    {"20g_wddm_3080", 20, 19, 8, 6, 68, false, false, true},
+    {"24g_3090_sm86", 24, 23, 8, 6, 82, false, false, false},
+    {"24g_4090_sm89", 24, 23, 8, 9, 128, true, false, false},
+    {"32g_5090_sm120", 32, 31, 12, 0, 170, true, true, false},
+    {"96g_pro6000_sm120a", 96, 94, 12, 0, 188, true, true, false},
+}};
+
+constexpr std::array<HostTier, 5> k_host_tiers{{
+    {"linux_32g", 32, 26, false, true, 8},
+    {"linux_64g", 64, 48, false, true, 16},
+    {"linux_128g", 128, 96, false, true, 16},
+    {"win_32g", 32, 24, true, true, 8},
+    {"win_64g", 64, 52, true, true, 16},
+}};
+
+constexpr std::array<CheckpointSpec, 17> k_checkpoint_specs{{
+    {"q4_iq4xs", models::ArchFamily::qwen4, 40, 256, 8, 1650, 508, 508, 0, 1392, false, false, false, 1600, true, true, 380},
+    {"q4_q4km", models::ArchFamily::qwen4, 40, 256, 8, 1850, 508, 508, 0, 1536, false, false, false, 1600, true, true, 380},
+    {"q4_q5km", models::ArchFamily::qwen4, 40, 256, 8, 2150, 508, 508, 0, 1824, false, false, false, 1600, true, true, 380},
+    {"q4_q6k", models::ArchFamily::qwen4, 40, 256, 8, 2450, 508, 508, 0, 2112, false, false, false, 1600, true, true, 380},
+    {"q4_q8_0", models::ArchFamily::qwen4, 40, 256, 8, 3100, 970, 970, 0, 2720, false, false, false, 2048, false, true, 380},
+    {"q4_nvfp4_mo", models::ArchFamily::qwen4, 40, 256, 8, 1750, 970, 970, 0, 1440, false, false, false, 1600, false, false, 380},
+    {"q4_nvfp4_ct", models::ArchFamily::qwen4, 40, 256, 8, 1780, 970, 970, 0, 1440, false, false, false, 1600, false, false, 380},
+    {"q4_fp8", models::ArchFamily::qwen4, 40, 256, 8, 3000, 970, 970, 0, 2624, false, false, false, 2048, false, false, 380},
+    {"q4_mxfp8", models::ArchFamily::qwen4, 40, 256, 8, 3050, 970, 970, 0, 2688, false, false, false, 2048, false, false, 380},
+    {"q4_bf16", models::ArchFamily::qwen4, 40, 256, 8, 5800, 970, 970, 0, 5120, false, false, false, 3800, false, false, 380},
+    {"q4_exl3", models::ArchFamily::qwen4, 40, 256, 8, 1800, 970, 508, 0, 1472, false, false, false, 1600, false, false, 380},
+    {"nc_mxfp4", models::ArchFamily::nemochonk, 28, 512, 10, 4500, 1536, 1536, 630, 3264, true, true, false, 0, false, false, 320},
+    {"nc_ud_q4kxl", models::ArchFamily::nemochonk, 28, 512, 10, 4200, 1024, 1024, 630, 3584, false, false, false, 0, true, true, 320},
+    {"q36_nvfp4", models::ArchFamily::qwen35, 40, 256, 8, 1650, 970, 970, 0, 1440, false, false, false, 0, false, false, 380},
+    {"q36_fp8", models::ArchFamily::qwen35, 40, 256, 8, 2850, 970, 970, 0, 2624, false, false, false, 0, false, false, 380},
+    {"ds_fp8", models::ArchFamily::deepseek, 60, 384, 8, 4096, 1024, 1024, 0, 8192, false, false, true, 8192, false, false, 300},
+    {"ink_q4km", models::ArchFamily::inkling2, 0, 0, 0, 4096, 512, 256, 0, 0, false, false, false, 0, true, true, 300},
+}};
+
+const VramTier& find_vram(std::string_view name) {
+    for (const auto& t : k_vram_tiers) {
+        if (t.name == name) return t;
+    }
+    throw test::Failure("unknown vram tier: " + std::string(name));
+}
+
+const HostTier& find_host(std::string_view name) {
+    for (const auto& t : k_host_tiers) {
+        if (t.name == name) return t;
+    }
+    throw test::Failure("unknown host tier: " + std::string(name));
+}
+
+ModelConfig family_model_config(models::ArchFamily fam) {
+    switch (fam) {
+        case models::ArchFamily::qwen4:
+            return ModelConfig::qwen4_35b_a3b();
+        case models::ArchFamily::qwen35:
+            return ModelConfig::qwen35_35b_a3b();
+        case models::ArchFamily::nemochonk:
+            return models::find_family(models::ArchFamily::nemochonk)->default_config();
+        case models::ArchFamily::deepseek: {
+            ModelConfig cfg = models::find_family(models::ArchFamily::deepseek)->default_config();
+            cfg.num_layers = 60;
+            return cfg;
+        }
+        case models::ArchFamily::inkling2: {
+            ModelConfig cfg = ModelConfig::inkling2_mini();
+            cfg.num_layers = 12;
+            cfg.num_visits = 12;
+            cfg.full_visits = 4;
+            cfg.sliding_visits = 8;
+            return cfg;
+        }
+        default:
+            break;
+    }
+    return ModelConfig::qwen4_35b_a3b();
+}
+
+std::vector<BuiltFixture> build_all_fixtures(const std::filesystem::path& dummy_dir) {
+    const gpu::DeviceSnapshot ref_dev = make_device(find_vram("96g_pro6000_sm120a"));
+    std::vector<BuiltFixture> out;
+    out.reserve(k_checkpoint_specs.size());
+
+    for (const CheckpointSpec& spec : k_checkpoint_specs) {
+        const ModelConfig cfg = family_model_config(spec.family);
+        models::DetectedModel det{};
+        det.family = spec.family;
+        det.config = cfg;
+
+        models::FootprintProbeInput in{};
+        if (spec.family == models::ArchFamily::deepseek) {
+            in.model_path = dummy_dir;
+        }
+        in.config = cfg;
+        in.facts = ref_dev.facts;
+        in.profile = gpu::pick(ref_dev.facts, gpu::Preset::auto_pick, {}, cfg);
+        in.use_pruned_unembed = false;
+
+        gpu::ModelFootprint fp = models::probe_footprint(det, in);
+        fp.static_dense_bytes = spec.static_dense_mib * k_mib;
+        fp.embed_bytes = spec.embed_mib * k_mib;
+        fp.lm_head_bytes = spec.lm_head_mib * k_mib;
+        fp.lm_head_q6_bytes = spec.lm_head_q6_mib * k_mib;
+        fp.pruned_unembed_bytes = 0;
+        fp.vision_bytes = 900 * k_mib;
+        fp.vision_dynamic_peak_bytes = 1200 * k_mib;
+        fp.drafter_bytes = spec.drafter_mib * k_mib;
+        fp.aux_mmap_bytes = spec.aux_mmap_mib * k_mib;
+        fp.has_lowbit_gguf_dense = spec.has_lowbit_gguf_dense;
+        fp.has_gguf_quant_dense = spec.has_gguf_quant_dense;
+        fp.dense_fp8_repack_delta_bytes = spec.has_lowbit_gguf_dense ? (400 * k_mib) : 0;
+        fp.supports_cpu_miss_compute = spec.supports_cpu_miss;
+        fp.supports_mmap_experts = spec.supports_mmap;
+        fp.supports_nvme_experts = spec.supports_nvme;
+
+        fp.moe_layers.clear();
+        fp.moe_layers.reserve(static_cast<std::size_t>(spec.moe_layers));
+        for (int l = 0; l < spec.moe_layers; ++l) {
+            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+                .layer = l,
+                .experts = spec.experts,
+                .top_k = spec.top_k,
+                .expert_slab_bytes = spec.expert_slab_kib * k_kib,
+                .size_class_id = 0,
+            });
+        }
+        out.push_back(BuiltFixture{spec, std::move(fp)});
+    }
+    return out;
+}
+
+const BuiltFixture& find_fixture(const std::vector<BuiltFixture>& fixtures, std::string_view id) {
+    for (const auto& f : fixtures) {
+        if (f.spec.id == id) return f;
+    }
+    throw test::Failure("unknown fixture id: " + std::string(id));
+}
+
+double avg_resident_slots(const gpu::MemoryPlan& plan) noexcept {
+    if (plan.expert_layers.empty()) return 0.0;
+    double sum = 0.0;
+    for (const auto& lp : plan.expert_layers) {
+        sum += static_cast<double>(lp.primary_vram_slots);
+    }
+    return sum / static_cast<double>(plan.expert_layers.size());
+}
+
+void check_memory_conservation(CheckLog& log, std::string_view label, const gpu::MemoryPlan& plan,
+                               std::span<const gpu::DeviceSnapshot> devs,
+                               const gpu::ModelFootprint& fp, const gpu::PlanRequest& req) {
+    if (!plan.is_feasible) return;
+    log.check(plan.cards.size() == devs.size(), "inv1_conservation",
+              std::string(label) + ": cards size mismatch");
+    if (plan.cards.size() != devs.size()) return;
+
+    for (std::size_t i = 0; i < devs.size(); ++i) {
+        const auto& card = plan.cards[i];
+        log.check(card.estimated_free_vram_bytes >= card.vram_floor_bytes, "inv1_conservation",
+                  std::string(label) + ": estimated_free (" +
+                      std::to_string(card.estimated_free_vram_bytes / k_mib) +
+                      " MiB) < vram_floor (" + std::to_string(card.vram_floor_bytes / k_mib) +
+                      " MiB)");
+        const std::size_t raw_free =
+            devs[i].has_nvml_free
+                ? std::min(devs[i].cuda_free_bytes,
+                           std::min(devs[i].nvml_free_bytes, devs[i].total_vram_bytes))
+                : devs[i].cuda_free_bytes;
+        const std::size_t blas_delta =
+            devs[i].is_blas_prewarmed ? 0 : gpu::k_cublas_prewarm_bytes;
+        const std::size_t used = vram::sat_add(
+            vram::sat_add(card.static_weights_bytes, card.expert_vram_bytes),
+            vram::sat_add(card.kv_initial_mapped_bytes, card.scratch_and_graph_bytes));
+        const std::size_t total_needed = vram::sat_add(used, card.vram_floor_bytes);
+        const std::size_t eff_free = vram::sat_sub(raw_free, blas_delta);
+        log.check(total_needed <= eff_free, "inv1_conservation",
+                  std::string(label) + ": used+floor (" + std::to_string(total_needed / k_mib) +
+                      " MiB) > eff_free (" + std::to_string(eff_free / k_mib) + " MiB)");
+    }
+
+    log.check(plan.expert_layers.size() == fp.moe_layers.size(), "inv1_conservation",
+              std::string(label) + ": expert_layers size mismatch");
+    std::size_t ram_sum = 0;
+    for (std::size_t l = 0; l < fp.moe_layers.size(); ++l) {
+        const auto& lp = plan.expert_layers[l];
+        const auto& lf = fp.moe_layers[l];
+        if (lp.primary_vram_slots == lf.experts && lp.peer_vram_slots == 0 && lp.ram_slots == 0 &&
+            lp.nvme_slots == 0) {
+            log.check(lp.fetch_scratch_slots == 0, "inv1_conservation",
+                      std::string(label) + ": resident layer has non-zero fetch_scratch_slots");
+        } else if (lp.peer_vram_slots == lf.experts) {
+            log.check(lp.primary_vram_slots == 0 && lp.ram_slots == 0 && lp.nvme_slots == 0,
+                      "inv1_conservation",
+                      std::string(label) + ": peer-resident layer has conflicting local slots");
+        } else {
+            log.check(lp.fetch_scratch_slots + lp.primary_vram_slots < lf.experts,
+                      "inv1_conservation",
+                      std::string(label) + ": spilled layer fetch+primary >= experts");
+            log.check(lp.ram_slots + lp.nvme_slots == lf.experts, "inv1_conservation",
+                      std::string(label) + ": spilled layer ram+nvme != experts");
+            if (plan.resolved_spill_mode == SpillMode::hybrid) {
+                log.check(lp.fetch_scratch_slots == 0, "inv1_conservation",
+                          std::string(label) + ": hybrid spill has fetch_scratch_slots != 0");
+            }
+        }
+        ram_sum += static_cast<std::size_t>(lp.ram_slots) * lf.expert_slab_bytes;
+    }
+
+    if (plan.expert_backing == gpu::ExpertBacking::pinned_ram) {
+        log.check(plan.expert_ram_bytes == ram_sum, "inv1_conservation",
+                  std::string(label) + ": pinned_ram expert_ram_bytes != ram_sum");
+    } else if (plan.expert_backing == gpu::ExpertBacking::file_mmap) {
+        log.check(plan.expert_ram_bytes == 0, "inv1_conservation",
+                  std::string(label) + ": file_mmap expert_ram_bytes != 0");
+    }
+
+    if (req.is_kv_format_explicit) {
+        log.check(plan.resolved_kv_format == req.kv_format, "inv1_conservation",
+                  std::string(label) + ": silent KV format downgrade from " +
+                      std::string(kv::name_of(req.kv_format)) + " to " +
+                      std::string(kv::name_of(plan.resolved_kv_format)));
+    }
+}
+
+void test_invariant1_combinatorial_conservation(CheckLog& log,
+                                              const std::vector<BuiltFixture>& fixtures) {
+    for (std::size_t total : {16 * k_gib, 32 * k_gib, 48 * k_gib, 64 * k_gib}) {
+        const HostMemInfo wm{total, total - 4 * k_gib, total - 4 * k_gib, 0};
+        const std::size_t limit = default_host_pin_limit_bytes(total, true);
+        const std::size_t got =
+            vram::probe_host_budget(wm, 0, limit, 2 * k_gib, false, true, false);
+        if (total <= 48 * k_gib) {
+            log.check(got <= 16 * k_gib, "inv1_host_budget",
+                      "Win " + std::to_string(total / k_gib) + "G pin budget exceeded 16G cap");
+        } else {
+            log.check(got > 16 * k_gib, "inv1_host_budget",
+                      "Win " + std::to_string(total / k_gib) + "G pin budget stuck <= 16G");
+        }
+    }
+    {
+        const HostMemInfo wm{32 * k_gib, 28 * k_gib, 28 * k_gib, 0};
+        const std::size_t no_ov =
+            vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, false, true, false);
+        const std::size_t with_ov =
+            vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, true, true, false);
+        log.check(with_ov > no_ov && with_ov == 20 * k_gib, "inv1_host_budget",
+                  "Win override did not unlock explicit host pin cap");
+    }
+
+    const gpu::DeviceSnapshot dev96 = make_device(find_vram("96g_pro6000_sm120a"));
+    const gpu::HostSnapshot host128 = make_host(find_host("linux_128g"));
+    const std::array<gpu::DeviceSnapshot, 1> d96{dev96};
+
+    for (const BuiltFixture& fx : fixtures) {
+        for (const auto& [kv_name, fmt] : kv::k_format_names) {
+            const bool supported =
+                fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page > 0;
+            gpu::PlanRequest req_exp{};
+            req_exp.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+            req_exp.kv_format = fmt;
+            req_exp.is_kv_format_explicit = true;
+            req_exp.kv_grow = true;
+            req_exp.max_decode_m = 8;
+            req_exp.max_batch_slots = 4;
+            const auto plan_exp = gpu::plan_memory(d96, host128, fx.footprint, req_exp);
+            const std::string tag = std::string(fx.spec.id) + "/kv=" + std::string(kv_name);
+            if (supported) {
+                log.check(plan_exp.is_feasible, "inv1_kv_contract",
+                          tag + " explicit supported KV rejected: " + plan_exp.reject_reason);
+                check_memory_conservation(log, tag, plan_exp, d96, fx.footprint, req_exp);
+            } else {
+                log.check(!plan_exp.is_feasible, "inv1_kv_contract",
+                          tag + " explicit unsupported KV silently accepted");
+                log.check(plan_exp.reject_reason.find("unsupported") != std::string::npos,
+                          "inv1_kv_contract",
+                          tag + " reject_reason missing 'unsupported': " + plan_exp.reject_reason);
+            }
+
+            gpu::PlanRequest req_auto = req_exp;
+            req_auto.is_kv_format_explicit = false;
+            const auto plan_auto = gpu::plan_memory(d96, host128, fx.footprint, req_auto);
+            log.check(plan_auto.is_feasible, "inv1_kv_auto",
+                      tag + " auto KV rejected: " + plan_auto.reject_reason);
+            if (fx.footprint.prefer_default_kv_format) {
+                log.check(plan_auto.resolved_kv_format == fx.footprint.default_kv_format,
+                          "inv1_kv_auto",
+                          tag + " auto KV resolved to " +
+                              std::string(kv::name_of(plan_auto.resolved_kv_format)) +
+                              " instead of default " +
+                              std::string(kv::name_of(fx.footprint.default_kv_format)));
+            }
+            check_memory_conservation(log, tag + "/auto", plan_auto, d96, fx.footprint, req_auto);
+        }
+    }
+
+    constexpr std::array<int, 4> k_ctxs{65536, 262144, 524288, 1048576};
+    constexpr std::array<int, 4> k_batches{1, 3, 4, 8};
+    constexpr std::array<kv::Format, 5> k_sweep_kvs{
+        kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4, kv::Format::seal2};
+
+    for (const BuiltFixture& fx : fixtures) {
+        for (const VramTier& vt : k_vram_tiers) {
+            const std::array<gpu::DeviceSnapshot, 1> devs{make_device(vt)};
+            for (const HostTier& ht : k_host_tiers) {
+                if (vt.is_wddm != ht.is_windows && vt.total_gib == 20) continue;
+                const gpu::HostSnapshot host = make_host(ht);
+                for (kv::Format fmt : k_sweep_kvs) {
+                    if (fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page == 0) {
+                        continue;
+                    }
+                    const int ctx = k_ctxs[(static_cast<std::size_t>(vt.total_gib) +
+                                            static_cast<std::size_t>(fmt)) %
+                                           k_ctxs.size()];
+                    const int batch = k_batches[(static_cast<std::size_t>(ht.total_gib) +
+                                                 static_cast<std::size_t>(fmt)) %
+                                                k_batches.size()];
+                    for (bool kv_grow : {true, false}) {
+                        gpu::PlanRequest req{};
+                        req.ctx = gpu::CtxLimit{kv_grow ? gpu::CtxMode::fixed : gpu::CtxMode::auto_fit,
+                                                ctx};
+                        req.kv_format = fmt;
+                        req.is_kv_format_explicit = true;
+                        req.kv_grow = kv_grow;
+                        req.max_batch_slots = batch;
+                        req.max_decode_m = 8;
+                        req.has_drafter = (vt.total_gib >= 12);
+                        req.vision_mode =
+                            (batch == 3) ? gpu::VisionMode::dynamic : gpu::VisionMode::off;
+                        req.spill_mode = SpillMode::auto_pick;
+                        req.ple_io = PleIoPreference::auto_pick;
+                        const auto plan = gpu::plan_memory(devs, host, fx.footprint, req);
+                        const std::string lbl = std::string(fx.spec.id) + "/" +
+                                                std::string(vt.name) + "/" + std::string(ht.name) +
+                                                "/kv=" + std::string(kv::name_of(fmt)) + "/ctx=" +
+                                                std::to_string(ctx) + "/grow=" +
+                                                (kv_grow ? "on" : "off");
+                        check_memory_conservation(log, lbl, plan, devs, fx.footprint, req);
+                    }
+                }
+            }
+        }
+    }
+
+    const BuiltFixture& nc = find_fixture(fixtures, "nc_mxfp4");
+    const std::array<gpu::DeviceSnapshot, 1> d24{make_device(find_vram("24g_4090_sm89"))};
+    const gpu::HostSnapshot h128 = make_host(find_host("linux_128g"));
+    for (bool has_avx2 : {true, false}) {
+        for (bool has_lora : {false, true}) {
+            gpu::HostSnapshot h = h128;
+            h.supports_avx2 = has_avx2;
+            for (SpillMode sm : {SpillMode::auto_pick, SpillMode::hybrid, SpillMode::gpu}) {
+                gpu::PlanRequest req{};
+                req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+                req.kv_format = kv::Format::fp8;
+                req.is_kv_format_explicit = true;
+                req.kv_grow = true;
+                req.max_decode_m = 8;
+                req.spill_mode = sm;
+                req.has_dynamic_moe_lora = has_lora;
+                const auto p = gpu::plan_memory(d24, h, nc.footprint, req);
+                const bool hybrid_allowed = has_avx2 && !has_lora;
+                if (sm == SpillMode::hybrid && !hybrid_allowed) {
+                    log.check(!p.is_feasible, "inv1_spill_gate",
+                              "explicit hybrid accepted despite ineligible host/lora");
+                } else {
+                    log.check(p.is_feasible, "inv1_spill_gate",
+                              "nc_mxfp4 spill case unexpectedly failed: " + p.reject_reason);
+                    check_memory_conservation(log, "nc_mxfp4/spill_gate", p, d24, nc.footprint, req);
+                    if (sm == SpillMode::auto_pick) {
+                        log.check(p.resolved_spill_mode ==
+                                      (hybrid_allowed ? SpillMode::hybrid : SpillMode::gpu),
+                                  "inv1_spill_gate", "auto spill mode mismatch");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_invariant2_feasibility_contract(CheckLog& log,
+                                          const std::vector<BuiltFixture>& fixtures) {
+    auto run_plan = [](const BuiltFixture& fx, std::string_view vram_name,
+                       std::string_view host_name, gpu::PlanRequest req) {
+        const std::array<gpu::DeviceSnapshot, 1> devs{make_device(find_vram(vram_name))};
+        const gpu::HostSnapshot host = make_host(find_host(host_name));
+        return gpu::plan_memory(devs, host, fx.footprint, req);
+    };
+
+    for (std::string_view fid : {"q4_iq4xs", "q4_q4km"}) {
+        for (int ctx : {65536, 262144}) {
+            gpu::PlanRequest req{};
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
+            req.kv_format = kv::Format::int8;
+            req.is_kv_format_explicit = true;
+            req.kv_grow = true;
+            req.has_drafter = true;
+            req.max_decode_m = 8;
+            const auto p = run_plan(find_fixture(fixtures, fid), "20g_wddm_3080", "win_32g", req);
+            log.check(p.is_feasible, "inv2_win20g_32g_ram",
+                      std::string(fid) + " + dflash2 ctx=" + std::to_string(ctx) +
+                          " on Win 20G+32G RAM infeasible: " + p.reject_reason);
+        }
+    }
+
+    for (std::string_view gpu_name : {"24g_3090_sm86", "24g_4090_sm89"}) {
+        for (kv::Format fmt : {kv::Format::seal2, kv::Format::seal4, kv::Format::seal42}) {
+            gpu::PlanRequest req{};
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+            req.kv_format = fmt;
+            req.is_kv_format_explicit = true;
+            req.kv_grow = true;
+            req.has_drafter = true;
+            req.max_decode_m = 8;
+            const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), gpu_name, "linux_64g", req);
+            log.check(p.is_feasible, "inv2_24g_1m_seal",
+                      "q4_iq4xs + dflash2 1M kv=" + std::string(kv::name_of(fmt)) + " on " +
+                          std::string(gpu_name) + " infeasible: " + p.reject_reason);
+        }
+    }
+
+    for (bool drafter : {false, true}) {
+        for (kv::Format fmt : {kv::Format::int8, kv::Format::seal4}) {
+            gpu::PlanRequest req{};
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+            req.kv_format = fmt;
+            req.is_kv_format_explicit = true;
+            req.kv_grow = true;
+            req.has_drafter = drafter;
+            req.max_decode_m = 8;
+            const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), "12g_4070", "linux_32g", req);
+            log.check(p.is_feasible, "inv2_12g_32g_qwen4",
+                      "q4_iq4xs drafter=" + std::string(drafter ? "on" : "off") + " kv=" +
+                          std::string(kv::name_of(fmt)) + " on 12G+32G infeasible: " +
+                          p.reject_reason);
+        }
+    }
+
+    for (std::string_view gpu_name : {"24g_3090_sm86", "24g_4090_sm89", "32g_5090_sm120"}) {
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.max_decode_m = 8;
+        req.spill_mode = SpillMode::auto_pick;
+        const auto p_mx = run_plan(find_fixture(fixtures, "nc_mxfp4"), gpu_name, "linux_32g", req);
+        log.check(p_mx.is_feasible, "inv2_mistral5_mxfp4",
+                  "nc_mxfp4 on " + std::string(gpu_name) + " + 32G RAM infeasible: " +
+                      p_mx.reject_reason);
+        if (p_mx.is_feasible) {
+            log.check(p_mx.resolved_spill_mode == SpillMode::hybrid, "inv2_mistral5_mxfp4",
+                      "nc_mxfp4 did not resolve SpillMode::hybrid on " + std::string(gpu_name));
+            log.check(p_mx.expert_backing == gpu::ExpertBacking::file_mmap, "inv2_mistral5_mxfp4",
+                      "nc_mxfp4 on 32G RAM did not resolve file_mmap");
+        }
+
+        const auto p_q4 =
+            run_plan(find_fixture(fixtures, "nc_ud_q4kxl"), gpu_name, "linux_128g", req);
+        log.check(p_q4.is_feasible, "inv2_mistral5_q4kxl",
+                  "nc_ud_q4kxl on " + std::string(gpu_name) + " + 128G RAM infeasible: " +
+                      p_q4.reject_reason);
+    }
+
+    for (kv::Format fmt : {kv::Format::int8, kv::Format::seal4}) {
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.kv_format = fmt;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.max_decode_m = 8;
+        req.spill_mode = SpillMode::hybrid;
+        const auto p = run_plan(find_fixture(fixtures, "nc_mxfp4"), "12g_4070", "linux_64g", req);
+        log.check(p.is_feasible, "inv2_12g_64g_mistral5",
+                  "nc_mxfp4 12G+64G kv=" + std::string(kv::name_of(fmt)) + " infeasible: " +
+                      p.reject_reason);
+    }
+
+    for (std::string_view fid : {"q4_nvfp4_mo", "q4_nvfp4_ct", "q36_nvfp4"}) {
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.max_decode_m = 8;
+        const auto p = run_plan(find_fixture(fixtures, fid), "32g_5090_sm120", "linux_64g", req);
+        log.check(p.is_feasible, "inv2_32g_blackwell_nvfp4",
+                  std::string(fid) + " on 32G sm_120 infeasible: " + p.reject_reason);
+        if (p.is_feasible) {
+            log.check(!p.has_spilled_experts, "inv2_32g_blackwell_nvfp4",
+                      std::string(fid) + " spilled experts on 32G sm_120");
+        }
+    }
+
+    for (std::string_view fid : {"q4_bf16", "q4_fp8", "q4_mxfp8", "q36_fp8", "nc_mxfp4"}) {
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        req.kv_format = kv::Format::fp8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.max_batch_slots = 8;
+        req.max_decode_m = 8;
+        const auto p =
+            run_plan(find_fixture(fixtures, fid), "96g_pro6000_sm120a", "linux_128g", req);
+        log.check(p.is_feasible, "inv2_96g_pro6000",
+                  std::string(fid) + " on 96G PRO 6000 infeasible: " + p.reject_reason);
+        if (p.is_feasible) {
+            if (fid != "nc_mxfp4") {
+                log.check(!p.has_spilled_experts, "inv2_96g_pro6000",
+                          std::string(fid) + " spilled experts on 96G");
+            }
+            log.check(p.recommended_max_slots >= 8, "inv2_96g_pro6000",
+                      std::string(fid) + " recommended_max_slots=" +
+                          std::to_string(p.recommended_max_slots) + " < 8 on 96G");
+        }
+    }
+
+    {
+        const BuiltFixture& q4 = find_fixture(fixtures, "q4_iq4xs");
+        const std::array<gpu::DeviceSnapshot, 1> d24{make_device(find_vram("24g_4090_sm89"))};
+        gpu::HostSnapshot tight_host{};
+        tight_host.mem = HostMemInfo{8 * k_gib, 4 * k_gib, 4 * k_gib, 0};
+        tight_host.pin_limit_bytes = default_host_pin_limit_bytes(8 * k_gib, false);
+        tight_host.pin_headroom_bytes = 1 * k_gib;
+        tight_host.page_bytes = 4096;
+
+        gpu::ModelFootprint ple_fp = q4.footprint;
+        ple_fp.aux_mmap_bytes = 6 * k_gib;
+        ple_fp.moe_layers.clear();
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.kv_format = kv::Format::int8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+
+        req.ple_io = PleIoPreference::ram;
+        const auto p_ram = gpu::plan_memory(d24, tight_host, ple_fp, req);
+        log.check(!p_ram.is_feasible && p_ram.reject_reason.find("--ple-io ram") != std::string::npos,
+                  "inv2_ple_io", "tight 8G RAM --ple-io ram did not fail closed");
+
+        for (PleIoPreference pref :
+             {PleIoPreference::mmap, PleIoPreference::direct, PleIoPreference::auto_pick}) {
+            gpu::PlanRequest r = req;
+            r.ple_io = pref;
+            if (pref == PleIoPreference::direct) r.ple_cache_bytes = 256 * k_mib;
+            const auto p_ok = gpu::plan_memory(d24, tight_host, ple_fp, r);
+            log.check(p_ok.is_feasible, "inv2_ple_io",
+                      "tight 8G RAM ple_io fallback failed: " + p_ok.reject_reason);
+        }
+    }
+
+    {
+        const BuiltFixture& q4 = find_fixture(fixtures, "q4_iq4xs");
+        const std::array<gpu::DeviceSnapshot, 1> d12{make_device(find_vram("12g_4070"))};
+        const gpu::HostSnapshot h64 = make_host(find_host("linux_64g"));
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.kv_format = kv::Format::int8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.max_decode_m = 4;
+
+        req.vision_mode = gpu::VisionMode::off;
+        const auto p_off = gpu::plan_memory(d12, h64, q4.footprint, req);
+        req.vision_mode = gpu::VisionMode::dynamic;
+        const auto p_dyn = gpu::plan_memory(d12, h64, q4.footprint, req);
+        req.vision_mode = gpu::VisionMode::resident;
+        const auto p_res = gpu::plan_memory(d12, h64, q4.footprint, req);
+
+        log.check(p_off.is_feasible && p_dyn.is_feasible, "inv2_vision_cap",
+                  "12G q4_iq4xs vision off/dynamic failed");
+        if (p_off.is_feasible && p_dyn.is_feasible && p_res.is_feasible) {
+            log.check(avg_resident_slots(p_res) <= avg_resident_slots(p_dyn) &&
+                          avg_resident_slots(p_dyn) <= avg_resident_slots(p_off),
+                      "inv2_vision_cap", "vision slots not monotonic (resident <= dynamic <= off)");
+        }
+    }
+}
+
+void test_invariant3_resident_moe_slot_floors(CheckLog& log,
+                                              const std::vector<BuiltFixture>& fixtures) {
+    const BuiltFixture& q4 = find_fixture(fixtures, "q4_iq4xs");
+    const gpu::HostSnapshot h64 = make_host(find_host("linux_64g"));
+
+    auto check_floor = [&](std::string_view tag, std::string_view vram_name, kv::Format fmt,
+                           int ctx, bool drafter, gpu::VisionMode vision, double min_avg) {
+        const std::array<gpu::DeviceSnapshot, 1> devs{make_device(find_vram(vram_name))};
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
+        req.kv_format = fmt;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = drafter;
+        req.vision_mode = vision;
+        req.max_decode_m = 8;
+        const auto p = gpu::plan_memory(devs, h64, q4.footprint, req);
+        if (!p.is_feasible) {
+            log.check(false, "inv3_slot_floor",
+                      std::string(tag) + ": infeasible (" + p.reject_reason + ")");
+            return;
+        }
+        const double avg = avg_resident_slots(p);
+        std::ostringstream oss;
+        oss << tag << ": avg_resident=" << avg << " / 256 < floor " << min_avg
+            << " (static=" << (p.cards[0].static_weights_bytes / k_mib)
+            << " MiB, kv_init=" << (p.cards[0].kv_initial_mapped_bytes / k_mib)
+            << " MiB, scratch=" << (p.cards[0].scratch_and_graph_bytes / k_mib)
+            << " MiB, floor=" << (p.cards[0].vram_floor_bytes / k_mib) << " MiB)";
+        log.check(avg >= min_avg, "inv3_slot_floor", oss.str());
+    };
+
+    check_floor("20G_dflash2_64k_int8", "20g_linux", kv::Format::int8, 65536, true,
+                gpu::VisionMode::off, 200.0);
+    check_floor("16G_dflash2_256k_seal2_visdyn", "16g_4080", kv::Format::seal2, 262144, true,
+                gpu::VisionMode::dynamic, 140.0);
+    check_floor("16G_dflash2_64k_int8", "16g_4080", kv::Format::int8, 65536, true,
+                gpu::VisionMode::off, 150.0);
+    check_floor("12G_dflash2_1m_seal2_visdyn", "12g_4070", kv::Format::seal2, 1048576, true,
+                gpu::VisionMode::dynamic, 96.0);
+    check_floor("12G_nodraft_64k_int8", "12g_4070", kv::Format::int8, 65536, false,
+                gpu::VisionMode::off, 100.0);
+    check_floor("24G_dflash2_1m_seal2", "24g_4090_sm89", kv::Format::seal2, 1048576, true,
+                gpu::VisionMode::off, 200.0);
+    check_floor("24G_dflash2_1m_seal4", "24g_4090_sm89", kv::Format::seal4, 1048576, true,
+                gpu::VisionMode::off, 200.0);
+    check_floor("24G_dflash2_1m_seal42", "24g_4090_sm89", kv::Format::seal42, 1048576, true,
+                gpu::VisionMode::off, 200.0);
+
+    constexpr std::array<std::string_view, 5> k_mono_tiers{
+        "10g_wddm_3080", "12g_4070", "16g_4080", "20g_linux", "24g_4090_sm89"};
+    const gpu::HostSnapshot h128 = make_host(find_host("linux_128g"));
+    for (const BuiltFixture& fx : fixtures) {
+        if (fx.footprint.moe_layers.empty()) continue;
+        double prev_avg = -1.0;
+        std::string_view prev_tier;
+        for (std::string_view tn : k_mono_tiers) {
+            gpu::DeviceSnapshot d = make_device(find_vram(tn));
+            d.is_wddm = false;
+            const std::array<gpu::DeviceSnapshot, 1> devs{d};
+            gpu::PlanRequest req{};
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+            req.kv_format = fx.footprint.default_kv_format;
+            req.is_kv_format_explicit = false;
+            req.kv_grow = true;
+            req.max_decode_m = 4;
+            const auto p = gpu::plan_memory(devs, h128, fx.footprint, req);
+            if (!p.is_feasible) continue;
+            const double cur = avg_resident_slots(p);
+            if (prev_avg >= 0.0) {
+                log.check(cur + 1e-6 >= prev_avg, "inv3_monotonicity",
+                          std::string(fx.spec.id) + ": slots(" + std::string(tn) + ")=" +
+                              std::to_string(cur) + " < slots(" + std::string(prev_tier) + ")=" +
+                              std::to_string(prev_avg));
+            }
+            prev_avg = cur;
+            prev_tier = tn;
+        }
+    }
+
+    {
+        const BuiltFixture& nc = find_fixture(fixtures, "nc_mxfp4");
+        const std::array<gpu::DeviceSnapshot, 1> d24{make_device(find_vram("24g_4090_sm89"))};
+        gpu::PlanRequest r_hyb{};
+        r_hyb.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        r_hyb.kv_format = kv::Format::fp8;
+        r_hyb.is_kv_format_explicit = true;
+        r_hyb.kv_grow = true;
+        r_hyb.max_decode_m = 8;
+        r_hyb.spill_mode = SpillMode::hybrid;
+        gpu::PlanRequest r_gpu = r_hyb;
+        r_gpu.spill_mode = SpillMode::gpu;
+
+        const auto p_hyb = gpu::plan_memory(d24, h128, nc.footprint, r_hyb);
+        const auto p_gpu = gpu::plan_memory(d24, h128, nc.footprint, r_gpu);
+        log.check(p_hyb.is_feasible && p_gpu.is_feasible, "inv3_spill_dominance",
+                  "nc_mxfp4 hybrid/gpu plan failed");
+        if (p_hyb.is_feasible && p_gpu.is_feasible) {
+            log.check(avg_resident_slots(p_hyb) >= avg_resident_slots(p_gpu),
+                      "inv3_spill_dominance",
+                      "nc_mxfp4 hybrid avg slots (" + std::to_string(avg_resident_slots(p_hyb)) +
+                          ") < gpu avg slots (" + std::to_string(avg_resident_slots(p_gpu)) + ")");
+            log.check(p_hyb.kv_elastic_reclaimable_bytes >= p_gpu.kv_elastic_reclaimable_bytes,
+                      "inv3_spill_dominance", "nc_mxfp4 hybrid reclaimable < gpu reclaimable");
+        }
+
+        gpu::PlanRequest r_q6 = r_hyb;
+        r_q6.lm_head_q6 = true;
+        const auto p_q6 = gpu::plan_memory(d24, h128, nc.footprint, r_q6);
+        log.check(p_q6.is_feasible, "inv3_lm_head_q6", "nc_mxfp4 lm_head_q6 plan failed");
+        if (p_hyb.is_feasible && p_q6.is_feasible) {
+            log.check(p_q6.cards[0].expert_slots_total >= p_hyb.cards[0].expert_slots_total + 200,
+                      "inv3_lm_head_q6",
+                      "nc_mxfp4 lm_head_q6 gain=" +
+                          std::to_string(p_q6.cards[0].expert_slots_total -
+                                         p_hyb.cards[0].expert_slots_total) +
+                          " < 200");
+        }
+    }
+}
+
+void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
+    using namespace seppia::dflash2;
+
+    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::DenseFormat::int4);
+    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::DenseFormat::int8);
+    log.check(i4.total_bytes <= 64 * k_mib, "inv4_dflash2_host",
+              "int4 codebook_bytes=" + std::to_string(i4.total_bytes) + " > 64 MiB");
+    log.check(i8.total_bytes <= 128 * k_mib, "inv4_dflash2_host",
+              "int8 codebook_bytes=" + std::to_string(i8.total_bytes) + " > 128 MiB");
+
+    constexpr std::size_t k_base = 500 * k_mib;
+    constexpr std::size_t k_reserve = 256 * k_mib;
+    const std::size_t exact = k_reserve + k_base + i4.total_bytes + k_codebook_vram_headroom_bytes;
+    log.check(!should_use_host_codebooks(std::nullopt, exact, k_reserve, k_base, i4.total_bytes),
+              "inv4_dflash2_host", "exact fit triggered host codebooks");
+    log.check(should_use_host_codebooks(std::nullopt, exact - 1, k_reserve, k_base, i4.total_bytes),
+              "inv4_dflash2_host", "exact-1 failed to trigger host codebooks");
+
+#ifdef SEPPIA_HAS_CUDA
+    const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
+    static constexpr int32_t k_sentinel_row = 0;
+
+    const std::array<std::pair<std::string_view, Config>, 2> cfgs{{
+        {"qwen4_dflash2", parse_config_json(k_qwen4_dflash2_json)},
+        {"inkling_dflash2", parse_config_json(k_inkling_dflash2_json)},
+    }};
+    const std::array<weights::DenseFormat, 3> draft_fmts{
+        weights::DenseFormat::bf16,
+        weights::DenseFormat::int8,
+        weights::DenseFormat::int4,
+    };
+    const std::array<std::pair<std::string_view, weights::DenseFormat>, 8> unembed_fmts{{
+        {"bf16", weights::DenseFormat::bf16},
+        {"fp8", weights::DenseFormat::fp8},
+        {"int8", weights::DenseFormat::int8},
+        {"q8_0", weights::DenseFormat::q8_0},
+        {"q4_k", weights::DenseFormat::q4_k},
+        {"q6_k", weights::DenseFormat::q6_k},
+        {"nvfp4", weights::DenseFormat::nvfp4},
+        {"exl3", weights::DenseFormat::exl3},
+    }};
+    const std::array<std::pair<int, int>, 5> shapes{{
+        {0, 0},
+        {1, 8},
+        {4, 8},
+        {8, 8},
+        {16, 4},
+    }};
+
+    constexpr std::size_t k_draft_cap_bytes = 64 * k_mib;
+    constexpr std::size_t k_commit_cap_bytes = 128 * k_mib;
+
+    for (const auto& [cfg_name, cfg] : cfgs) {
+        for (weights::DenseFormat dfmt : draft_fmts) {
+            for (int cw : {1, 8, 9, 64, 255, k_ctx_chunk_rows}) {
+                const std::size_t commit_ws = measure_commit_scratch_bytes(cfg, dfmt, cw);
+                log.check(commit_ws <= k_commit_cap_bytes, "inv4_dflash2_commit_ws",
+                          std::string(cfg_name) + " commit_ws(cw=" + std::to_string(cw) + ")=" +
+                              std::to_string(commit_ws / k_mib) + " MiB > 128 MiB");
+            }
+
+            const ShortlistTierPlan tiers = plan_shortlist_tiers(cfg.vocab_size, cfg.selector_top_k);
+            for (const auto& [ufmt_name, ufmt] : unembed_fmts) {
+                weights::Dense unembed{};
+                unembed.data = aligned_ptr;
+                unembed.rows = cfg.vocab_size;
+                unembed.cols = cfg.hidden_size;
+                unembed.format = ufmt;
+                if (ufmt == weights::DenseFormat::exl3) {
+                    unembed.exl3_bits = 4;
+                    unembed.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+                    unembed.scales = aligned_ptr;
+                    unembed.zeros = aligned_ptr;
+                }
+
+                for (const auto& [slot_count, block_tokens] : shapes) {
+                    const std::size_t ws = measure_draft_scratch_bytes(
+                        cfg, dfmt, unembed, cfg.vocab_size, false, 0, slot_count, block_tokens,
+                        false);
+                    if (ws > k_draft_cap_bytes) {
+                        std::ostringstream oss;
+                        oss << cfg_name << " draft_fmt=" << static_cast<int>(dfmt)
+                            << " unembed=" << ufmt_name << " slots=" << slot_count
+                            << " blk=" << block_tokens << " draft_ws="
+                            << (static_cast<double>(ws) / static_cast<double>(k_mib))
+                            << " MiB > 64 MiB";
+                        log.check(false, "inv4_dflash2_draft_ws", oss.str());
+                    } else {
+                        log.check(true, "inv4_dflash2_draft_ws", {});
+                    }
+
+                    if (dflash2::kernels::supports_compact_q4_head(unembed)) {
+                        const std::size_t ws_q4 = measure_draft_scratch_bytes(
+                            cfg, dfmt, unembed, cfg.vocab_size, false, 0, slot_count, block_tokens,
+                            true);
+                        log.check(ws_q4 <= k_draft_cap_bytes, "inv4_dflash2_compact_q4",
+                                  std::string(cfg_name) + " unembed=" + std::string(ufmt_name) +
+                                      " compact_q4 slots=" + std::to_string(slot_count) + " ws=" +
+                                      std::to_string(ws_q4 / k_mib) + " MiB > 64 MiB");
+                    }
+                }
+
+                if (ufmt != weights::DenseFormat::exl3 && tiers.count > 1) {
+                    weights::Dense mapped = unembed;
+                    mapped.row_map = &k_sentinel_row;
+                    for (int t = 0; t < tiers.count - 1; ++t) {
+                        const int tv = tiers.vocabs[static_cast<std::size_t>(t)];
+                        for (const auto& [slot_count, block_tokens] : shapes) {
+                            const std::size_t ws = measure_draft_scratch_bytes(
+                                cfg, dfmt, mapped, tv, false, 0, slot_count, block_tokens, false);
+                            if (ws > k_draft_cap_bytes) {
+                                std::ostringstream oss;
+                                oss << cfg_name << " draft_fmt=" << static_cast<int>(dfmt)
+                                    << " mapped_unembed=" << ufmt_name << " tier_vocab=" << tv
+                                    << " slots=" << slot_count << " blk=" << block_tokens
+                                    << " draft_ws="
+                                    << (static_cast<double>(ws) / static_cast<double>(k_mib))
+                                    << " MiB > 64 MiB";
+                                log.check(false, "inv4_dflash2_shortlist_ws", oss.str());
+                            } else {
+                                log.check(true, "inv4_dflash2_shortlist_ws", {});
+                            }
+                        }
+                    }
+                }
+
+                if (ufmt == weights::DenseFormat::exl3) {
+                    for (int strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
+                                       k_exl3_shortlist_tier2_strips}) {
+                        if ((unembed.rows / 128) < strips) continue;
+                        for (const auto& [slot_count, block_tokens] : shapes) {
+                            const std::size_t ws = measure_draft_scratch_bytes(
+                                cfg, dfmt, unembed, cfg.vocab_size, true, strips, slot_count,
+                                block_tokens, false);
+                            log.check(ws <= k_draft_cap_bytes, "inv4_dflash2_exl3_strip_ws",
+                                      std::string(cfg_name) + " exl3 strips=" +
+                                          std::to_string(strips) +
+                                          " slots=" + std::to_string(slot_count) + " ws=" +
+                                          std::to_string(ws / k_mib) + " MiB > 64 MiB");
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+models::BatchSpec make_qwen4_batch_spec() noexcept {
+    models::BatchSpec sp{};
+    sp.branch_mode = models::BranchMode::checkpointed;
+    sp.page_tokens = 16;
+    sp.min_prefix_align_tokens = 16;
+    sp.max_slots = 64;
+    sp.recommended_max_slots = 32;
+    sp.max_kv_pages = 0;
+    sp.mapped_kv_pages = 0;
+    sp.checkpoint_slots = 32;
+    sp.kv_page_bytes = 165 * k_kib;
+    sp.slot_state_bytes = 64 * k_mib;
+    sp.checkpoint_bytes = 63 * k_mib;
+    sp.max_neural_spec_slots = 32;
+    sp.max_suffix_spec_slots = 64;
+    sp.max_spec_verify_rows = 128;
+    sp.spec_verify_row_bytes = 2200 * k_kib;
+    return sp;
+}
+
+void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
+    const models::BatchSpec q4_spec = make_qwen4_batch_spec();
+    const draft::SlotCaps dflash2_caps{8, 0, 10 * k_mib};
+    constexpr std::size_t k_vram_reserve = (550 + 384) * k_mib;
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 3;
+        in.target_ctx_tokens = 1966080;
+        in.free_vram_bytes = 3584 * k_mib;
+        in.vram_reserve_bytes = k_vram_reserve;
+        in.host_ram_available_bytes = 32 * k_gib;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+        const auto res = plan::pool(in);
+        log.check(res.pool.max_slots == 3, "inv5_batch3_kvgrow_1966k",
+                  "--max-batch 3 --kv-grow on ctx=1966080 collapsed fitted_slots to " +
+                      std::to_string(res.pool.max_slots) + " (expected 3)");
+    }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 1;
+        in.target_ctx_tokens = 65536;
+        in.free_vram_bytes = 3584 * k_mib;
+        in.vram_reserve_bytes = k_vram_reserve;
+        in.host_ram_available_bytes = 32 * k_gib;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+        const auto res = plan::pool(in);
+        log.check(res.pool.max_slots == 1, "inv5_solo_checkpoint",
+                  "requested_max_batch_slots=1 produced max_slots=" +
+                      std::to_string(res.pool.max_slots));
+        log.check(res.pool.checkpoint_slots >= 1, "inv5_solo_checkpoint",
+                  "fitted_slots==1 with spare VRAM allocated checkpoint_slots=" +
+                      std::to_string(res.pool.checkpoint_slots) + " (expected >= 1)");
+    }
+
+    constexpr std::size_t k_floor_kv_pages = 128;
+    const std::size_t floor_kv_bytes = k_floor_kv_pages * q4_spec.kv_page_bytes;
+
+    for (int ctx : {65536, 262144, 524288, 1048576}) {
+        for (bool kv_grow : {true, false}) {
+            for (int req_slots : {1, 3, 4, 8}) {
+                for (std::size_t free_mib : {std::size_t{1536}, std::size_t{2560},
+                                             std::size_t{3584}, std::size_t{10240}}) {
+                    plan::PoolPlanInput in{};
+                    in.spec = q4_spec;
+                    in.draft_caps = dflash2_caps;
+                    in.requested_max_batch_slots = req_slots;
+                    in.target_ctx_tokens = ctx;
+                    in.free_vram_bytes = free_mib * k_mib;
+                    in.vram_reserve_bytes = k_vram_reserve;
+                    in.host_ram_available_bytes = 32 * k_gib;
+                    in.kv_grow = kv_grow;
+                    in.use_multi_slot_spec = true;
+
+                    const auto res = plan::pool(in);
+                    const std::size_t avail = in.free_vram_bytes > in.vram_reserve_bytes
+                                                  ? (in.free_vram_bytes - in.vram_reserve_bytes)
+                                                  : 0;
+                    const std::string tag = "ctx=" + std::to_string(ctx) +
+                                            " grow=" + (kv_grow ? "on" : "off") +
+                                            " req=" + std::to_string(req_slots) +
+                                            " free=" + std::to_string(free_mib) + "MiB";
+
+                    const std::size_t need_for_req =
+                        floor_kv_bytes +
+                        static_cast<std::size_t>(req_slots - 1) * q4_spec.slot_state_bytes +
+                        q4_spec.checkpoint_bytes;
+                    if (kv_grow && req_slots > 1 && avail >= need_for_req) {
+                        log.check(res.pool.max_slots == req_slots, "inv5_kvgrow_slot_reserve",
+                                  tag + ": collapsed max_slots=" +
+                                      std::to_string(res.pool.max_slots) + " < req=" +
+                                      std::to_string(req_slots));
+                    }
+
+                    const std::size_t init_kv =
+                        static_cast<std::size_t>(res.pool.initial_kv_pages) * q4_spec.kv_page_bytes;
+                    const std::size_t slot_b =
+                        static_cast<std::size_t>(std::max(0, res.pool.max_slots - 1)) *
+                        q4_spec.slot_state_bytes;
+                    const std::size_t ckpt_b =
+                        static_cast<std::size_t>(res.pool.checkpoint_slots) *
+                        q4_spec.checkpoint_bytes;
+                    const std::size_t ver_b =
+                        static_cast<std::size_t>(res.pool.max_spec_verify_rows) *
+                        q4_spec.spec_verify_row_bytes;
+                    const std::size_t neu_b =
+                        res.fitted_neural_slots > 1
+                            ? static_cast<std::size_t>(res.fitted_neural_slots - 1) *
+                                  dflash2_caps.neural_slot_bytes
+                            : 0;
+                    const std::size_t total_used = init_kv + slot_b + ckpt_b + ver_b + neu_b;
+                    if (avail >= q4_spec.kv_page_bytes) {
+                        log.check(total_used <= avail, "inv5_vram_soundness",
+                                  tag + ": used=" + std::to_string(total_used / k_mib) +
+                                      " MiB > avail=" + std::to_string(avail / k_mib) + " MiB");
+                    }
+
+                    if (res.pool.max_slots == 1 && avail >= init_kv + q4_spec.checkpoint_bytes) {
+                        log.check(res.pool.checkpoint_slots >= 1, "inv5_solo_checkpoint_sweep",
+                                  tag + ": max_slots==1 with spare VRAM has checkpoint_slots=0");
+                    }
+                }
+            }
+        }
+    }
+}
+
+std::vector<int32_t> make_seq(int count, int32_t seed) {
+    std::vector<int32_t> out(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        out[static_cast<std::size_t>(i)] = seed + i;
+    }
+    return out;
+}
+
+void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
+    constexpr int k_page_tokens = 16;
+    constexpr int k_turn1_tokens = 4096;
+    constexpr int k_turn1_pages = k_turn1_tokens / k_page_tokens;
+    constexpr int k_seal_tail_pages = kv::k_seal_eff_tail_tokens / k_page_tokens;
+
+    for (const auto& [fmt_name, fmt] : kv::k_format_names) {
+        const bool sealed = kv::is_sealed(fmt);
+        for (models::BranchMode bmode :
+             {models::BranchMode::any_page, models::BranchMode::checkpointed}) {
+            for (int max_slots : {1, 4}) {
+                const std::string tag =
+                    "kv=" + std::string(fmt_name) + "/branch=" +
+                    std::string(bmode == models::BranchMode::any_page ? "any" : "ckpt") +
+                    "/slots=" + std::to_string(max_slots);
+
+                {
+                    KvPoolConfig cfg{};
+                    cfg.page_tokens = k_page_tokens;
+                    cfg.min_prefix_align_tokens = k_page_tokens;
+                    cfg.max_slots = max_slots;
+                    cfg.reserved_max_pages = 1024;
+                    cfg.mapped_pages = 1024;
+                    cfg.grow_step_pages = 64;
+                    cfg.checkpoint_slots = 4;
+                    cfg.branch_mode = bmode;
+                    cfg.kv_format = fmt;
+                    KvPool pool(cfg);
+
+                    const auto turn1 = make_seq(k_turn1_tokens, 1000);
+                    const int32_t s1 = pool.admit_slot(1, {}, k_turn1_pages, 0);
+                    log.check(s1 >= 0, "inv6_turn1_admit", tag + ": admit failed");
+                    if (s1 < 0) continue;
+
+                    const KvSealResult seal_res =
+                        pool.seal_pages(s1, turn1, {}, false);
+                    const int expected_sealed_pages =
+                        sealed ? (k_turn1_tokens - kv::k_seal_eff_tail_tokens) / k_page_tokens
+                               : k_turn1_pages;
+                    log.check(seal_res.newly_sealed_pages == expected_sealed_pages,
+                              "inv6_seal_tail_exact",
+                              tag + ": sealed=" + std::to_string(seal_res.newly_sealed_pages) +
+                                  " != expected=" + std::to_string(expected_sealed_pages));
+
+                    const KvCheckpointResult ck = pool.attach_checkpoint(s1, turn1, {}, false);
+                    log.check(ck.checkpoint_slot >= 0, "inv6_attach_ckpt",
+                              tag + ": attach_checkpoint failed");
+                    if (sealed) {
+                        log.check(static_cast<int>(ck.tail_src_pages.size()) == k_seal_tail_pages &&
+                                      static_cast<int>(ck.tail_dst_pages.size()) == k_seal_tail_pages,
+                                  "inv6_seal_tail_copy",
+                                  tag + ": tail copy pages=" +
+                                      std::to_string(ck.tail_src_pages.size()) +
+                                      " != " + std::to_string(k_seal_tail_pages));
+                    }
+                    pool.release_slot(s1);
+                    pool.verify_invariants();
+
+                    auto turn2 = turn1;
+                    for (int k = 0; k < 32; ++k) turn2.push_back(90000 + k);
+                    const KvMatchResult m2 = pool.match_prefix(turn2);
+                    const double reuse_pct =
+                        100.0 * static_cast<double>(m2.reused_tokens) /
+                        static_cast<double>(k_turn1_tokens);
+                    log.check(m2.reused_tokens >= 4064 && reuse_pct >= 99.0, "inv6_2turn_reuse",
+                              tag + ": reused=" + std::to_string(m2.reused_tokens) + "/" +
+                                  std::to_string(k_turn1_tokens) + " (" +
+                                  std::to_string(reuse_pct) + "%) < 99%");
+                    pool.verify_invariants();
+                }
+
+                if (max_slots >= 4) {
+                    KvPoolConfig cfg{};
+                    cfg.page_tokens = k_page_tokens;
+                    cfg.min_prefix_align_tokens = k_page_tokens;
+                    cfg.max_slots = max_slots;
+                    cfg.reserved_max_pages = 1024;
+                    cfg.mapped_pages = 1024;
+                    cfg.grow_step_pages = 64;
+                    cfg.checkpoint_slots = 4;
+                    cfg.branch_mode = bmode;
+                    cfg.kv_format = fmt;
+                    KvPool pool(cfg);
+
+                    constexpr int k_shared_toks = 2048;
+                    constexpr int k_shared_pages = k_shared_toks / k_page_tokens;
+                    const auto shared = make_seq(k_shared_toks, 2000);
+                    const int32_t s0 = pool.admit_slot(1, {}, k_shared_pages, 0);
+                    log.check(s0 >= 0, "inv6_branch_seed", tag + ": seed admit failed");
+                    (void)pool.seal_pages(s0, shared, {}, false);
+                    const auto ck0 = pool.attach_checkpoint(s0, shared, {}, false);
+                    log.check(ck0.checkpoint_slot >= 0, "inv6_branch_seed",
+                              tag + ": seed checkpoint failed");
+                    pool.release_slot(s0);
+
+                    auto q1 = shared;
+                    auto q2 = shared;
+                    for (int k = 0; k < 32; ++k) {
+                        q1.push_back(30000 + k);
+                        q2.push_back(40000 + k);
+                    }
+                    const KvMatchResult m1 = pool.match_prefix(q1);
+                    const KvMatchResult m2 = pool.match_prefix(q2);
+                    log.check(m1.reused_tokens == k_shared_toks && m2.reused_tokens == k_shared_toks,
+                              "inv6_branch_reuse",
+                              tag + ": child match reused (" + std::to_string(m1.reused_tokens) +
+                                  ", " + std::to_string(m2.reused_tokens) + ") != " +
+                                  std::to_string(k_shared_toks));
+
+                    const int32_t c1 = pool.admit_slot(2, m1, 2, 0);
+                    const int32_t c2 = pool.admit_slot(3, m2, 2, 0);
+                    log.check(c1 >= 0 && c2 >= 0, "inv6_branch_admit",
+                              tag + ": concurrent child admit failed");
+                    if (c1 >= 0 && c2 >= 0) {
+                        const auto p1 = pool.slot_pages(c1);
+                        const auto p2 = pool.slot_pages(c2);
+                        const int sealed_cnt = static_cast<int>(m1.page_ids.size());
+                        for (int i = 0; i < sealed_cnt; ++i) {
+                            log.check(p1[static_cast<std::size_t>(i)] ==
+                                          p2[static_cast<std::size_t>(i)],
+                                      "inv6_branch_share", tag + ": sealed page not shared");
+                            log.check(pool.page_refcount(p1[static_cast<std::size_t>(i)]) >= 2,
+                                      "inv6_branch_refcount",
+                                      tag + ": shared sealed page refcount < 2");
+                        }
+                        if (sealed) {
+                            for (int i = 0; i < k_seal_tail_pages; ++i) {
+                                const int32_t t1 = p1[static_cast<std::size_t>(sealed_cnt + i)];
+                                const int32_t t2 = p2[static_cast<std::size_t>(sealed_cnt + i)];
+                                log.check(t1 != t2, "inv6_branch_tail_disjoint",
+                                          tag + ": sealed tail page aliased between children");
+                                log.check(pool.page_refcount(t1) == 1 &&
+                                              pool.page_refcount(t2) == 1,
+                                          "inv6_branch_tail_refcount",
+                                          tag + ": sealed tail page refcount != 1");
+                            }
+                        }
+                        pool.release_slot(c1);
+                        pool.release_slot(c2);
+                    }
+                    pool.verify_invariants();
+                }
+
+                {
+                    KvPoolConfig cfg{};
+                    cfg.page_tokens = k_page_tokens;
+                    cfg.min_prefix_align_tokens = k_page_tokens;
+                    cfg.max_slots = std::max(2, max_slots);
+                    cfg.reserved_max_pages = 160;
+                    cfg.mapped_pages = 160;
+                    cfg.grow_step_pages = 16;
+                    cfg.checkpoint_slots = 3;
+                    cfg.branch_mode = bmode;
+                    cfg.kv_format = fmt;
+                    KvPool pool(cfg);
+
+                    const auto pc = make_seq(1024, 5000);
+                    const std::span<const int32_t> parent_p(pc.data(), 512);
+                    const int32_t sp = pool.admit_slot(10, {}, 64, 0);
+                    log.check(sp >= 0, "inv6_ancestor_admit", tag + ": parent+child admit failed");
+                    if (sp >= 0) {
+                        (void)pool.seal_pages(sp, parent_p, {}, false);
+                        const auto ck_p = pool.attach_checkpoint(sp, parent_p, {}, false);
+                        log.check(ck_p.checkpoint_slot >= 0, "inv6_ancestor_ckpt_p",
+                                  tag + ": parent ckpt failed");
+                        (void)pool.seal_pages(sp, pc, {}, false);
+                        const auto ck_pc = pool.attach_checkpoint(sp, pc, {}, false);
+                        log.check(ck_pc.checkpoint_slot >= 0, "inv6_ancestor_ckpt_pc",
+                                  tag + ": child ckpt failed");
+                        log.check(!ck_pc.evicted.has_value(), "inv6_ancestor_no_evict_parent",
+                                  tag + ": newer child checkpoint evicted parent checkpoint");
+                        pool.verify_invariants();
+
+                        for (int r = 0; r < 3; ++r) {
+                            const int32_t su = pool.admit_slot(static_cast<uint64_t>(20 + r), {}, 32,
+                                                               0);
+                            if (su >= 0) {
+                                const auto unrel = make_seq(512, 70000 + r * 1000);
+                                (void)pool.seal_pages(su, unrel, {}, false);
+                                pool.verify_invariants();
+                                pool.release_slot(su);
+                            }
+                        }
+
+                        auto probe_pc = pc;
+                        probe_pc.push_back(99999);
+                        const KvMatchResult m_anc = pool.match_prefix(probe_pc);
+                        log.check(m_anc.reused_tokens >= 512, "inv6_ancestor_preserved",
+                                  tag + ": ancestor prefix lost while child live (reused=" +
+                                      std::to_string(m_anc.reused_tokens) + ")");
+                        pool.release_slot(sp);
+                        pool.verify_invariants();
+                    }
+                }
+
+                {
+                    KvPoolConfig cfg{};
+                    cfg.page_tokens = k_page_tokens;
+                    cfg.min_prefix_align_tokens = k_page_tokens;
+                    cfg.max_slots = std::max(2, max_slots);
+                    cfg.reserved_max_pages = 256;
+                    cfg.mapped_pages = 256;
+                    cfg.grow_step_pages = 32;
+                    cfg.checkpoint_slots = 2;
+                    cfg.branch_mode = bmode;
+                    cfg.kv_format = fmt;
+                    KvPool pool(cfg);
+                    const int initial_free = pool.stats().free_pages;
+
+                    const auto p512 = make_seq(512, 8000);
+                    const int32_t s_seed = pool.admit_slot(100, {}, 32, 0);
+                    log.check(s_seed >= 0, "inv6_tier_fault", tag + ": tier seed admit failed");
+                    if (s_seed >= 0) {
+                        (void)pool.seal_pages(s_seed, p512, {}, false);
+                        (void)pool.attach_checkpoint(s_seed, p512, {}, false);
+                        log.check(pool.attach_tier_entry(p512, {}, 0, 4242ULL), "inv6_tier_fault",
+                                  tag + ": attach_tier_entry failed");
+                        pool.release_slot(s_seed);
+                    }
+
+                    (void)pool.evict_cached_above(0);
+                    auto q_cold = p512;
+                    q_cold.push_back(77);
+                    const KvMatchResult m_cold = pool.match_prefix(q_cold);
+                    log.check(m_cold.tier_store_id == 4242ULL && m_cold.reused_tokens == 512,
+                              "inv6_tier_cold_hit",
+                              tag + ": expected cold tier hit (id=4242, reused=512), got id=" +
+                                  std::to_string(m_cold.tier_store_id) +
+                                  " reused=" + std::to_string(m_cold.reused_tokens));
+
+                    const int32_t s_restore = pool.admit_slot(101, {}, 32, 0);
+                    const int32_t s_peer = pool.admit_slot(102, {}, 16, 0);
+                    log.check(s_restore >= 0 && s_peer >= 0, "inv6_tier_fault",
+                              tag + ": restore/peer admit failed");
+                    if (s_peer >= 0) {
+                        const auto pre = pool.preempt_slot(s_peer);
+                        log.check(pre.has_value(), "inv6_tier_fault",
+                                  tag + ": preempt_slot failed during restore abort");
+                    }
+                    if (s_restore >= 0) {
+                        pool.release_slot(s_restore);
+                    }
+                    pool.detach_tier_entry(4242ULL);
+                    (void)pool.evict_cached_above(0);
+                    pool.verify_invariants();
+
+                    const KvPoolStats st = pool.stats();
+                    log.check(st.active_slots == 0 && st.active_pages == 0 &&
+                                  st.cached_unpinned_pages == 0 && st.checkpoint_slots_used == 0 &&
+                                  st.free_pages == initial_free,
+                              "inv6_tier_zero_leak",
+                              tag + ": leaked resources after fault-injected restore (active_slots=" +
+                                  std::to_string(st.active_slots) +
+                                  ", active_pages=" + std::to_string(st.active_pages) +
+                                  ", cached=" + std::to_string(st.cached_unpinned_pages) +
+                                  ", ckpt_used=" + std::to_string(st.checkpoint_slots_used) +
+                                  ", free=" + std::to_string(st.free_pages) + "/" +
+                                  std::to_string(initial_free) + ")");
+                }
+            }
+        }
+
+        plan::PoolPlanInput solo_in{};
+        solo_in.spec = make_qwen4_batch_spec();
+        solo_in.draft_caps = draft::SlotCaps{8, 0, 10 * k_mib};
+        solo_in.requested_max_batch_slots = 1;
+        solo_in.target_ctx_tokens = 65536;
+        solo_in.free_vram_bytes = 3584 * k_mib;
+        solo_in.vram_reserve_bytes = (550 + 384) * k_mib;
+        solo_in.host_ram_available_bytes = 32 * k_gib;
+        solo_in.kv_grow = true;
+        const plan::PoolPlanResult solo_plan = plan::pool(solo_in);
+
+        KvPoolConfig coupled_cfg{};
+        coupled_cfg.page_tokens = k_page_tokens;
+        coupled_cfg.min_prefix_align_tokens = k_page_tokens;
+        coupled_cfg.max_slots = solo_plan.pool.max_slots;
+        coupled_cfg.reserved_max_pages = 1024;
+        coupled_cfg.mapped_pages = 1024;
+        coupled_cfg.grow_step_pages = 64;
+        coupled_cfg.checkpoint_slots = solo_plan.pool.checkpoint_slots;
+        coupled_cfg.branch_mode = models::BranchMode::checkpointed;
+        coupled_cfg.kv_format = fmt;
+        KvPool coupled_pool(coupled_cfg);
+
+        const auto turn1 = make_seq(k_turn1_tokens, 6000);
+        const int32_t s1 = coupled_pool.admit_slot(1, {}, k_turn1_pages, 0);
+        if (s1 >= 0) {
+            (void)coupled_pool.seal_pages(s1, turn1, {}, false);
+            (void)coupled_pool.attach_checkpoint(s1, turn1, {}, false);
+            coupled_pool.release_slot(s1);
+        }
+        auto turn2 = turn1;
+        for (int k = 0; k < 32; ++k) turn2.push_back(99000 + k);
+        const KvMatchResult m2 = coupled_pool.match_prefix(turn2);
+        const double pct =
+            100.0 * static_cast<double>(m2.reused_tokens) / static_cast<double>(k_turn1_tokens);
+        log.check(m2.reused_tokens >= 4064 && pct >= 99.0, "inv6_coupled_solo_plan_reuse",
+                  "kv=" + std::string(fmt_name) + " (plan::pool solo ckpt_slots=" +
+                      std::to_string(solo_plan.pool.checkpoint_slots) + "): 2-turn reused=" +
+                      std::to_string(m2.reused_tokens) + "/" + std::to_string(k_turn1_tokens) +
+                      " (" + std::to_string(pct) + "%) < 99%");
+    }
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("release_matrix", [] {
+        test::TempDir tmp("seppia_release_matrix");
+        const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
+        const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+                                          {16, 16}, dummy_embed};
+        safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+
+        const std::vector<BuiltFixture> fixtures = build_all_fixtures(tmp.path());
+        SEPPIA_TEST_EQ(fixtures.size(), std::size_t{17});
+
+        CheckLog log;
+        test_invariant1_combinatorial_conservation(log, fixtures);
+        test_invariant2_feasibility_contract(log, fixtures);
+        test_invariant3_resident_moe_slot_floors(log, fixtures);
+        test_invariant4_dflash2_workspace_cap(log);
+        test_invariant5_plan_pool_slots_and_checkpoints(log);
+        test_invariant6_kvpool_all12_lifecycle(log);
+
+        std::printf("release_matrix: executed %zu coupled invariant checks, %zu failures\n",
+                    log.total_checks, log.failures.size());
+        for (const auto& f : log.failures) {
+            std::fprintf(stderr, "  [RED][%s] %s\n", f.section.c_str(), f.message.c_str());
+        }
+        SEPPIA_TEST_EQ(log.failures.size(), std::size_t{0});
+    });
+}

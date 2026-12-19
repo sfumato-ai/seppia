@@ -101,6 +101,7 @@ def step_lint() -> None:
         "scripts/test_check_serve_identity.py",
         "scripts/test_deploy_pack.py",
         "scripts/test_resplit_pack.py",
+        "scripts/test_release_gate_gpu.py",
     ]
     if sys.platform.startswith("linux"):
         self_tests.append("scripts/test_profile_mem.py")
@@ -139,13 +140,46 @@ def has_nvidia_gpu() -> bool:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Canonical pre-merge verification gate for seppia")
     ap.add_argument("--mode", choices=("lint", "cpu", "gpu", "auto"), default="auto")
-    ap.add_argument("--step", choices=("lint", "ctest-cpu", "ctest-mt", "spills", "ctest-l0", "gpu"), default=None)
+    ap.add_argument(
+        "--step",
+        choices=("lint", "ctest-cpu", "ctest-mt", "spills", "ctest-l0", "gpu", "release-gpu"),
+        default=None,
+    )
     ap.add_argument("--build", default="build", help="CMake build directory (default: build)")
     ap.add_argument("--filter", default=None, help="Optional regex passed to ctest -R / cuda sanitizers")
     ap.add_argument("--baseline", default=None, help="Optional spills ratchet baseline JSON")
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
+    ap.add_argument("--bin", dest="seppia_bin", default=None, help="seppia binary for --step release-gpu")
+    ap.add_argument("--manifest", default=None, help="Checkpoint manifest JSON for --step release-gpu")
+    ap.add_argument("--compare-baseline", default=None, help="Release baseline JSON for --step release-gpu")
+    ap.add_argument("--record-baseline", default=None, help="Write release baseline JSON for --step release-gpu")
+    ap.add_argument("--tier", choices=("quick", "release"), default="release", help="Tier for --step release-gpu")
+    ap.add_argument("--dry-run", action="store_true", help="Dry-run mode for --step release-gpu")
     args = ap.parse_args(argv)
     build_dir = Path(args.build) if Path(args.build).is_absolute() else (ROOT / args.build)
+
+    if args.step == "release-gpu":
+        if not args.manifest:
+            ap.error("--step release-gpu requires --manifest")
+        bin_path = args.seppia_bin or str(build_dir / "seppia")
+        cmd = [
+            sys.executable,
+            "scripts/release_gate_gpu.py",
+            "--bin",
+            bin_path,
+            "--manifest",
+            args.manifest,
+            "--tier",
+            args.tier,
+        ]
+        if args.compare_baseline:
+            cmd += ["--compare-baseline", args.compare_baseline]
+        if args.record_baseline:
+            cmd += ["--record-baseline", args.record_baseline]
+        if args.dry_run:
+            cmd.append("--dry-run")
+        _run(cmd)
+        return 0
 
     if args.step == "lint":
         step_lint()

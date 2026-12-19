@@ -938,6 +938,19 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu_profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu_memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
+  if(SEPPIA_ENABLE_CUDA)
+    seppia_add_test(cpu release_matrix tests/cpu/release_matrix.cpp
+      seppia_gpu_host seppia_engine_host seppia_models_common
+      seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host
+      seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
+      seppia_text nlohmann_json::nlohmann_json)
+  else()
+    seppia_add_test(cpu release_matrix tests/cpu/release_matrix.cpp
+      seppia_gpu_host seppia_engine_host seppia_models_common_host
+      seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host
+      seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
+      seppia_text nlohmann_json::nlohmann_json)
+  endif()
   seppia_add_test(cpu expert_tier_policy tests/cpu/expert_tier_policy.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu spill_moe_host tests/cpu/spill_moe_host.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu kv_math tests/cpu/kv_math.cpp seppia_gpu_host)
