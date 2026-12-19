@@ -310,56 +310,124 @@ constexpr FormatSpec expert_spec(ExpertFormat fmt) noexcept {
     return {};
 }
 
-inline std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows) noexcept {
-    if (w.data == nullptr || row_off < 0 || rows <= 0 || row_off > w.rows - rows || w.cols <= 0) {
-        return std::nullopt;
+namespace detail {
+
+constexpr std::optional<std::size_t> checked_mul_bytes(std::size_t a, std::size_t b) noexcept {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) return std::nullopt;
+    return a * b;
+}
+
+constexpr std::optional<std::size_t> dense_row_bytes(const Dense& w,
+                                                     const FormatSpec& spec) noexcept {
+    if (w.format == DenseFormat::q8_0 && w.scales != nullptr) {
+        if ((w.cols % 32) != 0) return std::nullopt;
+        return static_cast<std::size_t>(w.cols);
     }
-    if (w.layout != DenseLayout::row_major || w.row_map != nullptr ||
+    if (spec.allows_tail_cols) {
+        if ((w.cols % 16) != 0) return std::nullopt;
+        return static_cast<std::size_t>(w.cols);
+    }
+    if (spec.qk <= 0 || (w.cols % spec.qk) != 0) return std::nullopt;
+    return checked_mul_bytes(static_cast<std::size_t>(w.cols / spec.qk), spec.block_bytes);
+}
+
+constexpr std::optional<std::size_t> dense_scale_row_bytes(const Dense& w) noexcept {
+    switch (w.format) {
+        case DenseFormat::fp8:
+        case DenseFormat::int8:
+            return sizeof(float);
+        case DenseFormat::int4:
+            if (w.group_elems != 128 && w.group_elems != 32) return std::nullopt;
+            return static_cast<std::size_t>(w.cols / w.group_elems) * sizeof(uint16_t);
+        case DenseFormat::q8_0:
+            return static_cast<std::size_t>(w.cols / 32) * sizeof(uint16_t);
+        case DenseFormat::mxfp8:
+        case DenseFormat::mxfp8_block32:
+            return (static_cast<std::size_t>(w.cols) + 31u) / 32u;
+        case DenseFormat::fp8_block:
+            return ((static_cast<std::size_t>(w.cols) + 127u) / 128u) * sizeof(float);
+        case DenseFormat::nvfp4:
+            return static_cast<std::size_t>(w.cols / 16);
+        default:
+            return std::nullopt;
+    }
+}
+
+}  // namespace detail
+
+inline std::optional<Dense> slice_rows(const Dense& w, int row_off, int rows,
+                                       bool allow_null_data = false) noexcept {
+    if ((!allow_null_data && w.data == nullptr) || row_off < 0 || rows <= 0 || w.rows <= 0 ||
+        w.cols <= 0 || row_off > w.rows - rows || w.row_map != nullptr || w.strip_map != nullptr ||
         w.format == DenseFormat::exl3) {
         return std::nullopt;
     }
     const FormatSpec spec = dense_spec(w.format);
-    if (spec.group_rows > 1 && (row_off % spec.group_rows) != 0) return std::nullopt;
-
-    std::size_t row_bytes = 0;
-    if (w.format == DenseFormat::q8_0 && w.scales != nullptr) {
-        if ((w.cols % 32) != 0) return std::nullopt;
-        row_bytes = static_cast<std::size_t>(w.cols);
-    } else if (spec.allows_tail_cols) {
-        if ((w.cols % 16) != 0) return std::nullopt;
-        row_bytes = static_cast<std::size_t>(w.cols);
-    } else {
-        if (spec.qk <= 0 || (w.cols % spec.qk) != 0) return std::nullopt;
-        row_bytes = static_cast<std::size_t>(w.cols / spec.qk) * spec.block_bytes;
-    }
-
     Dense out = w;
     out.rows = rows;
-    out.data = static_cast<const uint8_t*>(w.data) + static_cast<std::size_t>(row_off) * row_bytes;
-    if (w.scales != nullptr) {
-        std::size_t sc_row_bytes = 0;
-        if (w.format == DenseFormat::fp8 || w.format == DenseFormat::int8) {
-            sc_row_bytes = sizeof(float);
-        } else if (w.format == DenseFormat::int4) {
-            sc_row_bytes = static_cast<std::size_t>(w.cols / 128) * sizeof(uint16_t);
-        } else if (w.format == DenseFormat::q8_0) {
-            sc_row_bytes = static_cast<std::size_t>(w.cols / 32) * sizeof(uint16_t);
-        } else if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
-            sc_row_bytes = static_cast<std::size_t>((w.cols + 31) / 32);
-        } else if (w.format == DenseFormat::fp8_block) {
-            sc_row_bytes = static_cast<std::size_t>((w.cols + 127) / 128) * sizeof(float);
-        } else if (w.format == DenseFormat::nvfp4) {
-            sc_row_bytes = static_cast<std::size_t>(w.cols / 16);
-        } else {
+    out.swizzled_scales = nullptr;
+
+    if (w.layout == DenseLayout::s8tc_16x32) {
+        if (w.scales != nullptr || w.zeros != nullptr || w.group_elems != 0 ||
+            spec.s8tc_tile_bytes == 0 || (w.cols % 32) != 0 || (w.cols % spec.qk) != 0 ||
+            (row_off % 16) != 0 || (rows % 16) != 0) {
             return std::nullopt;
         }
-        const std::size_t sc_row_off = static_cast<std::size_t>(row_off / spec.group_rows);
-        out.scales = static_cast<const uint8_t*>(w.scales) + sc_row_off * sc_row_bytes;
+        const auto row_tile_bytes =
+            detail::checked_mul_bytes(static_cast<std::size_t>(w.cols / 32), spec.s8tc_tile_bytes);
+        if (!row_tile_bytes.has_value()) return std::nullopt;
+        const auto data_off_bytes =
+            detail::checked_mul_bytes(static_cast<std::size_t>(row_off / 16), *row_tile_bytes);
+        if (!data_off_bytes.has_value()) return std::nullopt;
+        if (w.data != nullptr) out.data = static_cast<const uint8_t*>(w.data) + *data_off_bytes;
+        return out;
+    }
+    if (w.layout != DenseLayout::row_major || spec.block_bytes == 0) return std::nullopt;
+    if (spec.group_rows > 1 && (row_off % spec.group_rows) != 0) return std::nullopt;
+    if (w.format == DenseFormat::int4) {
+        if ((w.group_elems != 128 && w.group_elems != 32) ||
+            (w.zeros != nullptr && w.group_elems != 128)) {
+            return std::nullopt;
+        }
+    } else if (w.group_elems != 0 || w.zeros != nullptr) {
+        return std::nullopt;
+    }
+    if (w.data != nullptr && spec.needs_scales && w.scales == nullptr) return std::nullopt;
+    if (!spec.needs_scales && w.format != DenseFormat::q8_0 && w.scales != nullptr) {
+        return std::nullopt;
+    }
+
+    const auto row_bytes = detail::dense_row_bytes(w, spec);
+    if (!row_bytes.has_value()) return std::nullopt;
+    const auto data_off_bytes =
+        detail::checked_mul_bytes(static_cast<std::size_t>(row_off), *row_bytes);
+    if (!data_off_bytes.has_value()) return std::nullopt;
+    if (w.data != nullptr) out.data = static_cast<const uint8_t*>(w.data) + *data_off_bytes;
+
+    if (w.scales != nullptr) {
+        const auto scale_row_bytes = detail::dense_scale_row_bytes(w);
+        if (!scale_row_bytes.has_value()) return std::nullopt;
+        const auto scale_off_bytes = detail::checked_mul_bytes(
+            static_cast<std::size_t>(row_off / spec.group_rows), *scale_row_bytes);
+        if (!scale_off_bytes.has_value()) return std::nullopt;
+        out.scales = static_cast<const uint8_t*>(w.scales) + *scale_off_bytes;
     }
     if (w.zeros != nullptr) {
-        if (w.format != DenseFormat::int4) return std::nullopt;
-        const std::size_t zstride = static_cast<std::size_t>(((w.cols / 128) + 1) / 2);
-        out.zeros = static_cast<const uint8_t*>(w.zeros) + static_cast<std::size_t>(row_off) * zstride;
+        const std::size_t zero_row_bytes = (static_cast<std::size_t>(w.cols / 128) + 1u) / 2u;
+        const auto zero_off_bytes =
+            detail::checked_mul_bytes(static_cast<std::size_t>(row_off), zero_row_bytes);
+        if (!zero_off_bytes.has_value()) return std::nullopt;
+        out.zeros = static_cast<const uint8_t*>(w.zeros) + *zero_off_bytes;
+    }
+    if (w.format == DenseFormat::mxfp8 && w.swizzled_scales != nullptr && (row_off % 128) == 0 &&
+        (rows % 128) == 0) {
+        const std::size_t sf_col_tiles = (static_cast<std::size_t>(w.cols / 32) + 3u) / 4u;
+        const auto tile_row_bytes = detail::checked_mul_bytes(sf_col_tiles, std::size_t{512});
+        if (!tile_row_bytes.has_value()) return std::nullopt;
+        const auto swizzled_off_bytes =
+            detail::checked_mul_bytes(static_cast<std::size_t>(row_off / 128), *tile_row_bytes);
+        if (!swizzled_off_bytes.has_value()) return std::nullopt;
+        out.swizzled_scales = static_cast<const uint8_t*>(w.swizzled_scales) + *swizzled_off_bytes;
     }
     return out;
 }

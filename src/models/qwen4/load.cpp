@@ -3059,8 +3059,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                                          hidden, false);
                     if (lw.gdn.qkv_z.data != nullptr) {
                         const auto qkvz_slice =
-                            slice_dense_rows(lw.gdn.qkv_z, 0, gdn_qkv_dim + gdn_val_dim);
-                        const auto ba_slice = slice_dense_rows(
+                            weights::slice_rows(lw.gdn.qkv_z, 0, gdn_qkv_dim + gdn_val_dim);
+                        const auto ba_slice = weights::slice_rows(
                             lw.gdn.qkv_z, gdn_qkv_dim + gdn_val_dim, 2 * gdn_v_heads);
                         SEPPIA_CHECK(qkvz_slice.has_value() && ba_slice.has_value(),
                                      "qwen4 load: failed to slice stacked gdn.qkv_z_ba");
@@ -3117,9 +3117,9 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                                                           {lp + "in_proj_a.weight", gdn_v_heads}},
                                                          hidden);
                     const auto qkvz_slice =
-                        slice_dense_rows(lw.gdn.qkv_z, 0, gdn_qkv_dim + gdn_val_dim);
-                    const auto ba_slice =
-                        slice_dense_rows(lw.gdn.qkv_z, gdn_qkv_dim + gdn_val_dim, 2 * gdn_v_heads);
+                        weights::slice_rows(lw.gdn.qkv_z, 0, gdn_qkv_dim + gdn_val_dim);
+                    const auto ba_slice = weights::slice_rows(
+                        lw.gdn.qkv_z, gdn_qkv_dim + gdn_val_dim, 2 * gdn_v_heads);
                     SEPPIA_CHECK(qkvz_slice.has_value() && ba_slice.has_value(),
                                  "qwen4 load: failed to slice stacked gdn.ba");
                     lw.gdn.ba = *ba_slice;

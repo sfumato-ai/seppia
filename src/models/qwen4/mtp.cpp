@@ -83,75 +83,6 @@ int resolve_mtp_vocab_override(int vocab) {
     return std::clamp(env_vocab, lo, vocab);
 }
 
-std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int row_off,
-                                                   int rows) noexcept {
-    if (w.data == nullptr || w.row_map != nullptr || row_off < 0 || rows <= 0 ||
-        row_off + rows > w.rows) {
-        return std::nullopt;
-    }
-    std::size_t row_bytes = 0;
-    std::size_t scale_row_bytes = 0;
-    switch (w.format) {
-        case weights::DenseFormat::bf16:
-            if (w.scales != nullptr) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols) * sizeof(uint16_t);
-            break;
-        case weights::DenseFormat::fp8:
-        case weights::DenseFormat::int8:
-            if (w.scales == nullptr) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols);
-            scale_row_bytes = sizeof(float);
-            break;
-        case weights::DenseFormat::mxfp8:
-            if (w.scales == nullptr || (w.cols % 32) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols);
-            scale_row_bytes = static_cast<std::size_t>(w.cols / 32);
-            break;
-        case weights::DenseFormat::q2_k:
-            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols / 256) * 84u;
-            break;
-        case weights::DenseFormat::q3_k:
-            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols / 256) * 110u;
-            break;
-        case weights::DenseFormat::q4_k:
-            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols / 256) * 144u;
-            break;
-        case weights::DenseFormat::q5_k:
-            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols / 256) * 176u;
-            break;
-        case weights::DenseFormat::q6_k:
-            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols / 256) * 210u;
-            break;
-        case weights::DenseFormat::iq4_xs:
-            if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols / 256) * 136u;
-            break;
-        case weights::DenseFormat::q8_0:
-            if (w.scales != nullptr || (w.cols % 32) != 0) return std::nullopt;
-            row_bytes = static_cast<std::size_t>(w.cols / 32) * 34u;
-            break;
-        default:
-            return std::nullopt;
-    }
-    const auto* base = static_cast<const std::byte*>(w.data);
-    const std::size_t byte_off = static_cast<std::size_t>(row_off) * row_bytes;
-    if ((reinterpret_cast<std::uintptr_t>(base + byte_off) & 3u) != 0u) return std::nullopt;
-    weights::Dense out = w;
-    out.data = base + byte_off;
-    out.rows = rows;
-    out.swizzled_scales = nullptr;
-    if (scale_row_bytes > 0) {
-        out.scales = static_cast<const std::byte*>(w.scales) +
-                     static_cast<std::size_t>(row_off) * scale_row_bytes;
-    }
-    return out;
-}
-
 draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
     draft::Proposal p{};
     p.mode = draft::Mode::greedy_only;
@@ -645,7 +576,7 @@ void MtpDrafter::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     const int qg_dim = rt_.model_.q_heads * head_dim * 2;
     const int kv_dim = kv_heads * head_dim;
     const auto kv_slice = (lw.qsa.qkv.data != nullptr)
-                              ? try_slice_dense_rows(lw.qsa.qkv, qg_dim, 2 * kv_dim)
+                              ? weights::slice_rows(lw.qsa.qkv, qg_dim, 2 * kv_dim)
                               : std::nullopt;
     const bool want_kv_q8 =
         kv_slice.has_value()
@@ -744,7 +675,7 @@ void MtpDrafter::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
     const int qg_dim = rt_.model_.q_heads * head_dim * 2;
     const int kv_dim = kv_heads * head_dim;
     const auto kv_slice = (lw.qsa.qkv.data != nullptr)
-                              ? try_slice_dense_rows(lw.qsa.qkv, qg_dim, 2 * kv_dim)
+                              ? weights::slice_rows(lw.qsa.qkv, qg_dim, 2 * kv_dim)
                               : std::nullopt;
     const bool want_kv_q8 =
         kv_slice.has_value()

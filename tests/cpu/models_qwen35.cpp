@@ -355,7 +355,7 @@ void test_mxfp8_slice_dense_rows() {
     w.cols = 2048;
     w.format = weights::DenseFormat::mxfp8;
 
-    const auto ba = q35::slice_dense_rows(w, 12288, 64);
+    const auto ba = weights::slice_rows(w, 12288, 64);
     SEPPIA_TEST_CHECK(ba.has_value());
     SEPPIA_TEST_EQ(ba->rows, 64);
     SEPPIA_TEST_EQ(ba->cols, 2048);
@@ -364,7 +364,7 @@ void test_mxfp8_slice_dense_rows() {
                    static_cast<const void*>(scales.data() + std::size_t{12288} * (2048u / 32u)));
     SEPPIA_TEST_CHECK(ba->swizzled_scales == nullptr);
 
-    const auto kv = q35::slice_dense_rows(w, 8192, 1024);
+    const auto kv = weights::slice_rows(w, 8192, 1024);
     SEPPIA_TEST_CHECK(kv.has_value());
     SEPPIA_TEST_EQ(kv->rows, 1024);
     SEPPIA_TEST_EQ(kv->swizzled_scales,

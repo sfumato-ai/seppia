@@ -14,6 +14,309 @@
 #include <string>
 #include <vector>
 
+namespace {
+
+void test_slice_rows_exhaustive() {
+    using namespace seppia::weights;
+
+    const std::vector<uint8_t> data_buf(std::size_t{4096} * 512u, 0u);
+    const std::vector<uint8_t> scale_buf(std::size_t{4096} * 64u, 0u);
+    const std::vector<uint8_t> zero_buf(std::size_t{4096} * 16u, 0u);
+    const std::vector<uint8_t> swz_buf(std::size_t{16} * 16u * 512u, 0u);
+    const int32_t dummy_map[4]{0, 1, 2, 3};
+
+    std::size_t covered_formats = 0;
+    for (const auto& [name, fmt] : k_dense_names) {
+        (void)name;
+        ++covered_formats;
+        const FormatSpec spec = dense_spec(fmt);
+
+        Dense w{};
+        w.data = data_buf.data();
+        w.swizzled_scales = swz_buf.data();
+        w.format = fmt;
+
+        if (fmt == DenseFormat::exl3) {
+            w.scales = scale_buf.data();
+            w.zeros = zero_buf.data();
+            w.rows = 256;
+            w.cols = 256;
+            w.group_elems = 128;
+            SEPPIA_TEST_CHECK(!slice_rows(w, 0, 128).has_value());
+            SEPPIA_TEST_CHECK(!slice_rows(w, 128, 128).has_value());
+            continue;
+        }
+
+        if (fmt == DenseFormat::bf16) {
+            w.rows = 16;
+            w.cols = 64;
+            const auto sl = slice_rows(w, 3, 5);
+            SEPPIA_TEST_CHECK(sl.has_value());
+            SEPPIA_TEST_EQ(sl->rows, 5);
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 64 * 2});
+            SEPPIA_TEST_CHECK(sl->scales == nullptr);
+            SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
+            Dense bad_scales = w;
+            bad_scales.scales = scale_buf.data();
+            SEPPIA_TEST_CHECK(!slice_rows(bad_scales, 0, 4).has_value());
+            continue;
+        }
+
+        if (fmt == DenseFormat::fp8 || fmt == DenseFormat::int8) {
+            w.rows = 16;
+            w.cols = 64;
+            SEPPIA_TEST_CHECK(!slice_rows(w, 2, 4).has_value());
+            w.scales = scale_buf.data();
+            const auto sl = slice_rows(w, 3, 5);
+            SEPPIA_TEST_CHECK(sl.has_value());
+            SEPPIA_TEST_EQ(sl->rows, 5);
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 64});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->scales) - scale_buf.data(),
+                           std::ptrdiff_t{3 * 4});
+            SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
+            continue;
+        }
+
+        if (fmt == DenseFormat::int4) {
+            w.rows = 16;
+            w.cols = 384;
+            w.scales = scale_buf.data();
+            w.group_elems = 128;
+            const auto sym128 = slice_rows(w, 3, 5);
+            SEPPIA_TEST_CHECK(sym128.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sym128->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 192});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sym128->scales) - scale_buf.data(),
+                           std::ptrdiff_t{3 * 3 * 2});
+            SEPPIA_TEST_CHECK(sym128->zeros == nullptr);
+            SEPPIA_TEST_CHECK(sym128->swizzled_scales == nullptr);
+            SEPPIA_TEST_EQ(sym128->group_elems, 128);
+
+            Dense asym128 = w;
+            asym128.zeros = zero_buf.data();
+            const auto az = slice_rows(asym128, 3, 5);
+            SEPPIA_TEST_CHECK(az.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(az->zeros) - zero_buf.data(),
+                           std::ptrdiff_t{3 * 2});
+
+            Dense sym32 = w;
+            sym32.group_elems = 32;
+            const auto s32 = slice_rows(sym32, 3, 5);
+            SEPPIA_TEST_CHECK(s32.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(s32->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 192});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(s32->scales) - scale_buf.data(),
+                           std::ptrdiff_t{3 * 12 * 2});
+            SEPPIA_TEST_EQ(s32->group_elems, 32);
+
+            Dense bad_g32_zeros = sym32;
+            bad_g32_zeros.zeros = zero_buf.data();
+            SEPPIA_TEST_CHECK(!slice_rows(bad_g32_zeros, 0, 4).has_value());
+
+            Dense bad_grp = w;
+            bad_grp.group_elems = 64;
+            SEPPIA_TEST_CHECK(!slice_rows(bad_grp, 0, 4).has_value());
+            bad_grp.group_elems = 0;
+            SEPPIA_TEST_CHECK(!slice_rows(bad_grp, 0, 4).has_value());
+            continue;
+        }
+
+        if (fmt == DenseFormat::q8_0) {
+            w.rows = 16;
+            w.cols = 96;
+            const auto packed = slice_rows(w, 3, 5);
+            SEPPIA_TEST_CHECK(packed.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(packed->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 3 * 34});
+            SEPPIA_TEST_CHECK(packed->scales == nullptr);
+            SEPPIA_TEST_CHECK(packed->swizzled_scales == nullptr);
+
+            Dense split = w;
+            split.scales = scale_buf.data();
+            const auto sp = slice_rows(split, 3, 5);
+            SEPPIA_TEST_CHECK(sp.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sp->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 96});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sp->scales) - scale_buf.data(),
+                           std::ptrdiff_t{3 * 3 * 2});
+            SEPPIA_TEST_CHECK(sp->swizzled_scales == nullptr);
+            continue;
+        }
+
+        if (fmt == DenseFormat::nvfp4) {
+            w.rows = 16;
+            w.cols = 64;
+            w.global_scale = 0.375f;
+            SEPPIA_TEST_CHECK(!slice_rows(w, 2, 4).has_value());
+            w.scales = scale_buf.data();
+            const auto sl = slice_rows(w, 3, 5);
+            SEPPIA_TEST_CHECK(sl.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 32});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->scales) - scale_buf.data(),
+                           std::ptrdiff_t{3 * 4});
+            SEPPIA_TEST_EQ(sl->global_scale, 0.375f);
+            SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
+            continue;
+        }
+
+        if (fmt == DenseFormat::mxfp8) {
+            w.rows = 512;
+            w.cols = 256;
+            SEPPIA_TEST_CHECK(!slice_rows(w, 0, 128).has_value());
+            w.scales = scale_buf.data();
+
+            const auto unaligned = slice_rows(w, 3, 5);
+            SEPPIA_TEST_CHECK(unaligned.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(unaligned->data) - data_buf.data(),
+                           std::ptrdiff_t{3 * 256});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(unaligned->scales) - scale_buf.data(),
+                           std::ptrdiff_t{3 * 8});
+            SEPPIA_TEST_CHECK(unaligned->swizzled_scales == nullptr);
+
+            const auto aligned = slice_rows(w, 128, 256);
+            SEPPIA_TEST_CHECK(aligned.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(aligned->swizzled_scales) - swz_buf.data(),
+                           std::ptrdiff_t{1 * 2 * 512});
+
+            const auto bad_rows = slice_rows(w, 128, 64);
+            SEPPIA_TEST_CHECK(bad_rows.has_value());
+            SEPPIA_TEST_CHECK(bad_rows->swizzled_scales == nullptr);
+            continue;
+        }
+
+        if (fmt == DenseFormat::mxfp8_block32) {
+            w.rows = 96;
+            w.cols = 48;
+            w.scales = scale_buf.data();
+            SEPPIA_TEST_CHECK(!slice_rows(w, 1, 16).has_value());
+            const auto sl = slice_rows(w, 32, 17);
+            SEPPIA_TEST_CHECK(sl.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
+                           std::ptrdiff_t{32 * 48});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->scales) - scale_buf.data(),
+                           std::ptrdiff_t{1 * 2});
+            SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
+            continue;
+        }
+
+        if (fmt == DenseFormat::fp8_block) {
+            w.rows = 256;
+            w.cols = 144;
+            w.scales = scale_buf.data();
+            SEPPIA_TEST_CHECK(!slice_rows(w, 64, 64).has_value());
+            const auto sl = slice_rows(w, 128, 33);
+            SEPPIA_TEST_CHECK(sl.has_value());
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
+                           std::ptrdiff_t{128 * 144});
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->scales) - scale_buf.data(),
+                           std::ptrdiff_t{1 * 2 * 4});
+            SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
+            continue;
+        }
+
+        w.rows = 16;
+        w.cols = spec.qk * 2;
+        const auto sl = slice_rows(w, 3, 5);
+        SEPPIA_TEST_CHECK(sl.has_value());
+        SEPPIA_TEST_EQ(sl->rows, 5);
+        SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
+                       static_cast<std::ptrdiff_t>(std::size_t{3} * 2u * spec.block_bytes));
+        SEPPIA_TEST_CHECK(sl->scales == nullptr);
+        SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
+
+        Dense bad_cols = w;
+        bad_cols.cols = spec.qk + 1;
+        SEPPIA_TEST_CHECK(!slice_rows(bad_cols, 0, 2).has_value());
+
+        Dense bad_scales = w;
+        bad_scales.scales = scale_buf.data();
+        SEPPIA_TEST_CHECK(!slice_rows(bad_scales, 0, 2).has_value());
+    }
+    SEPPIA_TEST_EQ(covered_formats, k_dense_names.size());
+
+    for (const auto& [name, fmt] : k_dense_names) {
+        (void)name;
+        const FormatSpec spec = dense_spec(fmt);
+        Dense w{};
+        w.data = data_buf.data();
+        w.swizzled_scales = swz_buf.data();
+        w.rows = 64;
+        w.cols = 256;
+        w.format = fmt;
+        w.layout = DenseLayout::s8tc_16x32;
+        if (spec.s8tc_tile_bytes == 0) {
+            SEPPIA_TEST_CHECK(!slice_rows(w, 0, 16).has_value());
+        } else {
+            const auto sl = slice_rows(w, 16, 32);
+            SEPPIA_TEST_CHECK(sl.has_value());
+            SEPPIA_TEST_EQ(sl->rows, 32);
+            SEPPIA_TEST_EQ(static_cast<const uint8_t*>(sl->data) - data_buf.data(),
+                           static_cast<std::ptrdiff_t>(std::size_t{8} * spec.s8tc_tile_bytes));
+            SEPPIA_TEST_CHECK(sl->swizzled_scales == nullptr);
+            SEPPIA_TEST_CHECK(!slice_rows(w, 8, 16).has_value());
+            SEPPIA_TEST_CHECK(!slice_rows(w, 16, 8).has_value());
+        }
+    }
+
+    {
+        Dense null_w{};
+        null_w.rows = 64;
+        null_w.cols = 256;
+        null_w.format = DenseFormat::int4;
+        null_w.group_elems = 32;
+        SEPPIA_TEST_CHECK(!slice_rows(null_w, 16, 32).has_value());
+        const auto sl = slice_rows(null_w, 16, 32, true);
+        SEPPIA_TEST_CHECK(sl.has_value());
+        SEPPIA_TEST_CHECK(sl->data == nullptr);
+        SEPPIA_TEST_CHECK(sl->scales == nullptr);
+        SEPPIA_TEST_EQ(sl->rows, 32);
+        SEPPIA_TEST_EQ(sl->group_elems, 32);
+    }
+
+    {
+        Dense base{};
+        base.data = data_buf.data();
+        base.rows = 32;
+        base.cols = 256;
+        base.format = DenseFormat::bf16;
+        SEPPIA_TEST_CHECK(!slice_rows(base, -1, 4).has_value());
+        SEPPIA_TEST_CHECK(!slice_rows(base, 0, 0).has_value());
+        SEPPIA_TEST_CHECK(!slice_rows(base, 0, -4).has_value());
+        SEPPIA_TEST_CHECK(!slice_rows(base, 30, 4).has_value());
+        SEPPIA_TEST_CHECK(!slice_rows(base, std::numeric_limits<int>::max(), 1).has_value());
+        SEPPIA_TEST_CHECK(!slice_rows(base, 0, std::numeric_limits<int>::max()).has_value());
+
+        Dense mapped = base;
+        mapped.row_map = dummy_map;
+        SEPPIA_TEST_CHECK(!slice_rows(mapped, 0, 4).has_value());
+
+        Dense stripped = base;
+        stripped.strip_map = dummy_map;
+        SEPPIA_TEST_CHECK(!slice_rows(stripped, 0, 4).has_value());
+
+        Dense bad_zeros = base;
+        bad_zeros.zeros = zero_buf.data();
+        SEPPIA_TEST_CHECK(!slice_rows(bad_zeros, 0, 4).has_value());
+
+        Dense bad_group = base;
+        bad_group.group_elems = 128;
+        SEPPIA_TEST_CHECK(!slice_rows(bad_group, 0, 4).has_value());
+
+        Dense bad_fmt = base;
+        bad_fmt.format = static_cast<DenseFormat>(255);
+        SEPPIA_TEST_CHECK(!slice_rows(bad_fmt, 0, 4).has_value());
+
+        Dense bad_layout = base;
+        bad_layout.layout = static_cast<DenseLayout>(99);
+        SEPPIA_TEST_CHECK(!slice_rows(bad_layout, 0, 4).has_value());
+    }
+}
+
+}  // namespace
+
 int main() {
     return seppia::test::run("weights_policy", [] {
     using namespace seppia;
@@ -580,6 +883,8 @@ int main() {
         static_assert(!can_repack_dense_to_fp8(DenseFormat::fp8));
         static_assert(!can_repack_dense_to_fp8(DenseFormat::int4));
     }
+
+    test_slice_rows_exhaustive();
 
     });
 }

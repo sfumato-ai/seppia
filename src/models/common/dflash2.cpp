@@ -175,52 +175,6 @@ void linear_add_to(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bflo
     lin.add_to(c, x, h);
 }
 
-weights::Dense slice_dense_rows(const weights::Dense& src, int row_begin, int row_count) {
-    SEPPIA_CHECK(row_begin >= 0 && row_count > 0 && row_begin + row_count <= src.rows,
-                 "dflash2: dense row slice out of range");
-    weights::Dense out = src;
-    out.rows = row_count;
-    if (src.format == weights::DenseFormat::bf16) {
-        if (src.data != nullptr) {
-            const auto* base = static_cast<const std::byte*>(src.data);
-            out.data = base + static_cast<std::size_t>(row_begin) *
-                                  static_cast<std::size_t>(src.cols) * sizeof(uint16_t);
-        }
-        out.scales = nullptr;
-    } else if (src.format == weights::DenseFormat::int8 ||
-               src.format == weights::DenseFormat::fp8) {
-        if (src.data != nullptr) {
-            const auto* base = static_cast<const std::byte*>(src.data);
-            out.data = base + static_cast<std::size_t>(row_begin) *
-                                  static_cast<std::size_t>(src.cols);
-        }
-        if (src.scales != nullptr) {
-            const auto* sc = static_cast<const float*>(src.scales);
-            out.scales = sc + row_begin;
-        }
-    } else if (src.format == weights::DenseFormat::int4) {
-        SEPPIA_CHECK((src.group_elems == 128 || src.group_elems == 32) &&
-                         (src.cols % 128) == 0 && src.zeros == nullptr,
-                     "dflash2: int4 row slice requires symmetric group-32 or group-128 weights");
-        if (src.data != nullptr) {
-            const auto* base = static_cast<const std::byte*>(src.data);
-            out.data = base + static_cast<std::size_t>(row_begin) *
-                                  (static_cast<std::size_t>(src.cols) / 2u);
-        }
-        if (src.scales != nullptr) {
-            const auto* sc = static_cast<const uint16_t*>(src.scales);
-            out.scales = sc + static_cast<std::size_t>(row_begin) *
-                                  (static_cast<std::size_t>(src.cols) /
-                                   static_cast<std::size_t>(src.group_elems));
-        }
-        out.zeros = nullptr;
-        out.group_elems = src.group_elems;
-    } else {
-        throw std::invalid_argument("dflash2: unsupported weight format for row slice");
-    }
-    return out;
-}
-
 void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
              nn::Tensor<__nv_bfloat16> out, bool add_to_out) {
     const int inter = mlp.hidden_features();
@@ -240,14 +194,17 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         mlp.fc1.w.rows == 2 * inter && x.rows >= 1 &&
         x.rows <= seppia::kernels::dense::k_max_batch_decode_m &&
         (mlp.fc1.w.cols & 255) == 0) {
+        std::optional<weights::Dense> w_gate;
+        std::optional<weights::Dense> w_up;
         const bool can_fused = [&]() {
             if (c.is_measuring()) {
                 return x.rows <= 2 || x.rows > seppia::kernels::dense::k_max_decode_m ||
                        ((inter + 15) / 16) <= 512;
             }
-            const weights::Dense w_gate = slice_dense_rows(mlp.fc1.w, 0, inter);
-            const weights::Dense w_up = slice_dense_rows(mlp.fc1.w, inter, inter);
-            return seppia::kernels::dense::supports_gemv_swiglu(w_gate, w_up, x.rows);
+            w_gate = weights::slice_rows(mlp.fc1.w, 0, inter);
+            w_up = weights::slice_rows(mlp.fc1.w, inter, inter);
+            return w_gate.has_value() && w_up.has_value() &&
+                   seppia::kernels::dense::supports_gemv_swiglu(*w_gate, *w_up, x.rows);
         }();
         if (can_fused) {
             auto scope = c.scope();
@@ -255,10 +212,8 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
             if (!c.is_measuring()) {
                 SEPPIA_CHECK(mlp.fc1.facts != nullptr && mlp.fc1.paths != nullptr,
                              "dflash2::mlp_run: missing gpu facts/paths");
-                const weights::Dense w_gate = slice_dense_rows(mlp.fc1.w, 0, inter);
-                const weights::Dense w_up = slice_dense_rows(mlp.fc1.w, inter, inter);
                 seppia::kernels::dense::gemv_swiglu_bf16_prepared(
-                    x.data, x.rows, mlp.fc1.in_features(), w_gate, w_up, act_buf.data,
+                    x.data, x.rows, mlp.fc1.in_features(), *w_gate, *w_up, act_buf.data,
                     *mlp.fc1.facts, *mlp.fc1.paths, c.stream);
             }
             if (add_to_out) linear_add_to(mlp.fc2, c, act_buf, out);
@@ -1652,7 +1607,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                            stage, uploader, stream);
 
         ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, ctx_proj_fmt, &facts_, &paths_);
-        ly.kv_proj.w = slice_dense_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
+        const auto kv_slice = weights::slice_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
+        SEPPIA_CHECK(kv_slice.has_value(), "dflash2: failed to slice kv_proj from qkv_proj");
+        ly.kv_proj.w = *kv_slice;
 
         ly.o_proj = make_linear_desc(hidden, q_dim, heavy_fmt, &facts_, &paths_, heavy_grp);
         ly.o_proj.w = load_dense_matrix(require_tensor(bundle, pfx + "self_attn.o_proj.weight"),

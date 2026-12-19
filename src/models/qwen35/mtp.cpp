@@ -353,7 +353,7 @@ void MtpDrafter::emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
     const int qg_dim = q_heads * head_dim * 2;
     const int kv_dim = kv_heads * head_dim;
     const auto kv_slice =
-        aw.has_fused_qkv() ? slice_dense_rows(aw.qkv, qg_dim, 2 * kv_dim) : std::nullopt;
+        aw.has_fused_qkv() ? weights::slice_rows(aw.qkv, qg_dim, 2 * kv_dim) : std::nullopt;
 
     nn::Tensor<__nv_bfloat16> k{};
     nn::Tensor<__nv_bfloat16> v{};

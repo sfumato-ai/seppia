@@ -895,8 +895,8 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
         return plan;
     }
     if (hc.has_merged_down_inject()) {
-        const auto d_slice = slice_dense_rows(hc.down_inject, 0, hc_lowrank);
-        const auto i_slice = slice_dense_rows(hc.down_inject, hc_lowrank, hc_count);
+        const auto d_slice = weights::slice_rows(hc.down_inject, 0, hc_lowrank);
+        const auto i_slice = weights::slice_rows(hc.down_inject, hc_lowrank, hc_count);
         if (need_inject && d_slice && i_slice &&
             kernels_q4::supports_hc_read_inject(*i_slice, hc_count, hidden)) {
             plan.down_w = *d_slice;
@@ -2056,7 +2056,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     const int idx_k_dim = d.idx_kv_heads * d.idx_hd;
     const bool merged_idx_qk = (lw.qsa.idx_qk.data != nullptr);
     const auto idx_k_slice = (merged_idx_qk && !need_idx_q)
-                                 ? slice_dense_rows(lw.qsa.idx_qk, idx_q_dim, idx_k_dim)
+                                 ? weights::slice_rows(lw.qsa.idx_qk, idx_q_dim, idx_k_dim)
                                  : std::nullopt;
     const bool run_merged_idx_qk = merged_idx_qk && !idx_k_slice.has_value();
     const weights::Dense& idx_k_w = idx_k_slice.has_value() ? *idx_k_slice : lw.qsa.idx_k;
