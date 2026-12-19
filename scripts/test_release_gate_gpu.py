@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_gate_gpu as gate  # noqa: E402
@@ -305,6 +308,249 @@ class ReleaseGateGpuTests(unittest.TestCase):
                 self.assertEqual(resolved["qwen4_iq4xs"], tmp / "q4.gguf")
             finally:
                 os.environ.pop("SEPPIA_TEST_MODELS_DIR", None)
+
+    def test_a2_qwen36_dflash2_slot_and_discovery(self) -> None:
+        a2_spec = next(s for s in gate.CASE_SPECS if s["id"] == "A2_kv_fp8_reuse")
+        self.assertEqual(a2_spec["optional_slots"], ("qwen36_dflash2",))
+
+        with tempfile.TemporaryDirectory(prefix="seppia_test_a2_") as tmp_s:
+            tmp = Path(tmp_s)
+            q36_dir = tmp / "Qwen3.6-35B-A3B-FP8"
+            q4_df = tmp / "Qwen4-DFlash2"
+            q36_dir.mkdir()
+            q4_df.mkdir()
+
+            # Without qwen36_dflash2 (even when qwen4_dflash2 exists), MUST use --drafter none
+            args_none = gate.build_a2_args({"qwen36_fp8_or_nvfp4": q36_dir, "qwen4_dflash2": q4_df})
+            self.assertEqual(args_none[:2], ["--drafter", "none"])
+            self.assertNotIn(str(q4_df), args_none)
+
+            # Auto-discover sibling matching Qwen3.6*DFlash*
+            sibling_df = tmp / "Qwen3.6-35B-A3B-DFlash2"
+            sibling_df.mkdir()
+            args_disc = gate.build_a2_args({"qwen36_fp8_or_nvfp4": q36_dir, "qwen4_dflash2": q4_df})
+            self.assertEqual(args_disc[:4], ["--drafter", "dflash2", "--drafter-path", str(sibling_df)])
+
+            # Explicit qwen36_dflash2 manifest slot takes priority over sibling discovery
+            explicit_df = tmp / "custom_q36_drafter"
+            explicit_df.mkdir()
+            args_exp = gate.build_a2_args(
+                {
+                    "qwen36_fp8_or_nvfp4": q36_dir,
+                    "qwen36_dflash2": explicit_df,
+                    "qwen4_dflash2": q4_df,
+                }
+            )
+            self.assertEqual(args_exp[:4], ["--drafter", "dflash2", "--drafter-path", str(explicit_df)])
+
+    def test_b1_b2_tight_vram_allowed_warns_fail_closed(self) -> None:
+        base_b1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"]))
+        allowed_warns = [
+            "auto_embed_host(x1: embeddings placed on pinned host RAM by memory planner); "
+            "spill_mode_gpu_fallback(x1: hybrid->gpu)",
+            "auto_embed_host(x1)",
+            "spill_mode_gpu_fallback(x1)",
+        ]
+        for cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
+            m = dict(base_b1, perf_warns=allowed_warns)
+            self.assertEqual(gate.evaluate_case_floors(cid, m), [])
+
+            mixed = dict(
+                base_b1,
+                perf_warns=[
+                    "auto_embed_host(x1: pinned host); pageable_h2d(x3: pin cap)"
+                ],
+            )
+            fails = gate.evaluate_case_floors(cid, mixed)
+            self.assertTrue(any("pageable_h2d" in f for f in fails))
+
+            gate_off = dict(base_b1, perf_warns=["decode_graph=OFF(eager_fallback)"])
+            self.assertTrue(
+                any("decode_graph=OFF" in f for f in gate.evaluate_case_floors(cid, gate_off))
+            )
+
+        # Non-tight cases MUST still fail closed on auto_embed_host
+        a1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"]))
+        a1["perf_warns"] = ["auto_embed_host(x1)"]
+        self.assertTrue(any("auto_embed_host" in f for f in gate.evaluate_case_floors("A1_kv_8bit_reuse", a1)))
+
+    def test_b3_mistral5_vision_off_and_budgets(self) -> None:
+        b3 = gate.build_b3_subcase_args()
+        for key, expected_budget in (("mxfp4_24g", "24gb"), ("q4kxl_12g", "12gb")):
+            argv = b3[key]
+            self.assertIn("--vision", argv)
+            self.assertEqual(argv[argv.index("--vision") + 1], "off")
+            self.assertIn("--vram-budget", argv)
+            self.assertEqual(argv[argv.index("--vram-budget") + 1], expected_budget)
+
+    def test_c1_queries_stats_after_serve_identity(self) -> None:
+        events: list[str] = []
+        identity_ran = False
+
+        @contextlib.contextmanager
+        def fake_server(_bin: Path, _model: Path, _extra: list[str], _port: int):
+            yield "http://127.0.0.1:19999", Path("/dev/null")
+
+        def fake_run(cmd: list[str], **_kwargs):
+            nonlocal identity_ran
+            events.append("check_serve_identity")
+            identity_ran = True
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        def fake_http_json(url: str, _payload=None, timeout_s: float = 10.0):
+            events.append(f"get:{url.rsplit('/', 1)[-1]}")
+            return {
+                "batch": {"current": 0, "max": 3},
+                "perf_gates": {
+                    "decode_graph": "ON(replays=64)" if identity_ran else "N/A",
+                    "spec_graph": "ON(replays=16)" if identity_ran else "N/A",
+                    "fallback_notes": [],
+                },
+            }
+
+        c1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C1_batch3_kvgrow_identity")
+        manifest = {"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")}
+        with (
+            mock.patch.object(gate, "managed_server", fake_server),
+            mock.patch.object(gate.subprocess, "run", fake_run),
+            mock.patch.object(gate, "_http_json", fake_http_json),
+        ):
+            res = gate._run_case(
+                c1_spec,
+                seppia_bin=Path("seppia"),
+                manifest=manifest,
+                port=19999,
+                with_nsys=False,
+                with_truetok=False,
+            )
+
+        self.assertEqual(events, ["check_serve_identity", "get:stats"])
+        self.assertEqual(res["decode_graph"], "ON(replays=64)")
+        self.assertEqual(res["spec_graph"], "ON(replays=16)")
+        self.assertEqual(gate.evaluate_case_floors("C1_batch3_kvgrow_identity", res), [])
+
+    def test_d1_detect_q_proj_target_sharded_nvfp4_and_fallback(self) -> None:
+        def write_st(path: Path, header_obj: dict) -> None:
+            hdr = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+            path.write_bytes(struct.pack("<Q", len(hdr)) + hdr)
+
+        with tempfile.TemporaryDirectory(prefix="seppia_test_d1_detect_") as tmp_s:
+            tmp = Path(tmp_s)
+
+            # 1. Sharded qwen3_5_moe FP8 with vision tower + GDN layers 0..2 + full attn layer 3
+            q35_dir = tmp / "qwen36_fp8"
+            q35_dir.mkdir()
+            write_st(
+                q35_dir / "model-00001.safetensors",
+                {
+                    "model.visual.blocks.0.attn.q_proj.weight": {
+                        "dtype": "BF16",
+                        "shape": [1024, 1024],
+                        "data_offsets": [0, 0],
+                    },
+                    "model.language_model.layers.3.self_attn.q_proj.weight": {
+                        "dtype": "F8_E4M3",
+                        "shape": [8192, 2048],
+                        "data_offsets": [0, 0],
+                    },
+                    "model.language_model.layers.7.self_attn.q_proj.weight": {
+                        "dtype": "F8_E4M3",
+                        "shape": [8192, 2048],
+                        "data_offsets": [0, 0],
+                    },
+                },
+            )
+            (q35_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "model.visual.blocks.0.attn.q_proj.weight": "model-00001.safetensors",
+                            "model.language_model.layers.7.self_attn.q_proj.weight": "model-00001.safetensors",
+                            "model.language_model.layers.3.self_attn.q_proj.weight": "model-00001.safetensors",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                gate.detect_q_proj_target(q35_dir),
+                ("model.language_model.layers.3.self_attn.q_proj", 2048, 8192),
+            )
+
+            # 2. Compressed-tensors NVFP4 (U8 packed 2 elems/byte)
+            nvfp4_dir = tmp / "qwen36_nvfp4"
+            nvfp4_dir.mkdir()
+            write_st(
+                nvfp4_dir / "model-00001.safetensors",
+                {
+                    "model.language_model.layers.3.self_attn.q_proj.weight_packed": {
+                        "dtype": "U8",
+                        "shape": [8192, 1024],
+                        "data_offsets": [0, 0],
+                    }
+                },
+            )
+            (nvfp4_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "model.language_model.layers.3.self_attn.q_proj.weight_packed": "model-00001.safetensors",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                gate.detect_q_proj_target(nvfp4_dir),
+                ("model.language_model.layers.3.self_attn.q_proj", 2048, 8192),
+            )
+
+            # 3. Unsharded dense model.safetensors
+            dense_dir = tmp / "dense_bf16"
+            dense_dir.mkdir()
+            write_st(
+                dense_dir / "model.safetensors",
+                {
+                    "model.layers.0.self_attn.q_proj.weight": {
+                        "dtype": "BF16",
+                        "shape": [4096, 4096],
+                        "data_offsets": [0, 0],
+                    }
+                },
+            )
+            self.assertEqual(
+                gate.detect_q_proj_target(dense_dir),
+                ("model.layers.0.self_attn.q_proj", 4096, 4096),
+            )
+
+            # 4. Fallback for non-safetensors / missing index
+            gguf_stub = tmp / "model.gguf"
+            gguf_stub.write_bytes(b"GGUF")
+            self.assertEqual(
+                gate.detect_q_proj_target(gguf_stub),
+                ("model.layers.0.self_attn.q_proj", 2048, 2048),
+            )
+
+    def test_e1_vram_leak_strict_and_fd_leak_tolerance(self) -> None:
+        base_e1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["E1_mem_leak_and_quality"]))
+        for ok_fd in (0, 1, 2):
+            m = dict(base_e1, vram_leak_mb=0.0, fd_leak=ok_fd, orphans=0)
+            self.assertEqual(gate.evaluate_case_floors("E1_mem_leak_and_quality", m), [])
+
+        bad_fd = dict(base_e1, vram_leak_mb=0.0, fd_leak=3, orphans=0)
+        self.assertTrue(
+            any("fd_leak=3 > 2" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", bad_fd))
+        )
+
+        bad_vram = dict(base_e1, vram_leak_mb=0.1, fd_leak=0, orphans=0)
+        self.assertTrue(
+            any("vram_leak_mb" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", bad_vram))
+        )
+
+        bad_orphan = dict(base_e1, vram_leak_mb=0.0, fd_leak=0, orphans=1)
+        self.assertTrue(
+            any("orphans=1 > 0" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", bad_orphan))
+        )
 
 
 if __name__ == "__main__":

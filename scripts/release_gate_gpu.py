@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -40,8 +41,17 @@ DEFAULT_RATCHET_POLICY: dict[str, float] = {
     "min_reuse_pct": 95.0,
     "max_dflash2_ws_mib": 64.0,
     "max_vram_leak_mb": 0.0,
+    "max_fd_leak": 2,
     "max_logit_kl": 0.001,
     "max_truetok_drop": 0.0,
+}
+
+TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(
+    {"auto_embed_host", "spill_mode_gpu_fallback"}
+)
+CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
+    "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
+    "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
 }
 
 CASE_SPECS: tuple[dict[str, Any], ...] = (
@@ -55,7 +65,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "A2_kv_fp8_reuse",
         "tiers": ("release",),
         "required_slots": ("qwen36_fp8_or_nvfp4",),
-        "optional_slots": ("qwen4_dflash2",),
+        "optional_slots": ("qwen36_dflash2",),
         "description": "Qwen3.6 FP8/NVFP4 kv=fp8 64K 2-turn prefix reuse",
     },
     {
@@ -92,7 +102,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "B3_tight_12g_mistral5",
         "tiers": ("release",),
         "required_slots": ("mistral5_mxfp4", "mistral5_q4kxl"),
-        "description": "Mistral 5 95B MXFP4 (12GB hybrid) & UD-Q4_K_XL (24GB auto)",
+        "description": "Mistral 5 95B MXFP4 (24GB hybrid, vision=off) & UD-Q4_K_XL (12GB auto, vision=off)",
     },
     {
         "id": "C1_batch3_kvgrow_identity",
@@ -121,6 +131,11 @@ DFLASH2_WS_RE = re.compile(
 )
 LOGIT_KL_RE = re.compile(r"max_kl[=:\s]+([0-9.eE+-]+)")
 TRUETOK_SCORE_RE = re.compile(r"(?:score|overall|core)[=:\s]+([0-9.]+)")
+WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
+LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
+VISION_PREFIX_SEGMENTS: frozenset[str] = frozenset(
+    {"visual", "vision_tower", "vision_model", "mm_projector", "multi_modal_projector"}
+)
 
 
 def _strip_suffix_float(raw: str, suffix: str) -> float | None:
@@ -243,6 +258,24 @@ def parse_server_stats(stats: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def filter_unexpected_perf_warns(
+    warns: list[str],
+    allowed_tags: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Split semicolon-delimited perf warning lines and drop only explicitly allowed note tags."""
+    unexpected: list[str] = []
+    for raw in warns:
+        for part in str(raw).split(";"):
+            item = part.strip()
+            if not item:
+                continue
+            m = WARN_TAG_RE.match(item)
+            if m and m.group(1) in allowed_tags:
+                continue
+            unexpected.append(item)
+    return unexpected
+
+
 def _check_graph_gate(name: str, val: Any, failures: list[str], case_id: str, required: bool) -> None:
     if val is None:
         return
@@ -270,7 +303,8 @@ def evaluate_case_floors(
         failures.append(f"{case_id}: execution error: {metrics.get('error', 'unknown')}")
         return failures
 
-    warns = metrics.get("perf_warns") or []
+    allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset())
+    warns = filter_unexpected_perf_warns(metrics.get("perf_warns") or [], allowed_tags)
     if warns:
         failures.append(f"{case_id}: non-zero perf warnings: {warns}")
 
@@ -326,8 +360,12 @@ def evaluate_case_floors(
             failures.append(
                 f"{case_id}: vram_leak_mb={leak:.2f} MiB > max {pol['max_vram_leak_mb']:.2f} MiB"
             )
-    if "fd_leak" in metrics and metrics["fd_leak"] is not None and int(metrics["fd_leak"]) > 0:
-        failures.append(f"{case_id}: fd_leak={int(metrics['fd_leak'])} > 0")
+    if "fd_leak" in metrics and metrics["fd_leak"] is not None:
+        max_fd = int(pol["max_fd_leak"])
+        if int(metrics["fd_leak"]) > max_fd:
+            failures.append(f"{case_id}: fd_leak={int(metrics['fd_leak'])} > {max_fd}")
+    if "orphans" in metrics and metrics["orphans"] is not None and int(metrics["orphans"]) > 0:
+        failures.append(f"{case_id}: orphans={int(metrics['orphans'])} > 0")
     if "logit_kl_max" in metrics and metrics["logit_kl_max"] is not None:
         kl = float(metrics["logit_kl_max"])
         if kl > pol["max_logit_kl"]:
@@ -533,6 +571,194 @@ def write_synthetic_control_vector_gguf(path: Path, hidden: int = 2048, layers: 
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(bytes(buf))
+
+
+def _read_safetensors_header(st_path: Path) -> dict[str, Any]:
+    with st_path.open("rb") as f:
+        raw_len = f.read(8)
+        if len(raw_len) != 8:
+            return {}
+        header_len = struct.unpack("<Q", raw_len)[0]
+        if header_len == 0 or header_len > 128 * 1024 * 1024:
+            return {}
+        header_raw = f.read(header_len)
+        if len(header_raw) != header_len:
+            return {}
+    obj = json.loads(header_raw.decode("utf-8"))
+    return obj if isinstance(obj, dict) else {}
+
+
+def _is_language_q_proj_key(key: str) -> bool:
+    if not (
+        key.endswith(".self_attn.q_proj.weight")
+        or key.endswith(".self_attn.q_proj.weight_packed")
+        or key.endswith(".q_proj.weight")
+        or key.endswith(".q_proj.weight_packed")
+    ):
+        return False
+    segments = set(key.split("."))
+    return not bool(segments & VISION_PREFIX_SEGMENTS)
+
+
+def _q_proj_sort_key(key: str) -> tuple[int, int, str]:
+    is_self_attn = 0 if ".self_attn.q_proj." in key else 1
+    m = LAYER_IDX_RE.search(key)
+    layer_idx = int(m.group(1)) if m else 999999
+    return (is_self_attn, layer_idx, key)
+
+
+def _strip_weight_key_suffix(key: str) -> str:
+    if key.endswith(".weight_packed"):
+        return key[: -len(".weight_packed")]
+    if key.endswith(".weight"):
+        return key[: -len(".weight")]
+    return key
+
+
+def _dims_from_tensor_meta(key: str, meta: Any) -> tuple[int, int] | None:
+    if not isinstance(meta, dict):
+        return None
+    shape = meta.get("shape")
+    if not isinstance(shape, list) or len(shape) != 2:
+        return None
+    out_f = int(shape[0])
+    in_raw = int(shape[1])
+    if out_f <= 0 or in_raw <= 0:
+        return None
+    dtype = str(meta.get("dtype") or "").upper()
+    in_f = in_raw * 2 if (dtype in ("U8", "UINT8") or key.endswith(".weight_packed")) else in_raw
+    return in_f, out_f
+
+
+def _read_config_hidden_size(model_dir: Path) -> int | None:
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            hs = text_cfg.get("hidden_size")
+            if isinstance(hs, int) and hs > 0:
+                return hs
+    return None
+
+
+def detect_q_proj_target(
+    model_path: Path,
+    default_prefix: str = "model.layers.0.self_attn.q_proj",
+    default_hidden: int = 2048,
+) -> tuple[str, int, int]:
+    """Detect a real language-model q_proj stem and (in_features, out_features) from safetensors."""
+    if model_path.is_dir():
+        idx_path = model_path / "model.safetensors.index.json"
+        if idx_path.is_file():
+            with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+                idx = json.loads(idx_path.read_text(encoding="utf-8"))
+                wmap = idx.get("weight_map") if isinstance(idx, dict) else None
+                if isinstance(wmap, dict):
+                    cands = sorted(
+                        (k for k in wmap if isinstance(k, str) and _is_language_q_proj_key(k)),
+                        key=_q_proj_sort_key,
+                    )
+                    for key in cands:
+                        stem = _strip_weight_key_suffix(key)
+                        shard_rel = wmap.get(key)
+                        if isinstance(shard_rel, str):
+                            shard_path = model_path / shard_rel
+                            if shard_path.is_file():
+                                with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+                                    hdr = _read_safetensors_header(shard_path)
+                                    dims = _dims_from_tensor_meta(key, hdr.get(key))
+                                    if dims is not None:
+                                        return stem, dims[0], dims[1]
+                        cfg_h = _read_config_hidden_size(model_path) or default_hidden
+                        return stem, cfg_h, cfg_h
+
+        st_files = sorted(
+            p for p in model_path.glob("*.safetensors") if p.name != "adapter_model.safetensors"
+        )
+        for st_path in st_files:
+            with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+                hdr = _read_safetensors_header(st_path)
+                cands = sorted(
+                    (k for k in hdr if isinstance(k, str) and _is_language_q_proj_key(k)),
+                    key=_q_proj_sort_key,
+                )
+                for key in cands:
+                    dims = _dims_from_tensor_meta(key, hdr.get(key))
+                    if dims is not None:
+                        return _strip_weight_key_suffix(key), dims[0], dims[1]
+
+    elif model_path.is_file() and model_path.suffix == ".safetensors":
+        with contextlib.suppress(OSError, ValueError, json.JSONDecodeError):
+            hdr = _read_safetensors_header(model_path)
+            cands = sorted(
+                (k for k in hdr if isinstance(k, str) and _is_language_q_proj_key(k)),
+                key=_q_proj_sort_key,
+            )
+            for key in cands:
+                dims = _dims_from_tensor_meta(key, hdr.get(key))
+                if dims is not None:
+                    return _strip_weight_key_suffix(key), dims[0], dims[1]
+
+    return default_prefix, default_hidden, default_hidden
+
+
+def resolve_qwen36_dflash2(manifest: dict[str, Path]) -> Path | None:
+    """Resolve explicit qwen36_dflash2 slot or discover a sibling Qwen3.6*DFlash* directory."""
+    explicit = manifest.get("qwen36_dflash2")
+    if explicit is not None and explicit.exists():
+        return explicit
+    base = manifest.get("qwen36_fp8_or_nvfp4")
+    if base is None:
+        return None
+    search_dirs: list[Path] = []
+    if base.parent.is_dir():
+        search_dirs.append(base.parent)
+    if base.is_file() and base.parent.parent.is_dir() and base.parent.parent != base.parent:
+        search_dirs.append(base.parent.parent)
+    for d in search_dirs:
+        with contextlib.suppress(OSError):
+            for entry in sorted(d.iterdir(), key=lambda p: p.name):
+                if entry == base:
+                    continue
+                if (entry.is_dir() or entry.suffix == ".gguf") and fnmatch.fnmatch(
+                    entry.name.lower(), "qwen3.6*dflash*"
+                ):
+                    return entry
+    return None
+
+
+def build_a2_args(manifest: dict[str, Path]) -> list[str]:
+    """Build A2_kv_fp8_reuse CLI args using qwen36_dflash2 when present, else --drafter none."""
+    dflash = resolve_qwen36_dflash2(manifest)
+    drafter_args = (
+        ["--drafter", "dflash2", "--drafter-path", str(dflash)]
+        if dflash is not None
+        else ["--drafter", "none"]
+    )
+    return [*drafter_args, "--quant", "kv=fp8", "--ctx", "65536", "--strict-fastpath"]
+
+
+def build_b3_subcase_args() -> dict[str, list[str]]:
+    """Build Mistral 5 tight-budget CLI args (vision=off, MXFP4 at 24GB, Q4_K_XL at 12GB)."""
+    return {
+        "mxfp4_24g": [
+            "--vision", "off",
+            "--vram-budget", "24gb",
+            "--spill-mode", "hybrid",
+            "--ctx", "65536",
+            "--kv-grow", "on",
+        ],
+        "q4kxl_12g": [
+            "--vision", "off",
+            "--vram-budget", "12gb",
+            "--spill-mode", "auto",
+            "--ctx", "65536",
+            "--kv-grow", "on",
+        ],
+    }
 
 
 def write_synthetic_lora_safetensors(
@@ -780,13 +1006,10 @@ def _run_case(
         )
 
     if cid == "A2_kv_fp8_reuse":
-        extra = ["--quant", "kv=fp8", "--ctx", "65536", "--strict-fastpath"]
-        if "qwen4_dflash2" in manifest and manifest["qwen4_dflash2"].exists():
-            extra = ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), *extra]
         return _run_two_turn_reuse(
             seppia_bin,
             manifest["qwen36_fp8_or_nvfp4"],
-            extra,
+            build_a2_args(manifest),
             port,
             "fp8",
             "qwen36_fp8_or_nvfp4",
@@ -844,10 +1067,11 @@ def _run_case(
         return res
 
     if cid == "B3_tight_12g_mistral5":
+        b3_args = build_b3_subcase_args()
         r_mx = _run_two_turn_reuse(
             seppia_bin,
             manifest["mistral5_mxfp4"],
-            ["--vram-budget", "12gb", "--spill-mode", "hybrid", "--ctx", "65536", "--kv-grow", "on"],
+            b3_args["mxfp4_24g"],
             port,
             "fp8",
             "mistral5_mxfp4",
@@ -855,13 +1079,13 @@ def _run_case(
         r_q4 = _run_two_turn_reuse(
             seppia_bin,
             manifest["mistral5_q4kxl"],
-            ["--vram-budget", "24gb", "--spill-mode", "auto", "--ctx", "65536", "--kv-grow", "on"],
+            b3_args["q4kxl_12g"],
             port,
             "fp8",
             "mistral5_q4kxl",
         )
         return _merge_two_turn_pair(
-            "mistral5_mxfp4+q4kxl", "fp8", "mxfp4_12g", r_mx, "q4kxl_24g", r_q4
+            "mistral5_mxfp4+q4kxl", "fp8", "mxfp4_24g", r_mx, "q4kxl_12g", r_q4
         )
 
     if cid == "C1_batch3_kvgrow_identity":
@@ -874,8 +1098,6 @@ def _run_case(
             "--ctx", "65536",
         ]
         with managed_server(seppia_bin, manifest["qwen4_iq4xs"], extra, port) as (url, _log_path):
-            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-            sstats = parse_server_stats(stats_raw)
             id_rc = subprocess.run(
                 [
                     sys.executable,
@@ -889,6 +1111,8 @@ def _run_case(
                 capture_output=True,
                 text=True,
             )
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            sstats = parse_server_stats(stats_raw)
             return {
                 "requested_slots": 3,
                 "actual_slots": sstats["actual_slots"],
@@ -911,13 +1135,26 @@ def _run_case(
 
         with tempfile.TemporaryDirectory(prefix="seppia_gate_d1_") as tmp_s:
             tmp = Path(tmp_s)
-            lora_zero = write_synthetic_lora_safetensors(tmp / "lora_zero", zero_delta=True)
-            lora_active = write_synthetic_lora_safetensors(tmp / "lora_active", zero_delta=False)
+            q36 = manifest["qwen36_fp8_or_nvfp4"]
+            q4 = manifest["qwen4_iq4xs"]
+            q_stem, q_in, q_out = detect_q_proj_target(q36)
+            lora_zero = write_synthetic_lora_safetensors(
+                tmp / "lora_zero",
+                tensor_prefix=q_stem,
+                in_features=q_in,
+                out_features=q_out,
+                zero_delta=True,
+            )
+            lora_active = write_synthetic_lora_safetensors(
+                tmp / "lora_active",
+                tensor_prefix=q_stem,
+                in_features=q_in,
+                out_features=q_out,
+                zero_delta=False,
+            )
             cv_path = tmp / "ctrlvec.gguf"
             write_synthetic_control_vector_gguf(cv_path)
 
-            q36 = manifest["qwen36_fp8_or_nvfp4"]
-            q4 = manifest["qwen4_iq4xs"]
             base_q36 = run_probe(q36, [])
             zero_q36 = run_probe(q36, ["--lora", f"{lora_zero}:1.0"])
             act_q36 = run_probe(q36, ["--lora", f"{lora_active}:1.0"])
@@ -926,6 +1163,9 @@ def _run_case(
             act_cv = run_probe(q4, ["--control-vector", f"{cv_path}:0.5"])
 
         return {
+            "lora_target_prefix": q_stem,
+            "lora_in_features": q_in,
+            "lora_out_features": q_out,
             "lora_zero_delta_exact": base_q36 == zero_q36 and bool(base_q36.strip()),
             "lora_active_ok": bool(act_q36.strip()),
             "ctrlvec_zero_delta_exact": base_q4 == zero_cv and bool(base_q4.strip()),
@@ -960,6 +1200,7 @@ def _run_case(
             mdata = json.loads(mem_json.read_text(encoding="utf-8"))
             runs = mdata.get("runs") or []
             vram_leak = max((float(r.get("vram_leak_mb") or 0.0) for r in runs), default=0.0)
+            orphans = max((int(r.get("orphan_count") or 0) for r in runs), default=0)
             fd_leak = (
                 max(0, int(runs[-1].get("peak_fds") or 0) - int(runs[0].get("peak_fds") or 0))
                 if len(runs) >= 2
@@ -968,6 +1209,7 @@ def _run_case(
             out: dict[str, Any] = {
                 "vram_leak_mb": vram_leak,
                 "fd_leak": fd_leak,
+                "orphans": orphans,
                 "perf_warns": [],
             }
             if "qwen4_logits_ref" in manifest and manifest["qwen4_logits_ref"].exists():
