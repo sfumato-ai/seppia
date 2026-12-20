@@ -317,9 +317,10 @@ int Inkling2Runtime::grow_kv_pages(int target_pages) {
     const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
     const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
     if (target_tokens > state_->max_ctx_tokens) {
+        const bool va_may_move = state_->k_heaps[0].is_fallback();
         try {
             state_->map_ctx(target_tokens, stream_.get());
-            invalidate_kv_graphs();
+            if (va_may_move) invalidate_kv_graphs();
         } catch (...) {
             (void)cudaGetLastError();
             perf::state().note("kv_grow_oom_clamped",
@@ -335,7 +336,8 @@ int Inkling2Runtime::shrink_kv_pages(int target_pages) {
     const int clamped = std::clamp(target_pages, min_pages, std::max(min_pages, state_->max_kv_pages));
     const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
     if (target_tokens < state_->max_ctx_tokens) {
-        invalidate_kv_graphs();
+        const bool va_may_move = state_->k_heaps[0].is_fallback();
+        if (va_may_move) invalidate_kv_graphs();
         state_->shrink_ctx(target_tokens, stream_.get());
     }
     state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
@@ -581,7 +583,7 @@ BatchResult Inkling2Runtime::step_batch(const BatchRequest& req) {
         .rows = exec_r,
         .top_k = static_cast<int>(sk.pruned_top_k),
         .solo_slot_id = is_solo_c1 ? req.slots[0].slot_id : -1,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = false,
         .record_taps = effective_req.record_taps,
         .has_modifiers = sk.has_modifiers,

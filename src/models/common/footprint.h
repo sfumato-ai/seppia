@@ -27,6 +27,9 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
                                    bool allow_low_bit = true,
                                    std::size_t extra_bytes_per_token = 0) noexcept {
     fp.default_kv_format = default_fmt;
+    if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
+        fp.max_position_embeddings = cfg.max_position_embeddings;
+    }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
@@ -60,6 +63,9 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
                                    kv::Format default_fmt = kv::Format::fp8,
                                    bool allow_low_bit = true) noexcept {
     fp.default_kv_format = default_fmt;
+    if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
+        fp.max_position_embeddings = cfg.max_position_embeddings;
+    }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;

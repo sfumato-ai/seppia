@@ -142,7 +142,9 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
         build_footprint_probe_input(resolved, detected, wants_drafter);
     probe_in.facts = devices[0].facts;
     const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
-    gpu::PlanRequest req = build_plan_request(resolved, wants_drafter);
+    const bool eff_drafter =
+        wants_drafter && has_attachable_drafter(resolved, detected, probe_in, footprint);
+    gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
     if (req.kv_grow && !cuda::vmm_supported(options.device_index)) req.kv_grow = false;
 
     const gpu::MemoryPlan plan = gpu::plan_memory(devices, host, footprint, req);

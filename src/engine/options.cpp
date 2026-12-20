@@ -839,6 +839,19 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
     };
 }
 
+bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
+                            const models::FootprintProbeInput& probe_in,
+                            const gpu::ModelFootprint& footprint) noexcept {
+    if (resolved.profile.drafter == draft::Kind::none) return false;
+    if (resolved.profile.drafter == draft::Kind::suffix ||
+        resolved.options.drafter.suffix_corpus_path.has_value()) {
+        return true;
+    }
+    if (probe_in.drafter_path.has_value() && !probe_in.drafter_path->empty()) return true;
+    if (detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0) return true;
+    return footprint.drafter_bytes > 0;
+}
+
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
     gpu::PlanRequest req{};
     req.ctx = resolved.profile.ctx;

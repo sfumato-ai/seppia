@@ -64,6 +64,8 @@ inline void parse_common_json(const JsonProbeView& view, ModelConfig& cfg) {
                            json_int(text, "num_local_experts", json_int(text, "n_routed_experts", cfg.experts)));
     cfg.top_k = json_int(text, "num_experts_per_tok", cfg.top_k);
     cfg.vocab_size = json_int(text, "vocab_size", cfg.vocab_size);
+    cfg.max_position_embeddings =
+        json_int(text, "max_position_embeddings", cfg.max_position_embeddings);
     cfg.sliding_window = json_int(text, "sliding_window", cfg.sliding_window);
     cfg.rope_theta = json_float(text, "rope_theta", cfg.rope_theta);
     float partial_rotary = json_float(text, "partial_rotary_factor", 0.0f);
@@ -94,6 +96,8 @@ inline void parse_common_gguf(const gguf::File& file, std::string_view pfx, Mode
     cfg.rope_theta = gguf_float(file, pfx, "rope.freq_base", cfg.rope_theta);
     cfg.rms_norm_eps = gguf_float(file, pfx, "attention.layer_norm_rms_epsilon", cfg.rms_norm_eps);
     cfg.sliding_window = gguf_int(file, pfx, "attention.sliding_window", cfg.sliding_window);
+    cfg.max_position_embeddings =
+        gguf_int(file, pfx, "context_length", cfg.max_position_embeddings);
     if (const auto* toks = file.kv_string_array("tokenizer.ggml.tokens");
         toks != nullptr && !toks->empty() && cfg.vocab_size == 0) {
         cfg.vocab_size = static_cast<int>(toks->size());

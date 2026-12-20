@@ -12,6 +12,7 @@ namespace seppia::cli {
 struct PlanHardware {
     std::vector<gpu::DeviceSnapshot> devices;
     gpu::HostSnapshot host{};
+    bool vmm_supported = true;
 };
 
 using PlanHardwareProbe = std::function<PlanHardware(const Options&)>;

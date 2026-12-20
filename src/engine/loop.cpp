@@ -87,7 +87,7 @@ GenerateStats Loop::generate(
     const std::function<void(int done, int total)>& on_prefill_progress) {
     const image::GridSpec vision_grid = runtime_.vision_grid();
     plan::validate(prompt, max_new_tokens, sampling, runtime_.max_ctx_tokens(),
-                   cfg_.prefill_chunk_tokens, runtime_.has_vision(), vision_grid,
+                   effective_prefill_chunk_tokens(), runtime_.has_vision(), vision_grid,
                    runtime_.supports_logprobs(), runtime_.supports_sliced_vision());
 
     auto req = std::make_shared<Request>();
@@ -232,6 +232,11 @@ void Loop::refresh_elastic_cache_gauges() noexcept {
                                   std::memory_order_release);
     kv_vmm_reserved_bytes_.store(static_cast<uint64_t>(km.reserved_bytes),
                                  std::memory_order_release);
+}
+
+int Loop::effective_prefill_chunk_tokens() const noexcept {
+    const int rt = runtime_.effective_prefill_chunk_tokens();
+    return rt > 0 ? std::min(cfg_.prefill_chunk_tokens, rt) : cfg_.prefill_chunk_tokens;
 }
 
 int Loop::sync_shrink_kv_pages(int desired_pages) {
@@ -669,9 +674,17 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages) {
             const int need_pages = math::ceil_div(admit_need_tokens + 256, page_tokens);
             const int avail = ks.free_pages + ks.cached_unpinned_pages;
-            const int min_target = ks.mapped_pages + std::max(0, need_pages - avail);
+            int min_target = ks.mapped_pages + std::max(0, need_pages - avail);
+            if (ks.active_slots > 0) {
+                const int active_after =
+                    ks.active_pages + math::ceil_div(admit_need_tokens, page_tokens);
+                const int ratio_pages =
+                    static_cast<int>(std::ceil(static_cast<double>(active_after) / 0.92)) + 1;
+                min_target = std::max(min_target, ratio_pages);
+            }
             const int pref_target =
-                ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages);
+                std::max(min_target,
+                         ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages));
             (void)try_grow_kv_pages(min_target, pref_target);
             ks = kv_pool_.stats();
         }
@@ -1150,10 +1163,11 @@ void Loop::step_prefill(ActiveReq& ar) {
 
     const image::GridSpec vision_grid = runtime_.vision_grid();
     const bool allow_sliced_vision = runtime_.supports_sliced_vision();
+    const int chunk_cap = effective_prefill_chunk_tokens();
     const int prefill_budget =
         (decode_slots == 0 && runtime_.spill_stats().is_active)
-            ? std::max(cfg_.prefill_chunk_tokens, ar.target_prefill_tokens - ar.prefill_pos)
-            : cfg_.prefill_chunk_tokens;
+            ? std::max(chunk_cap, ar.target_prefill_tokens - ar.prefill_pos)
+            : chunk_cap;
     const int max_chunk = plan::chunk_tokens(plan::ChunkInput{
         .start_pos = ar.prefill_pos,
         .prompt_tokens = ar.target_prefill_tokens,
@@ -1275,7 +1289,7 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
         plan::chunk_tokens(plan::ChunkInput{
             .start_pos = 0,
             .prompt_tokens = total_remaining_tokens,
-            .prefill_chunk_tokens = cfg_.prefill_chunk_tokens,
+            .prefill_chunk_tokens = effective_prefill_chunk_tokens(),
             .active_decode_slots = decode_count,
             .itl_target_ms = cfg_.itl_target_ms,
             .measured_prefill_tok_s = measured_prefill_tok_s_,
@@ -1507,7 +1521,7 @@ void Loop::worker_tick() {
 
     const bool drain_prefill_burst =
         burst_idle_ && prefill_count > 0 &&
-        (decode_count == 0 || min_prefill_rem <= cfg_.prefill_chunk_tokens);
+        (decode_count == 0 || min_prefill_rem <= effective_prefill_chunk_tokens());
     if (prefill_idx < active_.size() &&
         (decode_count == 0 || drain_prefill_burst || decode_credit_ms_ <= 0.0)) {
         const auto t0 = now();

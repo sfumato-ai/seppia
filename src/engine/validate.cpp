@@ -55,12 +55,16 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     const models::BatchSpec spec = runtime_->batch_spec();
     const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
     const int pages = std::max(16, (plan.fitted_ctx_tokens + pt - 1) / pt);
+    const int init_pages =
+        (cfg.kv_grow && plan.kv_initial_mapped_pages > 0)
+            ? std::clamp(plan.kv_initial_mapped_pages, 1, pages)
+            : pages;
     if (enable_multi_shape && spec.max_slots >= k_validate_batch_slots &&
         spec.max_spec_verify_rows >= k_validate_batch_verify_rows) {
         models::PoolConfig pool_cfg{};
         pool_cfg.max_slots = k_validate_batch_slots;
         pool_cfg.reserved_kv_pages = pages;
-        pool_cfg.initial_kv_pages = pages;
+        pool_cfg.initial_kv_pages = init_pages;
         pool_cfg.checkpoint_slots = 0;
         pool_cfg.max_spec_verify_rows = k_validate_batch_verify_rows;
         runtime_->init_batch_pool(pool_cfg);
@@ -70,7 +74,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     } else {
-        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens);
+        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens, init_pages * pt);
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     }

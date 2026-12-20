@@ -117,7 +117,8 @@ class DeepSeekRuntime final : public ModelRuntime {
     cuda::DeviceBuffer sampler_cnt_dev_;
     models::Sampler batch_sampler_;
     int mapped_kv_pages_ = 0;
-    int checkpoint_slots_ = 0;
+    int checkpoint_slots_ = 1;
+    bool batch_pool_initialized_ = false;
 };
 
 void register_family();

@@ -140,6 +140,8 @@ struct ModelFootprint {
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
+    bool supports_kv_grow = true;
+    int max_position_embeddings = 0;
 };
 
 struct PlanRequest {

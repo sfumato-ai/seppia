@@ -1,6 +1,7 @@
 #include "cli/commands.h"
 #include "cli/plan_core.h"
 
+#include "core/heap.h"
 #include "core/memory.h"
 #include "core/os.h"
 #include "kernels/blas/blas.h"
@@ -12,6 +13,7 @@ namespace {
 PlanHardware probe_live_hardware(const Options& opt) {
     kernels::blas::prewarm(opt.device_index);
     PlanHardware hw{};
+    hw.vmm_supported = cuda::vmm_supported(opt.device_index);
     hw.devices.reserve(1 + opt.peer_gpu_ids.size());
     hw.devices.push_back(gpu::snapshot_device(opt.device_index, opt.device_index, true));
     for (int pid : opt.peer_gpu_ids) {

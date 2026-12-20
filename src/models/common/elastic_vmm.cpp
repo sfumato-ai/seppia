@@ -243,15 +243,21 @@ ElasticVmmResult ElasticVmmController::shrink(const ElasticVmmContext& ctx, int 
         (ctx.spill_moe != nullptr && ctx.spill_moe->lent_bytes() > 0);
     cuda::VmmReservoir* const res = keep_for_moe ? ctx.reservoir : nullptr;
 
+    std::size_t released_kv_bytes = 0;
     for (const KvVmmPlane& p : ctx.kv_planes) {
         if (p.heap == nullptr || p.heap->is_fallback()) continue;
         const std::size_t keep_b = static_cast<std::size_t>(target) * p.page_stride_bytes;
-        (void)cuda::vmm_shrink_elastic(*p.heap, keep_b, nullptr, res);
+        released_kv_bytes =
+            vram::sat_add(released_kv_bytes, cuda::vmm_shrink_elastic(*p.heap, keep_b, nullptr, res));
     }
 
     if (ctx.spill_moe != nullptr && ctx.spill_moe->lent_bytes() > 0) {
-        (void)ctx.spill_moe->set_kv_lend_bytes(0, ctx.stream);
-    } else if (ctx.moe_bank != nullptr && ctx.moe_bank->is_degraded()) {
+        const std::size_t next_lend =
+            target <= min_pages ? std::size_t{0}
+                                : vram::sat_sub(ctx.spill_moe->lent_bytes(), released_kv_bytes);
+        (void)ctx.spill_moe->set_kv_lend_bytes(next_lend, ctx.stream);
+    }
+    if (ctx.moe_bank != nullptr && ctx.moe_bank->is_degraded()) {
         const std::size_t res_cached = ctx.reservoir ? ctx.reservoir->cached_bytes() : 0;
         const std::size_t avail =
             vram::sat_add(vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes), res_cached);

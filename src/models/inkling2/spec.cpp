@@ -292,7 +292,7 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
         .bucket_slots = 1,
         .rows = k_m,
         .top_k = is_greedy ? 0 : sp.top_k,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = true,
         .record_taps = record_taps,
         .copy_in_graph = copy_in_graph,
@@ -962,10 +962,21 @@ SpecStats Inkling2Runtime::run_spec_decode(
             stats.finish = FinishReason::ctx_limit;
             break;
         }
-        if (hook != nullptr && hook->before_round &&
-            !hook->before_round(pos, draft::k_suffix_wide_max_tokens + 1)) {
-            stats.finish = FinishReason::cancelled;
-            break;
+        if (hook != nullptr && hook->before_round) {
+            if (!hook->before_round(pos, draft::k_suffix_wide_max_tokens + 1)) {
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
+        } else {
+            const int want_toks =
+                std::min(cfg_.max_ctx_tokens, pos + draft::k_suffix_wide_max_tokens + 1);
+            if (want_toks > state_->max_ctx_tokens) {
+                (void)grow_kv_pages(math::ceil_div(want_toks, k_page_tokens));
+            }
+            if (pos >= state_->max_ctx_tokens) {
+                stats.finish = FinishReason::ctx_limit;
+                break;
+            }
         }
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         if (tree_commit_pending) {

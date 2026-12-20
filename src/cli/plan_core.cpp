@@ -127,7 +127,10 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             build_footprint_probe_input(resolved, detected, has_drafter);
         probe_in.facts = hw.devices[0].facts;
         const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
-        const gpu::PlanRequest req = build_plan_request(resolved, has_drafter);
+        const bool eff_drafter =
+            has_drafter && has_attachable_drafter(resolved, detected, probe_in, footprint);
+        gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
+        if (req.kv_grow && !hw.vmm_supported) req.kv_grow = false;
         gpu::MemoryPlan plan = gpu::plan_memory(hw.devices, hw.host, footprint, req);
         plan.mem_bw_gbps = hw.devices[0].facts.mem_bw_gbps;
         if (plan.is_feasible) {

@@ -200,14 +200,17 @@ class ModelRuntime {
     virtual void warm_batch_graphs(std::span<const int> /*slot_buckets*/,
                                    std::span<const int> /*verify_row_buckets*/,
                                    std::size_t /*vram_floor_bytes*/ = 0) {}
-    void finalize_ctx_and_graphs(int fitted_ctx_tokens) {
+    void finalize_ctx_and_graphs(int fitted_ctx_tokens, int initial_mapped_ctx_tokens = 0) {
         const BatchSpec spec = batch_spec();
         const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
         const int pages = (fitted_ctx_tokens + pt - 1) / pt;
+        const int init_pages = initial_mapped_ctx_tokens > 0
+                                   ? std::clamp((initial_mapped_ctx_tokens + pt - 1) / pt, 1, pages)
+                                   : pages;
         PoolConfig cfg{};
         cfg.max_slots = 1;
         cfg.reserved_kv_pages = pages;
-        cfg.initial_kv_pages = pages;
+        cfg.initial_kv_pages = init_pages;
         cfg.checkpoint_slots = 0;
         cfg.max_spec_verify_rows = 0;
         init_batch_pool(cfg);

@@ -464,7 +464,8 @@ struct State {
     __nv_bfloat16* vision_break_emb_dev = nullptr;
     __nv_bfloat16* vision_end_emb_dev = nullptr;
     int32_t* vision_special_tok_dev = nullptr;
-    std::atomic<int> prefill_chunk_cap{0};
+    int prefill_scratch_hwm = 0;
+    std::atomic<int> prefill_chunk_ceiling{0};
 
     cuda::PinnedHost io_pinned;
     int32_t* host_out_token_pinned = nullptr;
@@ -597,8 +598,9 @@ class NemochonkRuntime final : public ModelRuntime {
                         : ElasticCacheState{};
     }
     int effective_prefill_chunk_tokens() const noexcept override {
-        const int cap = state_ ? state_->prefill_chunk_cap.load(std::memory_order_acquire) : 0;
-        return cap > 0 ? cap : cfg_.profile.prefill_chunk_tokens;
+        const int base = std::max(1, cfg_.profile.prefill_chunk_tokens);
+        const int ceil = state_ ? state_->prefill_chunk_ceiling.load(std::memory_order_acquire) : 0;
+        return ceil > 0 ? std::min(base, ceil) : base;
     }
 
     void set_layer_dump_callback(LayerDumpCallback cb) { layer_dump_cb_ = std::move(cb); }

@@ -251,6 +251,7 @@ class Loop {
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
     int sync_shrink_kv_pages(int desired_pages);
+    int effective_prefill_chunk_tokens() const noexcept;
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
     void maybe_reclaim_idle_vmm(bool force_now);
     struct LiveRateWindow {

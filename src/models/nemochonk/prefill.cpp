@@ -85,8 +85,7 @@ std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
 }
 
 void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
-    if (chunk_tokens <= state_->prefill_chunk_cap.load(std::memory_order_acquire) &&
-        state_->prefill_scratch.data() != nullptr &&
+    if (chunk_tokens <= state_->prefill_scratch_hwm && state_->prefill_scratch.data() != nullptr &&
         state_->prefill_io_arena.data() != nullptr) {
         return;
     }
@@ -108,7 +107,7 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     state_->vision_break_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + io.brk_off);
     state_->vision_end_emb_dev = reinterpret_cast<__nv_bfloat16*>(base + io.end_off);
     state_->vision_special_tok_dev = reinterpret_cast<int32_t*>(base + io.st_off);
-    state_->prefill_chunk_cap.store(target, std::memory_order_release);
+    state_->prefill_scratch_hwm = target;
 }
 
 PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
@@ -192,6 +191,12 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             while (chunk_cap > 128 &&
                    measure_prefill_scratch_bytes(std::min(n_tok, chunk_cap)) > budget) {
                 chunk_cap = std::max(128, chunk_cap / 2);
+            }
+            if (chunk_cap < cfg_.profile.prefill_chunk_tokens) {
+                const int cur = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
+                if (cur <= 0 || chunk_cap < cur) {
+                    state_->prefill_chunk_ceiling.store(chunk_cap, std::memory_order_release);
+                }
             }
         }
     }

@@ -129,7 +129,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.support == Support::tested);
         SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
-        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::fixed, 262144}));
+        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::auto_fit, 262144}));
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(!p.is_embed_host);

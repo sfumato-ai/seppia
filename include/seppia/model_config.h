@@ -82,6 +82,7 @@ struct ModelConfig {
     float yarn_beta_slow = 1.0f;
     float yarn_mscale = 1.0f;
     int orig_max_pos = 0;
+    int max_position_embeddings = 0;
     float rope_theta = 10000.0f;
     float rms_norm_eps = 1e-6f;
     RopeKind rope_kind = RopeKind::neox;

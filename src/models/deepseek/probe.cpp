@@ -485,6 +485,10 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
                                                       in.drafter_path, in.has_drafter,
                                                       in.use_pruned_unembed);
     fp.supports_nvme_experts = true;
+    fp.supports_kv_grow = false;
+    if (in.config.max_position_embeddings > 0) {
+        fp.max_position_embeddings = in.config.max_position_embeddings;
+    }
     if (!in.model_path.empty()) {
         std::vector<std::filesystem::path> extras;
         if (in.ple_path.has_value() && !in.ple_path->empty()) extras.push_back(*in.ple_path);

@@ -433,7 +433,7 @@ struct State {
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
     std::size_t prefill_scratch_cap_bytes = 0;
-    std::atomic<int> prefill_chunk_cap{0};
+    int prefill_scratch_hwm = 0;
     int prefill_measured_kv_len = 0;
 
     model::PrunedHead pruned_unembed{};
@@ -561,10 +561,7 @@ class Qwen35Runtime final : public ModelRuntime {
                                                                weights_->spill_moe.get())
                         : ElasticCacheState{};
     }
-    int effective_prefill_chunk_tokens() const noexcept override {
-        const int cap = state_ ? state_->prefill_chunk_cap.load(std::memory_order_acquire) : 0;
-        return cap > 0 ? cap : prefill_chunk_cap();
-    }
+    int effective_prefill_chunk_tokens() const noexcept override { return prefill_chunk_cap(); }
 
     const Weights& weights() const noexcept { return *weights_; }
     const RuntimeConfig& runtime_config() const noexcept { return cfg_; }

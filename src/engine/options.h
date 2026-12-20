@@ -45,6 +45,9 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
 models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
                                                         const models::DetectedModel& detected,
                                                         bool has_drafter);
+bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
+                            const models::FootprintProbeInput& probe_in,
+                            const gpu::ModelFootprint& footprint) noexcept;
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
 struct AutoSpecContext {

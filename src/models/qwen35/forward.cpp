@@ -1701,13 +1701,11 @@ std::size_t Qwen35Runtime::measure_prefill_scratch_bytes(int chunk_tokens, int m
 
 void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
     const int cap = std::max(1, chunk_tokens);
-    if (cap <= state_->prefill_chunk_cap.load(std::memory_order_acquire) &&
-        max_kv_len <= state_->prefill_measured_kv_len &&
+    if (cap <= state_->prefill_scratch_hwm && max_kv_len <= state_->prefill_measured_kv_len &&
         state_->prefill_scratch.capacity_bytes() > 0) {
         return;
     }
-    const int eff_cap =
-        std::max(cap, state_->prefill_chunk_cap.load(std::memory_order_acquire));
+    const int eff_cap = std::max(cap, state_->prefill_scratch_hwm);
     const int eff_kv = std::max(max_kv_len, state_->prefill_measured_kv_len);
     std::size_t need = 4096;
     for (int g : nn::prefill_measure_grid(eff_cap)) {
@@ -1717,7 +1715,7 @@ void Qwen35Runtime::ensure_prefill_scratch(int chunk_tokens, int max_kv_len) {
         state_->prefill_scratch = cuda::Arena(need);
         state_->prefill_scratch_cap_bytes = need;
     }
-    state_->prefill_chunk_cap.store(eff_cap, std::memory_order_release);
+    state_->prefill_scratch_hwm = eff_cap;
     state_->prefill_measured_kv_len = eff_kv;
 }
 

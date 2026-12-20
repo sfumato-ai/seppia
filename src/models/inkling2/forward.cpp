@@ -211,7 +211,7 @@ const float* Inkling2Runtime::run_step(int m) {
         .kv_format = state_->kv_format,
         .bucket_slots = 1,
         .rows = m,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = step_has_history_[su],
         .record_taps = record_taps,
     };
@@ -239,7 +239,7 @@ void Inkling2Runtime::run_greedy_step1() {
         .kv_format = state_->kv_format,
         .bucket_slots = 1,
         .rows = 1,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = false,
         .record_taps = record_taps,
         .pruned_ws = pruned_unembed_.ws.scratch,
@@ -287,7 +287,7 @@ void Inkling2Runtime::run_topk_step1(int top_k, bool use_pruned, const head::Sam
         .bucket_slots = 1,
         .rows = 1,
         .top_k = top_k,
-        .max_ctx_tokens = state_->max_ctx_tokens,
+        .max_ctx_tokens = cfg_.max_ctx_tokens,
         .history = false,
         .record_taps = record_taps,
         .pruned_ws = use_pruned ? pruned_unembed_.ws.scratch : nullptr,
@@ -400,7 +400,7 @@ void Inkling2Runtime::decode_visit_attn(
         attn_mod.facts = &cfg_.facts;
         attn_mod.paths = &p_cfg;
         attn_mod.max_ctx_tokens =
-            layer.full ? (state_->max_ctx_tokens > 0 ? state_->max_ctx_tokens : state_->cap_ctx_tokens)
+            layer.full ? (cfg_.max_ctx_tokens > 0 ? cfg_.max_ctx_tokens : state_->cap_ctx_tokens)
                        : k_window;
         attn_mod.window = layer.full ? 0 : k_window;
         attn_mod.log_scaling = layer.full;

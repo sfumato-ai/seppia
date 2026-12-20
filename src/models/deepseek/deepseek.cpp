@@ -132,7 +132,7 @@ BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
     s.recommended_max_slots = 1;
     s.max_kv_pages = pages;
     s.mapped_kv_pages = mapped_kv_pages_ > 0 ? mapped_kv_pages_ : pages;
-    s.checkpoint_slots = checkpoint_slots_;
+    s.checkpoint_slots = batch_pool_initialized_ ? checkpoint_slots_ : 1;
     s.kv_page_bytes = page_bytes;
     s.slot_state_bytes = state_ ? state_->scratch.capacity_bytes() : 0;
     s.checkpoint_bytes = kv_bytes_for(max_ctx_) + ckpt_logits_dev_.bytes();
@@ -144,6 +144,7 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     const int req_pages = bounds.reserved_kv_pages;
     const int fitted_ctx = bounds.reserved_ctx_tokens;
     checkpoint_slots_ = std::max(0, cfg.checkpoint_slots);
+    batch_pool_initialized_ = true;
     mapped_kv_pages_ = req_pages;
     if (fitted_ctx > 0 && fitted_ctx != max_ctx_) {
         max_ctx_ = fitted_ctx;
