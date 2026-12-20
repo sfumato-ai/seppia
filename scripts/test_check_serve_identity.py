@@ -26,6 +26,8 @@ class MockState:
         self.saw_concurrent = False
         self.prompt_calls: dict[str, int] = {}
         self.post_batch_hit = False
+        self.logprobs_requests = 0
+        self.concurrent_logprobs_requests = 0
 
 
 def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockState]:
@@ -77,16 +79,39 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 after_batch = state.saw_concurrent and not concurrent
                 if after_batch:
                     state.post_batch_hit = True
+                if req.get("logprobs"):
+                    state.logprobs_requests += 1
+                    if concurrent:
+                        state.concurrent_logprobs_requests += 1
             try:
                 if state.mode in ("serial_slots1", "serial_slow"):
                     with state.serial_exec_lock:
                         time.sleep(0.025)
-                elif state.mode in ("clean", "batch_drift", "post_batch_crash", "stutter_c16", "slot_leak", "bad_json", "perf_warn") and not after_batch:
+                elif state.mode in (
+                    "clean",
+                    "batch_drift",
+                    "post_batch_crash",
+                    "stutter_c16",
+                    "slot_leak",
+                    "bad_json",
+                    "perf_warn",
+                    "near_tie_ok",
+                    "near_tie_large_gap",
+                    "near_tie_outside_top2",
+                    "near_tie_stutter",
+                    "near_tie_bad_json",
+                    "near_tie_nan_lp",
+                    "near_tie_bool_lp",
+                    "logprobs_unsupported",
+                ) and not after_batch:
                     time.sleep(0.015)
                     with state.lock:
                         if state.in_flight > 1:
                             concurrent = True
                             state.saw_concurrent = True
+                if state.mode == "logprobs_unsupported" and req.get("logprobs"):
+                    self._send_json(400, {"error": "'logprobs' is not supported by this model"})
+                    return
                 if state.mode == "long_fail" and len(prompt) > 2000:
                     self._send_json(500, {"error": "invalid_logits on long prefill"})
                     return
@@ -95,7 +120,74 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     return
 
                 text = f"reply:{digest}:tokens={req.get('max_tokens')}"
-                if state.mode == "repeat_drift" and call_num == 2:
+                logprobs_obj: dict[str, Any] | None = None
+
+                def _tok_row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict[str, Any]:
+                    return {
+                        "token": tok,
+                        "logprob": lp,
+                        "bytes": list(tok.encode("utf-8")),
+                        "top_logprobs": [
+                            {"token": t, "logprob": v, "bytes": list(t.encode("utf-8"))} for t, v in alts
+                        ],
+                    }
+
+                if state.mode in (
+                    "near_tie_ok",
+                    "near_tie_large_gap",
+                    "near_tie_outside_top2",
+                    "near_tie_stutter",
+                    "near_tie_bad_json",
+                    "near_tie_nan_lp",
+                    "near_tie_bool_lp",
+                ):
+                    is_json_prompt = "SLOT_TAG_01" in prompt
+                    gap: Any = 0.25 if state.mode == "near_tie_large_gap" else 0.08
+                    alt_tok = "gamma" if state.mode == "near_tie_outside_top2" else "beta"
+                    if is_json_prompt:
+                        prefix_tok = '{"slot":"SLOT_TAG_01","planet":"Saturn","alt":'
+                        solo_tok = "false"
+                        batch_tok = "true" if alt_tok == "beta" else "null"
+                        tail_tok = "}"
+                        if state.mode == "near_tie_outside_top2":
+                            solo_tops = [("false", -0.50), ("true", -0.55), ("null", -0.58)]
+                        else:
+                            solo_tops = [("false", -0.50), ("true", -0.50 - gap), ("null", -0.50 - gap - 0.20)]
+                    else:
+                        prefix_tok = "ok "
+                        solo_tok = "alpha"
+                        batch_tok = alt_tok
+                        tail_tok = " tail"
+                        if state.mode == "near_tie_outside_top2":
+                            solo_tops = [("alpha", -0.50), ("beta", -0.55), ("gamma", -0.58)]
+                        else:
+                            solo_tops = [("alpha", -0.50), ("beta", -0.50 - gap), ("gamma", -0.50 - gap - 0.20)]
+
+                    if state.mode == "near_tie_nan_lp":
+                        solo_tops = [(solo_tok, -0.50), (batch_tok, float("nan"))]
+                    elif state.mode == "near_tie_bool_lp":
+                        solo_tops = [(solo_tok, -0.50), (batch_tok, True)]
+
+                    if concurrent:
+                        if state.mode == "near_tie_stutter":
+                            text = f"{prefix_tok}{batch_tok} **493**\n\n3**\n\n3**\n\n3**\n\n"
+                        elif state.mode == "near_tie_bad_json" and is_json_prompt:
+                            text = f"{prefix_tok}{batch_tok}"
+                        else:
+                            text = f"{prefix_tok}{batch_tok}{tail_tok}"
+                        chosen = batch_tok
+                    else:
+                        text = f"{prefix_tok}{solo_tok}{tail_tok}"
+                        chosen = solo_tok
+                    if req.get("logprobs"):
+                        logprobs_obj = {
+                            "content": [
+                                _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01), ("no ", -4.0)]),
+                                _tok_row(chosen, -0.50, solo_tops),
+                                _tok_row(tail_tok, -0.02, [(tail_tok, -0.02), (" end", -3.0)]),
+                            ]
+                        }
+                elif state.mode == "repeat_drift" and call_num == 2:
                     text += ":DRIFT"
                 elif state.mode == "batch_drift" and concurrent:
                     text += ":BATCH_CORRUPT"
@@ -108,17 +200,18 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 elif state.mode == "bad_json":
                     text = '{"slot":"SLOT_TAG_01","planet":"Saturn"}{"slot":"SLOT_TAG_01'
 
+                choice: dict[str, Any] = {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": "stop",
+                }
+                if logprobs_obj is not None:
+                    choice["logprobs"] = logprobs_obj
                 self._send_json(
                     200,
                     {
                         "id": "cmpl-mock",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "message": {"role": "assistant", "content": text},
-                                "finish_reason": "stop",
-                            }
-                        ],
+                        "choices": [choice],
                         "usage": {"prompt_tokens": max(4, len(prompt) // 4), "completion_tokens": 16},
                     },
                 )
@@ -145,6 +238,7 @@ def test_clean_pass_and_save_compare_ref() -> None:
             rc = csi.main(["--url", url, "--concurrency", "4", "--save-ref", str(ref_path)])
             assert rc == 0 and ref_path.is_file()
             assert state.post_batch_hit, "expected post-batch solo request after concurrent burst"
+            assert state.logprobs_requests == 0, f"clean run must never send logprobs=True (got {state.logprobs_requests})"
             rc2 = csi.main(["--url", url, "--concurrency", "4", "--compare-ref", str(ref_path), "--json", str(out_path)])
             assert rc2 == 0
             data = json.loads(out_path.read_text(encoding="utf-8"))
@@ -292,6 +386,70 @@ def test_concurrency_serialization_and_strict_perf() -> None:
             s.server_close()
 
 
+def test_batch_logprob_margin_equivalence() -> None:
+    srv_ok, url_ok, st_ok = _start_mock("near_tie_ok")
+    srv_gap, url_gap, _ = _start_mock("near_tie_large_gap")
+    srv_out, url_out, _ = _start_mock("near_tie_outside_top2")
+    srv_st, url_st, _ = _start_mock("near_tie_stutter")
+    srv_js, url_js, _ = _start_mock("near_tie_bad_json")
+    srv_nan, url_nan, _ = _start_mock("near_tie_nan_lp")
+    srv_bool, url_bool, _ = _start_mock("near_tie_bool_lp")
+    srv_nolp, url_nolp, _ = _start_mock("logprobs_unsupported")
+    try:
+        # 1. Top-2 near-tie with gap 0.08 <= 0.15 PASSES lazily (0 concurrent logprobs requests)
+        rep_ok = csi.run_identity_suite(url_ok, concurrency=4, run_long_prompt=False)
+        assert rep_ok["passed"], rep_ok["failures"]
+        assert rep_ok["checks"]["batch"] == "PASS"
+        assert rep_ok["near_tie_flips"] == 4, rep_ok["near_tie_flips"]
+        assert "near_tie_flips=4" in csi.format_summary(rep_ok)
+        assert st_ok.concurrent_logprobs_requests == 0, "C=N batch wave must never request logprobs"
+        assert st_ok.logprobs_requests == 4, f"expected 4 lazy solo probes, got {st_ok.logprobs_requests}"
+
+        # 2. --strict-batch-exact MUST reject the exact same 0.08-nat near-tie without probing logprobs
+        prev_lp = st_ok.logprobs_requests
+        rep_strict = csi.run_identity_suite(
+            url_ok, concurrency=4, run_long_prompt=False, strict_batch_exact=True
+        )
+        assert not rep_strict["passed"] and rep_strict["checks"]["batch"] == "FAIL"
+        assert st_ok.logprobs_requests == prev_lp
+        assert csi.main(["--url", url_ok, "--concurrency", "4", "--no-long-prompt", "--strict-batch-exact"]) == 1
+
+        # 3. Top-2 divergence with gap 0.25 > 0.15 MUST HARD FAIL
+        rep_gap = csi.run_identity_suite(url_gap, concurrency=4, run_long_prompt=False)
+        assert not rep_gap["passed"] and rep_gap["checks"]["batch"] == "FAIL"
+        assert any("logprob gap 0.2500 nats > 0.1500" in f for f in rep_gap["failures"]), rep_gap["failures"]
+
+        # 4. Divergence outside Solo top-2 (rank 3, even with 0.08 gap) MUST HARD FAIL
+        rep_out = csi.run_identity_suite(url_out, concurrency=4, run_long_prompt=False)
+        assert not rep_out["passed"] and rep_out["checks"]["batch"] == "FAIL"
+        assert any("outside solo top-2" in f for f in rep_out["failures"]), rep_out["failures"]
+
+        # 5. Valid near-tie flip whose continuation stutters or emits invalid JSON MUST HARD FAIL
+        rep_st = csi.run_identity_suite(url_st, concurrency=4, run_long_prompt=False)
+        assert not rep_st["passed"] and any("duplicate-token stutter" in f for f in rep_st["failures"]), rep_st["failures"]
+
+        rep_js = csi.run_identity_suite(url_js, concurrency=2, run_long_prompt=False)
+        assert not rep_js["passed"] and any("invalid JSON" in f for f in rep_js["failures"]), rep_js["failures"]
+
+        # 6. NaN / bool logprobs MUST fail closed (never bypass gap check)
+        rep_nan = csi.run_identity_suite(url_nan, concurrency=4, run_long_prompt=False)
+        assert not rep_nan["passed"] and rep_nan["checks"]["batch"] == "FAIL"
+        rep_bool = csi.run_identity_suite(url_bool, concurrency=4, run_long_prompt=False)
+        assert not rep_bool["passed"] and rep_bool["checks"]["batch"] == "FAIL"
+
+        # 7. Negative or NaN max_logprob_gap MUST be rejected
+        assert csi.main(["--url", url_ok, "--concurrency", "2", "--no-long-prompt", "--max-logprob-gap", "-0.1"]) == 2
+        assert csi.main(["--url", url_ok, "--concurrency", "2", "--no-long-prompt", "--max-logprob-gap", "nan"]) == 2
+
+        # 8. Server returning HTTP 400 on logprobs still passes exact match (0 logprobs calls)
+        rep_nolp = csi.run_identity_suite(url_nolp, concurrency=4, run_long_prompt=False)
+        assert rep_nolp["passed"], rep_nolp["failures"]
+    finally:
+        for s in (srv_ok, srv_gap, srv_out, srv_st, srv_js, srv_nan, srv_bool, srv_nolp):
+            s.shutdown()
+            s.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -301,7 +459,8 @@ def main() -> int:
     test_compare_ref_drift_and_empty_ref()
     test_multi_concurrency_and_corruption_detectors()
     test_concurrency_serialization_and_strict_perf()
-    print("PASS test_check_serve_identity (8/8)")
+    test_batch_logprob_margin_equivalence()
+    print("PASS test_check_serve_identity (9/9)")
     return 0
 
 

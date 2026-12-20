@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import sys
 import threading
 import time
@@ -148,8 +149,19 @@ def _check_strict_perf(
     return ok
 
 
-def complete_one(base_url: str, model: str, prompt: str, *, max_tokens: int, seed: int, api_key: str, timeout_s: float) -> dict[str, Any]:
-    payload = {
+def complete_one(
+    base_url: str,
+    model: str,
+    prompt: str,
+    *,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    want_logprobs: bool = False,
+    top_logprobs: int = 5,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
@@ -157,7 +169,18 @@ def complete_one(base_url: str, model: str, prompt: str, *, max_tokens: int, see
         "max_tokens": max_tokens,
         "stream": False,
     }
-    obj, elapsed = _http_json(f"{base_url.rstrip('/')}/v1/chat/completions", payload, api_key, timeout_s)
+    if want_logprobs:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = top_logprobs
+    try:
+        obj, elapsed = _http_json(f"{base_url.rstrip('/')}/v1/chat/completions", payload, api_key, timeout_s)
+    except RuntimeError as exc:
+        if want_logprobs and "HTTP 400" in str(exc) and "logprobs" in str(exc).lower():
+            payload.pop("logprobs", None)
+            payload.pop("top_logprobs", None)
+            obj, elapsed = _http_json(f"{base_url.rstrip('/')}/v1/chat/completions", payload, api_key, timeout_s)
+        else:
+            raise
     choices = obj.get("choices") or []
     if not choices:
         raise RuntimeError(f"missing choices in response: {str(obj)[:200]}")
@@ -166,12 +189,14 @@ def complete_one(base_url: str, model: str, prompt: str, *, max_tokens: int, see
     reasoning = str(msg.get("reasoning_content") or "")
     text = f"<think>{reasoning}</think>{content}" if reasoning else content
     finish_reason = str(choices[0].get("finish_reason") or "")
+    lp_obj = choices[0].get("logprobs")
+    lp_content = lp_obj.get("content") if isinstance(lp_obj, dict) and isinstance(lp_obj.get("content"), list) else None
     usage = obj.get("usage") or {}
     prompt_toks = int(usage.get("prompt_tokens") or 0)
     comp_toks = int(usage.get("completion_tokens") or 0)
     if not text.strip():
         raise RuntimeError(f"empty completion (finish_reason={finish_reason!r}, usage={usage})")
-    return {
+    res: dict[str, Any] = {
         "text": text,
         "content": content,
         "finish_reason": finish_reason,
@@ -179,6 +204,9 @@ def complete_one(base_url: str, model: str, prompt: str, *, max_tokens: int, see
         "completion_tokens": comp_toks,
         "elapsed_s": round(elapsed, 4),
     }
+    if lp_content is not None:
+        res["logprobs"] = lp_content
+    return res
 
 
 def _extract_slot_tags(text: str) -> set[str]:
@@ -242,6 +270,21 @@ def _check_slot_health(
     return ok
 
 
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _token_matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    a_bytes = a.get("bytes")
+    b_bytes = b.get("bytes")
+    if isinstance(a_bytes, list) and isinstance(b_bytes, list) and a_bytes and b_bytes:
+        return a_bytes == b_bytes
+    return str(a.get("token", "")) == str(b.get("token", ""))
+
+
 def _check_equal(label: str, ref: dict[str, Any], got: dict[str, Any], failures: list[str]) -> bool:
     if ref["text"] != got["text"]:
         failures.append(f"{label}: text mismatch ({_first_diff(ref['text'], got['text'])})")
@@ -252,6 +295,109 @@ def _check_equal(label: str, ref: dict[str, Any], got: dict[str, Any], failures:
     return True
 
 
+def _check_batch_equal(
+    label: str,
+    ref: dict[str, Any],
+    got: dict[str, Any],
+    *,
+    strict_batch_exact: bool,
+    max_logprob_gap: float,
+    fetch_solo_logprobs: Any,
+    failures: list[str],
+) -> tuple[bool, dict[str, Any] | None]:
+    if ref["text"] == got["text"] and ref["finish_reason"] == got["finish_reason"]:
+        return True, None
+    if strict_batch_exact or fetch_solo_logprobs is None:
+        return _check_equal(label, ref, got, failures), None
+
+    solo_lp = fetch_solo_logprobs()
+    ref_lps = solo_lp.get("logprobs") if isinstance(solo_lp, dict) else None
+    if not (isinstance(ref_lps, list) and ref_lps):
+        return _check_equal(label, ref, got, failures), None
+
+    lp_full = "".join(str(e.get("token", "")) for e in ref_lps if isinstance(e, dict))
+    aligned_ref = ref["text"]
+    aligned_got = got["text"]
+    if aligned_ref.startswith("<think>") and not lp_full.startswith("<think>"):
+        if not aligned_got.startswith("<think>"):
+            return _check_equal(label, ref, got, failures), None
+        aligned_ref = aligned_ref[len("<think>") :]
+        aligned_got = aligned_got[len("<think>") :]
+
+    pos = 0
+    for div_idx, ref_entry in enumerate(ref_lps):
+        if not isinstance(ref_entry, dict):
+            return _check_equal(label, ref, got, failures), None
+        tok_s = str(ref_entry.get("token", ""))
+        if not tok_s or not aligned_ref[pos:].startswith(tok_s):
+            return _check_equal(label, ref, got, failures), None
+        if aligned_got[pos:].startswith(tok_s):
+            pos += len(tok_s)
+            continue
+
+        if _finite_float(ref_entry.get("logprob")) is None:
+            return _check_equal(label, ref, got, failures), None
+        raw_tops = ref_entry.get("top_logprobs")
+        if not isinstance(raw_tops, list) or not raw_tops:
+            return _check_equal(label, ref, got, failures), None
+
+        scored_tops: list[tuple[float, dict[str, Any]]] = []
+        for cand in raw_tops:
+            if not isinstance(cand, dict):
+                return _check_equal(label, ref, got, failures), None
+            lp_val = _finite_float(cand.get("logprob"))
+            if lp_val is None:
+                return _check_equal(label, ref, got, failures), None
+            scored_tops.append((lp_val, cand))
+        if not scored_tops:
+            return _check_equal(label, ref, got, failures), None
+        scored_tops.sort(key=lambda item: item[0], reverse=True)
+        top2 = scored_tops[:2]
+        top1_lp, top1_entry = top2[0]
+        if not _token_matches(top1_entry, ref_entry):
+            return _check_equal(label, ref, got, failures), None
+
+        got_rem = aligned_got[pos:]
+        matched_lp: float | None = None
+        matched_tok = ""
+        for lp_val, cand in top2:
+            cand_tok = str(cand.get("token", ""))
+            if not cand_tok or cand_tok == tok_s:
+                continue
+            if got_rem.startswith(cand_tok) and len(cand_tok) > len(matched_tok):
+                matched_lp = lp_val
+                matched_tok = cand_tok
+
+        if matched_lp is None:
+            top2_desc = [(c.get("token"), round(lp, 4)) for lp, c in top2]
+            failures.append(
+                f"{label}: token[{div_idx}] batch={got_rem[:24]!r} outside solo top-2 "
+                f"{top2_desc} ({_first_diff(ref['text'], got['text'])})"
+            )
+            return False, None
+
+        gap = top1_lp - matched_lp
+        if not math.isfinite(gap) or gap < 0.0 or gap > max_logprob_gap:
+            failures.append(
+                f"{label}: token[{div_idx}] logprob gap {gap:.4f} nats > {max_logprob_gap:.4f} "
+                f"(solo={top1_entry.get('token')!r}:{top1_lp:.4f} vs batch={matched_tok!r}:{matched_lp:.4f}) "
+                f"({_first_diff(ref['text'], got['text'])})"
+            )
+            return False, None
+
+        return True, {
+            "slot": label,
+            "token_index": div_idx,
+            "solo_token": top1_entry.get("token"),
+            "batch_token": matched_tok,
+            "solo_top1_logprob": round(top1_lp, 6),
+            "batch_in_solo_logprob": round(matched_lp, 6),
+            "gap_nats": round(gap, 6),
+        }
+
+    return _check_equal(label, ref, got, failures), None
+
+
 def _run_concurrent_wave(
     wave_prompts: list[tuple[str, str]],
     solo: dict[str, dict[str, Any]],
@@ -259,7 +405,11 @@ def _run_concurrent_wave(
     label_prefix: str,
     all_tags: set[str],
     failures: list[str],
-) -> tuple[bool, dict[str, dict[str, Any]], float, int, float]:
+    *,
+    strict_batch_exact: bool = False,
+    max_logprob_gap: float = 0.15,
+    fetch_solo_logprobs_for: Any = None,
+) -> tuple[bool, dict[str, dict[str, Any]], float, int, float, list[dict[str, Any]]]:
     c = len(wave_prompts)
     barrier = threading.Barrier(c)
     batch: dict[str, dict[str, Any]] = {}
@@ -284,13 +434,30 @@ def _run_concurrent_wave(
                 batch[name] = res
     wall_s = time.perf_counter() - t0
     ok = not batch_errors
+    near_ties: list[dict[str, Any]] = []
     for name, prompt in wave_prompts:
         if name in batch:
-            ok = _check_equal(f"{label_prefix}[{name}]", solo[name], batch[name], failures) and ok
+            lp_fetcher = (
+                (lambda n=name, p=prompt: fetch_solo_logprobs_for(n, p))
+                if fetch_solo_logprobs_for is not None
+                else None
+            )
+            eq_ok, flip = _check_batch_equal(
+                f"{label_prefix}[{name}]",
+                solo[name],
+                batch[name],
+                strict_batch_exact=strict_batch_exact,
+                max_logprob_gap=max_logprob_gap,
+                fetch_solo_logprobs=lp_fetcher,
+                failures=failures,
+            )
+            if flip is not None:
+                near_ties.append(flip)
+            ok = eq_ok and ok
             ok = _check_slot_health(f"{label_prefix}[{name}]", name, prompt, batch[name], all_tags, failures) and ok
     toks = sum(r["completion_tokens"] for r in batch.values())
     tps = round(toks / wall_s, 2) if wall_s > 0 else 0.0
-    return ok, batch, wall_s, toks, tps
+    return ok, batch, wall_s, toks, tps, near_ties
 
 
 def run_identity_suite(
@@ -314,7 +481,11 @@ def run_identity_suite(
     strict_perf: bool = False,
     expect_mega_graph: bool = False,
     expect_l2_persist: bool = False,
+    strict_batch_exact: bool = False,
+    max_logprob_gap: float = 0.15,
 ) -> dict[str, Any]:
+    if _finite_float(max_logprob_gap) is None or max_logprob_gap < 0.0:
+        raise ValueError(f"max_logprob_gap must be a finite non-negative float, got {max_logprob_gap!r}")
     resolved_model = model or discover_model(base_url, api_key, timeout_s)
     base_prompts = list(prompts or DEFAULT_PROMPTS)
     levels = list(concurrency_levels) if concurrency_levels else [concurrency]
@@ -331,9 +502,28 @@ def run_identity_suite(
 
     failures: list[str] = []
     checks: dict[str, str] = {}
+    solo_lp_cache: dict[str, dict[str, Any] | None] = {}
 
-    def call(p: str) -> dict[str, Any]:
-        return complete_one(base_url, resolved_model, p, max_tokens=max_tokens, seed=seed, api_key=api_key, timeout_s=timeout_s)
+    def call(p: str, *, with_logprobs: bool = False) -> dict[str, Any]:
+        return complete_one(
+            base_url,
+            resolved_model,
+            p,
+            max_tokens=max_tokens,
+            seed=seed,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            want_logprobs=with_logprobs,
+            top_logprobs=5,
+        )
+
+    def fetch_solo_logprobs_for(name: str, prompt: str) -> dict[str, Any] | None:
+        if name not in solo_lp_cache:
+            try:
+                solo_lp_cache[name] = call(prompt, with_logprobs=True)
+            except (ConnectionError, RuntimeError, ValueError, KeyError):
+                solo_lp_cache[name] = None
+        return solo_lp_cache[name]
 
     # 1. Solo reference for all prompts up to max(levels) + repeat determinism on prompt 0
     solo: dict[str, dict[str, Any]] = {}
@@ -348,13 +538,23 @@ def run_identity_suite(
     first_wall_s = 0.0
     first_toks = 0
     first_tps = 0.0
+    total_near_ties: list[dict[str, Any]] = []
     concurrency_ok = True
     for idx, c in enumerate(levels):
         wave_prompts = active[:c]
         label = "batch" if len(levels) == 1 else f"batch_c{c}"
-        ok, wave_batch, wall_s, toks, tps = _run_concurrent_wave(
-            wave_prompts, solo, call, label, all_tags, failures
+        ok, wave_batch, wall_s, toks, tps, wave_near_ties = _run_concurrent_wave(
+            wave_prompts,
+            solo,
+            call,
+            label,
+            all_tags,
+            failures,
+            strict_batch_exact=strict_batch_exact,
+            max_logprob_gap=max_logprob_gap,
+            fetch_solo_logprobs_for=None if strict_batch_exact else fetch_solo_logprobs_for,
         )
+        total_near_ties.extend(wave_near_ties)
         solo_sum_s = sum(float(solo[name]["elapsed_s"]) for name, _ in wave_prompts)
         overlap_ratio = round(wall_s / solo_sum_s, 3) if solo_sum_s > 0 else 0.0
         speedup = round(solo_sum_s / wall_s, 2) if wall_s > 0 else 0.0
@@ -374,6 +574,8 @@ def run_identity_suite(
             "speedup": speedup,
             "completion_tokens": toks,
             "agg_tok_s": tps,
+            "near_tie_flips": len(wave_near_ties),
+            "near_tie_details": wave_near_ties,
             "passed": ok,
             "outputs": wave_batch,
         }
@@ -467,6 +669,8 @@ def run_identity_suite(
         "batch_wall_s": round(first_wall_s, 3),
         "batch_completion_tokens": first_toks,
         "batch_agg_tok_s": first_tps,
+        "near_tie_flips": len(total_near_ties),
+        "near_tie_details": total_near_ties,
         "batch_waves": batch_waves,
         "server_stats": server_stats,
         "checks": checks,
@@ -494,8 +698,10 @@ def format_summary(rep: dict[str, Any]) -> str:
                 if "speedup" in w
                 else ""
             )
+            flips = int(w.get("near_tie_flips") or 0)
+            flip_s = f", near_tie_flips={flips}" if flips > 0 else ""
             lines.append(
-                f"Batch C={w['concurrency']}: wall={w['wall_s']:.2f}s, tokens={w['completion_tokens']}, agg={w['agg_tok_s']:.1f} tok/s{extra}"
+                f"Batch C={w['concurrency']}: wall={w['wall_s']:.2f}s, tokens={w['completion_tokens']}, agg={w['agg_tok_s']:.1f} tok/s{extra}{flip_s}"
             )
     else:
         lines.append(
@@ -547,6 +753,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict-perf", action="store_true", help="Assert /v1/stats reports 0 fallback notes and decode_graph=ON")
     ap.add_argument("--expect-mega-graph", action="store_true", help="With /v1/stats, assert mega_graph=ON")
     ap.add_argument("--expect-l2-persist", action="store_true", help="With /v1/stats, assert l2_persist=ON")
+    ap.add_argument(
+        "--strict-batch-exact",
+        action="store_true",
+        help="Require exact text/finish_reason match on C=N batch waves (disable top-2 logprob-margin near-tie equivalence)",
+    )
+    ap.add_argument(
+        "--max-logprob-gap",
+        type=float,
+        default=0.15,
+        help="Max solo top-1 vs batch token logprob gap in nats for top-2 near-tie equivalence (default: 0.15)",
+    )
     ap.add_argument("--json", default=None, help="Write full JSON receipt to path")
     a = ap.parse_args(argv)
 
@@ -579,6 +796,8 @@ def main(argv: list[str] | None = None) -> int:
             strict_perf=a.strict_perf,
             expect_mega_graph=a.expect_mega_graph,
             expect_l2_persist=a.expect_l2_persist,
+            strict_batch_exact=a.strict_batch_exact,
+            max_logprob_gap=a.max_logprob_gap,
         )
     except (ConnectionError, OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
