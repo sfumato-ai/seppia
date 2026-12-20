@@ -305,6 +305,11 @@ class Drafter {
             for (int32_t& c : out_counts) c = 0;
         }
     }
+    virtual int extend_slot_suffix(int32_t /*slot_id*/, std::span<const int32_t> /*neural_draft*/,
+                                   std::span<int32_t> /*out_extra*/,
+                                   std::span<float> /*out_confs*/) const noexcept {
+        return 0;
+    }
 
     virtual void save_checkpoint(Stream stream) = 0;
     virtual void restore_checkpoint(Stream stream) = 0;

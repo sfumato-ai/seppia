@@ -43,6 +43,9 @@ double expected_accept_sum(const float* probs, int token_count) noexcept {
 bool is_strong_suffix_cover(int suffix_count, int max_allowed_drafts,
                             const float* suffix_confs) noexcept {
     if (suffix_count <= 0 || max_allowed_drafts <= 0 || suffix_confs == nullptr) return false;
+    if (suffix_count >= std::min(max_allowed_drafts, 3) && suffix_confs[0] >= 0.88f) {
+        return true;
+    }
     const int strong_min_tokens = std::min(max_allowed_drafts, 4);
     return suffix_count >= strong_min_tokens && suffix_confs[0] >= 0.85f;
 }
@@ -506,7 +509,7 @@ int Loop::batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices
                                      int drafter_max_tokens, const int* max_allowed_drafts,
                                      const bool* suffix_strong) const noexcept {
     if (!cfg_.use_multi_slot_spec || !batch_spec_.supports_batch_trees || drafter_ == nullptr ||
-        !drafter_->supports_tree_mode()) {
+        !drafter_->supports_tree_mode() || batch_draft_policy_.is_batch_spec_paused()) {
         return 0;
     }
     const int n = static_cast<int>(active_indices.size());
@@ -775,6 +778,37 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
                 }
                 proposals.assign_slot(decode_index, neural_tokens.data() + src_offset,
                                       neural_confs.data() + src_offset, draft_count, true, false);
+                const auto didx = static_cast<std::size_t>(decode_index);
+                const int slack = std::min(max_allowed_drafts[didx], stride_tokens) - draft_count;
+                if (draft_count > 0 && slack >= 2 && suffix_eligible[didx] &&
+                    active_[decode_indices[didx]]->req->sampling.temperature <= 0.0f) {
+                    std::array<int32_t, 4> extra_toks{};
+                    std::array<float, 4> extra_confs{};
+                    const int max_ext = std::min(slack, 4);
+                    const std::size_t dst_offset =
+                        static_cast<std::size_t>(decode_index * stride_tokens);
+                    int ext_count = drafter_->extend_slot_suffix(
+                        neural_slots[i].slot_id,
+                        std::span<const int32_t>(proposals.tokens.data() + dst_offset,
+                                                 static_cast<std::size_t>(draft_count)),
+                        std::span<int32_t>(extra_toks.data(), static_cast<std::size_t>(max_ext)),
+                        std::span<float>(extra_confs.data(), static_cast<std::size_t>(max_ext)));
+                    if (ext_count > 0 && constraint != nullptr) {
+                        std::vector<int32_t> combined(static_cast<std::size_t>(draft_count + ext_count));
+                        std::copy_n(proposals.tokens.data() + dst_offset, draft_count,
+                                    combined.data());
+                        std::copy_n(extra_toks.data(), ext_count, combined.data() + draft_count);
+                        const int clipped = models::clip_constrained_draft(constraint, combined);
+                        ext_count = std::max(0, clipped - draft_count);
+                    }
+                    if (ext_count > 0) {
+                        std::copy_n(extra_toks.data(), ext_count,
+                                    proposals.tokens.data() + dst_offset + draft_count);
+                        std::copy_n(extra_confs.data(), ext_count,
+                                    proposals.confidences.data() + dst_offset + draft_count);
+                        proposals.counts[didx] = draft_count + ext_count;
+                    }
+                }
             }
         }
     }
@@ -832,6 +866,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
     surviving_active_indices.reserve(static_cast<std::size_t>(active_decode_count));
     int tree_accept_sum = 0;
     int tree_accept_slots = 0;
+    int total_committed_tokens = 0;
 
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
         const auto didx = static_cast<std::size_t>(decode_index);
@@ -909,6 +944,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         } else if (drafter_ != nullptr && !emit.grammar_rejected && committed_tokens > 0) {
             slot_gate.observe_plain_round(committed_tokens, step_round_ms);
         }
+        total_committed_tokens += committed_tokens;
         active_req.req->rng_counter += static_cast<uint64_t>(committed_tokens);
         active_req.kv_synced_tokens =
             (!emit.grammar_rejected && committed_tokens == accepted_tokens)
@@ -958,6 +994,14 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         batch_draft_policy_.observe_batch_tree_accept(
             batch_tree_nodes,
             static_cast<double>(tree_accept_sum) / static_cast<double>(tree_accept_slots));
+    }
+    if (active_decode_count >= 2 && step_round_ms > 0.0) {
+        if (used_spec) {
+            batch_draft_policy_.observe_batch_spec_round(active_decode_count,
+                                                         total_committed_tokens, step_round_ms);
+        } else {
+            batch_draft_policy_.observe_batch_plain_round(active_decode_count, step_round_ms);
+        }
     }
 
     if (drafter_ != nullptr && !observed_slots.empty()) {
@@ -1300,7 +1344,9 @@ void Loop::step_batched_decode() {
     const int max_suffix_slots =
         std::min(batch_spec_.max_suffix_spec_slots, slot_caps.max_suffix_slots);
     const bool allow_spec = cfg_.use_multi_slot_spec && drafter_ != nullptr &&
-                            drafter_max_tokens > 0 && eff_verify_cap > active_decode_count;
+                            drafter_max_tokens > 0 && eff_verify_cap > active_decode_count &&
+                            !(active_decode_count >= 2 &&
+                              batch_draft_policy_.is_batch_spec_paused());
     constexpr int k_batch_suffix_burst_tokens = 12;
     const int suffix_max_tokens =
         (max_suffix_slots > 0 && eff_verify_cap > active_decode_count)

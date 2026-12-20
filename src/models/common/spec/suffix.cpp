@@ -18,6 +18,23 @@ namespace {
 
 constexpr int k_max_ties = 16;
 
+constexpr uint32_t hash1(int32_t a) noexcept {
+    uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b185ebca87ull;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return static_cast<uint32_t>(x);
+}
+
+constexpr uint32_t hash2(int32_t a, int32_t b) noexcept {
+    uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b185ebca87ull;
+    x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xc2b2ae3d27d4eb4full;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return static_cast<uint32_t>(x);
+}
+
 constexpr uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
     uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b185ebca87ull;
     x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xc2b2ae3d27d4eb4full;
@@ -30,8 +47,8 @@ constexpr uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
 
 SuffixWideMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
                                   const std::array<std::size_t, k_max_ties>& ties, int n_ties,
-                                  int best_ml, std::span<int32_t> out_tokens,
-                                  bool from_corpus) noexcept {
+                                  int best_ml, std::span<int32_t> out_tokens, bool from_corpus,
+                                  bool require_unanimous = false) noexcept {
     SuffixWideMatch out{};
     const int cap = static_cast<int>(
         std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(k_suffix_wide_max_tokens)));
@@ -46,11 +63,13 @@ SuffixWideMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
         std::array<int32_t, k_max_ties> vals{};
         std::array<int, k_max_ties> freqs{};
         int uniq = 0;
+        int valid_seen = 0;
         for (int i = 0; i < n_active; ++i) {
             const std::size_t at = active[static_cast<std::size_t>(i)] + 1 + static_cast<std::size_t>(k);
             if (at >= limit_n) continue;
             const int32_t tok = toks[at];
             if (tok < 0) continue;
+            ++valid_seen;
             int found = -1;
             for (int u = 0; u < uniq; ++u) {
                 if (vals[static_cast<std::size_t>(u)] == tok) {
@@ -74,6 +93,10 @@ SuffixWideMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
             }
         }
         if (k == 0) out.support = freqs[static_cast<std::size_t>(best_u)];
+        if (require_unanimous && (freqs[static_cast<std::size_t>(best_u)] != n_active ||
+                                  valid_seen != n_active)) {
+            break;
+        }
         const int32_t pick = vals[static_cast<std::size_t>(best_u)];
         out_tokens[static_cast<std::size_t>(k)] = pick;
         out.count = k + 1;
@@ -103,22 +126,23 @@ int compare_rev_pos(const int32_t* toks, uint32_t a, uint32_t b, int max_depth) 
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-int compare_rev_query(const int32_t* toks, uint32_t pos, std::span<const int32_t> ctx,
+template <class CtxView>
+int compare_rev_query(const int32_t* toks, uint32_t pos, const CtxView& ctx,
                       int max_depth, int32_t placeholder_id) noexcept {
     const std::size_t qlen = ctx.size();
     const int lim = std::min<int>(max_depth, static_cast<int>(qlen));
     for (int d = 0; d < lim; ++d) {
         const bool p_ok = static_cast<uint32_t>(d) <= pos;
         const int32_t vp = p_ok ? toks[pos - static_cast<uint32_t>(d)] : -1;
-        const int32_t vq =
-            sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(d)], placeholder_id);
+        const int32_t vq = ctx.at_rev(static_cast<std::size_t>(d), placeholder_id);
         if (vp != vq) return vp < vq ? -1 : 1;
         if (vp < 0) return 0;
     }
     return 0;
 }
 
-int rev_match_len(const int32_t* toks, uint32_t pos, std::span<const int32_t> ctx,
+template <class CtxView>
+int rev_match_len(const int32_t* toks, uint32_t pos, const CtxView& ctx,
                   int max_depth, int32_t placeholder_id) noexcept {
     const std::size_t qlen = ctx.size();
     const int lim = std::min<int>(max_depth, static_cast<int>(qlen));
@@ -126,7 +150,7 @@ int rev_match_len(const int32_t* toks, uint32_t pos, std::span<const int32_t> ct
     while (ml < lim && static_cast<uint32_t>(ml) <= pos) {
         const int32_t vp = toks[pos - static_cast<uint32_t>(ml)];
         if (vp < 0) break;
-        if (vp != sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(ml)], placeholder_id)) {
+        if (vp != ctx.at_rev(static_cast<std::size_t>(ml), placeholder_id)) {
             break;
         }
         ++ml;
@@ -140,7 +164,16 @@ SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
     : cap_tokens_(std::max(cap_tokens, 64)),
       placeholder_id_(placeholder_id),
       head_(static_cast<std::size_t>(k_suffix_buckets), -1),
-      head_gen_(static_cast<std::size_t>(k_suffix_buckets), 0) {}
+      head_gen_(static_cast<std::size_t>(k_suffix_buckets), 0),
+      short_buckets2_(cap_tokens > k_slot_suffix_hist_tokens ? 8192 : 1024),
+      short_buckets1_(cap_tokens > k_slot_suffix_hist_tokens ? 4096 : 512),
+      short_win_(cap_tokens > k_slot_suffix_hist_tokens ? 8192 : 1024),
+      head2_(static_cast<std::size_t>(short_buckets2_), -1),
+      head2_gen_(static_cast<std::size_t>(short_buckets2_), 0),
+      prev2_(static_cast<std::size_t>(short_win_), -1),
+      head1_(static_cast<std::size_t>(short_buckets1_), -1),
+      head1_gen_(static_cast<std::size_t>(short_buckets1_), 0),
+      prev1_(static_cast<std::size_t>(short_win_), -1) {}
 
 void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     os::MappedFile mf(path);
@@ -209,6 +242,8 @@ void SuffixIndex::bump_gen() noexcept {
     ++gen_;
     if (gen_ == 0) {
         std::fill(head_gen_.begin(), head_gen_.end(), 0u);
+        std::fill(head2_gen_.begin(), head2_gen_.end(), 0u);
+        std::fill(head1_gen_.begin(), head1_gen_.end(), 0u);
         gen_ = 1;
     }
 }
@@ -231,11 +266,37 @@ void SuffixIndex::index_pos(int idx) noexcept {
     head_gen_[h] = gen_;
 }
 
+void SuffixIndex::index_short(int idx) noexcept {
+    const std::size_t slot = static_cast<std::size_t>(idx) &
+                             static_cast<std::size_t>(short_win_ - 1);
+    const int32_t t0 = hist_[static_cast<std::size_t>(idx)];
+    const uint32_t h1 = hash1(t0) & static_cast<uint32_t>(short_buckets1_ - 1);
+    const int32_t prev_h1 = (head1_gen_[h1] == gen_) ? head1_[h1] : -1;
+    prev1_[slot] = (prev_h1 >= 0 && idx - prev_h1 < short_win_) ? prev_h1 : -1;
+    head1_[h1] = idx;
+    head1_gen_[h1] = gen_;
+    if (idx >= 1) {
+        const uint32_t h2 =
+            hash2(hist_[static_cast<std::size_t>(idx - 1)], t0) &
+            static_cast<uint32_t>(short_buckets2_ - 1);
+        const int32_t prev_h2 = (head2_gen_[h2] == gen_) ? head2_[h2] : -1;
+        prev2_[slot] = (prev_h2 >= 0 && idx - prev_h2 < short_win_) ? prev_h2 : -1;
+        head2_[h2] = idx;
+        head2_gen_[h2] = gen_;
+    } else {
+        prev2_[slot] = -1;
+    }
+}
+
 void SuffixIndex::rebuild_index() noexcept {
     bump_gen();
     prev_.assign(hist_.size(), -1);
     const int n = static_cast<int>(hist_.size());
-    for (int i = 2; i < n; ++i) index_pos(i);
+    const int short_start = std::max(0, n - short_win_);
+    for (int i = 0; i < n; ++i) {
+        if (i >= 2) index_pos(i);
+        if (i >= short_start) index_short(i);
+    }
 }
 
 void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
@@ -302,6 +363,7 @@ void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
         } else {
             prev_p[idx] = -1;
         }
+        index_short(static_cast<int>(idx));
     }
 
     if (static_cast<int>(hist_.size()) > cap_tokens_) {
@@ -324,15 +386,16 @@ void SuffixIndex::restore_checkpoint() {
     rebuild_index();
 }
 
-SuffixWideMatch SuffixIndex::lookup_tier1(std::span<const int32_t> ctx,
-                                          std::span<int32_t> out_tokens) const noexcept {
+SuffixWideMatch SuffixIndex::lookup_tier1_ctx(const VirtualCtx& ctx,
+                                              std::span<int32_t> out_tokens,
+                                              bool unanimous_only) const noexcept {
     SuffixWideMatch empty{};
     if (ctx.size() < 3 || hist_.size() < 4 || out_tokens.empty()) return empty;
 
     const std::size_t qlen = ctx.size();
-    const int32_t t0 = sanitize_token_id(ctx[qlen - 1], placeholder_id_);
-    const int32_t t1 = sanitize_token_id(ctx[qlen - 2], placeholder_id_);
-    const int32_t t2 = sanitize_token_id(ctx[qlen - 3], placeholder_id_);
+    const int32_t t0 = ctx.at_rev(0, placeholder_id_);
+    const int32_t t1 = ctx.at_rev(1, placeholder_id_);
+    const int32_t t2 = ctx.at_rev(2, placeholder_id_);
     const uint32_t h = hash3(t2, t1, t0) & static_cast<uint32_t>(k_suffix_buckets - 1);
     if (head_gen_[h] != gen_) return empty;
 
@@ -356,7 +419,7 @@ SuffixWideMatch SuffixIndex::lookup_tier1(std::span<const int32_t> ctx,
         int ml = 3;
         while (ml < max_back &&
                hist_[static_cast<std::size_t>(p - ml)] ==
-                   sanitize_token_id(ctx[qlen - 1 - static_cast<std::size_t>(ml)], placeholder_id_)) {
+                   ctx.at_rev(static_cast<std::size_t>(ml), placeholder_id_)) {
             ++ml;
         }
         if (ml > best_ml) {
@@ -368,11 +431,76 @@ SuffixWideMatch SuffixIndex::lookup_tier1(std::span<const int32_t> ctx,
         }
     }
     if (best_ml < 3 || n_ties == 0) return empty;
-    return pick_continuation(hist_.data(), hist_.size(), ties, n_ties, best_ml, out_tokens, false);
+    return pick_continuation(hist_.data(), hist_.size(), ties, n_ties, best_ml, out_tokens, false,
+                             unanimous_only);
 }
 
-SuffixWideMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx,
-                                          std::span<int32_t> out_tokens) const noexcept {
+SuffixWideMatch SuffixIndex::lookup_short_ctx(const VirtualCtx& ctx,
+                                              std::span<int32_t> out_tokens) const noexcept {
+    SuffixWideMatch empty{};
+    const int n = static_cast<int>(hist_.size());
+    if (ctx.size() < 1 || n < 2 || out_tokens.empty()) return empty;
+    const int max_p = n - 2;
+    const int min_valid_p = std::max(0, n - short_win_);
+    const std::size_t win_mask = static_cast<std::size_t>(short_win_ - 1);
+    const int32_t t0 = ctx.at_rev(0, placeholder_id_);
+
+    if (ctx.size() >= 2 && max_p >= 1) {
+        const int32_t t1 = ctx.at_rev(1, placeholder_id_);
+        const uint32_t h2 = hash2(t1, t0) & static_cast<uint32_t>(short_buckets2_ - 1);
+        if (head2_gen_[h2] == gen_) {
+            std::array<std::size_t, k_max_ties> ties{};
+            int n_ties = 0;
+            int probed = 0;
+            for (int p = head2_[h2]; p >= std::max(1, min_valid_p) && probed < k_suffix_max_probe;
+                 ++probed) {
+                if (p <= max_p && hist_[static_cast<std::size_t>(p)] == t0 &&
+                    hist_[static_cast<std::size_t>(p - 1)] == t1) {
+                    if (n_ties < k_max_ties) ties[static_cast<std::size_t>(n_ties++)] =
+                                                 static_cast<std::size_t>(p);
+                    if (n_ties >= k_max_ties) break;
+                }
+                const int next_p = prev2_[static_cast<std::size_t>(p) & win_mask];
+                if (next_p < 0 || next_p >= p) break;
+                p = next_p;
+            }
+            if (n_ties >= 3) {
+                const SuffixWideMatch m2 =
+                    pick_continuation(hist_.data(), hist_.size(), ties, n_ties, 2, out_tokens,
+                                      false, true);
+                if (m2.is_consensus_short()) return m2;
+            }
+        }
+    }
+
+    const uint32_t h1 = hash1(t0) & static_cast<uint32_t>(short_buckets1_ - 1);
+    if (head1_gen_[h1] == gen_) {
+        std::array<std::size_t, k_max_ties> ties{};
+        int n_ties = 0;
+        int probed = 0;
+        for (int p = head1_[h1]; p >= min_valid_p && probed < k_suffix_max_probe; ++probed) {
+            if (p <= max_p && hist_[static_cast<std::size_t>(p)] == t0) {
+                if (n_ties < k_max_ties) ties[static_cast<std::size_t>(n_ties++)] =
+                                             static_cast<std::size_t>(p);
+                if (n_ties >= k_max_ties) break;
+            }
+            const int next_p = prev1_[static_cast<std::size_t>(p) & win_mask];
+            if (next_p < 0 || next_p >= p) break;
+            p = next_p;
+        }
+        if (n_ties >= 4) {
+            const SuffixWideMatch m1 =
+                pick_continuation(hist_.data(), hist_.size(), ties, n_ties, 1, out_tokens, false,
+                                  true);
+            if (m1.is_consensus_short()) return m1;
+        }
+    }
+    return empty;
+}
+
+SuffixWideMatch SuffixIndex::lookup_tier2_ctx(const VirtualCtx& ctx,
+                                              std::span<int32_t> out_tokens,
+                                              bool unanimous_only) const noexcept {
     SuffixWideMatch empty{};
     if (corpus_entries_ == 0 || ctx.size() < 3 || out_tokens.empty()) return empty;
 
@@ -420,29 +548,46 @@ SuffixWideMatch SuffixIndex::lookup_tier2(std::span<const int32_t> ctx,
     }
     if (n_ties == 0) return empty;
     return pick_continuation(corpus_tokens_, static_cast<std::size_t>(corpus_tokens_n_), ties,
-                             n_ties, best_ml, out_tokens, true);
+                             n_ties, best_ml, out_tokens, true, unanimous_only);
 }
 
-SuffixWideMatch SuffixIndex::lookup_wide(std::span<int32_t> out_tokens) const noexcept {
-    return lookup_wide(std::span<const int32_t>(hist_.data(), hist_.size()), out_tokens);
-}
-
-SuffixWideMatch SuffixIndex::lookup_wide(std::span<const int32_t> context,
-                                         std::span<int32_t> out_tokens) const noexcept {
+SuffixWideMatch SuffixIndex::lookup_wide_ctx(const VirtualCtx& ctx,
+                                             std::span<int32_t> out_tokens,
+                                             bool unanimous_only) const noexcept {
     const int cap = static_cast<int>(
         std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(k_suffix_wide_max_tokens)));
     if (cap <= 0) return {};
     const std::span<int32_t> dst = out_tokens.first(static_cast<std::size_t>(cap));
-    const SuffixWideMatch m1 = lookup_tier1(context, dst);
+    SuffixWideMatch m1 = lookup_tier1_ctx(ctx, dst, unanimous_only);
+    if (m1.count == 0 || (m1.total_ties < 2 && m1.match_len <= 3)) {
+        std::array<int32_t, k_suffix_wide_max_tokens> s_buf{};
+        const SuffixWideMatch ms =
+            lookup_short_ctx(ctx, std::span<int32_t>(s_buf.data(), static_cast<std::size_t>(cap)));
+        if (ms.is_consensus_short()) {
+            std::memcpy(dst.data(), s_buf.data(),
+                        static_cast<std::size_t>(ms.count) * sizeof(int32_t));
+            m1 = ms;
+        }
+    }
     if (corpus_entries_ == 0) return m1;
     std::array<int32_t, k_suffix_wide_max_tokens> t2_buf{};
-    const SuffixWideMatch m2 =
-        lookup_tier2(context, std::span<int32_t>(t2_buf.data(), static_cast<std::size_t>(cap)));
+    const SuffixWideMatch m2 = lookup_tier2_ctx(
+        ctx, std::span<int32_t>(t2_buf.data(), static_cast<std::size_t>(cap)), unanimous_only);
     if (m2.count > 0 && (m1.count == 0 || m2.match_len >= m1.match_len + 2)) {
         std::memcpy(dst.data(), t2_buf.data(), static_cast<std::size_t>(m2.count) * sizeof(int32_t));
         return m2;
     }
     return m1;
+}
+
+SuffixWideMatch SuffixIndex::lookup_wide(std::span<int32_t> out_tokens) const noexcept {
+    return lookup_wide_ctx(VirtualCtx{std::span<const int32_t>(hist_.data(), hist_.size()), {}},
+                           out_tokens);
+}
+
+SuffixWideMatch SuffixIndex::lookup_wide(std::span<const int32_t> context,
+                                         std::span<int32_t> out_tokens) const noexcept {
+    return lookup_wide_ctx(VirtualCtx{context, {}}, out_tokens);
 }
 
 SuffixMatch SuffixIndex::lookup(int max_tokens) const noexcept {
@@ -454,7 +599,19 @@ SuffixMatch SuffixIndex::lookup(std::span<const int32_t> context, int max_tokens
     const int cap = std::clamp(max_tokens, 0, k_suffix_max_tokens);
     if (cap <= 0) return out;
     static_cast<SuffixWideMatch&>(out) =
-        lookup_wide(context, std::span<int32_t>(out.tokens, static_cast<std::size_t>(cap)));
+        lookup_wide_ctx(VirtualCtx{context, {}},
+                        std::span<int32_t>(out.tokens, static_cast<std::size_t>(cap)));
+    return out;
+}
+
+SuffixMatch SuffixIndex::lookup_with_extra(std::span<const int32_t> extra_tokens,
+                                           int max_tokens, bool unanimous_only) const noexcept {
+    SuffixMatch out{};
+    const int cap = std::clamp(max_tokens, 0, k_suffix_max_tokens);
+    if (cap <= 0) return out;
+    static_cast<SuffixWideMatch&>(out) = lookup_wide_ctx(
+        VirtualCtx{std::span<const int32_t>(hist_.data(), hist_.size()), extra_tokens},
+        std::span<int32_t>(out.tokens, static_cast<std::size_t>(cap)), unanimous_only);
     return out;
 }
 
@@ -585,13 +742,19 @@ void SuffixSlotPool::propose_slots(std::span<const ProposeSlot> reqs, std::span<
         const SuffixIndex& idx = slots_[static_cast<std::size_t>(r.slot_id)];
         const SuffixMatch m = idx.lookup(cap);
         const int min_ml = m.from_corpus ? 5 : 3;
-        if (m.count <= 0 || m.match_len < min_ml) continue;
+        const bool short_ok = m.is_consensus_short();
+        if (m.count <= 0 || (!short_ok && m.match_len < min_ml)) continue;
         const int w_ml = m.from_corpus ? 7 : 5;
-        const int width_cap = m.match_len >= w_ml ? cap : std::min(cap, 3);
+        const bool strong_width = (m.match_len >= w_ml) || short_ok || m.is_unanimous();
+        const int width_cap = strong_width ? cap : std::min(cap, 3);
         const int take = std::min(m.count, width_cap);
         const std::size_t base = i * static_cast<std::size_t>(slot_stride_tokens);
         if (base + static_cast<std::size_t>(take) > out_tokens.size()) continue;
-        const float conf = m.match_len >= w_ml ? 0.9f : 0.7f;
+        const float conf = (m.is_unanimous() && m.total_ties >= 3)
+                               ? 0.92f
+                               : (m.is_unanimous() && m.total_ties >= 2)
+                                     ? 0.88f
+                                     : (m.match_len >= w_ml ? 0.9f : 0.7f);
         for (int k = 0; k < take; ++k) {
             out_tokens[base + static_cast<std::size_t>(k)] = m.tokens[k];
             if (base + static_cast<std::size_t>(k) < out_confs.size()) {
@@ -600,6 +763,28 @@ void SuffixSlotPool::propose_slots(std::span<const ProposeSlot> reqs, std::span<
         }
         out_counts[i] = take;
     }
+}
+
+int SuffixSlotPool::extend_slot(int32_t slot_id, std::span<const int32_t> neural_draft,
+                                std::span<int32_t> out_extra,
+                                std::span<float> out_confs) const noexcept {
+    if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || neural_draft.empty() ||
+        out_extra.empty()) {
+        return 0;
+    }
+    const int cap = std::min<int>({static_cast<int>(out_extra.size()), 4, k_suffix_max_tokens});
+    const SuffixMatch ext =
+        slots_[static_cast<std::size_t>(slot_id)].lookup_with_extra(neural_draft, cap, true);
+    if (ext.count < 2 || !(ext.is_unanimous() || ext.match_len >= 14)) return 0;
+    const int take = std::min(ext.count, cap);
+    const float conf = (ext.is_unanimous() && ext.total_ties >= 3) ? 0.92f : 0.88f;
+    for (int k = 0; k < take; ++k) {
+        out_extra[static_cast<std::size_t>(k)] = ext.tokens[k];
+        if (static_cast<std::size_t>(k) < out_confs.size()) {
+            out_confs[static_cast<std::size_t>(k)] = conf;
+        }
+    }
+    return take;
 }
 
 std::size_t SuffixSlotPool::slot_capacity(int32_t slot_id) const noexcept {

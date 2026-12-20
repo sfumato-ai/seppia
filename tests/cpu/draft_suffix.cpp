@@ -6,6 +6,7 @@
 #include "test_support.h"
 
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -942,12 +944,157 @@ void test_dflash2_tree_suffix_plan() {
     }
 }
 
+void test_consensus_suffix_tier0_tier1_tier2() {
+    {
+        draft::SuffixIndex idx;
+        const std::vector<int32_t> json_stream = {
+            10, 100, 200, 300, 400, 401, 402, 1001,
+            20, 100, 200, 300, 400, 401, 402, 1002,
+            30, 100, 200, 300, 400, 401, 402, 1003,
+            40, 200, 300,
+        };
+        idx.append(0, json_stream);
+        const draft::SuffixMatch m2 = idx.lookup(7);
+        SEPPIA_TEST_CHECK(m2.is_consensus_short());
+        SEPPIA_TEST_CHECK(m2.is_unanimous());
+        SEPPIA_TEST_EQ(m2.match_len, 2);
+        SEPPIA_TEST_EQ(m2.total_ties, 3);
+        SEPPIA_TEST_EQ(m2.support, 3);
+        SEPPIA_TEST_EQ(m2.count, 3);
+        SEPPIA_TEST_EQ(m2.tokens[0], 400);
+        SEPPIA_TEST_EQ(m2.tokens[1], 401);
+        SEPPIA_TEST_EQ(m2.tokens[2], 402);
+
+        const std::vector<int32_t> delim_stream = {
+            500, 600, 601, 602, 2001,
+            500, 600, 601, 602, 2002,
+            500, 600, 601, 602, 2003,
+            500, 600, 601, 602, 2004,
+            999, 500,
+        };
+        draft::SuffixIndex idx1;
+        idx1.append(0, delim_stream);
+        const draft::SuffixMatch m1 = idx1.lookup(7);
+        SEPPIA_TEST_CHECK(m1.is_consensus_short());
+        SEPPIA_TEST_CHECK(m1.is_unanimous());
+        SEPPIA_TEST_EQ(m1.match_len, 1);
+        SEPPIA_TEST_EQ(m1.total_ties, 4);
+        SEPPIA_TEST_EQ(m1.support, 4);
+        SEPPIA_TEST_EQ(m1.count, 3);
+        SEPPIA_TEST_EQ(m1.tokens[0], 600);
+        SEPPIA_TEST_EQ(m1.tokens[1], 601);
+        SEPPIA_TEST_EQ(m1.tokens[2], 602);
+    }
+
+    {
+        draft::SuffixIndex prose;
+        const std::vector<int32_t> varied = {
+            1, 200, 300, 701, 2, 200, 300, 702, 3, 200, 300, 701, 4, 200, 300, 703, 5, 200, 300,
+        };
+        prose.append(0, varied);
+        const draft::SuffixMatch m = prose.lookup(7);
+        SEPPIA_TEST_CHECK(!m.is_consensus_short());
+        SEPPIA_TEST_CHECK(!m.is_unanimous());
+        SEPPIA_TEST_EQ(m.count, 0);
+    }
+
+    {
+        draft::SuffixIndex idx;
+        const std::vector<int32_t> base = {
+            11, 22, 33, 44, 55, 66, 77,
+            12, 22, 33, 44, 55, 66, 77,
+            13, 22, 33, 44, 55, 66, 77,
+            99, 22,
+        };
+        idx.append(0, base);
+        const std::size_t orig_sz = idx.size();
+        const std::array<int32_t, 2> neural_draft = {33, 44};
+        const draft::SuffixMatch ext = idx.lookup_with_extra(neural_draft, 4, true);
+        SEPPIA_TEST_EQ(idx.size(), orig_sz);
+        SEPPIA_TEST_EQ(ext.match_len, 3);
+        SEPPIA_TEST_CHECK(ext.is_unanimous());
+        SEPPIA_TEST_EQ(ext.total_ties, 3);
+        SEPPIA_TEST_EQ(ext.count, 3);
+        SEPPIA_TEST_EQ(ext.tokens[0], 55);
+        SEPPIA_TEST_EQ(ext.tokens[1], 66);
+        SEPPIA_TEST_EQ(ext.tokens[2], 77);
+    }
+
+    {
+        draft::SuffixSlotPool pool;
+        SEPPIA_TEST_EQ(pool.init(4), 4);
+        const std::vector<int32_t> pat = {
+            10, 200, 300, 400, 401, 402, 1001,
+            20, 200, 300, 400, 401, 402, 1002,
+            30, 200, 300, 400, 401, 402, 1003,
+            40, 200, 300,
+        };
+        pool.observe_slot(1, 0, pat);
+        const draft::ProposeSlot req{
+            .slot_id = 1, .anchor_token_id = 300, .token_pos = 24, .max_draft_tokens = 4};
+        std::array<int32_t, 4> toks{};
+        std::array<float, 4> confs{};
+        std::array<int32_t, 1> cnt{};
+        pool.propose_slots(std::span<const draft::ProposeSlot>(&req, 1), toks, confs, cnt, 4);
+        SEPPIA_TEST_EQ(cnt[0], 3);
+        SEPPIA_TEST_EQ(toks[0], 400);
+        SEPPIA_TEST_EQ(toks[1], 401);
+        SEPPIA_TEST_EQ(toks[2], 402);
+        SEPPIA_TEST_CHECK(confs[0] >= 0.90f);
+
+        const std::vector<int32_t> ext_base = {
+            11, 22, 33, 44, 55, 66, 77,
+            12, 22, 33, 44, 55, 66, 77,
+            13, 22, 33, 44, 55, 66, 77,
+            99, 22,
+        };
+        pool.observe_slot(2, 0, ext_base);
+        const std::array<int32_t, 2> nd = {33, 44};
+        std::array<int32_t, 4> etoks{};
+        std::array<float, 4> econfs{};
+        const int added = pool.extend_slot(2, nd, etoks, econfs);
+        SEPPIA_TEST_EQ(added, 3);
+        SEPPIA_TEST_EQ(etoks[0], 55);
+        SEPPIA_TEST_EQ(etoks[1], 66);
+        SEPPIA_TEST_EQ(etoks[2], 77);
+        SEPPIA_TEST_CHECK(econfs[0] >= 0.90f);
+    }
+
+    {
+        draft::SuffixIndex shared_idx;
+        const std::vector<int32_t> base = {
+            11, 22, 33, 44, 55, 66, 77,
+            12, 22, 33, 44, 55, 66, 77,
+            13, 22, 33, 44, 55, 66, 77,
+            99, 22,
+        };
+        shared_idx.append(0, base);
+        constexpr int k_threads = 8;
+        std::barrier sync_point(k_threads);
+        std::vector<std::thread> threads;
+        threads.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            threads.emplace_back([&]() {
+                sync_point.arrive_and_wait();
+                const std::array<int32_t, 2> nd = {33, 44};
+                for (int r = 0; r < 64; ++r) {
+                    const draft::SuffixMatch ext = shared_idx.lookup_with_extra(nd, 4, true);
+                    SEPPIA_TEST_EQ(ext.count, 3);
+                    SEPPIA_TEST_EQ(ext.tokens[0], 55);
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+    }
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("draft_suffix", [] {
         test_tier1_longest_and_freq();
         test_tier2_mmap_and_validation();
+        test_consensus_suffix_tier0_tier1_tier2();
         test_wide_lookup_tier1_and_tier2();
         test_suffix_aimd();
         test_bind_verify_proposal();

@@ -1064,6 +1064,8 @@ if(SEPPIA_BUILD_TESTS)
     models_nemochonk
     models_deepseek_engram
     models_dflash2
+    draft_suffix
+    spec_policy
     engine_options
     engine_scheduler
     engine_loop

@@ -51,6 +51,16 @@ struct SuffixWideMatch {
         if (match_len < min_len) return false;
         return total_ties <= 1 || support * 2 >= total_ties;
     }
+
+    constexpr bool is_unanimous() const noexcept {
+        return count > 0 && total_ties >= 2 && support == total_ties;
+    }
+
+    constexpr bool is_consensus_short() const noexcept {
+        return count > 0 && !from_corpus &&
+               ((match_len == 2 && total_ties >= 3 && support == total_ties) ||
+                (match_len == 1 && total_ties >= 4 && support == total_ties));
+    }
 };
 
 struct SuffixMatch : SuffixWideMatch {
@@ -122,6 +132,9 @@ class SuffixIndex {
     SuffixMatch lookup(int max_tokens = k_suffix_max_tokens) const noexcept;
     SuffixMatch lookup(std::span<const int32_t> context,
                        int max_tokens = k_suffix_max_tokens) const noexcept;
+    SuffixMatch lookup_with_extra(std::span<const int32_t> extra_tokens,
+                                  int max_tokens = k_suffix_max_tokens,
+                                  bool unanimous_only = false) const noexcept;
     SuffixWideMatch lookup_wide(std::span<int32_t> out_tokens) const noexcept;
     SuffixWideMatch lookup_wide(std::span<const int32_t> context,
                                 std::span<int32_t> out_tokens) const noexcept;
@@ -130,13 +143,35 @@ class SuffixIndex {
                                   std::span<const int32_t> tokens);
 
   private:
+    struct VirtualCtx {
+        std::span<const int32_t> base;
+        std::span<const int32_t> extra;
+
+        constexpr std::size_t size() const noexcept { return base.size() + extra.size(); }
+
+        constexpr int32_t at_rev(std::size_t d, int32_t placeholder_id) const noexcept {
+            const int32_t raw = (d < extra.size())
+                                    ? extra[extra.size() - 1 - d]
+                                    : base[base.size() - 1 - (d - extra.size())];
+            return raw < 0 ? placeholder_id : raw;
+        }
+    };
+
     void bump_gen() noexcept;
     void index_pos(int idx) noexcept;
+    void index_short(int idx) noexcept;
     void rebuild_index() noexcept;
-    SuffixWideMatch lookup_tier1(std::span<const int32_t> ctx,
-                                 std::span<int32_t> out_tokens) const noexcept;
-    SuffixWideMatch lookup_tier2(std::span<const int32_t> ctx,
-                                 std::span<int32_t> out_tokens) const noexcept;
+    SuffixWideMatch lookup_tier1_ctx(const VirtualCtx& ctx,
+                                     std::span<int32_t> out_tokens,
+                                     bool unanimous_only = false) const noexcept;
+    SuffixWideMatch lookup_short_ctx(const VirtualCtx& ctx,
+                                     std::span<int32_t> out_tokens) const noexcept;
+    SuffixWideMatch lookup_tier2_ctx(const VirtualCtx& ctx,
+                                     std::span<int32_t> out_tokens,
+                                     bool unanimous_only = false) const noexcept;
+    SuffixWideMatch lookup_wide_ctx(const VirtualCtx& ctx,
+                                    std::span<int32_t> out_tokens,
+                                    bool unanimous_only = false) const noexcept;
 
     int cap_tokens_ = k_suffix_hist_cap;
     int32_t placeholder_id_ = k_suffix_placeholder_sentinel;
@@ -146,6 +181,15 @@ class SuffixIndex {
     std::vector<int32_t> prev_;
     std::vector<int32_t> head_;
     std::vector<uint32_t> head_gen_;
+    int short_buckets2_ = 0;
+    int short_buckets1_ = 0;
+    int short_win_ = 0;
+    std::vector<int32_t> head2_;
+    std::vector<uint32_t> head2_gen_;
+    std::vector<int32_t> prev2_;
+    std::vector<int32_t> head1_;
+    std::vector<uint32_t> head1_gen_;
+    std::vector<int32_t> prev1_;
     std::vector<int32_t> ckpt_hist_;
     int ckpt_origin_pos_ = 0;
 
@@ -175,6 +219,8 @@ class SuffixSlotPool {
     void propose_slots(std::span<const ProposeSlot> reqs, std::span<int32_t> out_tokens,
                        std::span<float> out_confs, std::span<int32_t> out_counts,
                        int slot_stride_tokens) const noexcept;
+    int extend_slot(int32_t slot_id, std::span<const int32_t> neural_draft,
+                    std::span<int32_t> out_extra, std::span<float> out_confs) const noexcept;
     std::size_t slot_capacity(int32_t slot_id) const noexcept;
 
   private:

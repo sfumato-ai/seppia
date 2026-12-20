@@ -5,9 +5,11 @@
 #include "test_support.h"
 
 #include <array>
+#include <barrier>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -293,53 +295,109 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
 }
 
 void test_draft_policy_batch_tree_nodes() {
+    SEPPIA_TEST_EQ(batch_tree_nodes(4, 32, 7, false), 6);
+    SEPPIA_TEST_EQ(batch_tree_nodes(4, 32, 7, true), 5);
+    SEPPIA_TEST_EQ(batch_tree_nodes(5, 32, 7, false), 4);
+    SEPPIA_TEST_EQ(batch_tree_nodes(8, 32, 7, false), 4);
+    SEPPIA_TEST_EQ(batch_tree_nodes(9, 48, 7, false), 0);
+
     draft::DraftPolicy cold(false);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4), 4);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4, true), 4);
-    const int det_c4 = cold.choose_batch_tree_nodes(4, 8, true);
-    SEPPIA_TEST_CHECK(det_c4 >= 4 && det_c4 <= 8);
+    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(5, 8, true), 4);
+    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(4, 8, true), 4);
 
     std::array<int, 6> probed{};
     for (int i = 0; i < 6; ++i) {
         const int k = cold.choose_batch_tree_nodes(4, 8);
         probed[static_cast<std::size_t>(i)] = k;
         cold.observe_cost(4 * k, 12.0 + 0.1 * static_cast<double>(k));
-        cold.observe_batch_tree_accept(k, k == 5 ? 1.78 : (k == 6 ? 1.98 : 2.15));
+        cold.observe_batch_tree_accept(k, k == 4 ? 1.50 : (k == 5 ? 1.78 : 1.98));
     }
-    SEPPIA_TEST_EQ(probed[0], 5);
-    SEPPIA_TEST_EQ(probed[1], 6);
-    SEPPIA_TEST_EQ(probed[2], 8);
-    SEPPIA_TEST_EQ(probed[3], 5);
-    SEPPIA_TEST_EQ(probed[4], 6);
-    SEPPIA_TEST_EQ(probed[5], 8);
+    SEPPIA_TEST_EQ(probed[0], 4);
+    SEPPIA_TEST_EQ(probed[1], 5);
+    SEPPIA_TEST_EQ(probed[2], 6);
+    SEPPIA_TEST_EQ(probed[3], 4);
+    SEPPIA_TEST_EQ(probed[4], 5);
+    SEPPIA_TEST_EQ(probed[5], 6);
 
     draft::DraftPolicy steep(false);
     for (int i = 0; i < 6; ++i) {
-        steep.observe_cost(16, 14.5);
-        steep.observe_cost(20, 16.0);
-        steep.observe_cost(24, 17.8);
-        steep.observe_cost(32, 20.0);
-        steep.observe_batch_tree_accept(5, 1.78);
-        steep.observe_batch_tree_accept(6, 1.98);
-        steep.observe_batch_tree_accept(8, 2.15);
+        steep.observe_cost(16, 12.0);
+        steep.observe_cost(20, 15.5);
+        steep.observe_cost(24, 18.0);
+        steep.observe_batch_tree_accept(4, 1.50);
+        steep.observe_batch_tree_accept(5, 1.65);
+        steep.observe_batch_tree_accept(6, 1.78);
     }
-    const int steep_pick = steep.choose_batch_tree_nodes(4, 8);
-    SEPPIA_TEST_CHECK(steep_pick == 5 || steep_pick == 6);
+    SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(4, 8), 4);
     SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(8, 4), 4);
 
     draft::DraftPolicy flat(false);
     for (int i = 0; i < 6; ++i) {
         flat.observe_cost(16, 12.0);
-        flat.observe_cost(20, 12.5);
-        flat.observe_cost(24, 12.8);
-        flat.observe_cost(32, 13.125);
-        flat.observe_batch_tree_accept(5, 1.78);
-        flat.observe_batch_tree_accept(6, 1.98);
-        flat.observe_batch_tree_accept(8, 2.15);
+        flat.observe_cost(20, 12.3);
+        flat.observe_cost(24, 12.6);
+        flat.observe_batch_tree_accept(4, 1.50);
+        flat.observe_batch_tree_accept(5, 1.85);
+        flat.observe_batch_tree_accept(6, 2.25);
     }
-    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8), 8);
+    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8), 6);
     SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(8, 4), 4);
-    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), det_c4);
+    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), 4);
+}
+
+void test_draft_policy_live_breakeven_and_mt() {
+    draft::DraftPolicy p(false);
+    for (int i = 0; i < 4; ++i) p.observe_batch_plain_round(4, 10.0);
+    SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+
+    p.observe_batch_spec_round(4, 4, 0.0);
+    p.observe_batch_spec_round(4, 4, -5.0);
+    p.observe_batch_spec_round(4, 4, std::numeric_limits<double>::quiet_NaN());
+    SEPPIA_TEST_EQ(p.batch_low_breakeven_streak(), 0);
+    SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+
+    for (int i = 0; i < 3; ++i) {
+        p.observe_batch_spec_round(4, 5, 13.0);
+        SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+    }
+    SEPPIA_TEST_EQ(p.batch_low_breakeven_streak(), 3);
+    p.observe_batch_spec_round(4, 10, 12.0);
+    SEPPIA_TEST_EQ(p.batch_low_breakeven_streak(), 0);
+
+    for (int i = 0; i < draft::DraftPolicy::k_batch_breakeven_streak; ++i) {
+        p.observe_batch_spec_round(4, 5, 13.0);
+    }
+    SEPPIA_TEST_CHECK(p.is_batch_spec_paused());
+    SEPPIA_TEST_EQ(p.batch_plain_cooldown_rounds(), draft::DraftPolicy::k_batch_breakeven_cooldown);
+    SEPPIA_TEST_EQ(p.choose_batch_tree_nodes(4, 6), 0);
+
+    for (int i = 0; i < draft::DraftPolicy::k_batch_breakeven_cooldown - 1; ++i) {
+        p.observe_batch_plain_round(4, 10.0);
+        SEPPIA_TEST_CHECK(p.is_batch_spec_paused());
+    }
+    p.observe_batch_plain_round(4, 10.0);
+    SEPPIA_TEST_CHECK(!p.is_batch_spec_paused());
+    SEPPIA_TEST_CHECK(p.choose_batch_tree_nodes(4, 6) >= 4);
+
+    constexpr int k_threads = 8;
+    std::barrier sync_point(k_threads);
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t]() {
+            sync_point.arrive_and_wait();
+            draft::DraftPolicy local = p;
+            for (int r = 0; r < 64; ++r) {
+                local.observe_batch_plain_round(4, 10.0 + 0.01 * t);
+                local.observe_batch_spec_round(4, 9, 12.0);
+                SEPPIA_TEST_CHECK(!local.is_batch_spec_paused());
+                SEPPIA_TEST_CHECK(local.choose_batch_tree_nodes(4, 6, true) == 4);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
 }
 
 void test_spec_policy_warm_hysteresis_and_reset() {
@@ -667,6 +725,7 @@ int main() {
         test_slot_bucket_clamps_to_non_power_of_two_max_slots();
         test_draft_policy_evict_cascade_and_online_knapsack();
         test_draft_policy_batch_tree_nodes();
+        test_draft_policy_live_breakeven_and_mt();
         test_spec_policy_warm_hysteresis_and_reset();
         test_spec_policy_plain_probe_and_confirming();
         test_batch_spec_gate_lone_renewal_and_isolation();

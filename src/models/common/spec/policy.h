@@ -32,9 +32,13 @@ constexpr int batch_tree_nodes(int active_slots, int verify_row_cap, int max_dra
     }
     const int eff_cap = (verify_row_cap > 0) ? std::min(verify_row_cap, 32) : 32;
     int nodes = eff_cap / active_slots;
-    if (has_offloaded_experts) {
-        const int off_cap = active_slots >= 5 ? 4 : (active_slots == 4 ? 5 : 6);
-        if (nodes > off_cap) nodes = off_cap;
+    if (active_slots >= 5) {
+        if (nodes > 4) nodes = 4;
+    } else if (active_slots == 4) {
+        const int c4_cap = has_offloaded_experts ? 5 : 6;
+        if (nodes > c4_cap) nodes = c4_cap;
+    } else if (has_offloaded_experts) {
+        if (nodes > 6) nodes = 6;
     }
     const int max_nodes = std::min(kernels::k_max_tree_nodes, max_draft_tokens + 1);
     if (nodes > max_nodes) nodes = max_nodes;
@@ -89,6 +93,9 @@ class DraftPolicy {
     static constexpr int k_min_batch_tree_nodes = 4;
     static constexpr int k_max_batch_tree_nodes = 8;
     static constexpr int k_batch_tree_slots = k_max_batch_tree_nodes - k_min_batch_tree_nodes + 1;
+    static constexpr double k_batch_breakeven_margin = 1.02;
+    static constexpr int k_batch_breakeven_streak = 4;
+    static constexpr int k_batch_breakeven_cooldown = 32;
 
     explicit DraftPolicy(bool has_offloaded_experts = false) noexcept;
 
@@ -113,6 +120,11 @@ class DraftPolicy {
     void observe_cost(int rows, double round_ms) noexcept;
     void observe_chances(std::span<const float> step_probs, int accepted_drafts) noexcept;
     void observe_batch_tree_accept(int tree_nodes, double mean_accepted_drafts_per_slot) noexcept;
+    void observe_batch_spec_round(int active_slots, int committed_tokens, double round_ms) noexcept;
+    void observe_batch_plain_round(int active_slots, double round_ms) noexcept;
+    bool is_batch_spec_paused() const noexcept { return batch_plain_cooldown_rounds_ > 0; }
+    int batch_plain_cooldown_rounds() const noexcept { return batch_plain_cooldown_rounds_; }
+    int batch_low_breakeven_streak() const noexcept { return batch_low_breakeven_streak_; }
     void observe_spill_miss_rate(float miss_frac_ema) noexcept;
     float spill_miss_rate() const noexcept { return spill_miss_rate_; }
 
@@ -136,6 +148,8 @@ class DraftPolicy {
     std::array<double, k_chance_bins> chance_trials_{};
     std::array<double, k_batch_tree_slots> tree_accept_ema_{};
     std::array<double, k_batch_tree_slots> tree_accept_samples_{};
+    int batch_low_breakeven_streak_ = 0;
+    int batch_plain_cooldown_rounds_ = 0;
 };
 static_assert(std::is_trivially_copyable_v<DraftPolicy>);
 static_assert(!std::is_polymorphic_v<DraftPolicy>);

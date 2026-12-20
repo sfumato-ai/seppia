@@ -204,6 +204,72 @@ class SuffixHybridMixin : public Base {
         std::fill(out_counts.begin(), out_counts.end(), 0);
     }
 
+    int extend_slot_suffix(int32_t slot_id, std::span<const int32_t> neural_draft,
+                           std::span<int32_t> out_extra,
+                           std::span<float> out_confs) const noexcept override {
+        return suffix_pool_.extend_slot(slot_id, neural_draft, out_extra, out_confs);
+    }
+
+    static constexpr double geom_emit(double p, int k) noexcept {
+        if (k <= 0) return 1.0;
+        const double pc = std::clamp(p, 0.0, 1.0);
+        double emit = 1.0;
+        double pow_p = 1.0;
+        for (int j = 1; j <= k; ++j) {
+            pow_p *= pc;
+            emit += pow_p;
+        }
+        return emit;
+    }
+
+    static constexpr double suffix_effective_prob(const draft::SuffixMatch& m) noexcept {
+        if (m.count <= 0) return 0.0;
+        if (m.total_ties >= 3 && m.is_unanimous()) return 0.95;
+        if (m.total_ties >= 2 && m.is_unanimous()) return 0.90;
+        if (m.match_len >= 14) return 0.88;
+        return 0.0;
+    }
+
+    bool should_bypass_with_suffix(const draft::SuffixMatch& m, double p_neural_ema, int neural_kd,
+                                   double t_suf_ms, double t_neural_ms) const noexcept {
+        const double p_suf_eff = suffix_effective_prob(m);
+        if (p_suf_eff <= 0.0 || !(t_suf_ms > 0.0) || !(t_neural_ms > 0.0)) return false;
+        const int suf_kd = std::min(m.count, inner_.max_tokens());
+        if (suf_kd <= 0) return false;
+        const double suf_rate = geom_emit(p_suf_eff, suf_kd) / t_suf_ms;
+        const double neural_rate = geom_emit(p_neural_ema, std::max(0, neural_kd)) / t_neural_ms;
+        return suf_rate > neural_rate;
+    }
+
+    int extend_neural_draft(std::span<const int32_t> neural_draft, int max_add, double p_neural_ema,
+                            double t_base_ms, double t_ext_ms,
+                            std::span<int32_t> out_extra) const noexcept {
+        if (neural_draft.empty() || max_add <= 0 || out_extra.empty() || !(t_base_ms > 0.0) ||
+            !(t_ext_ms > 0.0)) {
+            return 0;
+        }
+        const int cap = std::min<int>({max_add, 4, static_cast<int>(out_extra.size())});
+        const draft::SuffixMatch ext = solo_suffix().lookup_with_extra(neural_draft, cap, true);
+        if (ext.count < 2 || !(ext.is_unanimous() || ext.match_len >= 14)) return 0;
+        const double p_ext = suffix_effective_prob(ext);
+        if (p_ext <= 0.0) return 0;
+        const int base_kd = static_cast<int>(neural_draft.size());
+        const double p_n = std::clamp(p_neural_ema, 0.0, 1.0);
+        const double e_base = geom_emit(p_n, base_kd);
+        double reach = 1.0;
+        for (int i = 0; i < base_kd; ++i) reach *= p_n;
+        const int add = std::min(ext.count, cap);
+        double e_tot = e_base;
+        double tail_p = reach;
+        for (int j = 0; j < add; ++j) {
+            tail_p *= p_ext;
+            e_tot += tail_p;
+        }
+        if ((e_tot / t_ext_ms) <= (e_base / t_base_ms) * 1.015) return 0;
+        for (int j = 0; j < add; ++j) out_extra[static_cast<std::size_t>(j)] = ext.tokens[j];
+        return add;
+    }
+
   protected:
     template <class... Args>
     SuffixHybridMixin(std::string_view fp_tag, const draft::Settings& settings, int max_ctx_tokens,
