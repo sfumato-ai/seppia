@@ -1441,6 +1441,199 @@ void test_unmatched_role_tool_and_schema_passthrough() {
     }
 }
 
+std::size_t count_json_escaped_raw_bytes(std::string_view escaped, bool& pending_bs,
+                                         int& pending_u_digits) {
+    std::size_t raw = 0;
+    for (const char ch : escaped) {
+        if (pending_u_digits > 0) {
+            --pending_u_digits;
+            if (pending_u_digits == 0) ++raw;
+            continue;
+        }
+        if (pending_bs) {
+            pending_bs = false;
+            if (ch == 'u') {
+                pending_u_digits = 4;
+            } else {
+                ++raw;
+            }
+            continue;
+        }
+        if (ch == '\\') {
+            pending_bs = true;
+            continue;
+        }
+        ++raw;
+    }
+    return raw;
+}
+
+void test_tag_tool_incremental_string_streaming() {
+    std::string payload;
+    payload.reserve(9000);
+    for (int i = 0; i < 120; ++i) {
+        payload += "line_" + std::to_string(i) + ": 中文测试🚀 \"quoted\" \\path\\to\\file\t";
+        payload += "fake </paramet_not_close> </functio_not_close> </atem:paramet_not_close> ";
+        payload += "ctrl=\x01\x1f\r\n";
+    }
+    payload += "EOF_MARKER";
+    SEPPIA_TEST_CHECK(payload.size() > 8192u);
+
+    const OJson tools = OJson::parse(R"([{
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "note": {"type": ["string", "null"]},
+                    "empty_nl": {"type": "string"}
+                }
+            }
+        }
+    }])");
+
+    auto verify_incremental = [&](std::span<const std::string_view> specials,
+                                  const ChatDialect& dialect, const std::string& prefix_markup,
+                                  const std::string& raw_body, const std::string& suffix_markup,
+                                  const std::string& expected_arg_prefix,
+                                  const StreamOptions& opts) {
+        const std::vector<TokenPiece> base = {
+            {false, prefix_markup + raw_body + suffix_markup},
+            {true, std::string(dialect.required_stops[0])},
+        };
+        const Completion oracle = assert_chunk_invariance_oracle(specials, dialect, base, opts);
+        SEPPIA_TEST_EQ(oracle.tool_calls.size(), std::size_t{1});
+        const OJson parsed = OJson::parse(oracle.tool_calls[0].arguments);
+        SEPPIA_TEST_EQ(parsed.at("content").get<std::string>(), payload);
+        SEPPIA_TEST_EQ(parsed.at("count").get<int>(), 42);
+        SEPPIA_TEST_EQ(parsed.at("note").get<std::string>(), "");
+        SEPPIA_TEST_EQ(parsed.at("empty_nl").get<std::string>(), "\n");
+
+        for (const SplitMode mode : {SplitMode::fixed_1, SplitMode::seeded_random}) {
+            std::vector<TokenPiece> pieces;
+            pieces.push_back({false, prefix_markup});
+            const std::size_t body_start_idx = pieces.size();
+            const std::vector<TokenPiece> body_splits =
+                split_pieces({TokenPiece{false, raw_body}}, mode, 0xCAFEBABEu);
+            pieces.insert(pieces.end(), body_splits.begin(), body_splits.end());
+            const std::size_t body_end_idx = pieces.size();
+            pieces.push_back({false, suffix_markup});
+            pieces.push_back({true, std::string(dialect.required_stops[0])});
+
+            constexpr std::string_view k_tmpl = "{{ messages[0].content }}";
+            const EncodedStream enc = encode_pieces(specials, k_tmpl, dialect, pieces);
+            StreamOptions run_opts = opts;
+            run_opts.accumulate = false;
+            run_opts.id_factory = [] { return std::string("call_0"); };
+            StreamParser parser = enc.fmt.parser({}, std::move(run_opts));
+
+            std::string all_args;
+            std::size_t value_deltas = 0;
+            std::size_t fed_body_bytes = 0;
+            std::size_t emitted_value_raw_bytes = 0;
+            std::size_t max_buffered_bytes = 0;
+            bool prefix_stripped = false;
+            bool pending_bs = false;
+            int pending_u = 0;
+
+            for (std::size_t idx = 0; idx < enc.ids.size(); ++idx) {
+                const bool in_body = idx >= body_start_idx && idx < body_end_idx;
+                if (in_body) fed_body_bytes += pieces[idx].bytes.size();
+
+                std::vector<Delta> step_deltas;
+                parser.feed(enc.ids[idx], step_deltas);
+                for (const Delta& d : step_deltas) {
+                    if (!d.tool_call.has_value()) continue;
+                    SEPPIA_TEST_CHECK(unicode::is_valid_utf8(d.tool_call->arguments));
+                    all_args += d.tool_call->arguments;
+                    if (!in_body || d.tool_call->arguments.empty()) continue;
+
+                    std::string_view chunk = d.tool_call->arguments;
+                    if (!prefix_stripped) {
+                        if (all_args.size() >= expected_arg_prefix.size()) {
+                            SEPPIA_TEST_CHECK(all_args.starts_with(expected_arg_prefix));
+                            const std::size_t already = all_args.size() - chunk.size();
+                            const std::size_t skip = expected_arg_prefix.size() - already;
+                            chunk.remove_prefix(std::min(skip, chunk.size()));
+                            prefix_stripped = true;
+                        } else {
+                            chunk = {};
+                        }
+                    }
+                    if (!chunk.empty()) {
+                        ++value_deltas;
+                        emitted_value_raw_bytes +=
+                            count_json_escaped_raw_bytes(chunk, pending_bs, pending_u);
+                    }
+                }
+                if (in_body) {
+                    const std::size_t raw_content_fed =
+                        fed_body_bytes > 0 && raw_body.starts_with('\n') ? fed_body_bytes - 1u
+                                                                         : fed_body_bytes;
+                    const std::size_t buffered = raw_content_fed > emitted_value_raw_bytes
+                                                     ? raw_content_fed - emitted_value_raw_bytes
+                                                     : 0u;
+                    max_buffered_bytes = std::max(max_buffered_bytes, buffered);
+                }
+            }
+            std::vector<Delta> tail;
+            parser.finish(tail);
+            for (const Delta& d : tail) {
+                if (d.tool_call.has_value()) {
+                    SEPPIA_TEST_CHECK(unicode::is_valid_utf8(d.tool_call->arguments));
+                    all_args += d.tool_call->arguments;
+                }
+            }
+
+            SEPPIA_TEST_EQ(all_args, oracle.tool_calls[0].arguments);
+            SEPPIA_TEST_CHECK(value_deltas >= std::size_t{50});
+            SEPPIA_TEST_CHECK(max_buffered_bytes <= std::size_t{64});
+        }
+    };
+
+    {
+        StreamOptions opts;
+        opts.tools = tools;
+        const ChatDialect d = make_tag_dialect(ToolFraming::inline_xml);
+        const std::string prefix = "<tool_call><function=write_file>\n<parameter=content>";
+        const std::string raw_body = "\n" + payload + "\n";
+        const std::string suffix =
+            "</parameter>\n<parameter=count>\n42\n</parameter>\n"
+            "<parameter=note>\n\n</parameter>\n"
+            "<parameter=empty_nl>\n\n\n</parameter>\n</function></tool_call>";
+        verify_incremental(k_tag_specials, d, prefix, raw_body, suffix, R"({"content":")", opts);
+
+        const std::vector<TokenPiece> truncated = {
+            {false, "<tool_call><function=write_file>\n<parameter=content>\n" +
+                        payload.substr(0, 512) + "\n</param"},
+        };
+        const Completion trunc_c =
+            assert_chunk_invariance_oracle(k_tag_specials, d, truncated, opts);
+        SEPPIA_TEST_EQ(trunc_c.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(OJson::parse(trunc_c.tool_calls[0].arguments).at("content").get<std::string>(),
+                       payload.substr(0, 512));
+    }
+
+    {
+        const ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+        const std::string prefix =
+            "to=tools<|message|><atem:function_calls><atem:invoke name=\"write_file\">"
+            "<atem:parameter name=\"content\" string=\"true\">";
+        const std::string raw_body = payload;
+        const std::string suffix =
+            "</atem:parameter>"
+            "<atem:parameter name=\"count\" string=\"false\">42</atem:parameter>"
+            "<atem:parameter name=\"note\" string=\"true\">\n</atem:parameter>"
+            "<atem:parameter name=\"empty_nl\" string=\"true\">\n\n\n</atem:parameter>"
+            "</atem:invoke></atem:function_calls><|eom|>";
+        verify_incremental(k_recipient_specials_lit_sep, d, prefix, raw_body, suffix,
+                           R"({"content":")", StreamOptions{});
+    }
+}
+
 void test_shared_chat_format_and_grammar_16_thread_tsan() {
     constexpr std::string_view k_tmpl =
         "{%- for m in messages -%}{{ m.role }}:{{ m.content }}\n{%- endfor -%}";
@@ -1580,6 +1773,7 @@ int main() {
         test_tool_parsers_atem_parallel_limits_and_fallbacks();
         test_pimpl_move_accessors_and_hard_caps();
         test_unmatched_role_tool_and_schema_passthrough();
+        test_tag_tool_incremental_string_streaming();
         test_shared_chat_format_and_grammar_16_thread_tsan();
     });
 }

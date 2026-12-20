@@ -121,6 +121,8 @@ class TagToolParser {
     StepOutcome step_open(const ToolSink& sink);
     StepOutcome step_invoke(const ToolSink& sink);
     void open_invoke(std::string_view name, const ToolSink& sink);
+    void begin_streaming_string(const ToolSink& sink);
+    void finish_streaming_string(std::string_view tail, const ToolSink& sink);
     void emit_param(std::string_view value, const ToolSink& sink);
     bool close_invoke(const ToolSink& sink);
     bool close_raw(std::string_view body, const ToolSink& sink);
@@ -137,6 +139,8 @@ class TagToolParser {
     bool is_raw_json_ = false;
     bool has_any_invoke_ = false;
     bool has_any_param_ = false;
+    bool is_streaming_string_ = false;
+    bool has_checked_leading_nl_ = false;
     std::optional<bool> param_is_string_;
     std::optional<int> active_call_index_;
     std::string active_fn_name_;

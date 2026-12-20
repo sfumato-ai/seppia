@@ -17,6 +17,7 @@ struct JsonDecodeError : std::runtime_error {
 
 Json json_loads(std::string_view text);
 std::string json_dumps(const Json& value);
+void append_json_escaped(std::string& out, std::string_view text);
 std::string float_repr(double value);
 std::string str_repr(std::string_view text);
 std::string repr(const Json& value);
