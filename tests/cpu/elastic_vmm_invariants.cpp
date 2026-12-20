@@ -33,7 +33,6 @@ using namespace seppia;
 
 constexpr std::size_t k_mib = std::size_t{1} << 20;
 constexpr std::size_t k_gib = std::size_t{1} << 30;
-constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{256} << 20;
 
 gpu::DeviceSnapshot make_dev(std::size_t total_gib, std::size_t free_mib) {
     gpu::DeviceSnapshot d{};
@@ -419,12 +418,10 @@ void test_composed_plan_and_pool_conservation_5families_6tiers() {
 
 class StrictVmmMockRuntime final : public models::ModelRuntime {
   public:
-    StrictVmmMockRuntime(int max_slots, int reserved_pages, int init_pages, int max_moe_slots,
-                         bool simulate_legacy_reset_unmap)
+    StrictVmmMockRuntime(int max_slots, int reserved_pages, int init_pages, int max_moe_slots)
         : init_pages_(init_pages),
           max_moe_slots_(max_moe_slots),
-          live_moe_slots_(max_moe_slots),
-          simulate_legacy_reset_unmap_(simulate_legacy_reset_unmap) {
+          live_moe_slots_(max_moe_slots) {
         cfg_ = ModelConfig::qwen4_35b_a3b();
         cfg_.vocab_size = 1024;
         spec_.max_slots = max_slots;
@@ -474,7 +471,6 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     int grow_kv_pages(int target_pages) override {
         std::lock_guard lk(mu_);
         if (oom_next_grow_above_pages_ > 0 && target_pages > oom_next_grow_above_pages_) {
-            ++oom_rejections_;
             return spec_.mapped_kv_pages;
         }
         const int next = std::clamp(target_pages, spec_.mapped_kv_pages, spec_.max_kv_pages);
@@ -500,9 +496,6 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     void reset_state() override {
         std::lock_guard lk(mu_);
         for (auto& s : slot_state_) s = {};
-        if (simulate_legacy_reset_unmap_) {
-            spec_.mapped_kv_pages = init_pages_;
-        }
     }
 
     void reset_slot(int32_t slot_id) override {
@@ -659,9 +652,7 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     int init_pages_ = 16;
     int max_moe_slots_ = 256;
     int live_moe_slots_ = 256;
-    bool simulate_legacy_reset_unmap_ = false;
     int oom_next_grow_above_pages_ = 0;
-    int oom_rejections_ = 0;
     int illegal_page_touches_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<int32_t> sampled_out_;
@@ -672,7 +663,7 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
 
 void test_l1_flush_sync_and_moe_restore_invariants() {
     StrictVmmMockRuntime rt(/*max_slots=*/4, /*reserved_pages=*/512, /*init_pages=*/32,
-                            /*max_moe_slots=*/256, /*simulate_legacy_reset_unmap=*/false);
+                            /*max_moe_slots=*/256);
     engine::LoopConfig lcfg{};
     lcfg.prefill_chunk_tokens = 256;
     engine::Loop loop(rt, nullptr, nullptr, lcfg);
@@ -846,7 +837,7 @@ class InMemTierStore final : public tier::Store {
 
 void test_strict_vmm_mock_500step_fuzz() {
     StrictVmmMockRuntime rt(/*max_slots=*/4, /*reserved_pages=*/512, /*init_pages=*/32,
-                            /*max_moe_slots=*/256, /*simulate_legacy_reset_unmap=*/false);
+                            /*max_moe_slots=*/256);
     InMemTierStore store(std::size_t{64} << 20);
     engine::LoopHostOps ops{};
     ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
@@ -939,7 +930,7 @@ void test_strict_vmm_mock_500step_fuzz() {
 
 void test_vmm_concurrent_stats_tsan() {
     StrictVmmMockRuntime rt(/*max_slots=*/4, /*reserved_pages=*/256, /*init_pages=*/32,
-                            /*max_moe_slots=*/256, /*simulate_legacy_reset_unmap=*/false);
+                            /*max_moe_slots=*/256);
     engine::LoopConfig lcfg{};
     lcfg.prefill_chunk_tokens = 256;
     lcfg.idle_vmm_reclaim_ms = 0;
@@ -1071,8 +1062,7 @@ void test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor() {
     }
 
     StrictVmmMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/k_reserved_pages,
-                            /*init_pages=*/k_floor_pages, /*max_moe_slots=*/0,
-                            /*simulate_legacy_reset_unmap=*/false);
+                            /*init_pages=*/k_floor_pages, /*max_moe_slots=*/0);
     SEPPIA_TEST_EQ(rt.max_ctx_tokens(), k_reserved_pages * k_page_tokens);
     SEPPIA_TEST_EQ(rt.mapped_pages(), k_floor_pages);
 

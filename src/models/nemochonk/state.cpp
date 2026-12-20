@@ -627,16 +627,21 @@ void NemochonkRuntime::ensure_prefill_taps_cap(int rows) {
     state_->dev_prefill_taps_cap_rows = rows;
 }
 
-int NemochonkRuntime::grow_kv_pages(int target_pages) {
-    State& st = *state_;
+namespace {
+
+model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
+                                                 const ModelConfig& model, const RuntimeConfig& cfg,
+                                                 Stream stream, int target_pages, bool is_grow) {
     const int pt = kernels::attn::k_kv_page_tokens;
-    const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model_);
+    const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model);
     std::vector<model::KvVmmPlane> planes;
     planes.reserve(static_cast<std::size_t>(st.num_dsa) * 4u);
     for (int f = 0; f < st.num_dsa; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        const std::size_t chunk = std::max<std::size_t>(
-            st.kv_k_heaps[fi].granularity_bytes(), std::size_t{2} << 20);
+        const std::size_t chunk =
+            is_grow ? std::max<std::size_t>(st.kv_k_heaps[fi].granularity_bytes(),
+                                            std::size_t{2} << 20)
+                    : 0;
         planes.push_back({&st.kv_k_heaps[fi], st.kv_k[fi], page_b.k, chunk});
         planes.push_back({&st.kv_v_heaps[fi], st.kv_v[fi], page_b.v, chunk});
         if (page_b.aux > 0) {
@@ -649,11 +654,11 @@ int NemochonkRuntime::grow_kv_pages(int target_pages) {
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &st.kv_reservoir,
-        .moe_bank = &weights_->moe_cache,
-        .spill_moe = weights_->spill_moe.get(),
-        .stream = stream_.get(),
+        .moe_bank = &weights.moe_cache,
+        .spill_moe = weights.spill_moe.get(),
+        .stream = stream,
         .aux_sync_stream = st.prefetch_stream_.get(),
-        .vram_floor_bytes = cfg_.vram_floor_bytes,
+        .vram_floor_bytes = cfg.vram_floor_bytes,
         .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
         .init_mapped_pages = std::max(1, st.init_mapped_ctx / pt),
         .max_pages = st.max_kv_pages,
@@ -661,50 +666,30 @@ int NemochonkRuntime::grow_kv_pages(int target_pages) {
         .is_initial_map = false,
         .log_prefix = "nemochonk",
     };
-    const model::ElasticVmmResult res = model::ElasticVmmController::grow(ctx, target_pages);
+    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
+                   : model::ElasticVmmController::shrink(ctx, target_pages);
+}
+
+}  // namespace
+
+int NemochonkRuntime::grow_kv_pages(int target_pages) {
+    State& st = *state_;
+    const model::ElasticVmmResult res =
+        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, true);
     if (res.graphs_invalidated) invalidate_step_graphs();
     st.mapped_kv_pages = res.mapped_pages;
-    st.mapped_ctx = res.mapped_pages * pt;
+    st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
     return st.mapped_kv_pages;
 }
 
 int NemochonkRuntime::shrink_kv_pages(int target_pages) {
     State& st = *state_;
     flush_pending_gdp_if_needed(stream_.get());
-    const int pt = kernels::attn::k_kv_page_tokens;
-    const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model_);
-    std::vector<model::KvVmmPlane> planes;
-    planes.reserve(static_cast<std::size_t>(st.num_dsa) * 4u);
-    for (int f = 0; f < st.num_dsa; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        planes.push_back({&st.kv_k_heaps[fi], st.kv_k[fi], page_b.k, 0});
-        planes.push_back({&st.kv_v_heaps[fi], st.kv_v[fi], page_b.v, 0});
-        if (page_b.aux > 0) {
-            planes.push_back({&st.kv_aux_heaps[fi], st.kv_aux[fi], page_b.aux, 0});
-        }
-        if (page_b.pool > 0) {
-            planes.push_back({&st.idx_pool_heaps[fi], st.idx_k_pool[fi], page_b.pool, 0});
-        }
-    }
-    const model::ElasticVmmContext ctx{
-        .kv_planes = planes,
-        .reservoir = &st.kv_reservoir,
-        .moe_bank = &weights_->moe_cache,
-        .spill_moe = weights_->spill_moe.get(),
-        .stream = stream_.get(),
-        .aux_sync_stream = st.prefetch_stream_.get(),
-        .vram_floor_bytes = cfg_.vram_floor_bytes,
-        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
-        .init_mapped_pages = std::max(1, st.init_mapped_ctx / pt),
-        .max_pages = st.max_kv_pages,
-        .current_mapped_pages = st.mapped_kv_pages,
-        .is_initial_map = false,
-        .log_prefix = "nemochonk",
-    };
-    const model::ElasticVmmResult res = model::ElasticVmmController::shrink(ctx, target_pages);
+    const model::ElasticVmmResult res =
+        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, false);
     if (res.graphs_invalidated) invalidate_step_graphs();
     st.mapped_kv_pages = res.mapped_pages;
-    st.mapped_ctx = res.mapped_pages * pt;
+    st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
     return st.mapped_kv_pages;
 }
 

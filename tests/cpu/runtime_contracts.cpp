@@ -24,12 +24,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -363,17 +361,6 @@ class ContractMockRuntime final : public models::ModelRuntime {
         chunk_ceiling_.store(cap, std::memory_order_release);
     }
 
-    void set_block_first_decode(bool block) {
-        std::lock_guard lk(gate_mu_);
-        block_decode_ = block;
-        if (!block) gate_cv_.notify_all();
-    }
-
-    void wait_until_decode_entered() {
-        std::unique_lock lk(gate_mu_);
-        gate_cv_.wait(lk, [&] { return decode_entered_; });
-    }
-
     models::PoolConfig last_pool_cfg() const {
         std::lock_guard lk(mu_);
         return last_pool_cfg_;
@@ -404,7 +391,6 @@ class ContractMockRuntime final : public models::ModelRuntime {
         int prev = max_seen_chunk_.load(std::memory_order_acquire);
         while (n > prev && !max_seen_chunk_.compare_exchange_weak(prev, n)) {
         }
-        scratch_hwm_ = std::max(scratch_hwm_, n);
         return models::PrefillResult{req.wants_logits ? &dummy_logit_ : nullptr, n, false};
     }
 
@@ -412,14 +398,6 @@ class ContractMockRuntime final : public models::ModelRuntime {
         int prev = max_concurrent_slots_.load(std::memory_order_acquire);
         while (req.active_slots > prev &&
                !max_concurrent_slots_.compare_exchange_weak(prev, req.active_slots)) {
-        }
-        {
-            std::unique_lock lk(gate_mu_);
-            if (block_decode_) {
-                decode_entered_ = true;
-                gate_cv_.notify_all();
-                gate_cv_.wait(lk, [&] { return !block_decode_; });
-            }
         }
         sampled_.assign(static_cast<std::size_t>(req.total_rows), 7);
         accepted_.assign(static_cast<std::size_t>(req.active_slots), 1);
@@ -455,14 +433,9 @@ class ContractMockRuntime final : public models::ModelRuntime {
     int init_pages_ = 128;
     int max_ctx_ = 0;
     int grow_calls_ = 0;
-    int scratch_hwm_ = 0;
     std::atomic<int> chunk_ceiling_{2048};
     std::atomic<int> max_seen_chunk_{0};
     std::atomic<int> max_concurrent_slots_{0};
-    std::mutex gate_mu_;
-    std::condition_variable gate_cv_;
-    bool block_decode_ = false;
-    bool decode_entered_ = false;
     float dummy_logit_ = 0.0f;
     std::vector<int32_t> sampled_;
     std::vector<int> accepted_;

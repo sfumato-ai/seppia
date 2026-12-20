@@ -26,8 +26,7 @@ std::size_t heap_grow_delta(const cuda::Heap& heap, std::size_t target_bytes) no
 
 void grow_and_zero_plane(const KvVmmPlane& plane, std::size_t target_bytes, Stream stream,
                          cuda::VmmReservoir* reservoir) {
-    if (plane.heap == nullptr || plane.heap->is_fallback() ||
-        target_bytes <= plane.heap->mapped_bytes()) {
+    if (plane.heap == nullptr || target_bytes <= plane.heap->mapped_bytes()) {
         return;
     }
     const std::size_t prev = plane.heap->mapped_bytes();
@@ -86,7 +85,7 @@ bool MoeCacheBank::set_slots(int target_slots, Stream stream, cuda::VmmReservoir
             }
         } catch (...) {
             (void)cudaGetLastError();
-            for (std::size_t i = 0; i < grown; ++i) {
+            for (std::size_t i = 0; i <= grown && i < planes.size(); ++i) {
                 MoeCachePlane& mp = planes[i];
                 const std::size_t prev_bytes = moe_plane_target_bytes(mp.spec(), live_slots);
                 (void)cuda::vmm_shrink_elastic(mp.heap, prev_bytes, nullptr, reservoir);

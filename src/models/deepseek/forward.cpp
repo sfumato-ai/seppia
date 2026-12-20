@@ -753,10 +753,11 @@ std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts
         emit_forward(c, weights, nullptr, empty_edit, facts, paths, args);
         return c.total_bytes();
     };
-    const std::size_t chunk_peak = probe(max_chunk_tokens);
-    const std::size_t dec_max = probe(kernels::dense::k_max_decode_m);
-    const std::size_t dec_one = probe(1);
-    return std::max({chunk_peak, dec_max, dec_one});
+    std::size_t peak = probe(kernels::dense::k_max_decode_m);
+    for (int g : nn::prefill_measure_grid(max_chunk_tokens)) {
+        peak = std::max(peak, probe(g));
+    }
+    return peak;
 }
 
 void run_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState& state,

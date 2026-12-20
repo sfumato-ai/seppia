@@ -97,7 +97,8 @@ VmmReservoirStats VmmReservoir::stats() const noexcept {
 
 void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reservoir,
                       std::size_t chunk_bytes) {
-    if (target_bytes <= heap.mapped_bytes()) return;
+    const std::size_t prev_mapped = heap.mapped_bytes();
+    if (target_bytes <= prev_mapped) return;
     if (reservoir != nullptr && !heap.is_fallback() && heap.base() != nullptr &&
         heap.granularity_bytes() > 0 && target_bytes <= heap.reserved_bytes()) {
         const std::size_t gran = heap.granularity_bytes();
@@ -117,12 +118,20 @@ void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reserv
     }
     if (target_bytes > heap.mapped_bytes()) {
         try {
-            heap.grow(target_bytes, chunk_bytes);
+            try {
+                heap.grow(target_bytes, chunk_bytes);
+            } catch (...) {
+                if (reservoir == nullptr || reservoir->cached_bytes() == 0) throw;
+                (void)cudaGetLastError();
+                reservoir->clear();
+                heap.grow(target_bytes, chunk_bytes);
+            }
         } catch (...) {
-            if (reservoir == nullptr || reservoir->cached_bytes() == 0) throw;
-            (void)cudaGetLastError();
-            reservoir->clear();
-            heap.grow(target_bytes, chunk_bytes);
+            if (!heap.is_fallback() && heap.mapped_bytes() > prev_mapped) {
+                (void)cudaGetLastError();
+                heap.shrink(prev_mapped);
+            }
+            throw;
         }
     }
 }

@@ -23,10 +23,11 @@ namespace {
 using namespace seppia;
 using namespace seppia::test::l0;
 
+constexpr std::size_t k_mib = std::size_t{1} << 20;
+
 void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool skip_oom_inject) {
     if (!cuda::vmm_supported()) return;
 
-    constexpr std::size_t k_mib = std::size_t{1} << 20;
     constexpr int k_kv_layers = 4;
     constexpr int k_kv_planes = k_kv_layers * 2;
     constexpr int k_init_pages = 16;
@@ -227,7 +228,87 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     for (auto& mp : bank.planes) mp.heap.release();
 }
 
-void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx) {
+void test_fallback_heap_grow_and_zero(const GpuContext& ctx) {
+    constexpr std::size_t k_page_stride = std::size_t{256} << 10;
+    constexpr int k_init_pages = 8;
+    constexpr int k_max_pages = 16;
+    cuda::Heap fb = cuda::Heap::make_fallback();
+    fb.reserve(static_cast<std::size_t>(k_max_pages) * k_page_stride);
+    SEPPIA_TEST_CHECK(fb.is_fallback());
+    SEPPIA_TEST_EQ(fb.mapped_bytes(), std::size_t{0});
+
+    const std::size_t init_bytes = static_cast<std::size_t>(k_init_pages) * k_page_stride;
+    CUDA_CHECK(cudaMemsetAsync(fb.base(), 0xA5, static_cast<std::size_t>(k_max_pages) * k_page_stride,
+                               ctx.stream.get()));
+    ctx.sync();
+
+    std::vector<model::KvVmmPlane> planes{{&fb, fb.base(), k_page_stride, 0}};
+    const model::ElasticVmmContext ectx{
+        .kv_planes = planes,
+        .reservoir = nullptr,
+        .moe_bank = nullptr,
+        .spill_moe = nullptr,
+        .stream = ctx.stream.get(),
+        .aux_sync_stream = nullptr,
+        .vram_floor_bytes = 0,
+        .grow_headroom_bytes = 0,
+        .init_mapped_pages = k_init_pages,
+        .max_pages = k_max_pages,
+        .current_mapped_pages = 0,
+        .is_initial_map = true,
+        .log_prefix = "fallback_test",
+    };
+    const model::ElasticVmmResult res = model::ElasticVmmController::grow(ectx, k_init_pages);
+    ctx.sync();
+    SEPPIA_TEST_CHECK(!res.oom_clamped);
+    SEPPIA_TEST_EQ(res.mapped_pages, k_init_pages);
+    SEPPIA_TEST_EQ(fb.mapped_bytes(), init_bytes);
+
+    std::vector<uint8_t> host_buf(init_bytes, 0xFF);
+    CUDA_CHECK(cudaMemcpy(host_buf.data(), fb.base(), init_bytes, cudaMemcpyDeviceToHost));
+    for (uint8_t b : host_buf) {
+        SEPPIA_TEST_EQ(b, uint8_t{0});
+    }
+    fb.release();
+}
+
+void test_vmm_grow_elastic_partial_attach_oom_rollback(const GpuContext& ctx,
+                                                       bool skip_oom_inject) {
+    if (skip_oom_inject || !cuda::vmm_supported()) return;
+    std::size_t free_vram = 0;
+    std::size_t total_vram = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+
+    cuda::Heap donor;
+    donor.reserve(16 * k_mib);
+    const std::size_t gran = std::max<std::size_t>(donor.granularity_bytes(), 2 * k_mib);
+    donor.grow(4 * gran, gran);
+    cuda::VmmReservoir reservoir(16 * gran);
+    const std::size_t freed = cuda::vmm_shrink_elastic(donor, gran, ctx.stream.get(), &reservoir);
+    SEPPIA_TEST_EQ(freed, 3 * gran);
+    SEPPIA_TEST_EQ(reservoir.cached_bytes(), 3 * gran);
+
+    cuda::Heap target;
+    const std::size_t huge_va =
+        math::align_up(std::max<std::size_t>(total_vram * 2u, std::size_t{64} << 30), gran);
+    target.reserve(huge_va);
+    target.grow(gran, gran);
+    SEPPIA_TEST_EQ(target.mapped_bytes(), gran);
+
+    bool threw = false;
+    try {
+        cuda::vmm_grow_elastic(target, huge_va, &reservoir, gran);
+    } catch (...) {
+        (void)cudaGetLastError();
+        threw = true;
+    }
+    SEPPIA_TEST_CHECK(threw);
+    SEPPIA_TEST_EQ(target.mapped_bytes(), gran);
+    target.release();
+    donor.release();
+}
+
+void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oom_inject) {
     if (!cuda::vmm_supported()) return;
     auto st = models::inkling2::State::create(512000, kv::Format::int8, ctx.stream.get());
     st->map_ctx(2048, ctx.stream.get());
@@ -244,6 +325,42 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx) {
     st->shrink_ctx(2048, ctx.stream.get());
     SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
     SEPPIA_TEST_EQ(st->k_heaps[0].mapped_bytes(), mapped_init);
+
+    if (!skip_oom_inject) {
+        std::size_t free_vram = 0;
+        std::size_t total_vram = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+        const std::size_t bytes_per_tok =
+            (kv::k_bytes(kv::Format::int8, 16) + kv::v_bytes(kv::Format::int8, 16)) *
+            static_cast<std::size_t>(models::inkling2::k_full_visits) / 16u;
+        const int huge_ctx = static_cast<int>(
+            math::align_up(std::min<std::size_t>((total_vram * 2u) / std::max<std::size_t>(bytes_per_tok, 1u),
+                                                 std::size_t{1} << 29),
+                           std::size_t{16}));
+        auto oom_st = models::inkling2::State::create(huge_ctx, kv::Format::int8, ctx.stream.get());
+        oom_st->map_ctx(2048, ctx.stream.get());
+        std::array<std::size_t, models::inkling2::k_full_visits> prev_k{};
+        std::array<std::size_t, models::inkling2::k_full_visits> prev_v{};
+        for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            prev_k[idx] = oom_st->k_heaps[idx].mapped_bytes();
+            prev_v[idx] = oom_st->v_heaps[idx].mapped_bytes();
+        }
+        bool threw = false;
+        try {
+            oom_st->map_ctx(huge_ctx, ctx.stream.get());
+        } catch (...) {
+            (void)cudaGetLastError();
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+        SEPPIA_TEST_EQ(oom_st->max_ctx_tokens, 2048);
+        for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
+            const auto idx = static_cast<std::size_t>(i);
+            SEPPIA_TEST_EQ(oom_st->k_heaps[idx].mapped_bytes(), prev_k[idx]);
+            SEPPIA_TEST_EQ(oom_st->v_heaps[idx].mapped_bytes(), prev_v[idx]);
+        }
+    }
 }
 
 }  // namespace
@@ -257,7 +374,9 @@ int main(int argc, char** argv) {
     return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
         GpuContext ctx;
         test_elastic_vmm_roundtrip_and_oom_rollback(ctx, fast_mode);
-        test_inkling2_state_vmm_grow_and_shrink(ctx);
+        test_fallback_heap_grow_and_zero(ctx);
+        test_vmm_grow_elastic_partial_attach_oom_rollback(ctx, fast_mode);
+        test_inkling2_state_vmm_grow_and_shrink(ctx, fast_mode);
         ctx.sync();
     });
 }

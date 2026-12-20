@@ -39,7 +39,6 @@
 #include <cuda_fp16.h>
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>

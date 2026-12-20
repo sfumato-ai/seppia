@@ -2056,10 +2056,14 @@ void Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
 }
 
 std::size_t Inkling2Runtime::measure_prefill_scratch(int max_chunk) {
-    nn::Ctx m = nn::Ctx::measure();
     const std::vector<ChunkImageSpan> empty_imgs;
-    prefill_chunk(m, max_chunk, max_chunk, 0, cfg_.enable_spec, empty_imgs, {}, nullptr, true);
-    return m.total_bytes();
+    std::size_t peak = 0;
+    for (int g : nn::prefill_measure_grid(max_chunk)) {
+        nn::Ctx m = nn::Ctx::measure();
+        prefill_chunk(m, max_chunk, g, 0, cfg_.enable_spec, empty_imgs, {}, nullptr, true);
+        peak = std::max(peak, m.total_bytes());
+    }
+    return peak;
 }
 
 }  // namespace seppia::models::inkling2

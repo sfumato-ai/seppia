@@ -882,6 +882,52 @@ void Qwen4Runtime::ensure_kv_capacity(int needed_tokens) {
     set_kv_mapped_tokens(target);
 }
 
+namespace {
+
+model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
+                                             const ModelConfig& model, const RuntimeConfig& cfg,
+                                             Stream stream, int target_tokens, bool is_grow) {
+    const int pt = kernels::attn::k_kv_page_tokens;
+    const bool is_initial = is_grow && state.mapped_ctx == 0;
+    const KvLayerBytes page_b = single_layer_kv_bytes(state.kv_fmt, pt, model);
+    const KvLayerBytes step =
+        (is_grow && !is_initial)
+            ? single_layer_kv_bytes(state.kv_fmt, k_kv_grow_step_tokens, model)
+            : KvLayerBytes{};
+    std::vector<model::KvVmmPlane> planes;
+    planes.reserve(static_cast<std::size_t>(state.num_full) * 4u);
+    for (int f = 0; f < state.num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        planes.push_back({&state.kv_k_heaps[fi], state.kv_k[f], page_b.k, step.k});
+        planes.push_back({&state.kv_v_heaps[fi], state.kv_v[f], page_b.v, step.v});
+        if (page_b.aux > 0) {
+            planes.push_back({&state.kv_aux_heaps[fi], state.kv_aux[f], page_b.aux, step.aux});
+        }
+        planes.push_back(
+            {&state.qsa_pool_heaps[fi], state.qsa_k_pool[f], page_b.pool, step.pool});
+    }
+    const model::ElasticVmmContext ctx{
+        .kv_planes = planes,
+        .reservoir = &state.kv_reservoir,
+        .moe_bank = &weights.moe_cache,
+        .spill_moe = weights.spill_moe.get(),
+        .stream = stream,
+        .aux_sync_stream = nullptr,
+        .vram_floor_bytes = cfg.vram_floor_bytes,
+        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
+        .init_mapped_pages = std::max(1, state.init_mapped_ctx / pt),
+        .max_pages = std::max(1, state.max_ctx / pt),
+        .current_mapped_pages = state.mapped_ctx / pt,
+        .is_initial_map = is_initial,
+        .log_prefix = "qwen4",
+    };
+    const int target_pages = math::ceil_div(target_tokens, pt);
+    return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
+                   : model::ElasticVmmController::shrink(ctx, target_pages);
+}
+
+}  // namespace
+
 void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
     if (state_->num_full <= 0) {
         state_->mapped_ctx = std::clamp(target_tokens, 0, state_->max_ctx);
@@ -889,7 +935,6 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
     }
     const int clamped = std::clamp(target_tokens, state_->init_mapped_ctx, state_->max_ctx);
     if (clamped == state_->mapped_ctx) return;
-    clear_all_graphs();
     if (clamped > state_->mapped_ctx) {
         grow_kv_mapped(clamped);
     } else {
@@ -898,80 +943,19 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
 }
 
 void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
-    const int pt = kernels::attn::k_kv_page_tokens;
-    const bool is_initial = state_->mapped_ctx == 0;
-    const KvLayerBytes page_b = single_layer_kv_bytes(state_->kv_fmt, pt, model_);
-    const KvLayerBytes step =
-        is_initial ? KvLayerBytes{}
-                   : single_layer_kv_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_);
-    std::vector<model::KvVmmPlane> planes;
-    planes.reserve(static_cast<std::size_t>(state_->num_full) * 4u);
-    for (int f = 0; f < state_->num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        planes.push_back({&state_->kv_k_heaps[fi], state_->kv_k[f], page_b.k, step.k});
-        planes.push_back({&state_->kv_v_heaps[fi], state_->kv_v[f], page_b.v, step.v});
-        if (page_b.aux > 0) {
-            planes.push_back({&state_->kv_aux_heaps[fi], state_->kv_aux[f], page_b.aux, step.aux});
-        }
-        planes.push_back(
-            {&state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], page_b.pool, step.pool});
-    }
-    const model::ElasticVmmContext ctx{
-        .kv_planes = planes,
-        .reservoir = &state_->kv_reservoir,
-        .moe_bank = &weights_->moe_cache,
-        .spill_moe = weights_->spill_moe.get(),
-        .stream = stream_.get(),
-        .aux_sync_stream = nullptr,
-        .vram_floor_bytes = cfg_.vram_floor_bytes,
-        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
-        .init_mapped_pages = std::max(1, state_->init_mapped_ctx / pt),
-        .max_pages = std::max(1, state_->max_ctx / pt),
-        .current_mapped_pages = state_->mapped_ctx / pt,
-        .is_initial_map = is_initial,
-        .log_prefix = "qwen4",
-    };
     const model::ElasticVmmResult res =
-        model::ElasticVmmController::grow(ctx, math::ceil_div(target_tokens, pt));
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, true);
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
-    state_->mapped_ctx = res.mapped_pages * pt;
+    state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
 }
 
 void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
-    const int pt = kernels::attn::k_kv_page_tokens;
-    const KvLayerBytes page_b = single_layer_kv_bytes(state_->kv_fmt, pt, model_);
-    std::vector<model::KvVmmPlane> planes;
-    planes.reserve(static_cast<std::size_t>(state_->num_full) * 4u);
-    for (int f = 0; f < state_->num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        planes.push_back({&state_->kv_k_heaps[fi], state_->kv_k[f], page_b.k, 0});
-        planes.push_back({&state_->kv_v_heaps[fi], state_->kv_v[f], page_b.v, 0});
-        if (page_b.aux > 0) {
-            planes.push_back({&state_->kv_aux_heaps[fi], state_->kv_aux[f], page_b.aux, 0});
-        }
-        planes.push_back({&state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], page_b.pool, 0});
-    }
-    const model::ElasticVmmContext ctx{
-        .kv_planes = planes,
-        .reservoir = &state_->kv_reservoir,
-        .moe_bank = &weights_->moe_cache,
-        .spill_moe = weights_->spill_moe.get(),
-        .stream = stream_.get(),
-        .aux_sync_stream = nullptr,
-        .vram_floor_bytes = cfg_.vram_floor_bytes,
-        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
-        .init_mapped_pages = std::max(1, state_->init_mapped_ctx / pt),
-        .max_pages = std::max(1, state_->max_ctx / pt),
-        .current_mapped_pages = state_->mapped_ctx / pt,
-        .is_initial_map = false,
-        .log_prefix = "qwen4",
-    };
     const model::ElasticVmmResult res =
-        model::ElasticVmmController::shrink(ctx, math::ceil_div(target_tokens, pt));
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, false);
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
-    state_->mapped_ctx = res.mapped_pages * pt;
+    state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
 }
 
 bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {

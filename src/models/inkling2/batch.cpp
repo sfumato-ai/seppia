@@ -318,9 +318,9 @@ int Inkling2Runtime::grow_kv_pages(int target_pages) {
     const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
     if (target_tokens > state_->max_ctx_tokens) {
         const bool va_may_move = state_->k_heaps[0].is_fallback();
+        if (va_may_move) invalidate_kv_graphs();
         try {
             state_->map_ctx(target_tokens, stream_.get());
-            if (va_may_move) invalidate_kv_graphs();
         } catch (...) {
             (void)cudaGetLastError();
             perf::state().note("kv_grow_oom_clamped",

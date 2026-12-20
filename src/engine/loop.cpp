@@ -265,8 +265,6 @@ bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
         }
         if (ks.mapped_pages >= min_target) return true;
     }
-    (void)kv_pool_.evict_cached_above(0);
-    ks = kv_pool_.stats();
     if (ks.mapped_pages < min_target && want > min_target) {
         const int grown = runtime_.grow_kv_pages(min_target);
         if (grown > ks.mapped_pages) {
