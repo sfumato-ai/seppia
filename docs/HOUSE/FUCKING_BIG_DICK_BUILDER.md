@@ -27,7 +27,7 @@ Violating any of these six laws is an immediate rejection.
      4. `python3 scripts/check_spills.py <build_dir> --strict-hot`: `0` hot spill stores/loads and `0` SASS `STL`/`LDL` across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on **both CUDA `12.8` and CUDA `13.4`**.
      5. `python3 scripts/check_cuda_sanitizers.py <build_dir>` (`0` `memcheck`/`synccheck`/`racecheck` hazards across CTest `-L l0` tests).
      6. `cmake --workflow --preset cpu-tests` (+ `cpu-asan` / `cpu-tsan` on host/concurrency edits) and relevant `-L l0` / `-L l1` GPU suites.
-   - **Mandatory Draft PR Proof Rule:** Open bug-fix, kernel, and model PRs as `gh pr create --draft` until real-hardware proofs are attached: BEFORE repro (for bugs), AFTER `seppia validate --compare-logits` / `seppia ppl` / `seppia bench` + `[seppia:perf]` line on the exact target GPU, and adjacent-mode no-regression proof ([THE_ISSUE_SURGEON.md](THE_ISSUE_SURGEON.md) Step 5, [ROOFLINE_WARLORD.md](ROOFLINE_WARLORD.md) Target-Silicon Iron Law).
+   - **Mandatory Draft PR Proof Rule:** Follow the `AGENTS.md` 3-tier verification gate and open bug-fix, kernel, and model PRs as `gh pr create --draft` until apples-to-apples **BEFORE → AFTER** real-hardware proofs (`seppia validate --compare-logits` / `ppl` / `bench` + `[seppia:perf]`, dropping any `< 1%` E2E perf tweak) are attached ([THE_ISSUE_SURGEON.md](THE_ISSUE_SURGEON.md) Step 5, [ROOFLINE_WARLORD.md](ROOFLINE_WARLORD.md) Target-Silicon Iron Law).
 
 ---
 

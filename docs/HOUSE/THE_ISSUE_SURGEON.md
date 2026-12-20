@@ -68,7 +68,7 @@ Implement the fix under [FUCKING_BIG_DICK_BUILDER.md](FUCKING_BIG_DICK_BUILDER.m
 4. **MANDATORY Draft PR (`gh pr create --draft`) until ALL real-hardware proofs are attached** (zero paper-only bug fixes):
    - (a) **BEFORE** repro on `origin/main` using the exact failing command/input;
    - (b) **AFTER** real-hardware proof (`seppia validate --compare-logits`, `seppia ppl`, `seppia bench`, or exact fixed CLI/HTTP output + `[seppia:perf]` line);
-   - (c) **Adjacent-mode no-regression proof** (e.g., eager vs CUDA Graph, `--spec` on/off, affected quant/KV formats, both `inkling2` and `qwen4` when touching shared layers).
+   - (c) **Adjacent-mode no-regression proof** (eager vs CUDA Graph, `--spec` on/off, affected quant/KV formats, and affected architecture traits per the `AGENTS.md` 3-tier gate).
 5. Run **`BIG_CHIEF_UNSLOP`** when triggered (`>= 250 L` / `>= 5` files / arch / API) -> **Undraft** -> **CI green** -> **Merge**.
 
 ### Step 6 — Plain-English Escalation

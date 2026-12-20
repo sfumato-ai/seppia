@@ -57,6 +57,7 @@ Keep the layer dependency DAG strictly acyclic:
 | **Nsight Systems / Compute** | `./scripts/profile_nsys.sh -o /mnt/stash4t/tmp/seppia_profile -- ...` / `./scripts/profile_ncu.sh -o /mnt/stash4t/tmp/seppia_ncu -k "<rx>" -- ...` | CUDA Graph replay sanity, idle-gap audit, and Tensor Core / stall-bound roofline profiling. |
 | **nsys SQLite budget gate** | `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` | Fails on live `cudaGraphInstantiate*`, `cudaDeviceSynchronize`, eager storms, forbidden decode fallback kernels, or `> 3%` per-category `ms/rnd` regressions. |
 | **Serve greedy & batch identity** | `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` | ~45s live-server gate: repeat determinism, `Solo == C=4` batch identity, `Solo-after-C=4` lifecycle, `~1,500`-tok long prefill, and `--save-ref`/`--compare-ref` parity. |
+| **Tiered GPU release gate** | `python3 scripts/release_gate_gpu.py --bin build/sm89/seppia --manifest <manifest> --tier <quick\|release> [--cases ...]` | Tier-2 PR gate (`--tier quick`, `<= 5 min` local, 1 representative per affected arch trait) and Tier-3 pre-release gate (`--tier release`, all shipped families). |
 
 ### 1. Static Perf-Lint & Style Scan Rules
 
@@ -106,9 +107,15 @@ Red flags in `nsys stats` / `profile_ncu.sh` or GUI timeline:
 - `cuda_gpu_kern_sum`: naive or unfused fallback kernels or cooperative-grid stalls climbing into the top 10.
 - `cuda_gpu_mem_time_sum`: large unexpected Host-to-Device or Device-to-Host copy stalls during decode steps.
 - `profile_ncu.sh`: `STALL-BOUND` hot kernels (`long_sb`, `short_sb`, `barrier`, `mio`, `lg`) or low `TC%` where Tensor Cores should dominate.
-- **Mandatory 2-min real-weight smoke before merging Qwen4 / kernel PRs:**
-  1. `python3 scripts/check_serve_identity.py --url http://127.0.0.1:8080 --concurrency 4 --long-prompt` (`repeat`, `Solo == C=4`, `Solo-after-C=4`, `~1,500`-tok prefill).
-  2. `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --expect-pruned-head --baseline <base>.json --max-regress-pct 3.0 --strict` (`0` forbidden fallbacks, `0` live graph instantiations/storms, `<= 3%` category delta).
+- **Mandatory 3-tier verification balance (speed in inner loops, zero blind spots at merge/release):**
+  - **Tier 1 — Inner loop (`<= 90s`, per commit):** `premerge_gate.py --mode lint` (`~20s`) + targeted `ccache` build + affected CPU/L0 tests (`1–5s` each) + offline multi-arch `check_spills.py --strict-hot` (`.cu`/`.cuh` only). Zero real-weight runs, zero cloud.
+  - **Tier 2 — PR merge gate (`<= 5–8 min` on 1 local GPU, zero cloud by default):** `premerge_gate.py --mode cpu` + diff-scoped L0/spills + **trait-routed real-weight smoke** (`check_serve_identity.py --concurrency 4 --long-prompt` + `validate` / `check_nsys_budget.py --strict` where applicable):
+    - *Single-family edit (`src/models/<family>/` only):* verify **that family only**.
+    - *Shared kernel/nn/common/lora/edit:* verify **1 representative checkpoint per affected architecture trait** (e.g., dense, MoE, hybrid, drafter — never `O(N)` all families on routine PRs, and never single-trait sign-off when touching multi-trait code).
+    - *Engine/VMM/tier/serve edit:* run `scripts/release_gate_gpu.py --tier quick` (`~3–5 min`).
+    - *Cloud GPU trigger:* run cloud `sm_120`/`sm_120a` ONLY when the diff touches arch-specific PTX/PDL/MMA/TMA/`sm_120*` dispatch, Blackwell quant paths, or a perf wave.
+  - **Tier 3 — Pre-release / perf-wave gate (before any release tag):** run `scripts/release_gate_gpu.py --tier release --with-truetok --with-nsys` across **all shipped families** and target GPUs (`0` forbidden fallbacks, `0` live graph storms, `<= 3%` category regression).
+  - **Push invariants down:** whenever a bug escapes, codify its cheapest repro as a `2–15s` lint, CPU, or synthetic L0 test rather than bloating Tier 2.
 
 ## Fast Local Build & Host Resource Discipline
 
@@ -135,7 +142,7 @@ Full playbooks for every persona live in `docs/HOUSE/`. Follow the track that ma
   - **Before coding:** Use `GEMS_INDIANA_JONES` to audit competing engines and papers for proven ideas and dead-end booby traps → write a spec → pass all 4 `AUDITOR_*` personas (`>= 9.0/10`, `0` blockers). For any new model family, scaffold the directory first with `python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]`. When running multiple tracks in parallel, give each worker its own worktree with `0%` file overlap.
   - **Before merging (MANDATORY final gate):** Run `BIG_CHIEF_UNSLOP` (`>= 9.0/10`) **LAST on the final SHA** — strictly after all live GPU tests and integration fixes (`Build → Live GPU tests & fixes → FINAL BIG_CHIEF_UNSLOP → Open PR / CI → Merge`). Any commit pushed after `BIG_CHIEF_UNSLOP` invalidates sign-off and requires a re-audit.
   - **New model or production launch:** Run `THE_SEGFAULT_BUTCHER` live torture tests (concurrency, aborts, bad inputs, leaks) before shipping.
-- **Every PR:** Save the new benchmark receipt in your local bench ledger (`INDEX.md`) so future passes reuse it as `BEFORE`, and put simple **BEFORE → AFTER** headline numbers right at the top of the PR description.
+- **Every PR:** Prove strict apples-to-apples **BEFORE → AFTER** (same model, quant, ctx, spec mode, `backing=ram|nvme_mmap`, GPU — prefill, decode, `C=4` batch, `truetok --tier core` `0` drop; drop any perf tweak `< 1%` E2E), save the new baseline via `scripts/release_gate_gpu.py --append-ledger` in `INDEX.md`, and put the headline **BEFORE → AFTER** numbers at the top of the PR description.
 
 ### Wave Planning & Parallel Delegation
 
