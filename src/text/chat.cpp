@@ -127,6 +127,7 @@ Json normalize_messages(const Json& messages) {
     if (!messages.is_array() || messages.empty()) {
         throw ChatError("'messages' must be a non-empty list");
     }
+    std::unordered_map<std::string, std::string> call_id_to_name;
     Json out = Json::array();
     for (const Json& message : messages) {
         const Json* role_field = detail::get_field(message, "role");
@@ -167,12 +168,25 @@ Json normalize_messages(const Json& messages) {
         if (keep_calls) {
             if (!calls->is_array()) throw ChatError("'tool_calls' must be a list");
             normalized_calls = Json::array();
-            for (const Json& tc : *calls) normalized_calls.push_back(normalize_tool_call(tc));
+            for (const Json& tc : *calls) {
+                Json norm = normalize_tool_call(tc);
+                const Json* cid = detail::get_field(norm, "id");
+                const Json* fn = detail::get_field(norm, "function");
+                const Json* fn_name = fn != nullptr ? detail::get_field(*fn, "name") : nullptr;
+                if (cid != nullptr && cid->is_string() && !cid->get_ref<const std::string&>().empty() &&
+                    fn_name != nullptr && fn_name->is_string() &&
+                    !fn_name->get_ref<const std::string&>().empty()) {
+                    call_id_to_name[cid->get_ref<const std::string&>()] =
+                        fn_name->get_ref<const std::string&>();
+                }
+                normalized_calls.push_back(std::move(norm));
+            }
         }
 
         Json m = Json::object();
         if (prepend_thinking) m["thinking"] = *alias_reasoning;
         bool wrote_rc = false;
+        bool has_tool_name = false;
         for (const auto& [k, v] : message.items()) {
             if (k == "role") {
                 m[k] = std::string(role);
@@ -189,8 +203,23 @@ Json normalize_messages(const Json& messages) {
                 }
             } else {
                 if (v.is_null()) continue;
+                if (role == "tool" && k == "name" && v.is_string() &&
+                    !v.get_ref<const std::string&>().empty()) {
+                    has_tool_name = true;
+                }
                 m[k] = v;
             }
+        }
+        if (role == "tool" && !has_tool_name) {
+            const Json* cid = detail::get_field(message, "tool_call_id");
+            std::string resolved = "unknown";
+            if (cid != nullptr && cid->is_string()) {
+                if (const auto it = call_id_to_name.find(cid->get_ref<const std::string&>());
+                    it != call_id_to_name.end()) {
+                    resolved = it->second;
+                }
+            }
+            m["name"] = std::move(resolved);
         }
         if (!wrote_rc && alias_reasoning != nullptr) {
             m["reasoning_content"] = *alias_reasoning;
@@ -773,6 +802,52 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             ? Json("none")
             : effort;
 
+    if (!options.response_json_schema.empty()) {
+        Json parsed_schema;
+        try {
+            parsed_schema = Json::parse(options.response_json_schema);
+        } catch (const nlohmann::json::exception& e) {
+            throw ChatError(std::string("invalid response_json_schema: ") + e.what(),
+                            "response_format");
+        }
+        if (!parsed_schema.is_object()) {
+            throw ChatError("response_json_schema must be a JSON object", "response_format");
+        }
+        context["json_schema"] = std::move(parsed_schema);
+        if (d.inject_json_schema_in_system) {
+            const std::string schema_note =
+                "Respond with a valid JSON object matching this JSON Schema:\n" +
+                options.response_json_schema;
+            Json& rendered_msgs = context["messages"];
+            bool injected = false;
+            for (Json& m : rendered_msgs) {
+                const Json* role_ptr = detail::get_field(m, "role");
+                if (role_ptr == nullptr || !role_ptr->is_string() ||
+                    role_ptr->get_ref<const std::string&>() != "system") {
+                    continue;
+                }
+                const auto content_it = m.find("content");
+                if (content_it == m.end() || content_it->is_null()) {
+                    m["content"] = schema_note;
+                } else if (content_it->is_string()) {
+                    std::string& s = content_it->get_ref<std::string&>();
+                    if (!s.empty()) s += "\n\n";
+                    s += schema_note;
+                } else if (content_it->is_array()) {
+                    content_it->push_back(Json{{"type", "text"}, {"text", "\n\n" + schema_note}});
+                }
+                injected = true;
+                break;
+            }
+            if (!injected) {
+                Json updated = Json::array();
+                updated.push_back(Json{{"role", "system"}, {"content", schema_note}});
+                for (Json& m : rendered_msgs) updated.push_back(std::move(m));
+                rendered_msgs = std::move(updated);
+            }
+        }
+    }
+
     if (d.normalize_content_parts) {
         for (Json& m : context["messages"]) {
             if (const auto it = m.find("content"); it != m.end()) *it = content_parts(*it);
@@ -815,6 +890,19 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             }
             break;
         case ChatFraming::recipient_header:
+            if (options.constrain_json && !d.structured_output_header.empty() &&
+                !passthrough_thinking_on) {
+                prompt.text += d.structured_output_header;
+                prompt.prefill_ids = data_->structured_trigger_sequence;
+                appended_gen_prompt = true;
+            } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools &&
+                       !data_->trigger_sequence.empty()) {
+                prompt.text += detail::lstrip_ascii_spaces(d.recipient_prefix);
+                prompt.text += d.text_channel;
+                prompt.text += d.message_sep;
+                prompt.prefill_ids = no_thinking_prefill();
+                appended_gen_prompt = true;
+            }
             break;
     }
     prompt.ids = encode_prompt(*data_, prompt.text);

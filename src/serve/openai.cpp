@@ -613,6 +613,10 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     chat_opts.enable_thinking = enable_thinking;
     chat_opts.template_kwargs = std::move(kwargs);
     chat_opts.force_tool_call = tool_choice.is_constrained();
+    chat_opts.constrain_json = response_format.is_constrained();
+    if (response_format.kind == text::ResponseFormatKind::json_schema) {
+        chat_opts.response_json_schema = response_format.schema_json;
+    }
 
     static const Json k_absent;
     const bool tools_none = tool_choice.kind == text::ToolChoiceKind::none;
