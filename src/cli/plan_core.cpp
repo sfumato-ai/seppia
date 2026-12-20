@@ -11,22 +11,44 @@
 namespace seppia::cli {
 namespace {
 
+draft::Kind default_drafter_for_family(const models::DetectedModel& detected) noexcept {
+    switch (detected.family) {
+        case models::ArchFamily::inkling2:
+            return draft::Kind::dspark;
+        case models::ArchFamily::qwen35:
+            return detected.config.has_mtp ? draft::Kind::hybrid : draft::Kind::none;
+        case models::ArchFamily::qwen4:
+        case models::ArchFamily::nemochonk:
+            return detected.config.has_mtp ? draft::Kind::mtp : draft::Kind::none;
+        case models::ArchFamily::deepseek:
+            return detected.config.has_mtp ? draft::Kind::dspark : draft::Kind::none;
+        case models::ArchFamily::qwen3:
+        case models::ArchFamily::llama:
+        case models::ArchFamily::gemma:
+        case models::ArchFamily::unknown:
+            return draft::Kind::none;
+    }
+    return draft::Kind::none;
+}
+
 draft::Kind resolve_plan_drafter_kind(const ResolvedOptions& resolved,
                                       const models::DetectedModel& detected,
                                       bool has_dflash2_path) noexcept {
-    if (resolved.profile.drafter == draft::Kind::none) return draft::Kind::none;
     const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
-    draft::Kind kind = draft::Kind::none;
-    if (requested.has_value()) {
-        kind = *requested;
-    } else if (has_dflash2_path) {
-        kind = resolved.options.drafter.has_dflash2_suffix ? draft::Kind::hybrid
-                                                           : draft::Kind::dflash2;
-    } else if (detected.config.has_mtp) {
-        kind = resolved.options.drafter.has_dflash2_suffix ? draft::Kind::hybrid
-                                                           : draft::Kind::mtp;
-    } else if (resolved.profile.drafter == draft::Kind::suffix) {
-        kind = draft::Kind::suffix;
+    draft::Kind kind = requested.value_or(resolved.profile.drafter);
+    if (!requested.has_value() && kind != draft::Kind::none) {
+        if (has_dflash2_path) {
+            kind = resolved.options.drafter.has_dflash2_suffix ? draft::Kind::hybrid
+                                                               : draft::Kind::dflash2;
+        } else {
+            const draft::Kind family_default = default_drafter_for_family(detected);
+            if (family_default != draft::Kind::none) {
+                kind = family_default;
+            } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||
+                       kind == draft::Kind::mtp) {
+                kind = draft::Kind::none;
+            }
+        }
     }
     if (resolved.options.drafter.suffix_corpus_path.has_value() &&
         (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark ||
@@ -57,7 +79,6 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
     const AutoSpecContext spec_ctx{
         .facts = facts,
         .model = detected.config,
-        .plan = &plan,
         .residency = residency,
         .drafter_kind = drafter_kind,
         .dflash2_path = probe_in.drafter_path,
@@ -68,7 +89,7 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         .draft_ctx_tokens = plan.fitted_ctx_tokens,
         .probe_warning = nullptr,
     };
-    const draft::AutoSpecPlan spec = plan_auto_spec(resolved, spec_ctx);
+    const draft::AutoSpecPlan spec = plan_auto_spec(resolved, plan, spec_ctx);
     return gpu::SpecPlanSummary{
         .is_auto = spec.is_auto,
         .kind = drafter_kind,
@@ -108,14 +129,20 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
         const gpu::ModelFootprint footprint = models::probe_footprint(detected, probe_in);
         const gpu::PlanRequest req = build_plan_request(resolved, has_drafter);
         gpu::MemoryPlan plan = gpu::plan_memory(hw.devices, hw.host, footprint, req);
-        const gpu::ResidencySummary residency =
-            gpu::summarize_residency(plan, detected.config.num_layers, detected.config.experts);
         plan.mem_bw_gbps = hw.devices[0].facts.mem_bw_gbps;
-        plan.resident_layers = residency.resident_layers;
-        plan.total_layers = residency.total_layers;
-        plan.resident_ratio = residency.resident_ratio;
-        plan.spec_plan =
-            build_spec_plan_summary(hw, detected, resolved, probe_in, plan, residency);
+        if (plan.is_feasible) {
+            const gpu::ResidencySummary residency =
+                gpu::summarize_residency(plan, detected.config.num_layers, detected.config.experts);
+            plan.resident_layers = residency.resident_layers;
+            plan.total_layers = residency.total_layers;
+            plan.resident_ratio = residency.resident_ratio;
+            plan.spec_plan =
+                build_spec_plan_summary(hw, detected, resolved, probe_in, plan, residency);
+        } else {
+            plan.resident_layers = 0;
+            plan.total_layers = 0;
+            plan.resident_ratio = 0.0;
+        }
         out << gpu::format_plan(plan, as_json) << "\n";
         if (!plan.is_feasible) {
             if (!as_json) err << "seppia plan: infeasible: " << plan.reject_reason << "\n";

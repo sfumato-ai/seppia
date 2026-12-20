@@ -26,31 +26,6 @@ std::string elide_ascii(std::string text, std::size_t cells) {
     return text;
 }
 
-std::string replace_all(std::string_view text, std::string_view from, std::string_view to) {
-    std::string out;
-    out.reserve(text.size());
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        const std::size_t found = text.find(from, pos);
-        if (found == std::string_view::npos) {
-            out.append(text.substr(pos));
-            break;
-        }
-        out.append(text.substr(pos, found - pos));
-        out.append(to);
-        pos = found + from.size();
-    }
-    return out;
-}
-
-std::string normalize_spec_label(std::string_view raw, bool is_tty) {
-    if (is_tty) {
-        return replace_all(raw, "T<=", "T\xe2\x89\xa4");
-    }
-    std::string ascii = replace_all(raw, "\xc2\xb7", "|");
-    return replace_all(ascii, "\xe2\x89\xa4", "<=");
-}
-
 std::string residency_label(const LiveStats& stats) {
     if (stats.total_layers <= 0) {
         return stats.embed_on_host ? std::string("embed host") : std::string{};
@@ -70,7 +45,9 @@ std::string residency_label(const LiveStats& stats) {
 }
 
 std::string drafter_label(const LiveStats& stats, bool is_tty) {
-    if (!stats.drafter_label.empty()) return normalize_spec_label(stats.drafter_label, is_tty);
+    if (!stats.drafter_label.empty()) {
+        return parse::normalize_display_glyphs(stats.drafter_label, is_tty);
+    }
     switch (stats.drafter) {
         case draft::Kind::dspark:  return "DSpark drafter";
         case draft::Kind::dflash2: return "DFlash2 drafter";

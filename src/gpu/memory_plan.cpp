@@ -1,3 +1,4 @@
+#include "core/parse.h"
 #include "seppia/memory_plan.h"
 #include "seppia/vram.h"
 
@@ -1629,30 +1630,6 @@ ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
     return out;
 }
 
-namespace {
-
-std::string ascii_plan_summary(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (std::size_t i = 0; i < text.size();) {
-        if (i + 1 < text.size() && static_cast<unsigned char>(text[i]) == 0xC2 &&
-            static_cast<unsigned char>(text[i + 1]) == 0xB7) {
-            out += '|';
-            i += 2;
-        } else if (i + 2 < text.size() && static_cast<unsigned char>(text[i]) == 0xE2 &&
-                   static_cast<unsigned char>(text[i + 1]) == 0x89 &&
-                   static_cast<unsigned char>(text[i + 2]) == 0xA4) {
-            out += "<=";
-            i += 3;
-        } else {
-            out += text[i++];
-        }
-    }
-    return out;
-}
-
-}  // namespace
-
 std::string format_plan(const MemoryPlan& plan, bool as_json) {
     if (as_json) {
         nlohmann::ordered_json j;
@@ -1773,7 +1750,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         const SpecPlanSummary& sp = *plan.spec_plan;
         out += "  spec: ";
         if (!sp.label.empty()) {
-            out += ascii_plan_summary(sp.label);
+            out += parse::normalize_display_glyphs(sp.label, false);
         } else if (sp.kind == draft::Kind::none) {
             out += sp.is_auto ? "off" : "off (user)";
         } else {

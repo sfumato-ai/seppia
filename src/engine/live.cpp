@@ -285,7 +285,6 @@ class LiveEngine final : public Engine {
         const AutoSpecContext spec_ctx{
             .facts = facts,
             .model = cfg.model,
-            .plan = &plan,
             .residency = residency,
             .drafter_kind = drafter_kind,
             .dflash2_path = draft_settings.weights_path,
@@ -297,7 +296,7 @@ class LiveEngine final : public Engine {
             .draft_ctx_tokens = draft_ctx,
             .probe_warning = &auto_probe_warning,
         };
-        const draft::AutoSpecPlan auto_plan = plan_auto_spec(resolved, spec_ctx);
+        const draft::AutoSpecPlan auto_plan = plan_auto_spec(resolved, plan, spec_ctx);
         if (!auto_probe_warning.empty()) {
             perf::state().note("dflash2_auto_quant_probe_failed", auto_probe_warning.c_str());
             log::warn("dflash2: " + auto_probe_warning);

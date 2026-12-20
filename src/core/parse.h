@@ -44,6 +44,29 @@ inline std::string ascii_upper(std::string_view text) {
     return out;
 }
 
+inline std::string replace_all(std::string_view text, std::string_view from, std::string_view to) {
+    if (from.empty()) return std::string(text);
+    std::string out;
+    out.reserve(text.size());
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t found = text.find(from, pos);
+        if (found == std::string_view::npos) {
+            out.append(text.substr(pos));
+            break;
+        }
+        out.append(text.substr(pos, found - pos));
+        out.append(to);
+        pos = found + from.size();
+    }
+    return out;
+}
+
+inline std::string normalize_display_glyphs(std::string_view text, bool unicode) {
+    if (unicode) return replace_all(text, "T<=", "T\xe2\x89\xa4");
+    return replace_all(replace_all(text, "\xc2\xb7", "|"), "\xe2\x89\xa4", "<=");
+}
+
 inline bool starts_with_icase(std::string_view text, std::string_view prefix) noexcept {
     if (text.size() < prefix.size()) return false;
     for (std::size_t i = 0; i < prefix.size(); ++i) {

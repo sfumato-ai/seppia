@@ -50,7 +50,6 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
 struct AutoSpecContext {
     gpu::Facts facts{};
     ModelConfig model{};
-    const gpu::MemoryPlan* plan = nullptr;
     gpu::ResidencySummary residency{};
     draft::Kind drafter_kind = draft::Kind::none;
     std::optional<std::filesystem::path> dflash2_path;
@@ -62,6 +61,7 @@ struct AutoSpecContext {
     std::string* probe_warning = nullptr;
 };
 
-draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const AutoSpecContext& ctx);
+draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,
+                                   const AutoSpecContext& ctx);
 
 }  // namespace seppia

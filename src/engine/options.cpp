@@ -874,8 +874,8 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     return req;
 }
 
-draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const AutoSpecContext& ctx) {
-    const gpu::MemoryPlan& plan = *ctx.plan;
+draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,
+                                   const AutoSpecContext& ctx) {
     const std::size_t dense_bytes =
         !plan.cards.empty() ? plan.cards[0].static_weights_bytes : std::size_t{0};
     const std::size_t card_expert_vram =

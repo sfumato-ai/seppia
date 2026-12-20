@@ -418,6 +418,80 @@ void test_plan_cli_json_and_text_fields() {
     SEPPIA_TEST_CHECK(!j_off.at("spec").at("is_auto").get<bool>());
     const std::string text_off = run_cli({"seppia", model_dir.string(), "--drafter", "none"});
     SEPPIA_TEST_CHECK(text_off.find("spec: off (user)") != std::string::npos);
+
+    auto make_tiny_hw = [](const Options&) {
+        gpu::DeviceSnapshot tiny{};
+        tiny.device_id = 0;
+        tiny.total_vram_bytes = std::size_t{128} << 20;
+        tiny.cuda_free_bytes = std::size_t{64} << 20;
+        tiny.facts.cc_major = 8;
+        tiny.facts.cc_minor = 9;
+        tiny.facts.sms = 128;
+        tiny.facts.vram_bytes = tiny.total_vram_bytes;
+        tiny.facts.mem_bw_gbps = 1008;
+        tiny.facts.has_fp8 = true;
+        gpu::HostSnapshot host{};
+        host.mem.total_bytes = 4 * k_gib;
+        host.mem.available_bytes = 2 * k_gib;
+        host.mem.commit_available_bytes = 2 * k_gib;
+        host.pin_limit_bytes = k_gib;
+        host.page_bytes = 4096;
+        return cli::PlanHardware{{tiny}, host};
+    };
+    {
+        std::ostringstream out_j;
+        std::ostringstream err_j;
+        std::vector<std::string> args_j{"seppia", model_dir.string(), "--json"};
+        std::vector<char*> argv_j;
+        for (auto& a : args_j) argv_j.push_back(a.data());
+        SEPPIA_TEST_EQ(cli::run_plan(static_cast<int>(argv_j.size()), argv_j.data(), make_tiny_hw,
+                                     out_j, err_j),
+                       2);
+        const auto j_bad = nlohmann::json::parse(out_j.str());
+        SEPPIA_TEST_CHECK(!j_bad.at("is_feasible").get<bool>());
+        SEPPIA_TEST_EQ(j_bad.at("mem_bw_gbps").get<std::size_t>(), std::size_t{1008});
+        SEPPIA_TEST_EQ(j_bad.at("resident_layers").get<int>(), 0);
+        SEPPIA_TEST_EQ(j_bad.at("total_layers").get<int>(), 0);
+        SEPPIA_TEST_EQ(j_bad.at("resident_ratio").get<double>(), 0.0);
+        SEPPIA_TEST_CHECK(!j_bad.contains("spec"));
+
+        std::ostringstream out_t;
+        std::ostringstream err_t;
+        std::vector<std::string> args_t{"seppia", model_dir.string()};
+        std::vector<char*> argv_t;
+        for (auto& a : args_t) argv_t.push_back(a.data());
+        SEPPIA_TEST_EQ(cli::run_plan(static_cast<int>(argv_t.size()), argv_t.data(), make_tiny_hw,
+                                     out_t, err_t),
+                       2);
+        SEPPIA_TEST_CHECK(out_t.str().find("INFEASIBLE") != std::string::npos);
+        SEPPIA_TEST_CHECK(out_t.str().find("residency:") == std::string::npos);
+        SEPPIA_TEST_CHECK(out_t.str().find("spec:") == std::string::npos);
+    }
+
+    const auto q4_dir = tmp.child("qwen4_mtp_model");
+    test::write_text_file(
+        q4_dir / "config.json",
+        R"({"model_type":"qwen4_moe","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":8,
+            "num_key_value_heads":2,"head_dim":32,"intermediate_size":512,"vocab_size":1024,
+            "mtp":{"num_nextn_predict_layers":1}})");
+    safetensors::write_file(q4_dir / "model.safetensors", std::span(&wt, 1));
+    const auto j_q4 = nlohmann::json::parse(run_cli({"seppia", q4_dir.string(), "--json"}));
+    SEPPIA_TEST_CHECK(j_q4.at("is_feasible").get<bool>());
+    SEPPIA_TEST_EQ(j_q4.at("spec").at("kind").get<std::string>(), std::string("mtp"));
+    SEPPIA_TEST_CHECK(j_q4.at("spec").at("is_auto").get<bool>());
+    SEPPIA_TEST_CHECK(j_q4.at("spec").at("summary").get<std::string>().find("MTP-") !=
+                      std::string::npos);
+
+    const auto ink_dir = tmp.child("inkling2_dspark_model");
+    test::write_text_file(
+        ink_dir / "config.json",
+        R"({"model_type":"inkling2","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":8,
+            "num_key_value_heads":2,"head_dim":32,"intermediate_size":512,"vocab_size":1024})");
+    safetensors::write_file(ink_dir / "model.safetensors", std::span(&wt, 1));
+    const auto j_ink = nlohmann::json::parse(run_cli({"seppia", ink_dir.string(), "--json"}));
+    SEPPIA_TEST_CHECK(j_ink.at("is_feasible").get<bool>());
+    SEPPIA_TEST_EQ(j_ink.at("spec").at("kind").get<std::string>(), std::string("dspark"));
+    SEPPIA_TEST_CHECK(j_ink.at("spec").at("is_auto").get<bool>());
 }
 
 void test_doctor_bandwidth_and_sm120a() {
