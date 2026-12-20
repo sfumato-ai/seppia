@@ -983,6 +983,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu text_tokenizer tests/cpu/text_tokenizer.cpp seppia_text seppia_model_inkling2_host seppia_model_deepseek_host)
   seppia_add_test(cpu text_tekken tests/cpu/text_tekken.cpp seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu text_stream tests/cpu/text_stream.cpp seppia_text seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host)
+  seppia_add_test(cpu text_stream_parser tests/cpu/text_stream_parser.cpp seppia_serve seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu text_tool_matrix tests/cpu/text_tool_matrix.cpp seppia_text seppia_model_nemochonk_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_deepseek_host seppia_model_inkling2_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu text_grammar tests/cpu/text_grammar.cpp seppia_text seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_model_nemochonk_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu image_decode tests/cpu/image_decode.cpp seppia_image)
@@ -1042,6 +1043,7 @@ if(SEPPIA_BUILD_TESTS)
     core_log_json
     concurrency
     quant_concurrency
+    text_stream_parser
     core_load_plan_cpu
     core_os_memory
     expert_tier_policy

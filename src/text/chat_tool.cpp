@@ -320,8 +320,8 @@ ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sin
     if (close_on_complete_object_) {
         for (std::size_t i = 0; i < chunk.size(); ++i) {
             const char ch = chunk[i];
-            const bool was_in_str = json_str_.is_in_string;
-            consume_payload(chunk.substr(i, 1), sink);
+            const bool was_in_str = close_scan_str_.is_in_string;
+            close_scan_str_.feed(ch);
             if (!was_in_str) {
                 if (ch == '{') {
                     has_open_brace_ = true;
@@ -329,6 +329,7 @@ ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sin
                 } else if (ch == '}' && has_open_brace_) {
                     --brace_depth_;
                     if (brace_depth_ == 0) {
+                        consume_payload(chunk.substr(0, i + 1), sink);
                         std::string rem(chunk.substr(i + 1));
                         const bool hit_limit = flush(sink);
                         return ToolParseResult{
@@ -339,6 +340,7 @@ ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sin
                 }
             }
         }
+        consume_payload(chunk, sink);
         return {};
     }
 

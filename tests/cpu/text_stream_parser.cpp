@@ -1,0 +1,1490 @@
+#include "serve/openai.h"
+#include "test_chat_format.h"
+#include "test_support.h"
+#include "text/chat.h"
+#include "text/grammar.h"
+#include "text/tokenizer.h"
+#include "text/unicode.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using namespace seppia::text;
+using OJson = nlohmann::ordered_json;
+using Json = nlohmann::json;
+
+struct TokenPiece {
+    bool is_special = false;
+    std::string bytes;
+};
+
+struct EncodedStream {
+    ChatFormat fmt;
+    std::vector<int32_t> ids;
+};
+
+enum class SplitMode : uint8_t {
+    whole = 0,
+    fixed_1,
+    fixed_2,
+    fixed_3,
+    fixed_7,
+    seeded_random,
+};
+
+std::string byte_level_encode(std::string_view raw) {
+    static const std::array<std::string, 256> k_table = [] {
+        std::array<std::string, 256> t{};
+        std::int32_t next_cp = 256;
+        for (int b = 0; b < 256; ++b) {
+            const bool visible =
+                (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            t[static_cast<std::size_t>(b)] = unicode::codepoint_to_utf8(visible ? b : next_cp++);
+        }
+        return t;
+    }();
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (const char ch : raw) out += k_table[static_cast<unsigned char>(ch)];
+    return out;
+}
+
+EncodedStream encode_pieces(std::span<const std::string_view> specials,
+                            std::string_view chat_template, const ChatDialect& dialect,
+                            const std::vector<TokenPiece>& pieces) {
+    Json vocab = Json::object();
+    std::unordered_map<std::string, int32_t> sym_to_id;
+    std::int32_t next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+        const bool visible =
+            (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        const std::string sym = unicode::codepoint_to_utf8(visible ? b : next_cp++);
+        vocab[sym] = b;
+        sym_to_id[sym] = b;
+    }
+
+    Json added = Json::array();
+    std::unordered_map<std::string, int32_t> special_to_id;
+    int32_t next_id = 256;
+    for (const std::string_view tok : specials) {
+        special_to_id[std::string(tok)] = next_id;
+        added.push_back(Json{{"id", next_id++},
+                             {"content", std::string(tok)},
+                             {"single_word", false},
+                             {"lstrip", false},
+                             {"rstrip", false},
+                             {"normalized", false},
+                             {"special", true}});
+    }
+
+    std::vector<int32_t> ids;
+    ids.reserve(pieces.size());
+    for (const TokenPiece& piece : pieces) {
+        if (piece.is_special) {
+            const auto it = special_to_id.find(piece.bytes);
+            SEPPIA_TEST_CHECK(it != special_to_id.end());
+            ids.push_back(it->second);
+            continue;
+        }
+        if (piece.bytes.empty()) continue;
+        const std::string sym = byte_level_encode(piece.bytes);
+        auto [it, inserted] = sym_to_id.emplace(sym, next_id);
+        if (inserted) {
+            vocab[sym] = next_id;
+            ++next_id;
+        }
+        ids.push_back(it->second);
+    }
+
+    const Json root = {
+        {"version", "1.0"},
+        {"normalizer", nullptr},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array({
+               {{"type", "Split"},
+                {"pattern", {{"Regex", std::string(test::k_test_split_regex)}}},
+                {"behavior", "Isolated"},
+                {"invert", false}},
+               {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+           })}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"added_tokens", added},
+        {"model",
+         {{"type", "BPE"},
+          {"ignore_merges", true},
+          {"byte_fallback", false},
+          {"dropout", nullptr},
+          {"vocab", vocab},
+          {"merges", Json::array()}}},
+    };
+
+    return EncodedStream{
+        ChatFormat::from_parts(Tokenizer::from_json(root.dump()), std::string(chat_template),
+                               dialect),
+        std::move(ids),
+    };
+}
+
+std::vector<TokenPiece> split_pieces(const std::vector<TokenPiece>& base, SplitMode mode,
+                                     uint32_t seed = 0x5EED1234u) {
+    if (mode == SplitMode::whole) return base;
+    std::mt19937 rng(seed);
+    std::vector<TokenPiece> out;
+    for (const TokenPiece& piece : base) {
+        if (piece.is_special) {
+            out.push_back(piece);
+            continue;
+        }
+        std::size_t off = 0;
+        while (off < piece.bytes.size()) {
+            std::size_t step = 1;
+            if (mode == SplitMode::fixed_1) step = 1;
+            else if (mode == SplitMode::fixed_2) step = 2;
+            else if (mode == SplitMode::fixed_3) step = 3;
+            else if (mode == SplitMode::fixed_7) step = 7;
+            else step = 1u + static_cast<std::size_t>(rng() % 7u);
+            const std::size_t take = std::min(step, piece.bytes.size() - off);
+            out.push_back(TokenPiece{false, piece.bytes.substr(off, take)});
+            off += take;
+        }
+    }
+    return out;
+}
+
+Completion run_and_verify_accumulate_parity(const ChatFormat& fmt, std::span<const int32_t> ids,
+                                            std::span<const int32_t> prefill_ids = {},
+                                            StreamOptions base_opts = {},
+                                            bool require_valid_utf8 = true) {
+    int acc_seq = 0;
+    StreamOptions acc_opts = base_opts;
+    acc_opts.accumulate = true;
+    acc_opts.id_factory = [&acc_seq] { return "call_" + std::to_string(acc_seq++); };
+    StreamParser p_acc = fmt.parser(prefill_ids, std::move(acc_opts));
+    std::vector<Delta> acc_deltas;
+    for (const int32_t id : ids) {
+        if (p_acc.finished()) break;
+        p_acc.feed(id, acc_deltas);
+    }
+    p_acc.finish(acc_deltas);
+
+    int str_seq = 0;
+    StreamOptions str_opts = std::move(base_opts);
+    str_opts.accumulate = false;
+    str_opts.id_factory = [&str_seq] { return "call_" + std::to_string(str_seq++); };
+    StreamParser p_str = fmt.parser(prefill_ids, std::move(str_opts));
+    std::vector<Delta> str_deltas;
+    for (const int32_t id : ids) {
+        if (p_str.finished()) break;
+        p_str.feed(id, str_deltas);
+    }
+    p_str.finish(str_deltas);
+
+    if (require_valid_utf8) {
+        for (const Delta& d : str_deltas) {
+            SEPPIA_TEST_CHECK(unicode::is_valid_utf8(d.reasoning_content));
+            SEPPIA_TEST_CHECK(unicode::is_valid_utf8(d.content));
+            if (d.tool_call.has_value()) {
+                SEPPIA_TEST_CHECK(unicode::is_valid_utf8(d.tool_call->arguments));
+            }
+        }
+    }
+
+    Completion reconstructed;
+    for (const Delta& d : merge_deltas(str_deltas)) {
+        reconstructed.reasoning_content += d.reasoning_content;
+        reconstructed.content += d.content;
+        if (d.tool_call.has_value()) {
+            const ToolCallDelta& tc = *d.tool_call;
+            if (tc.id.has_value()) {
+                SEPPIA_TEST_EQ(tc.index, static_cast<int>(reconstructed.tool_calls.size()));
+                reconstructed.tool_calls.push_back(
+                    ToolCall{*tc.id, tc.name.value_or(""), tc.arguments});
+            } else {
+                SEPPIA_TEST_CHECK(tc.index >= 0 &&
+                                  static_cast<std::size_t>(tc.index) <
+                                      reconstructed.tool_calls.size());
+                reconstructed.tool_calls[static_cast<std::size_t>(tc.index)].arguments +=
+                    tc.arguments;
+            }
+        }
+    }
+    reconstructed.finish_reason = p_str.finish_reason();
+    reconstructed.stop_sequence = p_str.stop_sequence();
+    reconstructed.reasoning_tokens = p_str.reasoning_tokens();
+
+    const Completion acc = p_acc.result();
+    SEPPIA_TEST_EQ(acc.reasoning_content, reconstructed.reasoning_content);
+    SEPPIA_TEST_EQ(acc.content, reconstructed.content);
+    SEPPIA_TEST_CHECK(acc.tool_calls == reconstructed.tool_calls);
+    SEPPIA_TEST_CHECK(acc.finish_reason == reconstructed.finish_reason);
+    SEPPIA_TEST_CHECK(acc.stop_sequence == reconstructed.stop_sequence);
+    SEPPIA_TEST_EQ(acc.reasoning_tokens, reconstructed.reasoning_tokens);
+    SEPPIA_TEST_EQ(p_acc.pending_utf8_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(p_acc.held_stop_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(p_acc.pending_tag_bytes(), std::size_t{0});
+    return acc;
+}
+
+Completion assert_chunk_invariance_oracle(std::span<const std::string_view> specials,
+                                          const ChatDialect& dialect,
+                                          const std::vector<TokenPiece>& base_pieces,
+                                          const StreamOptions& opts = {},
+                                          uint32_t seed = 0x5EED1234u,
+                                          bool require_valid_utf8 = true) {
+    constexpr std::string_view k_tmpl = "{{ messages[0].content }}";
+    const EncodedStream whole_enc = encode_pieces(specials, k_tmpl, dialect, base_pieces);
+    const Completion oracle =
+        run_and_verify_accumulate_parity(whole_enc.fmt, whole_enc.ids, {}, opts, require_valid_utf8);
+
+    for (const SplitMode mode : {SplitMode::fixed_1, SplitMode::fixed_2, SplitMode::fixed_3,
+                                 SplitMode::fixed_7, SplitMode::seeded_random}) {
+        const auto split = split_pieces(base_pieces, mode, seed);
+        const EncodedStream enc = encode_pieces(specials, k_tmpl, dialect, split);
+        const Completion got =
+            run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, opts, require_valid_utf8);
+        SEPPIA_TEST_EQ(got.reasoning_content, oracle.reasoning_content);
+        SEPPIA_TEST_EQ(got.content, oracle.content);
+        SEPPIA_TEST_CHECK(got.tool_calls == oracle.tool_calls);
+        SEPPIA_TEST_CHECK(got.finish_reason == oracle.finish_reason);
+        SEPPIA_TEST_CHECK(got.stop_sequence == oracle.stop_sequence);
+    }
+    return oracle;
+}
+
+TagToolSpec make_atem_spec() {
+    return TagToolSpec{
+        .invoke_open = "<atem:invoke name=\"",
+        .invoke_name_close = "\">",
+        .invoke_close = "</atem:invoke>",
+        .param_open = "<atem:parameter name=\"",
+        .param_name_close = "\">",
+        .param_close = "</atem:parameter>",
+        .param_string_true_attr = "\" string=\"true",
+        .param_string_false_attr = "\" string=\"false",
+    };
+}
+
+TagToolSpec make_fn_spec() {
+    return TagToolSpec{
+        .invoke_open = "<function=",
+        .invoke_name_close = ">",
+        .invoke_close = "</function>",
+        .param_open = "<parameter=",
+        .param_name_close = ">",
+        .param_close = "</parameter>",
+        .param_string_true_attr = {},
+        .param_string_false_attr = {},
+    };
+}
+
+ChatDialect make_header_dialect(ToolFraming tf) {
+    ChatDialect d{};
+    d.name = "hdr_test";
+    d.framing = ChatFraming::structured_header;
+    d.probe_token = "<|msg|>";
+    d.turn_open = "<|msg|>";
+    d.turn_close = "<|end|>";
+    d.text_channel = "<|text|>";
+    d.thinking_channel = "<|think|>";
+    d.tool_json_channel = "<|tool|>";
+    d.required_stops = {"<|eos|>"};
+    d.tool_framing = tf;
+    if (tf == ToolFraming::inline_xml) {
+        d.tool_open = "<tool_call>";
+        d.tool_close = "</tool_call>";
+        d.tag_tools = make_fn_spec();
+    } else if (tf == ToolFraming::control_token_json) {
+        d.tool_call_id_sep = "[CALL_ID]";
+        d.tool_args_sep = "[ARGS]";
+    }
+    return d;
+}
+
+ChatDialect make_tag_dialect(ToolFraming tf) {
+    ChatDialect d{};
+    d.name = "tag_test";
+    d.framing = ChatFraming::inline_tags;
+    d.probe_token = "<|eos|>";
+    d.think_open = "<think>";
+    d.think_close = "</think>";
+    d.required_stops = {"<|eos|>"};
+    d.strip_leading_newline_after_think = true;
+    d.tool_framing = tf;
+    if (tf == ToolFraming::structured_channel) {
+        d.tool_open = "<tool_call>";
+        d.tool_close = "</tool_call>";
+    } else if (tf == ToolFraming::inline_xml) {
+        d.tool_open = "<tool_call>";
+        d.tool_close = "</tool_call>";
+        d.tag_tools = make_fn_spec();
+    } else {
+        d.tool_open = "[TOOL_CALLS]";
+        d.tool_call_id_sep = "[CALL_ID]";
+        d.tool_args_sep = "[ARGS]";
+    }
+    return d;
+}
+
+ChatDialect make_recipient_dialect(ToolFraming tf, bool wrap_atem = true, bool trim = false) {
+    ChatDialect d{};
+    d.name = "recip_test";
+    d.framing = ChatFraming::recipient_header;
+    d.trim_stream_text = trim;
+    d.probe_token = "<|eot|>";
+    d.turn_close = "<|eom|>";
+    d.text_channel = "user";
+    d.thinking_channel = "self";
+    d.thinking_channel_alt = "commentary";
+    d.recipient_prefix = " to=";
+    d.message_sep = "<|message|>";
+    d.header_modifier_prefix = " constrain=";
+    d.structured_output_header = "to=user constrain=json<|message|>";
+    d.allow_bare_recipient_switch = true;
+    d.required_stops = {"<|eot|>"};
+    d.grammar_hard_stops = {"<|eot|>"};
+    d.tool_framing = tf;
+    if (tf == ToolFraming::inline_xml) {
+        d.tag_tools = make_atem_spec();
+        if (wrap_atem) {
+            d.tool_open = "<atem:function_calls>";
+            d.tool_close = "</atem:function_calls>";
+        }
+    } else if (tf == ToolFraming::control_token_json) {
+        d.tool_open = "[TOOL_CALLS]";
+        d.tool_call_id_sep = "[CALL_ID]";
+        d.tool_args_sep = "[ARGS]";
+    }
+    return d;
+}
+
+constexpr std::array<std::string_view, 8> k_header_specials = {
+    "<|msg|>", "<|end|>", "<|text|>", "<|think|>", "<|tool|>", "<|eos|>", "[CALL_ID]", "[ARGS]",
+};
+
+constexpr std::array<std::string_view, 8> k_tag_specials = {
+    "<|eos|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]", "[CALL_ID]",
+    "[ARGS]",
+};
+
+constexpr std::array<std::string_view, 6> k_recipient_specials_lit_sep = {
+    "<|eot|>", "<|eom|>", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "<|pad|>",
+};
+
+constexpr std::array<std::string_view, 7> k_recipient_specials_tok_sep = {
+    "<|eot|>", "<|eom|>", "<|message|>", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "<|pad|>",
+};
+
+void test_3x3_chunk_invariance_oracle() {
+    for (const ToolFraming tf : {ToolFraming::structured_channel, ToolFraming::inline_xml,
+                                 ToolFraming::control_token_json}) {
+        {
+            const ChatDialect d = make_header_dialect(tf);
+            std::vector<TokenPiece> seq = {
+                {true, "<|msg|>"},
+                {true, "<|think|>"},
+                {false, "plan alpha"},
+                {true, "<|end|>"},
+                {true, "<|msg|>"},
+                {true, "<|text|>"},
+                {false, "Calling tool."},
+                {true, "<|end|>"},
+                {true, "<|msg|>"},
+                {false, "lookup"},
+                {true, "<|tool|>"},
+            };
+            if (tf == ToolFraming::structured_channel) {
+                seq.push_back({false, R"({"name":"lookup","args":{"k":"v","n":7}})"});
+            } else if (tf == ToolFraming::inline_xml) {
+                seq.push_back({false, "<function=lookup>\n<parameter=k>\nv\n</parameter>\n"
+                                      "<parameter=n>\n7\n</parameter>\n</function>"});
+            } else {
+                seq.push_back({false, "lookup"});
+                seq.push_back({true, "[CALL_ID]"});
+                seq.push_back({false, "cid_h1"});
+                seq.push_back({true, "[ARGS]"});
+                seq.push_back({false, R"({"k":"v","n":7})"});
+            }
+            seq.push_back({true, "<|end|>"});
+            seq.push_back({true, "<|eos|>"});
+
+            const Completion c = assert_chunk_invariance_oracle(k_header_specials, d, seq);
+            SEPPIA_TEST_EQ(c.reasoning_content, "plan alpha");
+            SEPPIA_TEST_EQ(c.content, "Calling tool.");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(c.tool_calls[0].name, "lookup");
+            SEPPIA_TEST_EQ(OJson::parse(c.tool_calls[0].arguments).at("n").get<int>(), 7);
+            SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
+        }
+
+        {
+            const ChatDialect d = make_tag_dialect(tf);
+            std::vector<TokenPiece> seq = {
+                {true, "<think>"},
+                {false, "tag reason"},
+                {true, "</think>"},
+                {false, "\nTag intro."},
+            };
+            if (tf == ToolFraming::structured_channel) {
+                seq.push_back({false, "<tool_call>"});
+                seq.push_back({false, R"({"name":"lookup","args":{"k":"v","n":8}})"});
+                seq.push_back({false, "</tool_call>"});
+            } else if (tf == ToolFraming::inline_xml) {
+                seq.push_back({false, "<tool_call><function=lookup>\n<parameter=k>\nv\n"
+                                      "</parameter>\n<parameter=n>\n8\n</parameter>\n"
+                                      "</function></tool_call>"});
+            } else {
+                seq.push_back({true, "[TOOL_CALLS]"});
+                seq.push_back({false, "lookup"});
+                seq.push_back({true, "[ARGS]"});
+                seq.push_back({false, R"({"k":"v","n":8})"});
+            }
+            seq.push_back({true, "<|eos|>"});
+
+            const Completion c = assert_chunk_invariance_oracle(k_tag_specials, d, seq);
+            SEPPIA_TEST_EQ(c.reasoning_content, "tag reason");
+            SEPPIA_TEST_EQ(c.content, "Tag intro.");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(c.tool_calls[0].name, "lookup");
+            SEPPIA_TEST_EQ(OJson::parse(c.tool_calls[0].arguments).at("n").get<int>(), 8);
+            SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
+        }
+
+        {
+            const ChatDialect d = make_recipient_dialect(tf, true, false);
+            std::vector<TokenPiece> seq = {
+                {false, "to=self<|message|>recip think to=tools<|message|>"},
+            };
+            if (tf == ToolFraming::structured_channel) {
+                seq.push_back({false, R"({"name":"lookup","args":{"k":"v","n":9}})"});
+                seq.push_back({false, " to=user<|message|>Done."});
+            } else if (tf == ToolFraming::inline_xml) {
+                seq.push_back(
+                    {false, "<atem:function_calls>\n"
+                            "<atem:invoke name=\"lookup\">\n"
+                            "<atem:parameter name=\"k\" string=\"true\">v</atem:parameter>\n"
+                            "<atem:parameter name=\"n\" string=\"false\">9</atem:parameter>\n"
+                            "</atem:invoke>\n"
+                            "</atem:function_calls> to=user<|message|>Done."});
+            } else {
+                seq.push_back({true, "[TOOL_CALLS]"});
+                seq.push_back({false, "lookup"});
+                seq.push_back({true, "[ARGS]"});
+                seq.push_back({false, R"({"k":"v","n":9})"});
+                seq.push_back({false, " to=user<|message|>Done."});
+            }
+            seq.push_back({true, "<|eom|>"});
+            seq.push_back({true, "<|eot|>"});
+
+            const Completion c =
+                assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, seq);
+            SEPPIA_TEST_EQ(c.reasoning_content, "recip think");
+            SEPPIA_TEST_EQ(c.content, "Done.");
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(c.tool_calls[0].name, "lookup");
+            SEPPIA_TEST_EQ(OJson::parse(c.tool_calls[0].arguments).at("n").get<int>(), 9);
+            SEPPIA_TEST_EQ(*c.finish_reason, "tool_calls");
+        }
+    }
+}
+
+void test_cjk_unicode_and_adversarial_bytes_matrix() {
+    const std::string utf8_bom = "\xEF\xBB\xBF";
+    const std::string zwsp = "\xE2\x80\x8B";
+    const std::string combining_e = "e\xCC\x81";
+    const std::string zwj_family = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D"
+                                   "\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6";
+    const std::string cjk_mix =
+        utf8_bom + "中文测试：你好世界 日本語テスト 한국어테스트 🚀🧪 " + zwj_family + " " +
+        combining_e + " مرحبا بالعالم " + zwsp;
+    const std::string with_nul = std::string("前缀") + '\0' + "后缀🚀";
+
+    for (const ToolFraming tf : {ToolFraming::structured_channel, ToolFraming::inline_xml,
+                                 ToolFraming::control_token_json}) {
+        {
+            const ChatDialect d = make_header_dialect(tf);
+            std::vector<TokenPiece> seq = {
+                {true, "<|msg|>"},
+                {true, "<|think|>"},
+                {false, cjk_mix},
+                {true, "<|end|>"},
+                {true, "<|msg|>"},
+                {true, "<|text|>"},
+                {false, with_nul},
+                {true, "<|end|>"},
+                {true, "<|msg|>"},
+                {false, "translate"},
+                {true, "<|tool|>"},
+            };
+            if (tf == ToolFraming::structured_channel) {
+                seq.push_back({false, std::string(R"({"name":"translate","args":{"text":")") +
+                                          cjk_mix + R"(","esc":"\u4e2d\u6587\uD83D\uDE80"}})"});
+            } else if (tf == ToolFraming::inline_xml) {
+                seq.push_back({false, "<function=translate>\n<parameter=中文键>\n" + cjk_mix +
+                                          "\n</parameter>\n</function>"});
+            } else {
+                seq.push_back({false, "translate"});
+                seq.push_back({true, "[ARGS]"});
+                seq.push_back({false, std::string(R"({"text":")") + cjk_mix +
+                                          R"(","esc":"\u4e2d\u6587\uD83D\uDE80"})"});
+            }
+            seq.push_back({true, "<|end|>"});
+            seq.push_back({true, "<|eos|>"});
+
+            const Completion c =
+                assert_chunk_invariance_oracle(k_header_specials, d, seq, {}, 0xC1C2C3C4u);
+            SEPPIA_TEST_EQ(c.reasoning_content, cjk_mix);
+            SEPPIA_TEST_EQ(c.content, with_nul);
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            const OJson args = OJson::parse(c.tool_calls[0].arguments);
+            if (tf == ToolFraming::inline_xml) {
+                SEPPIA_TEST_EQ(args.at("中文键").get<std::string>(), cjk_mix);
+            } else {
+                SEPPIA_TEST_EQ(args.at("text").get<std::string>(), cjk_mix);
+                SEPPIA_TEST_EQ(args.at("esc").get<std::string>(), "中文🚀");
+            }
+        }
+
+        {
+            const ChatDialect d = make_tag_dialect(tf);
+            std::vector<TokenPiece> seq = {
+                {true, "<think>"},
+                {false, cjk_mix},
+                {true, "</think>"},
+                {false, "\n"},
+                {false, with_nul},
+            };
+            if (tf == ToolFraming::structured_channel) {
+                seq.push_back({false, "<tool_call>"});
+                seq.push_back({false, std::string(R"({"name":"translate","args":{"text":")") +
+                                          cjk_mix + R"(","esc":"\u4e2d\u6587\uD83D\uDE80"}})"});
+                seq.push_back({false, "</tool_call>"});
+            } else if (tf == ToolFraming::inline_xml) {
+                seq.push_back({false, "<tool_call><function=translate>\n<parameter=中文键>\n" +
+                                          cjk_mix + "\n</parameter>\n</function></tool_call>"});
+            } else {
+                seq.push_back({true, "[TOOL_CALLS]"});
+                seq.push_back({false, "translate"});
+                seq.push_back({true, "[ARGS]"});
+                seq.push_back({false, std::string(R"({"text":")") + cjk_mix +
+                                          R"(","esc":"\u4e2d\u6587\uD83D\uDE80"})"});
+            }
+            seq.push_back({true, "<|eos|>"});
+
+            const Completion c =
+                assert_chunk_invariance_oracle(k_tag_specials, d, seq, {}, 0xC1C2C3C4u);
+            SEPPIA_TEST_EQ(c.reasoning_content, cjk_mix);
+            SEPPIA_TEST_EQ(c.content, with_nul);
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            const OJson args = OJson::parse(c.tool_calls[0].arguments);
+            if (tf == ToolFraming::inline_xml) {
+                SEPPIA_TEST_EQ(args.at("中文键").get<std::string>(), cjk_mix);
+            } else {
+                SEPPIA_TEST_EQ(args.at("text").get<std::string>(), cjk_mix);
+                SEPPIA_TEST_EQ(args.at("esc").get<std::string>(), "中文🚀");
+            }
+        }
+
+        {
+            const ChatDialect d = make_recipient_dialect(tf, true, false);
+            std::vector<TokenPiece> seq = {
+                {false, "to=self<|message|>" + cjk_mix + " to=tools<|message|>"},
+            };
+            if (tf == ToolFraming::structured_channel) {
+                seq.push_back({false, std::string(R"({"name":"translate","args":{"text":")") +
+                                          cjk_mix + R"(","esc":"\u4e2d\u6587\uD83D\uDE80"}})"});
+                seq.push_back({false, " to=user<|message|>" + with_nul});
+            } else if (tf == ToolFraming::inline_xml) {
+                seq.push_back({false, "<atem:function_calls><atem:invoke name=\"translate\">"
+                                      "<atem:parameter name=\"中文键\" string=\"true\">" +
+                                          cjk_mix +
+                                          "</atem:parameter></atem:invoke></atem:function_calls>"
+                                          " to=user<|message|>" +
+                                          with_nul});
+            } else {
+                seq.push_back({true, "[TOOL_CALLS]"});
+                seq.push_back({false, "translate"});
+                seq.push_back({true, "[ARGS]"});
+                seq.push_back({false, std::string(R"({"text":")") + cjk_mix +
+                                          R"(","esc":"\u4e2d\u6587\uD83D\uDE80"})"});
+                seq.push_back({false, " to=user<|message|>" + with_nul});
+            }
+            seq.push_back({true, "<|eom|>"});
+            seq.push_back({true, "<|eot|>"});
+
+            const Completion c = assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d,
+                                                                seq, {}, 0xC1C2C3C4u);
+            SEPPIA_TEST_EQ(c.reasoning_content, cjk_mix);
+            SEPPIA_TEST_EQ(c.content, with_nul);
+            SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+            const OJson args = OJson::parse(c.tool_calls[0].arguments);
+            if (tf == ToolFraming::inline_xml) {
+                SEPPIA_TEST_EQ(args.at("中文键").get<std::string>(), cjk_mix);
+            } else {
+                SEPPIA_TEST_EQ(args.at("text").get<std::string>(), cjk_mix);
+                SEPPIA_TEST_EQ(args.at("esc").get<std::string>(), "中文🚀");
+            }
+        }
+    }
+
+    {
+        const ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+        StreamOptions stop_opts;
+        stop_opts.stop = {"停止"};
+
+        const std::vector<TokenPiece> stop_seq = {
+            {false, "to=self<|message|>思考中包含停止不会中断"
+                    " to=tools<|message|><atem:function_calls>"
+                    "<atem:invoke name=\"echo\">"
+                    "<atem:parameter name=\"msg\" string=\"true\">工具参数里的停止也不会中断</atem:parameter>"
+                    "</atem:invoke></atem:function_calls>"
+                    " to=user<|message|>正文输出在这里停止后面的内容应被截断"},
+            {true, "<|eot|>"},
+        };
+        const Completion c = assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d,
+                                                            stop_seq, stop_opts, 0xABCD1234u);
+        SEPPIA_TEST_EQ(c.reasoning_content, "思考中包含停止不会中断");
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(OJson::parse(c.tool_calls[0].arguments).at("msg").get<std::string>(),
+                       "工具参数里的停止也不会中断");
+        SEPPIA_TEST_EQ(c.content, "正文输出在这里");
+        SEPPIA_TEST_CHECK(c.stop_sequence.has_value());
+        SEPPIA_TEST_EQ(*c.stop_sequence, "停止");
+        SEPPIA_TEST_EQ(*c.finish_reason, "stop");
+    }
+
+    {
+        const ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+        const std::vector<TokenPiece> cjk_no_split = {
+            {false, "to=self<|message|>中文to=user<|message|>仍是思考"},
+            {true, "<|eot|>"},
+        };
+        const Completion c1 =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, cjk_no_split);
+        SEPPIA_TEST_EQ(c1.reasoning_content, "中文to=user<|message|>仍是思考");
+        SEPPIA_TEST_EQ(c1.content, "");
+
+        const std::vector<TokenPiece> cjk_space_split = {
+            {false, "to=self<|message|>中文 to=user<|message|>切换正文"},
+            {true, "<|eot|>"},
+        };
+        const Completion c2 =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, cjk_space_split);
+        SEPPIA_TEST_EQ(c2.reasoning_content, "中文");
+        SEPPIA_TEST_EQ(c2.content, "切换正文");
+
+        const std::vector<TokenPiece> cjk_nl_split = {
+            {false, "to=self<|message|>中文\nto=user<|message|>换行切换"},
+            {true, "<|eot|>"},
+        };
+        const Completion c3 =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, cjk_nl_split);
+        SEPPIA_TEST_EQ(c3.reasoning_content, "中文\n");
+        SEPPIA_TEST_EQ(c3.content, "换行切换");
+
+        const std::vector<TokenPiece> latin_no_split = {
+            {false, "to=self<|message|>caféto=user<|message|>literal"},
+            {true, "<|eot|>"},
+        };
+        const Completion c4 =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, latin_no_split);
+        SEPPIA_TEST_EQ(c4.reasoning_content, "caféto=user<|message|>literal");
+        SEPPIA_TEST_EQ(c4.content, "");
+
+        const std::vector<TokenPiece> emdash_split = {
+            {false, "to=self<|message|>thought\xE2\x80\x94to=user<|message|>after_dash"},
+            {true, "<|eot|>"},
+        };
+        const Completion c5 =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, emdash_split);
+        SEPPIA_TEST_EQ(c5.reasoning_content, "thought\xE2\x80\x94");
+        SEPPIA_TEST_EQ(c5.content, "after_dash");
+    }
+
+    {
+        const ChatDialect d = make_recipient_dialect(ToolFraming::structured_channel, false, false);
+        const std::string bad_bytes =
+            std::string("A") + "\xC0\xAF" + "B" + "\xE0\x80\xAF" + "C" + "\xED\xA0\x80" + "D" +
+            "\x80\xBF" + "E" + "\xF0\x9F";
+        const std::vector<TokenPiece> seq = {
+            {false, "to=user<|message|>"},
+            {false, bad_bytes},
+            {true, "<|eot|>"},
+        };
+        const auto enc = encode_pieces(k_recipient_specials_lit_sep, "{{ messages[0].content }}", d,
+                                       split_pieces(seq, SplitMode::fixed_1));
+        const Completion c = run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, {}, true);
+        SEPPIA_TEST_CHECK(unicode::is_valid_utf8(c.content));
+        SEPPIA_TEST_CHECK(c.content.find("\xEF\xBF\xBD") != std::string::npos);
+        SEPPIA_TEST_CHECK(c.content.front() == 'A');
+    }
+}
+
+void test_recipient_framer_torture_and_multiturn_isolation() {
+    const ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+
+    {
+        const std::string full =
+            "to=self<|message|>inner thought"
+            " to=commentary<|message|>side note"
+            " to=user constrain=json<|message|>{\"ok\":true}";
+        const EncodedStream base = encode_pieces(k_recipient_specials_lit_sep,
+                                                 "{{ messages[0].content }}", d,
+                                                 {{false, full}, {true, "<|eot|>"}});
+        const Completion oracle = run_and_verify_accumulate_parity(base.fmt, base.ids);
+        SEPPIA_TEST_EQ(oracle.reasoning_content, "inner thoughtside note");
+        SEPPIA_TEST_EQ(oracle.content, "{\"ok\":true}");
+
+        for (std::size_t cut = 1; cut < full.size(); ++cut) {
+            const std::vector<TokenPiece> two_chunks = {
+                {false, full.substr(0, cut)},
+                {false, full.substr(cut)},
+                {true, "<|eot|>"},
+            };
+            const EncodedStream enc = encode_pieces(k_recipient_specials_lit_sep,
+                                                    "{{ messages[0].content }}", d, two_chunks);
+            const Completion got = run_and_verify_accumulate_parity(enc.fmt, enc.ids);
+            SEPPIA_TEST_EQ(got.reasoning_content, oracle.reasoning_content);
+            SEPPIA_TEST_EQ(got.content, oracle.content);
+        }
+    }
+
+    {
+        const std::vector<TokenPiece> special_sep_seq = {
+            {false, "to=self"},
+            {true, "<|message|>"},
+            {false, "think"},
+            {false, " to=user constrain=json"},
+            {true, "<|message|>"},
+            {false, "{\"a\":1}"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_tok =
+            assert_chunk_invariance_oracle(k_recipient_specials_tok_sep, d, special_sep_seq);
+        SEPPIA_TEST_EQ(c_tok.reasoning_content, "think");
+        SEPPIA_TEST_EQ(c_tok.content, "{\"a\":1}");
+    }
+
+    {
+        for (const std::string_view blocked : {"xto=user<|message|>no", "9to=user<|message|>no",
+                                               "_to=user<|message|>no", "goto=user<|message|>no"}) {
+            const std::vector<TokenPiece> seq = {
+                {false, "to=self<|message|>" + std::string(blocked)},
+                {true, "<|eot|>"},
+            };
+            const Completion c =
+                assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, seq);
+            SEPPIA_TEST_EQ(c.reasoning_content, blocked);
+            SEPPIA_TEST_EQ(c.content, "");
+        }
+
+        for (const std::string_view delim : {"\n", " ", ".", ")", ">", "\""}) {
+            const std::vector<TokenPiece> seq = {
+                {false, "to=self<|message|>body" + std::string(delim) + "to=user<|message|>yes"},
+                {true, "<|eot|>"},
+            };
+            const Completion c =
+                assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, seq);
+            SEPPIA_TEST_EQ(c.content, "yes");
+        }
+    }
+
+    {
+        const std::vector<TokenPiece> overlap = {
+            {false, "to=user to=self<|message|>Reason"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_ov =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, overlap);
+        SEPPIA_TEST_EQ(c_ov.content, "to=user");
+        SEPPIA_TEST_EQ(c_ov.reasoning_content, "Reason");
+
+        const std::vector<TokenPiece> double_space = {
+            {false, "  to=user<|message|>Hi"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_ds =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, double_space);
+        SEPPIA_TEST_EQ(c_ds.content, " Hi");
+
+        const std::vector<TokenPiece> bad_mod = {
+            {false, "to=user constrain=json garbage"},
+        };
+        const Completion c_bm =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, bad_mod);
+        SEPPIA_TEST_EQ(c_bm.content, "to=user constrain=json garbage");
+        SEPPIA_TEST_EQ(*c_bm.finish_reason, "length");
+    }
+
+    {
+        const std::vector<TokenPiece> inside_vs_after_lit = {
+            {false, "to=tools<|message|><atem:function_calls>"
+                    "<atem:invoke name=\"write\">"
+                    "<atem:parameter name=\"body\" string=\"true\">"
+                    "literal to=user<|message|> inside param</atem:parameter>"
+                    "</atem:invoke></atem:function_calls>"
+                    " to=user<|message|>After tool."},
+            {true, "<|eot|>"},
+        };
+        const Completion c_lit =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, inside_vs_after_lit);
+        SEPPIA_TEST_EQ(c_lit.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(OJson::parse(c_lit.tool_calls[0].arguments).at("body").get<std::string>(),
+                       "literal to=user<|message|> inside param");
+        SEPPIA_TEST_EQ(c_lit.content, "After tool.");
+
+        const std::vector<TokenPiece> inside_vs_after_tok = {
+            {false, "to=tools"},
+            {true, "<|message|>"},
+            {false, "<atem:function_calls><atem:invoke name=\"write\">"
+                    "<atem:parameter name=\"body\" string=\"true\">literal to=user"},
+            {true, "<|message|>"},
+            {false, " inside</atem:parameter></atem:invoke></atem:function_calls>\nto=user"},
+            {true, "<|message|>"},
+            {false, "After newline."},
+            {true, "<|eot|>"},
+        };
+        const Completion c_tok =
+            assert_chunk_invariance_oracle(k_recipient_specials_tok_sep, d, inside_vs_after_tok);
+        SEPPIA_TEST_EQ(c_tok.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(OJson::parse(c_tok.tool_calls[0].arguments).at("body").get<std::string>(),
+                       "literal to=user<|message|> inside");
+        SEPPIA_TEST_EQ(c_tok.content, "After newline.");
+    }
+
+    {
+        const ChatDialect d_unwrap = make_recipient_dialect(ToolFraming::inline_xml, false, false);
+        const std::vector<TokenPiece> seq = {
+            {false, "to=tools<|message|>"
+                    "<atem:invoke name=\"f1\"><atem:parameter name=\"a\" string=\"false\">1</atem:parameter></atem:invoke>\n"
+                    "<atem:invoke name=\"f2\"><atem:parameter name=\"b\" string=\"true\">two</atem:parameter></atem:invoke>\n"
+                    "to=user<|message|>Unwrapped done."},
+            {true, "<|eot|>"},
+        };
+        const Completion c =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d_unwrap, seq);
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(c.tool_calls[0].name, "f1");
+        SEPPIA_TEST_EQ(c.tool_calls[0].arguments, R"({"a":1})");
+        SEPPIA_TEST_EQ(c.tool_calls[1].name, "f2");
+        SEPPIA_TEST_EQ(c.tool_calls[1].arguments, R"({"b":"two"})");
+        SEPPIA_TEST_EQ(c.content, "Unwrapped done.");
+    }
+
+    {
+        const ChatDialect d_trim = make_recipient_dialect(ToolFraming::inline_xml, true, true);
+        const std::vector<TokenPiece> multi_turn = {
+            {false, "to=self<|message|>  turn1 think  "},
+            {true, "<|eom|>"},
+            {false, "to=tools<|message|><atem:function_calls>broken_xml"},
+            {true, "<|eom|>"},
+            {false, "to=tools<|message|><atem:function_calls>"
+                    "<atem:invoke name=\"ok_fn\">"
+                    "<atem:parameter name=\"x\" string=\"false\">42</atem:parameter>"
+                    "</atem:invoke></atem:function_calls>"},
+            {true, "<|eom|>"},
+            {false, "to=user constrain=json<|message|>  {\"step\":1}  "},
+            {true, "<|eom|>"},
+            {false, "to=user<|message|>  plain2  "},
+            {true, "<|eom|>"},
+            {false, "to=self<|message|>  think2  "},
+            {false, " to=tools<|message|><atem:function_calls>"
+                    "<atem:invoke name=\"fn2\"></atem:invoke></atem:function_calls>"
+                    " to=user<|message|>  final  "},
+            {true, "<|eot|>"},
+        };
+        const Completion c =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d_trim, multi_turn);
+        SEPPIA_TEST_EQ(c.reasoning_content, "turn1 thinkthink2");
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(c.tool_calls[0].name, "ok_fn");
+        SEPPIA_TEST_EQ(c.tool_calls[0].arguments, R"({"x":42})");
+        SEPPIA_TEST_EQ(c.tool_calls[1].name, "fn2");
+        SEPPIA_TEST_EQ(c.tool_calls[1].arguments, "{}");
+        SEPPIA_TEST_CHECK(c.content.find("broken_xml") != std::string::npos);
+        SEPPIA_TEST_CHECK(c.content.find("{\"step\":1}") != std::string::npos);
+        SEPPIA_TEST_CHECK(c.content.find("plain2") != std::string::npos);
+        SEPPIA_TEST_CHECK(c.content.find("final") != std::string::npos);
+    }
+
+    {
+        const ChatFormat fmt =
+            test::make_chat_format(k_recipient_specials_lit_sep, "{{ messages[0].content }}", d);
+        const auto prefill_think = fmt.tokenizer().encode("to=self<|message|>", true);
+        StreamParser p = fmt.parser(prefill_think);
+        SEPPIA_TEST_EQ(p.num_tokens(), 0);
+        SEPPIA_TEST_EQ(p.reasoning_tokens(), 0);
+        std::vector<Delta> deltas;
+        for (const int32_t id : fmt.tokenizer().encode("abc to=user<|message|>hi<|eot|>", true)) {
+            p.feed(id, deltas);
+        }
+        p.finish(deltas);
+        SEPPIA_TEST_EQ(p.result().reasoning_content, "abc");
+        SEPPIA_TEST_EQ(p.result().content, "hi");
+        SEPPIA_TEST_CHECK(p.reasoning_tokens() >= 3);
+
+        const auto prefill_partial = fmt.tokenizer().encode("to=us", false);
+        StreamParser pp = fmt.parser(prefill_partial);
+        SEPPIA_TEST_EQ(pp.num_tokens(), 0);
+        SEPPIA_TEST_EQ(pp.reasoning_tokens(), 0);
+        deltas.clear();
+        for (const int32_t id : fmt.tokenizer().encode("er<|message|>seeded<|eot|>", true)) {
+            pp.feed(id, deltas);
+        }
+        pp.finish(deltas);
+        SEPPIA_TEST_EQ(pp.result().content, "seeded");
+    }
+
+    {
+        for (const std::string_view partial :
+             {" to", " to=", " to=u", " to=user", " to=user ", " to=user constrain=",
+              " to=user constrain=j", " to=user<|mess", " to=user constrain=json<|mess"}) {
+            const std::vector<TokenPiece> seq = {
+                {false, "to=user<|message|>prefix" + std::string(partial)},
+            };
+            const Completion c =
+                assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, seq);
+            SEPPIA_TEST_EQ(c.content, "prefix" + std::string(partial));
+            SEPPIA_TEST_EQ(*c.finish_reason, "length");
+        }
+    }
+}
+
+void test_tool_parsers_atem_parallel_limits_and_fallbacks() {
+    {
+        const ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+        const OJson tools = OJson::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "probe",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "s_num": {"type": "string"},
+                        "py_t": {"type": "boolean"},
+                        "py_f": {"type": "boolean"},
+                        "py_n": {"type": ["integer", "null"]},
+                        "nan_v": {"type": "number"},
+                        "inf_v": {"type": "number"}
+                    }
+                }
+            }
+        }])");
+        StreamOptions opts;
+        opts.tools = tools;
+        const std::vector<TokenPiece> seq = {
+            {false, "to=tools<|message|><atem:function_calls>"
+                    "<atem:invoke name=\"probe\">"
+                    "<atem:parameter name=\"s_num\" string=\"true\">123</atem:parameter>"
+                    "<atem:parameter name=\"s_bool\" string=\"true\">true</atem:parameter>"
+                    "<atem:parameter name=\"s_null\" string=\"true\">null</atem:parameter>"
+                    "<atem:parameter name=\"s_arr\" string=\"true\">[1,2]</atem:parameter>"
+                    "<atem:parameter name=\"f_num\" string=\"false\">123</atem:parameter>"
+                    "<atem:parameter name=\"f_arr\" string=\"false\">[1,2]</atem:parameter>"
+                    "<atem:parameter name=\"f_obj\" string=\"false\">{\"a\":1}</atem:parameter>"
+                    "<atem:parameter name=\"f_bad\" string=\"false\">not_json</atem:parameter>"
+                    "<atem:parameter name=\"f_broken\" string=\"false\">{broken</atem:parameter>"
+                    "<atem:parameter name=\"py_t\">True</atem:parameter>"
+                    "<atem:parameter name=\"py_f\">False</atem:parameter>"
+                    "<atem:parameter name=\"py_n\">None</atem:parameter>"
+                    "<atem:parameter name=\"nan_v\">NaN</atem:parameter>"
+                    "<atem:parameter name=\"inf_v\">Infinity</atem:parameter>"
+                    "</atem:invoke>"
+                    "<atem:invoke name=\"second\">"
+                    "<atem:parameter name=\"ok\" string=\"false\">true</atem:parameter>"
+                    "</atem:invoke>"
+                    "</atem:function_calls>"},
+            {true, "<|eot|>"},
+        };
+        const Completion c =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, seq, opts);
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+        const OJson a0 = OJson::parse(c.tool_calls[0].arguments);
+        SEPPIA_TEST_EQ(a0.at("s_num").get<std::string>(), "123");
+        SEPPIA_TEST_EQ(a0.at("s_bool").get<std::string>(), "true");
+        SEPPIA_TEST_EQ(a0.at("s_null").get<std::string>(), "null");
+        SEPPIA_TEST_EQ(a0.at("s_arr").get<std::string>(), "[1,2]");
+        SEPPIA_TEST_EQ(a0.at("f_num").get<int>(), 123);
+        SEPPIA_TEST_EQ(a0.at("f_arr").size(), std::size_t{2});
+        SEPPIA_TEST_EQ(a0.at("f_obj").at("a").get<int>(), 1);
+        SEPPIA_TEST_EQ(a0.at("f_bad").get<std::string>(), "not_json");
+        SEPPIA_TEST_EQ(a0.at("f_broken").get<std::string>(), "{broken");
+        SEPPIA_TEST_EQ(a0.at("py_t").get<bool>(), true);
+        SEPPIA_TEST_EQ(a0.at("py_f").get<bool>(), false);
+        SEPPIA_TEST_CHECK(a0.at("py_n").is_null());
+        SEPPIA_TEST_EQ(a0.at("nan_v").get<std::string>(), "NaN");
+        SEPPIA_TEST_EQ(a0.at("inf_v").get<std::string>(), "Infinity");
+        SEPPIA_TEST_EQ(c.tool_calls[1].name, "second");
+        SEPPIA_TEST_EQ(c.tool_calls[1].arguments, R"({"ok":true})");
+
+        StreamOptions single_opts = opts;
+        single_opts.parallel_tool_calls = false;
+        const Completion cs =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, seq, single_opts);
+        SEPPIA_TEST_EQ(cs.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(cs.tool_calls[0].name, "probe");
+        SEPPIA_TEST_EQ(*cs.finish_reason, "tool_calls");
+    }
+
+    {
+        StreamOptions single;
+        single.parallel_tool_calls = false;
+
+        const ChatDialect d_json = make_header_dialect(ToolFraming::structured_channel);
+        const std::vector<TokenPiece> json_two = {
+            {true, "<|msg|>"},
+            {false, "f1"},
+            {true, "<|tool|>"},
+            {false, R"({"name":"f1","args":{"a":1}})"},
+            {true, "<|end|>"},
+            {true, "<|msg|>"},
+            {false, "f2"},
+            {true, "<|tool|>"},
+            {false, R"({"name":"f2","args":{"b":2}})"},
+            {true, "<|end|>"},
+            {true, "<|eos|>"},
+        };
+        const Completion cj =
+            assert_chunk_invariance_oracle(k_header_specials, d_json, json_two, single);
+        SEPPIA_TEST_EQ(cj.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(cj.tool_calls[0].name, "f1");
+        SEPPIA_TEST_EQ(*cj.finish_reason, "tool_calls");
+
+        const ChatDialect d_tag = make_tag_dialect(ToolFraming::inline_xml);
+        const std::vector<TokenPiece> tag_two = {
+            {false, "<tool_call><function=f1><parameter=a>1</parameter></function>"
+                    "<function=f2><parameter=b>2</parameter></function></tool_call>"},
+            {true, "<|eos|>"},
+        };
+        const Completion ct =
+            assert_chunk_invariance_oracle(k_tag_specials, d_tag, tag_two, single);
+        SEPPIA_TEST_EQ(ct.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(ct.tool_calls[0].name, "f1");
+        SEPPIA_TEST_EQ(*ct.finish_reason, "tool_calls");
+
+        const ChatDialect d_tok = make_tag_dialect(ToolFraming::control_token_json);
+        const std::vector<TokenPiece> tok_two = {
+            {true, "[TOOL_CALLS]"},
+            {false, "f1"},
+            {true, "[ARGS]"},
+            {false, R"({"a":1})"},
+            {true, "[TOOL_CALLS]"},
+            {false, "f2"},
+            {true, "[ARGS]"},
+            {false, R"({"b":2})"},
+            {true, "<|eos|>"},
+        };
+        const Completion ck =
+            assert_chunk_invariance_oracle(k_tag_specials, d_tok, tok_two, single);
+        SEPPIA_TEST_EQ(ck.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(ck.tool_calls[0].name, "f1");
+        SEPPIA_TEST_EQ(*ck.finish_reason, "tool_calls");
+    }
+
+    {
+        const ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+        const ChatFormat fmt =
+            test::make_chat_format(k_recipient_specials_lit_sep, "{{ messages[0].content }}", d);
+        StreamParser empty = fmt.parser({});
+        const auto d1 = empty.finish();
+        SEPPIA_TEST_CHECK(d1.empty());
+        SEPPIA_TEST_CHECK(empty.finished());
+        SEPPIA_TEST_EQ(*empty.finish_reason(), "length");
+        const auto d2 = empty.finish();
+        SEPPIA_TEST_CHECK(d2.empty());
+        const auto d3 = empty.feed(fmt.tokenizer().encode("ignored", false)[0]);
+        SEPPIA_TEST_CHECK(d3.empty());
+        SEPPIA_TEST_EQ(empty.num_tokens(), 0);
+    }
+}
+
+void test_pimpl_move_accessors_and_hard_caps() {
+    {
+        const ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+        const ChatFormat fmt =
+            test::make_chat_format(k_recipient_specials_lit_sep, "{{ messages[0].content }}", d);
+
+        StreamOptions opts;
+        opts.stop = {"STOP_HERE"};
+        StreamParser p1 = fmt.parser({}, opts);
+        std::vector<Delta> deltas;
+
+        for (const int32_t id : fmt.tokenizer().encode("to=user<|message|>hello ", false)) {
+            p1.feed(id, deltas);
+        }
+        p1.feed(0xF0, deltas);
+        p1.feed(0x9F, deltas);
+        SEPPIA_TEST_CHECK(p1.pending_utf8_bytes() > 0);
+        SEPPIA_TEST_CHECK(p1.held_stop_bytes() > 0);
+
+        StreamParser p2(std::move(p1));
+        SEPPIA_TEST_CHECK(p1.finished());
+        SEPPIA_TEST_EQ(p1.num_tokens(), 0);
+        SEPPIA_TEST_EQ(p1.reasoning_tokens(), 0);
+        SEPPIA_TEST_CHECK(!p1.finish_reason().has_value());
+        SEPPIA_TEST_CHECK(!p1.stop_sequence().has_value());
+        SEPPIA_TEST_EQ(p1.pending_utf8_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(p1.held_stop_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(p1.pending_tag_bytes(), std::size_t{0});
+
+        p2.feed(0x9A, deltas);
+        p2.feed(0x80, deltas);
+        SEPPIA_TEST_EQ(p2.pending_utf8_bytes(), std::size_t{0});
+
+        for (const int32_t id : fmt.tokenizer().encode(" to=us", false)) p2.feed(id, deltas);
+        SEPPIA_TEST_CHECK(p2.pending_tag_bytes() > 0);
+
+        StreamParser p3 = fmt.parser({});
+        p3 = std::move(p2);
+        SEPPIA_TEST_CHECK(p2.finished());
+
+        for (const int32_t id : fmt.tokenizer().encode("er<|message|>done<|eot|>", true)) {
+            p3.feed(id, deltas);
+        }
+        p3.finish(deltas);
+        SEPPIA_TEST_EQ(p3.result().content, "hello 🚀done");
+        SEPPIA_TEST_EQ(p3.pending_utf8_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(p3.held_stop_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(p3.pending_tag_bytes(), std::size_t{0});
+    }
+
+    {
+        const ChatDialect d = make_tag_dialect(ToolFraming::inline_xml);
+        const ChatFormat fmt =
+            test::make_chat_format(k_tag_specials, "{{ messages[0].content }}", d);
+        StreamOptions opts;
+        opts.parse_think_tags = true;
+        StreamParser p = fmt.parser({}, opts);
+        std::vector<Delta> deltas;
+        for (const int32_t id : fmt.tokenizer().encode("<tool_ca", false)) p.feed(id, deltas);
+        SEPPIA_TEST_CHECK(p.pending_tag_bytes() > 0);
+        p.finish(deltas);
+        SEPPIA_TEST_EQ(p.pending_tag_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(p.result().content, "<tool_ca");
+    }
+
+    {
+        const ChatDialect dh = make_header_dialect(ToolFraming::structured_channel);
+        const ChatFormat fh =
+            test::make_chat_format(k_header_specials, "{{ messages[0].content }}", dh);
+        StreamParser ph = fh.parser({});
+        std::vector<Delta> deltas;
+        ph.feed(*fh.tokenizer().token_id("<|msg|>"), deltas);
+        const int32_t tok_a = fh.tokenizer().encode("a", false)[0];
+        for (int i = 0; i < 2048; ++i) ph.feed(tok_a, deltas);
+        ph.feed(*fh.tokenizer().token_id("<|text|>"), deltas);
+        ph.feed(tok_a, deltas);
+        ph.feed(*fh.tokenizer().token_id("<|eos|>"), deltas);
+        ph.finish(deltas);
+        SEPPIA_TEST_EQ(ph.result().content, "a");
+    }
+
+    {
+        const ChatDialect dr = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+        const ChatFormat fr =
+            test::make_chat_format(k_recipient_specials_lit_sep, "{{ messages[0].content }}", dr);
+        StreamParser pr = fr.parser({});
+        std::vector<Delta> deltas;
+        const std::string flood = "to=" + std::string(4096, 'a');
+        for (const char ch : flood) {
+            pr.feed(static_cast<unsigned char>(ch), deltas);
+            SEPPIA_TEST_CHECK(pr.pending_tag_bytes() <= 256);
+        }
+        pr.finish(deltas);
+        SEPPIA_TEST_EQ(pr.result().content, flood);
+        SEPPIA_TEST_EQ(pr.pending_tag_bytes(), std::size_t{0});
+
+        StreamParser pr_mod = fr.parser({});
+        deltas.clear();
+        const std::string mod_flood = "to=user constrain=" + std::string(4096, 'z');
+        for (const char ch : mod_flood) {
+            pr_mod.feed(static_cast<unsigned char>(ch), deltas);
+            SEPPIA_TEST_CHECK(pr_mod.pending_tag_bytes() <= 256);
+        }
+        pr_mod.finish(deltas);
+        SEPPIA_TEST_EQ(pr_mod.result().content, mod_flood);
+        SEPPIA_TEST_EQ(pr_mod.pending_tag_bytes(), std::size_t{0});
+
+        StreamParser pr_utf = fr.parser({});
+        for (int i = 0; i < 10000; ++i) {
+            deltas.clear();
+            pr_utf.feed(0xFF, deltas);
+            SEPPIA_TEST_CHECK(pr_utf.pending_utf8_bytes() <= 64);
+        }
+        deltas.clear();
+        pr_utf.finish(deltas);
+        SEPPIA_TEST_EQ(pr_utf.pending_utf8_bytes(), std::size_t{0});
+    }
+}
+
+void test_unmatched_role_tool_and_schema_passthrough() {
+    constexpr std::string_view k_tmpl =
+        "{%- if json_schema is defined and json_schema is not none -%}"
+        "SCHEMA_OBJ={{ json_schema | tojson }}\n"
+        "{%- endif -%}"
+        "{%- for m in messages -%}"
+        "[{{ m.role }}{%- if m.role == 'tool' -%}:{{ m.name }}{%- endif -%}]={{ m.content }}\n"
+        "{%- endfor -%}";
+
+    ChatDialect d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+    d.inject_json_schema_in_system = true;
+    const ChatFormat fmt_inject = test::make_chat_format(k_recipient_specials_lit_sep, k_tmpl, d);
+
+    ChatDialect d_no_inject = d;
+    d_no_inject.inject_json_schema_in_system = false;
+    const ChatFormat fmt_plain =
+        test::make_chat_format(k_recipient_specials_lit_sep, k_tmpl, d_no_inject);
+
+    {
+        const OJson msgs = OJson::parse(R"([
+            {"role": "tool", "content": "leading orphan"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "matched"},
+            {"role": "tool", "tool_call_id": "c_missing", "content": "unmatched"},
+            {"role": "tool", "tool_call_id": "c_missing", "name": "explicit_fn", "content": "kept"},
+            {"role": "tool", "content": "no_id"}
+        ])");
+        const RenderedPrompt r = fmt_plain.render(msgs, nullptr, ChatOptions{});
+        SEPPIA_TEST_CHECK(r.text.find("[tool:unknown]=leading orphan") != std::string::npos);
+        SEPPIA_TEST_CHECK(r.text.find("[tool:search]=matched") != std::string::npos);
+        SEPPIA_TEST_CHECK(r.text.find("[tool:unknown]=unmatched") != std::string::npos);
+        SEPPIA_TEST_CHECK(r.text.find("[tool:explicit_fn]=kept") != std::string::npos);
+        SEPPIA_TEST_CHECK(r.text.find("[tool:unknown]=no_id") != std::string::npos);
+    }
+
+    {
+        const Sampling defaults{};
+        const serve::ImageOptions img_opts{};
+        const serve::ParseOptions parse_on{.structured_outputs = true};
+        const serve::ParseOptions parse_off{.structured_outputs = false};
+
+        const OJson req_schema = OJson::parse(R"({
+            "model": "test",
+            "enable_thinking": false,
+            "messages": [{"role": "user", "content": "hello"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "reply",
+                    "strict": true,
+                    "schema": {"type": "object", "properties": {"x": {"type": "integer"}}}
+                }
+            }
+        })");
+
+        const serve::ChatRequest r_inj =
+            serve::parse_request(req_schema, fmt_inject, 4096, defaults, img_opts, parse_on);
+        const std::string dec_inj = fmt_inject.decode(r_inj.prompt_ids);
+        SEPPIA_TEST_CHECK(dec_inj.find("SCHEMA_OBJ={\"type\": \"object\"") != std::string::npos);
+        SEPPIA_TEST_CHECK(dec_inj.find("[system]=Respond with a valid JSON object matching this JSON Schema:") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(dec_inj.ends_with("to=user constrain=json<|message|>"));
+        SEPPIA_TEST_CHECK(!r_inj.prefill_ids.empty());
+
+        const serve::ChatRequest r_plain =
+            serve::parse_request(req_schema, fmt_plain, 4096, defaults, img_opts, parse_on);
+        const std::string dec_plain = fmt_plain.decode(r_plain.prompt_ids);
+        SEPPIA_TEST_CHECK(dec_plain.find("SCHEMA_OBJ={\"type\": \"object\"") != std::string::npos);
+        SEPPIA_TEST_CHECK(dec_plain.find("Respond with a valid JSON object") == std::string::npos);
+
+        const OJson req_text = OJson::parse(R"({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "response_format": {"type": "text"}
+        })");
+        const serve::ChatRequest r_txt =
+            serve::parse_request(req_text, fmt_inject, 4096, defaults, img_opts, parse_on);
+        const std::string dec_txt = fmt_inject.decode(r_txt.prompt_ids);
+        SEPPIA_TEST_CHECK(dec_txt.find("SCHEMA_OBJ=") == std::string::npos);
+        SEPPIA_TEST_CHECK(dec_txt.find("Respond with a valid JSON object") == std::string::npos);
+
+        const OJson req_obj = OJson::parse(R"({
+            "model": "test",
+            "enable_thinking": false,
+            "messages": [{"role": "user", "content": "hello"}],
+            "response_format": {"type": "json_object"}
+        })");
+        const serve::ChatRequest r_obj =
+            serve::parse_request(req_obj, fmt_inject, 4096, defaults, img_opts, parse_on);
+        const std::string dec_obj = fmt_inject.decode(r_obj.prompt_ids);
+        SEPPIA_TEST_CHECK(dec_obj.find("SCHEMA_OBJ=") == std::string::npos);
+        SEPPIA_TEST_CHECK(dec_obj.find("Respond with a valid JSON object") == std::string::npos);
+        SEPPIA_TEST_CHECK(dec_obj.ends_with("to=user constrain=json<|message|>"));
+
+        SEPPIA_TEST_THROWS(
+            (void)serve::parse_request(req_schema, fmt_inject, 4096, defaults, img_opts, parse_off),
+            serve::BadRequest);
+
+        ChatOptions bad_opts;
+        bad_opts.response_json_schema = "{not valid json";
+        SEPPIA_TEST_THROWS(
+            (void)fmt_inject.render(OJson::array({{{"role", "user"}, {"content", "hi"}}}), nullptr,
+                                    bad_opts),
+            ChatError);
+    }
+}
+
+void test_shared_chat_format_and_grammar_16_thread_tsan() {
+    constexpr std::string_view k_tmpl =
+        "{%- for m in messages -%}{{ m.role }}:{{ m.content }}\n{%- endfor -%}";
+    const ChatFormat fmt_hdr = test::make_chat_format(
+        k_header_specials, k_tmpl, make_header_dialect(ToolFraming::structured_channel));
+    const ChatFormat fmt_tag =
+        test::make_chat_format(k_tag_specials, k_tmpl, make_tag_dialect(ToolFraming::inline_xml));
+    const ChatFormat fmt_rec = test::make_chat_format(
+        k_recipient_specials_lit_sep, k_tmpl,
+        make_recipient_dialect(ToolFraming::inline_xml, true, false));
+
+    GrammarEngine engine(fmt_rec);
+
+    const std::vector<int32_t> hdr_ids = fmt_hdr.tokenizer().encode(
+        "<|msg|><|think|>t<|end|><|msg|><|text|>中文🚀<|end|><|msg|>f<|tool|>"
+        "{\"name\":\"f\",\"args\":{\"k\":1}}<|end|><|eos|>",
+        true);
+    const std::vector<int32_t> tag_ids = fmt_tag.tokenizer().encode(
+        "<think>t</think>\n中文🚀<tool_call><function=f><parameter=k>1</parameter></function>"
+        "</tool_call><|eos|>",
+        true);
+    const std::vector<int32_t> rec_ids = fmt_rec.tokenizer().encode(
+        "to=self<|message|>思考 to=tools<|message|><atem:function_calls>"
+        "<atem:invoke name=\"f\"><atem:parameter name=\"k\" string=\"false\">1</atem:parameter>"
+        "</atem:invoke></atem:function_calls> to=user<|message|>中文🚀<|eot|>",
+        true);
+
+    const std::array<ResponseFormat, 2> schemas = {
+        ResponseFormat{ResponseFormatKind::json_schema,
+                       R"({"type":"object","properties":{"id":{"type":"integer"},"meta":{"type":"object","properties":{}}},"required":["id","meta"]})",
+                       true},
+        ResponseFormat{ResponseFormatKind::json_object, "", false},
+    };
+
+    constexpr int k_threads = 16;
+    constexpr int k_iters = 16;
+    std::barrier sync_gate(k_threads);
+    std::atomic<int> failures{0};
+
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int tid = 0; tid < k_threads; ++tid) {
+        workers.emplace_back([&, tid] {
+            bool arrived = false;
+            try {
+                sync_gate.arrive_and_wait();
+                arrived = true;
+                for (int i = 0; i < k_iters; ++i) {
+                    const int slot = (tid + i) % 3;
+                    const OJson msgs = OJson::array(
+                        {{{"role", "user"}, {"content", "q_" + std::to_string((tid + i) % 4)}}});
+                    if (slot == 0) {
+                        const auto r = fmt_hdr.render(msgs, nullptr, ChatOptions{});
+                        if (r.ids.empty()) failures.fetch_add(1, std::memory_order_relaxed);
+                        const auto spec = fmt_hdr.grammar_spec();
+                        const auto stops = fmt_hdr.stop_ids();
+                        if (stops.empty() || spec.framing != ChatFraming::structured_header) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        const Completion c = fmt_hdr.parse(hdr_ids);
+                        if (c.content != "中文🚀" || c.tool_calls.size() != 1) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if (slot == 1) {
+                        const auto r = fmt_tag.render(msgs, nullptr, ChatOptions{});
+                        if (r.ids.empty()) failures.fetch_add(1, std::memory_order_relaxed);
+                        const Completion c = fmt_tag.parse(tag_ids);
+                        if (c.content != "中文🚀" || c.tool_calls.size() != 1) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else {
+                        const auto r = fmt_rec.render(msgs, nullptr, ChatOptions{});
+                        if (r.ids.empty()) failures.fetch_add(1, std::memory_order_relaxed);
+                        StreamOptions opts;
+                        if ((i & 1) == 0) opts.id_factory = {};
+                        StreamParser p = fmt_rec.parser({}, std::move(opts));
+                        std::vector<Delta> deltas;
+                        for (const int32_t id : rec_ids) p.feed(id, deltas);
+                        p.finish(deltas);
+                        const Completion c = p.result();
+                        if (c.content != "中文🚀" || c.tool_calls.size() != 1 ||
+                            c.tool_calls[0].id.empty()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+
+                        auto gc = engine.create_constraint(schemas[static_cast<std::size_t>(i & 1)],
+                                                           {});
+                        if (!gc || gc->is_active()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            const int mark = gc->checkpoint();
+                            for (const int32_t id :
+                                 fmt_rec.tokenizer().encode("to=self<|message|>plan to=user<|message|>",
+                                                            true)) {
+                                if (!gc->try_accept(id)) {
+                                    failures.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                            if (!gc->is_active()) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            const std::string payload =
+                                (i & 1) == 0 ? R"({"id":1,"meta":{"k":"v"}}<|eom|><|eot|>)"
+                                             : R"({"k":"v"}<|eom|><|eot|>)";
+                            for (const int32_t id : fmt_rec.tokenizer().encode(payload, true)) {
+                                if (!gc->try_accept(id)) {
+                                    failures.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                            gc->rollback_to(mark);
+                            if (gc->is_active()) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+                if (!arrived) sync_gate.arrive_and_drop();
+                failures.fetch_add(1, std::memory_order_relaxed);
+            } catch (...) {
+                if (!arrived) sync_gate.arrive_and_drop();
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+    SEPPIA_TEST_EQ(failures.load(), 0);
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("text_stream_parser", [] {
+        test_3x3_chunk_invariance_oracle();
+        test_cjk_unicode_and_adversarial_bytes_matrix();
+        test_recipient_framer_torture_and_multiturn_isolation();
+        test_tool_parsers_atem_parallel_limits_and_fallbacks();
+        test_pimpl_move_accessors_and_hard_caps();
+        test_unmatched_role_tool_and_schema_passthrough();
+        test_shared_chat_format_and_grammar_16_thread_tsan();
+    });
+}
