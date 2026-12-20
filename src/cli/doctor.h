@@ -324,10 +324,14 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     std::string out = is_colour ? std::format("{}{}sfumato \xc2\xb7 seppia doctor{}  {}v{}{}\n",
                                               mark, pal::bone_bold, pal::reset, pal::smoke400, r.version, pal::reset)
                                 : std::format("{}sfumato - seppia doctor  v{}\n", mark, r.version);
+    const std::string cc_tag =
+        (r.has_sm120a && r.cc == 120) ? std::string("sm_120a") : std::format("sm_{}", r.cc);
+    const std::string bw_str = gpu::format_bandwidth(static_cast<std::size_t>(r.mem_bw_gbps));
     const std::string gpu_val =
-        r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
+        r.cuda_ok ? std::format("{} ({}){}{} / {} free{}{}{}", r.gpu_name, cc_tag, sep,
                                 detail::fmt_gb_u64(r.vram_free_bytes), detail::fmt_gb_u64(r.vram_total_bytes),
-                                sep, r.support_status)
+                                sep, r.support_status,
+                                bw_str.empty() ? std::string{} : std::format("{}{}", sep, bw_str))
                   : (r.gpu_error.empty() ? std::string("not detected (CUDA device unavailable)")
                                          : std::format("not detected ({})", r.gpu_error));
     out += row(1, "gpu", gpu_val);

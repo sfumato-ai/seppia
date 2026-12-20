@@ -338,12 +338,17 @@ struct LiveStats {
     std::string model_id;
     std::string gpu_name;
     int gpu_cc = 0;
+    bool gpu_has_sm120a = false;
     int gpu_sms = 0;
+    std::size_t mem_bw_gbps = 0;
     std::size_t vram_used_bytes = 0;
     std::size_t vram_total_bytes = 0;
     double ready_s = 0.0;
     std::string precision_name;
     std::string dense_summary;
+    int resident_layers = 0;
+    int total_layers = 0;
+    bool embed_on_host = false;
     kv::Format kv_format = kv::Format::int8;
     std::size_t kv_bytes = 0;
     std::size_t kv_vmm_committed_bytes = 0;

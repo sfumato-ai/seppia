@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -138,6 +139,15 @@ bool is_supported(const Paths& paths, const Facts& facts) noexcept;
 Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {},
              const ModelConfig& model = ModelConfig::inkling2_mini());
 std::string format_cuda_version(int version);
+inline std::string format_bandwidth(std::size_t mem_bw_gbps) {
+    if (mem_bw_gbps == 0) return {};
+    if (mem_bw_gbps >= 1000) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.1f TB/s", static_cast<double>(mem_bw_gbps) / 1000.0);
+        return buf;
+    }
+    return std::to_string(mem_bw_gbps) + " GB/s";
+}
 std::string l2_hints_build_off_reason(int cuda_toolkit_version);
 std::string l2_hints_off_reason(const Facts& facts);
 std::string describe(const Precision& p);

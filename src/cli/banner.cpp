@@ -3,14 +3,16 @@
 #include "cli/args.h"
 #include "cli/sfumato_ui.h"
 #include "core/check.h"
+#include "core/os.h"
 #include "core/parse.h"
 #include "seppia/draft.h"
 #include "seppia/kv.h"
 
-#include <array>
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace seppia::cli {
 namespace {
@@ -24,15 +26,58 @@ std::string elide_ascii(std::string text, std::size_t cells) {
     return text;
 }
 
-std::string drafter_label(const LiveStats& stats) {
-    if (!stats.drafter_label.empty()) return stats.drafter_label;
+std::string replace_all(std::string_view text, std::string_view from, std::string_view to) {
+    std::string out;
+    out.reserve(text.size());
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t found = text.find(from, pos);
+        if (found == std::string_view::npos) {
+            out.append(text.substr(pos));
+            break;
+        }
+        out.append(text.substr(pos, found - pos));
+        out.append(to);
+        pos = found + from.size();
+    }
+    return out;
+}
+
+std::string normalize_spec_label(std::string_view raw, bool is_tty) {
+    if (is_tty) {
+        return replace_all(raw, "T<=", "T\xe2\x89\xa4");
+    }
+    std::string ascii = replace_all(raw, "\xc2\xb7", "|");
+    return replace_all(ascii, "\xe2\x89\xa4", "<=");
+}
+
+std::string residency_label(const LiveStats& stats) {
+    if (stats.total_layers <= 0) {
+        return stats.embed_on_host ? std::string("embed host") : std::string{};
+    }
+    const bool is_spilled = stats.spill.is_active || (stats.resident_layers < stats.total_layers);
+    const int shown_layers =
+        is_spilled ? std::clamp(stats.resident_layers, 0, stats.total_layers - 1)
+                   : std::clamp(stats.resident_layers, 0, stats.total_layers);
+    std::string out = is_spilled ? "spilled (" : "resident (";
+    out += std::to_string(shown_layers);
+    out += '/';
+    out += std::to_string(stats.total_layers);
+    if (is_spilled) out += " VRAM";
+    if (stats.embed_on_host) out += ", embed host";
+    out += ')';
+    return out;
+}
+
+std::string drafter_label(const LiveStats& stats, bool is_tty) {
+    if (!stats.drafter_label.empty()) return normalize_spec_label(stats.drafter_label, is_tty);
     switch (stats.drafter) {
         case draft::Kind::dspark:  return "DSpark drafter";
         case draft::Kind::dflash2: return "DFlash2 drafter";
         case draft::Kind::mtp:     return "MTP drafter";
         case draft::Kind::suffix:  return "Suffix drafter";
         case draft::Kind::hybrid:  return "DSpark + Suffix drafter";
-        case draft::Kind::none:    return "no drafter";
+        case draft::Kind::none:    return stats.drafter_is_auto ? "off" : "off (user)";
     }
     SEPPIA_UNREACHABLE();
 }
@@ -57,6 +102,10 @@ std::string pad_label(std::string_view label) {
     return out;
 }
 
+}  // namespace
+
+bool banner_uses_colour(bool is_tty) noexcept {
+    return is_tty && os::env_var("NO_COLOR").empty();
 }
 
 std::string format_banner(const LiveStats& stats, std::string_view url, bool is_tty) {
@@ -80,25 +129,50 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
     model_val += sep;
     model_val += "kv ";
     model_val += kv_label;
+    const std::string res_label = residency_label(stats);
+    if (!res_label.empty()) {
+        model_val += sep;
+        model_val += res_label;
+    }
 
     std::string gpu_val = short_gpu_name(stats.gpu_name);
-    if (stats.gpu_cc > 0 && stats.vram_total_bytes > 0) {
-        gpu_val += " (sm_" + std::to_string(stats.gpu_cc) + ", " +
-                   format_gb(stats.vram_total_bytes) + ")";
-    } else if (stats.vram_total_bytes > 0) {
-        gpu_val += " (" + format_gb(stats.vram_total_bytes) + ")";
+    const std::string bw_str = gpu::format_bandwidth(stats.mem_bw_gbps);
+    std::string gpu_spec;
+    if (stats.gpu_cc > 0) {
+        gpu_spec += "sm_";
+        gpu_spec += std::to_string(stats.gpu_cc);
+        if (stats.gpu_has_sm120a && stats.gpu_cc == 120) gpu_spec += 'a';
+    }
+    if (stats.vram_total_bytes > 0) {
+        if (!gpu_spec.empty()) gpu_spec += ", ";
+        gpu_spec += format_gb(stats.vram_total_bytes);
+        if (!bw_str.empty()) {
+            gpu_spec += sep;
+            gpu_spec += bw_str;
+        }
+    } else if (!bw_str.empty()) {
+        if (!gpu_spec.empty()) gpu_spec += ", ";
+        gpu_spec += bw_str;
+    }
+    if (!gpu_spec.empty()) {
+        gpu_val += " (";
+        gpu_val += gpu_spec;
+        gpu_val += ')';
     }
     gpu_val += sep;
     gpu_val += format_commas(stats.max_ctx_tokens);
     gpu_val += " tok";
 
-    const std::array<std::pair<std::string_view, std::string>, 5> fields = {{
-        {"model", std::move(model_val)},
-        {"gpu", std::move(gpu_val)},
-        {"drafter", drafter_label(stats) + std::string(sep) + parking_label(stats.parking)},
-        {"listen", std::string(url)},
-        {"license", std::string("BUSL-1.1 (free < $1M)") + std::string(sep) + "enterprise@scrapegraphai.com"},
-    }};
+    std::vector<std::pair<std::string_view, std::string>> fields;
+    fields.reserve(5);
+    fields.emplace_back("model", std::move(model_val));
+    fields.emplace_back("gpu", std::move(gpu_val));
+    fields.emplace_back("drafter",
+                        drafter_label(stats, is_tty) + std::string(sep) + parking_label(stats.parking));
+    if (!url.empty()) fields.emplace_back("listen", std::string(url));
+    fields.emplace_back("license",
+                        std::string("BUSL-1.1 (free < $1M)") + std::string(sep) +
+                            "enterprise@scrapegraphai.com");
 
     std::string out;
     out += bayer_row(0, is_tty);
@@ -142,9 +216,9 @@ std::string format_banner(const LiveStats& stats, std::string_view url, bool is_
 }
 
 void print_banner(const LiveStats& stats, std::string_view url, bool is_tty) {
-    const std::string text = format_banner(stats, url, is_tty);
+    const std::string text = format_banner(stats, url, banner_uses_colour(is_tty));
     std::fwrite(text.data(), 1, text.size(), stdout);
     std::fflush(stdout);
 }
 
-}
+}  // namespace seppia::cli

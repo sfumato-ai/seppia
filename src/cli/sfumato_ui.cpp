@@ -247,8 +247,13 @@ std::string format_load_line(int done, int total, double elapsed_s, std::string_
 }
 
 std::string short_gpu_name(std::string_view name) {
-    constexpr std::string_view k_prefix = "NVIDIA GeForce ";
-    if (name.starts_with(k_prefix)) name.remove_prefix(k_prefix.size());
+    constexpr std::string_view k_geforce = "NVIDIA GeForce ";
+    constexpr std::string_view k_nvidia = "NVIDIA ";
+    if (name.starts_with(k_geforce)) {
+        name.remove_prefix(k_geforce.size());
+    } else if (name.starts_with(k_nvidia)) {
+        name.remove_prefix(k_nvidia.size());
+    }
     return name.empty() ? std::string("unknown GPU") : std::string(name);
 }
 

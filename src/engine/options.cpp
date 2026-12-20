@@ -874,4 +874,77 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     return req;
 }
 
+draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const AutoSpecContext& ctx) {
+    const gpu::MemoryPlan& plan = *ctx.plan;
+    const std::size_t dense_bytes =
+        !plan.cards.empty() ? plan.cards[0].static_weights_bytes : std::size_t{0};
+    const std::size_t card_expert_vram =
+        !plan.cards.empty() ? plan.cards[0].expert_vram_bytes : std::size_t{0};
+    const std::size_t total_expert_bytes =
+        (plan.expert_disjoint_host_bytes > 0)
+            ? (card_expert_vram + plan.expert_disjoint_host_bytes)
+            : ((plan.expert_backing == gpu::ExpertBacking::file_mmap)
+                   ? std::max(card_expert_vram, plan.expert_mmap_bytes)
+                   : (card_expert_vram + plan.expert_ram_bytes + plan.expert_mmap_bytes));
+    const std::size_t single_expert_bytes =
+        (ctx.model.experts > 0)
+            ? (total_expert_bytes / static_cast<std::size_t>(ctx.model.experts))
+            : std::size_t{0};
+    const bool is_dflash2_selected =
+        ctx.drafter_kind == draft::Kind::dflash2 ||
+        (ctx.drafter_kind == draft::Kind::hybrid && ctx.has_dflash2_path);
+    const weights::DenseFormat preferred_fmt =
+        (resolved.profile.precision.dense == weights::DenseFormat::bf16)
+            ? weights::DenseFormat::bf16
+            : weights::DenseFormat::int8;
+
+    int dflash_block_size = 8;
+    std::size_t dflash_bf16_bytes = 0;
+    std::size_t dflash_int8_bytes = 0;
+    if (is_dflash2_selected && ctx.has_dflash2_path && ctx.dflash2_path.has_value()) {
+        try {
+            const dflash2::Config dcfg = dflash2::load_config(*ctx.dflash2_path);
+            dflash_block_size = dcfg.block_size;
+            const int full_cap = dflash2::default_full_ring_cap(ctx.avail_vram_bytes);
+            const bool host_cb = resolved.options.drafter.host_codebooks.value_or(false);
+            dflash_bf16_bytes = dflash2::estimate_dflash2_vram_bytes(
+                dcfg, weights::DenseFormat::bf16, ctx.draft_ctx_tokens, host_cb, full_cap);
+            dflash_int8_bytes = dflash2::estimate_dflash2_vram_bytes(
+                dcfg, weights::DenseFormat::int8, ctx.draft_ctx_tokens, host_cb, full_cap);
+        } catch (const std::exception& e) {
+            if (ctx.probe_warning != nullptr) {
+                *ctx.probe_warning = "auto-quant probe failed (" + std::string(e.what()) +
+                                     "); keeping " + std::string(weights::name_of(preferred_fmt));
+            }
+        }
+    }
+
+    draft::AutoSpecInput auto_in{};
+    auto_in.mem_bw_gbps = static_cast<double>(ctx.facts.mem_bw_gbps);
+    auto_in.pcie_bw_gbps = 25.0;
+    auto_in.vram_total_bytes = ctx.facts.vram_bytes;
+    auto_in.vram_headroom_bytes = ctx.vram_headroom_bytes;
+    auto_in.num_experts = ctx.model.experts;
+    auto_in.top_k = ctx.model.top_k;
+    auto_in.expert_bytes = single_expert_bytes;
+    auto_in.dense_bytes = dense_bytes;
+    auto_in.resident_ratio = ctx.residency.resident_ratio;
+    auto_in.is_spill_active = ctx.is_spill_active;
+    auto_in.drafter_kind = ctx.drafter_kind;
+    auto_in.has_dflash2_checkpoint = ctx.has_dflash2_path;
+    auto_in.checkpoint_block_size = dflash_block_size;
+    auto_in.model_max_verify_nodes = (ctx.model.experts > 256) ? 8 : 16;
+    auto_in.model_max_mtp_depth = 3;
+    auto_in.drafter_bf16_bytes = dflash_bf16_bytes;
+    auto_in.drafter_int8_bytes = dflash_int8_bytes;
+    auto_in.preferred_format = preferred_fmt;
+    auto_in.drafter_kind_explicit = resolved.options.overrides.drafter.has_value();
+    auto_in.weight_format_explicit = resolved.options.overrides.draft.has_value();
+    auto_in.explicit_weight_format =
+        resolved.options.overrides.draft.value_or(resolved.options.drafter.weight_format);
+    auto_in.max_tokens_explicit = resolved.options.drafter.max_tokens_explicit;
+    auto_in.explicit_max_tokens = resolved.options.drafter.max_tokens;
+    return draft::solve_auto_spec_budget(auto_in);
+}
+
 }  // namespace seppia

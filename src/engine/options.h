@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/registry.h"
+#include "models/common/spec/auto_budget.h"
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
 
@@ -45,5 +46,22 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
                                                         const models::DetectedModel& detected,
                                                         bool has_drafter);
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
+
+struct AutoSpecContext {
+    gpu::Facts facts{};
+    ModelConfig model{};
+    const gpu::MemoryPlan* plan = nullptr;
+    gpu::ResidencySummary residency{};
+    draft::Kind drafter_kind = draft::Kind::none;
+    std::optional<std::filesystem::path> dflash2_path;
+    bool has_dflash2_path = false;
+    bool is_spill_active = false;
+    std::size_t avail_vram_bytes = 0;
+    std::size_t vram_headroom_bytes = 0;
+    int draft_ctx_tokens = 0;
+    std::string* probe_warning = nullptr;
+};
+
+draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const AutoSpecContext& ctx);
 
 }  // namespace seppia

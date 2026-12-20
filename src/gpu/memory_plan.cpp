@@ -909,6 +909,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
 
     const DeviceSnapshot& primary = active_devices[0];
+    plan.mem_bw_gbps = primary.facts.mem_bw_gbps;
     const std::size_t primary_cap = req.vram_budget_bytes.value_or(0);
     const std::size_t pin_cap =
         vram::probe_host_budget(host.mem, host.pinned_bytes, host.pin_limit_bytes,
@@ -1575,9 +1576,82 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                       min_moe_vram_bytes));
     fill_max_startable_by_fmt(fp, avail_for_kv_all_fmts, target_ctx_tokens,
                               plan.max_startable_ctx_by_fmt);
+    const int fp_experts = fp.moe_layers.empty() ? 0 : fp.moe_layers[0].experts;
+    const ResidencySummary res =
+        summarize_residency(plan, static_cast<int>(fp.moe_layers.size()), fp_experts);
+    plan.resident_layers = res.resident_layers;
+    plan.total_layers = res.total_layers;
+    plan.resident_ratio = res.resident_ratio;
     plan.is_feasible = true;
     return plan;
 }
+
+ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
+                                     int experts_per_layer) noexcept {
+    ResidencySummary out{};
+    const int moe_layers = static_cast<int>(plan.expert_layers.size());
+    out.total_layers = total_layers > 0 ? total_layers : moe_layers;
+    out.is_spilled = plan.has_spilled_experts;
+    if (!plan.has_spilled_experts || plan.expert_layers.empty()) {
+        out.resident_ratio = 1.0;
+        out.resident_layers = out.total_layers;
+        return out;
+    }
+
+    std::size_t vram_slots = 0;
+    std::size_t total_slots = 0;
+    for (const LayerExpertPlan& lp : plan.expert_layers) {
+        const std::size_t v =
+            static_cast<std::size_t>(std::max(0, lp.primary_vram_slots)) +
+            static_cast<std::size_t>(std::max(0, lp.peer_vram_slots));
+        const std::size_t off =
+            static_cast<std::size_t>(std::max(0, lp.ram_slots)) +
+            static_cast<std::size_t>(std::max(0, lp.nvme_slots));
+        const std::size_t layer_total =
+            (experts_per_layer > 0) ? static_cast<std::size_t>(experts_per_layer) : (v + off);
+        vram_slots += std::min(v, layer_total);
+        total_slots += std::max(v, layer_total);
+    }
+    out.resident_ratio =
+        total_slots > 0
+            ? std::clamp(static_cast<double>(vram_slots) / static_cast<double>(total_slots), 0.0,
+                         1.0)
+            : 0.0;
+
+    const int dense_layers = std::max(0, out.total_layers - moe_layers);
+    const int accounted_moe = std::min(out.total_layers, moe_layers);
+    const double eff_layers =
+        static_cast<double>(dense_layers) +
+        out.resident_ratio * static_cast<double>(accounted_moe);
+    int rounded = static_cast<int>(std::lround(eff_layers));
+    if (out.total_layers > 0) rounded = std::clamp(rounded, 0, out.total_layers - 1);
+    out.resident_layers = rounded;
+    return out;
+}
+
+namespace {
+
+std::string ascii_plan_summary(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (i + 1 < text.size() && static_cast<unsigned char>(text[i]) == 0xC2 &&
+            static_cast<unsigned char>(text[i + 1]) == 0xB7) {
+            out += '|';
+            i += 2;
+        } else if (i + 2 < text.size() && static_cast<unsigned char>(text[i]) == 0xE2 &&
+                   static_cast<unsigned char>(text[i + 1]) == 0x89 &&
+                   static_cast<unsigned char>(text[i + 2]) == 0xA4) {
+            out += "<=";
+            i += 3;
+        } else {
+            out += text[i++];
+        }
+    }
+    return out;
+}
+
+}  // namespace
 
 std::string format_plan(const MemoryPlan& plan, bool as_json) {
     if (as_json) {
@@ -1590,6 +1664,10 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["dense_fp8_repack_bytes"] = plan.dense_fp8_repack_bytes;
         j["vision_mode"] = name_of(plan.vision_mode);
         j["fitted_ctx_tokens"] = plan.fitted_ctx_tokens;
+        j["mem_bw_gbps"] = plan.mem_bw_gbps;
+        j["resident_layers"] = plan.resident_layers;
+        j["total_layers"] = plan.total_layers;
+        j["resident_ratio"] = plan.resident_ratio;
         j["expert_ram_bytes"] = plan.expert_ram_bytes;
         j["expert_mmap_bytes"] = plan.expert_mmap_bytes;
         j["expert_disjoint_host_bytes"] = plan.expert_disjoint_host_bytes;
@@ -1607,6 +1685,18 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["resolved_spill_mode"] = name_of(plan.resolved_spill_mode);
         j["has_spilled_experts"] = plan.has_spilled_experts;
         j["spill_mode_fallback_reason"] = plan.spill_mode_fallback_reason;
+
+        if (plan.spec_plan.has_value()) {
+            const SpecPlanSummary& sp = *plan.spec_plan;
+            j["spec"] = {
+                {"kind", std::string(draft::name_of(sp.kind))},
+                {"is_auto", sp.is_auto},
+                {"max_verify_nodes", sp.max_verify_nodes},
+                {"initial_mtp_depth", sp.initial_mtp_depth},
+                {"drafter_format", std::string(weights::name_of(sp.drafter_format))},
+                {"summary", sp.label},
+            };
+        }
 
         nlohmann::ordered_json cards = nlohmann::ordered_json::array();
         for (const CardAllocation& c : plan.cards) {
@@ -1665,6 +1755,32 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         }
     }
     out += "\n";
+    if (plan.total_layers > 0) {
+        out += "  residency: ";
+        if (plan.has_spilled_experts) {
+            char pct_buf[32];
+            std::snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", plan.resident_ratio * 100.0);
+            out += "spilled (" + std::to_string(plan.resident_layers) + "/" +
+                   std::to_string(plan.total_layers) + " VRAM, " + pct_buf + ")";
+        } else {
+            out += "resident (" + std::to_string(plan.resident_layers) + "/" +
+                   std::to_string(plan.total_layers) + ")";
+        }
+        if (plan.is_embed_host) out += ", embed_host=on";
+        out += "\n";
+    }
+    if (plan.spec_plan.has_value()) {
+        const SpecPlanSummary& sp = *plan.spec_plan;
+        out += "  spec: ";
+        if (!sp.label.empty()) {
+            out += ascii_plan_summary(sp.label);
+        } else if (sp.kind == draft::Kind::none) {
+            out += sp.is_auto ? "off" : "off (user)";
+        } else {
+            out += std::string(draft::name_of(sp.kind));
+        }
+        out += "\n";
+    }
     out += "  host_ram: expert_pinned=" + format_gib(plan.expert_ram_bytes) + " GiB";
     if (plan.expert_mmap_bytes > 0) {
         out += ", expert_mmap=" + format_gib(plan.expert_mmap_bytes) +
@@ -1676,7 +1792,9 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
                std::string(name_of(plan.resolved_ple_io)) + ")";
     }
     out += "\n";
-    for (const CardAllocation& c : plan.cards) {
+    const std::string bw_str = format_bandwidth(plan.mem_bw_gbps);
+    for (std::size_t idx = 0; idx < plan.cards.size(); ++idx) {
+        const CardAllocation& c = plan.cards[idx];
         out += "  gpu[" + std::to_string(c.device_id) + "]: static=" +
                format_gib(c.static_weights_bytes) + " GiB, experts=" +
                format_gib(c.expert_vram_bytes) + " GiB (" + std::to_string(c.expert_slots_total) +
@@ -1684,7 +1802,9 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
                " MiB (res=" + format_mib(c.kv_reserved_bytes) + " MiB), scratch=" +
                format_mib(c.scratch_and_graph_bytes) + " MiB, floor=" +
                format_mib(c.vram_floor_bytes) + " MiB, est_free=" +
-               format_gib(c.estimated_free_vram_bytes) + " GiB\n";
+               format_gib(c.estimated_free_vram_bytes) + " GiB";
+        if (idx == 0 && !bw_str.empty()) out += ", bw=" + bw_str;
+        out += "\n";
     }
     return out;
 }

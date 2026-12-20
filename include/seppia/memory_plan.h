@@ -159,6 +159,27 @@ struct CardAllocation {
     int expert_slots_total = 0;
 };
 
+struct ResidencySummary {
+    int resident_layers = 0;
+    int total_layers = 0;
+    double resident_ratio = 1.0;
+    bool is_spilled = false;
+};
+
+static_assert(std::is_trivially_copyable_v<ResidencySummary>);
+static_assert(!std::is_polymorphic_v<ResidencySummary>);
+
+struct SpecPlanSummary {
+    bool is_auto = true;
+    draft::Kind kind = draft::Kind::none;
+    int max_verify_nodes = 1;
+    int initial_mtp_depth = 0;
+    weights::DenseFormat drafter_format = weights::DenseFormat::bf16;
+    std::string label;
+};
+
+static_assert(!std::is_polymorphic_v<SpecPlanSummary>);
+
 struct MemoryPlan {
     bool is_feasible = false;
     std::string reject_reason;
@@ -168,6 +189,10 @@ struct MemoryPlan {
     std::size_t dense_fp8_repack_bytes = 0;
     VisionMode vision_mode = VisionMode::off;
     int fitted_ctx_tokens = 0;
+    std::size_t mem_bw_gbps = 0;
+    int resident_layers = 0;
+    int total_layers = 0;
+    double resident_ratio = 1.0;
     std::vector<CardAllocation> cards;
     std::vector<LayerExpertPlan> expert_layers;
     std::size_t expert_ram_bytes = 0;
@@ -188,10 +213,14 @@ struct MemoryPlan {
     bool has_spilled_experts = false;
     std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
+    std::optional<SpecPlanSummary> spec_plan;
 };
 
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
                                bool is_blas_prewarmed = false);
+
+ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
+                                     int experts_per_layer = 0) noexcept;
 
 int largest_context(std::size_t avail_bytes, const KvFormatFootprint& kvf,
                     int cap_tokens = 512000) noexcept;
