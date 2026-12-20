@@ -14,10 +14,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -46,6 +46,16 @@ constexpr std::int32_t k_gguf_token_unused = 5;
 constexpr std::int32_t k_max_tiktoken_id = 16 * 1024 * 1024;
 constexpr std::uint64_t k_vacant_key = 1ULL;
 constexpr std::uint16_t k_empty_bucket = 0xFFFFu;
+constexpr std::uint64_t k_safe_mask = 1ULL << 30U;
+constexpr std::uint64_t k_id_mask = (1ULL << 30U) - 1ULL;
+constexpr std::uint64_t k_no_merge = ~0ULL;
+constexpr std::uint16_t k_grid_overflow = 0xFFFEu;
+constexpr std::uint16_t k_grid_miss = 0xFFFFu;
+constexpr std::uint32_t k_no_rank = 0xFFFFFFFFu;
+constexpr std::size_t k_word_cache_sets = 4096u;
+constexpr std::size_t k_grid_dim = 512u;
+
+std::atomic<std::uint64_t> g_next_tokenizer_epoch{1u};
 
 std::uint64_t fast_hash_bytes(const char* data, std::size_t len) noexcept {
     std::uint64_t h =
@@ -362,44 +372,439 @@ struct AddedTokenBuckets {
     }
 };
 
-class BpeMergeTable {
+struct alignas(32) WordCacheSlot {
+    std::uint64_t key_lo = 0;
+    std::uint64_t key_hi = 0;
+    std::int32_t ids[4] = {};
+};
+static_assert(sizeof(WordCacheSlot) == 32);
+
+struct alignas(64) WordCacheSet {
+    WordCacheSlot ways[2];
+};
+static_assert(sizeof(WordCacheSet) == 64);
+
+struct WordCache {
+    std::uint64_t epoch = 0;
+    std::vector<WordCacheSet> sets;
+
+    void ensure_epoch(std::uint64_t target_epoch) {
+        if (epoch == target_epoch && !sets.empty()) return;
+        if (sets.empty()) {
+            sets.resize(k_word_cache_sets);
+        } else {
+            std::fill(sets.begin(), sets.end(), WordCacheSet{});
+        }
+        epoch = target_epoch;
+    }
+
+    static void pack_piece(std::string_view piece, std::uint64_t& key_lo,
+                           std::uint64_t& key_hi_tag) noexcept {
+        const std::size_t len = piece.size();
+        key_lo = 0;
+        key_hi_tag = 0;
+        std::memcpy(&key_lo, piece.data(), std::min<std::size_t>(len, 8u));
+        if (len > 8u) std::memcpy(&key_hi_tag, piece.data() + 8u, len - 8u);
+        key_hi_tag |= static_cast<std::uint64_t>(len) << 60U;
+    }
+
+    bool lookup(std::string_view piece, std::vector<std::int32_t>& out) noexcept {
+        constexpr std::uint64_t k_key_mask = ~0x0F00000000000000ULL;
+        std::uint64_t k_lo = 0;
+        std::uint64_t k_hi_tag = 0;
+        pack_piece(piece, k_lo, k_hi_tag);
+        const std::size_t idx =
+            static_cast<std::size_t>(math::fmix64(k_lo ^ math::fmix64(k_hi_tag)) & (k_word_cache_sets - 1u));
+        WordCacheSet& set = sets[idx];
+        if (set.ways[0].key_lo == k_lo && (set.ways[0].key_hi & k_key_mask) == k_hi_tag) {
+            const std::size_t count = static_cast<std::size_t>((set.ways[0].key_hi >> 56U) & 0xFu);
+            out.insert(out.end(), set.ways[0].ids, set.ways[0].ids + count);
+            return true;
+        }
+        if (set.ways[1].key_lo == k_lo && (set.ways[1].key_hi & k_key_mask) == k_hi_tag) {
+            std::swap(set.ways[0], set.ways[1]);
+            const std::size_t count = static_cast<std::size_t>((set.ways[0].key_hi >> 56U) & 0xFu);
+            out.insert(out.end(), set.ways[0].ids, set.ways[0].ids + count);
+            return true;
+        }
+        return false;
+    }
+
+    void insert(std::string_view piece, const std::int32_t* ids, std::size_t count) noexcept {
+        std::uint64_t k_lo = 0;
+        std::uint64_t k_hi_tag = 0;
+        pack_piece(piece, k_lo, k_hi_tag);
+        const std::size_t idx =
+            static_cast<std::size_t>(math::fmix64(k_lo ^ math::fmix64(k_hi_tag)) & (k_word_cache_sets - 1u));
+        WordCacheSet& set = sets[idx];
+        set.ways[1] = set.ways[0];
+        WordCacheSlot slot{};
+        slot.key_lo = k_lo;
+        slot.key_hi = k_hi_tag | (static_cast<std::uint64_t>(count) << 56U);
+        for (std::size_t i = 0; i < count; ++i) slot.ids[i] = ids[i];
+        set.ways[0] = slot;
+    }
+};
+
+struct MergeEntry {
+    std::uint32_t rank = k_no_rank;
+    std::uint32_t left_sym = 0;
+    std::uint32_t merged_sym = 0;
+    std::int32_t left_idx = -1;
+    std::int32_t right_idx = -1;
+};
+
+struct RankEntry {
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+    std::uint32_t rank = k_no_rank;
+    std::int32_t left_idx = -1;
+    std::int32_t right_idx = -1;
+};
+
+struct ThreadScratch {
+    WordCache word_cache;
+    std::vector<std::uint32_t> symbols;
+    std::vector<MergeEntry> merge_entries;
+    std::vector<RankEntry> rank_entries;
+    std::vector<std::uint64_t> cold_keys;
+    std::vector<std::uint64_t> hot_heap;
+    std::string nfc_buf;
+};
+
+thread_local ThreadScratch tl_scratch;
+
+struct RawMerge {
+    std::int32_t left = -1;
+    std::int32_t right = -1;
+    std::int32_t result = -1;
+};
+
+class ColdMergeTable {
   public:
-    struct Entry {
+    struct Slot {
         std::uint64_t key = 0;
-        std::int32_t rank = 0;
-        std::int32_t result = -1;
+        std::uint64_t val = k_no_merge;
     };
 
-    void reset(std::size_t rule_count) {
+    void reset(std::size_t entry_count) {
         std::size_t capacity = 1;
-        while (capacity < rule_count * 2u) capacity <<= 1u;
-        slots_.assign(capacity, Entry{});
+        while (capacity < entry_count * 2u) capacity <<= 1u;
+        slots_.assign(capacity, Slot{});
         mask_ = capacity - 1u;
     }
 
-    bool insert(std::uint64_t key, std::int32_t rank, std::int32_t result) {
+    bool insert(std::uint64_t key, std::uint64_t val) noexcept {
         std::uint64_t index = math::splitmix64(key) & mask_;
-        while (slots_[index].result >= 0) {
+        while (slots_[index].val != k_no_merge) {
             if (slots_[index].key == key) return false;
             index = (index + 1u) & mask_;
         }
-        slots_[index] = Entry{key, rank, result};
+        slots_[index] = Slot{key, val};
         return true;
     }
 
-    const Entry* find(std::uint64_t key) const noexcept {
+    std::uint64_t find(std::uint64_t key) const noexcept {
         std::uint64_t index = math::splitmix64(key) & mask_;
         while (true) {
-            const Entry& entry = slots_[index];
-            if (entry.result < 0) return nullptr;
-            if (entry.key == key) return &entry;
+            const Slot& slot = slots_[index];
+            if (slot.val == k_no_merge) return k_no_merge;
+            if (slot.key == key) return slot.val;
             index = (index + 1u) & mask_;
         }
     }
 
   private:
-    std::vector<Entry> slots_ = std::vector<Entry>(1);
+    std::vector<Slot> slots_ = std::vector<Slot>(1);
     std::uint64_t mask_ = 0;
+};
+
+struct BpeTables {
+    bool has_merges = false;
+    bool any_unsafe = false;
+    std::array<std::uint32_t, 256> byte_internal{};
+    std::vector<std::int32_t> unmap;
+    std::vector<std::uint16_t> top_index;
+    std::vector<std::uint64_t> top_values;
+    ColdMergeTable cold_table;
+
+    static std::uint64_t pack_pair(std::uint32_t left, std::uint32_t right) noexcept {
+        return (static_cast<std::uint64_t>(left) << 32U) | static_cast<std::uint64_t>(right);
+    }
+
+    void build(const std::vector<RawMerge>& raw_merges,
+               const std::array<std::int32_t, 256>& byte_ids_ext, std::size_t vocab_count,
+               const char* err_prefix) {
+        has_merges = !raw_merges.empty();
+        any_unsafe = false;
+        unmap.clear();
+        top_index.clear();
+        top_values.clear();
+        cold_table.reset(0);
+        if (!has_merges) return;
+
+        SEPPIA_CHECK(raw_merges.size() < 0xFFFFFFFFu, "BPE merge count exceeds 32-bit limit");
+        constexpr std::uint32_t k_unmapped = 0xFFFFFFFFu;
+        std::vector<std::uint32_t> ext_to_int(vocab_count, k_unmapped);
+        std::vector<std::uint32_t> min_prod_rank(vocab_count, k_no_rank);
+        for (std::size_t r = 0; r < raw_merges.size(); ++r) {
+            const auto prod = static_cast<std::size_t>(raw_merges[r].result);
+            min_prod_rank[prod] = std::min(min_prod_rank[prod], static_cast<std::uint32_t>(r));
+        }
+
+        unmap.reserve(std::min<std::size_t>(vocab_count, raw_merges.size() + 256u));
+        auto assign_ext = [&](std::int32_t ext_id) -> std::uint32_t {
+            const auto idx = static_cast<std::size_t>(ext_id);
+            if (ext_to_int[idx] != k_unmapped) return ext_to_int[idx];
+            const auto iid = static_cast<std::uint32_t>(unmap.size());
+            ext_to_int[idx] = iid;
+            unmap.push_back(ext_id);
+            return iid;
+        };
+        for (int b = 0; b < 256; ++b) {
+            byte_internal[static_cast<std::size_t>(b)] = assign_ext(byte_ids_ext[static_cast<std::size_t>(b)]);
+        }
+
+        std::vector<std::pair<std::uint32_t, std::int32_t>> products;
+        products.reserve(raw_merges.size());
+        for (std::size_t ext = 0; ext < vocab_count; ++ext) {
+            if (min_prod_rank[ext] != k_no_rank && ext_to_int[ext] == k_unmapped) {
+                products.emplace_back(min_prod_rank[ext], static_cast<std::int32_t>(ext));
+            }
+        }
+        std::sort(products.begin(), products.end());
+        for (const auto& [rank, ext_id] : products) {
+            (void)rank;
+            (void)assign_ext(ext_id);
+        }
+        for (const RawMerge& rm : raw_merges) {
+            (void)assign_ext(rm.left);
+            (void)assign_ext(rm.right);
+            (void)assign_ext(rm.result);
+        }
+        SEPPIA_CHECK(unmap.size() < (1u << 30U), "BPE internal vocabulary exceeds 30-bit limit");
+
+        const std::size_t num_int = unmap.size();
+        std::vector<std::uint32_t> min_rank_left(num_int, k_no_rank);
+        std::vector<std::uint32_t> min_rank_right(num_int, k_no_rank);
+        for (std::size_t r = 0; r < raw_merges.size(); ++r) {
+            const auto r32 = static_cast<std::uint32_t>(r);
+            const std::uint32_t ia = ext_to_int[static_cast<std::size_t>(raw_merges[r].left)];
+            const std::uint32_t ib = ext_to_int[static_cast<std::size_t>(raw_merges[r].right)];
+            min_rank_left[ia] = std::min(min_rank_left[ia], r32);
+            min_rank_right[ib] = std::min(min_rank_right[ib], r32);
+        }
+
+        std::size_t grid_used = 0;
+        std::size_t cold_count = 0;
+        for (const RawMerge& rm : raw_merges) {
+            const std::uint32_t ia = ext_to_int[static_cast<std::size_t>(rm.left)];
+            const std::uint32_t ib = ext_to_int[static_cast<std::size_t>(rm.right)];
+            if ((ia | ib) < k_grid_dim && grid_used < k_grid_overflow) {
+                ++grid_used;
+            } else {
+                ++cold_count;
+            }
+        }
+
+        top_index.assign(k_grid_dim * k_grid_dim, k_grid_miss);
+        top_values.reserve(grid_used);
+        cold_table.reset(cold_count);
+
+        for (std::size_t r = 0; r < raw_merges.size(); ++r) {
+            const auto r32 = static_cast<std::uint32_t>(r);
+            const std::uint32_t ia = ext_to_int[static_cast<std::size_t>(raw_merges[r].left)];
+            const std::uint32_t ib = ext_to_int[static_cast<std::size_t>(raw_merges[r].right)];
+            const std::uint32_t ip = ext_to_int[static_cast<std::size_t>(raw_merges[r].result)];
+            const bool is_safe = (r32 < min_rank_left[ip]) && (r32 < min_rank_right[ip]);
+            if (!is_safe) any_unsafe = true;
+            const std::uint64_t val = (static_cast<std::uint64_t>(r32) << 32U) |
+                                      (is_safe ? k_safe_mask : 0ULL) | static_cast<std::uint64_t>(ip);
+            if ((ia | ib) < k_grid_dim) {
+                const std::size_t cell = (static_cast<std::size_t>(ia) << 9U) | static_cast<std::size_t>(ib);
+                if (top_index[cell] < k_grid_overflow) {
+                    throw std::invalid_argument(std::string(err_prefix) + "duplicate merge");
+                }
+                if (top_index[cell] == k_grid_miss && top_values.size() < k_grid_overflow) {
+                    top_index[cell] = static_cast<std::uint16_t>(top_values.size());
+                    top_values.push_back(val);
+                    continue;
+                }
+                top_index[cell] = k_grid_overflow;
+            }
+            if (!cold_table.insert(pack_pair(ia, ib), val)) {
+                throw std::invalid_argument(std::string(err_prefix) + "duplicate merge");
+            }
+        }
+    }
+
+    inline std::uint64_t get_value(std::uint32_t a, std::uint32_t b) const noexcept {
+        if ((a | b) < k_grid_dim) {
+            const std::uint16_t idx = top_index[(static_cast<std::size_t>(a) << 9U) | static_cast<std::size_t>(b)];
+            if (idx < k_grid_overflow) return top_values[idx];
+            if (idx == k_grid_miss) return k_no_merge;
+        }
+        return cold_table.find(pack_pair(a, b));
+    }
+
+    void merge_multipass(std::string_view piece, ThreadScratch& scratch,
+                         std::vector<std::int32_t>& ids) const {
+        const std::size_t n = piece.size();
+        auto& syms = scratch.symbols;
+        syms.resize(n);
+        std::uint32_t prev = byte_internal[static_cast<unsigned char>(piece[0])];
+        syms[0] = prev;
+        std::uint64_t target = k_no_merge;
+        for (std::size_t i = 1; i < n; ++i) {
+            const std::uint32_t cur = byte_internal[static_cast<unsigned char>(piece[i])];
+            syms[i] = cur;
+            const std::uint64_t v = get_value(prev, cur);
+            if (v < target) target = v;
+            prev = cur;
+        }
+        std::size_t len = n;
+        while (target != k_no_merge) {
+            const bool target_safe = !any_unsafe || ((target & k_safe_mask) != 0ULL);
+            const std::uint32_t prod = static_cast<std::uint32_t>(target & k_id_mask);
+            std::size_t write = 0;
+            std::size_t read = 0;
+            std::uint64_t next_target = k_no_merge;
+            std::uint64_t prev_pair_val = k_no_merge;
+            bool prev_was_merge = false;
+            bool merged_once = false;
+            while (read < len) {
+                if (read + 1u < len) {
+                    if (merged_once && !target_safe) {
+                        while (read < len) {
+                            const std::uint32_t s = syms[read++];
+                            if (write > 0u) {
+                                const std::uint64_t pv = get_value(syms[write - 1u], s);
+                                if (pv < next_target) next_target = pv;
+                            }
+                            syms[write++] = s;
+                        }
+                        break;
+                    }
+                    const std::uint64_t v = get_value(syms[read], syms[read + 1u]);
+                    if (v == target) {
+                        if (write > 0u) {
+                            const std::uint64_t pv = get_value(syms[write - 1u], prod);
+                            if (pv < next_target) next_target = pv;
+                        }
+                        syms[write++] = prod;
+                        read += 2u;
+                        merged_once = true;
+                        prev_was_merge = true;
+                        continue;
+                    }
+                    if (write > 0u) {
+                        const std::uint64_t pv =
+                            prev_was_merge ? get_value(syms[write - 1u], syms[read]) : prev_pair_val;
+                        if (pv < next_target) next_target = pv;
+                    }
+                    syms[write++] = syms[read++];
+                    prev_pair_val = v;
+                    prev_was_merge = false;
+                } else {
+                    if (write > 0u) {
+                        const std::uint64_t pv =
+                            prev_was_merge ? get_value(syms[write - 1u], syms[read]) : prev_pair_val;
+                        if (pv < next_target) next_target = pv;
+                    }
+                    syms[write++] = syms[read++];
+                }
+            }
+            len = write;
+            target = next_target;
+        }
+        for (std::size_t i = 0; i < len; ++i) ids.push_back(unmap[syms[i]]);
+    }
+
+    void merge_hot_cold(std::string_view piece, ThreadScratch& scratch,
+                        std::vector<std::int32_t>& ids) const {
+        const std::size_t n = piece.size();
+        SEPPIA_CHECK(n <= 0x7FFFFFFFu, "BPE piece length exceeds 31-bit limit");
+        auto& entries = scratch.merge_entries;
+        auto& cold_keys = scratch.cold_keys;
+        auto& hot_heap = scratch.hot_heap;
+        entries.resize(n);
+        cold_keys.clear();
+        hot_heap.clear();
+        for (std::size_t i = 0; i < n; ++i) {
+            entries[i] = MergeEntry{
+                .rank = k_no_rank,
+                .left_sym = byte_internal[static_cast<unsigned char>(piece[i])],
+                .merged_sym = 0u,
+                .left_idx = static_cast<std::int32_t>(i) - 1,
+                .right_idx = (i + 1u < n) ? static_cast<std::int32_t>(i + 1u) : -1,
+            };
+        }
+        for (std::size_t i = 0; i + 1u < n; ++i) {
+            const std::uint64_t v = get_value(entries[i].left_sym, entries[i + 1u].left_sym);
+            if (v != k_no_merge) {
+                const auto rank = static_cast<std::uint32_t>(v >> 32U);
+                entries[i].rank = rank;
+                entries[i].merged_sym = static_cast<std::uint32_t>(v & k_id_mask);
+                cold_keys.push_back((static_cast<std::uint64_t>(rank) << 32U) | static_cast<std::uint32_t>(i));
+            }
+        }
+        std::sort(cold_keys.begin(), cold_keys.end());
+        std::size_t cold_pos = 0;
+        const auto heap_cmp = std::greater<std::uint64_t>{};
+        while (true) {
+            const bool has_cold = cold_pos < cold_keys.size();
+            const bool has_hot = !hot_heap.empty();
+            if (!has_cold && !has_hot) break;
+            std::uint64_t key = 0;
+            if (has_cold && (!has_hot || cold_keys[cold_pos] <= hot_heap.front())) {
+                key = cold_keys[cold_pos++];
+            } else {
+                std::pop_heap(hot_heap.begin(), hot_heap.end(), heap_cmp);
+                key = hot_heap.back();
+                hot_heap.pop_back();
+            }
+            const auto key_rank = static_cast<std::uint32_t>(key >> 32U);
+            const auto idx = static_cast<std::uint32_t>(key);
+            MergeEntry& left = entries[idx];
+            if (left.rank != key_rank) continue;
+            const std::int32_t ridx = left.right_idx;
+            MergeEntry& right = entries[static_cast<std::size_t>(ridx)];
+            left.left_sym = left.merged_sym;
+            left.rank = k_no_rank;
+            right.rank = k_no_rank;
+            const std::int32_t next_idx = right.right_idx;
+            left.right_idx = next_idx;
+            if (next_idx >= 0) entries[static_cast<std::size_t>(next_idx)].left_idx = static_cast<std::int32_t>(idx);
+            if (left.left_idx >= 0) {
+                MergeEntry& prev = entries[static_cast<std::size_t>(left.left_idx)];
+                const std::uint64_t pv = get_value(prev.left_sym, left.left_sym);
+                if (pv != k_no_merge) {
+                    const auto pr = static_cast<std::uint32_t>(pv >> 32U);
+                    prev.rank = pr;
+                    prev.merged_sym = static_cast<std::uint32_t>(pv & k_id_mask);
+                    hot_heap.push_back((static_cast<std::uint64_t>(pr) << 32U) |
+                                       static_cast<std::uint32_t>(left.left_idx));
+                    std::push_heap(hot_heap.begin(), hot_heap.end(), heap_cmp);
+                } else {
+                    prev.rank = k_no_rank;
+                }
+            }
+            if (next_idx >= 0) {
+                const std::uint64_t nv =
+                    get_value(left.left_sym, entries[static_cast<std::size_t>(next_idx)].left_sym);
+                if (nv != k_no_merge) {
+                    const auto nr = static_cast<std::uint32_t>(nv >> 32U);
+                    left.rank = nr;
+                    left.merged_sym = static_cast<std::uint32_t>(nv & k_id_mask);
+                    hot_heap.push_back((static_cast<std::uint64_t>(nr) << 32U) | idx);
+                    std::push_heap(hot_heap.begin(), hot_heap.end(), heap_cmp);
+                }
+            }
+        }
+        for (std::int32_t cur = 0; cur >= 0; cur = entries[static_cast<std::size_t>(cur)].right_idx) {
+            ids.push_back(unmap[entries[static_cast<std::size_t>(cur)].left_sym]);
+        }
+    }
 };
 
 void require(bool ok, const char* what) {
@@ -517,34 +922,6 @@ std::string byte_level_to_bytes(std::string_view token, const std::unordered_map
     return bytes;
 }
 
-std::uint64_t pair_key(std::int32_t left, std::int32_t right) noexcept {
-    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(left)) << 32U) | static_cast<std::uint32_t>(right);
-}
-
-struct BpeNode {
-    std::int32_t symbol = -1;
-    std::int32_t previous = -1;
-    std::int32_t next = -1;
-    std::uint32_t generation = 0;
-    bool live = true;
-};
-
-struct BpeCandidate {
-    std::int32_t rank = 0;
-    std::int32_t left = -1;
-    std::int32_t right = -1;
-    std::int32_t result = -1;
-    std::uint32_t left_generation = 0;
-    std::uint32_t right_generation = 0;
-};
-
-struct LaterBpeCandidate {
-    bool operator()(const BpeCandidate& lhs, const BpeCandidate& rhs) const noexcept {
-        if (lhs.rank != rhs.rank) return lhs.rank > rhs.rank;
-        return lhs.left > rhs.left;
-    }
-};
-
 std::optional<std::int32_t> read_gguf_token_id(const gguf::File& file, std::string_view key, std::size_t vocab_size) {
     if (const auto u = file.kv_u64(key)) {
         if (*u >= vocab_size) throw std::invalid_argument("gguf: out-of-range " + std::string(key));
@@ -580,9 +957,8 @@ std::vector<std::int32_t> read_gguf_token_types(const gguf::File& file, std::siz
     return {};
 }
 
-void insert_merge_pair(BpeMergeTable& merges, const StringIdMap& by_symbol, std::string_view left,
-                       std::string_view right, std::string& merged, std::int32_t rank,
-                       const char* prefix) {
+void append_raw_merge(std::vector<RawMerge>& out, const StringIdMap& by_symbol, std::string_view left,
+                      std::string_view right, std::string& merged, const char* prefix) {
     merged.clear();
     merged.reserve(left.size() + right.size());
     merged.append(left);
@@ -593,9 +969,7 @@ void insert_merge_pair(BpeMergeTable& merges, const StringIdMap& by_symbol, std:
     if (l == by_symbol.end() || r == by_symbol.end() || m == by_symbol.end()) {
         throw std::invalid_argument(std::string(prefix) + "merge references a symbol outside the vocabulary");
     }
-    if (!merges.insert(pair_key(l->second, r->second), rank, m->second)) {
-        throw std::invalid_argument(std::string(prefix) + "duplicate merge");
-    }
+    out.push_back(RawMerge{l->second, r->second, m->second});
 }
 
 void populate_byte_ids(std::array<std::int32_t, 256>& byte_ids, const StringIdMap& by_symbol,
@@ -681,13 +1055,15 @@ bool is_all_ascii(std::string_view s) noexcept {
 }  // namespace
 
 struct Tokenizer::Impl {
+    std::uint64_t epoch = g_next_tokenizer_epoch.fetch_add(1u, std::memory_order_relaxed);
     std::string vocab_arena;
     std::vector<std::uint32_t> token_offsets;
     std::size_t vocab_count = 0;
     std::vector<bool> special;
     std::vector<bool> added;
     FlatByteTable vocab_table;
-    BpeMergeTable merges;
+    BpeTables bpe;
+    mutable std::unique_ptr<std::atomic<std::uint8_t>[]> foldable;
     std::array<std::int32_t, 256> byte_ids{};
     std::size_t max_added_bytes = 0;
     std::vector<AddedToken> added_tokens;
@@ -746,79 +1122,210 @@ struct Tokenizer::Impl {
                 throw std::invalid_argument(dup_err);
             }
         }
+        if (!ignore_merges && !rank_bpe) {
+            foldable = std::make_unique<std::atomic<std::uint8_t>[]>(vocab_count);
+        }
     }
 
-    void encode_piece(std::string_view piece, std::vector<std::int32_t>& ids) const {
-        if (ignore_merges || piece.size() == 1u) {
-            const std::int32_t found = find_vocab(piece);
-            if (found >= 0) {
+    void run_merge_bpe(std::string_view piece, ThreadScratch& scratch,
+                       std::vector<std::int32_t>& ids) const {
+        if (!bpe.has_merges) {
+            for (const char ch : piece) ids.push_back(byte_ids[static_cast<unsigned char>(ch)]);
+            return;
+        }
+        const std::size_t n = piece.size();
+        const bool use_multipass = (n <= 8u) || (n <= 24u && is_all_ascii(piece));
+        if (use_multipass) {
+            bpe.merge_multipass(piece, scratch, ids);
+        } else {
+            bpe.merge_hot_cold(piece, scratch, ids);
+        }
+    }
+
+    void encode_rank_short(std::string_view piece, std::vector<std::int32_t>& ids) const {
+        constexpr std::int32_t k_max_rank = std::numeric_limits<std::int32_t>::max();
+        const std::size_t n = piece.size();
+        std::uint16_t starts[66];
+        std::int32_t ranks[66];
+        for (std::size_t i = 0; i <= n; ++i) starts[i] = static_cast<std::uint16_t>(i);
+        const char* data = piece.data();
+        const auto rank_pair = [&](std::size_t i) noexcept -> std::int32_t {
+            const std::int32_t id =
+                find_vocab(std::string_view(data + starts[i], static_cast<std::size_t>(starts[i + 2u] - starts[i])));
+            return id >= 0 ? id : k_max_rank;
+        };
+        std::size_t count = n;
+        for (std::size_t i = 0; i + 1u < count; ++i) ranks[i] = rank_pair(i);
+        ranks[count - 1u] = k_max_rank;
+        while (count > 1u) {
+            std::int32_t best_rank = k_max_rank;
+            std::size_t best_i = 0;
+            for (std::size_t i = 0; i + 1u < count; ++i) {
+                if (ranks[i] < best_rank) {
+                    best_rank = ranks[i];
+                    best_i = i;
+                }
+            }
+            if (best_rank == k_max_rank) break;
+            for (std::size_t i = best_i + 1u; i < count; ++i) starts[i] = starts[i + 1u];
+            for (std::size_t i = best_i + 1u; i + 1u < count; ++i) ranks[i] = ranks[i + 1u];
+            --count;
+            ranks[best_i] = (best_i + 1u < count) ? rank_pair(best_i) : k_max_rank;
+            if (best_i > 0u) ranks[best_i - 1u] = rank_pair(best_i - 1u);
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t seg_len = static_cast<std::size_t>(starts[i + 1u] - starts[i]);
+            if (seg_len == 1u) {
+                ids.push_back(byte_ids[static_cast<unsigned char>(data[starts[i]])]);
+            } else {
+                ids.push_back(find_vocab(std::string_view(data + starts[i], seg_len)));
+            }
+        }
+    }
+
+    void encode_rank_long(std::string_view piece, ThreadScratch& scratch,
+                          std::vector<std::int32_t>& ids) const {
+        const std::size_t n = piece.size();
+        SEPPIA_CHECK(n <= 0x7FFFFFFFu, "rank BPE piece length exceeds 31-bit limit");
+        auto& entries = scratch.rank_entries;
+        auto& cold_keys = scratch.cold_keys;
+        auto& hot_heap = scratch.hot_heap;
+        entries.resize(n);
+        cold_keys.clear();
+        hot_heap.clear();
+        const char* data = piece.data();
+        for (std::size_t i = 0; i < n; ++i) {
+            entries[i] = RankEntry{
+                .start = static_cast<std::uint32_t>(i),
+                .end = static_cast<std::uint32_t>(i + 1u),
+                .rank = k_no_rank,
+                .left_idx = static_cast<std::int32_t>(i) - 1,
+                .right_idx = (i + 1u < n) ? static_cast<std::int32_t>(i + 1u) : -1,
+            };
+        }
+        for (std::size_t i = 0; i + 1u < n; ++i) {
+            const std::int32_t id = find_vocab(std::string_view(data + i, 2u));
+            if (id >= 0) {
+                const auto rank = static_cast<std::uint32_t>(id);
+                entries[i].rank = rank;
+                cold_keys.push_back((static_cast<std::uint64_t>(rank) << 32U) | static_cast<std::uint32_t>(i));
+            }
+        }
+        std::sort(cold_keys.begin(), cold_keys.end());
+        std::size_t cold_pos = 0;
+        const auto heap_cmp = std::greater<std::uint64_t>{};
+        while (true) {
+            const bool has_cold = cold_pos < cold_keys.size();
+            const bool has_hot = !hot_heap.empty();
+            if (!has_cold && !has_hot) break;
+            std::uint64_t key = 0;
+            if (has_cold && (!has_hot || cold_keys[cold_pos] <= hot_heap.front())) {
+                key = cold_keys[cold_pos++];
+            } else {
+                std::pop_heap(hot_heap.begin(), hot_heap.end(), heap_cmp);
+                key = hot_heap.back();
+                hot_heap.pop_back();
+            }
+            const auto key_rank = static_cast<std::uint32_t>(key >> 32U);
+            const auto idx = static_cast<std::uint32_t>(key);
+            RankEntry& left = entries[idx];
+            if (left.rank != key_rank) continue;
+            const std::int32_t ridx = left.right_idx;
+            RankEntry& right = entries[static_cast<std::size_t>(ridx)];
+            left.end = right.end;
+            left.rank = k_no_rank;
+            right.rank = k_no_rank;
+            const std::int32_t next_idx = right.right_idx;
+            left.right_idx = next_idx;
+            if (next_idx >= 0) entries[static_cast<std::size_t>(next_idx)].left_idx = static_cast<std::int32_t>(idx);
+            if (left.left_idx >= 0) {
+                RankEntry& prev = entries[static_cast<std::size_t>(left.left_idx)];
+                const std::int32_t pid =
+                    find_vocab(std::string_view(data + prev.start, static_cast<std::size_t>(left.end - prev.start)));
+                if (pid >= 0) {
+                    const auto pr = static_cast<std::uint32_t>(pid);
+                    prev.rank = pr;
+                    hot_heap.push_back((static_cast<std::uint64_t>(pr) << 32U) |
+                                       static_cast<std::uint32_t>(left.left_idx));
+                    std::push_heap(hot_heap.begin(), hot_heap.end(), heap_cmp);
+                } else {
+                    prev.rank = k_no_rank;
+                }
+            }
+            if (next_idx >= 0) {
+                const std::uint32_t next_end = entries[static_cast<std::size_t>(next_idx)].end;
+                const std::int32_t nid =
+                    find_vocab(std::string_view(data + left.start, static_cast<std::size_t>(next_end - left.start)));
+                if (nid >= 0) {
+                    const auto nr = static_cast<std::uint32_t>(nid);
+                    left.rank = nr;
+                    hot_heap.push_back((static_cast<std::uint64_t>(nr) << 32U) | idx);
+                    std::push_heap(hot_heap.begin(), hot_heap.end(), heap_cmp);
+                }
+            }
+        }
+        for (std::int32_t cur = 0; cur >= 0; cur = entries[static_cast<std::size_t>(cur)].right_idx) {
+            const RankEntry& e = entries[static_cast<std::size_t>(cur)];
+            const std::size_t seg_len = static_cast<std::size_t>(e.end - e.start);
+            if (seg_len == 1u) {
+                ids.push_back(byte_ids[static_cast<unsigned char>(data[e.start])]);
+            } else {
+                ids.push_back(find_vocab(std::string_view(data + e.start, seg_len)));
+            }
+        }
+    }
+
+    void encode_piece(std::string_view piece, ThreadScratch& scratch,
+                      std::vector<std::int32_t>& ids) const {
+        if (piece.size() == 1u) {
+            ids.push_back(byte_ids[static_cast<unsigned char>(piece[0])]);
+            return;
+        }
+        const std::int32_t found = find_vocab(piece);
+        if (found >= 0) {
+            if (ignore_merges || rank_bpe) {
                 ids.push_back(found);
                 return;
             }
+            const std::uint8_t st = foldable[static_cast<std::size_t>(found)].load(std::memory_order_relaxed);
+            if (st == 1u) {
+                ids.push_back(found);
+                return;
+            }
+            if (st == 0u) {
+                const std::size_t start_size = ids.size();
+                run_merge_bpe(piece, scratch, ids);
+                const std::size_t emitted = ids.size() - start_size;
+                const bool is_foldable = (emitted == 1u && ids[start_size] == found);
+                foldable[static_cast<std::size_t>(found)].store(is_foldable ? 1u : 2u,
+                                                                std::memory_order_relaxed);
+                if (!is_foldable && piece.size() <= 15u && emitted >= 1u && emitted <= 4u) {
+                    scratch.word_cache.insert(piece, ids.data() + start_size, emitted);
+                }
+                return;
+            }
         }
-        std::vector<BpeNode> nodes(piece.size());
-        for (std::size_t i = 0; i < piece.size(); ++i) {
-            nodes[i] = BpeNode{.symbol = byte_ids[static_cast<unsigned char>(piece[i])],
-                               .previous = static_cast<std::int32_t>(i) - 1,
-                               .next = i + 1 == piece.size() ? -1 : static_cast<std::int32_t>(i + 1)};
-        }
-        std::priority_queue<BpeCandidate, std::vector<BpeCandidate>, LaterBpeCandidate> queue;
-        std::string merged;
-        const auto push_candidate = [&](std::int32_t left) {
-            if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) return;
-            const std::int32_t right = nodes[static_cast<std::size_t>(left)].next;
-            if (right < 0) return;
-            const std::int32_t ls = nodes[static_cast<std::size_t>(left)].symbol;
-            const std::int32_t rs = nodes[static_cast<std::size_t>(right)].symbol;
-            std::int32_t rank = -1;
-            std::int32_t result = -1;
-            if (rank_bpe) {
-                const std::string_view lb = token_view(ls);
-                const std::string_view rb = token_view(rs);
-                merged.clear();
-                merged.reserve(lb.size() + rb.size());
-                merged.append(lb);
-                merged.append(rb);
-                const std::int32_t id = find_vocab(merged);
-                if (id < 0) return;
-                rank = id;
-                result = id;
+        if (piece.size() <= 15u && scratch.word_cache.lookup(piece, ids)) return;
+        const std::size_t start_size = ids.size();
+        if (rank_bpe) {
+            if (piece.size() <= 64u) {
+                encode_rank_short(piece, ids);
             } else {
-                const auto* rule = merges.find(pair_key(ls, rs));
-                if (rule == nullptr) return;
-                rank = rule->rank;
-                result = rule->result;
+                encode_rank_long(piece, scratch, ids);
             }
-            queue.push(BpeCandidate{rank, left, right, result,
-                                    nodes[static_cast<std::size_t>(left)].generation,
-                                    nodes[static_cast<std::size_t>(right)].generation});
-        };
-        for (std::size_t i = 0; i + 1 < nodes.size(); ++i) push_candidate(static_cast<std::int32_t>(i));
-        while (!queue.empty()) {
-            const BpeCandidate c = queue.top();
-            queue.pop();
-            BpeNode& left = nodes[static_cast<std::size_t>(c.left)];
-            BpeNode& right = nodes[static_cast<std::size_t>(c.right)];
-            if (!left.live || !right.live || left.next != c.right || left.generation != c.left_generation ||
-                right.generation != c.right_generation) {
-                continue;
-            }
-            left.symbol = c.result;
-            ++left.generation;
-            left.next = right.next;
-            right.live = false;
-            ++right.generation;
-            if (left.next >= 0) nodes[static_cast<std::size_t>(left.next)].previous = c.left;
-            push_candidate(left.previous);
-            push_candidate(c.left);
+        } else {
+            run_merge_bpe(piece, scratch, ids);
         }
-        for (std::int32_t n = nodes.empty() ? -1 : 0; n >= 0; n = nodes[static_cast<std::size_t>(n)].next) {
-            ids.push_back(nodes[static_cast<std::size_t>(n)].symbol);
+        const std::size_t emitted = ids.size() - start_size;
+        if (piece.size() <= 15u && emitted >= 1u && emitted <= 4u) {
+            scratch.word_cache.insert(piece, ids.data() + start_size, emitted);
         }
     }
 
-    void encode_ordinary(std::string_view text, std::vector<std::int32_t>& ids) const {
+    void encode_ordinary_with_scratch(std::string_view text, ThreadScratch& scratch,
+                                      std::vector<std::int32_t>& ids) const {
         if (text.empty()) return;
+        scratch.word_cache.ensure_epoch(epoch);
         const bool ascii = is_all_ascii(text);
         if (split_rule == SplitRule::tekken_v15 && !ascii && !uni::is_valid_utf8(text)) {
             std::size_t off = 0;
@@ -833,7 +1340,7 @@ struct Tokenizer::Impl {
                     valid_end += static_cast<std::size_t>(len);
                 }
                 if (valid_end > off) {
-                    encode_ordinary(text.substr(off, valid_end - off), ids);
+                    encode_ordinary_with_scratch(text.substr(off, valid_end - off), scratch, ids);
                     off = valid_end;
                 } else {
                     ids.push_back(byte_ids[static_cast<unsigned char>(text[off])]);
@@ -842,23 +1349,29 @@ struct Tokenizer::Impl {
             }
             return;
         }
-        std::string normalized;
         if (nfc_normalize && !ascii) {
-            normalized = uni::normalize_nfc(text);
-            text = normalized;
+            scratch.nfc_buf = uni::normalize_nfc(text);
+            text = scratch.nfc_buf;
         }
         struct EmitCtx {
             const Impl* self;
+            ThreadScratch* scratch;
             std::vector<std::int32_t>* out;
         };
-        EmitCtx ctx{this, &ids};
+        EmitCtx ctx{this, &scratch, &ids};
         scan_pieces(
             text, split_rule,
             [](void* raw, std::span<const std::string_view> pieces) {
                 auto* c = static_cast<EmitCtx*>(raw);
-                for (const std::string_view piece : pieces) c->self->encode_piece(piece, *c->out);
+                for (const std::string_view piece : pieces) {
+                    c->self->encode_piece(piece, *c->scratch, *c->out);
+                }
             },
             &ctx);
+    }
+
+    void encode_ordinary(std::string_view text, std::vector<std::int32_t>& ids) const {
+        encode_ordinary_with_scratch(text, tl_scratch, ids);
     }
 };
 
@@ -1171,9 +1684,9 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     impl->added_buckets.build(impl->added_tokens);
 
     const Json& merges = model.at("merges");
-    impl->merges.reset(merges.size());
+    std::vector<RawMerge> raw_merges;
+    raw_merges.reserve(merges.size());
     std::string merged;
-    std::int32_t rank = 0;
     for (const Json& item : merges) {
         std::string_view left;
         std::string_view right;
@@ -1187,9 +1700,10 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
             left = pair.substr(0, space);
             right = pair.substr(space + 1);
         }
-        insert_merge_pair(impl->merges, by_symbol, left, right, merged, rank++, "tokenizer.json: ");
+        append_raw_merge(raw_merges, by_symbol, left, right, merged, "tokenizer.json: ");
     }
     populate_byte_ids(impl->byte_ids, by_symbol, b2c, "tokenizer.json: ");
+    impl->bpe.build(raw_merges, impl->byte_ids, impl->vocab_count, "tokenizer.json: ");
     return Tokenizer(std::move(impl));
 }
 
@@ -1266,23 +1780,22 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
     impl->build_vocab_storage(raw_tokens, in_vocab, false, "");
     impl->added_buckets.build(impl->added_tokens);
 
+    std::vector<RawMerge> raw_merges;
     if (const auto* merges = file.kv_string_array("tokenizer.ggml.merges")) {
-        impl->merges.reset(merges->size());
+        raw_merges.reserve(merges->size());
         std::string merged;
-        std::int32_t rank = 0;
         for (const std::string& pair : *merges) {
             const std::string_view sv(pair);
             const std::size_t space = sv.find(' ');
             if (space == std::string_view::npos) throw std::invalid_argument("gguf: malformed merge");
             const std::string_view left = sv.substr(0, space);
             const std::string_view right = sv.substr(space + 1);
-            insert_merge_pair(impl->merges, by_symbol, left, right, merged, rank++, "gguf: ");
+            append_raw_merge(raw_merges, by_symbol, left, right, merged, "gguf: ");
         }
-    } else {
-        impl->merges.reset(0);
     }
 
     populate_byte_ids(impl->byte_ids, by_symbol, b2c, "gguf: ");
+    impl->bpe.build(raw_merges, impl->byte_ids, impl->vocab_count, "gguf: ");
     return Tokenizer(std::move(impl));
 }
 
