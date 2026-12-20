@@ -134,6 +134,16 @@ Full playbooks for every persona live in `docs/HOUSE/`. Follow the track that ma
   - **New model or production launch:** Run `THE_SEGFAULT_BUTCHER` live torture tests (concurrency, aborts, bad inputs, leaks) before shipping.
 - **Every PR:** Save the new benchmark receipt in your local bench ledger (`INDEX.md`) so future passes reuse it as `BEFORE`, and put simple **BEFORE → AFTER** headline numbers right at the top of the PR description.
 
+### Wave Planning & Parallel Delegation
+
+For multi-feature, multi-bug, or perf-wave requests, organize work into **Waves** before spawning workers:
+
+- **One Wave = One PR & One Cohesive Goal (`A`, `B`, `C`, ...):** Group work by one clear goal (`1` feature, `1` new model family, `1` bugfix cluster, or `1` perf wave — keep release bugfixes separate from unrelated features, and never use sub-letter soup like `Wave 1A` / `M3` / `T4`).
+- **Scoped Atomic Tasks (`A1`, `A2`, ...):** Break each Wave into small, bisectable commits (`1` bugfix, `1` optimization, or `1` clean phase). Commit local/CPU/4090 tasks **only after** their fast gate passes; for cloud-only tasks (e.g., `sm_120` 5090), commit locally after `0`-spill compile, then A/B each inside **one** short pod session and drop losers via `rebase -i` before pushing.
+- **Disjoint Concurrent Waves:** Run Waves concurrently (one subagent + NVMe worktree per Wave) only when edited files are disjoint (carve-out: non-adjacent append-only lines in `CMakeLists.txt` / `registry.cpp` / test lists) **and** no Wave consumes headers/APIs modified by another concurrent Wave. If Wave `D` depends on Wave `B`, either pre-run `D`'s standalone-buildable disjoint tasks (`D1`, `D2`, ...) unmerged in `wt-D` and rebase after `B` merges, or defer `D` to `NEXT` when its disjoint prefix is trivial (`< 20` LOC).
+- **Fast Per-Task Gate, One Final Verification:** Gate each task (`A1`, `A2`, ...) with a `30–90s` targeted build + test/A/B on the cheapest machine that exercises it (CPU or local 4090/3090 first). Run the full multi-GPU sweep + `truetok` + `BIG_CHIEF_UNSLOP` **once** on the final stacked Wave SHA.
+- **How to Present the Plan:** Show (1) a short **ASCII concurrency diagram (`NOW` vs `NEXT`)** and (2) **one scannable 2-column table** (`ID` | `Goal & Scoped Tasks`, with a bold 1-line Wave header `[Goal · NOW/NEXT · Final Gate]` followed by 1 crisp line per task `[ID: action · paths · fast gate]` — no walls of text).
+
 ## Pre-Code and Test Discipline
 
 - Inspect actual current code paths, default values, metadata, and callers before editing rather than trusting prior summaries.
