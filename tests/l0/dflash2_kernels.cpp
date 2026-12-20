@@ -293,7 +293,10 @@ void test_selector_walk(GpuContext& ctx) {
                 const double t =
                     tc.first > 0.0f
                         ? static_cast<double>(tc.first) *
-                              std::clamp<double>(k_draft_temp_scale + s * k_slot_tau_slope, 0.05, 4.0)
+                              std::clamp<double>(static_cast<double>(k_draft_temp_scale) +
+                                                     static_cast<double>(s) *
+                                                         static_cast<double>(k_slot_tau_slope),
+                                                 0.05, 4.0)
                         : 1.0;
                 SEPPIA_TEST_NEAR(conf[s], top1_softmax_prob(ref_greedy.scores, s, top_k, t), 1e-3);
             }
@@ -371,7 +374,10 @@ void test_selector_walk(GpuContext& ctx) {
                 });
                 std::vector<double> rp(top_k, 0.0);
                 const double t_slot =
-                    std::clamp<double>(k_draft_temp_scale + s * k_slot_tau_slope, 0.05, 4.0);
+                    std::clamp<double>(static_cast<double>(k_draft_temp_scale) +
+                                           static_cast<double>(s) *
+                                               static_cast<double>(k_slot_tau_slope),
+                                       0.05, 4.0);
                 double z = 0.0, cdf = 0.0, z2 = 0.0;
                 for (int c = 0; c < 10; ++c) {
                     rp[c] = std::exp((sc[c].first - sc[0].first) / t_slot);

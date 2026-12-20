@@ -311,18 +311,18 @@ Config parse_config_gguf(const gguf::File& file) {
                      "dflash2: GGUF dflash.target_layers entry out of 1-based range");
         cfg.target_layer_ids.push_back(static_cast<int>(raw_id - 1));
     };
-    if (const auto* v = std::get_if<std::vector<int32_t>>(&layers_arr->data)) {
-        cfg.target_layer_ids.reserve(v->size());
-        for (int32_t id : *v) push_one_based_layer(id);
-    } else if (const auto* v = std::get_if<std::vector<uint32_t>>(&layers_arr->data)) {
-        cfg.target_layer_ids.reserve(v->size());
-        for (uint32_t id : *v) push_one_based_layer(static_cast<int64_t>(id));
-    } else if (const auto* v = std::get_if<std::vector<int64_t>>(&layers_arr->data)) {
-        cfg.target_layer_ids.reserve(v->size());
-        for (int64_t id : *v) push_one_based_layer(id);
-    } else if (const auto* v = std::get_if<std::vector<uint64_t>>(&layers_arr->data)) {
-        cfg.target_layer_ids.reserve(v->size());
-        for (uint64_t id : *v) {
+    if (const auto* v_i32 = std::get_if<std::vector<int32_t>>(&layers_arr->data)) {
+        cfg.target_layer_ids.reserve(v_i32->size());
+        for (int32_t id : *v_i32) push_one_based_layer(id);
+    } else if (const auto* v_u32 = std::get_if<std::vector<uint32_t>>(&layers_arr->data)) {
+        cfg.target_layer_ids.reserve(v_u32->size());
+        for (uint32_t id : *v_u32) push_one_based_layer(static_cast<int64_t>(id));
+    } else if (const auto* v_i64 = std::get_if<std::vector<int64_t>>(&layers_arr->data)) {
+        cfg.target_layer_ids.reserve(v_i64->size());
+        for (int64_t id : *v_i64) push_one_based_layer(id);
+    } else if (const auto* v_u64 = std::get_if<std::vector<uint64_t>>(&layers_arr->data)) {
+        cfg.target_layer_ids.reserve(v_u64->size());
+        for (uint64_t id : *v_u64) {
             SEPPIA_CHECK(id <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
                          "dflash2: GGUF dflash.target_layers entry overflows int");
             push_one_based_layer(static_cast<int64_t>(id));
@@ -357,14 +357,14 @@ Config parse_config_gguf(const gguf::File& file) {
                          "dflash2: GGUF dflash.no_rope_layers index out of range");
             cfg.layer_uses_rope[static_cast<std::size_t>(idx)] = 0u;
         };
-        if (const auto* v = std::get_if<std::vector<int32_t>>(&nr->data)) {
-            for (int32_t id : *v) clear_rope(id);
-        } else if (const auto* v = std::get_if<std::vector<uint32_t>>(&nr->data)) {
-            for (uint32_t id : *v) clear_rope(static_cast<int64_t>(id));
-        } else if (const auto* v = std::get_if<std::vector<int64_t>>(&nr->data)) {
-            for (int64_t id : *v) clear_rope(id);
-        } else if (const auto* v = std::get_if<std::vector<uint64_t>>(&nr->data)) {
-            for (uint64_t id : *v) clear_rope(static_cast<int64_t>(id));
+        if (const auto* nr_i32 = std::get_if<std::vector<int32_t>>(&nr->data)) {
+            for (int32_t id : *nr_i32) clear_rope(id);
+        } else if (const auto* nr_u32 = std::get_if<std::vector<uint32_t>>(&nr->data)) {
+            for (uint32_t id : *nr_u32) clear_rope(static_cast<int64_t>(id));
+        } else if (const auto* nr_i64 = std::get_if<std::vector<int64_t>>(&nr->data)) {
+            for (int64_t id : *nr_i64) clear_rope(id);
+        } else if (const auto* nr_u64 = std::get_if<std::vector<uint64_t>>(&nr->data)) {
+            for (uint64_t id : *nr_u64) clear_rope(static_cast<int64_t>(id));
         }
     }
 
