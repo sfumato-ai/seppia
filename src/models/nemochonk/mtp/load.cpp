@@ -147,9 +147,14 @@ bool can_pack_mtp_dense_body(const weights::Dense& src) noexcept {
     }
 }
 
-weights::Dense pack_mtp_body_dense(const NemochonkRuntime& rt, cuda::Heap& dst_heap,
-                                   const weights::Dense& src, Stream stream) {
-    if (!can_pack_mtp_dense_body(src)) return src;
+bool storage_packable_mtp_body(weights::Storage st) noexcept {
+    return weights::is_float_storage(st) || st == weights::Storage::fp8_e4m3 ||
+           st == weights::Storage::q8_0;
+}
+
+std::optional<weights::Dense> pack_mtp_body_dense(const NemochonkRuntime& rt, cuda::Heap& dst_heap,
+                                                  const weights::Dense& src, Stream stream) {
+    if (!can_pack_mtp_dense_body(src)) return std::nullopt;
     if (rt.facts().has_block_scaled_mma || rt.facts().cc_major >= 12) {
         const std::size_t elems = static_cast<std::size_t>(src.rows) *
                                   static_cast<std::size_t>(src.cols);
@@ -200,7 +205,7 @@ weights::Dense pack_mtp_body_dense(const NemochonkRuntime& rt, cuda::Heap& dst_h
             return out;
         }
     }
-    return src;
+    return std::nullopt;
 }
 
 void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) {
@@ -354,12 +359,16 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
     auto alloc_gpu = [&](std::size_t bytes) -> void* { return w->heap.alloc(bytes, k_align); };
     auto load_dense_or_exl3 = [&](std::string_view canon,
                                   std::initializer_list<std::string> fallbacks, int rows,
-                                  int cols, bool allow_quant = true) -> weights::Dense {
-        if (quantize_body && allow_quant) {
-            cuda::Heap raw_tmp = cuda::Heap::make_fallback();
-            const weights::Dense raw = load_dense_into(raw_tmp, canon, fallbacks, rows, cols);
-            if (can_pack_mtp_dense_body(raw)) {
-                return pack_mtp_body_dense(rt, w->heap, raw, stream);
+                                  int cols) -> weights::Dense {
+        if (quantize_body && (cols % 32) == 0 && cols > 0 && rows > 0) {
+            if (const auto* ti = find_canon_or(canon, fallbacks);
+                ti != nullptr && storage_packable_mtp_body(ti->storage)) {
+                cuda::Heap raw_tmp = cuda::Heap::make_fallback();
+                const weights::Dense raw = load_dense_into(raw_tmp, canon, fallbacks, rows, cols);
+                if (auto packed = pack_mtp_body_dense(rt, w->heap, raw, stream);
+                    packed.has_value()) {
+                    return *packed;
+                }
             }
         }
         return load_dense_into(w->heap, canon, fallbacks, rows, cols);
@@ -484,8 +493,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
         cuda::sync_setup(stream);
         for (std::size_t r = 0; r < w->dsa.in_proj.runs.size(); ++r) {
             weights::Dense& run = w->dsa.in_proj.runs[r];
-            if (can_pack_mtp_dense_body(run)) {
-                run = pack_mtp_body_dense(rt, w->heap, run, stream);
+            if (auto packed = pack_mtp_body_dense(rt, w->heap, run, stream); packed.has_value()) {
+                run = *packed;
             } else {
                 std::vector<std::pair<weights::Dense, bool>> single{{run, true}};
                 std::vector<std::vector<uint8_t>> no_scales(1);

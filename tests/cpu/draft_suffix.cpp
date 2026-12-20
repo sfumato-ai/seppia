@@ -11,9 +11,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1071,20 +1073,28 @@ void test_consensus_suffix_tier0_tier1_tier2() {
         shared_idx.append(0, base);
         constexpr int k_threads = 8;
         std::barrier sync_point(k_threads);
+        std::mutex err_mu;
+        std::exception_ptr err;
         std::vector<std::thread> threads;
         threads.reserve(k_threads);
         for (int t = 0; t < k_threads; ++t) {
             threads.emplace_back([&]() {
                 sync_point.arrive_and_wait();
-                const std::array<int32_t, 2> nd = {33, 44};
-                for (int r = 0; r < 64; ++r) {
-                    const draft::SuffixMatch ext = shared_idx.lookup_with_extra(nd, 4, true);
-                    SEPPIA_TEST_EQ(ext.count, 3);
-                    SEPPIA_TEST_EQ(ext.tokens[0], 55);
+                try {
+                    const std::array<int32_t, 2> nd = {33, 44};
+                    for (int r = 0; r < 64; ++r) {
+                        const draft::SuffixMatch ext = shared_idx.lookup_with_extra(nd, 4, true);
+                        SEPPIA_TEST_EQ(ext.count, 3);
+                        SEPPIA_TEST_EQ(ext.tokens[0], 55);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err) err = std::current_exception();
                 }
             });
         }
         for (auto& th : threads) th.join();
+        if (err) std::rethrow_exception(err);
     }
 }
 

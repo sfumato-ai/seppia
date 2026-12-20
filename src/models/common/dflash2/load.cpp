@@ -811,7 +811,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     fc_ = make_linear_desc(hidden, tap_cols, format_spec.fc, &facts_, &paths_);
     fc_.w = load_dense_matrix(bundle, "fc.weight", hidden, tap_cols, ctx_proj_fmt, heap_, stage,
                               uploader, stream);
-    fc_.w.cols = tap_cols;
     hidden_norm_ = {
         load_bf16_tensor(bundle, require_tensor(bundle, "hidden_norm.weight"), {hidden}, heap_,
                          uploader, stream),

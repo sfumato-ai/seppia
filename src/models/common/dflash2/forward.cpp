@@ -500,19 +500,23 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
             run_draft_pass(c, active_tier_, true);
         }
     } else if (use_cuda_graphs_ && graph_ready_) {
-        auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
-        if (!g.is_ready()) {
-            g.capture(stream, [this, stream]() {
-                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                run_draft_pass(c, active_tier_, false);
-            });
-            g.instantiate(stream);
-        }
-        g.launch(stream);
+        launch_draft_graph(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_draft_pass(c, active_tier_, false);
     }
+}
+
+void DFlash2::launch_draft_graph(Stream stream) {
+    auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
+    if (!g.is_ready()) {
+        g.capture(stream, [this, stream]() {
+            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+            run_draft_pass(c, active_tier_, false);
+        });
+        g.instantiate(stream);
+    }
+    g.launch(stream);
 }
 
 void DFlash2::rebuild_hot_mask() noexcept {
@@ -682,15 +686,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             ensure_tree_graph(stream);
             draft_tree_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
         } else {
-            auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
-            if (!g.is_ready()) {
-                g.capture(stream, [this, stream]() {
-                    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                    run_draft_pass(c, active_tier_, false);
-                });
-                g.instantiate(stream);
-            }
-            g.launch(stream);
+            launch_draft_graph(stream);
         }
         length_ = next_pos;
         return make_proposal(raw_temp > 0.0f);
@@ -761,15 +757,7 @@ int DFlash2::cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_o
                         sampling_top_p_, seed, 0.0f, tree_depth_decay_, tree_max_width_, {},
                         static_cast<int64_t>(rope_offset));
     if (use_cuda_graphs_ && graph_ready_) {
-        auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
-        if (!g.is_ready()) {
-            g.capture(stream, [this, stream]() {
-                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                run_draft_pass(c, active_tier_, false);
-            });
-            g.instantiate(stream);
-        }
-        g.launch(stream);
+        launch_draft_graph(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_draft_pass(c, active_tier_, false);

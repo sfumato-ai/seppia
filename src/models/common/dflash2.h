@@ -283,6 +283,7 @@ class DFlash2 final : public draft::Drafter {
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
     void ensure_tree_graph(Stream stream);
+    void launch_draft_graph(Stream stream);
 
     Config cfg_{};
     gpu::Facts facts_{};

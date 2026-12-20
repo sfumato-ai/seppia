@@ -8,7 +8,9 @@
 #include <barrier>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -383,21 +385,29 @@ void test_draft_policy_live_breakeven_and_mt() {
 
     constexpr int k_threads = 8;
     std::barrier sync_point(k_threads);
+    std::mutex err_mu;
+    std::exception_ptr err;
     std::vector<std::thread> threads;
     threads.reserve(k_threads);
     for (int t = 0; t < k_threads; ++t) {
         threads.emplace_back([&, t]() {
             sync_point.arrive_and_wait();
-            draft::DraftPolicy local = p;
-            for (int r = 0; r < 64; ++r) {
-                local.observe_batch_plain_round(4, 10.0 + 0.01 * t);
-                local.observe_batch_spec_round(4, 9, 12.0);
-                SEPPIA_TEST_CHECK(!local.is_batch_spec_paused());
-                SEPPIA_TEST_CHECK(local.choose_batch_tree_nodes(4, 6, true) == 4);
+            try {
+                draft::DraftPolicy local = p;
+                for (int r = 0; r < 64; ++r) {
+                    local.observe_batch_plain_round(4, 10.0 + 0.01 * t);
+                    local.observe_batch_spec_round(4, 9, 12.0);
+                    SEPPIA_TEST_CHECK(!local.is_batch_spec_paused());
+                    SEPPIA_TEST_CHECK(local.choose_batch_tree_nodes(4, 6, true) == 4);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
             }
         });
     }
     for (auto& th : threads) th.join();
+    if (err) std::rethrow_exception(err);
 }
 
 void test_mle_depth_controller_and_mt() {
@@ -430,20 +440,28 @@ void test_mle_depth_controller_and_mt() {
 
     constexpr int k_threads = 8;
     std::barrier sync_point(k_threads);
+    std::mutex err_mu;
+    std::exception_ptr err;
     std::vector<std::thread> threads;
     threads.reserve(k_threads);
     for (int t = 0; t < k_threads; ++t) {
         threads.emplace_back([&, t]() {
             sync_point.arrive_and_wait();
-            draft::MleDepthController local{};
-            for (int r = 0; r < 64; ++r) {
-                local.observe(3, (t + r) % 4);
-                const int kd = local.choose_depth(3, 1, 4096, false);
-                SEPPIA_TEST_CHECK(kd >= 0 && kd <= 3);
+            try {
+                draft::MleDepthController local{};
+                for (int r = 0; r < 64; ++r) {
+                    local.observe(3, (t + r) % 4);
+                    const int kd = local.choose_depth(3, 1, 4096, false);
+                    SEPPIA_TEST_CHECK(kd >= 0 && kd <= 3);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!err) err = std::current_exception();
             }
         });
     }
     for (auto& th : threads) th.join();
+    if (err) std::rethrow_exception(err);
 }
 
 void test_spec_policy_warm_hysteresis_and_reset() {

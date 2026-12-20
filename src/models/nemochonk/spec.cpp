@@ -609,7 +609,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 : nullptr;
         const bool next_wants_spec = (spec_policy == nullptr) || spec_policy->should_speculate();
         if (use_taps) {
-            if (will_terminate) {
+            if (will_terminate || !next_wants_spec) {
                 drafter.finish_round(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(keep_acc)),
                     nullptr, round_taps_dev, round_pos + 1, s);
@@ -623,7 +623,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)),
                     nullptr, round_taps_dev, round_pos + 1, sampling.temperature,
                     rng.seed + rng.counter, s);
-                have_pending_prop = next_wants_spec;
+                have_pending_prop = true;
             }
             drafter_in_sync = true;
         } else if (next_wants_spec) {

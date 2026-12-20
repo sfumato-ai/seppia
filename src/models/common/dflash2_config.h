@@ -325,7 +325,6 @@ Config parse_config_json(std::string_view json_text);
 Config parse_config_gguf(const gguf::File& file);
 Config load_config(const std::filesystem::path& checkpoint_path);
 std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path);
-std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path);
 bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,

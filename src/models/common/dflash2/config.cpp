@@ -363,6 +363,8 @@ Config parse_config_gguf(const gguf::File& file) {
             for (uint32_t id : *v) clear_rope(static_cast<int64_t>(id));
         } else if (const auto* v = std::get_if<std::vector<int64_t>>(&nr->data)) {
             for (int64_t id : *v) clear_rope(id);
+        } else if (const auto* v = std::get_if<std::vector<uint64_t>>(&nr->data)) {
+            for (uint64_t id : *v) clear_rope(static_cast<int64_t>(id));
         }
     }
 
@@ -490,14 +492,6 @@ std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesyst
     if (!std::filesystem::is_directory(path, ec)) return std::nullopt;
     if (std::filesystem::is_regular_file(path / "config.json", ec)) return path;
     return std::nullopt;
-}
-
-std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path) {
-    const auto resolved = resolve_checkpoint_path(path);
-    if (!resolved.has_value()) return std::nullopt;
-    std::error_code ec;
-    if (!std::filesystem::is_directory(*resolved, ec)) return std::nullopt;
-    return resolved;
 }
 
 bool is_dflash2_checkpoint(const std::filesystem::path& path) {

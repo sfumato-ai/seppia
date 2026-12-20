@@ -3,11 +3,13 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/memory.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/q8_quant.cuh"
+#include "seppia/kv.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -555,8 +557,10 @@ compact_taps_rows_bf16_kernel(const uint2* __restrict__ src_taps, uint2* __restr
 }
 
 struct CompactQsaPoolsArg {
-    uint8_t* pools[16];
+    uint8_t* pools[kv::k_max_full_visits];
 };
+
+static_assert(kernels::attn::k_kv_page_tokens == 16);
 
 __global__ void __launch_bounds__(128)
 compact_qsa_idx_pool_kernel(CompactQsaPoolsArg pools_arg, int64_t pos0, int head_dim,
@@ -568,21 +572,26 @@ compact_qsa_idx_pool_kernel(CompactQsaPoolsArg pools_arg, int64_t pos0, int head
     if (tid >= head_dim || count <= 1) return;
     uint8_t* pool = nullptr;
 #pragma unroll
-    for (int l = 0; l < 16; ++l) {
+    for (int l = 0; l < kv::k_max_full_visits; ++l) {
         if (l == layer) pool = pools_arg.pools[l];
     }
     if (pool == nullptr) return;
     auto phys_pos = [&](int64_t logical) -> int64_t {
+        if (logical < 0) return -1;
         if (block_table == nullptr || max_pages <= 0) return logical;
         const int64_t lpage = logical >> 4;
         const int64_t off = logical & 15;
-        return static_cast<int64_t>(block_table[lpage]) * 16 + off;
+        if (lpage < 0 || lpage >= max_pages) return -1;
+        const int32_t pp = block_table[lpage];
+        if (pp < 0) return -1;
+        return static_cast<int64_t>(pp) * 16 + off;
     };
     for (int step = 1; step < count; ++step) {
         const int src_node = static_cast<int>(commit_dev->path[step]);
         if (src_node == step) continue;
         const int64_t src_p = phys_pos(pos0 + src_node);
         const int64_t dst_p = phys_pos(pos0 + step);
+        if (src_p < 0 || dst_p < 0) continue;
         pool[static_cast<std::size_t>(dst_p) * head_dim + tid] =
             pool[static_cast<std::size_t>(src_p) * head_dim + tid];
     }
@@ -817,7 +826,8 @@ void compact_qsa_idx_pool(uint8_t* const* pools_host, int layers, int64_t pos0, 
                           const int32_t* block_table, int max_pages,
                           const kernels::TreeCommit* commit_dev, Stream stream) {
     if (layers <= 0 || commit_dev == nullptr) return;
-    SEPPIA_CHECK(pools_host != nullptr && layers <= 16 && head_dim > 0 && head_dim <= 128,
+    SEPPIA_CHECK(pools_host != nullptr && layers <= kv::k_max_full_visits && head_dim > 0 &&
+                     head_dim <= 128,
                  "compact_qsa_idx_pool: invalid arguments");
     CompactQsaPoolsArg arg{};
     for (int l = 0; l < layers; ++l) arg.pools[l] = pools_host[l];

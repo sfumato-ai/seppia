@@ -787,7 +787,6 @@ void test_gguf_dflash2_config_and_discovery() {
     SEPPIA_TEST_CHECK(is_dflash2_checkpoint(draft_gguf));
     const auto resolved = resolve_checkpoint_path(draft_gguf);
     SEPPIA_TEST_CHECK(resolved.has_value() && *resolved == draft_gguf);
-    SEPPIA_TEST_CHECK(!resolve_checkpoint_dir(draft_gguf).has_value());
 
     const Config cfg = load_config(draft_gguf);
     SEPPIA_TEST_EQ(cfg.hidden_size, 6656);

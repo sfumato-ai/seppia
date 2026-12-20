@@ -794,12 +794,23 @@ void Loop::collect_batch_proposals(std::span<const std::size_t> decode_indices,
                         std::span<int32_t>(extra_toks.data(), static_cast<std::size_t>(max_ext)),
                         std::span<float>(extra_confs.data(), static_cast<std::size_t>(max_ext)));
                     if (ext_count > 0 && constraint != nullptr) {
-                        std::vector<int32_t> combined(static_cast<std::size_t>(draft_count + ext_count));
-                        std::copy_n(proposals.tokens.data() + dst_offset, draft_count,
-                                    combined.data());
-                        std::copy_n(extra_toks.data(), ext_count, combined.data() + draft_count);
-                        const int clipped = models::clip_constrained_draft(constraint, combined);
-                        ext_count = std::max(0, clipped - draft_count);
+                        std::array<int32_t, draft::k_suffix_max_tokens> combined{};
+                        const int cap = static_cast<int>(combined.size());
+                        if (draft_count >= cap) {
+                            ext_count = 0;
+                        } else {
+                            ext_count = std::min(ext_count, cap - draft_count);
+                            const int total = draft_count + ext_count;
+                            std::copy_n(proposals.tokens.data() + dst_offset, draft_count,
+                                        combined.data());
+                            std::copy_n(extra_toks.data(), ext_count,
+                                        combined.data() + draft_count);
+                            const int clipped = models::clip_constrained_draft(
+                                constraint,
+                                std::span<const int32_t>(combined.data(),
+                                                         static_cast<std::size_t>(total)));
+                            ext_count = std::max(0, clipped - draft_count);
+                        }
                     }
                     if (ext_count > 0) {
                         std::copy_n(extra_toks.data(), ext_count,

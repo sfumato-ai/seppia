@@ -298,7 +298,12 @@ class LiveEngine final : public Engine {
                         log::info("dflash2: " + note_msg);
                     }
                     auto_fmt = picked;
-                } catch (...) {
+                } catch (const std::exception& e) {
+                    const std::string msg = "auto-quant probe failed (" + std::string(e.what()) +
+                                            "); keeping " +
+                                            std::string(weights::name_of(auto_fmt));
+                    perf::state().note("dflash2_auto_quant_probe_failed", msg.c_str());
+                    log::warn("dflash2: " + msg);
                 }
             }
             draft_settings.weight_format = auto_fmt;

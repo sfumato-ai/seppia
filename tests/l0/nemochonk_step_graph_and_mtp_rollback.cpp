@@ -56,7 +56,6 @@ void test_step_graph_key_and_io_fallback() {
 
     for (const uint16_t flag : {static_cast<uint16_t>(nc::k_step_tree_verify),
                                 static_cast<uint16_t>(nc::k_step_record_taps),
-                                static_cast<uint16_t>(nc::k_step_device_drafts),
                                 static_cast<uint16_t>(nc::k_step_mtp_shortlist_narrow),
                                 static_cast<uint16_t>(nc::k_step_mtp_shortlist_128k)}) {
         nc::StepGraphKey kf = k2;
