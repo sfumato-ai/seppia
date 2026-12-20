@@ -1412,6 +1412,16 @@ void test_multi_token_trigger_sequence_overlap_and_rollback() {
 
         auto c_struct = engine.create_constraint(rf, spec.structured_trigger_sequence);
         SEPPIA_TEST_CHECK(c_struct->is_active());
+
+        auto c_decode_struct = engine.create_constraint(rf, {});
+        SEPPIA_TEST_CHECK(!c_decode_struct->is_active());
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c_decode_struct, fmt.tokenizer(),
+            "to=self<|message|>thinking freely to=user constrain=json<|message|>"));
+        SEPPIA_TEST_CHECK(c_decode_struct->is_active());
+        SEPPIA_TEST_CHECK(
+            accept_sequence(*c_decode_struct, fmt.tokenizer(), "{\"ans\":99}<|eom|><|eot|>"));
+        SEPPIA_TEST_CHECK(!c_decode_struct->is_active());
     }
 
     {

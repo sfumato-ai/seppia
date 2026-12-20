@@ -51,6 +51,11 @@ int32_t require_id(const Tokenizer& tok, std::string_view name) {
     return *id;
 }
 
+void resolve_optional_id(const Tokenizer& tok, std::string_view name, int32_t& out) noexcept {
+    if (name.empty()) return;
+    if (const auto id = tok.token_id(name)) out = *id;
+}
+
 Json normalize_tool_call(const Json& tc) {
     const Json* function = detail::get_field(tc, "function");
     if (!tc.is_object() || function == nullptr || !function->is_object()) {
@@ -170,13 +175,13 @@ Json normalize_messages(const Json& messages) {
             normalized_calls = Json::array();
             for (const Json& tc : *calls) {
                 Json norm = normalize_tool_call(tc);
-                const Json* cid = detail::get_field(norm, "id");
-                const Json* fn = detail::get_field(norm, "function");
-                const Json* fn_name = fn != nullptr ? detail::get_field(*fn, "name") : nullptr;
-                if (cid != nullptr && cid->is_string() && !cid->get_ref<const std::string&>().empty() &&
-                    fn_name != nullptr && fn_name->is_string() &&
-                    !fn_name->get_ref<const std::string&>().empty()) {
-                    call_id_to_name[cid->get_ref<const std::string&>()] =
+                const Json* call_id = detail::get_field(norm, "id");
+                const Json* func = detail::get_field(norm, "function");
+                const Json* fn_name = func != nullptr ? detail::get_field(*func, "name") : nullptr;
+                if (call_id != nullptr && call_id->is_string() &&
+                    !call_id->get_ref<const std::string&>().empty() && fn_name != nullptr &&
+                    fn_name->is_string() && !fn_name->get_ref<const std::string&>().empty()) {
+                    call_id_to_name[call_id->get_ref<const std::string&>()] =
                         fn_name->get_ref<const std::string&>();
                 }
                 normalized_calls.push_back(std::move(norm));
@@ -211,10 +216,10 @@ Json normalize_messages(const Json& messages) {
             }
         }
         if (role == "tool" && !has_tool_name) {
-            const Json* cid = detail::get_field(message, "tool_call_id");
+            const Json* call_id = detail::get_field(message, "tool_call_id");
             std::string resolved = "unknown";
-            if (cid != nullptr && cid->is_string()) {
-                if (const auto it = call_id_to_name.find(cid->get_ref<const std::string&>());
+            if (call_id != nullptr && call_id->is_string()) {
+                if (const auto it = call_id_to_name.find(call_id->get_ref<const std::string&>());
                     it != call_id_to_name.end()) {
                     resolved = it->second;
                 }
@@ -476,38 +481,27 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
         }
     }
 
+    resolve_optional_id(tok, dialect.tool_args_sep, data->tool_args_id);
+    resolve_optional_id(tok, dialect.tool_call_id_sep, data->tool_call_id_id);
+
+    const auto tool_kind_for = [](ToolFraming tool_framing) noexcept {
+        return tool_framing == ToolFraming::control_token_json ? detail::ContentTokenKind::tool_token
+               : tool_framing == ToolFraming::inline_xml       ? detail::ContentTokenKind::tool_tag
+                                                               : detail::ContentTokenKind::tool_json;
+    };
+
     switch (dialect.framing) {
         case ChatFraming::inline_tags: {
             const std::string_view turn_open =
                 dialect.turn_open.empty() ? dialect.probe_token : dialect.turn_open;
             const std::string_view turn_close =
                 dialect.turn_close.empty() ? dialect.probe_token_alt : dialect.turn_close;
-            if (!turn_open.empty()) {
-                if (const auto id = tok.token_id(turn_open)) data->turn_open_id = *id;
-            }
-            if (!turn_close.empty()) {
-                if (const auto id = tok.token_id(turn_close)) data->turn_close_id = *id;
-            }
-            if (!dialect.think_open.empty()) {
-                if (const auto id = tok.token_id(dialect.think_open)) data->think_open_id = *id;
-            }
-            if (!dialect.think_close.empty()) {
-                if (const auto id = tok.token_id(dialect.think_close)) data->think_close_id = *id;
-            }
-            if (!dialect.tool_open.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_open)) data->tool_open_id = *id;
-            }
-            if (!dialect.tool_close.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_close)) data->tool_close_id = *id;
-            }
-            if (!dialect.tool_args_sep.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
-            }
-            if (!dialect.tool_call_id_sep.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_call_id_sep)) {
-                    data->tool_call_id_id = *id;
-                }
-            }
+            resolve_optional_id(tok, turn_open, data->turn_open_id);
+            resolve_optional_id(tok, turn_close, data->turn_close_id);
+            resolve_optional_id(tok, dialect.think_open, data->think_open_id);
+            resolve_optional_id(tok, dialect.think_close, data->think_close_id);
+            resolve_optional_id(tok, dialect.tool_open, data->tool_open_id);
+            resolve_optional_id(tok, dialect.tool_close, data->tool_close_id);
             if (data->think_open_id >= 0) {
                 data->content_kind[data->think_open_id] = detail::ContentTokenKind::thinking;
             }
@@ -515,11 +509,7 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
                 data->content_kind[data->think_close_id] = detail::ContentTokenKind::content;
             }
             if (data->tool_open_id >= 0) {
-                const ToolFraming tf = data->effective_tool_framing();
-                data->content_kind[data->tool_open_id] =
-                    tf == ToolFraming::control_token_json ? detail::ContentTokenKind::tool_token
-                    : tf == ToolFraming::inline_xml       ? detail::ContentTokenKind::tool_tag
-                                                          : detail::ContentTokenKind::tool_json;
+                data->content_kind[data->tool_open_id] = tool_kind_for(data->effective_tool_framing());
             }
             if (data->tool_close_id >= 0) {
                 data->content_kind[data->tool_close_id] = detail::ContentTokenKind::content;
@@ -549,46 +539,17 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
             }
             if (!dialect.tool_json_channel.empty()) {
                 data->tool_json_channel_id = require_id(tok, dialect.tool_json_channel);
-                const ToolFraming tf = data->effective_tool_framing();
                 data->content_kind[data->tool_json_channel_id] =
-                    tf == ToolFraming::control_token_json ? detail::ContentTokenKind::tool_token
-                    : tf == ToolFraming::inline_xml       ? detail::ContentTokenKind::tool_tag
-                                                          : detail::ContentTokenKind::tool_json;
-            }
-            if (!dialect.tool_args_sep.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
-            }
-            if (!dialect.tool_call_id_sep.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_call_id_sep)) {
-                    data->tool_call_id_id = *id;
-                }
+                    tool_kind_for(data->effective_tool_framing());
             }
             break;
         }
         case ChatFraming::recipient_header: {
-            if (!dialect.turn_open.empty()) {
-                if (const auto id = tok.token_id(dialect.turn_open)) data->turn_open_id = *id;
-            }
-            if (!dialect.turn_close.empty()) {
-                if (const auto id = tok.token_id(dialect.turn_close)) data->turn_close_id = *id;
-            }
-            if (!dialect.message_sep.empty()) {
-                if (const auto id = tok.token_id(dialect.message_sep)) data->message_sep_id = *id;
-            }
-            if (!dialect.tool_open.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_open)) data->tool_open_id = *id;
-            }
-            if (!dialect.tool_close.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_close)) data->tool_close_id = *id;
-            }
-            if (!dialect.tool_args_sep.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
-            }
-            if (!dialect.tool_call_id_sep.empty()) {
-                if (const auto id = tok.token_id(dialect.tool_call_id_sep)) {
-                    data->tool_call_id_id = *id;
-                }
-            }
+            resolve_optional_id(tok, dialect.turn_open, data->turn_open_id);
+            resolve_optional_id(tok, dialect.turn_close, data->turn_close_id);
+            resolve_optional_id(tok, dialect.message_sep, data->message_sep_id);
+            resolve_optional_id(tok, dialect.tool_open, data->tool_open_id);
+            resolve_optional_id(tok, dialect.tool_close, data->tool_close_id);
             if (!dialect.text_channel.empty() && !dialect.message_sep.empty()) {
                 std::string trigger(detail::lstrip_ascii_spaces(dialect.recipient_prefix));
                 trigger.append(dialect.text_channel);

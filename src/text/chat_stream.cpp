@@ -61,7 +61,6 @@ class Utf8Decoder {
         return out;
     }
 
-    void reset() noexcept { pending_.clear(); }
     std::size_t pending_bytes() const noexcept { return pending_.size(); }
 
   private:
@@ -152,12 +151,6 @@ class StopMatcher {
         }
     }
 
-    void reset() noexcept {
-        hold_.clear();
-        is_stopped_ = false;
-        matched_stop_.reset();
-    }
-
     bool is_stopped() const noexcept { return is_stopped_; }
     const std::optional<std::string>& matched_stop() const noexcept { return matched_stop_; }
     std::size_t held_bytes() const noexcept { return hold_.size(); }
@@ -175,7 +168,6 @@ class ThinkTagFilter {
     ThinkTagFilter(bool enabled, std::string_view open_tag, std::string_view close_tag) noexcept
         : is_enabled_(enabled), open_tag_(open_tag), close_tag_(close_tag) {}
 
-    bool is_enabled() const noexcept { return is_enabled_; }
     bool in_think() const noexcept { return is_in_think_; }
     std::size_t pending_bytes() const noexcept { return tag_buf_.size(); }
 
@@ -273,8 +265,8 @@ struct StreamDriver {
     std::shared_ptr<const FormatData> fmt;
     std::function<std::string()> new_id;
     nlohmann::ordered_json tools;
-    bool is_accumulate = true;
-    bool is_parallel_tool_calls = true;
+    bool should_accumulate = true;
+    bool allow_parallel_tool_calls = true;
 
     Utf8Decoder utf8;
     StopMatcher stop_matcher;
@@ -282,7 +274,7 @@ struct StreamDriver {
     TextTrimFilter trim_reasoning;
     TextTrimFilter trim_content;
     OutputChannel active_channel = OutputChannel::none;
-    bool is_strip_post_think_newline = false;
+    bool strip_next_leading_newline = false;
 
     Framer framer;
     ToolParser tool_parser{std::monostate{}};
@@ -294,25 +286,23 @@ struct StreamDriver {
     int tool_call_count = 0;
     int num_tokens = 0;
     int reasoning_tokens = 0;
-    bool is_saw_stop_token = false;
+    bool has_stop_token = false;
     bool is_stopped_by_tool_limit = false;
     std::optional<std::string> finish_reason;
-
-    std::vector<Delta>* current_out = nullptr;
 
     StreamDriver(std::shared_ptr<const FormatData> format_data, StreamOptions options)
         : fmt(std::move(format_data)),
           new_id(options.id_factory ? std::move(options.id_factory)
                                     : std::function<std::string()>(random_call_id)),
           tools(std::move(options.tools)),
-          is_accumulate(options.accumulate),
-          is_parallel_tool_calls(options.parallel_tool_calls),
+          should_accumulate(options.accumulate),
+          allow_parallel_tool_calls(options.parallel_tool_calls),
           stop_matcher(std::move(options.stop)),
           think_filter(options.parse_think_tags, fmt->think_open_tag(), fmt->think_close_tag()),
           framer(make_framer(*fmt)) {}
 
     bool is_stopped() const noexcept {
-        return is_saw_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit ||
+        return has_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit ||
                finish_reason.has_value();
     }
 
@@ -326,11 +316,22 @@ struct StreamDriver {
             tool_parser);
     }
 
+    bool should_bypass_framing_for_json_string(int32_t token) const noexcept {
+        if (!tool_in_json_string()) return false;
+        if (std::holds_alternative<JsonToolParser>(tool_parser)) {
+            if ((fmt->turn_open_id >= 0 && token == fmt->turn_open_id) ||
+                (fmt->turn_close_id >= 0 && token == fmt->turn_close_id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     std::size_t framer_pending_bytes() const noexcept {
         return std::visit([](const auto& f) noexcept { return f.pending_bytes(); }, framer);
     }
 
-    void emit_raw_reasoning(std::string_view chunk) {
+    void emit_raw_reasoning(std::string_view chunk, std::vector<Delta>& out) {
         if (chunk.empty()) return;
         std::string trimmed;
         if (fmt->dialect.trim_stream_text) {
@@ -338,16 +339,16 @@ struct StreamDriver {
             chunk = trimmed;
             if (chunk.empty()) return;
         }
-        if (is_accumulate) reasoning += chunk;
-        current_out->push_back(Delta{.reasoning_content = std::string(chunk)});
+        if (should_accumulate) reasoning += chunk;
+        out.push_back(Delta{.reasoning_content = std::string(chunk)});
     }
 
-    void emit_raw_content(std::string_view chunk) {
+    void emit_raw_content(std::string_view chunk, std::vector<Delta>& out) {
         if (chunk.empty()) return;
-        if (is_strip_post_think_newline) {
+        if (strip_next_leading_newline) {
             while (!chunk.empty() && chunk.front() == '\n') chunk.remove_prefix(1);
             if (chunk.empty()) return;
-            is_strip_post_think_newline = false;
+            strip_next_leading_newline = false;
         }
         std::string trimmed;
         if (fmt->dialect.trim_stream_text) {
@@ -355,64 +356,68 @@ struct StreamDriver {
             chunk = trimmed;
             if (chunk.empty()) return;
         }
-        if (is_accumulate) content += chunk;
-        current_out->push_back(Delta{.content = std::string(chunk)});
+        if (should_accumulate) content += chunk;
+        out.push_back(Delta{.content = std::string(chunk)});
     }
 
-    void emit_stop_checked_content(std::string_view chunk) {
-        (void)stop_matcher.push(chunk, [this](std::string_view safe) { emit_raw_content(safe); });
+    void emit_stop_checked_content(std::string_view chunk, std::vector<Delta>& out) {
+        (void)stop_matcher.push(
+            chunk, [this, &out](std::string_view safe) { emit_raw_content(safe, out); });
     }
 
-    void set_channel(OutputChannel next) {
+    void set_channel(OutputChannel next, std::vector<Delta>& out) {
         if (active_channel == next) return;
         if (active_channel == OutputChannel::content) {
-            think_filter.flush([this](std::string_view r) { emit_raw_reasoning(r); },
-                               [this](std::string_view c) { emit_stop_checked_content(c); });
-            stop_matcher.flush([this](std::string_view safe) { emit_raw_content(safe); });
+            think_filter.flush(
+                [this, &out](std::string_view r) { emit_raw_reasoning(r, out); },
+                [this, &out](std::string_view c) { emit_stop_checked_content(c, out); });
+            stop_matcher.flush([this, &out](std::string_view safe) { emit_raw_content(safe, out); });
         }
         trim_reasoning.reset();
         trim_content.reset();
         if (next != OutputChannel::content) {
             think_filter.reset();
-            is_strip_post_think_newline = false;
+            strip_next_leading_newline = false;
         }
         active_channel = next;
     }
 
-    void on_reasoning(std::string_view chunk) {
-        set_channel(OutputChannel::reasoning);
-        emit_raw_reasoning(chunk);
+    void on_reasoning(std::string_view chunk, std::vector<Delta>& out) {
+        set_channel(OutputChannel::reasoning, out);
+        emit_raw_reasoning(chunk, out);
     }
 
-    void on_content(std::string_view chunk) {
-        set_channel(OutputChannel::content);
+    void on_content(std::string_view chunk, std::vector<Delta>& out) {
+        set_channel(OutputChannel::content, out);
         think_filter.push(
-            chunk, [this](std::string_view r) { emit_raw_reasoning(r); },
-            [this](std::string_view c) { emit_stop_checked_content(c); },
-            [this] {
-                stop_matcher.flush([this](std::string_view safe) { emit_raw_content(safe); });
+            chunk, [this, &out](std::string_view r) { emit_raw_reasoning(r, out); },
+            [this, &out](std::string_view c) { emit_stop_checked_content(c, out); },
+            [this, &out] {
+                stop_matcher.flush(
+                    [this, &out](std::string_view safe) { emit_raw_content(safe, out); });
             },
             [this] {
                 if (fmt->dialect.strip_leading_newline_after_think) {
-                    is_strip_post_think_newline = true;
+                    strip_next_leading_newline = true;
                 }
             },
             [this] { return stop_matcher.is_stopped(); });
     }
 
-    void on_body_end() {
-        think_filter.flush([this](std::string_view r) { emit_raw_reasoning(r); },
-                           [this](std::string_view c) { emit_stop_checked_content(c); });
-        stop_matcher.flush([this](std::string_view safe) { emit_raw_content(safe); });
+    void on_body_end(std::vector<Delta>& out) {
+        think_filter.flush([this, &out](std::string_view r) { emit_raw_reasoning(r, out); },
+                           [this, &out](std::string_view c) { emit_stop_checked_content(c, out); });
+        stop_matcher.flush([this, &out](std::string_view safe) { emit_raw_content(safe, out); });
         trim_reasoning.reset();
         trim_content.reset();
         think_filter.reset();
-        is_strip_post_think_newline = false;
+        strip_next_leading_newline = false;
         active_channel = OutputChannel::none;
     }
 
-    void on_tool_begin(ToolFraming framing, std::string_view fallback_name) {
-        set_channel(OutputChannel::tool);
+    void on_tool_begin(ToolFraming framing, std::string_view fallback_name,
+                       std::vector<Delta>& out) {
+        set_channel(OutputChannel::tool, out);
         const bool is_recipient = fmt->framing() == ChatFraming::recipient_header;
         const std::string_view close_tag = fmt->dialect.tool_close;
         const std::string_view open_tag = fmt->dialect.tool_open;
@@ -443,8 +448,8 @@ struct StreamDriver {
         std::visit([](auto& f) { f.on_tool_closed(); }, framer);
     }
 
-    void close_tool_parser() {
-        const ToolSink sink{this};
+    void close_tool_parser(std::vector<Delta>& out) {
+        const ToolSink sink{this, &out};
         const bool hit_limit = std::visit(
             [&sink](auto& p) -> bool {
                 using T = std::decay_t<decltype(p)>;
@@ -456,8 +461,8 @@ struct StreamDriver {
         if (hit_limit) is_stopped_by_tool_limit = true;
     }
 
-    bool feed_tool_chunk(std::string_view chunk) {
-        const ToolSink sink{this};
+    void feed_tool_chunk(std::string_view chunk, std::vector<Delta>& out) {
+        const ToolSink sink{this, &out};
         ToolParseResult res = std::visit(
             [chunk, &sink](auto& p) -> ToolParseResult {
                 using T = std::decay_t<decltype(p)>;
@@ -465,20 +470,19 @@ struct StreamDriver {
                 else return p.feed(chunk, sink);
             },
             tool_parser);
-        if (res.status == ToolParseStatus::need_more) return false;
+        if (res.status == ToolParseStatus::need_more) return;
         tool_parser.emplace<std::monostate>();
         if (res.status == ToolParseStatus::limit_reached) {
             is_stopped_by_tool_limit = true;
-            return true;
+            return;
         }
-        on_body_end();
+        on_body_end(out);
         notify_framer_tool_closed();
         if (!res.remainder.empty()) pending_text.push_back(std::move(res.remainder));
-        return true;
     }
 
-    void drain_pending_text() {
-        const FrameSink sink{this};
+    void drain_pending_text(std::vector<Delta>& out) {
+        const FrameSink sink{this, &out};
         while (!pending_text.empty() && !is_stopped()) {
             const std::string chunk = std::move(pending_text.front());
             pending_text.pop_front();
@@ -489,96 +493,97 @@ struct StreamDriver {
 
     void feed_token(int32_t token, std::vector<Delta>& out) {
         if (is_stopped()) return;
-        current_out = &out;
         ++num_tokens;
-        const FrameSink frame_sink{this};
+        const FrameSink frame_sink{this, &out};
 
         if (auto* tag_framer = std::get_if<TagFramer>(&framer);
             tag_framer != nullptr && tag_framer->has_active_probe()) {
             if (tag_framer->probe_token(token, frame_sink)) {
-                drain_pending_text();
-                current_out = nullptr;
+                drain_pending_text(out);
                 return;
             }
         }
 
         if (fmt->stop_ids.contains(token)) {
-            flush_pipeline();
-            is_saw_stop_token = true;
-            current_out = nullptr;
+            flush_pipeline(out);
+            has_stop_token = true;
             return;
         }
 
-        if (tool_in_json_string()) {
+        if (should_bypass_framing_for_json_string(token)) {
             const std::string decoded = utf8.push(fmt->tokenizer.token_bytes_view(token));
             if (!decoded.empty()) {
-                (void)feed_tool_chunk(decoded);
-                drain_pending_text();
+                feed_tool_chunk(decoded, out);
+                drain_pending_text(out);
             }
-            current_out = nullptr;
             return;
         }
 
-        if (auto* token_parser = std::get_if<TokenToolParser>(&tool_parser);
-            token_parser != nullptr) {
-            if (fmt->tool_call_id_id >= 0 && token == fmt->tool_call_id_id) {
+        if (std::holds_alternative<TokenToolParser>(tool_parser)) {
+            const bool is_call_id = fmt->tool_call_id_id >= 0 && token == fmt->tool_call_id_id;
+            const bool is_args = fmt->tool_args_id >= 0 && token == fmt->tool_args_id;
+            if (is_call_id || is_args) {
                 const std::string tail = utf8.flush();
-                const ToolSink tool_sink{this};
-                if (!tail.empty()) (void)token_parser->feed(tail, tool_sink);
-                token_parser->feed_control(ToolControlToken::call_id_sep, tool_sink);
-                current_out = nullptr;
-                return;
-            }
-            if (fmt->tool_args_id >= 0 && token == fmt->tool_args_id) {
-                const std::string tail = utf8.flush();
-                const ToolSink tool_sink{this};
-                if (!tail.empty()) (void)token_parser->feed(tail, tool_sink);
-                token_parser->feed_control(ToolControlToken::args_sep, tool_sink);
-                current_out = nullptr;
+                if (!tail.empty()) {
+                    feed_tool_chunk(tail, out);
+                    drain_pending_text(out);
+                }
+                if (is_stopped()) return;
+                if (auto* token_parser = std::get_if<TokenToolParser>(&tool_parser);
+                    token_parser != nullptr) {
+                    token_parser->feed_control(
+                        is_call_id ? ToolControlToken::call_id_sep : ToolControlToken::args_sep);
+                }
                 return;
             }
         }
 
         std::visit([token, &frame_sink](auto& f) { f.feed_token(token, frame_sink); }, framer);
-        drain_pending_text();
-        current_out = nullptr;
+        drain_pending_text(out);
     }
 
-    void flush_pipeline() {
-        const FrameSink frame_sink{this};
+    void flush_pipeline(std::vector<Delta>& out) {
+        const FrameSink frame_sink{this, &out};
         const std::string tail = utf8.flush();
         if (!tail.empty() && !is_stopped()) {
             if (!std::holds_alternative<std::monostate>(tool_parser)) {
-                (void)feed_tool_chunk(tail);
+                feed_tool_chunk(tail, out);
             } else {
                 std::visit([&tail, &frame_sink](auto& f) { f.feed(tail, frame_sink); }, framer);
             }
-            drain_pending_text();
+            drain_pending_text(out);
         }
-        if (!is_stopped()) {
+        while (!is_stopped()) {
+            const bool had_tool = !std::holds_alternative<std::monostate>(tool_parser);
+            const bool had_pending = framer_pending_bytes() > 0 || !pending_text.empty();
             std::visit([&frame_sink](auto& f) { f.flush(frame_sink); }, framer);
-            drain_pending_text();
+            drain_pending_text(out);
+            if (!std::holds_alternative<std::monostate>(tool_parser)) close_tool_parser(out);
+            if (!had_tool && !had_pending && framer_pending_bytes() == 0 && pending_text.empty()) {
+                break;
+            }
+            if (framer_pending_bytes() == 0 && pending_text.empty() &&
+                std::holds_alternative<std::monostate>(tool_parser)) {
+                break;
+            }
         }
-        if (!std::holds_alternative<std::monostate>(tool_parser)) close_tool_parser();
-        on_body_end();
+        on_body_end(out);
     }
 
     void finish(std::vector<Delta>& out) {
         if (finish_reason.has_value()) return;
-        current_out = &out;
-        if (!(is_saw_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit)) {
-            flush_pipeline();
+        if (!(has_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit)) {
+            flush_pipeline(out);
         }
         if (stop_matcher.is_stopped()) {
             finish_reason = "stop";
         } else if (is_stopped_by_tool_limit) {
             finish_reason = "tool_calls";
-        } else if (is_saw_stop_token) {
+        } else if (has_stop_token) {
             finish_reason = tool_call_count == 0 ? "stop" : "tool_calls";
         } else {
             finish_reason = "length";
         }
-        current_out = nullptr;
     }
 };
 
@@ -586,47 +591,47 @@ int ToolSink::open_call(std::string_view name, std::string_view explicit_id) con
     const int idx = driver->tool_call_count++;
     std::string id = explicit_id.empty() ? driver->new_id() : std::string(explicit_id);
     std::string fn_name(name);
-    if (driver->is_accumulate) driver->tool_calls.push_back(ToolCall{id, fn_name, ""});
-    driver->current_out->push_back(
-        Delta{.tool_call = ToolCallDelta{idx, std::move(id), std::move(fn_name), ""}});
+    if (driver->should_accumulate) driver->tool_calls.push_back(ToolCall{id, fn_name, ""});
+    out->push_back(Delta{.tool_call = ToolCallDelta{idx, std::move(id), std::move(fn_name), ""}});
     return idx;
 }
 
 void ToolSink::append_args(int call_index, std::string_view args) const {
     if (args.empty()) return;
-    if (driver->is_accumulate) {
+    if (driver->should_accumulate) {
         driver->tool_calls[static_cast<std::size_t>(call_index)].arguments += args;
     }
-    driver->current_out->push_back(
+    out->push_back(
         Delta{.tool_call = ToolCallDelta{call_index, std::nullopt, std::nullopt, std::string(args)}});
 }
 
 bool ToolSink::finish_call() const {
-    return !driver->is_parallel_tool_calls && driver->tool_call_count >= 1;
+    return !driver->allow_parallel_tool_calls && driver->tool_call_count >= 1;
 }
 
 void ToolSink::emit_fallback_content(std::string_view fallback) const {
-    driver->on_content(fallback);
+    driver->on_content(fallback, *out);
 }
 
 const nlohmann::ordered_json& ToolSink::tools() const noexcept { return driver->tools; }
 
-void FrameSink::on_reasoning(std::string_view chunk) const { driver->on_reasoning(chunk); }
-void FrameSink::on_content(std::string_view chunk) const { driver->on_content(chunk); }
+void FrameSink::on_reasoning(std::string_view chunk) const { driver->on_reasoning(chunk, *out); }
+void FrameSink::on_content(std::string_view chunk) const { driver->on_content(chunk, *out); }
 void FrameSink::on_tool_begin(ToolFraming framing, std::string_view fallback_name) const {
-    driver->on_tool_begin(framing, fallback_name);
+    driver->on_tool_begin(framing, fallback_name, *out);
 }
-bool FrameSink::on_tool_chunk(std::string_view chunk) const {
-    return driver->feed_tool_chunk(chunk);
+void FrameSink::on_tool_chunk(std::string_view chunk) const {
+    driver->feed_tool_chunk(chunk, *out);
 }
-void FrameSink::on_tool_end() const { driver->close_tool_parser(); }
-void FrameSink::on_body_end() const { driver->on_body_end(); }
+void FrameSink::on_tool_end() const { driver->close_tool_parser(*out); }
+void FrameSink::on_body_end() const { driver->on_body_end(*out); }
 void FrameSink::on_post_think_close() const {
     if (driver->fmt->dialect.strip_leading_newline_after_think) {
-        driver->is_strip_post_think_newline = true;
+        driver->strip_next_leading_newline = true;
     }
 }
 void FrameSink::adjust_reasoning_tokens(int delta) const { driver->reasoning_tokens += delta; }
+void FrameSink::drain_pending_text() const { driver->drain_pending_text(*out); }
 std::string FrameSink::detok_push(int32_t token) const {
     return driver->utf8.push(driver->fmt->tokenizer.token_bytes_view(token));
 }

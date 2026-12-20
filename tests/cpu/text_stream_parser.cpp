@@ -888,6 +888,101 @@ void test_recipient_framer_torture_and_multiturn_isolation() {
         SEPPIA_TEST_EQ(c.tool_calls[1].name, "f2");
         SEPPIA_TEST_EQ(c.tool_calls[1].arguments, R"({"b":"two"})");
         SEPPIA_TEST_EQ(c.content, "Unwrapped done.");
+
+        const std::vector<TokenPiece> unwrap_raw_param_close = {
+            {false, "to=tools<|message|>raw </atem:parameter> text"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_raw = assert_chunk_invariance_oracle(
+            k_recipient_specials_lit_sep, d_unwrap, unwrap_raw_param_close);
+        SEPPIA_TEST_CHECK(c_raw.tool_calls.empty());
+        SEPPIA_TEST_EQ(c_raw.content, "raw </atem:parameter> text");
+    }
+
+    {
+        const std::vector<TokenPiece> trailing_ws_eof = {
+            {false, "to=tools<|message|><atem:function_calls>"
+                    "<atem:invoke name=\"ping\"></atem:invoke></atem:function_calls>\n\n"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_ws =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, trailing_ws_eof);
+        SEPPIA_TEST_EQ(c_ws.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(c_ws.content, "");
+
+        const std::vector<TokenPiece> multi_space_switch = {
+            {false, "to=tools<|message|><atem:function_calls>"
+                    "<atem:invoke name=\"ping\"></atem:invoke></atem:function_calls>\n\n  "
+                    "to=user<|message|>Hi"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_ms =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, multi_space_switch);
+        SEPPIA_TEST_EQ(c_ms.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(c_ms.content, "Hi");
+    }
+
+    {
+        const ChatDialect d_hdr = make_header_dialect(ToolFraming::structured_channel);
+        const std::vector<TokenPiece> unterminated_hdr_json = {
+            {true, "<|msg|>"},
+            {false, "write"},
+            {true, "<|tool|>"},
+            {false, R"({"name":"write","args":{"body":"unterminated)"},
+            {true, "<|end|>"},
+            {true, "<|msg|>"},
+            {true, "<|text|>"},
+            {false, "Recovered."},
+            {true, "<|end|>"},
+            {true, "<|eos|>"},
+        };
+        const Completion ch =
+            assert_chunk_invariance_oracle(k_header_specials, d_hdr, unterminated_hdr_json);
+        SEPPIA_TEST_EQ(ch.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(ch.tool_calls[0].name, "write");
+        SEPPIA_TEST_EQ(ch.content, "Recovered.");
+
+        const ChatDialect d_rec_json =
+            make_recipient_dialect(ToolFraming::structured_channel, false, false);
+        const std::vector<TokenPiece> unterminated_rec_json = {
+            {false, R"(to=tools<|message|>{"name":"write","args":{"body":"cut)"},
+            {true, "<|eom|>"},
+            {false, "to=user<|message|>Recovered."},
+            {true, "<|eot|>"},
+        };
+        const Completion cr = assert_chunk_invariance_oracle(
+            k_recipient_specials_lit_sep, d_rec_json, unterminated_rec_json);
+        SEPPIA_TEST_EQ(cr.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(cr.tool_calls[0].name, "write");
+        SEPPIA_TEST_EQ(cr.content, "Recovered.");
+
+        const ChatDialect d_rec_tok =
+            make_recipient_dialect(ToolFraming::control_token_json, false, false);
+        const std::vector<TokenPiece> rec_tok_parallel = {
+            {false, "to=tools<|message|>"},
+            {true, "[TOOL_CALLS]"},
+            {false, "f1"},
+            {true, "[ARGS]"},
+            {false, R"({"a":1})"},
+            {true, "[TOOL_CALLS]"},
+            {false, "f2"},
+            {true, "[ARGS]"},
+            {false, R"({"b":2})"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_par = assert_chunk_invariance_oracle(
+            k_recipient_specials_lit_sep, d_rec_tok, rec_tok_parallel);
+        SEPPIA_TEST_EQ(c_par.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(c_par.tool_calls[0].name, "f1");
+        SEPPIA_TEST_EQ(c_par.tool_calls[1].name, "f2");
+
+        StreamOptions single;
+        single.parallel_tool_calls = false;
+        const Completion c_one = assert_chunk_invariance_oracle(
+            k_recipient_specials_lit_sep, d_rec_tok, rec_tok_parallel, single);
+        SEPPIA_TEST_EQ(c_one.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(c_one.tool_calls[0].name, "f1");
+        SEPPIA_TEST_EQ(*c_one.finish_reason, "tool_calls");
     }
 
     {

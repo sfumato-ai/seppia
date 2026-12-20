@@ -68,10 +68,9 @@ PrefillTriggerMatch scan_prefill_trigger(std::span<const int32_t> prefill,
 
 bool contains_subsequence(std::span<const int32_t> haystack,
                           std::span<const int32_t> needle) noexcept {
-    if (needle.empty()) return false;
-    if (needle.size() > haystack.size()) return false;
-    const auto lps = build_kmp_lps(needle);
-    return scan_prefill_trigger(haystack, needle, lps).is_matched;
+    if (needle.empty() || needle.size() > haystack.size()) return false;
+    return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end()) !=
+           haystack.end();
 }
 
 void normalize_strict_empty_properties(nlohmann::ordered_json& node, int depth) {
@@ -348,6 +347,8 @@ struct ConstraintConfig {
     int vocab_size = 0;
     std::vector<int32_t> trigger_sequence;
     std::size_t initial_trigger_pos = 0;
+    std::vector<int32_t> alt_trigger_sequence;
+    std::size_t initial_alt_trigger_pos = 0;
     bool start_active = true;
     std::vector<int32_t> prefix_tokens;
     std::optional<int32_t> soft_stop_token;
@@ -371,6 +372,9 @@ class GrammarConstraint final : public TokenConstraint {
           trigger_sequence_(std::move(cfg.trigger_sequence)),
           trigger_lps_(build_kmp_lps(trigger_sequence_)),
           trigger_pos_(cfg.initial_trigger_pos),
+          alt_trigger_sequence_(std::move(cfg.alt_trigger_sequence)),
+          alt_trigger_lps_(build_kmp_lps(alt_trigger_sequence_)),
+          alt_trigger_pos_(cfg.initial_alt_trigger_pos),
           prefix_tokens_(std::move(cfg.prefix_tokens)),
           soft_stop_token_(cfg.soft_stop_token),
           hard_stop_ids_(std::move(cfg.hard_stop_ids)),
@@ -444,19 +448,20 @@ class GrammarConstraint final : public TokenConstraint {
     bool try_accept(int32_t token) override {
         if (phase_ == Phase::choose_turn_open) {
             if (token != turn_open_token_) return false;
-            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
             phase_ = Phase::choose_turn_channel;
             return true;
         }
         if (phase_ == Phase::choose_turn_channel) {
             if (token == tool_channel_token_) {
-                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
                 phase_ = Phase::active;
                 return true;
             }
             if (token == think_open_token_) {
-                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
                 trigger_pos_ = 0;
+                alt_trigger_pos_ = 0;
                 phase_ = Phase::dormant;
                 return true;
             }
@@ -464,21 +469,22 @@ class GrammarConstraint final : public TokenConstraint {
         }
         if (phase_ == Phase::optional_think) {
             if (token == think_open_token_) {
-                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
                 trigger_pos_ = 0;
+                alt_trigger_pos_ = 0;
                 phase_ = Phase::dormant;
                 return true;
             }
             if (!prefix_tokens_.empty()) {
                 if (token != prefix_tokens_[0]) return false;
-                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+                history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
                 prefix_pos_ = 1;
                 phase_ = (prefix_pos_ >= prefix_tokens_.size()) ? Phase::active
                                                                 : Phase::forcing_prefix;
                 return true;
             }
             if (matcher_.IsTerminated() || !matcher_.AcceptToken(token)) return false;
-            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, true});
+            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, true});
             if (matcher_.IsTerminated()) {
                 if (force_hard_stop_after_soft_ && soft_stop_token_.has_value() &&
                     token == *soft_stop_token_ && !hard_stop_ids_.empty()) {
@@ -492,27 +498,35 @@ class GrammarConstraint final : public TokenConstraint {
             return true;
         }
         if (phase_ == Phase::dormant) {
-            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
+            bool triggered = false;
             if (!trigger_sequence_.empty()) {
                 trigger_pos_ = advance_kmp(trigger_sequence_, trigger_lps_, trigger_pos_, token);
-                if (trigger_pos_ == trigger_sequence_.size()) {
-                    trigger_pos_ = 0;
-                    prefix_pos_ = 0;
-                    phase_ = prefix_tokens_.empty() ? Phase::active : Phase::forcing_prefix;
-                }
+                if (trigger_pos_ == trigger_sequence_.size()) triggered = true;
+            }
+            if (!alt_trigger_sequence_.empty()) {
+                alt_trigger_pos_ =
+                    advance_kmp(alt_trigger_sequence_, alt_trigger_lps_, alt_trigger_pos_, token);
+                if (alt_trigger_pos_ == alt_trigger_sequence_.size()) triggered = true;
+            }
+            if (triggered) {
+                trigger_pos_ = 0;
+                alt_trigger_pos_ = 0;
+                prefix_pos_ = 0;
+                phase_ = prefix_tokens_.empty() ? Phase::active : Phase::forcing_prefix;
             }
             return true;
         }
         if (phase_ == Phase::forcing_prefix) {
             if (token != prefix_tokens_[prefix_pos_]) return false;
-            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
             ++prefix_pos_;
             if (prefix_pos_ >= prefix_tokens_.size()) phase_ = Phase::active;
             return true;
         }
         if (phase_ == Phase::active) {
             if (matcher_.IsTerminated() || !matcher_.AcceptToken(token)) return false;
-            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, true});
+            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, true});
             if (matcher_.IsTerminated()) {
                 if (force_hard_stop_after_soft_ && soft_stop_token_.has_value() &&
                     token == *soft_stop_token_ && !hard_stop_ids_.empty()) {
@@ -525,12 +539,12 @@ class GrammarConstraint final : public TokenConstraint {
         }
         if (phase_ == Phase::forcing_stop) {
             if (!contains_token(hard_stop_ids_, token)) return false;
-            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, false});
+            history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
             phase_ = Phase::done;
             return true;
         }
         if (!allow_trailing_after_done_) return false;
-        history_.push_back(Step{Phase::done, prefix_pos_, trigger_pos_, false});
+        history_.push_back(Step{Phase::done, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
         return true;
     }
 
@@ -549,9 +563,11 @@ class GrammarConstraint final : public TokenConstraint {
         for (int i = mark; i < cur; ++i) {
             if (history_[static_cast<std::size_t>(i)].matcher_advanced) ++matcher_steps;
         }
-        phase_ = history_[static_cast<std::size_t>(mark)].prev_phase;
-        prefix_pos_ = history_[static_cast<std::size_t>(mark)].prev_prefix_pos;
-        trigger_pos_ = history_[static_cast<std::size_t>(mark)].prev_trigger_pos;
+        const Step& s = history_[static_cast<std::size_t>(mark)];
+        phase_ = s.prev_phase;
+        prefix_pos_ = s.prev_prefix_pos;
+        trigger_pos_ = s.prev_trigger_pos;
+        alt_trigger_pos_ = s.prev_alt_trigger_pos;
         history_.resize(static_cast<std::size_t>(mark));
         if (matcher_steps > 0) matcher_.Rollback(matcher_steps);
     }
@@ -572,6 +588,7 @@ class GrammarConstraint final : public TokenConstraint {
         Phase prev_phase = Phase::dormant;
         std::size_t prev_prefix_pos = 0;
         std::size_t prev_trigger_pos = 0;
+        std::size_t prev_alt_trigger_pos = 0;
         bool matcher_advanced = false;
     };
 
@@ -581,6 +598,9 @@ class GrammarConstraint final : public TokenConstraint {
     std::vector<int32_t> trigger_sequence_;
     std::vector<std::size_t> trigger_lps_;
     std::size_t trigger_pos_ = 0;
+    std::vector<int32_t> alt_trigger_sequence_;
+    std::vector<std::size_t> alt_trigger_lps_;
+    std::size_t alt_trigger_pos_ = 0;
     std::vector<int32_t> prefix_tokens_;
     std::size_t prefix_pos_ = 0;
     std::optional<int32_t> soft_stop_token_;
@@ -1337,16 +1357,26 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
     } else if (spec.trigger_token.has_value()) {
         cfg.trigger_sequence = {*spec.trigger_token};
     }
-    if (cfg.trigger_sequence.empty()) {
-        cfg.start_active = true;
-    } else if (!spec.structured_trigger_sequence.empty() &&
-               contains_subsequence(prefill_ids, spec.structured_trigger_sequence)) {
+    if (!spec.structured_trigger_sequence.empty() &&
+        spec.structured_trigger_sequence != cfg.trigger_sequence) {
+        cfg.alt_trigger_sequence = spec.structured_trigger_sequence;
+    }
+    if (cfg.trigger_sequence.empty() && cfg.alt_trigger_sequence.empty()) {
         cfg.start_active = true;
     } else {
         const auto lps = build_kmp_lps(cfg.trigger_sequence);
-        const PrefillTriggerMatch match = scan_prefill_trigger(prefill_ids, cfg.trigger_sequence, lps);
-        cfg.start_active = match.is_matched;
-        cfg.initial_trigger_pos = match.tail_pos;
+        const PrefillTriggerMatch primary =
+            cfg.trigger_sequence.empty()
+                ? PrefillTriggerMatch{false, 0}
+                : scan_prefill_trigger(prefill_ids, cfg.trigger_sequence, lps);
+        const auto alt_lps = build_kmp_lps(cfg.alt_trigger_sequence);
+        const PrefillTriggerMatch alt =
+            cfg.alt_trigger_sequence.empty()
+                ? PrefillTriggerMatch{false, 0}
+                : scan_prefill_trigger(prefill_ids, cfg.alt_trigger_sequence, alt_lps);
+        cfg.start_active = primary.is_matched || alt.is_matched;
+        cfg.initial_trigger_pos = cfg.start_active ? 0 : primary.tail_pos;
+        cfg.initial_alt_trigger_pos = cfg.start_active ? 0 : alt.tail_pos;
     }
     if (spec.framing == ChatFraming::inline_tags && spec.think_open_token.has_value() &&
         spec.think_close_token.has_value() &&
