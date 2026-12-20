@@ -2,6 +2,7 @@
 #include "gguf_writer.h"
 #include "models/inkling2/prompt.h"
 #include "text/chat.h"
+#include "text/pretokenize.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
 #include "test_support.h"
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -442,6 +444,323 @@ int main() {
             Json bad_norm = nfc_root;
             bad_norm["normalizer"] = {{"type", "NFD"}};
             SEPPIA_TEST_THROWS(Tokenizer::from_json(bad_norm.dump()), std::invalid_argument);
+        }
+
+        {
+            const auto& lut = ascii_class_table();
+            for (int cp = 0; cp < 128; ++cp) {
+                SEPPIA_TEST_EQ(lut[static_cast<std::size_t>(cp)], classify_codepoint(cp));
+            }
+        }
+
+        {
+            auto collect_pieces = [](std::string_view text, Tokenizer::SplitRule rule) {
+                std::vector<std::string> out;
+                scan_pieces(
+                    text, rule,
+                    [](void* raw, std::span<const std::string_view> pieces) {
+                        auto* dst = static_cast<std::vector<std::string>*>(raw);
+                        for (const std::string_view p : pieces) dst->emplace_back(p);
+                    },
+                    &out);
+                return out;
+            };
+
+            const auto ab_o200k = collect_pieces("A\xE4\xB8\xAD" "B", Tokenizer::SplitRule::gpt4_o200k);
+            SEPPIA_TEST_EQ(ab_o200k.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(ab_o200k[0], std::string("A\xE4\xB8\xAD"));
+            SEPPIA_TEST_EQ(ab_o200k[1], std::string("B"));
+
+            const auto abb_o200k =
+                collect_pieces("A\xE4\xB8\xAD\xE4\xB8\xAD" "B", Tokenizer::SplitRule::gpt4_o200k);
+            SEPPIA_TEST_EQ(abb_o200k.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(abb_o200k[0], std::string("A\xE4\xB8\xAD\xE4\xB8\xAD"));
+            SEPPIA_TEST_EQ(abb_o200k[1], std::string("B"));
+
+            const auto mark_a = collect_pieces("\xCC\x81" "A", Tokenizer::SplitRule::gpt4_o200k);
+            SEPPIA_TEST_EQ(mark_a.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(mark_a[0], std::string("\xCC\x81"));
+            SEPPIA_TEST_EQ(mark_a[1], std::string("A"));
+
+            const auto long_s_o200k = collect_pieces("don'\xC5\xBF", Tokenizer::SplitRule::gpt4_o200k);
+            SEPPIA_TEST_EQ(long_s_o200k.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(long_s_o200k[0], std::string("don'\xC5\xBF"));
+
+            const auto long_s_q = collect_pieces("don'\xC5\xBF", Tokenizer::SplitRule::qwen2);
+            SEPPIA_TEST_EQ(long_s_q.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(long_s_q[0], std::string("don"));
+            SEPPIA_TEST_EQ(long_s_q[1], std::string("'\xC5\xBF"));
+
+            const auto empty_pieces = collect_pieces("", Tokenizer::SplitRule::gpt4_o200k);
+            SEPPIA_TEST_CHECK(empty_pieces.empty());
+            const auto one_piece = collect_pieces("x", Tokenizer::SplitRule::qwen2);
+            SEPPIA_TEST_EQ(one_piece.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(one_piece[0], std::string("x"));
+        }
+
+        {
+            const auto syms = byte_symbols();
+            auto make_custom_tok = [&](const std::vector<std::pair<std::string, std::string>>& merge_pairs,
+                                       const std::vector<std::string>& extra_vocab,
+                                       const std::vector<std::string>& added_strs,
+                                       bool ignore_merges, bool cjk_rule) {
+                Json vocab_obj = Json::object();
+                std::int32_t next_id = 0;
+                for (int b = 0; b < 256; ++b) vocab_obj[syms[static_cast<std::size_t>(b)]] = next_id++;
+                std::vector<std::string> merges;
+                for (const auto& [l, r] : merge_pairs) {
+                    const std::string ls = to_byte_level(l, syms);
+                    const std::string rs = to_byte_level(r, syms);
+                    const std::string ms = ls + rs;
+                    if (!vocab_obj.contains(ms)) vocab_obj[ms] = next_id++;
+                    merges.push_back(ls + " " + rs);
+                }
+                for (const std::string& raw : extra_vocab) {
+                    const std::string sym = to_byte_level(raw, syms);
+                    if (!vocab_obj.contains(sym)) vocab_obj[sym] = next_id++;
+                }
+                Json added_arr = Json::array();
+                for (const std::string& s : added_strs) {
+                    added_arr.push_back({{"id", next_id++},
+                                         {"content", s},
+                                         {"single_word", false},
+                                         {"lstrip", false},
+                                         {"rstrip", false},
+                                         {"normalized", false},
+                                         {"special", true}});
+                }
+                Json pre;
+                if (cjk_rule) {
+                    pre = {
+                        {"type", "Sequence"},
+                        {"pretokenizers",
+                         Json::array({
+                             {{"type", "Split"},
+                              {"pattern", {{"Regex", "\\p{N}{1,3}"}}},
+                              {"behavior", "Isolated"},
+                              {"invert", false}},
+                             {{"type", "Split"},
+                              {"pattern", {{"Regex", "[\\u4e00-\\u9fa5]+"}}},
+                              {"behavior", "Isolated"},
+                              {"invert", false}},
+                             {{"type", "Split"},
+                              {"pattern", {{"Regex", "[A-Za-z]+"}}},
+                              {"behavior", "Isolated"},
+                              {"invert", false}},
+                             {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+                         })},
+                    };
+                } else {
+                    pre = {
+                        {"type", "Sequence"},
+                        {"pretokenizers",
+                         Json::array({
+                             {{"type", "Split"},
+                              {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                              {"behavior", "Isolated"},
+                              {"invert", false}},
+                             {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+                         })},
+                    };
+                }
+                Json root = {
+                    {"normalizer", nullptr},
+                    {"pre_tokenizer", pre},
+                    {"decoder", {{"type", "ByteLevel"}}},
+                    {"added_tokens", added_arr},
+                    {"model",
+                     {{"type", "BPE"},
+                      {"ignore_merges", ignore_merges},
+                      {"byte_fallback", false},
+                      {"dropout", nullptr},
+                      {"vocab", vocab_obj},
+                      {"merges", merges}}},
+                };
+                return Tokenizer::from_json(root.dump());
+            };
+
+            const Tokenizer no_added = make_custom_tok({{"a", "b"}}, {}, {}, true, false);
+            SEPPIA_TEST_EQ(no_added.decode(no_added.encode("ab cd", true)), std::string("ab cd"));
+
+            const Tokenizer one_byte_added =
+                make_custom_tok({}, {}, {"$", "<"}, true, false);
+            const auto oba_ids = one_byte_added.encode("$x<", true);
+            SEPPIA_TEST_EQ(oba_ids.size(), std::size_t{3});
+            SEPPIA_TEST_EQ(oba_ids[0], *one_byte_added.token_id("$"));
+            SEPPIA_TEST_EQ(oba_ids[2], *one_byte_added.token_id("<"));
+
+            const Tokenizer long_lcp = make_custom_tok(
+                {}, {}, {"<|long_prefix_a|>", "<|long_prefix_b|>", "<|a|>", "<|a|>extra"}, true,
+                false);
+            const auto lcp_ids =
+                long_lcp.encode("<|a|>extra<|long_prefix_b|><|a|><|long_prefix_a|>", true);
+            SEPPIA_TEST_EQ(lcp_ids.size(), std::size_t{4});
+            SEPPIA_TEST_EQ(lcp_ids[0], *long_lcp.token_id("<|a|>extra"));
+            SEPPIA_TEST_EQ(lcp_ids[1], *long_lcp.token_id("<|long_prefix_b|>"));
+            SEPPIA_TEST_EQ(lcp_ids[2], *long_lcp.token_id("<|a|>"));
+            SEPPIA_TEST_EQ(lcp_ids[3], *long_lcp.token_id("<|long_prefix_a|>"));
+
+            std::vector<std::string> many_added;
+            many_added.reserve(2048);
+            for (int i = 0; i < 2048; ++i) many_added.push_back("<|tok_" + std::to_string(i) + "|>");
+            const Tokenizer big_added = make_custom_tok({{"a", "b"}}, {}, many_added, true, false);
+            const std::string html_str =
+                "<|tok_0|><div>a < b && c < d</div><|tok_2047|><span>ab</span>";
+            const auto big_ids = big_added.encode(html_str, true);
+            SEPPIA_TEST_EQ(big_ids.front(), *big_added.token_id("<|tok_0|>"));
+            SEPPIA_TEST_EQ(big_added.decode(big_ids), html_str);
+
+            const Tokenizer non_fold =
+                make_custom_tok({{"x", "y"}}, {"xyzw"}, {}, false, false);
+            const auto nf_ids1 = non_fold.encode("xyzw", false);
+            const auto nf_ids2 = non_fold.encode("xyzw", false);
+            SEPPIA_TEST_CHECK(nf_ids1 == nf_ids2);
+            SEPPIA_TEST_EQ(nf_ids1.size(), std::size_t{3});
+            SEPPIA_TEST_EQ(non_fold.decode(nf_ids1), std::string("xyzw"));
+
+            const Tokenizer unsafe_bpe =
+                make_custom_tok({{"a", "b"}, {"ab", "c"}, {"b", "c"}}, {}, {}, false, false);
+            const Tokenizer unsafe_rev =
+                make_custom_tok({{"ab", "c"}, {"a", "b"}}, {}, {}, false, false);
+            SEPPIA_TEST_EQ(unsafe_bpe.decode(unsafe_bpe.encode("abcab", false)), std::string("abcab"));
+            const auto ur_ids = unsafe_rev.encode("abcab", false);
+            SEPPIA_TEST_EQ(ur_ids.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(unsafe_rev.token_bytes(ur_ids[0]), std::string("abc"));
+            SEPPIA_TEST_EQ(unsafe_rev.token_bytes(ur_ids[1]), std::string("ab"));
+
+            const Tokenizer wc_tok =
+                make_custom_tok({{"a", "b"}, {"c", "d"}, {"e", "f"}}, {}, {}, false, false);
+            std::string slice15_a("abcdefghijklmno");
+            std::string slice15_b("abcdefghijklmnq");
+            std::string slice16_a("abcdefghijklmnop");
+            std::string slice16_b("abcdefghijklmnoq");
+            SEPPIA_TEST_EQ(wc_tok.decode(wc_tok.encode(slice15_a, false)), slice15_a);
+            SEPPIA_TEST_EQ(wc_tok.decode(wc_tok.encode(slice15_b, false)), slice15_b);
+            SEPPIA_TEST_CHECK(wc_tok.encode(slice15_a, false) != wc_tok.encode(slice15_b, false));
+            SEPPIA_TEST_EQ(wc_tok.decode(wc_tok.encode(slice16_a, false)), slice16_a);
+            SEPPIA_TEST_EQ(wc_tok.decode(wc_tok.encode(slice16_b, false)), slice16_b);
+            SEPPIA_TEST_CHECK(wc_tok.encode(slice16_a, false) != wc_tok.encode(slice16_b, false));
+
+            const std::string long_word(100u * 1024u, 'a');
+            const auto lw_ids = unsafe_bpe.encode(long_word, false);
+            SEPPIA_TEST_EQ(unsafe_bpe.decode(lw_ids), long_word);
+
+            const std::vector<int32_t> bad_utf8_ids = {
+                static_cast<int32_t>('A'), 0xFF, static_cast<int32_t>('B'), -5, 9999999};
+            SEPPIA_TEST_EQ(wc_tok.decode(bad_utf8_ids), std::string("A\xFF" "B", 3));
+            SEPPIA_TEST_EQ(wc_tok.decode_lossy(bad_utf8_ids), std::string("A\xEF\xBF\xBD" "B"));
+
+            const Tokenizer cjk_tok =
+                make_custom_tok({{"a", "b"}, {"1", "2"}}, {}, {"<|s|>"}, true, true);
+            SEPPIA_TEST_CHECK(cjk_tok.split_rule() == Tokenizer::SplitRule::cjk_numeric_v1);
+            std::string cjk_big;
+            const std::string cjk_unit =
+                "alpha 12345 \xE4\xB8\xAD\xE6\x96\x87\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E "
+                "{\"k\":123,\"v\":true},foo.bar\n";
+            while (cjk_big.size() < 96u * 1024u) cjk_big += cjk_unit;
+            std::vector<int32_t> cjk_serial;
+            for (std::size_t off = 0; off < cjk_big.size(); off += cjk_unit.size()) {
+                const auto part = cjk_tok.encode(std::string_view(cjk_big).substr(off, cjk_unit.size()), false);
+                cjk_serial.insert(cjk_serial.end(), part.begin(), part.end());
+            }
+            const auto cjk_par = cjk_tok.encode(cjk_big, false);
+            SEPPIA_TEST_CHECK(cjk_par == cjk_serial);
+        }
+
+        {
+            std::mt19937 rng(0x5E991Au);
+            const std::array<std::string_view, 5> units = {
+                "Hello world! I'm 123456.\n",
+                "alpha beta gamma delta epsilon\n",
+                "k123 flag true arr 123456789\n",
+                "caf\xC3\xA9 A\xE4\xB8\xAD" "B don'\xC5\xBF \xCC\x81" "A\n",
+                "<|end_message|>Hello world<|custom_user_tok_long|>\n",
+            };
+            for (int trial = 0; trial < 20; ++trial) {
+                std::string doc;
+                std::vector<std::string> pieces_src;
+                const std::size_t target = 72u * 1024u + static_cast<std::size_t>(rng() % 24576u);
+                while (doc.size() < target) {
+                    const std::string_view u = units[rng() % units.size()];
+                    doc.append(u);
+                    pieces_src.emplace_back(u);
+                }
+                std::vector<int32_t> par_ids;
+                std::vector<TokenBoundary> par_b;
+                hf_tok.encode_special(doc, par_ids, &par_b, 17u);
+
+                std::vector<int32_t> ser_ids;
+                std::vector<TokenBoundary> ser_b;
+                std::size_t byte_off = 0;
+                for (const std::string& seg : pieces_src) {
+                    hf_tok.encode_special(seg, ser_ids, &ser_b, 17u + byte_off);
+                    byte_off += seg.size();
+                }
+                SEPPIA_TEST_CHECK(par_ids == ser_ids);
+                SEPPIA_TEST_EQ(par_b.size(), ser_b.size());
+                for (std::size_t i = 0; i < par_b.size(); ++i) {
+                    SEPPIA_TEST_EQ(par_b[i].byte, ser_b[i].byte);
+                    SEPPIA_TEST_EQ(par_b[i].tokens, ser_b[i].tokens);
+                }
+            }
+
+            std::string tier2_doc;
+            while (tier2_doc.size() < 96u * 1024u) tier2_doc += "Hello world alpha123 ";
+            tier2_doc.pop_back();
+            std::vector<WorkChunk> tier2_chunks;
+            split_ordinary_chunks(tier2_doc, 0u, 0u, Tokenizer::SplitRule::gpt4_o200k, tier2_chunks);
+            SEPPIA_TEST_CHECK(tier2_chunks.size() >= 4u);
+            std::vector<int32_t> tier2_ser;
+            for (const WorkChunk& c : tier2_chunks) {
+                const auto part = hf_tok.encode(
+                    std::string_view(tier2_doc).substr(c.byte_begin, c.byte_end - c.byte_begin), false);
+                tier2_ser.insert(tier2_ser.end(), part.begin(), part.end());
+            }
+            SEPPIA_TEST_CHECK(hf_tok.encode(tier2_doc, false) == tier2_ser);
+
+            std::string tier3_doc;
+            while (tier3_doc.size() < 96u * 1024u) {
+                tier3_doc += "{\"id\":123456,\"ok\":true,\"arr\":[1,2,3]},";
+            }
+            std::vector<WorkChunk> tier3_chunks;
+            split_ordinary_chunks(tier3_doc, 0u, 0u, Tokenizer::SplitRule::gpt4_o200k, tier3_chunks);
+            SEPPIA_TEST_CHECK(tier3_chunks.size() >= 4u);
+            std::vector<int32_t> tier3_ser;
+            for (const WorkChunk& c : tier3_chunks) {
+                const auto part = hf_tok.encode(
+                    std::string_view(tier3_doc).substr(c.byte_begin, c.byte_end - c.byte_begin), false);
+                tier3_ser.insert(tier3_ser.end(), part.begin(), part.end());
+            }
+            SEPPIA_TEST_CHECK(hf_tok.encode(tier3_doc, false) == tier3_ser);
+        }
+
+        {
+            nlohmann::ordered_json conv = nlohmann::ordered_json::array();
+            std::vector<int32_t> prev_cold;
+            std::vector<int32_t> prev_warm;
+            std::string body(12u * 1024u, ' ');
+            for (std::size_t i = 0; i < body.size(); ++i) {
+                body[i] = (i % 64u == 63u) ? '\n' : static_cast<char>('a' + (i % 26u));
+            }
+            for (int turn = 0; turn < 10; ++turn) {
+                conv.push_back({{"role", (turn & 1) == 0 ? "user" : "assistant"},
+                                {"content", "Turn " + std::to_string(turn) + "\n" + body}});
+                const RenderedPrompt rp = gguf_fmt.render(conv, nullptr, opts);
+                const std::vector<int32_t> cold = gguf_tok.encode(rp.text, true);
+                SEPPIA_TEST_CHECK(cold == rp.ids);
+                if (!prev_cold.empty()) {
+                    const std::size_t prefix_len = prev_cold.size() - 2u;
+                    SEPPIA_TEST_CHECK(cold.size() > prefix_len);
+                    SEPPIA_TEST_CHECK(std::equal(prev_cold.begin(),
+                                                 prev_cold.begin() + static_cast<std::ptrdiff_t>(prefix_len),
+                                                 cold.begin()));
+                    SEPPIA_TEST_CHECK(std::equal(prev_warm.begin(),
+                                                 prev_warm.begin() + static_cast<std::ptrdiff_t>(prefix_len),
+                                                 rp.ids.begin()));
+                }
+                prev_cold = cold;
+                prev_warm = rp.ids;
+            }
         }
     });
 }

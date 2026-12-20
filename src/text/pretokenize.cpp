@@ -2,9 +2,11 @@
 
 #include <utf8proc/utf8proc.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -64,20 +66,19 @@ constexpr std::array<std::uint16_t, 128> make_ascii_class_table() noexcept {
 
 constexpr std::array<std::uint16_t, 128> k_ascii_class = make_ascii_class_table();
 
-std::uint16_t classify_non_ascii(std::int32_t cp) noexcept {
-    std::uint16_t m = 0;
+std::uint16_t classify_utf8proc_category(std::int32_t cp) noexcept {
     switch (utf8proc_category(cp)) {
-        case UTF8PROC_CATEGORY_LU: m |= k_cls_lu; break;
-        case UTF8PROC_CATEGORY_LL: m |= k_cls_ll; break;
-        case UTF8PROC_CATEGORY_LT: m |= k_cls_lt; break;
-        case UTF8PROC_CATEGORY_LM: m |= k_cls_lm; break;
-        case UTF8PROC_CATEGORY_LO: m |= k_cls_lo; break;
+        case UTF8PROC_CATEGORY_LU: return k_cls_lu;
+        case UTF8PROC_CATEGORY_LL: return k_cls_ll;
+        case UTF8PROC_CATEGORY_LT: return k_cls_lt;
+        case UTF8PROC_CATEGORY_LM: return k_cls_lm;
+        case UTF8PROC_CATEGORY_LO: return k_cls_lo;
         case UTF8PROC_CATEGORY_MN:
         case UTF8PROC_CATEGORY_MC:
-        case UTF8PROC_CATEGORY_ME: m |= k_cls_m; break;
+        case UTF8PROC_CATEGORY_ME: return k_cls_m;
         case UTF8PROC_CATEGORY_ND:
         case UTF8PROC_CATEGORY_NL:
-        case UTF8PROC_CATEGORY_NO: m |= k_cls_n; break;
+        case UTF8PROC_CATEGORY_NO: return k_cls_n;
         case UTF8PROC_CATEGORY_PC:
         case UTF8PROC_CATEGORY_PD:
         case UTF8PROC_CATEGORY_PS:
@@ -88,12 +89,16 @@ std::uint16_t classify_non_ascii(std::int32_t cp) noexcept {
         case UTF8PROC_CATEGORY_SM:
         case UTF8PROC_CATEGORY_SC:
         case UTF8PROC_CATEGORY_SK:
-        case UTF8PROC_CATEGORY_SO: m |= k_cls_punct_sym; break;
+        case UTF8PROC_CATEGORY_SO: return k_cls_punct_sym;
         case UTF8PROC_CATEGORY_ZS:
         case UTF8PROC_CATEGORY_ZL:
-        case UTF8PROC_CATEGORY_ZP: m |= k_cls_space; break;
-        default: break;
+        case UTF8PROC_CATEGORY_ZP: return k_cls_space;
+        default: return 0u;
     }
+}
+
+std::uint16_t classify_non_ascii(std::int32_t cp) noexcept {
+    std::uint16_t m = classify_utf8proc_category(cp);
     if (cp == 0x85) m |= k_cls_space;
     if (is_cjk_or_kana(cp)) m |= k_cls_cjk_kana;
     return m;
@@ -639,32 +644,7 @@ const std::array<std::uint16_t, 128>& ascii_class_table() noexcept { return k_as
 
 std::uint16_t classify_codepoint(std::int32_t cp) noexcept {
     if (cp >= 0 && cp < 128) {
-        std::uint16_t m = 0;
-        switch (utf8proc_category(cp)) {
-            case UTF8PROC_CATEGORY_LU: m |= k_cls_lu; break;
-            case UTF8PROC_CATEGORY_LL: m |= k_cls_ll; break;
-            case UTF8PROC_CATEGORY_LT: m |= k_cls_lt; break;
-            case UTF8PROC_CATEGORY_LM: m |= k_cls_lm; break;
-            case UTF8PROC_CATEGORY_LO: m |= k_cls_lo; break;
-            case UTF8PROC_CATEGORY_MN:
-            case UTF8PROC_CATEGORY_MC:
-            case UTF8PROC_CATEGORY_ME: m |= k_cls_m; break;
-            case UTF8PROC_CATEGORY_ND:
-            case UTF8PROC_CATEGORY_NL:
-            case UTF8PROC_CATEGORY_NO: m |= k_cls_n; break;
-            case UTF8PROC_CATEGORY_PC:
-            case UTF8PROC_CATEGORY_PD:
-            case UTF8PROC_CATEGORY_PS:
-            case UTF8PROC_CATEGORY_PE:
-            case UTF8PROC_CATEGORY_PI:
-            case UTF8PROC_CATEGORY_PF:
-            case UTF8PROC_CATEGORY_PO:
-            case UTF8PROC_CATEGORY_SM:
-            case UTF8PROC_CATEGORY_SC:
-            case UTF8PROC_CATEGORY_SK:
-            case UTF8PROC_CATEGORY_SO: m |= k_cls_punct_sym; break;
-            default: break;
-        }
+        std::uint16_t m = classify_utf8proc_category(cp);
         if ((cp >= 0x09 && cp <= 0x0D) || cp == 0x20) m |= k_cls_space;
         if (cp == '\r' || cp == '\n') m |= k_cls_crlf;
         if (cp == ' ') m |= k_cls_blank;
@@ -694,6 +674,82 @@ void scan_pieces(std::string_view text, Tokenizer::SplitRule rule, PieceCallback
             break;
     }
     batch.flush();
+}
+
+namespace {
+
+inline bool is_ascii_alnum_byte(char c) noexcept {
+    const auto b = static_cast<unsigned char>(c);
+    return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+}
+
+inline bool is_ascii_graphic_byte(char c) noexcept {
+    const auto b = static_cast<unsigned char>(c);
+    return b >= 0x21u && b <= 0x7Eu;
+}
+
+std::size_t find_chunk_split(const char* data, std::size_t len, std::size_t cur) noexcept {
+    const std::size_t start = cur + k_stable_chunk_bytes;
+    const std::size_t lim1 = std::min(len, cur + 32u * 1024u);
+    std::size_t scan = start - 1u;
+    while (scan + 1u < lim1) {
+        const void* hit = std::memchr(data + scan, '\n', lim1 - 1u - scan);
+        if (hit == nullptr) break;
+        const auto nl = static_cast<std::size_t>(static_cast<const char*>(hit) - data);
+        const std::size_t p = nl + 1u;
+        if (p < lim1 && is_ascii_alnum_byte(data[p])) return p;
+        scan = p;
+    }
+
+    const std::size_t lim2 = (len > 1u) ? std::min(len - 1u, cur + 48u * 1024u) : 0u;
+    scan = start;
+    while (scan < lim2) {
+        const void* hit = std::memchr(data + scan, ' ', lim2 - scan);
+        if (hit == nullptr) break;
+        const auto p = static_cast<std::size_t>(static_cast<const char*>(hit) - data);
+        if (is_ascii_alnum_byte(data[p - 1u]) && is_ascii_graphic_byte(data[p + 1u])) return p;
+        scan = p + 1u;
+    }
+
+    const std::size_t lim3 = std::min(len, cur + 64u * 1024u);
+    for (std::size_t p = start; p < lim3; ++p) {
+        const char ch = data[p];
+        if ((ch == ',' || ch == '}' || ch == ']') && is_ascii_alnum_byte(data[p - 1u])) return p;
+    }
+    return 0u;
+}
+
+}  // namespace
+
+void split_ordinary_chunks(std::string_view seg, std::size_t base_offset, std::size_t seg_index,
+                           Tokenizer::SplitRule rule, std::vector<WorkChunk>& out) {
+    if (seg.empty()) return;
+    switch (rule) {
+        case Tokenizer::SplitRule::gpt4_o200k:
+        case Tokenizer::SplitRule::qwen2:
+        case Tokenizer::SplitRule::cjk_numeric_v1:
+        case Tokenizer::SplitRule::tekken_v15:
+            break;
+        default:
+            out.push_back(WorkChunk{base_offset, base_offset + seg.size(), seg_index});
+            return;
+    }
+    const char* data = seg.data();
+    const std::size_t len = seg.size();
+    std::size_t cur = 0;
+    while (cur < len) {
+        if (len - cur <= k_stable_chunk_bytes) {
+            out.push_back(WorkChunk{base_offset + cur, base_offset + len, seg_index});
+            break;
+        }
+        const std::size_t split = find_chunk_split(data, len, cur);
+        if (split == 0u) {
+            out.push_back(WorkChunk{base_offset + cur, base_offset + len, seg_index});
+            break;
+        }
+        out.push_back(WorkChunk{base_offset + cur, base_offset + split, seg_index});
+        cur = split;
+    }
 }
 
 }  // namespace seppia::text

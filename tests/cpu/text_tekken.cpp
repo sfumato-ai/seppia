@@ -1,11 +1,14 @@
 #include "test_support.h"
+#include "text/pretokenize.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
 #include <fstream>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -49,6 +52,26 @@ void write_minimal_tekken_json(const std::filesystem::path& path) {
     for (int i = 0; i < 256; ++i) {
         vocab.push_back({{"rank", i}, {"token_bytes", b64_byte(static_cast<uint8_t>(i))}});
     }
+    auto b64_str = [](std::string_view in) -> std::string {
+        static constexpr char k_t[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        for (std::size_t i = 0; i < in.size(); i += 3) {
+            const uint32_t v0 = static_cast<unsigned char>(in[i]);
+            const uint32_t v1 = i + 1 < in.size() ? static_cast<unsigned char>(in[i + 1]) : 0u;
+            const uint32_t v2 = i + 2 < in.size() ? static_cast<unsigned char>(in[i + 2]) : 0u;
+            const uint32_t w = (v0 << 16) | (v1 << 8) | v2;
+            out.push_back(k_t[(w >> 18) & 63u]);
+            out.push_back(k_t[(w >> 12) & 63u]);
+            out.push_back(i + 1 < in.size() ? k_t[(w >> 6) & 63u] : '=');
+            out.push_back(i + 2 < in.size() ? k_t[w & 63u] : '=');
+        }
+        return out;
+    };
+    const std::array<std::string_view, 6> k_extra = {"aa", "aaaa", "He", "ll", "Hel", "Hello"};
+    for (std::size_t i = 0; i < k_extra.size(); ++i) {
+        vocab.push_back({{"rank", 256 + static_cast<int>(i)}, {"token_bytes", b64_str(k_extra[i])}});
+    }
     std::ofstream ofs(path);
     ofs << j.dump();
 }
@@ -81,6 +104,43 @@ void test_tekken_json_load_and_roundtrip() {
     SEPPIA_TEST_CHECK(saw_tool_calls && saw_call_id && saw_args);
     const std::string decoded = tok.decode_lossy(ids);
     SEPPIA_TEST_EQ(decoded, sample);
+
+    auto collect_pieces = [](std::string_view text) {
+        std::vector<std::string> out;
+        text::scan_pieces(
+            text, text::Tokenizer::SplitRule::tekken_v15,
+            [](void* raw, std::span<const std::string_view> pieces) {
+                auto* dst = static_cast<std::vector<std::string>*>(raw);
+                for (const std::string_view p : pieces) dst->emplace_back(p);
+            },
+            &out);
+        return out;
+    };
+    const auto rtl4 = collect_pieces("1234");
+    SEPPIA_TEST_EQ(rtl4.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(rtl4[0], std::string("1"));
+    SEPPIA_TEST_EQ(rtl4[1], std::string("234"));
+    const auto rtl12 = collect_pieces("123456789012");
+    SEPPIA_TEST_EQ(rtl12.size(), std::size_t{4});
+    SEPPIA_TEST_EQ(rtl12[0], std::string("123"));
+    SEPPIA_TEST_EQ(rtl12[3], std::string("012"));
+
+    const std::string long_word(100u * 1024u, 'a');
+    const auto lw_ids = tok.encode(long_word, false);
+    SEPPIA_TEST_EQ(tok.decode(lw_ids), long_word);
+    SEPPIA_TEST_EQ(lw_ids.size(), std::size_t{25u * 1024u});
+
+    std::string bad_utf8_big;
+    const std::string unit = "Hello 1234567890 [TOOL_CALLS]x\xFF\xFEy<s>\n";
+    while (bad_utf8_big.size() < 96u * 1024u) bad_utf8_big += unit;
+    std::vector<int32_t> serial_ids;
+    for (std::size_t off = 0; off < bad_utf8_big.size(); off += unit.size()) {
+        const auto part = tok.encode(std::string_view(bad_utf8_big).substr(off, unit.size()), true);
+        serial_ids.insert(serial_ids.end(), part.begin(), part.end());
+    }
+    const auto par_ids = tok.encode(bad_utf8_big, true);
+    SEPPIA_TEST_CHECK(par_ids == serial_ids);
+    SEPPIA_TEST_EQ(tok.decode(par_ids), bad_utf8_big);
 }
 
 }  // namespace

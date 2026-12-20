@@ -18,6 +18,8 @@
 #include "serve_test_helpers.h"
 #include "test_support.h"
 #include "text/grammar.h"
+#include "text/tokenizer.h"
+#include "text/unicode.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 
@@ -1596,6 +1598,164 @@ void test_wave2a_host_predicates_and_perf_notes_stress() {
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
 }
 
+void test_tokenizer_parallel_tsan_stress() {
+    auto build_tok = [](bool ignore_merges, bool flip_merge_order) -> text::Tokenizer {
+        std::array<std::string, 256> syms;
+        std::int32_t next = 256;
+        for (int b = 0; b < 256; ++b) {
+            const bool visible =
+                (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            syms[static_cast<std::size_t>(b)] =
+                text::unicode::codepoint_to_utf8(visible ? b : next++);
+        }
+        auto to_bl = [&](std::string_view raw) {
+            std::string s;
+            for (char c : raw) s += syms[static_cast<unsigned char>(c)];
+            return s;
+        };
+        Json vocab = Json::object();
+        std::vector<std::string> merges;
+        std::int32_t next_id = 0;
+        for (int b = 0; b < 256; ++b) vocab[syms[static_cast<std::size_t>(b)]] = next_id++;
+        auto add_merge = [&](std::string_view l, std::string_view r) {
+            const std::string ls = to_bl(l);
+            const std::string rs = to_bl(r);
+            const std::string ms = ls + rs;
+            if (!vocab.contains(ms)) vocab[ms] = next_id++;
+            merges.push_back(ls + " " + rs);
+        };
+        if (!flip_merge_order) {
+            add_merge("H", "e");
+            add_merge("He", "l");
+            add_merge("Hel", "l");
+            add_merge("Hell", "o");
+            add_merge(" ", "w");
+            add_merge(" w", "o");
+            add_merge(" wo", "r");
+            add_merge(" wor", "l");
+            add_merge(" worl", "d");
+        } else {
+            add_merge(" ", "w");
+            add_merge(" w", "o");
+            add_merge("l", "l");
+            add_merge("H", "e");
+            add_merge("He", "ll");
+            add_merge("Hell", "o");
+        }
+        vocab[to_bl("nonfoldable")] = next_id++;
+        Json added = Json::array({
+            {{"id", next_id++},
+             {"content", "<|turn|>"},
+             {"single_word", false},
+             {"lstrip", false},
+             {"rstrip", false},
+             {"normalized", false},
+             {"special", true}},
+        });
+        const std::string pat =
+            "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+            "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*"
+            "|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+        Json root = {
+            {"normalizer", {{"type", "NFC"}}},
+            {"pre_tokenizer",
+             {{"type", "Sequence"},
+              {"pretokenizers",
+               Json::array({
+                   {{"type", "Split"},
+                    {"pattern", {{"Regex", pat}}},
+                    {"behavior", "Isolated"},
+                    {"invert", false}},
+                   {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+               })}}},
+            {"decoder", {{"type", "ByteLevel"}}},
+            {"added_tokens", added},
+            {"model",
+             {{"type", "BPE"},
+              {"ignore_merges", ignore_merges},
+              {"byte_fallback", false},
+              {"dropout", nullptr},
+              {"vocab", vocab},
+              {"merges", merges}}},
+        };
+        return text::Tokenizer::from_json(root.dump());
+    };
+
+    const text::Tokenizer tok_a = build_tok(false, false);
+    const text::Tokenizer tok_b = build_tok(false, true);
+    const std::string unit = "<|turn|>Hello world nonfoldable cafe\xCC\x81 12345!\n";
+    std::string big_valid;
+    big_valid.reserve(132u * 1024u);
+    while (big_valid.size() < 128u * 1024u) big_valid += unit;
+
+    std::string big_invalid = big_valid;
+    big_invalid[80u * 1024u] = static_cast<char>(0xFF);
+    big_invalid[80u * 1024u + 1u] = static_cast<char>(0xFE);
+
+    std::vector<int32_t> expected_a;
+    std::vector<int32_t> expected_b;
+    for (std::size_t off = 0; off < big_valid.size(); off += unit.size()) {
+        const auto pa = tok_a.encode(std::string_view(big_valid).substr(off, unit.size()), true);
+        const auto pb = tok_b.encode(std::string_view(big_valid).substr(off, unit.size()), true);
+        expected_a.insert(expected_a.end(), pa.begin(), pa.end());
+        expected_b.insert(expected_b.end(), pb.begin(), pb.end());
+    }
+    SEPPIA_TEST_CHECK(expected_a != expected_b);
+
+    const text::Tokenizer cold_tok = build_tok(false, false);
+    constexpr int k_threads = 16;
+    std::barrier sync_point(k_threads);
+    std::atomic<int> failures{0};
+    std::atomic<int> invalid_caught{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            try {
+                sync_point.arrive_and_wait();
+                if (t < 2) {
+                    bool threw = false;
+                    try {
+                        (void)cold_tok.encode(big_invalid, true);
+                    } catch (const std::invalid_argument&) {
+                        threw = true;
+                    }
+                    if (threw) {
+                        invalid_caught.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    std::vector<int32_t> ids;
+                    std::vector<text::TokenBoundary> bounds;
+                    cold_tok.encode_special(big_valid, ids, &bounds, 0u);
+                    if (ids != expected_a || bounds.empty()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const std::string dec = cold_tok.decode(ids);
+                    if (dec.empty()) failures.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                sync_point.arrive_and_wait();
+                for (int iter = 0; iter < 3; ++iter) {
+                    const bool use_a = ((t + iter) & 1) == 0;
+                    const text::Tokenizer& cur = use_a ? tok_a : tok_b;
+                    const auto ids = cur.encode(big_valid, true);
+                    if (ids != (use_a ? expected_a : expected_b)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(threads);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(invalid_caught.load(std::memory_order_acquire), 2);
+}
+
 }  // namespace
 
 int main() {
@@ -1615,5 +1775,6 @@ int main() {
         test_os_direct_io_and_stream_parser_concurrent_stress();
         test_perf_engine_notes_and_nvml_load_stress();
         test_wave2a_host_predicates_and_perf_notes_stress();
+        test_tokenizer_parallel_tsan_stress();
     });
 }

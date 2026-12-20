@@ -16,9 +16,14 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace seppia::text {
@@ -164,7 +169,7 @@ struct AddedTokenBuckets {
         std::uint64_t prefix_word = 0;
         std::uint64_t prefix_mask = 0;
         std::array<std::uint32_t, 256> len_offset{};
-        std::array<std::uint16_t, 256> len_count{};
+        std::array<std::uint32_t, 256> len_count{};
         std::vector<std::uint32_t> lengths_pool;
     };
 
@@ -239,7 +244,7 @@ struct AddedTokenBuckets {
                 std::sort(lens.begin(), lens.end(), std::greater<std::uint32_t>{});
                 lens.erase(std::unique(lens.begin(), lens.end()), lens.end());
                 bucket.len_offset[nb] = static_cast<std::uint32_t>(bucket.lengths_pool.size());
-                bucket.len_count[nb] = static_cast<std::uint16_t>(lens.size());
+                bucket.len_count[nb] = static_cast<std::uint32_t>(lens.size());
                 bucket.lengths_pool.insert(bucket.lengths_pool.end(), lens.begin(), lens.end());
             }
             buckets.push_back(std::move(bucket));
@@ -256,10 +261,10 @@ struct AddedTokenBuckets {
         const std::size_t rem = text.size() - pos;
         if (rem < b.min_token_len) return -1;
         const auto nb = static_cast<unsigned char>(text[pos + b.plen]);
-        const std::uint16_t count = b.len_count[nb];
+        const std::uint32_t count = b.len_count[nb];
         if (count == 0u) return -1;
         const std::uint32_t* lens = b.lengths_pool.data() + b.len_offset[nb];
-        for (std::uint16_t k = 0; k < count; ++k) {
+        for (std::uint32_t k = 0; k < count; ++k) {
             const std::size_t cand_len = lens[k];
             if (cand_len > rem) continue;
             const std::int32_t idx =
@@ -346,17 +351,6 @@ struct AddedTokenBuckets {
                 }
                 pos = hit + 1u;
             }
-            for (; pos < text.size(); ++pos) {
-                const std::uint16_t bidx = first_byte_to_bucket[static_cast<unsigned char>(text[pos])];
-                if (bidx == k_empty_bucket) continue;
-                const std::int32_t idx = match_at(text, pos, bidx);
-                if (idx >= 0) {
-                    match_pos = pos;
-                    added_idx = idx;
-                    return true;
-                }
-            }
-            return false;
         }
         for (; pos < text.size(); ++pos) {
             const std::uint16_t bidx = first_byte_to_bucket[static_cast<unsigned char>(text[pos])];
@@ -1373,6 +1367,239 @@ struct Tokenizer::Impl {
     void encode_ordinary(std::string_view text, std::vector<std::int32_t>& ids) const {
         encode_ordinary_with_scratch(text, tl_scratch, ids);
     }
+
+    struct SegmentSpan {
+        std::size_t ord_begin = 0;
+        std::size_t ord_end = 0;
+        std::int32_t added_id = -1;
+        std::size_t added_end = 0;
+        bool has_added = false;
+    };
+
+    struct ChunkSpan {
+        std::uint32_t worker_slot = 0;
+        std::size_t offset = 0;
+        std::size_t count = 0;
+    };
+
+    struct alignas(64) WorkerSlab {
+        std::vector<std::int32_t> ids;
+    };
+
+    struct ParallelJob {
+        std::shared_ptr<const Impl> impl;
+        std::string_view text;
+        std::span<const WorkChunk> chunks;
+        std::vector<WorkerSlab> worker_bufs;
+        std::vector<ChunkSpan> spans;
+        alignas(64) std::atomic<std::size_t> next_chunk{0};
+        alignas(64) std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::exception_ptr first_err;
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        std::size_t active_workers = 0;
+
+        void init(std::shared_ptr<const Impl> owner, std::string_view src,
+                  std::span<const WorkChunk> work_chunks, int max_threads) {
+            impl = std::move(owner);
+            text = src;
+            chunks = work_chunks;
+            worker_bufs.resize(static_cast<std::size_t>(max_threads));
+            spans.resize(work_chunks.size());
+        }
+    };
+
+    static int default_pool_threads() noexcept {
+        if (const auto forced = env::integer("SEPPIA_TOKENIZER_THREADS")) {
+            return std::clamp(*forced, 1, 16);
+        }
+        const os::CpuTopology topo = os::probe_cpu_topology();
+        int effective = topo.usable_physical_cores > 0 ? topo.usable_physical_cores : topo.logical_cpus;
+        if (topo.cgroup_cpu_quota > 0) effective = std::min(effective, topo.cgroup_cpu_quota);
+        return std::clamp(std::max(1, effective / 2), 1, 16);
+    }
+
+    static void run_job_chunk(ParallelJob& job, std::size_t chunk_idx, std::uint32_t worker_slot,
+                              ThreadScratch& scratch) noexcept {
+        try {
+            const WorkChunk& c = job.chunks[chunk_idx];
+            auto& buf = job.worker_bufs[worker_slot].ids;
+            if (buf.empty()) {
+                const std::size_t est_chunks =
+                    std::max<std::size_t>(1u, job.chunks.size() / job.worker_bufs.size() + 1u);
+                buf.reserve(est_chunks * (k_stable_chunk_bytes / 3u) + 64u);
+            }
+            const std::size_t start = buf.size();
+            job.impl->encode_ordinary_with_scratch(
+                job.text.substr(c.byte_begin, c.byte_end - c.byte_begin), scratch, buf);
+            job.spans[chunk_idx] = ChunkSpan{
+                worker_slot,
+                start,
+                buf.size() - start,
+            };
+        } catch (...) {
+            {
+                std::lock_guard lk(job.err_mu);
+                if (!job.first_err) job.first_err = std::current_exception();
+            }
+            job.failed.store(true, std::memory_order_release);
+        }
+    }
+
+    class EncodePool {
+      public:
+        EncodePool() noexcept : max_threads_(default_pool_threads()) {}
+
+        ~EncodePool() noexcept {
+            {
+                std::lock_guard lk(mu_);
+                stop_ = true;
+            }
+            cv_.notify_all();
+            for (std::thread& t : workers_) {
+                if (t.joinable()) t.join();
+            }
+        }
+
+        int max_threads() const noexcept { return max_threads_; }
+
+        void dispatch(ParallelJob& job) {
+            {
+                std::lock_guard lk(mu_);
+                ensure_started_locked();
+                queue_.push_back(&job);
+            }
+            cv_.notify_all();
+
+            while (!job.failed.load(std::memory_order_acquire)) {
+                const std::size_t idx = job.next_chunk.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= job.chunks.size()) break;
+                run_job_chunk(job, idx, 0u, tl_scratch);
+            }
+
+            {
+                std::lock_guard lk(mu_);
+                const auto it = std::find(queue_.begin(), queue_.end(), &job);
+                if (it != queue_.end()) queue_.erase(it);
+            }
+
+            {
+                std::unique_lock lk(job.done_mu);
+                job.done_cv.wait(lk, [&] { return job.active_workers == 0u; });
+            }
+
+            if (job.failed.load(std::memory_order_acquire)) {
+                std::exception_ptr err;
+                {
+                    std::lock_guard lk(job.err_mu);
+                    err = job.first_err;
+                }
+                if (err) std::rethrow_exception(err);
+            }
+        }
+
+      private:
+        void ensure_started_locked() {
+            if (started_ || max_threads_ <= 1) return;
+            started_ = true;
+            const std::size_t bg_count = static_cast<std::size_t>(max_threads_ - 1);
+            workers_.reserve(bg_count);
+            for (std::size_t i = 0; i < bg_count; ++i) {
+                const auto slot = static_cast<std::uint32_t>(i + 1u);
+                workers_.emplace_back([this, slot] { worker_loop(slot); });
+            }
+        }
+
+        void worker_loop(std::uint32_t worker_slot) noexcept {
+            ThreadScratch scratch;
+            while (true) {
+                ParallelJob* job = nullptr;
+                std::size_t first_idx = 0;
+                {
+                    std::unique_lock lk(mu_);
+                    while (true) {
+                        cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                        if (stop_ && queue_.empty()) return;
+                        ParallelJob* cand = queue_.front();
+                        if (cand->failed.load(std::memory_order_acquire)) {
+                            queue_.pop_front();
+                            continue;
+                        }
+                        const std::size_t idx =
+                            cand->next_chunk.fetch_add(1u, std::memory_order_relaxed);
+                        if (idx >= cand->chunks.size()) {
+                            queue_.pop_front();
+                            continue;
+                        }
+                        if (idx + 1u >= cand->chunks.size()) queue_.pop_front();
+                        {
+                            std::lock_guard jlk(cand->done_mu);
+                            ++cand->active_workers;
+                        }
+                        job = cand;
+                        first_idx = idx;
+                        break;
+                    }
+                }
+
+                run_job_chunk(*job, first_idx, worker_slot, scratch);
+                while (!job->failed.load(std::memory_order_acquire)) {
+                    const std::size_t idx = job->next_chunk.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= job->chunks.size()) break;
+                    run_job_chunk(*job, idx, worker_slot, scratch);
+                }
+
+                {
+                    std::lock_guard jlk(job->done_mu);
+                    if (--job->active_workers == 0u) job->done_cv.notify_one();
+                }
+            }
+        }
+
+        int max_threads_ = 1;
+        bool started_ = false;
+        bool stop_ = false;
+        std::mutex mu_;
+        std::condition_variable cv_;
+        std::deque<ParallelJob*> queue_;
+        std::vector<std::thread> workers_;
+    };
+
+    static EncodePool& encode_pool() {
+        static EncodePool pool;
+        return pool;
+    }
+
+    static void append_span(const ParallelJob& job, std::size_t chunk_idx,
+                            std::vector<std::int32_t>& ids) {
+        const ChunkSpan sp = job.spans[chunk_idx];
+        if (sp.count == 0u) return;
+        const std::int32_t* src = job.worker_bufs[sp.worker_slot].ids.data() + sp.offset;
+        ids.insert(ids.end(), src, src + sp.count);
+    }
+
+    static void encode_ordinary_dispatch(const std::shared_ptr<const Impl>& self,
+                                         std::string_view text, std::vector<std::int32_t>& ids) {
+        if (text.empty()) return;
+        EncodePool& pool = encode_pool();
+        if (text.size() >= k_parallel_min_bytes && pool.max_threads() > 1) {
+            std::vector<WorkChunk> chunks;
+            chunks.reserve(text.size() / k_stable_chunk_bytes + 2u);
+            split_ordinary_chunks(text, 0u, 0u, self->split_rule, chunks);
+            if (chunks.size() > 1u) {
+                ParallelJob job;
+                job.init(self, text, chunks, pool.max_threads());
+                pool.dispatch(job);
+                std::size_t total = 0;
+                for (const ChunkSpan& sp : job.spans) total += sp.count;
+                ids.reserve(ids.size() + total);
+                for (std::size_t i = 0; i < chunks.size(); ++i) append_span(job, i, ids);
+                return;
+            }
+        }
+        self->encode_ordinary(text, ids);
+    }
 };
 
 Tokenizer::Tokenizer(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1801,10 +2028,10 @@ Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool special) const {
     std::vector<int32_t> ids;
-    if (!impl_) return ids;
-    ids.reserve(text.size() / 3u + 1u);
+    if (!impl_ || text.empty()) return ids;
+    if (text.size() < k_parallel_min_bytes) ids.reserve(text.size() / 3u + 1u);
     if (!special) {
-        impl_->encode_ordinary(text, ids);
+        Impl::encode_ordinary_dispatch(impl_, text, ids);
         return ids;
     }
     encode_special(text, ids, nullptr, 0);
@@ -1816,25 +2043,98 @@ void Tokenizer::encode_special(std::string_view text, std::vector<int32_t>& ids,
                                std::size_t byte_base) const {
     if (!impl_ || text.empty()) return;
     if (impl_->added_buckets.buckets.empty()) {
-        impl_->encode_ordinary(text, ids);
+        Impl::encode_ordinary_dispatch(impl_, text, ids);
         return;
     }
+    Impl::EncodePool& pool = Impl::encode_pool();
+    if (text.size() < k_parallel_min_bytes || pool.max_threads() <= 1) {
+        std::size_t ordinary_begin = 0;
+        std::size_t pos = 0;
+        std::size_t match_pos = 0;
+        std::int32_t added_idx = -1;
+        while (impl_->added_buckets.find_next(text, pos, match_pos, added_idx)) {
+            if (match_pos > ordinary_begin) {
+                impl_->encode_ordinary(text.substr(ordinary_begin, match_pos - ordinary_begin), ids);
+            }
+            const AddedToken& token = impl_->added_tokens[static_cast<std::size_t>(added_idx)];
+            ids.push_back(token.id);
+            pos = match_pos + token.content.size();
+            ordinary_begin = pos;
+            if (boundaries != nullptr) boundaries->push_back(TokenBoundary{byte_base + pos, ids.size()});
+        }
+        if (ordinary_begin < text.size()) {
+            impl_->encode_ordinary(text.substr(ordinary_begin), ids);
+        }
+        return;
+    }
+
+    std::vector<Impl::SegmentSpan> segments;
+    std::size_t total_ordinary_bytes = 0;
     std::size_t ordinary_begin = 0;
     std::size_t pos = 0;
     std::size_t match_pos = 0;
     std::int32_t added_idx = -1;
     while (impl_->added_buckets.find_next(text, pos, match_pos, added_idx)) {
-        if (match_pos > ordinary_begin) {
-            impl_->encode_ordinary(text.substr(ordinary_begin, match_pos - ordinary_begin), ids);
-        }
         const AddedToken& token = impl_->added_tokens[static_cast<std::size_t>(added_idx)];
-        ids.push_back(token.id);
-        pos = match_pos + token.content.size();
-        ordinary_begin = pos;
-        if (boundaries != nullptr) boundaries->push_back(TokenBoundary{byte_base + pos, ids.size()});
+        const std::size_t next_pos = match_pos + token.content.size();
+        total_ordinary_bytes += (match_pos - ordinary_begin);
+        segments.push_back(Impl::SegmentSpan{ordinary_begin, match_pos, token.id, next_pos, true});
+        pos = next_pos;
+        ordinary_begin = next_pos;
     }
     if (ordinary_begin < text.size()) {
-        impl_->encode_ordinary(text.substr(ordinary_begin), ids);
+        total_ordinary_bytes += (text.size() - ordinary_begin);
+        segments.push_back(Impl::SegmentSpan{ordinary_begin, text.size(), -1, text.size(), false});
+    }
+
+    std::vector<WorkChunk> chunks;
+    if (total_ordinary_bytes >= k_parallel_min_bytes) {
+        chunks.reserve(total_ordinary_bytes / k_stable_chunk_bytes + segments.size() + 2u);
+        for (std::size_t s = 0; s < segments.size(); ++s) {
+            const Impl::SegmentSpan& seg = segments[s];
+            if (seg.ord_end > seg.ord_begin) {
+                split_ordinary_chunks(text.substr(seg.ord_begin, seg.ord_end - seg.ord_begin),
+                                      seg.ord_begin, s, impl_->split_rule, chunks);
+            }
+        }
+    }
+
+    if (chunks.size() <= 1u) {
+        for (const Impl::SegmentSpan& seg : segments) {
+            if (seg.ord_end > seg.ord_begin) {
+                impl_->encode_ordinary(text.substr(seg.ord_begin, seg.ord_end - seg.ord_begin), ids);
+            }
+            if (seg.has_added) {
+                ids.push_back(seg.added_id);
+                if (boundaries != nullptr) {
+                    boundaries->push_back(TokenBoundary{byte_base + seg.added_end, ids.size()});
+                }
+            }
+        }
+        return;
+    }
+
+    Impl::ParallelJob job;
+    job.init(impl_, text, chunks, pool.max_threads());
+    pool.dispatch(job);
+
+    std::size_t total_tokens = 0;
+    for (const Impl::ChunkSpan& sp : job.spans) total_tokens += sp.count;
+    for (const Impl::SegmentSpan& seg : segments) {
+        if (seg.has_added) ++total_tokens;
+    }
+    ids.reserve(ids.size() + total_tokens);
+    std::size_t cidx = 0;
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        while (cidx < chunks.size() && chunks[cidx].seg_index == s) {
+            Impl::append_span(job, cidx++, ids);
+        }
+        if (segments[s].has_added) {
+            ids.push_back(segments[s].added_id);
+            if (boundaries != nullptr) {
+                boundaries->push_back(TokenBoundary{byte_base + segments[s].added_end, ids.size()});
+            }
+        }
     }
 }
 
