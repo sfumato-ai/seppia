@@ -291,6 +291,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
     incs = [
         "core/arena.h",
         "core/stream.h",
+        "models/common/batch.h",
         "models/common/graph.h",
         "models/common/model.h",
         f"models/{f}/arch.h",
@@ -367,6 +368,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    std::span<const int> verify_widths() const noexcept override { return {}; }\n"
         "    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }\n"
         "    void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }\n"
+        "    BatchSpec batch_spec() const noexcept override;\n"
         "    void init_batch_pool(const PoolConfig&) override {}\n"
         "    void reset_state() override { reset_slot(0); }\n"
         "    void set_inputs(std::span<const int32_t>, int) override {}\n"
@@ -423,7 +425,7 @@ def _family_cpp(spec: ScaffoldSpec) -> str:
 
 def _load_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
-    incs = [f"models/{f}/internal.h"]
+    incs = [f"models/{f}/internal.h", "models/common/stage.h"]
     if spec.is_moe:
         incs.append(f"models/{f}/load_host.h")
     incs.extend([f"models/{f}/names.h", "core/check.h"])
@@ -443,6 +445,16 @@ def _load_cpp(spec: ScaffoldSpec) -> str:
 def _state_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
     body = f"""\
+        BatchSpec Runtime::batch_spec() const noexcept {{
+            BatchSpec s{{}};
+            s.max_slots = 1;
+            s.max_neural_spec_slots =
+                (bound_drafter_ != nullptr)
+                    ? std::min(s.max_slots, bound_drafter_->slot_caps().max_neural_slots)
+                    : 0;
+            return s;
+        }}
+
         void Runtime::init_state() {{
             SEPPIA_CHECK(cfg_.max_ctx_tokens > 0, "{f}: max_ctx_tokens must be positive");
             state_.max_ctx_tokens = cfg_.max_ctx_tokens;
@@ -455,15 +467,28 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             SEPPIA_CHECK(slot_id >= 0, "{f}: negative slot_id");
         }}
     """
-    return _unit([f"models/{f}/internal.h", "core/check.h"], [], f, body)
+    return _unit([f"models/{f}/internal.h", "core/check.h"], ["algorithm"], f, body)
 
 
-def _forward_step_fn(f: str) -> str:
+def _forward_step_fn(spec: ScaffoldSpec) -> str:
+    f = spec.family
+    moe_chunk_line = (
+        "\n    const kernels::MoeShape moe_shape{\n"
+        "        .hidden = weights_.params.hidden,\n"
+        "        .inter = weights_.params.inter_size,\n"
+        "        .experts = weights_.params.experts,\n"
+        "        .top_k = weights_.params.top_k,\n"
+        "    };\n"
+        "    const int moe_chunk = kernels::moe::decode_chunk_limit(weights::Expert{}, moe_shape);\n"
+        "    (void)moe_chunk;"
+        if spec.is_moe
+        else ""
+    )
     return (
         "void Runtime::forward_step(nn::Ctx& c, int rows) {\n"
         f'    SEPPIA_CHECK(rows > 0, "{f}: forward_step requires positive rows");\n'
         "    auto scope = c.scope();\n"
-        "    (void)scope;\n"
+        f"    (void)scope;{moe_chunk_line}\n"
         "}"
     )
 
@@ -494,13 +519,13 @@ def _decode_fn(f: str) -> str:
 
 def _forward_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
-    body = "\n\n".join([_forward_step_fn(f), _prefill_fn(), _decode_fn(f)])
+    body = "\n\n".join([_forward_step_fn(spec), _prefill_fn(), _decode_fn(f)])
     return _unit([f"models/{f}/internal.h", "core/check.h"], [], f, body)
 
 
 def _decode_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
-    body = "\n\n".join([_forward_step_fn(f), _decode_fn(f)])
+    body = "\n\n".join([_forward_step_fn(spec), _decode_fn(f)])
     return _unit([f"models/{f}/internal.h", "core/check.h"], [], f, body)
 
 
@@ -512,9 +537,19 @@ def _drafter_h(spec: ScaffoldSpec, kind: str) -> str:
     is_mtp = kind == "mtp"
     cls = "MtpDrafter" if is_mtp else "DsparkDrafter"
     arg = "model_path" if is_mtp else "drafter_path"
-    incs = ["nn/ctx.h", "seppia/types.h"] if is_mtp else ["nn/ctx.h"]
+    incs = ["models/common/spec/mtp_pool.h", "nn/ctx.h", "seppia/types.h"] if is_mtp else ["nn/ctx.h"]
     std_incs = ["cstdint", "filesystem"] if is_mtp else ["filesystem"]
-    slot_decl = "\n    void reset_slot(int32_t slot_id, Stream stream);" if is_mtp else ""
+    slot_decl = (
+        "\n    draft::SlotCaps slot_caps() const noexcept { return slot_pool_.slot_caps(); }\n"
+        "    void reset_slot(int32_t slot_id, Stream stream);\n"
+        "    void retain_slot_prefix(\n"
+        "        int32_t slot_id, int prefix_tokens, const uint16_t* last_h_bf16_dev, Stream stream);\n\n"
+        "  private:\n"
+        "    models::MtpSlotPool slot_pool_{};\n"
+        "    models::MtpBatchStaging batch_staging_{};"
+        if is_mtp
+        else ""
+    )
     body = (
         f"class {cls} {{\n"
         "  public:\n"
@@ -553,8 +588,15 @@ def _drafter_forward_cpp(spec: ScaffoldSpec, kind: str) -> str:
 def _mtp_slots_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
     body = f"""\
-        void MtpDrafter::reset_slot(int32_t slot_id, Stream) {{
+        void MtpDrafter::reset_slot(int32_t slot_id, Stream stream) {{
             SEPPIA_CHECK(slot_id >= 0, "{f}: mtp negative slot_id");
+            slot_pool_.reset_slot(slot_id, stream);
+        }}
+
+        void MtpDrafter::retain_slot_prefix(
+            int32_t slot_id, int prefix_tokens, const uint16_t* last_h_bf16_dev, Stream stream) {{
+            SEPPIA_CHECK(slot_id >= 0, "{f}: mtp negative slot_id");
+            slot_pool_.retain_slot_prefix(slot_id, prefix_tokens, last_h_bf16_dev, stream);
         }}
     """
     return _unit([f"models/{f}/mtp.h", "core/check.h"], [], f, body)

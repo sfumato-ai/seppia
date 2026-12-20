@@ -304,6 +304,16 @@ RAW_SM_DISPATCH_RE = re.compile(
 TERNARY_BF16_SHORTCIRCUIT_RE = re.compile(
     r"\breturn\b[^;{}]*\?[^;{}]*(?:\b(?:bf16|bf16_dequant)\b[^;{}]*:|:\s*[^;{}]*\b(?:bf16|bf16_dequant)\b)[^;{}]*;"
 )
+RAW_MOE_CHUNK_LIMIT_RE = re.compile(
+    r"(?:\bkernels::moe::(k_max_decode_m)\b|"
+    r"\b(k_mxfp4_max_decode_m|k_mxfp4_max_slots|k_nvfp4_max_decode_m|"
+    r"k_s8tc_max_decode_m|k_down_tiles)\b)"
+)
+PACK_Q4_0_CALL_RE = re.compile(r"\bpack_dense_to_q4_0\s*\(")
+REPACK_S8TC_CALL_RE = re.compile(r"\brepack_to_s8tc\s*\(")
+SPLIT_Q8_0_CALL_RE = re.compile(r"\bsplit_q8_0\s*\(")
+UNCHUNKED_STAGE_ARG_RE = re.compile(r"\b(?:temp_stage|raw_tmp|raw_stage|q8_tmp)\b")
+LOCAL_GPU_TMP_ALLOC_RE = re.compile(r"\b(?:cuda::)?(?:DeviceBuffer|Arena)\s+[A-Za-z_]\w*\s*[({]")
 PP_IF_RE = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 
 
@@ -1647,6 +1657,52 @@ def scan_file(
                     "raw [seppia:perf] log outside src/core/perf.cpp; route through perf::state()",
                 )
             )
+        if rel.startswith("src/models/") and (m := RAW_MOE_CHUNK_LIMIT_RE.search(code)):
+            tok = m.group(1) or m.group(2)
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "model-raw-moe-chunk-limit",
+                    f"raw MoE decode limit '{tok}' in src/models/; use kernels::moe::decode_chunk_limit() / nn::MoE::decode_chunked()",
+                )
+            )
+        if rel.startswith("src/models/") and rel != "src/models/common/stage.cpp":
+            if REPACK_S8TC_CALL_RE.search(code):
+                lo = max(0, idx - 16)
+                window = "\n".join(mk_lines[lo : idx + 1])
+                if PACK_Q4_0_CALL_RE.search(window):
+                    out.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "unchunked-s8tc-repack",
+                            "unchunked pack_dense_to_q4_0() + repack_to_s8tc(); use pack_dense_to_q4_0_s8tc_chunked()",
+                        )
+                    )
+                elif UNCHUNKED_STAGE_ARG_RE.search(code) or LOCAL_GPU_TMP_ALLOC_RE.search(
+                    "\n".join(mk_lines[max(0, idx - 12) : idx])
+                ):
+                    out.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "unchunked-s8tc-repack",
+                            "unchunked repack_to_s8tc() on temp buffer; use model::upload_repack_s8tc_chunked()",
+                        )
+                    )
+            elif SPLIT_Q8_0_CALL_RE.search(code) and (
+                UNCHUNKED_STAGE_ARG_RE.search(code)
+                or LOCAL_GPU_TMP_ALLOC_RE.search("\n".join(mk_lines[max(0, idx - 12) : idx]))
+            ):
+                out.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "unchunked-s8tc-repack",
+                        "unchunked split_q8_0() on temp buffer; use model::upload_split_q8_0_chunked()",
+                    )
+                )
     if model_leak_hits:
         cap = MODEL_LEAK_LEGACY_ALLOWLIST.get(rel, 0)
         if len(model_leak_hits) > cap:

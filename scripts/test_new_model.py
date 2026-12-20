@@ -93,7 +93,9 @@ def test_validation_and_dry_run() -> None:
             assert marker in dry.stdout, f"missing registration snippet for {marker}"
 
 
-def assert_template_invariants(root: Path, family: str, is_moe: bool) -> None:
+def assert_template_invariants(
+    root: Path, family: str, is_moe: bool, drafter: str = "none", multi_phase: bool = False
+) -> None:
     fam_dir = root / "src" / "models" / family
     probe_cpp = (fam_dir / "probe.cpp").read_text(encoding="utf-8")
     assert probe_cpp.index(".chat_dialect") < probe_cpp.index(".probe_footprint"), (
@@ -101,8 +103,15 @@ def assert_template_invariants(root: Path, family: str, is_moe: bool) -> None:
     )
     internal_h = (fam_dir / "internal.h").read_text(encoding="utf-8")
     assert "nn::RmsNorm<__nv_bfloat16>" in internal_h, f"{family}: RmsNorm must specify template arg"
+    assert '#include "models/common/batch.h"' in internal_h, f"{family}: must use shared models/common/batch.h"
+    assert "pick_step_row_bucket" not in internal_h, f"{family}: must not define per-family pick_step_row_bucket"
+    assert "BatchSpec batch_spec() const noexcept override;" in internal_h
     assert "PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;" in internal_h
     assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
+    load_cpp = (fam_dir / "load.cpp").read_text(encoding="utf-8")
+    assert '#include "models/common/stage.h"' in load_cpp, f"{family}: load.cpp must include shared stage.h"
+    state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
+    assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
     cpu_test = (root / "tests" / "cpu" / "models" / f"{family}.cpp").read_text(encoding="utf-8")
@@ -111,6 +120,15 @@ def assert_template_invariants(root: Path, family: str, is_moe: bool) -> None:
         load_host = (fam_dir / "load_host.cpp").read_text(encoding="utf-8")
         assert "plan.has_spilled_experts" in load_host and "plan.spill_experts" not in load_host
         assert "plan.has_spilled_experts" in cpu_test and "plan.spill_experts" not in cpu_test
+        fwd_file = fam_dir / ("decode.cpp" if multi_phase else "forward.cpp")
+        fwd_src = fwd_file.read_text(encoding="utf-8")
+        assert "kernels::moe::decode_chunk_limit(" in fwd_src, f"{family}: MoE scaffold must use SSOT decode_chunk_limit"
+        assert "k_max_decode_m" not in fwd_src
+    if drafter == "mtp":
+        mtp_h = (fam_dir / "mtp.h").read_text(encoding="utf-8")
+        assert "models::MtpSlotPool" in mtp_h and "models::MtpBatchStaging" in mtp_h
+        slots_cpp = (fam_dir / "mtp" / "slots.cpp").read_text(encoding="utf-8")
+        assert "slot_pool_.reset_slot(" in slots_cpp and "slot_pool_.retain_slot_prefix(" in slots_cpp
 
 
 def test_scaffold_combinations_and_linters() -> None:
@@ -228,7 +246,14 @@ def test_scaffold_combinations_and_linters() -> None:
             assert proc.returncode == 0, f"{label}: scaffold failed:\n{proc.stdout}\n{proc.stderr}"
             got = collect_model_and_test_files(root, family)
             assert got == expected, f"{label}: file mismatch\n  missing={expected - got}\n  extra={got - expected}"
-            assert_template_invariants(root, family, is_moe=("moe" in flags))
+            drafter = flags[flags.index("--drafter") + 1] if "--drafter" in flags else "none"
+            assert_template_invariants(
+                root,
+                family,
+                is_moe=("moe" in flags),
+                drafter=drafter,
+                multi_phase=("--multi-phase-forward" in flags),
+            )
             assert_linters_clean(root, label)
 
             dup = run_cmd([sys.executable, str(NEW_MODEL), family, *flags, "--root", str(root)])

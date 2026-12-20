@@ -1184,6 +1184,144 @@ class ReleaseGateGpuTests(unittest.TestCase):
         )
         self.assertTrue(any("sampled-grammar gate failed" in f for f in floor_fails))
 
+    def test_c2_c3_batch_matrix_floors_and_forbidden_warns(self) -> None:
+        pr_ids = [s["id"] for s in gate.select_cases("pr")]
+        self.assertIn("C2_batch_matrix_nemochonk", pr_ids)
+        self.assertIn("C3_batch_matrix_qwen", pr_ids)
+        rel_ids = [s["id"] for s in gate.select_cases("release")]
+        self.assertIn("C2_batch_matrix_nemochonk", rel_ids)
+        self.assertIn("C3_batch_matrix_qwen", rel_ids)
+
+        good = {
+            "model_id": "mistral5_mxfp4",
+            "requested_slots": 4,
+            "actual_slots": 4,
+            "serve_identity_pass": True,
+            "require_spec_graph": True,
+            "decode_graph": "ON(replays=96)",
+            "spec_graph": "ON(replays=48)",
+            "c2_accept_rate": 1.72,
+            "post_c4_c2_accept_rate": 1.68,
+            "perf_warns": [],
+        }
+
+        for cid in ("C2_batch_matrix_nemochonk", "C3_batch_matrix_qwen"):
+            self.assertEqual(gate.evaluate_case_floors(cid, good), [])
+
+            # Must fail closed on every forbidden MTP/dequant fallback tag
+            for bad_tag in (
+                "mtp_q4_head_row_major",
+                "mtp_slot_eager",
+                "mtp_q4_head_oom",
+                "dequant_fallback",
+            ):
+                bad_w = dict(good, perf_warns=[f"{bad_tag}(x1: fallback)"])
+                fails = gate.evaluate_case_floors(cid, bad_w)
+                self.assertTrue(any(bad_tag in f for f in fails), f"{cid}: expected failure for {bad_tag}")
+
+            # Must fail closed if C=2 neural MTP is inactive (accept <= 1.0)
+            bad_c2 = dict(good, c2_accept_rate=1.0)
+            self.assertTrue(any("c2_accept_rate" in f for f in gate.evaluate_case_floors(cid, bad_c2)))
+
+            # Must fail closed if C=4 cooldown poisons post-C=4 C=2 MTP
+            bad_post = dict(good, post_c4_c2_accept_rate=1.0)
+            self.assertTrue(
+                any("post_c4_c2_accept_rate" in f for f in gate.evaluate_case_floors(cid, bad_post))
+            )
+
+            # Must fail closed if spec_graph is N/A or OFF
+            bad_sg = dict(good, spec_graph="N/A")
+            self.assertTrue(any("spec_graph" in f for f in gate.evaluate_case_floors(cid, bad_sg)))
+
+            # Must fail closed on slot mismatch or serve identity failure
+            self.assertTrue(
+                any("actual_slots" in f for f in gate.evaluate_case_floors(cid, dict(good, actual_slots=2)))
+            )
+            self.assertTrue(
+                any(
+                    "check_serve_identity" in f
+                    for f in gate.evaluate_case_floors(cid, dict(good, serve_identity_pass=False))
+                )
+            )
+
+        # C2 allows auto_embed_host on tight 24 GB spilled GPU, but still rejects forbidden tags
+        c2_embed = dict(good, perf_warns=["auto_embed_host(x1: pinned host)"])
+        self.assertEqual(gate.evaluate_case_floors("C2_batch_matrix_nemochonk", c2_embed), [])
+        c2_mixed = dict(good, perf_warns=["auto_embed_host(x1); mtp_q4_head_row_major(x1)"])
+        self.assertTrue(
+            any("mtp_q4_head_row_major" in f for f in gate.evaluate_case_floors("C2_batch_matrix_nemochonk", c2_mixed))
+        )
+        # C3 does NOT allow auto_embed_host
+        self.assertTrue(
+            any("auto_embed_host" in f for f in gate.evaluate_case_floors("C3_batch_matrix_qwen", c2_embed))
+        )
+
+    def test_c2_batch_matrix_runner_sweeps_c2_c4_c2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_test_c2_") as tmp_s:
+            log_path = Path(tmp_s) / "srv.log"
+            log_path.write_text("", encoding="utf-8")
+            events: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_server(_bin: Path, _model: Path, extra: list[str], _port: int):
+                self.assertIn("--max-batch", extra)
+                self.assertEqual(extra[extra.index("--max-batch") + 1], "4")
+                self.assertIn("--kv-grow", extra)
+                yield "http://127.0.0.1:19998", log_path
+
+            def fake_chat(_url: str, _prompt: str, max_tokens: int = 96) -> str:
+                events.append("c2_chat")
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(
+                        "[seppia:perf] decode_graph=ON(replays=40) spec_graph=ON(replays=38) "
+                        "kv_format=fp8 reuse=none reused=0 prefilled=40 generated=96 "
+                        "accept=0.72/rnd prefill=0.050s decode=1.200s ttft=0.060s total=1.250s\n"
+                    )
+                return "deterministic reply"
+
+            def fake_run(cmd: list[str], **_kwargs):
+                events.append("check_serve_identity_c4")
+                self.assertIn("--concurrency", cmd)
+                self.assertEqual(cmd[cmd.index("--concurrency") + 1], "4")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_http_json(_url: str, _payload=None, timeout_s: float = 10.0):
+                events.append("get:stats")
+                return {
+                    "batch": {"current": 0, "max": 4},
+                    "perf_gates": {
+                        "decode_graph": "ON(replays=120)",
+                        "spec_graph": "ON(replays=80)",
+                        "fallback_notes": [],
+                    },
+                }
+
+            c2_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C2_batch_matrix_nemochonk")
+            manifest = {"mistral5_mxfp4": Path("nemochonk")}
+            with (
+                mock.patch.object(gate, "managed_server", fake_server),
+                mock.patch.object(gate, "_chat_completion", fake_chat),
+                mock.patch.object(gate.subprocess, "run", fake_run),
+                mock.patch.object(gate, "_http_json", fake_http_json),
+            ):
+                res = gate._run_case(
+                    c2_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest=manifest,
+                    port=19998,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+            self.assertEqual(
+                events,
+                ["c2_chat", "c2_chat", "check_serve_identity_c4", "c2_chat", "c2_chat", "get:stats"],
+            )
+            self.assertEqual(res["actual_slots"], 4)
+            self.assertAlmostEqual(res["c2_accept_rate"], 1.72, places=2)
+            self.assertAlmostEqual(res["post_c4_c2_accept_rate"], 1.72, places=2)
+            self.assertEqual(gate.evaluate_case_floors("C2_batch_matrix_nemochonk", res), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

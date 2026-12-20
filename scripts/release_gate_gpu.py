@@ -14,6 +14,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import datetime
 import fnmatch
@@ -51,9 +52,13 @@ DEFAULT_RATCHET_POLICY: dict[str, float] = {
 TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(
     {"auto_embed_host", "spill_mode_gpu_fallback"}
 )
+FORBIDDEN_BATCH_MTP_WARN_TAGS: frozenset[str] = frozenset(
+    {"mtp_q4_head_row_major", "mtp_slot_eager", "mtp_q4_head_oom", "dequant_fallback"}
+)
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
+    "C2_batch_matrix_nemochonk": frozenset({"auto_embed_host"}),
 }
 
 CASE_SPECS: tuple[dict[str, Any], ...] = (
@@ -111,6 +116,20 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "tiers": ("quick", "release"),
         "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
         "description": "seppia serve --max-batch 3 --kv-grow on slots==3 + check_serve_identity C=3",
+    },
+    {
+        "id": "C2_batch_matrix_nemochonk",
+        "tiers": ("pr", "release"),
+        "required_slots": ("mistral5_mxfp4",),
+        "optional_slots": ("mistral5_q4kxl",),
+        "description": "NemoChonk 95B seppia serve --max-batch 4 --kv-grow on C=1->C=2->C=4->C=2 batch+MTP matrix",
+    },
+    {
+        "id": "C3_batch_matrix_qwen",
+        "tiers": ("pr", "release"),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen36_fp8_or_nvfp4",),
+        "description": "Qwen4/Qwen3.6 seppia serve --max-batch 4 --kv-grow on C=1->C=2->C=4->C=2 batch+MTP matrix",
     },
     {
         "id": "D1_quant_lora_ctrlvec",
@@ -572,15 +591,22 @@ def evaluate_case_floors(
         failures.append(f"{case_id}: execution error: {metrics.get('error', 'unknown')}")
         return failures
 
-    allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset())
-    warns = filter_unexpected_perf_warns(metrics.get("perf_warns") or [], allowed_tags)
+    allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_BATCH_MTP_WARN_TAGS
+    raw_warns = metrics.get("perf_warns") or []
+    warns = filter_unexpected_perf_warns(raw_warns, allowed_tags)
     if warns:
         failures.append(f"{case_id}: non-zero perf warnings: {warns}")
 
     if "decode_graph" in metrics:
         _check_graph_gate("decode_graph", metrics["decode_graph"], failures, case_id, required=True)
     if "spec_graph" in metrics:
-        _check_graph_gate("spec_graph", metrics["spec_graph"], failures, case_id, required=False)
+        _check_graph_gate(
+            "spec_graph",
+            metrics["spec_graph"],
+            failures,
+            case_id,
+            required=bool(metrics.get("require_spec_graph", False)),
+        )
     if metrics.get("require_l2_hints"):
         _check_graph_gate("l2_hints", metrics.get("l2_hints", "N/A"), failures, case_id, required=True)
 
@@ -639,6 +665,18 @@ def evaluate_case_floors(
             failures.append(f"{case_id}: actual_slots={act_s} != requested_slots={req_s}")
     if "serve_identity_pass" in metrics and not bool(metrics["serve_identity_pass"]):
         failures.append(f"{case_id}: check_serve_identity.py failed")
+    if "c2_accept_rate" in metrics:
+        c2_acc = float(metrics["c2_accept_rate"] or 0.0)
+        if c2_acc <= 1.0:
+            failures.append(
+                f"{case_id}: c2_accept_rate={c2_acc:.2f} <= 1.0 (neural MTP inactive at C=2)"
+            )
+    if "post_c4_c2_accept_rate" in metrics:
+        post_acc = float(metrics["post_c4_c2_accept_rate"] or 0.0)
+        if post_acc <= 1.0:
+            failures.append(
+                f"{case_id}: post_c4_c2_accept_rate={post_acc:.2f} <= 1.0 (C=4 cooldown poisoned C=2 MTP)"
+            )
 
     for bool_key in (
         "lora_zero_delta_exact",
@@ -803,7 +841,7 @@ def validate_manifest_for_cases(
                 missing.append(f"{slot} (missing path: {p})")
         if missing:
             reason = "missing required checkpoints: " + ", ".join(missing)
-            if allow_missing and tier == "quick":
+            if allow_missing and tier in ("quick", "pr"):
                 skipped[spec["id"]] = reason
             else:
                 errors.append(f"{spec['id']}: {reason}")
@@ -1279,6 +1317,83 @@ def _merge_two_turn_pair(
     return out
 
 
+def _run_concurrent_c2_probe(url: str, prompts: tuple[str, str], max_tokens: int = 96) -> None:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_chat_completion, url, p, max_tokens) for p in prompts]
+        for fut in futs:
+            out = fut.result()
+            if not out.strip():
+                raise RuntimeError("empty response during C=2 batch MTP probe")
+
+
+def _min_total_tokens_per_round(records: list[dict[str, Any]]) -> float:
+    if not records:
+        return 0.0
+    return round(min(1.0 + float(r.get("accept_rate") or 0.0) for r in records), 3)
+
+
+def _run_batch_matrix_case(
+    seppia_bin: Path,
+    model_path: Path,
+    extra_args: list[str],
+    port: int,
+    model_id: str,
+) -> dict[str, Any]:
+    c2_prompts_before = (
+        "Write a concise deterministic checklist of 8 numbered steps for verifying a CUDA graph capture.",
+        "Explain in 6 short bullet points how paged KV cache reuse works across multi-turn prompts.",
+    )
+    c2_prompts_after = (
+        "List 8 distinct prime numbers above 100 and state their sum in one final sentence.",
+        "Summarize in 6 concise sentences how speculative decoding verifies draft tokens in parallel.",
+    )
+    extra = ["--max-batch", "4", "--kv-grow", "on", *extra_args]
+    with managed_server(seppia_bin, model_path, extra, port) as (url, log_path):
+        before_offset = len(parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))["records"])
+        _run_concurrent_c2_probe(url, c2_prompts_before, max_tokens=96)
+        after_c2_perf = parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))
+        c2_recs = after_c2_perf["records"][before_offset:]
+
+        id_rc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "check_serve_identity.py"),
+                "--url", url,
+                "--concurrency", "4",
+                "--long-prompt",
+                "--strict-perf",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+
+        before_post_offset = len(parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))["records"])
+        _run_concurrent_c2_probe(url, c2_prompts_after, max_tokens=96)
+        full_perf = parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))
+        post_c2_recs = full_perf["records"][before_post_offset:]
+
+        stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        sstats = parse_server_stats(stats_raw)
+
+    spec_graph = sstats["spec_graph"]
+    for rec in (*c2_recs, *post_c2_recs):
+        spec_graph = _worst_graph(spec_graph, rec.get("spec_graph", "N/A"), required=True)
+
+    return {
+        "model_id": model_id,
+        "requested_slots": 4,
+        "actual_slots": sstats["actual_slots"],
+        "serve_identity_pass": id_rc.returncode == 0,
+        "require_spec_graph": True,
+        "decode_graph": sstats["decode_graph"],
+        "spec_graph": spec_graph,
+        "c2_accept_rate": _min_total_tokens_per_round(c2_recs),
+        "post_c4_c2_accept_rate": _min_total_tokens_per_round(post_c2_recs),
+        "perf_warns": sorted(set(full_perf["perf_warns"] + sstats["perf_warns"])),
+    }
+
+
 def _run_case(
     spec: dict[str, Any],
     *,
@@ -1416,6 +1531,24 @@ def _run_case(
                 "spec_graph": sstats["spec_graph"],
                 "perf_warns": sstats["perf_warns"],
             }
+
+    if cid == "C2_batch_matrix_nemochonk":
+        return _run_batch_matrix_case(
+            seppia_bin,
+            manifest["mistral5_mxfp4"],
+            ["--vision", "off", "--ctx", "32768"],
+            port,
+            "mistral5_mxfp4",
+        )
+
+    if cid == "C3_batch_matrix_qwen":
+        return _run_batch_matrix_case(
+            seppia_bin,
+            manifest["qwen4_iq4xs"],
+            ["--ctx", "32768"],
+            port,
+            "qwen4_iq4xs",
+        )
 
     if cid == "D1_quant_lora_ctrlvec":
         probe_prompt = "State 17 * 23 as a single integer and nothing else."
@@ -2120,7 +2253,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Seppia Tier-3 pairwise real-weights pre-tag GPU gate")
     ap.add_argument("--bin", required=True, help="Path to seppia binary")
     ap.add_argument("--manifest", required=True, help="JSON mapping logical model slots to local paths")
-    ap.add_argument("--tier", choices=("quick", "release"), default="release")
+    ap.add_argument("--tier", choices=("quick", "pr", "release"), default="release")
     ap.add_argument("--allow-missing", action="store_true", help="Allow missing checkpoints (permitted in --tier quick only)")
     ap.add_argument("--dry-run", action="store_true", help="Validate manifest/baseline and print plan without running GPU jobs")
     ap.add_argument("--tag", default="dev", help="Release tag label recorded in baseline/receipt JSON")

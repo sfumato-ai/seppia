@@ -10,7 +10,9 @@
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
 #include "kernels/common/format_predicates.h"
+#include "kernels/dense/dense.h"
 #include "models/common/expert_tier_policy.h"
+#include "models/common/head_policy.h"
 #include "models/common/model.h"
 #include "models/common/spec/window.h"
 #include "models/qwen4/ple.h"
@@ -1832,6 +1834,80 @@ void test_expert_tier_policy_concurrent_stress() {
     SEPPIA_TEST_CHECK(!policy.is_vmm_reclaim_active());
 }
 
+void test_wave_u_contracts_tsan() {
+    constexpr int k_threads = 16;
+    std::barrier sync_point(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                sync_point.arrive_and_wait();
+                for (int iter = 0; iter < 512; ++iter) {
+                    const int k = ((t + iter) & 1) ? 10 : 16;
+                    weights::Expert ex{};
+                    ex.w13_format = kernels::ExpertFormat::mxfp4;
+                    ex.w2_format = kernels::ExpertFormat::mxfp4;
+                    ex.w13_layout = kernels::ExpertLayout::row_major;
+                    ex.w2_layout = kernels::ExpertLayout::row_major;
+                    ex.gate_up = kernels::GateUpLayout::split;
+                    kernels::MoeShape sh{};
+                    sh.hidden = 2048;
+                    sh.inter = 1024;
+                    sh.experts = 512;
+                    sh.top_k = k;
+                    sh.act = kernels::MoeAct::swiglu;
+                    const int lim = kernels::moe::decode_chunk_limit(ex, sh);
+                    if (lim != (k == 10 ? 16 : 10)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (kernels::moe::down_tiles(2048 + ((t + iter) & 7) * 512) <= 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    models::MtpSlotPoolSpec spec{};
+                    spec.slot0_ctx_tokens = 8192;
+                    spec.extra_slot_ctx_tokens = 4096;
+                    spec.slot0_planes = {8192u * 1024u, 8192u * 1024u, 8192u * 64u, 8192u * 128u};
+                    spec.extra_planes = {4096u * 1024u, 4096u * 1024u, 4096u * 64u, 4096u * 128u};
+                    spec.pending_h_bytes = 5120u * sizeof(uint16_t);
+                    spec.extra_vram_budget_bytes = std::size_t{128} << 20;
+                    spec.paged_kv = true;
+                    int out_slots = 0;
+                    const auto caps = models::plan_mtp_slot_caps(
+                        spec, 32, static_cast<std::size_t>(16 + (iter & 255)) << 20, out_slots);
+                    if (out_slots < 2 || out_slots > 32 || caps.max_neural_slots != out_slots) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    models::MtpWindow w{};
+                    w.max_ctx = 4096;
+                    w.reset();
+                    (void)w.reanchor_for_prompt(iter * 4, 256);
+                    const auto meta = w.encode_meta(w.pos_base + 7);
+                    int dp = -1;
+                    int db = -1;
+                    if (!w.decode_meta(meta, dp, db) || dp != w.pos_base + 7) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    const std::size_t sc =
+                        kernels::dense::q4_0_s8tc_chunk_scratch_bytes(131072, 4096, 4096);
+                    if (sc == 0 || sc > (std::size_t{16} << 20)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
 void test_stats_history_metrics_and_router_concurrent_stress() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     serve::ModelSpec spec;
@@ -2069,5 +2145,6 @@ int main() {
         test_stats_history_metrics_and_router_concurrent_stress();
         test_scheduler_and_tier_abort_contention_stress();
         test_v26_8thread_planner_and_profile_tsan_hammer();
+        test_wave_u_contracts_tsan();
     });
 }

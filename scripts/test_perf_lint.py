@@ -914,6 +914,78 @@ def test_silent_skip_test_loop_rules() -> None:
         ], f"unexpected silent-skip-test-loop hits: {hits}"
 
 
+def test_wave_u_contract_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_wave_u_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/models/qwen4/bad_moe.cpp",
+            "\n".join(
+                [
+                    "int a = kernels::moe::k_max_decode_m;",
+                    "int b = kernels::moe::k_mxfp4_max_decode_m;",
+                    "int c = kernels::moe::k_mxfp4_max_slots;",
+                    "int d = kernels::moe::k_nvfp4_max_decode_m;",
+                    "int e = kernels::moe::k_s8tc_max_decode_m;",
+                    "int f = kernels::moe::k_down_tiles;",
+                    "int ok_local = k_max_decode_m;",
+                    "int ok_ssot = kernels::moe::decode_chunk_limit(shape);",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/nemochonk/bad_repack.cpp",
+            "\n".join(
+                [
+                    "void f(const weights::Dense& src, void* dst, Stream s) {",
+                    "  cuda::DeviceBuffer tmp(1024);",
+                    "  kernels::dense::pack_dense_to_q4_0(src, tmp.data(), s);",
+                    "  kernels::dense::repack_to_s8tc(tmp.data(), dst, s);",
+                    "  kernels::dense::repack_to_s8tc(temp_stage.data(), dst, s);",
+                    "  kernels::dense::split_q8_0(raw_tmp.data(), dst, s);",
+                    "  kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, dst, s);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/common/stage.cpp",
+            "\n".join(
+                [
+                    "void chunked(void* dst, Stream s) {",
+                    "  cuda::DeviceBuffer stage_buf(1024);",
+                    "  kernels::dense::repack_to_s8tc(stage_buf.data(), dst, s);",
+                    "  kernels::dense::split_q8_0(stage_buf.data(), dst, s);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[tuple[str, int]]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append((f.file, f.line))
+
+        assert by_rule.get("model-raw-moe-chunk-limit") == [
+            ("src/models/qwen4/bad_moe.cpp", 1),
+            ("src/models/qwen4/bad_moe.cpp", 2),
+            ("src/models/qwen4/bad_moe.cpp", 3),
+            ("src/models/qwen4/bad_moe.cpp", 4),
+            ("src/models/qwen4/bad_moe.cpp", 5),
+            ("src/models/qwen4/bad_moe.cpp", 6),
+        ], f"model-raw-moe-chunk-limit: {by_rule}"
+
+        assert by_rule.get("unchunked-s8tc-repack") == [
+            ("src/models/nemochonk/bad_repack.cpp", 4),
+            ("src/models/nemochonk/bad_repack.cpp", 5),
+            ("src/models/nemochonk/bad_repack.cpp", 6),
+        ], f"unchunked-s8tc-repack: {by_rule}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -944,9 +1016,10 @@ def main() -> int:
     test_model_subdir_hot_paths()
     test_dispatch_monotonicity_rules()
     test_silent_skip_test_loop_rules()
+    test_wave_u_contract_rules()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (18/18)")
+    print("PASS test_perf_lint (19/19)")
     return 0
 
 
