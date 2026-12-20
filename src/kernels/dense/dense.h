@@ -21,7 +21,8 @@ inline constexpr int k_mxfp8_lt_min_m = 16;
 inline constexpr int k_mxfp8_lt_mid_min_m = 48;
 inline constexpr int k_mxfp8_lt_wide_min_m = 96;
 inline constexpr int k_max_batch_decode_m = 32;
-inline constexpr int k_small_gemm_max_m = 48;
+inline constexpr int k_q8_tc_min_m = 49;
+inline constexpr int k_small_gemm_max_m = 256;
 inline constexpr int k_max_mix_blocks = 5;
 inline constexpr int k_max_mix_queries = 4;
 inline constexpr int k_max_gates = 3;
@@ -91,7 +92,7 @@ void prepare_small_gemm_q8(const void* x_bf16, int m, int cols, bool needs_sum, 
 
 void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
-                     const gpu::Paths& paths, Stream stream);
+                     const gpu::Paths& paths, Stream stream, DenseEpilogue epi = {});
 
 bool supports_small_gemm_gated_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
                                    int silu_rows, int tail_rows, int groups,

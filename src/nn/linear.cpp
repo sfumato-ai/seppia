@@ -272,7 +272,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
     const int bf16_n_pad = pad_bf16_n ? math::align_up(out_cols, 8) : out_cols;
     const bool can_fuse_epi =
         !lin.has_bias() && ((use_gemv && lin.w.format != weights::DenseFormat::exl3) ||
-                            use_mx_mma || use_fp8_a16 || use_block_120a);
+                            use_mx_mma || use_fp8_a16 || use_block_120a || use_small_q8);
     const bool fuse_add_h = (out_kind == detail::OutKind::add_h) && can_fuse_epi;
     const bool fuse_sqrelu = (epi.kind == kernels::dense::DenseEpilogueKind::squared_relu_tanh) &&
                              (out_kind == detail::OutKind::write_y) && can_fuse_epi;
@@ -649,7 +649,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
                 in.data, n, in_cols, lin.w, gemm_dst.data,
                 reuse_small_q8 ? const_cast<void*>(prefill_act->data) : qws.data,
                 reuse_small_q8 ? prefill_act->ws_bytes : qws.bytes, reuse_small_q8, facts, paths,
-                c.stream);
+                c.stream, kernel_epi);
             gemm_done = true;
         }
         if (!gemm_done) {
@@ -721,12 +721,12 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (facts.cc_major >= 8 && kernels::dense::supports_native_wide_gemv(*mw, step)) {
         return LinearPath::native_wide;
     }
-    if (can_prefill_fp8_dequant(*mw, step, facts)) return LinearPath::fp8_dequant;
-    if (kernels::dense::supports_q8_tc_gemm(*mw, step, facts)) return LinearPath::q8_tc;
-    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
     if (facts.cc_major >= 8 && kernels::dense::supports_small_gemm_q8(*mw, step)) {
         return LinearPath::small_gemm_q8;
     }
+    if (can_prefill_fp8_dequant(*mw, step, facts)) return LinearPath::fp8_dequant;
+    if (kernels::dense::supports_q8_tc_gemm(*mw, step, facts)) return LinearPath::q8_tc;
+    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
     return LinearPath::bf16_dequant;
 }
 

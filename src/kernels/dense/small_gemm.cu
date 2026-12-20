@@ -269,9 +269,10 @@ bf16_row1_dot_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* _
 
 bool supports_small_gemm_q8(const weights::Dense& w, int m) noexcept {
     return m > k_max_decode_m && m <= k_small_gemm_max_m &&
-           w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
-           w.data != nullptr && w.rows > 0 && w.cols > 0 && (w.cols & 255) == 0 &&
-           (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u && s8tc_supports_format(w.format);
+           w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr && w.rows > 0 &&
+           w.cols >= 256 && (w.cols & 255) == 0 &&
+           (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
+           s8tc_supports_format(w.format);
 }
 
 std::size_t small_gemm_q8_scratch_bytes(int m, int cols) noexcept {
@@ -311,8 +312,8 @@ void prepare_small_gemm_q8(const void* x_bf16, int m, int cols, bool needs_sum, 
 
 void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
-                     const gpu::Paths& paths, Stream stream) {
-    SEPPIA_CHECK(out_bf16 != nullptr && ws != nullptr && w.cols == cols &&
+                     const gpu::Paths& paths, Stream stream, DenseEpilogue epi) {
+    SEPPIA_CHECK(w.data != nullptr && out_bf16 != nullptr && ws != nullptr && w.cols == cols &&
                      supports_small_gemm_q8(w, m),
                  "dense::small_gemm_bf16: invalid arguments");
     if (!x_q8_ready) {
@@ -327,9 +328,13 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
     const auto* ds = reinterpret_cast<const float2*>(static_cast<const std::byte*>(ws) + qs_bytes);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    if (m > 16) {
+        detail::s8tc_tiled_gemm_q8(w, m, qs, ds, out_bf16, facts, use_pdl, use_l2, stream, epi);
+        return;
+    }
     const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
     detail::s8tc_gemv_q8(w, m, qs, ds, static_cast<uint16_t*>(out_bf16), nullptr, facts.sms,
-                         use_pdl, use_l2, stream, q8.split_partial, q8.split_done);
+                         use_pdl, use_l2, stream, q8.split_partial, q8.split_done, epi);
 }
 
 bool supports_small_gemm_gated_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,

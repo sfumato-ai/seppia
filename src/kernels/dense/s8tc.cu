@@ -225,7 +225,7 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                         static_cast<std::size_t>(gr);
                     if constexpr (OutF32) {
                         static_cast<float*>(out)[idx] = round_bf16(s);
-                    } else if constexpr (BT == 1) {
+                    } else if constexpr (BT <= 2) {
                         store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
                     } else {
                         (void)epi;
@@ -448,7 +448,7 @@ s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
                     static_cast<std::size_t>(gr);
                 if constexpr (OutF32) {
                     static_cast<float*>(out)[idx] = round_bf16(total);
-                } else if constexpr (BT == 1) {
+                } else if constexpr (BT <= 2) {
                     store_dense_bf16(static_cast<uint16_t*>(out), idx, total, epi);
                 } else {
                     (void)epi;
@@ -509,7 +509,7 @@ s8tc_gemv_64r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restr
                 static_cast<std::size_t>(m_off + lm) * static_cast<std::size_t>(rows) +
                 static_cast<std::size_t>(r);
             if constexpr (OutF32) static_cast<float*>(out)[idx] = round_bf16(v);
-            else if constexpr (BT == 1) store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
+            else if constexpr (BT <= 2) store_dense_bf16(static_cast<uint16_t*>(out), idx, v, epi);
             else {
                 (void)epi;
                 static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(v);
@@ -769,8 +769,8 @@ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const fl
     SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr &&
                      s8tc_matrix_bytes(w.format, w.rows, w.cols) > 0,
                  "dense::s8tc_gemv_q8: invalid descriptor");
-    SEPPIA_CHECK(m <= 8 || epi.kind == DenseEpilogueKind::none,
-                 "dense::s8tc_gemv_q8: fused epilogue requires m <= 8");
+    SEPPIA_CHECK(m <= 16 || epi.kind == DenseEpilogueKind::none,
+                 "dense::s8tc_gemv_q8: fused epilogue requires m <= 16");
     dispatch_s8tc_fmt(w.format, "dense::s8tc_gemv_q8: unsupported format", [&](auto fmt_c) {
         launch_s8tc_gemv_evict<std::decay_t<decltype(fmt_c)>::value>(
             w, m, q8_qs, q8_ds, out_bf16, out_f32, sms, use_pdl, use_l2, split_partial, split_done,

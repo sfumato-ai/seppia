@@ -308,6 +308,10 @@ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const fl
                   float* split_partial = nullptr, uint32_t* split_done = nullptr,
                   DenseEpilogue epi = {});
 
+void s8tc_tiled_gemm_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
+                        void* out_bf16, const gpu::Facts& facts, bool use_pdl, bool use_l2,
+                        Stream stream, DenseEpilogue epi = {});
+
 void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
                        const __nv_bfloat16* xn, float* split_partial, uint32_t* split_done,
                        uint16_t* out_bf16, int32_t* q8_qs_out, float2* q8_ds_out,

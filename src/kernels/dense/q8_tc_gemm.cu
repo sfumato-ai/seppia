@@ -393,7 +393,7 @@ bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts& facts)
 }
 
 bool supports_q8_tc_gemm(const weights::Dense& w, int m, const gpu::Facts& facts) noexcept {
-    return m > k_small_gemm_max_m && supports_q8_tc_gemm_shape(w, facts);
+    return m >= k_q8_tc_min_m && supports_q8_tc_gemm_shape(w, facts);
 }
 
 void quantize_act_q8_tc(const void* x_bf16, int m, int k, int8_t* out_i8, float* out_d,

@@ -607,7 +607,8 @@ template <int Warps>
 void launch_native_mma_gemv_splitk(const weights::Dense& w, const void* x_bf16, int m, int split_k,
                                    float* out_f32, uint16_t* out_bf16, bool use_pdl, bool use_l2,
                                    Stream stream, DenseEpilogue epi) {
-    const Q8ScratchDev scratch = q8_scratch_for_current_device(stream);
+    const Q8ScratchDev scratch =
+        (split_k > 1) ? q8_scratch_for_current_device(stream) : Q8ScratchDev{};
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), static_cast<unsigned>(split_k), 1u);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_native_mma(w.format, use_l2, [&](auto fc, auto ec) {
@@ -619,6 +620,12 @@ void launch_native_mma_gemv_splitk(const weights::Dense& w, const void* x_bf16, 
                      w.row_map, w.rows, w.cols, xp, m, scratch.split_partial, scratch.split_done,
                      out_bf16, out_f32, 0, 0, 0.0f, 0.0f, 0u, epi);
     });
+}
+
+constexpr bool is_specialized_native_k(int cols) noexcept {
+    return cols == 256 || cols == 512 || cols == 2048 || cols == 2304 || cols == 3072 ||
+           cols == 4096 || cols == 6144 || cols == 6912 || cols == 8192 || cols == 9216 ||
+           cols == 10240;
 }
 
 void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out_f32,
@@ -658,8 +665,41 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
                                          use_l2, stream, epi);
         return;
     }
+    const bool specialized_k = is_specialized_native_k(k);
     const bool bf16_row_wide = (w.format == weights::DenseFormat::bf16) && (m <= 4) &&
                                (k == 2048 || k == 8192) && w.rows >= 32 && w.rows <= 512;
+    if (!specialized_k && m >= 1 && m <= k_max_decode_m &&
+        w.layout == weights::DenseLayout::row_major && k >= 256 && (k & 255) == 0) {
+        const int row_tiles = (w.rows + 15) / 16;
+        const int target_sms = (facts.sms > 0) ? facts.sms : 128;
+        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_l2 =
+            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+        if (w.format == weights::DenseFormat::bf16) {
+            const int sk4 =
+                (row_tiles < target_sms) ? std::max(1, pick_bf16_fused_split_k(w.rows, k, target_sms))
+                                         : 1;
+            launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl, use_l2,
+                                             stream, epi);
+            return;
+        }
+        const int sk4 =
+            (row_tiles < target_sms)
+                ? std::max(1, pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 4))
+                : 1;
+        const int sk2 =
+            (row_tiles * sk4 < target_sms)
+                ? pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 2)
+                : 0;
+        if (sk2 > sk4 && sk2 > 1) {
+            launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl, use_l2,
+                                             stream, epi);
+            return;
+        }
+        launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl, use_l2,
+                                         stream, epi);
+        return;
+    }
     if (m >= 2 && m <= k_max_decode_m && w.layout == weights::DenseLayout::row_major &&
         k != 3072 && !bf16_row_wide) {
         const int row_tiles = (w.rows + 15) / 16;
@@ -772,9 +812,10 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
     }
     if (rows <= 0 || rows > k_max_decode_m) return false;
     if (!is_native_format(w.format)) return true;
-    return w.cols == 256 || w.cols == 512 || w.cols == 2048 || w.cols == 2304 ||
-           w.cols == 3072 || w.cols == 4096 || w.cols == 6144 || w.cols == 6912 ||
-           w.cols == 8192 || w.cols == 9216 || w.cols == 10240;
+    return w.layout == weights::DenseLayout::row_major && w.zeros == nullptr &&
+           w.group_elems == 0 && w.rows > 0 && w.cols >= 256 && (w.cols & 255) == 0 &&
+           (w.format == weights::DenseFormat::bf16 || w.data == nullptr || w.scales != nullptr) &&
+           (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
 }
 
 bool supports_native_wide_gemv(const weights::Dense& w, int rows) noexcept {

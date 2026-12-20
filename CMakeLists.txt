@@ -506,6 +506,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/s8tc.cu
     src/kernels/dense/s8tc_fused.cu
     src/kernels/dense/s8tc_repack.cu
+    src/kernels/dense/s8tc_tiled.cu
     src/kernels/dense/s8tc_topk_stage1.cu
     src/kernels/dense/s8tc_topk_wide.cu
     src/kernels/dense/small_gemm.cu

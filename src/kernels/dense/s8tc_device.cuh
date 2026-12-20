@@ -283,21 +283,18 @@ __device__ __forceinline__ void dp4a_q8_tile_step_m1(const RawTile<weights::Dens
     acc1 = fmaf(__half2float(rt.d1) * dsx, static_cast<float>(s1), acc1);
 }
 
-template <weights::DenseFormat Fmt, int BT, bool IsM1 = false, bool UseDp4aM1 = false>
-__device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
-                                                  const int32_t* __restrict__ q8_qs,
-                                                  const float2* __restrict__ q8_ds, int nblocks,
-                                                  int blk, int loc_m, int gid, int gth,
-                                                  float (&acc)[BT][4]) {
-    if constexpr (IsM1 && BT == 1 && UseDp4aM1 && m1_use_dp4a(Fmt)) {
-        (void)nblocks;
-        (void)loc_m;
-        (void)gid;
-        dp4a_q8_tile_step_m1(rt, q8_qs, q8_ds, blk, gth, acc[0][0], acc[0][2]);
-        return;
-    }
-    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-    float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
+template <weights::DenseFormat Fmt>
+__device__ __forceinline__ void unpack_raw_tile(const RawTile<Fmt>& rt, uint32_t& a0, uint32_t& a1,
+                                                uint32_t& a2, uint32_t& a3, float& dw0, float& dm0,
+                                                float& dw1, float& dm1) {
+    a0 = 0u;
+    a1 = 0u;
+    a2 = 0u;
+    a3 = 0u;
+    dw0 = 0.0f;
+    dm0 = 0.0f;
+    dw1 = 0.0f;
+    dm1 = 0.0f;
     if constexpr (Fmt == weights::DenseFormat::q4_0) {
         a0 = static_cast<uint32_t>(__vsub4(static_cast<int>((rt.ql.x >> 0) & 0x0F0F0F0Fu), 0x08080808));
         a2 = static_cast<uint32_t>(__vsub4(static_cast<int>((rt.ql.x >> 4) & 0x0F0F0F0Fu), 0x08080808));
@@ -413,6 +410,24 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
         dw0 = rt.d0;
         dw1 = rt.d1;
     }
+}
+
+template <weights::DenseFormat Fmt, int BT, bool IsM1 = false, bool UseDp4aM1 = false>
+__device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
+                                                  const int32_t* __restrict__ q8_qs,
+                                                  const float2* __restrict__ q8_ds, int nblocks,
+                                                  int blk, int loc_m, int gid, int gth,
+                                                  float (&acc)[BT][4]) {
+    if constexpr (IsM1 && BT == 1 && UseDp4aM1 && m1_use_dp4a(Fmt)) {
+        (void)nblocks;
+        (void)loc_m;
+        (void)gid;
+        dp4a_q8_tile_step_m1(rt, q8_qs, q8_ds, blk, gth, acc[0][0], acc[0][2]);
+        return;
+    }
+    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+    float dw0 = 0.0f, dm0 = 0.0f, dw1 = 0.0f, dm1 = 0.0f;
+    unpack_raw_tile<Fmt>(rt, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
 
 #pragma unroll
     for (int bt = 0; bt < BT; ++bt) {
