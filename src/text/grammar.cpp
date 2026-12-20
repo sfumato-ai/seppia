@@ -1228,7 +1228,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
     cfg.trigger_token = spec.trigger_token;
     cfg.start_active =
         !spec.trigger_token.has_value() || contains_token(prefill_ids, *spec.trigger_token);
-    if (spec.is_inline_tags && spec.think_open_token.has_value() &&
+    if (spec.framing == ChatFraming::inline_tags && spec.think_open_token.has_value() &&
         spec.think_close_token.has_value() &&
         !contains_token(prefill_ids, *spec.think_open_token) &&
         !contains_token(prefill_ids, *spec.think_close_token)) {
@@ -1326,7 +1326,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
 
     xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
     try {
-        if (spec.is_inline_tags) {
+        if (spec.framing == ChatFraming::inline_tags) {
             const bool has_special_tags =
                 spec.tool_open_token.has_value() && spec.tool_close_token.has_value();
             const std::string ebnf = build_tag_tool_ebnf(allowed, spec, !has_special_tags);
@@ -1372,7 +1372,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
     cfg.force_hard_stop_after_soft = !parallel_tool_calls;
     cfg.allow_trailing_after_done = parallel_tool_calls;
 
-    if (spec.is_inline_tags) {
+    if (spec.framing == ChatFraming::inline_tags) {
         cfg.trigger_token = spec.think_close_token;
         cfg.start_active = !spec.think_close_token.has_value() ||
                            contains_token(prefill_ids, *spec.think_close_token);

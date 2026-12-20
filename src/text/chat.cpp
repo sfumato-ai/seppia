@@ -447,62 +447,130 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
         }
     }
 
-    if (dialect.framing == ChatFraming::inline_tags) {
-        const std::string_view turn_open =
-            dialect.turn_open.empty() ? dialect.probe_token : dialect.turn_open;
-        const std::string_view turn_close =
-            dialect.turn_close.empty() ? dialect.probe_token_alt : dialect.turn_close;
-        if (!turn_open.empty()) {
-            if (const auto id = tok.token_id(turn_open)) data->turn_open_id = *id;
+    switch (dialect.framing) {
+        case ChatFraming::inline_tags: {
+            const std::string_view turn_open =
+                dialect.turn_open.empty() ? dialect.probe_token : dialect.turn_open;
+            const std::string_view turn_close =
+                dialect.turn_close.empty() ? dialect.probe_token_alt : dialect.turn_close;
+            if (!turn_open.empty()) {
+                if (const auto id = tok.token_id(turn_open)) data->turn_open_id = *id;
+            }
+            if (!turn_close.empty()) {
+                if (const auto id = tok.token_id(turn_close)) data->turn_close_id = *id;
+            }
+            if (!dialect.think_open.empty()) {
+                if (const auto id = tok.token_id(dialect.think_open)) data->think_open_id = *id;
+            }
+            if (!dialect.think_close.empty()) {
+                if (const auto id = tok.token_id(dialect.think_close)) data->think_close_id = *id;
+            }
+            if (!dialect.tool_open.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_open)) data->tool_open_id = *id;
+            }
+            if (!dialect.tool_close.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_close)) data->tool_close_id = *id;
+            }
+            if (!dialect.tool_args_sep.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
+            }
+            if (!dialect.tool_call_id_sep.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_call_id_sep)) {
+                    data->tool_call_id_id = *id;
+                }
+            }
+            if (data->think_open_id >= 0) {
+                data->content_kind[data->think_open_id] = detail::ContentTokenKind::thinking;
+            }
+            if (data->think_close_id >= 0) {
+                data->content_kind[data->think_close_id] = detail::ContentTokenKind::content;
+            }
+            if (data->tool_open_id >= 0) {
+                const ToolFraming tf = data->effective_tool_framing();
+                data->content_kind[data->tool_open_id] =
+                    tf == ToolFraming::control_token_json ? detail::ContentTokenKind::tool_token
+                    : tf == ToolFraming::inline_xml       ? detail::ContentTokenKind::tool_tag
+                                                          : detail::ContentTokenKind::tool_json;
+            }
+            if (data->tool_close_id >= 0) {
+                data->content_kind[data->tool_close_id] = detail::ContentTokenKind::content;
+            }
+            break;
         }
-        if (!turn_close.empty()) {
-            if (const auto id = tok.token_id(turn_close)) data->turn_close_id = *id;
+        case ChatFraming::structured_header: {
+            if (!dialect.turn_open.empty()) data->turn_open_id = require_id(tok, dialect.turn_open);
+            if (!dialect.turn_close.empty()) {
+                data->turn_close_id = require_id(tok, dialect.turn_close);
+            }
+            if (!dialect.text_channel.empty()) {
+                data->text_channel_id = require_id(tok, dialect.text_channel);
+                data->content_kind[data->text_channel_id] = detail::ContentTokenKind::content;
+            }
+            if (!dialect.thinking_channel.empty()) {
+                data->thinking_channel_id = require_id(tok, dialect.thinking_channel);
+                data->content_kind[data->thinking_channel_id] = detail::ContentTokenKind::thinking;
+            }
+            if (!dialect.tool_error_channel.empty()) {
+                data->content_kind[require_id(tok, dialect.tool_error_channel)] =
+                    detail::ContentTokenKind::content;
+            }
+            if (!dialect.tool_text_channel.empty()) {
+                data->content_kind[require_id(tok, dialect.tool_text_channel)] =
+                    detail::ContentTokenKind::content;
+            }
+            if (!dialect.tool_json_channel.empty()) {
+                data->tool_json_channel_id = require_id(tok, dialect.tool_json_channel);
+                const ToolFraming tf = data->effective_tool_framing();
+                data->content_kind[data->tool_json_channel_id] =
+                    tf == ToolFraming::control_token_json ? detail::ContentTokenKind::tool_token
+                    : tf == ToolFraming::inline_xml       ? detail::ContentTokenKind::tool_tag
+                                                          : detail::ContentTokenKind::tool_json;
+            }
+            if (!dialect.tool_args_sep.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
+            }
+            if (!dialect.tool_call_id_sep.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_call_id_sep)) {
+                    data->tool_call_id_id = *id;
+                }
+            }
+            break;
         }
-        if (!dialect.think_open.empty()) {
-            if (const auto id = tok.token_id(dialect.think_open)) data->think_open_id = *id;
-        }
-        if (!dialect.think_close.empty()) {
-            if (const auto id = tok.token_id(dialect.think_close)) data->think_close_id = *id;
-        }
-        if (!dialect.tool_open.empty()) {
-            if (const auto id = tok.token_id(dialect.tool_open)) data->tool_open_id = *id;
-        }
-        if (!dialect.tool_close.empty()) {
-            if (const auto id = tok.token_id(dialect.tool_close)) data->tool_close_id = *id;
-        }
-        if (!dialect.tool_args_sep.empty()) {
-            if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
-        }
-        if (!dialect.tool_call_id_sep.empty()) {
-            if (const auto id = tok.token_id(dialect.tool_call_id_sep)) data->tool_call_id_id = *id;
-        }
-        if (data->think_open_id >= 0) data->content_kind[data->think_open_id] = 1;
-        if (data->think_close_id >= 0) data->content_kind[data->think_close_id] = 2;
-        if (data->tool_open_id >= 0) {
-            data->content_kind[data->tool_open_id] =
-                data->effective_tool_framing() == ToolFraming::control_token_json ? 5 : 4;
-        }
-        if (data->tool_close_id >= 0) data->content_kind[data->tool_close_id] = 2;
-    } else {
-        if (!dialect.turn_open.empty()) data->turn_open_id = require_id(tok, dialect.turn_open);
-        if (!dialect.turn_close.empty()) data->turn_close_id = require_id(tok, dialect.turn_close);
-        if (!dialect.text_channel.empty()) {
-            data->text_channel_id = require_id(tok, dialect.text_channel);
-            data->content_kind[data->text_channel_id] = 2;
-        }
-        if (!dialect.thinking_channel.empty()) {
-            data->thinking_channel_id = require_id(tok, dialect.thinking_channel);
-            data->content_kind[data->thinking_channel_id] = 1;
-        }
-        if (!dialect.tool_error_channel.empty()) {
-            data->content_kind[require_id(tok, dialect.tool_error_channel)] = 2;
-        }
-        if (!dialect.tool_text_channel.empty()) {
-            data->content_kind[require_id(tok, dialect.tool_text_channel)] = 2;
-        }
-        if (!dialect.tool_json_channel.empty()) {
-            data->tool_json_channel_id = require_id(tok, dialect.tool_json_channel);
-            data->content_kind[data->tool_json_channel_id] = 3;
+        case ChatFraming::recipient_header: {
+            if (!dialect.turn_open.empty()) {
+                if (const auto id = tok.token_id(dialect.turn_open)) data->turn_open_id = *id;
+            }
+            if (!dialect.turn_close.empty()) {
+                if (const auto id = tok.token_id(dialect.turn_close)) data->turn_close_id = *id;
+            }
+            if (!dialect.message_sep.empty()) {
+                if (const auto id = tok.token_id(dialect.message_sep)) data->message_sep_id = *id;
+            }
+            if (!dialect.tool_open.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_open)) data->tool_open_id = *id;
+            }
+            if (!dialect.tool_close.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_close)) data->tool_close_id = *id;
+            }
+            if (!dialect.tool_args_sep.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_args_sep)) data->tool_args_id = *id;
+            }
+            if (!dialect.tool_call_id_sep.empty()) {
+                if (const auto id = tok.token_id(dialect.tool_call_id_sep)) {
+                    data->tool_call_id_id = *id;
+                }
+            }
+            if (!dialect.text_channel.empty() && !dialect.message_sep.empty()) {
+                std::string trigger(detail::lstrip_ascii_spaces(dialect.recipient_prefix));
+                trigger.append(dialect.text_channel);
+                trigger.append(dialect.message_sep);
+                data->trigger_sequence = tok.encode(trigger, true);
+            }
+            if (!dialect.structured_output_header.empty()) {
+                data->structured_trigger_sequence =
+                    tok.encode(std::string(dialect.structured_output_header), true);
+            }
+            break;
         }
     }
 
@@ -571,21 +639,27 @@ std::vector<int32_t> ChatFormat::stop_ids() const {
 }
 
 std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
-    if (data_->is_inline_tags()) {
-        if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
-            return {data_->think_open_id, data_->think_close_id};
+    switch (data_->framing()) {
+        case ChatFraming::inline_tags:
+            if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
+                return {data_->think_open_id, data_->think_close_id};
+            }
+            return {};
+        case ChatFraming::structured_header: {
+            std::vector<int32_t> ids;
+            if (data_->turn_open_id >= 0) ids.push_back(data_->turn_open_id);
+            if (data_->text_channel_id >= 0) ids.push_back(data_->text_channel_id);
+            return ids;
         }
-        return {};
+        case ChatFraming::recipient_header:
+            return data_->trigger_sequence;
     }
-    std::vector<int32_t> ids;
-    if (data_->turn_open_id >= 0) ids.push_back(data_->turn_open_id);
-    if (data_->text_channel_id >= 0) ids.push_back(data_->text_channel_id);
-    return ids;
+    return {};
 }
 
 ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
     GrammarSpec spec{};
-    spec.is_inline_tags = data_->is_inline_tags();
+    spec.framing = data_->framing();
     spec.hard_stop_ids = data_->grammar_hard_stop_ids;
     spec.tool_open = data_->tool_open_tag();
     spec.tool_close = data_->tool_close_tag();
@@ -593,25 +667,35 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
     spec.tool_framing = data_->effective_tool_framing();
     if (data_->tool_args_id >= 0) spec.tool_args_sep_token = data_->tool_args_id;
     if (data_->tool_call_id_id >= 0) spec.tool_call_id_sep_token = data_->tool_call_id_id;
-    if (data_->is_inline_tags()) {
-        if (data_->think_open_id >= 0) spec.think_open_token = data_->think_open_id;
-        if (data_->think_close_id >= 0) {
-            spec.trigger_token = data_->think_close_id;
-            spec.think_close_token = data_->think_close_id;
-        }
-        if (data_->tool_open_id >= 0) spec.tool_open_token = data_->tool_open_id;
-        if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
-        return spec;
-    }
-    if (data_->turn_open_id >= 0) spec.turn_open_token = data_->turn_open_id;
-    if (data_->text_channel_id >= 0) spec.trigger_token = data_->text_channel_id;
-    if (data_->thinking_channel_id >= 0) spec.think_open_token = data_->thinking_channel_id;
-    if (data_->turn_close_id >= 0) {
-        spec.soft_stop_token = data_->turn_close_id;
-        spec.think_close_token = data_->turn_close_id;
-    }
-    if (data_->tool_json_channel_id >= 0) {
-        spec.tool_json_channel_token = data_->tool_json_channel_id;
+    switch (data_->framing()) {
+        case ChatFraming::inline_tags:
+            if (data_->think_open_id >= 0) spec.think_open_token = data_->think_open_id;
+            if (data_->think_close_id >= 0) {
+                spec.trigger_token = data_->think_close_id;
+                spec.think_close_token = data_->think_close_id;
+            }
+            if (data_->tool_open_id >= 0) spec.tool_open_token = data_->tool_open_id;
+            if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
+            return spec;
+        case ChatFraming::structured_header:
+            if (data_->turn_open_id >= 0) spec.turn_open_token = data_->turn_open_id;
+            if (data_->text_channel_id >= 0) spec.trigger_token = data_->text_channel_id;
+            if (data_->thinking_channel_id >= 0) spec.think_open_token = data_->thinking_channel_id;
+            if (data_->turn_close_id >= 0) {
+                spec.soft_stop_token = data_->turn_close_id;
+                spec.think_close_token = data_->turn_close_id;
+            }
+            if (data_->tool_json_channel_id >= 0) {
+                spec.tool_json_channel_token = data_->tool_json_channel_id;
+            }
+            return spec;
+        case ChatFraming::recipient_header:
+            spec.trigger_sequence = data_->trigger_sequence;
+            spec.structured_trigger_sequence = data_->structured_trigger_sequence;
+            if (data_->turn_close_id >= 0) spec.soft_stop_token = data_->turn_close_id;
+            if (data_->tool_open_id >= 0) spec.tool_open_token = data_->tool_open_id;
+            if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
+            return spec;
     }
     return spec;
 }
@@ -713,21 +797,29 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         throw ChatError(std::string("chat template error: ") + e.what());
     }
     bool appended_gen_prompt = false;
-    if (data_->is_inline_tags()) {
-        if (!lhm_effort && data_->think_open_id >= 0 && data_->think_close_id >= 0) {
-            const bool thinking_off =
-                quant_effort ? (tier_level == "off") : !passthrough_thinking_on;
-            prompt.prefill_ids =
-                thinking_off ? no_thinking_prefill() : std::vector<int32_t>{data_->think_open_id};
-        }
-    } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools) {
-        prompt.text += d.turn_open;
-        prompt.text += d.text_channel;
-        prompt.prefill_ids = no_thinking_prefill();
-        appended_gen_prompt = true;
+    switch (data_->framing()) {
+        case ChatFraming::inline_tags:
+            if (!lhm_effort && data_->think_open_id >= 0 && data_->think_close_id >= 0) {
+                const bool thinking_off =
+                    quant_effort ? (tier_level == "off") : !passthrough_thinking_on;
+                prompt.prefill_ids = thinking_off ? no_thinking_prefill()
+                                                  : std::vector<int32_t>{data_->think_open_id};
+            }
+            break;
+        case ChatFraming::structured_header:
+            if (!passthrough_thinking_on && !options.force_tool_call && !has_tools) {
+                prompt.text += d.turn_open;
+                prompt.text += d.text_channel;
+                prompt.prefill_ids = no_thinking_prefill();
+                appended_gen_prompt = true;
+            }
+            break;
+        case ChatFraming::recipient_header:
+            break;
     }
     prompt.ids = encode_prompt(*data_, prompt.text);
-    if (data_->is_inline_tags() && data_->think_open_id >= 0 && data_->think_close_id >= 0) {
+    if (data_->framing() == ChatFraming::inline_tags && data_->think_open_id >= 0 &&
+        data_->think_close_id >= 0) {
         if (!prompt.ids.empty() && prompt.ids.back() == data_->think_open_id) {
             prompt.prefill_ids = {data_->think_open_id};
         } else if (prompt.ids.size() >= 2 &&
@@ -754,11 +846,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
 
 StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, StreamOptions options) const {
     StreamParser p(data_, std::move(options));
-    if (data_->is_inline_tags()) p.begin_body(StreamParser::Kind::text);
     std::vector<Delta> discard;
     for (const int32_t t : prefill_ids) p.feed(t, discard);
-    p.num_tokens_ = 0;
-    p.reasoning_tokens_ = 0;
+    p.reset_counters_after_prefill();
     return p;
 }
 

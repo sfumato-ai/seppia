@@ -29,6 +29,7 @@ inline constexpr std::string_view k_effort_levels[] = {"none", "minimal", "low",
 enum class ChatFraming : uint8_t {
     structured_header = 0,
     inline_tags,
+    recipient_header,
 };
 
 enum class EffortPolicy : uint8_t {
@@ -102,10 +103,19 @@ struct ChatDialect {
     ToolFraming tool_framing = ToolFraming::structured_channel;
     std::string_view tool_args_sep{};
     std::string_view tool_call_id_sep{};
+
+    std::string_view thinking_channel_alt{};
+    std::string_view recipient_prefix{};
+    std::string_view message_sep{};
+    std::string_view header_modifier_prefix{};
+    std::string_view structured_output_header{};
+    bool allow_bare_recipient_switch = false;
+    bool inject_json_schema_in_system = false;
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
 static_assert(!std::is_polymorphic_v<ChatDialect>);
+static_assert(std::is_aggregate_v<ChatDialect>);
 
 struct ChatError : std::runtime_error {
     std::string param;
@@ -118,6 +128,8 @@ struct ChatOptions {
     nlohmann::ordered_json enable_thinking = true;
     nlohmann::ordered_json template_kwargs = nlohmann::ordered_json::object();
     bool force_tool_call = false;
+    bool constrain_json = false;
+    std::string response_json_schema;
 };
 
 struct StreamOptions {
@@ -172,173 +184,39 @@ nlohmann::ordered_json normalize_effort(const nlohmann::ordered_json& effort);
 
 namespace detail {
 struct FormatData;
+struct StreamDriver;
 }
 
 class StreamParser {
   public:
+    ~StreamParser() noexcept;
+    StreamParser(StreamParser&&) noexcept;
+    StreamParser& operator=(StreamParser&&) noexcept;
+    StreamParser(const StreamParser&) = delete;
+    StreamParser& operator=(const StreamParser&) = delete;
+
     void feed(int32_t token, std::vector<Delta>& out);
     std::vector<Delta> feed(int32_t token);
     void finish(std::vector<Delta>& out);
     std::vector<Delta> finish();
 
-    bool finished() const noexcept {
-        return saw_stop_token_ || stopped_by_string_ || stopped_by_tool_limit_ ||
-               finish_reason_.has_value();
-    }
+    bool finished() const noexcept;
     Completion result() const;
-    int num_tokens() const noexcept { return num_tokens_; }
-    int reasoning_tokens() const noexcept { return reasoning_tokens_; }
-    const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
-    const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_; }
-    std::size_t pending_utf8_bytes() const noexcept { return pending_utf8_.size(); }
-    std::size_t held_stop_bytes() const noexcept { return hold_.size(); }
-    std::size_t pending_tag_bytes() const noexcept { return tag_buf_.size(); }
+    int num_tokens() const noexcept;
+    int reasoning_tokens() const noexcept;
+    const std::optional<std::string>& finish_reason() const noexcept;
+    const std::optional<std::string>& stop_sequence() const noexcept;
+    std::size_t pending_utf8_bytes() const noexcept;
+    std::size_t held_stop_bytes() const noexcept;
+    std::size_t pending_tag_bytes() const noexcept;
 
   private:
     friend class ChatFormat;
-    enum class State { outside, header, body };
-    enum class Kind { none, thinking, text, tool_json, tool_xml, tool_token_json };
-
-    struct JsonStringTracker {
-        bool in_string = false;
-        bool escape = false;
-
-        void feed(char ch) noexcept {
-            if (in_string) {
-                if (escape) {
-                    escape = false;
-                } else if (ch == '\\') {
-                    escape = true;
-                } else if (ch == '"') {
-                    in_string = false;
-                }
-            } else if (ch == '"') {
-                in_string = true;
-            }
-        }
-
-        void feed(std::string_view text) noexcept {
-            for (const char ch : text) feed(ch);
-        }
-    };
-
-    struct TokenJsonState {
-        enum class Phase : uint8_t { name, call_id, args, between_calls };
-        Phase phase = Phase::name;
-        std::string id;
-        std::string name;
-        std::string args_buf;
-        int brace_depth = 0;
-        JsonStringTracker json_str{};
-        bool args_started = false;
-        bool saw_open_brace = false;
-    };
-
-    struct ToolState {
-        int index = 0;
-        std::string id;
-        std::string header;
-        std::string prefix_buf;
-        std::string pending_args;
-        std::optional<std::string> name;
-        JsonStringTracker json_str{};
-        bool prefix_matched = false;
-    };
-
-    struct XmlState {
-        enum class Phase { open, function, value, raw };
-        Phase phase = Phase::open;
-        std::string buf;
-        std::string key;
-        std::size_t scanned = 0;
-        JsonStringTracker raw_json_str{};
-        bool raw_is_json = false;
-        bool any_function = false;
-        bool any_param = false;
-        std::optional<bool> param_is_string;
-    };
-
-    struct Trim {
-        bool started = false;
-        std::string hold;
-        std::string push(std::string_view text);
-    };
 
     StreamParser(std::shared_ptr<const detail::FormatData> fmt, StreamOptions options);
+    void reset_counters_after_prefill() noexcept;
 
-    std::string decode_ids(std::span<const int32_t> ids) const;
-    std::string detok_push(int32_t token);
-    std::string detok_flush();
-    void begin_body(Kind kind);
-    void end_body(std::vector<Delta>& out);
-    void end_text(std::vector<Delta>& out);
-    void route(std::string_view text, std::vector<Delta>& out);
-    bool probe_think_tool(int32_t tok, std::vector<Delta>& out);
-    void release_think_tool(std::vector<Delta>& out);
-    void route_text(std::string_view text, std::vector<Delta>& out);
-    void emit_reasoning(std::string_view text, std::vector<Delta>& out);
-    void emit_content(std::string_view text, std::vector<Delta>& out);
-    void push_text(std::string_view text, std::vector<Delta>& out);
-    void push_think_tagged(std::string_view text, std::vector<Delta>& out);
-    void flush_think_tag_buf(std::vector<Delta>& out);
-    void push_inline_tool_text(std::string_view text, std::vector<Delta>& out);
-    void announce_tool(ToolState& t, std::vector<Delta>& out);
-    void emit_tool_args(const ToolState& t, std::string_view args, std::vector<Delta>& out);
-    void flush_pending_args(ToolState& t, std::vector<Delta>& out);
-    void push_tool_text(std::string_view text, std::vector<Delta>& out);
-    void close_tool(std::vector<Delta>& out);
-    void push_xml(std::string_view text, std::vector<Delta>& out);
-    bool step_xml(std::vector<Delta>& out);
-    void leave_xml(std::size_t close_at, std::vector<Delta>& out);
-    void close_xml(std::vector<Delta>& out);
-    void open_function(std::string_view name, std::vector<Delta>& out);
-    void emit_param(std::string_view value, std::vector<Delta>& out);
-    void close_function(std::vector<Delta>& out);
-    void close_raw(std::string_view body, std::vector<Delta>& out);
-    bool in_json_string() const noexcept;
-    bool commit_token_json(std::vector<Delta>& out);
-    void fallback_token_json(std::vector<Delta>& out);
-    void push_token_json(std::string_view text, std::vector<Delta>& out);
-    void close_token_json(std::vector<Delta>& out);
-
-    std::shared_ptr<const detail::FormatData> fmt_;
-    std::vector<std::string> stop_;
-    std::size_t hold_len_ = 0;
-    std::function<std::string()> new_id_;
-    nlohmann::ordered_json tools_;
-    bool accumulate_ = true;
-    bool parse_think_tags_ = false;
-    bool parallel_tool_calls_ = true;
-    bool in_think_tag_ = false;
-    bool strip_post_think_newline_ = false;
-    State state_ = State::outside;
-    std::vector<int32_t> header_ids_;
-    std::string header_;
-    Kind kind_ = Kind::none;
-    std::string pending_utf8_;
-    std::string hold_;
-    std::string tag_buf_;
-    std::string tool_tag_buf_;
-    std::string think_tool_hold_;
-    std::size_t think_tool_tag_len_ = 0;
-    int think_tool_tokens_ = 0;
-    bool think_tool_probe_ = false;
-    std::optional<ToolState> tool_;
-    XmlState xml_;
-    TokenJsonState token_json_;
-    Trim trim_reasoning_;
-    Trim trim_content_;
-    std::string reasoning_;
-    std::string content_;
-    std::vector<ToolCall> tool_calls_;
-    int tool_call_count_ = 0;
-    int num_tokens_ = 0;
-    int reasoning_tokens_ = 0;
-    bool saw_stop_token_ = false;
-    bool stopped_by_string_ = false;
-    bool stopped_by_tool_limit_ = false;
-    std::optional<std::string> finish_reason_;
-    std::optional<std::string> matched_stop_;
+    std::unique_ptr<detail::StreamDriver> driver_;
 };
 
 class ChatFormat {
@@ -363,7 +241,10 @@ class ChatFormat {
     Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids = {},
                      std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {}) const;
     struct GrammarSpec {
+        ChatFraming framing = ChatFraming::structured_header;
         std::optional<int32_t> trigger_token;
+        std::vector<int32_t> trigger_sequence;
+        std::vector<int32_t> structured_trigger_sequence;
         std::optional<int32_t> soft_stop_token;
         std::vector<int32_t> hard_stop_ids;
         std::optional<int32_t> think_open_token;
@@ -372,7 +253,6 @@ class ChatFormat {
         std::optional<int32_t> tool_close_token;
         std::optional<int32_t> turn_open_token;
         std::optional<int32_t> tool_json_channel_token;
-        bool is_inline_tags = false;
         std::string_view tool_open;
         std::string_view tool_close;
         TagToolSpec tag_tools{};
@@ -394,4 +274,4 @@ class ChatFormat {
     std::shared_ptr<const detail::FormatData> data_;
 };
 
-}
+}  // namespace seppia::text

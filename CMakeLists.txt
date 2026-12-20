@@ -233,7 +233,9 @@ seppia_link(seppia_tier_host PUBLIC seppia_core_host)
 
 seppia_static_library(seppia_text
   src/text/chat.cpp
+  src/text/chat_frame.cpp
   src/text/chat_stream.cpp
+  src/text/chat_tool.cpp
   src/text/grammar.cpp
   src/text/jinja.cpp
   src/text/pyjson.cpp
