@@ -16,6 +16,7 @@
 namespace seppia::text::detail {
 
 struct RenderCache;
+struct AddedTokenIndex;
 
 enum class ContentTokenKind : uint8_t {
     thinking = 0,
@@ -48,6 +49,7 @@ struct FormatData {
     std::vector<int32_t> structured_trigger_sequence;
     std::unordered_map<int32_t, ContentTokenKind> content_kind;
     std::unique_ptr<RenderCache> cache;
+    std::unique_ptr<AddedTokenIndex> added_index;
 
     FormatData(Tokenizer tok, JinjaTemplate tmpl, ChatDialect d);
     ~FormatData() noexcept;

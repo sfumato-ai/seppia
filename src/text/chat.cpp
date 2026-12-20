@@ -7,8 +7,10 @@
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 
 namespace seppia::text {
@@ -29,11 +31,41 @@ struct RenderCache {
     std::deque<std::shared_ptr<const Entry>> entries;
 };
 
+struct AddedTokenIndex {
+    std::array<bool, 256> first_byte{};
+    std::array<std::vector<std::string_view>, 256> by_first{};
+    std::size_t min_len = std::numeric_limits<std::size_t>::max();
+
+    explicit AddedTokenIndex(const Tokenizer& tok) {
+        for (const AddedToken& t : tok.added_tokens()) {
+            if (t.content.empty()) continue;
+            const auto b = static_cast<unsigned char>(t.content.front());
+            first_byte[b] = true;
+            by_first[b].push_back(t.content);
+            min_len = std::min(min_len, t.content.size());
+        }
+    }
+
+    bool contains_any(std::string_view text) const noexcept {
+        if (text.size() < min_len) return false;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            const auto b = static_cast<unsigned char>(text[i]);
+            if (!first_byte[b]) continue;
+            const std::size_t rem = text.size() - i;
+            for (const std::string_view tok : by_first[b]) {
+                if (tok.size() <= rem && text.compare(i, tok.size(), tok) == 0) return true;
+            }
+        }
+        return false;
+    }
+};
+
 FormatData::FormatData(Tokenizer tok, JinjaTemplate tmpl, ChatDialect d)
     : tokenizer(std::move(tok)),
       chat_template(std::move(tmpl)),
       dialect(d),
-      cache(std::make_unique<RenderCache>()) {}
+      cache(std::make_unique<RenderCache>()),
+      added_index(std::make_unique<AddedTokenIndex>(tokenizer)) {}
 
 FormatData::~FormatData() noexcept = default;
 
@@ -301,6 +333,170 @@ std::string_view three_tier_lhm_effort(const Json& effort, bool thinking) {
     if (level == "none" || level == "minimal" || level == "low") return "low";
     if (level == "xhigh" || level == "max") return "max";
     return "high";
+}
+
+struct IsolatedPayloads {
+    std::string marker_prefix;
+    std::vector<std::string> texts;
+};
+
+bool is_untrusted_role(const Json& message) {
+    const Json* role = detail::get_field(message, "role");
+    if (role == nullptr || !role->is_string()) return false;
+    const std::string& r = role->get_ref<const std::string&>();
+    return r == "user" || r == "tool";
+}
+
+bool is_text_content_part(const Json& part) {
+    if (!part.is_object()) return false;
+    const Json* text = detail::get_field(part, "text");
+    if (text == nullptr || !text->is_string()) return false;
+    const Json* type = detail::get_field(part, "type");
+    if (detail::is_none(type)) return true;
+    return type->is_string() && (*type == "text" || *type == "input_text");
+}
+
+bool json_contains_substr(const Json& value, std::string_view needle) {
+    if (value.is_string()) {
+        return value.get_ref<const std::string&>().find(needle) != std::string::npos;
+    }
+    if (value.is_array()) {
+        for (const Json& item : value) {
+            if (json_contains_substr(item, needle)) return true;
+        }
+        return false;
+    }
+    if (value.is_object()) {
+        for (const auto& [k, v] : value.items()) {
+            if (k.find(needle) != std::string::npos || json_contains_substr(v, needle)) return true;
+        }
+    }
+    return false;
+}
+
+bool message_has_untrusted_added_token(const Json& message, const detail::AddedTokenIndex& idx) {
+    if (!is_untrusted_role(message)) return false;
+    const Json* content = detail::get_field(message, "content");
+    if (content == nullptr) return false;
+    if (content->is_string()) return idx.contains_any(content->get_ref<const std::string&>());
+    if (!content->is_array()) return false;
+    std::string joined;
+    std::size_t text_parts = 0;
+    for (const Json& part : *content) {
+        if (part.is_string()) {
+            const std::string& s = part.get_ref<const std::string&>();
+            if (idx.contains_any(s)) return true;
+            joined += s;
+            ++text_parts;
+        } else if (is_text_content_part(part)) {
+            const std::string& s = part.at("text").get_ref<const std::string&>();
+            if (idx.contains_any(s)) return true;
+            joined += s;
+            ++text_parts;
+        }
+    }
+    return text_parts >= 2u && idx.contains_any(joined);
+}
+
+IsolatedPayloads isolate_untrusted_payloads(Json& context, const detail::FormatData& fmt) {
+    const detail::AddedTokenIndex& idx = *fmt.added_index;
+    Json& messages = context["messages"];
+    std::vector<std::size_t> hit_indices;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (message_has_untrusted_added_token(messages[i], idx)) hit_indices.push_back(i);
+    }
+    if (hit_indices.empty()) return {};
+
+    IsolatedPayloads isolated;
+    isolated.marker_prefix = "__SEPPIA_LIT_9f4b2c71a8e3d056_";
+    auto prefix_collides = [&](std::string_view p) {
+        if (json_contains_substr(context, p)) return true;
+        for (const AddedToken& t : fmt.tokenizer.added_tokens()) {
+            if (t.content.find(p) != std::string::npos) return true;
+        }
+        return false;
+    };
+    while (prefix_collides(isolated.marker_prefix)) isolated.marker_prefix += "x_";
+
+    auto stash = [&](std::string& s) {
+        if (s.empty()) return;
+        const std::size_t slot = isolated.texts.size();
+        isolated.texts.push_back(std::move(s));
+        s = isolated.marker_prefix + std::to_string(slot) + "__";
+    };
+
+    for (const std::size_t msg_idx : hit_indices) {
+        Json& content = messages[msg_idx]["content"];
+        if (content.is_string()) {
+            stash(content.get_ref<std::string&>());
+        } else if (content.is_array()) {
+            for (Json& part : content) {
+                if (part.is_string()) {
+                    stash(part.get_ref<std::string&>());
+                } else if (is_text_content_part(part)) {
+                    stash(part["text"].get_ref<std::string&>());
+                }
+            }
+        }
+    }
+    return isolated;
+}
+
+void encode_isolated_prompt(const Tokenizer& tok, std::string_view marked_text,
+                            const IsolatedPayloads& isolated, std::string& out_text,
+                            std::vector<int32_t>& out_ids) {
+    out_text.clear();
+    out_ids.clear();
+    std::size_t extra_bytes = 0;
+    for (const std::string& s : isolated.texts) extra_bytes += s.size();
+    out_text.reserve(marked_text.size() + extra_bytes);
+    out_ids.reserve((marked_text.size() + extra_bytes) / 3u + 1u);
+
+    std::size_t pos = 0;
+    while (pos < marked_text.size()) {
+        const std::size_t hit = marked_text.find(isolated.marker_prefix, pos);
+        if (hit == std::string_view::npos) break;
+        const std::size_t num_begin = hit + isolated.marker_prefix.size();
+        std::size_t num_end = num_begin;
+        while (num_end < marked_text.size() && marked_text[num_end] >= '0' &&
+               marked_text[num_end] <= '9') {
+            ++num_end;
+        }
+        std::size_t slot = 0;
+        bool valid = num_end > num_begin && num_end + 2u <= marked_text.size() &&
+                     marked_text.compare(num_end, 2u, "__") == 0;
+        if (valid) {
+            for (std::size_t k = num_begin; k < num_end; ++k) {
+                slot = slot * 10u + static_cast<std::size_t>(marked_text[k] - '0');
+                if (slot >= isolated.texts.size()) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (!valid) {
+            const std::string_view structural = marked_text.substr(pos, num_begin - pos);
+            out_text.append(structural);
+            tok.encode_special(structural, out_ids, nullptr, 0);
+            pos = num_begin;
+            continue;
+        }
+        if (hit > pos) {
+            const std::string_view structural = marked_text.substr(pos, hit - pos);
+            out_text.append(structural);
+            tok.encode_special(structural, out_ids, nullptr, 0);
+        }
+        const std::string& payload = isolated.texts[slot];
+        out_text.append(payload);
+        const std::vector<int32_t> lit_ids = tok.encode(payload, false);
+        out_ids.insert(out_ids.end(), lit_ids.begin(), lit_ids.end());
+        pos = num_end + 2u;
+    }
+    if (pos < marked_text.size()) {
+        const std::string_view tail = marked_text.substr(pos);
+        out_text.append(tail);
+        tok.encode_special(tail, out_ids, nullptr, 0);
+    }
 }
 
 std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
@@ -827,8 +1023,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     } else {
         context["enable_thinking"] = passthrough_thinking_on;
     }
+    const IsolatedPayloads isolated = isolate_untrusted_payloads(context, *data_);
+    std::string rendered_text;
     try {
-        prompt.text = data_->chat_template.render(context);
+        rendered_text = data_->chat_template.render(context);
     } catch (const TemplateError& e) {
         throw ChatError(std::string("chat template error: ") + e.what());
     }
@@ -844,8 +1042,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             break;
         case ChatFraming::structured_header:
             if (!passthrough_thinking_on && !options.force_tool_call && !has_tools) {
-                prompt.text += d.turn_open;
-                prompt.text += d.text_channel;
+                rendered_text += d.turn_open;
+                rendered_text += d.text_channel;
                 prompt.prefill_ids = no_thinking_prefill();
                 appended_gen_prompt = true;
             }
@@ -853,20 +1051,25 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         case ChatFraming::recipient_header:
             if (options.constrain_json && !d.structured_output_header.empty() &&
                 !passthrough_thinking_on) {
-                prompt.text += d.structured_output_header;
+                rendered_text += d.structured_output_header;
                 prompt.prefill_ids = data_->structured_trigger_sequence;
                 appended_gen_prompt = true;
             } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools &&
                        !data_->trigger_sequence.empty()) {
-                prompt.text += detail::lstrip_ascii_spaces(d.recipient_prefix);
-                prompt.text += d.text_channel;
-                prompt.text += d.message_sep;
+                rendered_text += detail::lstrip_ascii_spaces(d.recipient_prefix);
+                rendered_text += d.text_channel;
+                rendered_text += d.message_sep;
                 prompt.prefill_ids = no_thinking_prefill();
                 appended_gen_prompt = true;
             }
             break;
     }
-    prompt.ids = encode_prompt(*data_, prompt.text);
+    if (isolated.texts.empty()) {
+        prompt.text = std::move(rendered_text);
+        prompt.ids = encode_prompt(*data_, prompt.text);
+    } else {
+        encode_isolated_prompt(data_->tokenizer, rendered_text, isolated, prompt.text, prompt.ids);
+    }
     if (data_->framing() == ChatFraming::inline_tags && data_->think_open_id >= 0 &&
         data_->think_close_id >= 0) {
         if (!prompt.ids.empty() && prompt.ids.back() == data_->think_open_id) {
