@@ -899,6 +899,10 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const int round_pos = pos;
 
         constexpr int k_min_wide_draft_tokens = 15;
+        const int budget_nodes = drafter.max_verify_nodes();
+        const int cascade_cap = (budget_nodes > k_max_decode_m)
+                                    ? std::min(budget_nodes, draft::DraftPolicy::k_cascade_bucket_rows)
+                                    : 0;
         constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
         const bool greedy_det = (sp.temperature <= 0.0f);
         int tree_m = k_max_decode_m;
@@ -934,11 +938,11 @@ SpecStats Qwen35Runtime::run_spec_decode(
             remaining_ctx_tokens >= tree_m &&
             (pre_gate.rem_force < 0 || pre_gate.rem_force >= tree_m);
         const bool want_cascade_probe =
-            base_tree_ok && pre_gate.allow_cascade && !kv::is_sealed(state_->kv_fmt) &&
-            max_wide_rows >= k_cascade_bucket && remaining_ctx_tokens >= k_cascade_bucket &&
-            prop.tree_meta_dev != nullptr && state_->host_tree_meta != nullptr &&
-            high_accept_streak >= 2 && have_prev_tree_meta &&
-            prev_tree_meta.depth7_prob >= 0.45f &&
+            base_tree_ok && cascade_cap >= 12 && pre_gate.allow_cascade &&
+            !kv::is_sealed(state_->kv_fmt) && max_wide_rows >= cascade_cap &&
+            remaining_ctx_tokens >= cascade_cap && prop.tree_meta_dev != nullptr &&
+            state_->host_tree_meta != nullptr && high_accept_streak >= 2 &&
+            have_prev_tree_meta && prev_tree_meta.depth7_prob >= 0.45f &&
             solo_draft_policy_.should_try_solo_cascade(ema_depth7, ema_exp_8, greedy_det);
         if (want_cascade_probe) {
             if (!tree_meta_queued) {
@@ -969,7 +973,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 const int k2 = drafter.cascade_draft_tokens(
                     meta.spine_tokens[pass1_depth], round_pos, pass1_depth, sp.temperature,
                     next_draft_seed(), pass2_toks, pass2_confs, stream);
-                const int max_k2 = std::min({k2, k_cascade_bucket - meta.spine_len,
+                const int max_k2 = std::min({k2, cascade_cap - meta.spine_len,
                                              remaining_ctx_tokens - meta.spine_len,
                                              pre_gate.rem_spec - meta.spine_len});
                 const int total_draft_k = pass1_depth + max_k2;

@@ -17,6 +17,7 @@
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/common/spec/auto_budget.h"
 #include "models/common/spec/policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
@@ -267,46 +268,117 @@ class LiveEngine final : public Engine {
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
 
+        double resident_ratio = 1.0;
+        if (plan.has_spilled_experts && !plan.expert_layers.empty()) {
+            std::size_t vram_slots = 0;
+            std::size_t total_slots = 0;
+            for (const auto& lp : plan.expert_layers) {
+                const std::size_t v =
+                    static_cast<std::size_t>(std::max(0, lp.primary_vram_slots)) +
+                    static_cast<std::size_t>(std::max(0, lp.peer_vram_slots));
+                const std::size_t off = static_cast<std::size_t>(std::max(0, lp.ram_slots)) +
+                                        static_cast<std::size_t>(std::max(0, lp.nvme_slots));
+                const std::size_t layer_total =
+                    (cfg.model.experts > 0) ? static_cast<std::size_t>(cfg.model.experts)
+                                            : (v + off);
+                vram_slots += std::min(v, layer_total);
+                total_slots += std::max(v, layer_total);
+            }
+            if (total_slots > 0) {
+                resident_ratio = std::clamp(
+                    static_cast<double>(vram_slots) / static_cast<double>(total_slots), 0.0, 1.0);
+            }
+        }
+        const std::size_t dense_bytes =
+            !plan.cards.empty() ? plan.cards[0].static_weights_bytes : std::size_t{0};
+        const std::size_t card_expert_vram =
+            !plan.cards.empty() ? plan.cards[0].expert_vram_bytes : std::size_t{0};
+        const std::size_t total_expert_bytes =
+            (plan.expert_disjoint_host_bytes > 0)
+                ? (card_expert_vram + plan.expert_disjoint_host_bytes)
+                : ((plan.expert_backing == gpu::ExpertBacking::file_mmap)
+                       ? std::max(card_expert_vram, plan.expert_mmap_bytes)
+                       : (card_expert_vram + plan.expert_ram_bytes + plan.expert_mmap_bytes));
+        const std::size_t single_expert_bytes =
+            (cfg.model.experts > 0)
+                ? (total_expert_bytes / static_cast<std::size_t>(cfg.model.experts))
+                : std::size_t{0};
+        const std::size_t avail_vram = vram::usable_bytes(-1, 0, 0);
+        const std::size_t vram_headroom =
+            avail_vram > draft_reserve_bytes ? (avail_vram - draft_reserve_bytes) : std::size_t{0};
+        const bool is_dflash2_selected =
+            drafter_kind == draft::Kind::dflash2 ||
+            (drafter_kind == draft::Kind::hybrid && has_dflash2_path);
+        const weights::DenseFormat preferred_fmt =
+            (resolved.profile.precision.dense == weights::DenseFormat::bf16)
+                ? weights::DenseFormat::bf16
+                : weights::DenseFormat::int8;
+
+        int dflash_block_size = 8;
+        std::size_t dflash_bf16_bytes = 0;
+        std::size_t dflash_int8_bytes = 0;
+        if (is_dflash2_selected && has_dflash2_path) {
+            try {
+                const dflash2::Config dcfg = dflash2::load_config(*draft_settings.weights_path);
+                dflash_block_size = dcfg.block_size;
+                const int full_cap = dflash2::default_full_ring_cap(avail_vram);
+                const bool host_cb = draft_settings.host_codebooks.value_or(false);
+                dflash_bf16_bytes = dflash2::estimate_dflash2_vram_bytes(
+                    dcfg, weights::DenseFormat::bf16, draft_ctx, host_cb, full_cap);
+                dflash_int8_bytes = dflash2::estimate_dflash2_vram_bytes(
+                    dcfg, weights::DenseFormat::int8, draft_ctx, host_cb, full_cap);
+            } catch (const std::exception& e) {
+                const std::string msg = "auto-quant probe failed (" + std::string(e.what()) +
+                                        "); keeping " +
+                                        std::string(weights::name_of(preferred_fmt));
+                perf::state().note("dflash2_auto_quant_probe_failed", msg.c_str());
+                log::warn("dflash2: " + msg);
+            }
+        }
+
+        draft::AutoSpecInput auto_in{};
+        auto_in.mem_bw_gbps = static_cast<double>(facts.mem_bw_gbps);
+        auto_in.pcie_bw_gbps = 25.0;
+        auto_in.vram_total_bytes = facts.vram_bytes;
+        auto_in.vram_headroom_bytes = vram_headroom;
+        auto_in.num_experts = cfg.model.experts;
+        auto_in.top_k = cfg.model.top_k;
+        auto_in.expert_bytes = single_expert_bytes;
+        auto_in.dense_bytes = dense_bytes;
+        auto_in.resident_ratio = resident_ratio;
+        auto_in.is_spill_active =
+            plan.has_spilled_experts || runtime_->batch_spec().has_offloaded_experts;
+        auto_in.drafter_kind = drafter_kind;
+        auto_in.has_dflash2_checkpoint = has_dflash2_path;
+        auto_in.checkpoint_block_size = dflash_block_size;
+        auto_in.model_max_verify_nodes = (cfg.model.experts > 256) ? 8 : 16;
+        auto_in.model_max_mtp_depth = 3;
+        auto_in.drafter_bf16_bytes = dflash_bf16_bytes;
+        auto_in.drafter_int8_bytes = dflash_int8_bytes;
+        auto_in.preferred_format = preferred_fmt;
+        auto_in.drafter_kind_explicit = requested.has_value();
+        auto_in.weight_format_explicit = resolved.options.overrides.draft.has_value();
+        auto_in.explicit_weight_format =
+            resolved.options.overrides.draft.value_or(draft_settings.weight_format);
+        auto_in.max_tokens_explicit = draft_settings.max_tokens_explicit;
+        auto_in.explicit_max_tokens = draft_settings.max_tokens;
+
+        const draft::AutoSpecPlan auto_plan = draft::solve_auto_spec_budget(auto_in);
+        draft_settings.max_verify_nodes = auto_plan.max_verify_nodes;
+        draft_settings.initial_mtp_depth = auto_plan.initial_mtp_depth;
+
         if (resolved.options.overrides.draft.has_value()) {
             draft_settings.weight_format = *resolved.options.overrides.draft;
             draft_settings.weight_format_explicit = true;
-        } else if (drafter_kind == draft::Kind::dflash2 ||
-                   (drafter_kind == draft::Kind::hybrid && has_dflash2_path)) {
-            weights::DenseFormat auto_fmt =
-                (resolved.profile.precision.dense == weights::DenseFormat::bf16)
-                    ? weights::DenseFormat::bf16
-                    : weights::DenseFormat::int8;
-            if (has_dflash2_path) {
-                try {
-                    const dflash2::Config dcfg = dflash2::load_config(*draft_settings.weights_path);
-                    const std::size_t avail_vram = vram::usable_bytes(-1, 0, 0);
-                    const int full_cap = dflash2::default_full_ring_cap(avail_vram);
-                    const bool host_cb = draft_settings.host_codebooks.value_or(false);
-                    const std::size_t bf16_bytes = dflash2::estimate_dflash2_vram_bytes(
-                        dcfg, weights::DenseFormat::bf16, draft_ctx, host_cb, full_cap);
-                    const std::size_t int8_bytes = dflash2::estimate_dflash2_vram_bytes(
-                        dcfg, weights::DenseFormat::int8, draft_ctx, host_cb, full_cap);
-                    const bool has_offloaded = runtime_->batch_spec().has_offloaded_experts;
-                    const weights::DenseFormat picked = dflash2::pick_auto_dflash2_format(
-                        avail_vram, draft_reserve_bytes, bf16_bytes, int8_bytes, has_offloaded,
-                        auto_fmt);
-                    if (picked != auto_fmt) {
-                        const std::string_view fn = weights::name_of(picked);
-                        const std::string note_msg =
-                            "auto-selected " + std::string(fn) + " drafter weights for VRAM budget";
-                        perf::state().note("dflash2_auto_quant", note_msg.c_str());
-                        log::info("dflash2: " + note_msg);
-                    }
-                    auto_fmt = picked;
-                } catch (const std::exception& e) {
-                    const std::string msg = "auto-quant probe failed (" + std::string(e.what()) +
-                                            "); keeping " +
-                                            std::string(weights::name_of(auto_fmt));
-                    perf::state().note("dflash2_auto_quant_probe_failed", msg.c_str());
-                    log::warn("dflash2: " + msg);
-                }
+        } else if (is_dflash2_selected) {
+            if (auto_plan.drafter_format != preferred_fmt) {
+                const std::string_view fn = weights::name_of(auto_plan.drafter_format);
+                const std::string note_msg =
+                    "auto-selected " + std::string(fn) + " drafter weights for VRAM budget";
+                perf::state().note("dflash2_auto_quant", note_msg.c_str());
+                log::info("dflash2: " + note_msg);
             }
-            draft_settings.weight_format = auto_fmt;
+            draft_settings.weight_format = auto_plan.drafter_format;
         } else {
             draft_settings.weight_format =
                 (resolved.profile.precision.dense == weights::DenseFormat::int8)
@@ -631,8 +703,11 @@ class LiveEngine final : public Engine {
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
+        st.drafter_is_auto = auto_plan.is_auto;
         if (drafter_) {
-            st.drafter_label = std::string(drafter_->display_name());
+            st.drafter_label = !auto_plan.summary_label.empty()
+                                   ? auto_plan.summary_label
+                                   : std::string(drafter_->display_name());
             st.drafter_workspace_bytes = drafter_->workspace_bytes();
         }
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;

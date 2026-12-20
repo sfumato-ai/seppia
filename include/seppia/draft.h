@@ -113,6 +113,7 @@ struct Settings {
     int max_tokens = 7;
     bool max_tokens_explicit = false;
     int max_verify_nodes = 0;
+    int initial_mtp_depth = 0;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     bool weight_format_explicit = false;
     std::optional<bool> host_codebooks;
@@ -206,6 +207,7 @@ class Drafter {
         return false;
     }
     virtual int max_tokens() const noexcept = 0;
+    virtual int max_verify_nodes() const noexcept { return max_tokens() + 1; }
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
 

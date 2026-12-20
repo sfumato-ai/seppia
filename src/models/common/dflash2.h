@@ -181,6 +181,9 @@ class DFlash2 final : public draft::Drafter {
                                    std::span<const int16_t> row_indices = {}) noexcept override;
     bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override;
     int max_tokens() const noexcept override { return max_tokens_; }
+    int max_verify_nodes() const noexcept override {
+        return max_verify_nodes_ > 0 ? max_verify_nodes_ : (max_tokens_ + 1);
+    }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
 

@@ -105,7 +105,9 @@ void NemochonkRuntime::bind_drafter(draft::Drafter* drafter) {
                              "nemochonk::bind_drafter: duplicate tap layer");
                 tap_slot_[static_cast<std::size_t>(lid)] = num_taps_++;
             }
-            drafter->set_max_verify_nodes(weights_->moe_host_layers > 0 ? 5 : 8);
+            if (drafter->max_verify_nodes() > k_max_decode_m) {
+                drafter->set_max_verify_nodes(k_max_decode_m);
+            }
         }
     }
     if (state_ != nullptr) {
@@ -169,6 +171,9 @@ SpecStats NemochonkRuntime::run_spec_decode(
     int32_t host_count_tmp = 0;
     draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
     draft::MleDepthController mle_depth{};
+    if (mtp_drafter_ != nullptr) {
+        mle_depth.set_initial_depth(mtp_drafter_->initial_steps());
+    }
     auto* const mtp_hybrid = dynamic_cast<MtpHybridDrafter*>(&drafter);
     auto clock_now = [&]() {
         return (hook != nullptr && hook->clock) ? hook->clock() : std::chrono::steady_clock::now();
@@ -207,7 +212,10 @@ SpecStats NemochonkRuntime::run_spec_decode(
         }
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         const int rem_ctx = st.max_ctx - pos;
-        const int max_verify = std::min({k_max_decode_m, rem_gen, rem_ctx});
+        const int budget_nodes = drafter.max_verify_nodes();
+        const int verify_cap =
+            budget_nodes > 0 ? std::min(k_max_decode_m, budget_nodes) : k_max_decode_m;
+        const int max_verify = std::min({verify_cap, rem_gen, rem_ctx});
         if (max_verify <= 0) break;
 
         if (hook != nullptr && hook->before_round && !hook->before_round(pos, max_verify)) {

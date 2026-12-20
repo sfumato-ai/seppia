@@ -355,6 +355,7 @@ struct LiveStats {
     int max_slots = 1;
     draft::Kind drafter = draft::Kind::none;
     std::string drafter_label;
+    bool drafter_is_auto = true;
     float drafter_min_confidence = 0.0f;
     std::size_t drafter_workspace_bytes = 0;
     edit::Kind edit_kind = edit::Kind::none;

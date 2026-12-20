@@ -741,7 +741,13 @@ MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, in
             ? settings.max_tokens
             : (weights_->cfg.depth > 0 ? weights_->cfg.depth : k_mtp_default_depth);
     max_steps_ = std::clamp(req_depth, 1, k_max_decode_m - 1);
-    active_steps_ = max_steps_;
+    if (!settings.max_tokens_explicit && settings.max_verify_nodes >= 2) {
+        max_steps_ = std::min(max_steps_, settings.max_verify_nodes - 1);
+    }
+    initial_steps_ = (settings.initial_mtp_depth > 0 && !settings.max_tokens_explicit)
+                         ? std::clamp(settings.initial_mtp_depth, 1, max_steps_)
+                         : max_steps_;
+    active_steps_ = initial_steps_;
     max_tokens_explicit_ = settings.max_tokens_explicit;
     min_confidence_ = settings.min_confidence;
     min_confidence_explicit_ = settings.min_confidence_explicit;

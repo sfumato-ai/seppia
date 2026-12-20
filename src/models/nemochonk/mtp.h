@@ -90,6 +90,7 @@ class MtpDrafter final : public draft::Drafter {
 
     void set_active_steps(int steps) noexcept;
     int active_steps() const noexcept { return active_steps_; }
+    int initial_steps() const noexcept { return initial_steps_; }
     bool max_tokens_explicit() const noexcept { return max_tokens_explicit_; }
     bool early_stop_enabled() const noexcept {
         return min_confidence_explicit_ && min_confidence_ > 0.0f;
@@ -132,6 +133,7 @@ class MtpDrafter final : public draft::Drafter {
     int max_ctx_ = 0;
     int max_steps_ = k_mtp_default_depth;
     int active_steps_ = k_mtp_default_depth;
+    int initial_steps_ = k_mtp_default_depth;
     bool max_tokens_explicit_ = false;
     float min_confidence_ = 0.0f;
     bool min_confidence_explicit_ = false;

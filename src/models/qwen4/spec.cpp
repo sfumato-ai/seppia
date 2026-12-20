@@ -585,6 +585,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
 
         constexpr int k_min_wide_draft_tokens = 15;
+        const int budget_nodes = drafter.max_verify_nodes();
+        const int cascade_cap = (budget_nodes > k_max_decode_m)
+                                    ? std::min(budget_nodes, draft::DraftPolicy::k_cascade_bucket_rows)
+                                    : 0;
         constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, rem_gen, k_max_decode_m, k_min_wide_draft_tokens, k_cascade_bucket);
@@ -630,9 +634,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8, greedy_det);
         }
         const bool want_cascade_probe =
-            is_tree && pre_gate.allow_cascade && (use_fast_greedy || use_fast_topk) &&
-            seal_wide_ready && max_wide_rows >= k_cascade_bucket &&
-            rem_ctx >= k_cascade_bucket &&
+            is_tree && cascade_cap >= 12 && pre_gate.allow_cascade &&
+            (use_fast_greedy || use_fast_topk) && seal_wide_ready &&
+            max_wide_rows >= cascade_cap && rem_ctx >= cascade_cap &&
             prop.tree_meta_dev != nullptr && state_->host_tree_meta_pinned != nullptr &&
             high_accept_streak >= 2 && have_prev_tree_meta &&
             prev_tree_meta.depth7_prob >= 0.45f &&
@@ -667,7 +671,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     meta.spine_tokens[pass1_depth], round_pos, pass1_depth,
                     sampler.params.temperature, next_draft_seed(), pass2_toks, pass2_confs,
                     stream_.get());
-                const int max_k2 = std::min({k2, k_cascade_bucket - meta.spine_len,
+                const int max_k2 = std::min({k2, cascade_cap - meta.spine_len,
                                              rem_ctx - meta.spine_len, rem_spec - meta.spine_len});
                 const int total_draft_k = pass1_depth + max_k2;
                 if (max_k2 >= 2 && total_draft_k >= k_max_decode_m) {

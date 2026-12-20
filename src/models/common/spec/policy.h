@@ -319,13 +319,17 @@ class MleDepthController {
         return std::clamp(acc_num_ema_ / acc_den_ema_, 0.0, 1.0);
     }
 
+    void set_initial_depth(int depth) noexcept {
+        initial_depth_ = std::clamp(depth, 1, 3);
+    }
+
     int choose_depth(int base_max_kd, int active_slots, int64_t ctx_tokens,
                      bool explicit_override) noexcept {
         if (base_max_kd <= 0) return 0;
         if (explicit_override) return base_max_kd;
         if (ctx_tokens >= 262144) return 0;
         if (rounds_ < 2) {
-            const int cold = active_slots <= 1 ? 2 : 1;
+            const int cold = active_slots <= 1 ? initial_depth_ : 1;
             return std::min(base_max_kd, cold);
         }
         const double p = p_hat();
@@ -362,6 +366,7 @@ class MleDepthController {
     double acc_den_ema_ = 0.0;
     int rounds_ = 0;
     int bypass_rounds_ = 0;
+    int initial_depth_ = 2;
 };
 static_assert(std::is_trivially_copyable_v<MleDepthController>);
 static_assert(!std::is_polymorphic_v<MleDepthController>);

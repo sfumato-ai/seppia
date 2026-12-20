@@ -25,6 +25,7 @@ class SuffixHybridMixin : public Base {
         return inner_.requested_tap_layers();
     }
     int max_tokens() const noexcept override { return inner_.max_tokens(); }
+    int max_verify_nodes() const noexcept override { return inner_.max_verify_nodes(); }
     std::size_t workspace_bytes() const noexcept override { return inner_.workspace_bytes(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override { return inner_.proposal_buffers(); }

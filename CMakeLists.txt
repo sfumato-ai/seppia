@@ -262,6 +262,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/logprob_math.cpp
   src/models/common/nvfp4_reorder.cpp
   src/models/common/qcache.cpp
+  src/models/common/spec/auto_budget.cpp
   src/models/common/spec/policy.cpp
   src/models/common/spec/suffix.cpp
   src/models/common/spill/avx2.cpp
@@ -1002,6 +1003,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu grammar_async_spec_tsan tests/cpu/grammar_async_spec_tsan.cpp
                   seppia_engine_host seppia_text seppia_model_qwen4_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_kv_pool tests/cpu/models_kv_pool.cpp seppia_engine_host)
+  seppia_add_test(cpu spec_auto_budget tests/cpu/spec_auto_budget.cpp seppia_models_common_host)
   seppia_add_test(cpu spec_policy tests/cpu/spec_policy.cpp seppia_models_common_host)
   seppia_add_test(cpu fastpath_contracts tests/cpu/fastpath_contracts.cpp seppia_engine_host seppia_serve seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen35_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_text httplib::httplib nlohmann_json::nlohmann_json)
   target_sources(test_fastpath_contracts PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
@@ -1065,6 +1067,7 @@ if(SEPPIA_BUILD_TESTS)
     models_deepseek_engram
     models_dflash2
     draft_suffix
+    spec_auto_budget
     spec_policy
     engine_options
     engine_scheduler
