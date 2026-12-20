@@ -9,6 +9,9 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -88,7 +91,13 @@ class MtpDrafter final : public draft::Drafter {
     void set_active_steps(int steps) noexcept;
     int active_steps() const noexcept { return active_steps_; }
     bool max_tokens_explicit() const noexcept { return max_tokens_explicit_; }
+    bool early_stop_enabled() const noexcept {
+        return min_confidence_explicit_ && min_confidence_ > 0.0f;
+    }
     int kv_pos() const noexcept { return kv_pos_; }
+    bool shortlist_escalated_128k() const noexcept { return shortlist_escalated_128k_; }
+    void observe_shortlist_tokens(std::span<const int32_t> tokens) noexcept;
+    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void sync_last_hidden(const uint16_t* h_dev, int token_pos, int32_t token_id, Stream stream);
 
     void emit_single_step(nn::Ctx& c, const int32_t* tok_dev, const __nv_bfloat16* h_in_dev,
@@ -140,10 +149,14 @@ class MtpDrafter final : public draft::Drafter {
     uint8_t* idx_k_pool_ = nullptr;
 
     cuda::Arena draft_head_q4_arena_;
-    weights::Dense draft_lm_head_{};
+    weights::Dense draft_lm_head_128k_{};
+    weights::Dense draft_lm_head_64k_{};
     bool draft_head_q4_attempted_ = false;
+    uint64_t shortlist_high_mask_ = 0;
+    int shortlist_obs_ = 0;
+    int shortlist_win_pos_ = 0;
+    bool shortlist_escalated_128k_ = false;
 
-    cuda::Arena ckpt_kv_arena_;
     cuda::Arena io_arena_;
     cuda::Arena prompt_tok_arena_;
     int32_t* dev_prompt_toks_ = nullptr;
@@ -166,10 +179,9 @@ class MtpDrafter final : public draft::Drafter {
     std::vector<int32_t> ckpt_tokens_;
     bool has_last_h_ = false;
     bool ckpt_has_last_h_ = false;
+    bool has_checkpoint_ = false;
     int last_propose_kv_pos_ = -1;
     int32_t last_propose_anchor_ = -1;
-    int ckpt_last_propose_kv_pos_ = -1;
-    int32_t ckpt_last_propose_anchor_ = -1;
 };
 
 class MtpHybridDrafter final : public SuffixHybridMixin<MtpDrafter> {
@@ -182,12 +194,37 @@ class MtpHybridDrafter final : public SuffixHybridMixin<MtpDrafter> {
         return "NemoChonk MTP+Suffix hybrid drafter";
     }
 
+    int max_tokens() const noexcept override { return k_max_decode_m - 1; }
+
+    void reset(Stream stream) override {
+        SuffixHybridMixin<MtpDrafter>::reset(stream);
+        last_used_suffix_bypass_ = false;
+        t_suf_ms_ = 0.0;
+        t_neural_ms_ = 0.0;
+        p_neural_ema_ = 0.55;
+    }
+
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
-        if (auto sm = strong_suffix_match(temperature); sm.has_value()) {
-            inner_.set_suffix_hint(sm->match_len,
-                                   std::span<const int32_t>(
-                                       sm->tokens, static_cast<std::size_t>(std::max(0, sm->count))));
+        last_used_suffix_bypass_ = false;
+        if (token_pos > 0) {
+            solo_suffix().append(token_pos - 1, std::span<const int32_t>(&anchor_token, 1));
+        }
+        if (temperature <= 0.0f) {
+            const draft::SuffixMatch sm =
+                solo_suffix().lookup(std::min(k_max_decode_m - 1, draft::k_suffix_max_tokens));
+            const bool bypass =
+                sm.is_strong() ||
+                (sm.count >= 2 &&
+                 should_bypass_with_suffix(sm, p_neural_ema_, inner_.active_steps(),
+                                           t_suf_ms_ > 0.0 ? t_suf_ms_ : 1.0,
+                                           t_neural_ms_ > 0.0 ? t_neural_ms_ : 1.35));
+            if (bypass && sm.count > 0) {
+                last_used_suffix_bypass_ = true;
+                return inner_.override_proposal(
+                    std::span<const int32_t>(sm.tokens, static_cast<std::size_t>(sm.count)),
+                    stream);
+            }
         }
         return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
     }
@@ -203,8 +240,33 @@ class MtpHybridDrafter final : public SuffixHybridMixin<MtpDrafter> {
                               first_verified_pos, temperature, seed, stream);
     }
 
+    bool last_used_suffix_bypass() const noexcept { return last_used_suffix_bypass_; }
+
+    int extend_draft_with_suffix(std::span<const int32_t> neural_draft, int max_add,
+                                 std::span<int32_t> out_extra) const noexcept {
+        const double t_base = t_neural_ms_ > 0.0 ? t_neural_ms_ : 1.35;
+        const double t_ext = t_base * 1.05;
+        return extend_neural_draft(neural_draft, max_add, p_neural_ema_, t_base, t_ext, out_extra);
+    }
+
+    void observe_round_timing(bool used_suffix_bypass, double p_neural, double round_ms) noexcept {
+        p_neural_ema_ = std::clamp(p_neural, 0.0, 1.0);
+        if (!(round_ms > 0.0)) return;
+        if (used_suffix_bypass) {
+            t_suf_ms_ = t_suf_ms_ > 0.0 ? (0.8 * t_suf_ms_ + 0.2 * round_ms) : round_ms;
+        } else {
+            t_neural_ms_ = t_neural_ms_ > 0.0 ? (0.8 * t_neural_ms_ + 0.2 * round_ms) : round_ms;
+        }
+    }
+
     MtpDrafter& mtp() noexcept { return inner_; }
     const MtpDrafter& mtp() const noexcept { return inner_; }
+
+  private:
+    bool last_used_suffix_bypass_ = false;
+    double t_suf_ms_ = 0.0;
+    double t_neural_ms_ = 0.0;
+    double p_neural_ema_ = 0.55;
 };
 
 }  // namespace seppia::models::nemochonk

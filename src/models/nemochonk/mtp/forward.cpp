@@ -390,7 +390,8 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
     if (logits_out != nullptr) {
         const weights::Dense& head_w =
             lm_head_override != nullptr ? *lm_head_override : rt_.weights().lm_head;
-        nn::Tensor<float> lout{logits_out, rows, m.vocab_size};
+        const int head_vocab = head_w.rows;
+        nn::Tensor<float> lout{logits_out, rows, head_vocab};
         nn::LmHead{head_w, &rt_.facts(), &rt_.paths()}.forward(c, h_final, lout);
         if (!c.is_measuring() && arch.softmax_tanh_gating > 0.0f) {
             kernels_nc::apply_logit_softcap_f32(lout.data, lout.numel(), arch.softmax_tanh_gating,
@@ -400,9 +401,48 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
             const State& st = rt_.state();
             const kernels::head::Workspace hws{st.head_scratch, st.head_scratch_bytes,
                                                st.head_counters, st.head_counter_bytes};
-            nn::Sampler{}.argmax(c, lout, argmax_out, m.vocab_size, hws);
+            nn::Sampler{}.argmax(c, lout, argmax_out, head_vocab, hws);
         }
     }
+}
+
+void MtpDrafter::observe_shortlist_tokens(std::span<const int32_t> tokens) noexcept {
+    for (int32_t tok : tokens) {
+        const uint64_t bit = uint64_t{1} << (shortlist_win_pos_ & 63);
+        if (tok >= k_mtp_narrow_vocab) {
+            shortlist_high_mask_ |= bit;
+        } else {
+            shortlist_high_mask_ &= ~bit;
+        }
+        shortlist_win_pos_ = (shortlist_win_pos_ + 1) & 63;
+        if (shortlist_obs_ < 64) ++shortlist_obs_;
+    }
+    if (shortlist_obs_ >= 32) {
+        const int high_cnt = std::popcount(shortlist_high_mask_);
+        if (!shortlist_escalated_128k_ && high_cnt * 10 > shortlist_obs_) {
+            shortlist_escalated_128k_ = true;
+        } else if (shortlist_escalated_128k_ && high_cnt * 20 <= shortlist_obs_) {
+            shortlist_escalated_128k_ = false;
+        }
+    }
+}
+
+draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+    const int count = std::min<int>(static_cast<int>(tokens.size()), k_max_decode_m - 1);
+    if (count > 0) {
+        HostStepSlot& slot = next_host_stage();
+        std::copy_n(tokens.data(), count, slot.tok);
+        CUDA_CHECK(cudaMemcpyAsync(dev_prop_tokens_, slot.tok,
+                                   static_cast<std::size_t>(count) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+    upload_prop_count(count, stream);
+    draft::Proposal p{};
+    p.tokens_dev = dev_prop_tokens_;
+    p.count_dev = dev_prop_count_;
+    p.max_tokens = count;
+    p.host_count = count;
+    return p;
 }
 
 void MtpDrafter::feed_pairs(const int32_t* tok_dev, const __nv_bfloat16* h_dev, int count,
@@ -444,6 +484,7 @@ void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* ta
     last_propose_kv_pos_ = -1;
     const int n = static_cast<int>(tokens.size());
     if (n <= 0) return;
+    observe_shortlist_tokens(tokens);
 
     if (static_cast<int>(ctx_tokens_.size()) < start_token_pos + n) {
         ctx_tokens_.resize(static_cast<std::size_t>(start_token_pos + n), 0);
@@ -523,12 +564,23 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                              temperature <= 0.0f);
 
     if (early_stop) {
-        const weights::Dense& head_w = ensure_draft_lm_head(stream);
-        const bool is_q4_head = (head_w.format == weights::DenseFormat::q4_0);
+        const weights::Dense& head_w_128k = ensure_draft_lm_head(stream);
+        const weights::Dense* head_d1_ptr =
+            (draft_lm_head_64k_.data != nullptr && !shortlist_escalated_128k_)
+                ? &draft_lm_head_64k_
+                : &head_w_128k;
         int actual_steps = 0;
         float cum_p = 1.0f;
         int32_t cur_tok = anchor_token;
         for (int d = 0; d < steps; ++d) {
+            const weights::Dense& step_head = (d == 0) ? head_w_128k : *head_d1_ptr;
+            const bool is_q4_head = (step_head.format == weights::DenseFormat::q4_0);
+            const uint16_t shortlist_flag =
+                (step_head.rows < m.vocab_size)
+                    ? ((step_head.rows <= k_mtp_narrow_vocab)
+                           ? static_cast<uint16_t>(k_step_mtp_shortlist_narrow)
+                           : static_cast<uint16_t>(k_step_mtp_shortlist_128k))
+                    : uint16_t{0};
             if (rt_.weights().embed_on_host) {
                 nn::Ctx ec = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                            rt_.state().decode_scratch.capacity_bytes(), stream);
@@ -552,22 +604,22 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                 key.step_kind = StepKind::mtp_propose;
                 key.flags = (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
                             (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
-                            static_cast<uint16_t>(k_step_mtp_early_stop);
+                            static_cast<uint16_t>(k_step_mtp_early_stop) | shortlist_flag;
                 key.mtp_steps = (d == 0) ? uint8_t{0} : static_cast<uint8_t>(1 + (d & 1));
                 key.dsa_horizon_bucket = h_bucket;
                 rt_.run_or_replay_step(key, [&](nn::Ctx& c) {
                     emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_,
                                      false, sparse, dev_step_h_[(d + 1) & 1], dev_logits_, nullptr,
-                                     false, &head_w, dsa_horizon);
+                                     false, &step_head, dsa_horizon);
                 });
             } else {
                 nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                           rt_.state().decode_scratch.capacity_bytes(), stream);
                 emit_single_step(c, dev_step_tok_, h_in, 1, base_kv_pos + d, dev_step_pos_, false,
                                  sparse, dev_step_h_[(d + 1) & 1], dev_logits_, nullptr, false,
-                                 &head_w, dsa_horizon);
+                                 &step_head, dsa_horizon);
             }
-            kernels_nc::argmax_and_max_prob_f32(dev_logits_, m.vocab_size, dev_prop_tokens_ + d,
+            kernels_nc::argmax_and_max_prob_f32(dev_logits_, step_head.rows, dev_prop_tokens_ + d,
                                                 dev_step_prob_, stream);
             CUDA_CHECK(cudaMemcpyAsync(rt_.state().host_out_token_pinned, dev_prop_tokens_ + d,
                                        sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -587,13 +639,36 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
     }
 
     const bool greedy = (temperature <= 0.0f);
-    const bool use_pruned = greedy && rt_.state().pruned_unembed.ready;
-    const weights::Dense* head_ov = nullptr;
+    const bool use_pruned_d0 = greedy && rt_.state().pruned_unembed.ready;
+    const weights::Dense* head_d0 = nullptr;
+    const weights::Dense* head_d1 = nullptr;
+    bool use_pruned_d1 = use_pruned_d0;
     bool is_q4_head = false;
-    if (!use_pruned) {
+    uint16_t shortlist_flags = 0;
+
+    if (!use_pruned_d0 || steps > 1) {
         const weights::Dense& draft_head = ensure_draft_lm_head(stream);
-        is_q4_head = (draft_head.format == weights::DenseFormat::q4_0);
-        head_ov = &draft_head;
+        if (!use_pruned_d0) {
+            head_d0 = &draft_head;
+            if (draft_head.format == weights::DenseFormat::q4_0) is_q4_head = true;
+            if (draft_head.rows < m.vocab_size) {
+                shortlist_flags |= static_cast<uint16_t>(k_step_mtp_shortlist_128k);
+            }
+        }
+        if (steps > 1) {
+            if (draft_lm_head_64k_.data != nullptr) {
+                head_d1 = shortlist_escalated_128k_ ? &draft_lm_head_128k_ : &draft_lm_head_64k_;
+                use_pruned_d1 = false;
+                if (head_d1->format == weights::DenseFormat::q4_0) is_q4_head = true;
+                shortlist_flags |=
+                    shortlist_escalated_128k_
+                        ? static_cast<uint16_t>(k_step_mtp_shortlist_128k)
+                        : static_cast<uint16_t>(k_step_mtp_shortlist_narrow);
+            } else if (!use_pruned_d1) {
+                head_d1 = &draft_head;
+                if (draft_head.format == weights::DenseFormat::q4_0) is_q4_head = true;
+            }
+        }
     }
 
     const bool use_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host && greedy;
@@ -609,27 +684,34 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
         StepGraphKey key{};
         key.bucket_rows = 1;
         key.bucket_slots = 1;
-        key.head_kind = use_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
+        key.head_kind = use_pruned_d0 ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
         key.step_kind = StepKind::mtp_propose;
         key.flags = (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
-                    (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0});
+                    (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
+                    shortlist_flags;
         key.mtp_steps = static_cast<uint8_t>(steps);
         key.dsa_horizon_bucket = h_bucket;
 
         rt_.run_or_replay_step(key, [&](nn::Ctx& c) {
             for (int d = 0; d < steps; ++d) {
+                const bool step_pruned = (d == 0) ? use_pruned_d0 : use_pruned_d1;
+                const weights::Dense* step_head = (d == 0) ? head_d0 : head_d1;
                 const int32_t* tok_in = (d == 0) ? dev_step_tok_ : (dev_prop_tokens_ + d - 1);
                 const __nv_bfloat16* h_in = (d == 0) ? dev_last_h_ : dev_step_h_[d & 1];
                 __nv_bfloat16* h_out = dev_step_h_[(d + 1) & 1];
                 emit_single_step(c, tok_in, h_in, 1, base_kv_pos + d, dev_step_pos_ + 2 * d, false,
-                                 sparse, h_out, use_pruned ? nullptr : dev_logits_,
-                                 dev_prop_tokens_ + d, use_pruned, head_ov, dsa_horizon);
+                                 sparse, h_out, step_pruned ? nullptr : dev_logits_,
+                                 dev_prop_tokens_ + d, step_pruned, step_head, dsa_horizon);
             }
         });
     } else {
         int32_t cur_tok = anchor_token;
         kernels::head::SamplerRng rng{seed, static_cast<uint64_t>(base_kv_pos)};
         for (int d = 0; d < steps; ++d) {
+            const bool step_pruned = (d == 0) ? use_pruned_d0 : use_pruned_d1;
+            const weights::Dense* step_head = (d == 0) ? head_d0 : head_d1;
+            const int step_vocab =
+                (step_head != nullptr) ? step_head->rows : rt_.weights().lm_head.rows;
             const int32_t* tok_in = dev_step_tok_;
             if (rt_.weights().embed_on_host) {
                 nn::Ctx ec = nn::Ctx::over(rt_.state().decode_scratch.data(),
@@ -648,8 +730,8 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
             nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                       rt_.state().decode_scratch.capacity_bytes(), stream);
             emit_single_step(c, tok_in, h_in, 1, base_kv_pos + d, nullptr, false, sparse,
-                             dev_step_h_[(d + 1) & 1], use_pruned ? nullptr : dev_logits_,
-                             greedy ? (dev_prop_tokens_ + d) : nullptr, use_pruned, head_ov,
+                             dev_step_h_[(d + 1) & 1], step_pruned ? nullptr : dev_logits_,
+                             greedy ? (dev_prop_tokens_ + d) : nullptr, step_pruned, step_head,
                              dsa_horizon);
             if (!greedy) {
                 const State& st = rt_.state();
@@ -662,8 +744,8 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                     .softcap = 0.0f,
                     .min_p = 0.0f,
                 }};
-                samp.sample(c, {dev_logits_, 1, m.vocab_size}, rng, dev_prop_tokens_ + d,
-                            m.vocab_size, hws);
+                samp.sample(c, {dev_logits_, 1, step_vocab}, rng, dev_prop_tokens_ + d, step_vocab,
+                            hws);
             }
             if (rt_.weights().embed_on_host && d + 1 < steps) {
                 CUDA_CHECK(cudaMemcpyAsync(rt_.state().host_out_token_pinned, dev_prop_tokens_ + d,
@@ -720,6 +802,7 @@ void MtpDrafter::finish_round(std::span<const int32_t> accepted_tokens,
                               Stream stream) {
     const int n = static_cast<int>(accepted_tokens.size());
     if (n <= 0) return;
+    observe_shortlist_tokens(accepted_tokens);
 
     if (static_cast<int>(ctx_tokens_.size()) < first_accepted_pos + n) {
         ctx_tokens_.resize(static_cast<std::size_t>(first_accepted_pos + n), 0);

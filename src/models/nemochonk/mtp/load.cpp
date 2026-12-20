@@ -132,6 +132,77 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bund
     return d;
 }
 
+bool can_pack_mtp_dense_body(const weights::Dense& src) noexcept {
+    if (src.data == nullptr || src.rows < 256 || src.cols < 256) return false;
+    if ((src.rows % 16) != 0 || (src.cols % 128) != 0) return false;
+    if (src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) return false;
+    switch (src.format) {
+        case weights::DenseFormat::bf16:
+        case weights::DenseFormat::mxfp8:
+        case weights::DenseFormat::fp8:
+        case weights::DenseFormat::q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+weights::Dense pack_mtp_body_dense(const NemochonkRuntime& rt, cuda::Heap& dst_heap,
+                                   const weights::Dense& src, Stream stream) {
+    if (!can_pack_mtp_dense_body(src)) return src;
+    if (rt.facts().has_block_scaled_mma || rt.facts().cc_major >= 12) {
+        const std::size_t elems = static_cast<std::size_t>(src.rows) *
+                                  static_cast<std::size_t>(src.cols);
+        cuda::DeviceBuffer bf16_tmp;
+        const void* bf16_ptr = src.data;
+        if (src.format != weights::DenseFormat::bf16) {
+            bf16_tmp = cuda::DeviceBuffer(elems * sizeof(uint16_t));
+            kernels::dense::dequant_rows(src, static_cast<__nv_bfloat16*>(bf16_tmp.data()), stream);
+            bf16_ptr = bf16_tmp.data();
+        }
+        auto* codes = static_cast<uint8_t*>(dst_heap.alloc(elems / 2u, k_align));
+        auto* scales = static_cast<uint8_t*>(dst_heap.alloc(elems / 16u, k_align));
+        float global_scale = 1.0f;
+        kernels_nc::pack_bf16_to_nvfp4(bf16_ptr, src.rows, src.cols, codes, scales, &global_scale,
+                                       stream);
+        cuda::sync_setup(stream);
+        weights::Dense out{};
+        out.data = codes;
+        out.scales = scales;
+        out.rows = src.rows;
+        out.cols = src.cols;
+        out.group_elems = 0;
+        out.global_scale = global_scale;
+        out.format = weights::DenseFormat::nvfp4;
+        out.layout = weights::DenseLayout::row_major;
+        return out;
+    }
+    if (rt.facts().cc_major >= 8) {
+        const std::size_t n_blocks =
+            static_cast<std::size_t>(src.rows) * static_cast<std::size_t>(src.cols / 32);
+        const std::size_t raw_bytes = n_blocks * 18u;
+        const std::size_t s8tc_bytes =
+            kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, src.rows, src.cols);
+        if (s8tc_bytes > 0) {
+            cuda::DeviceBuffer raw_tmp(raw_bytes);
+            void* dst = dst_heap.alloc(s8tc_bytes, k_align);
+            kernels::dense::pack_dense_to_q4_0(src, raw_tmp.data(), stream);
+            kernels::dense::repack_to_s8tc(raw_tmp.data(), weights::DenseFormat::q4_0, src.rows,
+                                           src.cols, dst, stream);
+            cuda::sync_setup(stream);
+            kernels::dense::q8_1_prewarm_scratch(stream);
+            weights::Dense out{};
+            out.data = dst;
+            out.rows = src.rows;
+            out.cols = src.cols;
+            out.format = weights::DenseFormat::q4_0;
+            out.layout = weights::DenseLayout::s8tc_16x32;
+            return out;
+        }
+    }
+    return src;
+}
+
 void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) {
     const std::filesystem::path dir =
         std::filesystem::is_directory(path) ? path : path.parent_path();
@@ -278,10 +349,19 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
         }
         throw std::invalid_argument("nemochonk::mtp: missing dense tensor " + std::string(canon));
     };
+    const bool quantize_body =
+        !(settings.weight_format_explicit && settings.weight_format == weights::DenseFormat::bf16);
     auto alloc_gpu = [&](std::size_t bytes) -> void* { return w->heap.alloc(bytes, k_align); };
     auto load_dense_or_exl3 = [&](std::string_view canon,
                                   std::initializer_list<std::string> fallbacks, int rows,
-                                  int cols) -> weights::Dense {
+                                  int cols, bool allow_quant = true) -> weights::Dense {
+        if (quantize_body && allow_quant) {
+            cuda::Heap raw_tmp = cuda::Heap::make_fallback();
+            const weights::Dense raw = load_dense_into(raw_tmp, canon, fallbacks, rows, cols);
+            if (can_pack_mtp_dense_body(raw)) {
+                return pack_mtp_body_dense(rt, w->heap, raw, stream);
+            }
+        }
         return load_dense_into(w->heap, canon, fallbacks, rows, cols);
     };
 
@@ -398,8 +478,26 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
     }
 
     dsa_scales.resize(dsa_projs.size());
-    w->dsa.in_proj = build_stacked_proj_group(w->heap, dsa_projs, dsa_scales, stream);
-    cuda::sync_setup(stream);
+    if (quantize_body) {
+        cuda::Heap stacked_tmp = cuda::Heap::make_fallback();
+        w->dsa.in_proj = build_stacked_proj_group(stacked_tmp, dsa_projs, dsa_scales, stream);
+        cuda::sync_setup(stream);
+        for (std::size_t r = 0; r < w->dsa.in_proj.runs.size(); ++r) {
+            weights::Dense& run = w->dsa.in_proj.runs[r];
+            if (can_pack_mtp_dense_body(run)) {
+                run = pack_mtp_body_dense(rt, w->heap, run, stream);
+            } else {
+                std::vector<std::pair<weights::Dense, bool>> single{{run, true}};
+                std::vector<std::vector<uint8_t>> no_scales(1);
+                StackedProjGroup cp = build_stacked_proj_group(w->heap, single, no_scales, stream);
+                run = cp.runs[0];
+            }
+        }
+        cuda::sync_setup(stream);
+    } else {
+        w->dsa.in_proj = build_stacked_proj_group(w->heap, dsa_projs, dsa_scales, stream);
+        cuda::sync_setup(stream);
+    }
     w->dsa.wo = load_dense_or_exl3("mtp.blk.0.attn_output.weight",
                                    {bp + "attn_output.weight", ml + "attention.wo.weight",
                                     lml + "attention.wo.weight", mp + "attn_output.weight"},
@@ -724,17 +822,27 @@ void MtpDrafter::ensure_prompt_tok_cap(int tokens) {
 }
 
 const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
-    if (draft_lm_head_.data != nullptr) return draft_lm_head_;
+    if (draft_lm_head_128k_.data != nullptr) return draft_lm_head_128k_;
     if (draft_head_q4_attempted_) return rt_.weights().lm_head;
     draft_head_q4_attempted_ = true;
 
-    const weights::Dense& src = rt_.weights().lm_head;
-    if (!can_pack_draft_q4_0(src)) {
-        if (src.format == weights::DenseFormat::q4_0) {
+    const weights::Dense& src_full = rt_.weights().lm_head;
+    if (!can_pack_draft_q4_0(src_full)) {
+        if (src_full.format == weights::DenseFormat::q4_0) {
             kernels::dense::q8_1_prewarm_scratch(stream);
         }
-        return src;
+        return src_full;
     }
+
+    const int wide_rows =
+        (src_full.rows > k_mtp_wide_vocab) ? k_mtp_wide_vocab : (src_full.rows & ~15);
+    const auto sliced_src =
+        (wide_rows > 0 && wide_rows < src_full.rows)
+            ? weights::slice_rows(src_full, 0, wide_rows)
+            : std::optional<weights::Dense>{src_full};
+    const weights::Dense src = sliced_src.value_or(src_full);
+    const int narrow_rows =
+        (src.rows > k_mtp_narrow_vocab) ? k_mtp_narrow_vocab : (src.rows & ~15);
 
     const std::size_t n_blocks =
         static_cast<std::size_t>(src.rows) * static_cast<std::size_t>(src.cols / 32);
@@ -744,7 +852,7 @@ const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
         vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
     if (usable < need_bytes) {
         perf::state().note("mtp_q4_head_oom", "nemochonk::mtp: Q4_0 draft head skipped (low VRAM)");
-        return src;
+        return src_full;
     }
 
     const std::size_t s8tc_bytes =
@@ -777,8 +885,13 @@ const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
     }
     kernels::dense::q8_1_prewarm_scratch(stream);
     d.data = draft_head_q4_arena_.data();
-    draft_lm_head_ = d;
-    return draft_lm_head_;
+    draft_lm_head_128k_ = d;
+    if (narrow_rows > 0 && narrow_rows < d.rows) {
+        draft_lm_head_64k_ = weights::slice_rows(d, 0, narrow_rows).value_or(d);
+    } else {
+        draft_lm_head_64k_ = d;
+    }
+    return draft_lm_head_128k_;
 }
 
 

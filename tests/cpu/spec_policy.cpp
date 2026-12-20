@@ -400,6 +400,52 @@ void test_draft_policy_live_breakeven_and_mt() {
     for (auto& th : threads) th.join();
 }
 
+void test_mle_depth_controller_and_mt() {
+    draft::MleDepthController ctrl{};
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 2);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 2, 1024, false), 1);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 262144, false), 0);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 262144, true), 3);
+
+    for (int i = 0; i < 12; ++i) ctrl.observe(2, 2);
+    SEPPIA_TEST_CHECK(ctrl.p_hat() > 0.90);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 3);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 4, 1024, false), 3);
+
+    ctrl.reset();
+    for (int i = 0; i < 20; ++i) ctrl.observe(2, (i & 1) == 0 ? 0 : 2);
+    SEPPIA_TEST_CHECK(ctrl.p_hat() > 0.50 && ctrl.p_hat() < 0.72);
+    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 2);
+
+    ctrl.reset();
+    for (int i = 0; i < 20; ++i) ctrl.observe(3, 0);
+    SEPPIA_TEST_CHECK(ctrl.p_hat() < 0.10);
+    int probe_hits = 0;
+    for (int r = 0; r < 16; ++r) {
+        const int kd = ctrl.choose_depth(3, 1, 1024, false);
+        if (kd == 1) ++probe_hits;
+        else SEPPIA_TEST_EQ(kd, 0);
+    }
+    SEPPIA_TEST_EQ(probe_hits, 2);
+
+    constexpr int k_threads = 8;
+    std::barrier sync_point(k_threads);
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t]() {
+            sync_point.arrive_and_wait();
+            draft::MleDepthController local{};
+            for (int r = 0; r < 64; ++r) {
+                local.observe(3, (t + r) % 4);
+                const int kd = local.choose_depth(3, 1, 4096, false);
+                SEPPIA_TEST_CHECK(kd >= 0 && kd <= 3);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+}
+
 void test_spec_policy_warm_hysteresis_and_reset() {
     draft::SpecPolicy policy{};
     SEPPIA_TEST_EQ(policy.config().min_warm_rounds, draft::k_spec_min_warm_rounds);
@@ -726,6 +772,7 @@ int main() {
         test_draft_policy_evict_cascade_and_online_knapsack();
         test_draft_policy_batch_tree_nodes();
         test_draft_policy_live_breakeven_and_mt();
+        test_mle_depth_controller_and_mt();
         test_spec_policy_warm_hysteresis_and_reset();
         test_spec_policy_plain_probe_and_confirming();
         test_batch_spec_gate_lone_renewal_and_isolation();

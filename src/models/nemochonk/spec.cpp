@@ -135,8 +135,11 @@ SpecStats NemochonkRuntime::run_spec_decode(
     int32_t anchor = first_tok;
     std::array<int32_t, k_max_decode_m> batch_toks{};
     std::array<int32_t, k_max_decode_m> draft_host{};
+    std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
     int32_t host_count_tmp = 0;
     draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
+    draft::MleDepthController mle_depth{};
+    auto* const mtp_hybrid = dynamic_cast<MtpHybridDrafter*>(&drafter);
     auto clock_now = [&]() {
         return (hook != nullptr && hook->clock) ? hook->clock() : std::chrono::steady_clock::now();
     };
@@ -167,45 +170,107 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 (mtp_drafter_ != nullptr) && mtp_drafter_->max_tokens_explicit();
             max_draft = spec_policy->choose_draft_depth(max_draft, explicit_depth);
         }
+        int neural_kd = max_draft;
         if (max_draft > 0 && mtp_drafter_ != nullptr) {
-            const int target_depth =
-                adaptive_mtp_depth(max_draft, pos, mtp_drafter_->max_tokens_explicit());
+            const int base_mtp = std::min(max_draft, mtp_drafter_->max_tokens());
+            const int target_depth = mle_depth.choose_depth(
+                base_mtp, 1, pos, mtp_drafter_->max_tokens_explicit());
             mtp_drafter_->set_active_steps(target_depth);
-            max_draft = std::min(max_draft, target_depth);
+            neural_kd = target_depth;
+            if (mtp_hybrid == nullptr) max_draft = target_depth;
         }
 
         const uint64_t captures_before = step_graph_captures_;
         const auto round_t0 = clock_now();
 
         int k_draft = 0;
+        bool used_wide_suffix = false;
+        bool used_suffix_bypass = false;
+        bool used_device_handoff = false;
         draft::Proposal prop{};
-        if (max_draft > 0) {
+
+        const bool fast_greedy_eligible =
+            (sampling.temperature <= 0.0f) && !modifier.is_active() &&
+            (constraint == nullptr || !constraint->is_active()) && st.pruned_unembed.ready;
+
+        if (max_draft > 0 && sampling.temperature <= 0.0f &&
+            (constraint == nullptr || !constraint->is_active())) {
+            const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
+            if (wide_k >= 15) {
+                k_draft = std::min(wide_k, max_verify - 1);
+                std::copy_n(wide_probe.data(), k_draft, draft_host.data());
+                used_wide_suffix = true;
+                used_suffix_bypass = true;
+            }
+        }
+
+        if (!used_wide_suffix && max_draft > 0) {
             prop = drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
-            k_draft = download_draft_tokens(prop, max_draft, &host_count_tmp, draft_host.data(), s);
-            if (constraint != nullptr && constraint->is_active() && k_draft > 0) {
-                k_draft = clip_constrained_draft(
-                    constraint,
-                    std::span<const int32_t>(draft_host.data(), static_cast<std::size_t>(k_draft)));
+            used_suffix_bypass = (mtp_hybrid != nullptr && mtp_hybrid->last_used_suffix_bypass());
+            const bool want_tail_ext =
+                (mtp_hybrid != nullptr && !used_suffix_bypass && sampling.temperature <= 0.0f &&
+                 prop.host_count > 0 && prop.host_count + 2 <= max_verify - 1);
+            const bool can_device_handoff =
+                fast_greedy_eligible && !weights_->embed_on_host && !want_tail_ext &&
+                prop.tokens_dev != nullptr && prop.host_count > 0 &&
+                prop.host_count <= max_verify - 1 &&
+                (mtp_drafter_ == nullptr || !mtp_drafter_->early_stop_enabled());
+            if (can_device_handoff) {
+                k_draft = prop.host_count;
+                used_device_handoff = true;
+            } else {
+                k_draft =
+                    download_draft_tokens(prop, max_verify - 1, &host_count_tmp, draft_host.data(), s);
+                if (want_tail_ext && k_draft > 0 && k_draft + 2 <= max_verify - 1) {
+                    std::array<int32_t, 4> extra_toks{};
+                    const int max_add = std::min(4, (max_verify - 1) - k_draft);
+                    const int added = mtp_hybrid->extend_draft_with_suffix(
+                        std::span<const int32_t>(draft_host.data(),
+                                                 static_cast<std::size_t>(k_draft)),
+                        max_add, extra_toks);
+                    if (added > 0) {
+                        std::copy_n(extra_toks.data(), added, draft_host.data() + k_draft);
+                        k_draft += added;
+                    }
+                }
+                if (constraint != nullptr && constraint->is_active() && k_draft > 0) {
+                    k_draft = clip_constrained_draft(
+                        constraint, std::span<const int32_t>(draft_host.data(),
+                                                             static_cast<std::size_t>(k_draft)));
+                }
             }
         }
 
         const int m = 1 + k_draft;
         batch_toks[0] = anchor;
-        for (int i = 0; i < k_draft; ++i) {
-            batch_toks[static_cast<std::size_t>(1 + i)] = draft_host[static_cast<std::size_t>(i)];
+        if (!used_device_handoff) {
+            for (int i = 0; i < k_draft; ++i) {
+                batch_toks[static_cast<std::size_t>(1 + i)] =
+                    draft_host[static_cast<std::size_t>(i)];
+            }
         }
 
         flush_pending_gdp_if_needed(s);
         ensure_mapped_ctx(pos + m, s);
-        set_inputs(std::span<const int32_t>(batch_toks.data(), static_cast<std::size_t>(m)), pos);
-        if (weights_->embed_on_host) {
-            nn::Ctx ec = nn::Ctx::over(st.decode_scratch.data(),
-                                       st.decode_scratch.capacity_bytes(), s);
-            nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}.forward_host(
-                ec, std::span<const int32_t>(batch_toks.data(), static_cast<std::size_t>(m)),
-                nn::Tensor<__nv_bfloat16>{st.dev_embed_stage, m, model_.hidden});
+        if (used_device_handoff) {
+            set_inputs(std::span<const int32_t>(&anchor, 1), pos);
+            st.step_io.in_host()->active_rows = m;
+            stage_step_in(s);
+            CUDA_CHECK(cudaMemcpyAsync(st.step_in_dev->tokens + 1, prop.tokens_dev,
+                                       static_cast<std::size_t>(k_draft) * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, s));
+        } else {
+            set_inputs(std::span<const int32_t>(batch_toks.data(), static_cast<std::size_t>(m)),
+                       pos);
+            if (weights_->embed_on_host) {
+                nn::Ctx ec = nn::Ctx::over(st.decode_scratch.data(),
+                                           st.decode_scratch.capacity_bytes(), s);
+                nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}.forward_host(
+                    ec, std::span<const int32_t>(batch_toks.data(), static_cast<std::size_t>(m)),
+                    nn::Tensor<__nv_bfloat16>{st.dev_embed_stage, m, model_.hidden});
+            }
+            stage_step_in(s);
         }
-        stage_step_in(s);
 
         const int32_t* const bt =
             (st.batch_pool_initialized && !st.host_slot_pages.empty() && !st.host_slot_pages[0].empty())
@@ -214,9 +279,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
         const bool sparse = (pos + m > model_.indexer_budget);
         const bool defer_gdp = (m > 1);
         const bool fast_greedy_verify =
-            (sampling.temperature <= 0.0f) && !modifier.is_active() &&
-            (constraint == nullptr || !constraint->is_active()) && st.pruned_unembed.ready &&
-            m <= kernels::head::pruned::k_max_rows;
+            fast_greedy_eligible && m <= kernels::head::pruned::k_max_rows;
 
         StepGraphKey key{};
         key.bucket_rows = static_cast<uint8_t>(m);
@@ -243,6 +306,26 @@ SpecStats NemochonkRuntime::run_spec_decode(
                                            sizeof(int32_t), cudaMemcpyDeviceToHost, s));
                 cuda::sync_download(s);
                 bonus_tok = *st.host_out_token_pinned;
+            } else if (used_device_handoff) {
+                draft::Proposal ver_prop{};
+                ver_prop.tokens_dev = prop.tokens_dev;
+                ver_prop.max_tokens = k_draft;
+                ver_prop.host_count = k_draft;
+                kernels::head::verify_accept_greedy(st.dev_argmax, m, ver_prop, st.dev_accept, s);
+                CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
+                                           sizeof(kernels::head::AcceptResult),
+                                           cudaMemcpyDeviceToHost, s));
+                CUDA_CHECK(cudaMemcpyAsync(st.host_batch_tokens_pinned, prop.tokens_dev,
+                                           static_cast<std::size_t>(k_draft) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, s));
+                cuda::sync_download(s);
+                accepted_drafts = std::clamp(st.host_accept_pinned->accepted, 0, k_draft);
+                bonus_tok = st.host_accept_pinned->next;
+                for (int i = 0; i < k_draft; ++i) {
+                    const int32_t dt = st.host_batch_tokens_pinned[i];
+                    draft_host[static_cast<std::size_t>(i)] = dt;
+                    batch_toks[static_cast<std::size_t>(1 + i)] = dt;
+                }
             } else {
                 std::copy_n(draft_host.data(), k_draft, st.host_batch_tokens_pinned);
                 CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, st.host_batch_tokens_pinned,
@@ -353,6 +436,16 @@ SpecStats NemochonkRuntime::run_spec_decode(
             } else if (!(was_graph_capture && spec_policy->is_probing_plain())) {
                 spec_policy->observe_plain_round(committed, round_ms);
             }
+        }
+        if (used_wide_suffix) {
+            drafter.on_wide_round(k_draft, accepted_drafts);
+        }
+        if (mtp_drafter_ != nullptr && !used_suffix_bypass && neural_kd > 0 && k_draft > 0) {
+            const int neural_acc = std::min(accepted_drafts, neural_kd);
+            mle_depth.observe(neural_kd, neural_acc);
+        }
+        if (mtp_hybrid != nullptr) {
+            mtp_hybrid->observe_round_timing(used_suffix_bypass, mle_depth.p_hat(), round_ms);
         }
 
         const bool next_wants_spec = (spec_policy == nullptr) || spec_policy->should_speculate();

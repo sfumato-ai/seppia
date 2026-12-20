@@ -2,8 +2,10 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/memory.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/q8_quant.cuh"
 
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace seppia::models::nemochonk::kernels_nc {
 namespace {
@@ -494,6 +497,76 @@ void launch_wide_res_fused(float* streams_f32, const float* mix_w3, const float*
     }
 }
 
+__device__ __forceinline__ uint32_t f32_to_e2m1_nib_sw(float x) {
+    const uint32_t sign = (x < 0.0f) ? 8u : 0u;
+    const float ax = fabsf(x);
+    uint32_t mag = 0u;
+    if (ax >= 5.0f) mag = 7u;
+    else if (ax >= 3.5f) mag = 6u;
+    else if (ax >= 2.5f) mag = 5u;
+    else if (ax >= 1.75f) mag = 4u;
+    else if (ax >= 1.25f) mag = 3u;
+    else if (ax >= 0.75f) mag = 2u;
+    else if (ax >= 0.25f) mag = 1u;
+    return sign | mag;
+}
+
+__device__ __forceinline__ uint32_t quant_bf16x8_e2m1(const uint4& v, float inv_q) {
+#if SEPPIA_HAS_SM120_FAMILY
+    return kernels::nvfp4::quantize_bf16x8_to_e2m1x8(v, inv_q);
+#else
+    float f[8];
+    kernels::unpack_bf16x8(v, f);
+    uint32_t out = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float val = isfinite(f[i]) ? (f[i] * inv_q) : 0.0f;
+        out |= (f32_to_e2m1_nib_sw(val) << (i * 4));
+    }
+    return out;
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+bf16_global_amax_kernel(const uint4* __restrict__ src8, std::size_t n_vec8,
+                        uint32_t* __restrict__ amax_bits) {
+    __shared__ float sm[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256u;
+    float local = 0.0f;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256u + tid; idx < n_vec8;
+         idx += stride) {
+        local = fmaxf(local, kernels::nvfp4::bf16x8_finite_amax(src8[idx]));
+    }
+    local = kernels::warp_reduce_max(local);
+    if ((tid & 31) == 0) sm[tid >> 5] = local;
+    __syncthreads();
+    if (tid < 32) {
+        float best = (tid < 8) ? sm[tid] : 0.0f;
+        best = kernels::warp_reduce_max(best);
+        if (tid == 0) atomicMax(amax_bits, __float_as_uint(best));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+pack_bf16_to_nvfp4_kernel(const uint4* __restrict__ src8, std::size_t n_blk16,
+                          float global_scale, float inv_global_scale,
+                          uint2* __restrict__ out_codes, uint8_t* __restrict__ out_scales) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (idx >= n_blk16) return;
+    const uint4 v0 = src8[2u * idx];
+    const uint4 v1 = src8[2u * idx + 1u];
+    const float blk_amax = fmaxf(kernels::nvfp4::bf16x8_finite_amax(v0),
+                                 kernels::nvfp4::bf16x8_finite_amax(v1));
+    const float raw_sc = (blk_amax * inv_global_scale) * (1.0f / kernels::nvfp4::k_e2m1_max);
+    const uint8_t sc = kernels::nvfp4::f32_to_ue4m3_rn(raw_sc);
+    const float denom = kernels::fp8x::e4m3_pos_to_f32(sc) * global_scale;
+    const float raw_inv_q = (sc > 0u && denom > 0.0f) ? __frcp_rn(denom) : 0.0f;
+    const float inv_q = isfinite(raw_inv_q) ? raw_inv_q : 0.0f;
+    out_codes[idx] = make_uint2(quant_bf16x8_e2m1(v0, inv_q), quant_bf16x8_e2m1(v1, inv_q));
+    out_scales[idx] = sc;
+}
+
 }  // namespace
 
 void wide_res_init(const void* emb_bf16, float* streams_f32, int tokens, int dim, Stream stream) {
@@ -648,6 +721,44 @@ void argmax_and_max_prob_f32(const float* logits_f32, int vocab, int32_t* out_id
                  "argmax_and_max_prob_f32: invalid arguments");
     argmax_and_max_prob_kernel<<<1, k_wr_nt, 0, static_cast<cudaStream_t>(stream)>>>(
         logits_f32, vocab, out_id, out_prob);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void pack_bf16_to_nvfp4(const void* src_bf16, int rows, int cols, uint8_t* out_codes,
+                        uint8_t* out_scales, float* out_global_scale_host, Stream stream) {
+    SEPPIA_CHECK(src_bf16 != nullptr && out_codes != nullptr && out_scales != nullptr &&
+                     out_global_scale_host != nullptr,
+                 "pack_bf16_to_nvfp4: null pointer");
+    SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
+                 "pack_bf16_to_nvfp4: cols must be positive multiple of 16");
+    const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    const std::size_t n_vec8 = elems / 8u;
+    const std::size_t n_blk16 = elems / 16u;
+    cuda::DeviceBuffer amax_buf(sizeof(uint32_t));
+    CUDA_CHECK(cudaMemsetAsync(amax_buf.data(), 0, sizeof(uint32_t), stream));
+    const unsigned amax_blocks =
+        static_cast<unsigned>(std::min<std::size_t>((n_vec8 + 255u) / 256u, 512u));
+    bf16_global_amax_kernel<<<amax_blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint4*>(src_bf16), n_vec8, static_cast<uint32_t*>(amax_buf.data()));
+    CUDA_CHECK(cudaGetLastError());
+    uint32_t amax_bits = 0u;
+    CUDA_CHECK(cudaMemcpyAsync(&amax_bits, amax_buf.data(), sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    cuda::sync_setup(stream);
+    float amax = 0.0f;
+    static_assert(sizeof(amax) == sizeof(amax_bits));
+    std::memcpy(&amax, &amax_bits, sizeof(amax));
+    const bool valid = std::isfinite(amax) && amax > kernels::nvfp4::k_amax_floor;
+    const float global_scale =
+        valid ? std::max(amax / (kernels::nvfp4::k_e2m1_max * kernels::nvfp4::k_e4m3_max),
+                         kernels::nvfp4::k_amax_floor)
+              : 1.0f;
+    const float inv_global_scale = valid ? (1.0f / global_scale) : 0.0f;
+    *out_global_scale_host = global_scale;
+    const unsigned pack_blocks = static_cast<unsigned>((n_blk16 + 255u) / 256u);
+    pack_bf16_to_nvfp4_kernel<<<pack_blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint4*>(src_bf16), n_blk16, global_scale, inv_global_scale,
+        reinterpret_cast<uint2*>(out_codes), out_scales);
     CUDA_CHECK(cudaGetLastError());
 }
 

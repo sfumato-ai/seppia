@@ -59,7 +59,9 @@ inline constexpr int k_idx_compress = 1;
 inline constexpr int k_vocab_size = 262144;
 inline constexpr int k_max_ctx_tokens = 1048576;
 inline constexpr int k_max_decode_m = 8;
-inline constexpr int k_mtp_default_depth = 3;
+inline constexpr int k_mtp_default_depth = 2;
+inline constexpr int k_mtp_narrow_vocab = 65536;
+inline constexpr int k_mtp_wide_vocab = 131072;
 
 inline constexpr int k_vision_layers = 30;
 inline constexpr int k_vision_hidden = 2048;

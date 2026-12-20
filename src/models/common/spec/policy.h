@@ -297,4 +297,73 @@ class BatchSpecGate {
 static_assert(std::is_trivially_copyable_v<BatchSpecGate>);
 static_assert(!std::is_polymorphic_v<BatchSpecGate>);
 
+class MleDepthController {
+  public:
+    void reset() noexcept {
+        acc_num_ema_ = 0.0;
+        acc_den_ema_ = 0.0;
+        rounds_ = 0;
+        bypass_rounds_ = 0;
+    }
+
+    void observe(int proposed_kd, int accepted_drafts) noexcept {
+        if (proposed_kd <= 0) return;
+        const int acc = std::clamp(accepted_drafts, 0, proposed_kd);
+        acc_num_ema_ = 0.85 * acc_num_ema_ + static_cast<double>(acc);
+        acc_den_ema_ = 0.85 * acc_den_ema_ + static_cast<double>(std::min(acc + 1, proposed_kd));
+        ++rounds_;
+    }
+
+    double p_hat() const noexcept {
+        if (acc_den_ema_ <= 1e-6) return 0.55;
+        return std::clamp(acc_num_ema_ / acc_den_ema_, 0.0, 1.0);
+    }
+
+    int choose_depth(int base_max_kd, int active_slots, int64_t ctx_tokens,
+                     bool explicit_override) noexcept {
+        if (base_max_kd <= 0) return 0;
+        if (explicit_override) return base_max_kd;
+        if (ctx_tokens >= 262144) return 0;
+        if (rounds_ < 2) {
+            const int cold = active_slots <= 1 ? 2 : 1;
+            return std::min(base_max_kd, cold);
+        }
+        const double p = p_hat();
+        int want = 0;
+        if (active_slots <= 1) {
+            if (p >= 0.72) want = 3;
+            else if (p >= 0.48) want = 2;
+            else if (p >= 0.26) want = 1;
+            else want = 0;
+        } else if (active_slots <= 4) {
+            if (p >= 0.78) want = 3;
+            else if (p >= 0.54) want = 2;
+            else if (p >= 0.30) want = 1;
+            else want = 0;
+        } else {
+            if (p >= 0.82) want = 2;
+            else if (p >= 0.26) want = 1;
+            else want = 0;
+        }
+        if (want == 0) {
+            ++bypass_rounds_;
+            if ((bypass_rounds_ & 7) == 0) return std::min(base_max_kd, 1);
+            return 0;
+        }
+        bypass_rounds_ = 0;
+        return std::min(base_max_kd, want);
+    }
+
+    int rounds() const noexcept { return rounds_; }
+    int bypass_rounds() const noexcept { return bypass_rounds_; }
+
+  private:
+    double acc_num_ema_ = 0.0;
+    double acc_den_ema_ = 0.0;
+    int rounds_ = 0;
+    int bypass_rounds_ = 0;
+};
+static_assert(std::is_trivially_copyable_v<MleDepthController>);
+static_assert(!std::is_polymorphic_v<MleDepthController>);
+
 }  // namespace seppia::draft

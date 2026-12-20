@@ -17,7 +17,12 @@ void MtpDrafter::reset(Stream stream) {
     kv_pos_ = 0;
     ctx_tokens_.clear();
     has_last_h_ = false;
+    has_checkpoint_ = false;
     last_propose_kv_pos_ = -1;
+    shortlist_high_mask_ = 0;
+    shortlist_obs_ = 0;
+    shortlist_win_pos_ = 0;
+    shortlist_escalated_128k_ = false;
     if (kv_arena_.data() != nullptr && kv_total_bytes_ > 0) {
         CUDA_CHECK(cudaMemsetAsync(kv_arena_.data(), 0, kv_total_bytes_, stream));
     }
@@ -59,13 +64,6 @@ void MtpDrafter::observe_slot(int32_t slot_id, int start_pos, std::span<const in
 
 
 void MtpDrafter::save_checkpoint(Stream stream) {
-    if (kv_total_bytes_ > 0) {
-        if (ckpt_kv_arena_.capacity_bytes() < kv_total_bytes_) {
-            ckpt_kv_arena_ = cuda::Arena(kv_total_bytes_);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(ckpt_kv_arena_.data(), kv_arena_.data(), kv_total_bytes_,
-                                   cudaMemcpyDeviceToDevice, stream));
-    }
     const std::size_t row_bytes =
         static_cast<std::size_t>(rt_.config().hidden) * sizeof(uint16_t);
     CUDA_CHECK(cudaMemcpyAsync(dev_ckpt_last_h_, dev_last_h_, row_bytes, cudaMemcpyDeviceToDevice,
@@ -73,15 +71,11 @@ void MtpDrafter::save_checkpoint(Stream stream) {
     ckpt_kv_pos_ = kv_pos_;
     ckpt_tokens_ = ctx_tokens_;
     ckpt_has_last_h_ = has_last_h_;
-    ckpt_last_propose_kv_pos_ = last_propose_kv_pos_;
-    ckpt_last_propose_anchor_ = last_propose_anchor_;
+    has_checkpoint_ = true;
 }
 
 void MtpDrafter::restore_checkpoint(Stream stream) {
-    if (ckpt_kv_arena_.data() != nullptr && kv_total_bytes_ > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(kv_arena_.data(), ckpt_kv_arena_.data(), kv_total_bytes_,
-                                   cudaMemcpyDeviceToDevice, stream));
-    }
+    SEPPIA_CHECK(has_checkpoint_, "nemochonk::mtp::restore_checkpoint: no saved checkpoint");
     const std::size_t row_bytes =
         static_cast<std::size_t>(rt_.config().hidden) * sizeof(uint16_t);
     CUDA_CHECK(cudaMemcpyAsync(dev_last_h_, dev_ckpt_last_h_, row_bytes, cudaMemcpyDeviceToDevice,
@@ -89,8 +83,7 @@ void MtpDrafter::restore_checkpoint(Stream stream) {
     kv_pos_ = ckpt_kv_pos_;
     ctx_tokens_ = ckpt_tokens_;
     has_last_h_ = ckpt_has_last_h_;
-    last_propose_kv_pos_ = ckpt_last_propose_kv_pos_;
-    last_propose_anchor_ = ckpt_last_propose_anchor_;
+    last_propose_kv_pos_ = -1;
 }
 
 std::vector<ConstDeviceSpan> MtpDrafter::checkpoint_read_spans() const {

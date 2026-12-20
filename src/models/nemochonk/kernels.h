@@ -106,6 +106,9 @@ void apply_logit_softcap_f32(float* logits_f32, std::size_t elems, float cap, St
 void argmax_and_max_prob_f32(const float* logits_f32, int vocab, int32_t* out_id, float* out_prob,
                              Stream stream);
 
+void pack_bf16_to_nvfp4(const void* src_bf16, int rows, int cols, uint8_t* out_codes,
+                        uint8_t* out_scales, float* out_global_scale_host, Stream stream);
+
 void gdp_decode(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
                 const float* neg_exp_a, const float* dt_bias, float* rec_state_f32, void* out_bf16,
                 int tokens, const GdpShape& shape, bool update_state,
