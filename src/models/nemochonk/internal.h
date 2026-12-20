@@ -485,7 +485,21 @@ struct State {
     int32_t* host_batch_tokens_pinned = nullptr;
     int32_t* host_special_ids_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
+    kernels::TreeCommit* host_tree_commit_pinned = nullptr;
+    int32_t* host_tree_emitted_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
+
+    cuda::Arena taps_arena;
+    __nv_bfloat16* dev_taps = nullptr;
+    __nv_bfloat16* dev_taps_compact = nullptr;
+    int dev_taps_max_rows = 0;
+    int dev_taps_num_taps = 0;
+    cuda::Arena prefill_taps_arena;
+    __nv_bfloat16* dev_prefill_taps = nullptr;
+    int dev_prefill_taps_cap_rows = 0;
+    kernels::TreeSpec* dev_tree_spec = nullptr;
+    kernels::TreeCommit* dev_tree_commit = nullptr;
+    int32_t* dev_tree_emitted = nullptr;
 
     model::PrunedHead pruned_unembed;
 
@@ -609,7 +623,9 @@ class NemochonkRuntime final : public ModelRuntime {
                         const __nv_bfloat16* embed_override, const kernels::SlotInput* slots_dev,
                         int bucket_slots, bool is_prefill, bool defer_gdp,
                         const int32_t* block_table, int max_pages, float* logits_out,
-                        __nv_bfloat16* y_final_out, int slot_id = 0);
+                        __nv_bfloat16* y_final_out, int slot_id = 0,
+                        __nv_bfloat16* taps_out = nullptr,
+                        const kernels::TreeSpec* tree_spec_dev = nullptr);
 
     void run_or_replay_step(const StepGraphKey& key, const std::function<void(nn::Ctx&)>& emit);
 
@@ -640,6 +656,8 @@ class NemochonkRuntime final : public ModelRuntime {
     void embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
                               std::span<const int32_t> host_tokens, int rows,
                               nn::Tensor<__nv_bfloat16> out);
+    void ensure_taps_buffers();
+    void ensure_prefill_taps_cap(int rows);
     void emit_transformer_block(nn::Ctx& c, int block_idx, nn::Tensor<float> streams,
                                 nn::Tensor<__nv_bfloat16> x_mixer,
                                 nn::Tensor<__nv_bfloat16> mixer_out,
@@ -653,16 +671,20 @@ class NemochonkRuntime final : public ModelRuntime {
                                 bool pre_loaded_x = false,
                                 const kernels::dense::Q8Scratch* x_q8_buf = nullptr,
                                 const LayerWeights* next_lw = nullptr,
-                                nn::Tensor<__nv_bfloat16> final_y_out = {});
+                                nn::Tensor<__nv_bfloat16> final_y_out = {},
+                                __nv_bfloat16* taps_out = nullptr,
+                                const kernels::TreeSpec* tree_spec_dev = nullptr);
     void run_gdp_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill, bool defer_gdp,
                        const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
-                       const kernels::dense::Q8Scratch* x_q8 = nullptr);
+                       const kernels::dense::Q8Scratch* x_q8 = nullptr,
+                       const kernels::TreeSpec* tree_spec_dev = nullptr);
     void run_dsa_block(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                        nn::Tensor<__nv_bfloat16> out, int rows, int pos0, const int64_t* pos_dev,
                        bool is_prefill, bool sparse_dsa, const int32_t* block_table, int max_pages,
                        const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
-                       const kernels::dense::Q8Scratch* x_q8 = nullptr);
+                       const kernels::dense::Q8Scratch* x_q8 = nullptr,
+                       const kernels::TreeSpec* tree_spec_dev = nullptr);
     void maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
                     bool is_f32, Stream s) const;
 
@@ -675,6 +697,8 @@ class NemochonkRuntime final : public ModelRuntime {
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     MtpDrafter* mtp_drafter_ = nullptr;
+    std::vector<int> tap_slot_;
+    int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;

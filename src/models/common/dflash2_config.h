@@ -298,16 +298,17 @@ constexpr int default_full_ring_cap(std::size_t avail_vram_bytes) noexcept {
 
 constexpr weights::DenseFormat pick_auto_dflash2_format(
     std::size_t avail_vram_bytes, std::size_t vram_reserve_bytes, std::size_t bf16_bytes,
-    std::size_t int8_bytes, bool has_offloaded_experts) noexcept {
+    std::size_t int8_bytes, bool has_offloaded_experts,
+    weights::DenseFormat preferred_fmt = weights::DenseFormat::bf16) noexcept {
     constexpr std::size_t k_bf16_headroom = std::size_t{1} << 30;
     constexpr std::size_t k_int8_headroom = std::size_t{512} << 20;
     if (!has_offloaded_experts && avail_vram_bytes >= vram_reserve_bytes) {
         const std::size_t free_after_reserve = avail_vram_bytes - vram_reserve_bytes;
-        if (free_after_reserve >= bf16_bytes &&
+        if (preferred_fmt == weights::DenseFormat::bf16 && free_after_reserve >= bf16_bytes &&
             (free_after_reserve - bf16_bytes) >= k_bf16_headroom) {
             return weights::DenseFormat::bf16;
         }
-        if (free_after_reserve >= int8_bytes &&
+        if (preferred_fmt != weights::DenseFormat::int4 && free_after_reserve >= int8_bytes &&
             (free_after_reserve - int8_bytes) >= k_int8_headroom) {
             return weights::DenseFormat::int8;
         }

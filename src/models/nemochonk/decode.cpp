@@ -169,7 +169,8 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                                      nn::Tensor<__nv_bfloat16> out, int rows, bool is_prefill,
                                      bool defer_gdp, const kernels::SlotInput* slots_dev,
                                      int bucket_slots, int slot_id,
-                                     const kernels::dense::Q8Scratch* x_q8) {
+                                     const kernels::dense::Q8Scratch* x_q8,
+                                     const kernels::TreeSpec* tree_spec_dev) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const kernels_nc::GdpShape gshape = make_gdp_shape(model_, arch);
@@ -309,7 +310,7 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                 __nv_bfloat16* const cin_st = state_->gdp_conv_in_stash[gi];
                 kernels::gdn::conv1d_silu_deferred(qkv_raw, ch, lw.gdp.conv_w, cstate,
                                                    qkv_conv.data, cin_st, rows, ch, gshape.conv_k,
-                                                   nullptr, c.stream);
+                                                   tree_spec_dev, c.stream);
                 CUDA_CHECK(cudaMemcpyAsync(
                     state_->gdp_a_stash[gi], a,
                     static_cast<std::size_t>(rows) * static_cast<std::size_t>(gshape.heads) *
@@ -321,8 +322,12 @@ void NemochonkRuntime::run_gdp_block(nn::Ctx& c, const LayerWeights& lw,
                         static_cast<std::size_t>(gshape.num_updates * gshape.heads) *
                         sizeof(uint16_t),
                     cudaMemcpyDeviceToDevice, c.stream));
+                const uint8_t* const tree_parent_dev =
+                    tree_spec_dev != nullptr
+                        ? reinterpret_cast<const uint8_t*>(tree_spec_dev->parent)
+                        : nullptr;
                 kernels_nc::gdp_decode(qkv_conv.data, a, b, lw.gdp.neg_exp_a, lw.gdp.dt_bias,
-                                       rstate, gdp_out.data, rows, gshape, false, nullptr,
+                                       rstate, gdp_out.data, rows, gshape, false, tree_parent_dev,
                                        c.stream, &pdl_only);
             } else {
                 kernels::gdn::conv1d_silu(qkv_raw, lw.gdp.conv_w, cstate, cstate, qkv_conv.data,
@@ -354,7 +359,8 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                                      const int64_t* pos_dev, bool is_prefill, bool sparse_dsa,
                                      const int32_t* block_table, int max_pages,
                                      const kernels::SlotInput* slots_dev, int bucket_slots,
-                                     int slot_id, const kernels::dense::Q8Scratch* x_q8) {
+                                     int slot_id, const kernels::dense::Q8Scratch* x_q8,
+                                     const kernels::TreeSpec* tree_spec_dev) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const auto fi = static_cast<std::size_t>(lw.dsa_index);
@@ -624,7 +630,7 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                     .scratch_bytes = sel_ws.bytes,
                     .selected_blocks = sel_blocks.data,
                     .selected_counts = sel_counts.data,
-                    .tree_mode = false,
+                    .tree_mode = (tree_spec_dev != nullptr),
                     .sort_output = false,
                     .block_table = block_table,
                     .max_pages = max_pages,
@@ -737,6 +743,7 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .scratch = dec_ws.data,
                 .scratch_bytes = dec_ws.bytes,
                 .out = attn_out.data,
+                .tree_attn_mask = (tree_spec_dev != nullptr) ? tree_spec_dev->attn_mask : nullptr,
                 .block_table = block_table,
                 .max_pages = max_pages,
                 .shape = gshape,
@@ -994,7 +1001,8 @@ void NemochonkRuntime::emit_transformer_block(
     bool is_prefill, bool defer_gdp, bool sparse_dsa, const int32_t* block_table, int max_pages,
     const kernels::SlotInput* slots_dev, int bucket_slots, int slot_id, bool pre_loaded_x,
     const kernels::dense::Q8Scratch* x_q8_buf, const LayerWeights* next_lw,
-    nn::Tensor<__nv_bfloat16> final_y_out) {
+    nn::Tensor<__nv_bfloat16> final_y_out, __nv_bfloat16* taps_out,
+    const kernels::TreeSpec* tree_spec_dev) {
     auto bsc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const int dim = model_.hidden;
@@ -1112,11 +1120,22 @@ void NemochonkRuntime::emit_transformer_block(
     const kernels::dense::Q8Scratch* const mixer_q8 = mixer_uses_q8 ? x_q8_buf : nullptr;
     if (lw.mixer == MixerKind::gdp) {
         run_gdp_block(c, lw, x_mixer, mixer_out, rows, is_prefill, defer_gdp, slots_dev,
-                      bucket_slots, slot_id, mixer_q8);
+                      bucket_slots, slot_id, mixer_q8, tree_spec_dev);
     } else {
         run_dsa_block(c, lw, x_mixer, mixer_out, rows, pos0, pos_dev, is_prefill, sparse_dsa,
-                      block_table, max_pages, slots_dev, bucket_slots, slot_id, mixer_q8);
+                      block_table, max_pages, slots_dev, bucket_slots, slot_id, mixer_q8,
+                      tree_spec_dev);
     }
+
+    const int tslot =
+        (taps_out != nullptr && num_taps_ > 0 && block_idx < static_cast<int>(tap_slot_.size()))
+            ? tap_slot_[static_cast<std::size_t>(block_idx)]
+            : -1;
+    void* const tap_ptr =
+        tslot >= 0 ? static_cast<void*>(taps_out + static_cast<std::size_t>(tslot) *
+                                                       static_cast<std::size_t>(dim))
+                   : nullptr;
+    const int tap_stride = tslot >= 0 ? (num_taps_ * dim) : 0;
 
     auto emit_post_block_write = [&](const void* upd, const void* extra_upd,
                                      const float* steer_f32) {
@@ -1131,6 +1150,8 @@ void NemochonkRuntime::emit_transformer_block(
                 .q8_qs = next_q8 ? x_q8_buf->qs : nullptr,
                 .q8_ds = next_q8 ? x_q8_buf->ds : nullptr,
                 .q8_needs_sum = next_q8 && next_in.any_run_needs_sum(rows),
+                .tap_bf16 = tap_ptr,
+                .tap_stride_elems = tap_stride,
             };
             const bool next_shortcut = (next_lw->ffn == FfnKind::moe && arch.shortcut_moe_pos1);
             kernels_nc::WideResOutSpec o1{
@@ -1148,6 +1169,8 @@ void NemochonkRuntime::emit_transformer_block(
                 .read_w3 = weights_->hc_head_read,
                 .norm_w = weights_->output_norm,
                 .out_bf16 = final_y_out.data,
+                .tap_bf16 = tap_ptr,
+                .tap_stride_elems = tap_stride,
             };
             kernels_nc::wide_res_write_mix_read_norm(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
@@ -1158,6 +1181,14 @@ void NemochonkRuntime::emit_transformer_block(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
                 (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
                 rows, dim, c.stream, steer_f32, enable_pdl);
+            if (tap_ptr != nullptr) {
+                const float* const read_w3 =
+                    (block_idx + 1 < static_cast<int>(weights_->layers.size()))
+                        ? weights_->layers[static_cast<std::size_t>(block_idx + 1)].hc_attn.read
+                        : weights_->hc_head_read;
+                kernels_nc::wide_res_read_bf16(streams.data, read_w3, tap_ptr, tap_stride, rows,
+                                               dim, c.stream, enable_pdl);
+            }
         }
     };
 
@@ -1237,9 +1268,12 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
                                       const kernels::SlotInput* slots_dev, int bucket_slots,
                                       bool is_prefill, bool defer_gdp, const int32_t* block_table,
                                       int max_pages, float* logits_out, __nv_bfloat16* y_final_out,
-                                      int slot_id) {
+                                      int slot_id, __nv_bfloat16* taps_out,
+                                      const kernels::TreeSpec* tree_spec_dev) {
     SEPPIA_CHECK(defer_gdp == ((key.flags & k_step_defer_gdp) != 0),
                  "nemochonk::emit_step_body: defer_gdp flag mismatch");
+    SEPPIA_CHECK((tree_spec_dev != nullptr) == ((key.flags & k_step_tree_verify) != 0),
+                 "nemochonk::emit_step_body: tree_verify flag mismatch");
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const int dim = model_.hidden;
@@ -1283,6 +1317,10 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
                    : kernels::dense::Q8Scratch{};
 
     const int n_blocks = static_cast<int>(weights_->layers.size());
+    __nv_bfloat16* const block_taps =
+        ((key.flags & k_step_record_taps) != 0) ? taps_out : nullptr;
+    const kernels::TreeSpec* const block_tree =
+        ((key.flags & k_step_tree_verify) != 0) ? tree_spec_dev : nullptr;
     for (int b = 0; b < n_blocks; ++b) {
         const LayerWeights* next_lw =
             (b + 1 < n_blocks) ? &weights_->layers[static_cast<std::size_t>(b + 1)] : nullptr;
@@ -1290,10 +1328,12 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
         emit_transformer_block(c, b, streams, x_mixer, mixer_out, x_ffn, x_moe_pre, ffn_out,
                                moe_routed_out, rows, pos0, pos_dev, is_prefill, defer_gdp,
                                sparse_dsa, block_table, max_pages, slots_dev, bucket_slots, slot_id,
-                               b > 0, alloc_x_q8 ? &x_q8_buf : nullptr, next_lw, tail_y);
+                               b > 0, alloc_x_q8 ? &x_q8_buf : nullptr, next_lw, tail_y,
+                               block_taps, block_tree);
     }
 
-    if (!c.is_measuring() && kv::is_sealed(state_->kv_fmt) && !is_prefill && state_->num_dsa > 0) {
+    if (!c.is_measuring() && kv::is_sealed(state_->kv_fmt) && !is_prefill && state_->num_dsa > 0 &&
+        (key.flags & k_step_tree_verify) == 0) {
         if (slots_dev == nullptr) {
             kernels::attn::GqaSealStep st_seal{
                 .format = state_->kv_fmt,

@@ -189,6 +189,10 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         }
     }
     ensure_prefill_scratch(std::min(n_tok, chunk_cap));
+    const bool capture_dflash_taps = (num_taps_ > 0 && (drafter != nullptr || req.record_taps));
+    if (capture_dflash_taps) {
+        ensure_prefill_taps_cap(std::min(n_tok, chunk_cap));
+    }
 
     std::vector<EncodedVisionImage> enc_imgs;
     if (!req.images.empty()) {
@@ -222,7 +226,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         }
     }
 
-    const bool capture_mtp_h = (drafter != nullptr && drafter->has_taps()) || req.record_taps;
+    const bool capture_mtp_h =
+        !capture_dflash_taps && ((drafter != nullptr && drafter->has_taps()) || req.record_taps);
     int32_t* const chunk_tok_dev = state_->prefill_tok_dev;
     __nv_bfloat16* const chunk_emb_dev = state_->prefill_emb_dev;
     __nv_bfloat16* const chunk_y_dev = state_->prefill_y_dev;
@@ -263,9 +268,18 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     };
 
     auto finish_chunk_taps = [&](std::span<const int32_t> chunk_host, int pos0, bool is_last,
-                                 const __nv_bfloat16* y_dev) {
+                                 const __nv_bfloat16* y_dev, const __nv_bfloat16* taps_dev) {
         const int cur = static_cast<int>(chunk_host.size());
-        if (capture_mtp_h) {
+        if (capture_dflash_taps) {
+            const auto* taps_u16 = reinterpret_cast<const uint16_t*>(taps_dev);
+            if (drafter != nullptr) {
+                if (slot_id == 0) {
+                    drafter->note_prompt(chunk_host, taps_u16, pos0, s);
+                } else {
+                    drafter->observe_slot(slot_id, pos0, chunk_host, taps_u16, s);
+                }
+            }
+        } else if (capture_mtp_h) {
             const auto* y_u16 = reinterpret_cast<const uint16_t*>(y_dev);
             if (drafter != nullptr) {
                 if (slot_id == 0) {
@@ -304,6 +318,11 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         const std::size_t stream_bytes_per_tok =
             static_cast<std::size_t>(model_.hc_count) * static_cast<std::size_t>(dim) *
             sizeof(float);
+        const std::size_t taps_bytes_per_tok =
+            capture_dflash_taps
+                ? (static_cast<std::size_t>(num_taps_) * static_cast<std::size_t>(dim) *
+                   sizeof(uint16_t))
+                : 0u;
 
         std::size_t avail_span_bytes = 0;
         {
@@ -322,11 +341,19 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 (void)cudaGetLastError();
             }
         }
-        const PrefillSpanPlan span_plan =
-            plan_prefill_span(n_tok, chunk_cap, stream_bytes_per_tok, avail_span_bytes);
+        const PrefillSpanPlan span_plan = plan_prefill_span(
+            n_tok, chunk_cap, stream_bytes_per_tok + taps_bytes_per_tok, avail_span_bytes);
 
         if (span_plan.chunks_per_span >= 2) {
-            cuda::Arena pass_streams_arena(span_plan.state_bytes);
+            cuda::Arena pass_streams_arena(
+                static_cast<std::size_t>(span_plan.span_tokens) * stream_bytes_per_tok);
+            cuda::Arena pass_taps_arena;
+            __nv_bfloat16* pass_taps = nullptr;
+            if (capture_dflash_taps) {
+                pass_taps_arena = cuda::Arena(
+                    static_cast<std::size_t>(span_plan.span_tokens) * taps_bytes_per_tok);
+                pass_taps = static_cast<__nv_bfloat16*>(pass_taps_arena.data());
+            }
             struct DrainBeforeArenaRelease {
                 Stream stream = nullptr;
                 ~DrainBeforeArenaRelease() noexcept {
@@ -390,10 +417,17 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                         auto x_moe_pre = pc.alloc<__nv_bfloat16>(cur, dim);
                         auto ffn_out = pc.alloc<__nv_bfloat16>(cur, dim);
                         auto moe_routed_out = pc.alloc<__nv_bfloat16>(cur, dim);
+                        __nv_bfloat16* const chunk_taps =
+                            pass_taps != nullptr
+                                ? (pass_taps + static_cast<std::size_t>(chunk_offset) *
+                                                   static_cast<std::size_t>(num_taps_) *
+                                                   static_cast<std::size_t>(dim))
+                                : nullptr;
                         emit_transformer_block(pc, b, streams_t, x_mixer, mixer_out, x_ffn,
                                                x_moe_pre, ffn_out, moe_routed_out, cur, pos0,
                                                nullptr, true, false, sparse, block_table, max_pages,
-                                               nullptr, 1, slot_id);
+                                               nullptr, 1, slot_id, false, nullptr, nullptr, {},
+                                               chunk_taps, nullptr);
                     }
                 }
 
@@ -427,7 +461,13 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                     const auto chunk_host = req.tokens.subspan(
                         static_cast<std::size_t>(done + chunk_offset),
                         static_cast<std::size_t>(cur));
-                    finish_chunk_taps(chunk_host, pos0, is_last, chunk_y_dev);
+                    const __nv_bfloat16* const chunk_taps =
+                        pass_taps != nullptr
+                            ? (pass_taps + static_cast<std::size_t>(chunk_offset) *
+                                               static_cast<std::size_t>(num_taps_) *
+                                               static_cast<std::size_t>(dim))
+                            : nullptr;
+                    finish_chunk_taps(chunk_host, pos0, is_last, chunk_y_dev, chunk_taps);
                 }
 
                 done += pass_toks;
@@ -478,7 +518,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             (block_table != nullptr ? static_cast<uint16_t>(k_step_paged_kv) : uint16_t{0}) |
             (wants_sparse_dsa(pos0 + cur, model_) ? static_cast<uint16_t>(k_step_sparse_dsa)
                                                   : uint16_t{0}) |
-            (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0});
+            (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
+            (capture_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
 
         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
                                    state_->prefill_scratch.capacity_bytes(), s);
@@ -488,13 +529,14 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1, true,
                        false, block_table, max_pages,
                        (is_last && req.wants_logits) ? slot_logits_dst : nullptr,
-                       capture_mtp_h ? chunk_y_dev : nullptr, slot_id);
+                       capture_mtp_h ? chunk_y_dev : nullptr, slot_id,
+                       capture_dflash_taps ? state_->dev_prefill_taps : nullptr, nullptr);
         if (spill_decode_chunk) {
             weights_->spill_moe->after_graph_launch(s);
             weights_->spill_moe->settle_accepted(cur);
         }
 
-        finish_chunk_taps(chunk_host, pos0, is_last, chunk_y_dev);
+        finish_chunk_taps(chunk_host, pos0, is_last, chunk_y_dev, state_->dev_prefill_taps);
 
         done += cur;
         state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + done;

@@ -99,7 +99,7 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
     effective_req.total_rows = exec_rows;
 
     const bool has_pruned =
-        state_->pruned_unembed.ready && exec_rows <= kernels::head::pruned::k_max_batch_rows;
+        state_->pruned_unembed.ready && exec_rows <= kernels::head::pruned::k_max_rows;
     const SamplerGraphKey sk =
         state_->batch_sampler.select_graph_key(effective_req, has_pruned, false);
     const StepHeadKind head_kind = head_kind_from_sampler(sk);
@@ -153,6 +153,8 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
     }
 
     const bool defer_gdp = any_draft;
+    const bool record_dflash_taps =
+        req.record_taps && num_taps_ > 0 && state_->dev_taps != nullptr;
     StepGraphKey key{};
     key.bucket_rows = bucket_rows;
     key.bucket_slots = static_cast<uint8_t>(capture_slots);
@@ -163,7 +165,8 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
                 (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
                 (sk.has_modifiers ? static_cast<uint16_t>(k_step_has_modifiers) : uint16_t{0}) |
                 (sk.has_bitmask ? static_cast<uint16_t>(k_step_has_bitmask) : uint16_t{0}) |
-                (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0});
+                (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0}) |
+                (record_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
 
     const bool prev_graphs = graphs_enabled_;
     if (!req.allow_graph) {
@@ -189,7 +192,8 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
                        state_->batch_sampler.slot_inputs_dev(), capture_slots, false, defer_gdp,
                        state_->dev_block_tables, state_->max_pages_per_slot,
-                       state_->dev_batch_logits, state_->dev_y_final, 0);
+                       state_->dev_batch_logits, state_->dev_y_final, 0,
+                       record_dflash_taps ? state_->dev_taps : nullptr, nullptr);
     });
     const bool was_capture = graphs_enabled_ && !had_graph && step_graphs_.contains(key);
 
@@ -242,7 +246,10 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
         state_->pending_spill_settle_rows = 0;
     }
     res.was_graph_capture = was_capture;
-    if (req.record_taps && state_->dev_y_final != nullptr) {
+    if (record_dflash_taps) {
+        res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_taps);
+        res.tap_row_stride_elems = num_taps_ * model_.hidden;
+    } else if (req.record_taps && state_->dev_y_final != nullptr) {
         res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_y_final);
         res.tap_row_stride_elems = model_.hidden;
     }
@@ -259,12 +266,18 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
                         ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
                         : 0;
                 state_->pending_gdp.batch_accepted[static_cast<std::size_t>(i)] = acc;
-                kernels::SlotTreeCommit lin{};
-                lin.count = static_cast<int8_t>(std::clamp(acc, 0, kernels::k_max_tree_nodes));
-                for (int j = 0; j < static_cast<int>(lin.count); ++j) {
-                    lin.path[j] = static_cast<int8_t>(j);
+                if (i < static_cast<int>(res.slot_tree_commits.size()) &&
+                    res.slot_tree_commits[static_cast<std::size_t>(i)].count > 0) {
+                    state_->pending_gdp.batch_commits[static_cast<std::size_t>(i)] =
+                        res.slot_tree_commits[static_cast<std::size_t>(i)];
+                } else {
+                    kernels::SlotTreeCommit lin{};
+                    lin.count = static_cast<int8_t>(std::clamp(acc, 0, kernels::k_max_tree_nodes));
+                    for (int j = 0; j < static_cast<int>(lin.count); ++j) {
+                        lin.path[j] = static_cast<int8_t>(j);
+                    }
+                    state_->pending_gdp.batch_commits[static_cast<std::size_t>(i)] = lin;
                 }
-                state_->pending_gdp.batch_commits[static_cast<std::size_t>(i)] = lin;
             } else {
                 state_->pending_gdp.batch_slots[static_cast<std::size_t>(i)] = {};
                 state_->pending_gdp.batch_accepted[static_cast<std::size_t>(i)] = 0;

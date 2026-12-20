@@ -894,6 +894,9 @@ void test_mixed_rings_nope_and_vram_ssot() {
                                                i8_b, false) == weights::DenseFormat::int4);
     SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{40} << 30, std::size_t{2} << 30, bf16_b,
                                                i8_b, true) == weights::DenseFormat::int4);
+    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{40} << 30, std::size_t{2} << 30, bf16_b,
+                                               i8_b, false, weights::DenseFormat::int8) ==
+                      weights::DenseFormat::int8);
 
     SEPPIA_TEST_THROWS(
         parse_config_json(R"({

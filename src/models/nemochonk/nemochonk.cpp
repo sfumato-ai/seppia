@@ -6,6 +6,7 @@
 #include "core/math.h"
 #include "models/common/registry.h"
 #include "models/nemochonk/internal.h"
+#include "models/common/dflash2_config.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/mtp.h"
 #include "models/nemochonk/state.h"
@@ -152,6 +153,7 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
 }
 
 draft::Kind NemochonkRuntime::drafter_kind_for_path(const std::filesystem::path& path) const {
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
     return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::mtp : draft::Kind::none;
 }
 

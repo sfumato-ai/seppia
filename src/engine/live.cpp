@@ -287,15 +287,17 @@ class LiveEngine final : public Engine {
                     const std::size_t int8_bytes = dflash2::estimate_dflash2_vram_bytes(
                         dcfg, weights::DenseFormat::int8, draft_ctx, host_cb, full_cap);
                     const bool has_offloaded = runtime_->batch_spec().has_offloaded_experts;
-                    auto_fmt = dflash2::pick_auto_dflash2_format(
-                        avail_vram, draft_reserve_bytes, bf16_bytes, int8_bytes, has_offloaded);
-                    if (auto_fmt != weights::DenseFormat::bf16) {
-                        const std::string_view fn = weights::name_of(auto_fmt);
+                    const weights::DenseFormat picked = dflash2::pick_auto_dflash2_format(
+                        avail_vram, draft_reserve_bytes, bf16_bytes, int8_bytes, has_offloaded,
+                        auto_fmt);
+                    if (picked != auto_fmt) {
+                        const std::string_view fn = weights::name_of(picked);
                         const std::string note_msg =
                             "auto-selected " + std::string(fn) + " drafter weights for VRAM budget";
                         perf::state().note("dflash2_auto_quant", note_msg.c_str());
                         log::info("dflash2: " + note_msg);
                     }
+                    auto_fmt = picked;
                 } catch (...) {
                 }
             }

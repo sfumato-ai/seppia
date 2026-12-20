@@ -519,6 +519,10 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t mcnt_off = model::bump_offset(fb, st.moe_counter_bytes);
         const std::size_t rws_off = model::bump_offset(fb, st.router_scratch_bytes);
         const std::size_t rcnt_off = model::bump_offset(fb, st.router_counter_bytes);
+        const std::size_t tspec_off = model::bump_offset(fb, sizeof(kernels::TreeSpec));
+        const std::size_t tcom_off = model::bump_offset(fb, sizeof(kernels::TreeCommit));
+        const std::size_t temit_off =
+            model::bump_offset(fb, kernels::k_max_tree_nodes * sizeof(int32_t));
 
         st.fixed_io_arena = cuda::Arena(fb.offset);
         CUDA_CHECK(cudaMemsetAsync(st.fixed_io_arena.data(), 0, fb.offset, stream_.get()));
@@ -543,6 +547,9 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         st.moe_counters = reinterpret_cast<uint32_t*>(base + mcnt_off);
         st.router_scratch = base + rws_off;
         st.router_counters = reinterpret_cast<uint32_t*>(base + rcnt_off);
+        st.dev_tree_spec = reinterpret_cast<kernels::TreeSpec*>(base + tspec_off);
+        st.dev_tree_commit = reinterpret_cast<kernels::TreeCommit*>(base + tcom_off);
+        st.dev_tree_emitted = reinterpret_cast<int32_t*>(base + temit_off);
 
         st.step_io.allocate(false);
 
@@ -551,6 +558,8 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             math::align_up(sizeof(int32_t) * k_max_step_rows, k_align) +
             math::align_up(sizeof(int32_t) * 2u, k_align) +
             math::align_up(sizeof(kernels::head::AcceptResult), k_align) +
+            math::align_up(sizeof(kernels::TreeCommit), k_align) +
+            math::align_up(sizeof(int32_t) * kernels::k_max_tree_nodes, k_align) +
             math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                sizeof(uint32_t),
                            k_align) +
@@ -568,6 +577,10 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         hp += math::align_up(sizeof(int32_t) * 2u, k_align);
         st.host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(hp);
         hp += math::align_up(sizeof(kernels::head::AcceptResult), k_align);
+        st.host_tree_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp);
+        hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
+        st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp);
+        hp += math::align_up(sizeof(int32_t) * kernels::k_max_tree_nodes, k_align);
         st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
         hp += math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                  sizeof(uint32_t),
@@ -636,7 +649,8 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
         .kv_page_bytes = page_b,
         .slot_state_bytes = slot_b,
         .checkpoint_bytes = ckpt_b,
-        .max_neural_spec_slots = 0,
+        .max_neural_spec_slots =
+            (drafter_ != nullptr) ? drafter_->slot_caps().max_neural_slots : 0,
         .max_suffix_spec_slots = reported_max_slots,
         .max_spec_verify_rows = reported_verify_rows,
         .spec_verify_row_bytes = models::Sampler::per_verify_row_bytes(model_.vocab_size),
@@ -654,6 +668,39 @@ void NemochonkRuntime::init_batch_pool(const PoolConfig& cfg) {
     allocate_state_core(res_pages * pt, std::max(1, cfg.max_slots), res_pages, init_pages,
                         cfg.checkpoint_slots, cfg.max_spec_verify_rows);
     state_->batch_pool_initialized = true;
+    ensure_taps_buffers();
+}
+
+void NemochonkRuntime::ensure_taps_buffers() {
+    if (state_ == nullptr || num_taps_ <= 0) return;
+    const int need_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
+    if (state_->dev_taps != nullptr && state_->dev_taps_max_rows >= need_rows &&
+        state_->dev_taps_num_taps == num_taps_) {
+        return;
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(num_taps_) *
+                                  static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+    const std::size_t taps_b = math::align_up(static_cast<std::size_t>(need_rows) * row_bytes, k_align);
+    const std::size_t comp_b =
+        math::align_up(static_cast<std::size_t>(k_max_decode_m) * row_bytes, k_align);
+    state_->taps_arena = cuda::Arena(taps_b + comp_b);
+    CUDA_CHECK(cudaMemsetAsync(state_->taps_arena.data(), 0, taps_b + comp_b, stream_.get()));
+    auto* base = static_cast<std::byte*>(state_->taps_arena.data());
+    state_->dev_taps = reinterpret_cast<__nv_bfloat16*>(base);
+    state_->dev_taps_compact = reinterpret_cast<__nv_bfloat16*>(base + taps_b);
+    state_->dev_taps_max_rows = need_rows;
+    state_->dev_taps_num_taps = num_taps_;
+}
+
+void NemochonkRuntime::ensure_prefill_taps_cap(int rows) {
+    if (state_ == nullptr || num_taps_ <= 0 || rows <= 0) return;
+    if (state_->dev_prefill_taps != nullptr && state_->dev_prefill_taps_cap_rows >= rows) return;
+    const std::size_t bytes = static_cast<std::size_t>(rows) *
+                              static_cast<std::size_t>(num_taps_) *
+                              static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+    state_->prefill_taps_arena = cuda::Arena(bytes);
+    state_->dev_prefill_taps = static_cast<__nv_bfloat16*>(state_->prefill_taps_arena.data());
+    state_->dev_prefill_taps_cap_rows = rows;
 }
 
 int NemochonkRuntime::grow_kv_pages(int target_pages) {
