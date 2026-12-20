@@ -17,6 +17,7 @@ inline constexpr int k_gqa_nw = 8;
 inline constexpr int k_gqa_nt = k_gqa_nw * 32;
 inline constexpr int k_gqa_tile = 8;
 inline constexpr int k_gqa_d = k_gqa_head_dim;
+inline constexpr int k_gqa_ring_overlay_bit = 1 << 30;
 inline constexpr int k_gqa_tc_dch = k_gqa_d / 8;
 inline constexpr int k_gqa_halves = k_gqa_seal_halves;
 
@@ -544,11 +545,16 @@ __device__ __forceinline__ void load_gqa_kv_token(const void* __restrict__ k_cac
     float k1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float v1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-        const int ptok = gqa_map_tok(block_table, max_pages, tok);
+        const bool from_overlay =
+            ((tok & k_gqa_ring_overlay_bit) != 0) && k_win != nullptr && v_win != nullptr;
+        const int ptok = from_overlay ? (tok & ~k_gqa_ring_overlay_bit)
+                                      : gqa_map_tok(block_table, max_pages, tok);
         const std::size_t base =
             (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim;
-        const auto* const kc = static_cast<const uint16_t*>(k_cache) + base;
-        const auto* const vc = static_cast<const uint16_t*>(v_cache) + base;
+        const auto* const kc =
+            static_cast<const uint16_t*>(from_overlay ? k_win : k_cache) + base;
+        const auto* const vc =
+            static_cast<const uint16_t*>(from_overlay ? v_win : v_cache) + base;
         load_bf16x4(kc + 4 * lane, k0);
         load_bf16x4(vc + 4 * lane, v0);
         if constexpr (HeadDim == 256) {

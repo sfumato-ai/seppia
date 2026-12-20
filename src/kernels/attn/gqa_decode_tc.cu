@@ -54,8 +54,11 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     const int k_lo = (!is_sparse && window > 0 && ctx_len > window) ? (ctx_len - window) : 0;
     const int dense_slots = ctx_len - k_lo;
     const int total_slots = is_sparse ? (sel_tokens + tail_len) : dense_slots;
-    const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (m == 1) && (window > 0) &&
-                           (block_table == nullptr) && !is_sparse;
+    const bool ring_overlay = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
+                              (block_table == nullptr) && !is_sparse && (k_win != nullptr) &&
+                              (v_win != nullptr);
+    const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
+                           (block_table == nullptr) && !is_sparse && ((m == 1) || ring_overlay);
 
     const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
     const int eff_splits = (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
@@ -109,7 +112,11 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                     tok = k_lo + u;
                 }
                 if (tok >= 0 && !tree_tok_visible(tok, p0, mi, tree_attn_mask)) tok = -1;
-                if (tok >= 0 && ring_mode) tok %= window;
+                if (tok >= 0 && ring_mode) {
+                    tok = (ring_overlay && tok >= static_cast<int>(p0))
+                              ? (k_gqa_ring_overlay_bit | (tok - static_cast<int>(p0)))
+                              : (tok % window);
+                }
             }
             sm.s_tok[tid] = tok;
         }
@@ -445,6 +452,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                            ? ((static_cast<int>(p0 + 1) - window) & ~15)
                            : 0;
     const int span = max_ctx - k_base;
+    const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
+                           (block_table == nullptr) && (k_win != nullptr) && (v_win != nullptr);
 
     const int eff_splits = (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
     if (splits > 1 && sp >= eff_splits) {
@@ -498,11 +507,12 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
         stage_tc_dense_kv_cta<Tag, false, HeadDim>(s_k, k_cache, aux_cache, k_sink, k_win, kv_heads,
                                                    g, t0, s_hi, boundary, s_lut, tid, warp, lane,
-                                                   block_table, max_pages);
+                                                   block_table, max_pages, ring_mode, p0, window);
         if constexpr (!Tag::k_is_seal) {
             stage_tc_dense_kv_cta<Tag, true, HeadDim>(s_v, v_cache, aux_cache, v_sink, v_win,
                                                       kv_heads, g, t0, s_hi, boundary, s_lut, tid,
-                                                      warp, lane, block_table, max_pages);
+                                                      warp, lane, block_table, max_pages, ring_mode,
+                                                      p0, window);
             if constexpr (Tag::k_kind == GqaKvKind::bf16) {
                 cp_async_commit();
                 cp_async_wait<0>();

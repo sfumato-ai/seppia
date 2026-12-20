@@ -64,8 +64,11 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     const int k_lo = (!is_sparse && window > 0 && ctx_len > window) ? (ctx_len - window) : 0;
     const int dense_slots = ctx_len - k_lo;
     const int total_slots = is_sparse ? (sel_tokens + tail_len) : dense_slots;
-    const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (m == 1) && (window > 0) &&
-                           (block_table == nullptr) && !is_sparse;
+    const bool ring_overlay = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
+                              (block_table == nullptr) && !is_sparse && (k_win != nullptr) &&
+                              (v_win != nullptr);
+    const bool ring_mode = (Tag::k_kind == GqaKvKind::bf16) && (window > 0) &&
+                           (block_table == nullptr) && !is_sparse && ((m == 1) || ring_overlay);
 
     const int eff_splits =
         (splits == 1 || total_slots <= 16)
@@ -128,7 +131,12 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                     }
                     if (tok >= 0 && tok < ctx_len &&
                         tree_tok_visible(tok, p0, mi, tree_attn_mask)) {
-                        s_toks[cnt++] = ring_mode ? (tok % window) : tok;
+                        s_toks[cnt++] =
+                            ring_mode
+                                ? ((ring_overlay && tok >= static_cast<int>(p0))
+                                       ? (k_gqa_ring_overlay_bit | (tok - static_cast<int>(p0)))
+                                       : (tok % window))
+                                : tok;
                     }
                 }
                 while (cnt < k_gqa_tile) s_toks[cnt++] = -1;
@@ -467,7 +475,7 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
     const int scalar_cutoff = is_sealed ? 256 : 128;
     const bool prefer_coop = !is_sealed && args.m >= 2 && (eff_keys <= 4096);
     const bool use_tc_dense_m =
-        (guaranteed_dense && args.m >= 2 && !prefer_coop &&
+        (guaranteed_dense && args.m >= 2 && args.m <= k_dm_nw && !prefer_coop &&
          (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
     const bool use_tc_split =
         (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
