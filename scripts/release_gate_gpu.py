@@ -17,6 +17,7 @@ import argparse
 import contextlib
 import datetime
 import fnmatch
+import glob
 import json
 import os
 import re
@@ -135,6 +136,17 @@ WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
 VISION_PREFIX_SEGMENTS: frozenset[str] = frozenset(
     {"visual", "vision_tower", "vision_model", "mm_projector", "multi_modal_projector"}
+)
+REMOTE_FS_TYPES: frozenset[str] = frozenset(
+    {"nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "ceph", "lustre", "glusterfs", "9p", "virtiofs", "fuse"}
+)
+RAM_FIT_HEADROOM = 0.85
+BACKING_TIER_RANK: dict[str, int] = {"ram": 0, "unknown": 1, "nvme_mmap": 2, "nfs_mmap": 3}
+SPLIT_GGUF_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+LEDGER_HEADER = (
+    "| Date (UTC) | Tag | SHA | GPU | Backing | Case / Model | Quant | "
+    "Prefill (tok/s) | Decode (tok/s) | TrueTok | Status |\n"
+    "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- |\n"
 )
 
 
@@ -1331,6 +1343,349 @@ def current_git_sha() -> str:
     return "unknown"
 
 
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _detect_mount_fstype(target_path: Path, mounts_text: str | None = None) -> tuple[str, str]:
+    try:
+        resolved = str(target_path.resolve()) if target_path.exists() else os.path.abspath(str(target_path))
+    except OSError:
+        resolved = os.path.abspath(str(target_path))
+
+    if mounts_text is None:
+        try:
+            mounts_text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "unknown", ""
+
+    best_mp = ""
+    best_fs = "unknown"
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = _unescape_mount_path(parts[1])
+        fs = parts[2].lower()
+        matches = (mp == "/") or (resolved == mp) or resolved.startswith(mp.rstrip("/") + "/")
+        if matches and len(mp) >= len(best_mp):
+            best_mp = mp
+            best_fs = fs
+    return best_fs, best_mp
+
+
+def _measure_model_bytes(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    if path.is_file():
+        m = SPLIT_GGUF_RE.match(path.name)
+        if m:
+            prefix, _, total_s = m.groups()
+            total = 0
+            found = 0
+            for shard in path.parent.glob(f"{glob.escape(prefix)}-*-of-{glob.escape(total_s)}.gguf"):
+                try:
+                    total += shard.stat().st_size
+                    found += 1
+                except OSError:
+                    continue
+            if found > 0:
+                return total
+        try:
+            return path.stat().st_size
+        except OSError:
+            return None
+    if path.is_dir():
+        weight_total = 0
+        all_total = 0
+        with contextlib.suppress(OSError):
+            for entry in path.rglob("*"):
+                if not entry.is_file():
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    continue
+                all_total += sz
+                if entry.suffix.lower() in (".safetensors", ".gguf", ".bin"):
+                    weight_total += sz
+        return weight_total if weight_total > 0 else (all_total if all_total > 0 else 0)
+    return None
+
+
+def _read_mem_available_bytes(meminfo_text: str | None = None) -> int | None:
+    if meminfo_text is None:
+        try:
+            meminfo_text = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+    m = re.search(r"MemAvailable:\s+(\d+)\s+kB", meminfo_text)
+    if not m:
+        m = re.search(r"MemFree:\s+(\d+)\s+kB", meminfo_text)
+    return int(m.group(1)) * 1024 if m else None
+
+
+def _parse_cgroup_bytes(raw: str | None, *, allow_zero: bool = False) -> int | None:
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if not s or s == "max":
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    if val < 0 or (not allow_zero and val == 0) or val >= (1 << 60):
+        return None
+    return val
+
+
+def _reclaimable_file_bytes(stat_text: str | None) -> int:
+    if not stat_text:
+        return 0
+    fields: dict[str, int] = {}
+    for line in stat_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in ("inactive_file", "active_file", "file_dirty", "file_writeback"):
+            with contextlib.suppress(ValueError):
+                fields[parts[0]] = int(parts[1])
+    total_file = fields.get("inactive_file", 0) + fields.get("active_file", 0)
+    unreclaim = fields.get("file_dirty", 0) + fields.get("file_writeback", 0)
+    return max(0, total_file - unreclaim)
+
+
+def _read_optional_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _read_cgroup_memory(
+    *,
+    cgroup_max_text: str | None = None,
+    cgroup_current_text: str | None = None,
+    cgroup_stat_text: str | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[int | None, int | None]:
+    if cgroup_max_text is not None:
+        lim = _parse_cgroup_bytes(cgroup_max_text)
+        if lim is None:
+            return None, None
+        cur = _parse_cgroup_bytes(cgroup_current_text, allow_zero=True) or 0
+        reclaim = _reclaimable_file_bytes(cgroup_stat_text)
+        used = max(0, cur - reclaim)
+        return lim, max(0, lim - used)
+
+    tightest_limit: int | None = None
+    tightest_avail: int | None = None
+    proc_text = _read_optional_text(proc_cgroup_path)
+    if proc_text:
+        v2_rel: str | None = None
+        for line in proc_text.splitlines():
+            if line.startswith("0::"):
+                v2_rel = line[3:].strip().strip("/")
+                break
+        if v2_rel is not None:
+            dirs: list[Path] = [cgroup_root]
+            for part in v2_rel.split("/"):
+                if not part or part == ".":
+                    continue
+                if part == ".." or len(dirs) >= 64:
+                    dirs = []
+                    break
+                dirs.append(dirs[-1] / part)
+            for d in reversed(dirs):
+                lim = _parse_cgroup_bytes(_read_optional_text(d / "memory.max"))
+                if lim is None:
+                    continue
+                cur = _parse_cgroup_bytes(_read_optional_text(d / "memory.current"), allow_zero=True) or 0
+                reclaim = _reclaimable_file_bytes(_read_optional_text(d / "memory.stat"))
+                used = max(0, cur - reclaim)
+                avail = max(0, lim - used)
+                tightest_limit = lim if tightest_limit is None else min(tightest_limit, lim)
+                tightest_avail = avail if tightest_avail is None else min(tightest_avail, avail)
+            if tightest_limit is not None:
+                return tightest_limit, tightest_avail
+
+    v1_dir = cgroup_root / "memory"
+    lim = _parse_cgroup_bytes(_read_optional_text(v1_dir / "memory.limit_in_bytes"))
+    if lim is not None:
+        cur = _parse_cgroup_bytes(_read_optional_text(v1_dir / "memory.usage_in_bytes"), allow_zero=True) or 0
+        reclaim = _reclaimable_file_bytes(_read_optional_text(v1_dir / "memory.stat"))
+        used = max(0, cur - reclaim)
+        return lim, max(0, lim - used)
+    return None, None
+
+
+def detect_backing_tier(
+    model_path: Path,
+    *,
+    mounts_text: str | None = None,
+    meminfo_text: str | None = None,
+    cgroup_max_text: str | None = None,
+    cgroup_current_text: str | None = None,
+    cgroup_stat_text: str | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    model_size_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Classify host backing tier (ram | nvme_mmap | nfs_mmap | unknown) for a model path."""
+    gib = 1024.0 ** 3
+    fs_type, mount_point = _detect_mount_fstype(model_path, mounts_text=mounts_text)
+    size_bytes = model_size_bytes if model_size_bytes is not None else _measure_model_bytes(model_path)
+    mem_avail = _read_mem_available_bytes(meminfo_text=meminfo_text)
+    cg_limit, cg_avail = _read_cgroup_memory(
+        cgroup_max_text=cgroup_max_text,
+        cgroup_current_text=cgroup_current_text,
+        cgroup_stat_text=cgroup_stat_text,
+        proc_cgroup_path=proc_cgroup_path,
+        cgroup_root=cgroup_root,
+    )
+
+    if mem_avail is not None and cg_avail is not None:
+        eff_ram = min(mem_avail, cg_avail)
+        ram_source = "cgroup memory.max" if cg_avail < mem_avail else "host MemAvailable"
+    elif cg_avail is not None:
+        eff_ram = cg_avail
+        ram_source = "cgroup memory.max"
+    elif mem_avail is not None:
+        eff_ram = mem_avail
+        ram_source = "host MemAvailable"
+    else:
+        eff_ram = None
+        ram_source = "unavailable"
+
+    is_remote_fs = fs_type in REMOTE_FS_TYPES or fs_type.startswith("fuse.")
+    if is_remote_fs:
+        tier = "nfs_mmap"
+        reason = f"remote/FUSE filesystem ({fs_type} on {mount_point or '?'})"
+    elif size_bytes is None or eff_ram is None:
+        tier = "unknown"
+        reason = "missing model size or host/cgroup memory stats"
+    elif size_bytes > int(eff_ram * RAM_FIT_HEADROOM):
+        tier = "nvme_mmap"
+        reason = (
+            f"model {size_bytes / gib:.2f} GiB > {int(RAM_FIT_HEADROOM * 100)}% of "
+            f"{ram_source} ({eff_ram / gib:.2f} GiB)"
+        )
+    else:
+        tier = "ram"
+        reason = (
+            f"model {size_bytes / gib:.2f} GiB fits within {int(RAM_FIT_HEADROOM * 100)}% of "
+            f"{ram_source} ({eff_ram / gib:.2f} GiB)"
+        )
+
+    return {
+        "tier": tier,
+        "fs_type": fs_type,
+        "mount_point": mount_point,
+        "model_size_gib": round(size_bytes / gib, 2) if size_bytes is not None else None,
+        "mem_available_gib": round(mem_avail / gib, 2) if mem_avail is not None else None,
+        "cgroup_limit_gib": round(cg_limit / gib, 2) if cg_limit is not None else None,
+        "effective_ram_gib": round(eff_ram / gib, 2) if eff_ram is not None else None,
+        "reason": reason,
+    }
+
+
+def _worst_backing_tier(tiers: list[str]) -> str:
+    if not tiers:
+        return "unknown"
+    return max(tiers, key=lambda t: BACKING_TIER_RANK.get(t, 1))
+
+
+def detect_manifest_backing(
+    manifest: dict[str, Path],
+    cases: list[dict[str, Any]],
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Detect backing tier for every manifest slot referenced by the selected cases."""
+    slot_backing: dict[str, dict[str, Any]] = {}
+    for spec in cases:
+        for slot in (*spec.get("required_slots", ()), *spec.get("optional_slots", ())):
+            if slot in slot_backing or slot not in manifest:
+                continue
+            slot_backing[slot] = detect_backing_tier(manifest[slot])
+    overall = _worst_backing_tier([info["tier"] for info in slot_backing.values()])
+    return overall, slot_backing
+
+
+def format_ledger_row(receipt: dict[str, Any]) -> str:
+    """Format standardized markdown ledger row(s) from a release gate receipt."""
+    hw = receipt.get("hardware") if isinstance(receipt.get("hardware"), dict) else {}
+    gpu_name = str(hw.get("gpu_name") or "unknown")
+    cc = str(hw.get("cc") or "unknown")
+    vram_gib = hw.get("vram_gib")
+    gpu_desc = f"{gpu_name} ({cc}, {float(vram_gib):.0f} GiB)" if isinstance(vram_gib, (int, float)) and vram_gib > 0 else gpu_name
+    date_utc = str(receipt.get("recorded_utc") or "")[:10] or "unknown"
+    tag = str(receipt.get("tag") or "dev")
+    sha = str(receipt.get("git_sha") or "unknown")
+    default_backing = str(hw.get("backing_tier") or "unknown")
+    cases = receipt.get("cases") if isinstance(receipt.get("cases"), dict) else {}
+    failures = receipt.get("failures") or []
+
+    rows: list[str] = []
+    for cid, cdata in cases.items():
+        if not isinstance(cdata, dict):
+            continue
+        backing = str(cdata.get("backing_tier") or default_backing)
+        model_id = str(cdata.get("model_id") or "")
+        case_label = f"`{cid}` ({model_id})" if model_id else f"`{cid}`"
+        kv_fmt = str(cdata.get("kv_format") or "")
+        quant = f"`kv={kv_fmt}`" if kv_fmt else "-"
+        pf = cdata.get("prefill_tok_s")
+        dc = cdata.get("decode_tok_s")
+        pf_s = f"{float(pf):.1f}" if isinstance(pf, (int, float)) and float(pf) > 0 else "-"
+        dc_s = f"{float(dc):.1f}" if isinstance(dc, (int, float)) and float(dc) > 0 else "-"
+        tt_val = cdata.get("truetok_core_score")
+        tt_s = f"core={float(tt_val):.4f}" if isinstance(tt_val, (int, float)) else "skipped"
+        raw_status = str(cdata.get("status") or "")
+        if raw_status in ("PLANNED", "SKIPPED"):
+            status_s = raw_status
+        elif raw_status == "ERROR" or any(str(f).startswith(f"{cid}:") for f in failures):
+            status_s = "FAIL"
+        else:
+            status_s = "PASS"
+        rows.append(
+            f"| {date_utc} | `{tag}` | `{sha}` | {gpu_desc} | `backing={backing}` | "
+            f"{case_label} | {quant} | {pf_s} | {dc_s} | {tt_s} | {status_s} |"
+        )
+
+    if not rows:
+        status_s = "PASS" if receipt.get("passed") else "FAIL"
+        rows.append(
+            f"| {date_utc} | `{tag}` | `{sha}` | {gpu_desc} | `backing={default_backing}` | "
+            f"`summary` | - | - | - | skipped | {status_s} |"
+        )
+    return "\n".join(rows)
+
+
+def append_ledger(ledger_path: Path, receipt: dict[str, Any]) -> str:
+    """Append standardized markdown ledger rows to ledger_path (creating header if new)."""
+    rendered = format_ledger_row(receipt)
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    if not ledger_path.exists() or ledger_path.stat().st_size == 0:
+        ledger_path.write_text(LEDGER_HEADER + rendered + "\n", encoding="utf-8")
+    else:
+        existing = ledger_path.read_text(encoding="utf-8")
+        sep = "" if existing.endswith("\n") else "\n"
+        with ledger_path.open("a", encoding="utf-8") as f:
+            f.write(sep + rendered + "\n")
+    return rendered
+
+
+def _emit_ledger(args: argparse.Namespace, receipt: dict[str, Any]) -> None:
+    if args.append_ledger:
+        append_ledger(Path(args.append_ledger), receipt)
+    if args.ledger_row:
+        print(format_ledger_row(receipt))
+
+
 def build_receipt(
     *,
     tag: str,
@@ -1339,7 +1694,11 @@ def build_receipt(
     cases: dict[str, dict[str, Any]],
     failures: list[str],
     policy: dict[str, float] | None = None,
+    backing_tier: str | None = None,
+    slot_backing: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    hw = collect_hardware_metadata()
+    hw["backing_tier"] = backing_tier or "unknown"
     return {
         "schema_version": SCHEMA_VERSION,
         "tag": tag,
@@ -1347,7 +1706,8 @@ def build_receipt(
         "dry_run": dry_run,
         "git_sha": current_git_sha(),
         "recorded_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "hardware": collect_hardware_metadata(),
+        "hardware": hw,
+        "backing": slot_backing or {},
         "ratchet_policy": {**DEFAULT_RATCHET_POLICY, **(policy or {})},
         "cases": cases,
         "failures": failures,
@@ -1371,6 +1731,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--with-nsys", action="store_true", help="Enable check_nsys_budget.py in E1")
     ap.add_argument("--with-truetok", action="store_true", help="Enable truetok --tier core in E1")
     ap.add_argument("--require-truetok", action="store_true", help="Fail closed if truetok is unavailable")
+    ap.add_argument(
+        "--ledger-row",
+        action="store_true",
+        help="Print standardized markdown bench ledger row(s) with backing=<tier> tag",
+    )
+    ap.add_argument(
+        "--append-ledger",
+        default=None,
+        help="Append standardized markdown bench ledger row(s) to PATH (creates header if new)",
+    )
     return ap
 
 
@@ -1429,6 +1799,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
+    overall_backing, slot_backing = detect_manifest_backing(manifest, runnable)
+
+    def _case_backing(spec: dict[str, Any]) -> str:
+        tiers = [slot_backing[s]["tier"] for s in spec.get("required_slots", ()) if s in slot_backing]
+        return _worst_backing_tier(tiers) if tiers else overall_backing
+
     cases_out: dict[str, dict[str, Any]] = {}
     for cid, reason in skipped.items():
         cases_out[cid] = {"status": "SKIPPED", "reason": reason}
@@ -1440,6 +1816,7 @@ def main(argv: list[str] | None = None) -> int:
                 "status": "PLANNED",
                 "description": spec["description"],
                 "required_slots": list(spec["required_slots"]),
+                "backing_tier": _case_backing(spec),
             }
         receipt = build_receipt(
             tag=args.tag,
@@ -1447,17 +1824,23 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=True,
             cases=cases_out,
             failures=[],
+            backing_tier=overall_backing,
+            slot_backing=slot_backing,
         )
         if args.out:
             p = Path(args.out)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        print(f"RELEASE GATE DRY-RUN OK: {len(runnable)} planned, {len(skipped)} skipped (tier={args.tier})")
+        _emit_ledger(args, receipt)
+        print(
+            f"RELEASE GATE DRY-RUN OK: {len(runnable)} planned, {len(skipped)} skipped "
+            f"(tier={args.tier}, backing={overall_backing})"
+        )
         return 0
 
     for spec in runnable:
         cid = spec["id"]
-        print(f"==> [{cid}] {spec['description']}", flush=True)
+        print(f"==> [{cid}] {spec['description']} (backing={_case_backing(spec)})", flush=True)
         try:
             res = _run_case(
                 spec,
@@ -1470,6 +1853,7 @@ def main(argv: list[str] | None = None) -> int:
             res["status"] = "RUN"
         except Exception as exc:  # noqa: BLE001
             res = {"status": "ERROR", "error": str(exc)}
+        res["backing_tier"] = _case_backing(spec)
         cases_out[cid] = res
         case_fails = evaluate_case_floors(cid, res)
         failures.extend(case_fails)
@@ -1484,12 +1868,15 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=False,
         cases=cases_out,
         failures=failures,
+        backing_tier=overall_backing,
+        slot_backing=slot_backing,
     )
     for out_p in (args.out, args.record_baseline):
         if out_p:
             p = Path(out_p)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    _emit_ledger(args, receipt)
 
     if failures:
         print("\nRELEASE GATE GPU: FAIL", file=sys.stderr)

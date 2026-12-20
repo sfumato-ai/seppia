@@ -552,6 +552,209 @@ class ReleaseGateGpuTests(unittest.TestCase):
             any("orphans=1 > 0" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", bad_orphan))
         )
 
+    def test_detect_backing_tier_ram_nvme_cgroup_nfs_and_unknown(self) -> None:
+        gib = 1024 ** 3
+        mounts = (
+            "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
+            "/dev/nvme1n1p1 /data/models xfs rw,relatime 0 0\n"
+            "10.0.0.5:/exports/weights /workspace nfs4 rw,relatime 0 0\n"
+            "//nas/share /mnt/cifs cifs rw 0 0\n"
+            "sshfs#host:/models /mnt/remote fuse.sshfs rw 0 0\n"
+        )
+        mem_128g = "MemTotal:       134217728 kB\nMemAvailable:   125829120 kB\n"
+        mem_24g = "MemTotal:       33554432 kB\nMemAvailable:   25165824 kB\n"
+
+        # 1. Local NVMe + fits comfortably in host RAM & unbounded cgroup -> ram
+        ram = gate.detect_backing_tier(
+            Path("/data/models/qwen4.gguf"),
+            mounts_text=mounts,
+            meminfo_text=mem_128g,
+            cgroup_max_text="max\n",
+            cgroup_current_text="0\n",
+            model_size_bytes=20 * gib,
+        )
+        self.assertEqual(ram["tier"], "ram")
+        self.assertEqual(ram["fs_type"], "xfs")
+        self.assertIsNone(ram["cgroup_limit_gib"])
+
+        # 2. Local NVMe + huge host RAM (120 GiB) BUT cgroup memory.max=32 GiB -> nvme_mmap
+        cg_spilled = gate.detect_backing_tier(
+            Path("/data/models/big95b.gguf"),
+            mounts_text=mounts,
+            meminfo_text=mem_128g,
+            cgroup_max_text=str(32 * gib) + "\n",
+            cgroup_current_text=str(2 * gib) + "\n",
+            model_size_bytes=48 * gib,
+        )
+        self.assertEqual(cg_spilled["tier"], "nvme_mmap")
+        self.assertIn("cgroup memory.max", cg_spilled["reason"])
+        self.assertAlmostEqual(cg_spilled["cgroup_limit_gib"], 32.0, places=2)
+
+        # 3. Local NVMe + unbounded cgroup BUT exceeds host MemAvailable -> nvme_mmap
+        host_spilled = gate.detect_backing_tier(
+            Path("/data/models/big95b.gguf"),
+            mounts_text=mounts,
+            meminfo_text=mem_24g,
+            cgroup_max_text="max\n",
+            cgroup_current_text="0\n",
+            model_size_bytes=30 * gib,
+        )
+        self.assertEqual(host_spilled["tier"], "nvme_mmap")
+        self.assertIn("host MemAvailable", host_spilled["reason"])
+
+        # 4. NFS / CIFS / FUSE mounts ALWAYS classify as nfs_mmap
+        for remote_p, expected_fs in (
+            ("/workspace/qwen4.gguf", "nfs4"),
+            ("/mnt/cifs/qwen4.gguf", "cifs"),
+            ("/mnt/remote/qwen4.gguf", "fuse.sshfs"),
+        ):
+            rem = gate.detect_backing_tier(
+                Path(remote_p),
+                mounts_text=mounts,
+                meminfo_text=mem_128g,
+                cgroup_max_text="max\n",
+                cgroup_current_text="0\n",
+                model_size_bytes=10 * gib,
+            )
+            self.assertEqual(rem["tier"], "nfs_mmap")
+            self.assertEqual(rem["fs_type"], expected_fs)
+
+        # 5. Warm reclaimable page cache in a 64 GiB cgroup MUST stay ram (not double-penalized)
+        warm_cg = gate.detect_backing_tier(
+            Path("/data/models/qwen4.gguf"),
+            mounts_text=mounts,
+            meminfo_text=mem_128g,
+            cgroup_max_text=str(64 * gib) + "\n",
+            cgroup_current_text=str(42 * gib) + "\n",
+            cgroup_stat_text=f"inactive_file {40 * gib}\nactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+            model_size_bytes=40 * gib,
+        )
+        self.assertEqual(warm_cg["tier"], "ram")
+        self.assertAlmostEqual(warm_cg["effective_ram_gib"], 62.0, places=1)
+
+        # 6. Real /proc/self/cgroup v2 ancestor walk picks tightest nested memory.max
+        with tempfile.TemporaryDirectory(prefix="seppia_test_cg_") as tmp_s:
+            tmp = Path(tmp_s)
+            cg_root = tmp / "cgroup"
+            nested = cg_root / "user.slice" / "sfumato.scope"
+            nested.mkdir(parents=True)
+            (cg_root / "user.slice" / "memory.max").write_text(str(64 * gib) + "\n", encoding="utf-8")
+            (nested / "memory.max").write_text(str(24 * gib) + "\n", encoding="utf-8")
+            (nested / "memory.current").write_text("0\n", encoding="utf-8")
+            proc_cg = tmp / "proc_cgroup"
+            proc_cg.write_text("0::/user.slice/sfumato.scope\n", encoding="utf-8")
+
+            walked = gate.detect_backing_tier(
+                Path("/data/models/big.gguf"),
+                mounts_text=mounts,
+                meminfo_text=mem_128g,
+                proc_cgroup_path=proc_cg,
+                cgroup_root=cg_root,
+                model_size_bytes=30 * gib,
+            )
+            self.assertEqual(walked["tier"], "nvme_mmap")
+            self.assertAlmostEqual(walked["cgroup_limit_gib"], 24.0, places=2)
+
+            # Bracketed HuggingFace split-GGUF filenames & broken symlink safety (BUG-4)
+            s1 = tmp / "Model-[IQ4_XS]-00001-of-00002.gguf"
+            s2 = tmp / "Model-[IQ4_XS]-00002-of-00002.gguf"
+            s1.write_bytes(b"a" * 1024)
+            s2.write_bytes(b"b" * 2048)
+            self.assertEqual(gate._measure_model_bytes(s1), 3072)
+
+            d_model = tmp / "st_model"
+            d_model.mkdir()
+            (d_model / "weights.safetensors").write_bytes(b"w" * 4096)
+            (d_model / "broken_link.safetensors").symlink_to(tmp / "does_not_exist")
+            self.assertEqual(gate._measure_model_bytes(d_model), 4096)
+
+        # 7. Missing model size or meminfo on local mount -> unknown
+        unk = gate.detect_backing_tier(
+            Path("/nonexistent_model_path_12345.gguf"),
+            mounts_text=mounts,
+            meminfo_text="",
+            cgroup_max_text="max\n",
+            cgroup_current_text="0\n",
+        )
+        self.assertEqual(unk["tier"], "unknown")
+
+    def test_ledger_row_formatting_and_append_cli(self) -> None:
+        receipt = json.loads(json.dumps(SAMPLE_BASELINE))
+        receipt["hardware"]["backing_tier"] = "nvme_mmap"
+        receipt["cases"]["A1_kv_8bit_reuse"]["backing_tier"] = "ram"
+        receipt["cases"]["B1_tight_20g_qwen4"]["backing_tier"] = "nfs_mmap"
+        receipt["failures"] = ["B1_tight_20g_qwen4: synthetic failure"]
+        receipt["passed"] = False
+
+        rows_text = gate.format_ledger_row(receipt)
+        lines = rows_text.splitlines()
+        self.assertEqual(len(lines), len(SAMPLE_BASELINE["cases"]))
+        self.assertIn("`backing=ram`", lines[0])
+        self.assertIn("`4c2ad6a`", lines[0])
+        self.assertIn("RTX 4090 (sm_89, 24 GiB)", lines[0])
+        self.assertIn("`kv=int8`", lines[0])
+        self.assertIn("14200.0", lines[0])
+        self.assertIn("168.5", lines[0])
+        self.assertIn("| skipped |", lines[0])
+        self.assertNotIn("core=0.8720", lines[0])
+        self.assertTrue(lines[0].endswith("| PASS |"))
+
+        e1_line = next(l for l in lines if "E1_mem_leak_and_quality" in l)
+        self.assertIn("| core=0.8720 |", e1_line)
+
+        b1_line = next(l for l in lines if "B1_tight_20g_qwen4" in l)
+        self.assertIn("`backing=nfs_mmap`", b1_line)
+        self.assertTrue(b1_line.endswith("| FAIL |"))
+
+        c1_line = next(l for l in lines if "C1_batch3_kvgrow_identity" in l)
+        self.assertIn("`backing=nvme_mmap`", c1_line)
+
+        with tempfile.TemporaryDirectory(prefix="seppia_test_ledger_") as tmp_s:
+            tmp = Path(tmp_s)
+            ledger = tmp / "bench" / "INDEX.md"
+            gate.append_ledger(ledger, receipt)
+            first = ledger.read_text(encoding="utf-8")
+            self.assertTrue(first.startswith("| Date (UTC) | Tag | SHA | GPU | Backing |"))
+            self.assertEqual(first.count("| Date (UTC) | Tag |"), 1)
+
+            gate.append_ledger(ledger, receipt)
+            second = ledger.read_text(encoding="utf-8")
+            # Header must NOT be duplicated on append
+            self.assertEqual(second.count("| Date (UTC) | Tag |"), 1)
+            self.assertEqual(len(second.splitlines()), 2 + 2 * len(SAMPLE_BASELINE["cases"]))
+
+            # CLI --dry-run --ledger-row --append-ledger integration
+            q4_file = tmp / "qwen4.gguf"
+            df_dir = tmp / "dflash2"
+            q4_file.write_bytes(b"stub")
+            df_dir.mkdir()
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"qwen4_iq4xs": str(q4_file), "qwen4_dflash2": str(df_dir)}),
+                encoding="utf-8",
+            )
+            cli_ledger = tmp / "cli_ledger.md"
+            out_json = tmp / "receipt.json"
+            rc = gate.main(
+                [
+                    "--bin", str(tmp / "seppia"),
+                    "--manifest", str(manifest_path),
+                    "--tier", "quick",
+                    "--allow-missing",
+                    "--dry-run",
+                    "--out", str(out_json),
+                    "--ledger-row",
+                    "--append-ledger", str(cli_ledger),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(cli_ledger.is_file())
+            cli_text = cli_ledger.read_text(encoding="utf-8")
+            self.assertIn("`backing=", cli_text)
+            rec = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertIn(rec["hardware"]["backing_tier"], ("ram", "nvme_mmap", "nfs_mmap", "unknown"))
+            self.assertIn("qwen4_iq4xs", rec["backing"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
