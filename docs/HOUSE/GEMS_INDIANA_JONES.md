@@ -29,7 +29,8 @@ Always check `gh pr list --repo <owner/repo> --state all --limit 30` and recent 
 | **Kernel Libraries** | `NVIDIA/TensorRT-LLM` | ModelOpt NVFP4/MXFP4 recipes, Blackwell `sm_120`/`sm_120a` MMA & MTP kernels |
 | **Kernel Libraries** | `NVIDIA/cutlass` | Canonical `sm_120`/`sm_120a` block-scaled MMA, PDL, cluster DSMEM patterns |
 | **Strata Family Engines** | `Niko1221/Strata`, `RustingStudio/RustingStrata`, `simplexai-labs/PolyStrata` | Custom CUDA/Rust fast paths, speculative & KV layouts |
-| **Reference / Vision / Chat Truth** | `meta-models/muse-inference`, `huggingface/transformers`, `ml-explore/mlx-lm`, `Blaizzy/mlx-vlm` | Exact forward math, Vision 1.5 RoPE/pos-emb, chat templates, double-BOS & EOS traps |
+| **Speculative Tree / Blackwell CUDA** | `itsthecsguy/loopy` | Muse-Glimmer `INT4-Q4_K` / `T=16` DFlash2 draft trees, anchor-bypass & wide suffix verify, 5090 PDL booby traps |
+| **Reference / Serving / Vision / Chat Truth** | `meta-models/muse-inference`, `huggingface/transformers`, `jundot/omlx`, `ml-explore/mlx-lm`, `Blaizzy/mlx-vlm` | Exact forward math, Vision 1.5 RoPE/pos-emb, chat templates, double-BOS & EOS traps; `jundot/omlx` for serving, batch-spec breakeven, offload scheduling & sampling ties (never blindly port Metal kernels or unified-memory snapshot assumptions to CUDA) |
 
 ## Mandatory Pre-Read
 Before raiding a single line of a competing repo:
