@@ -968,6 +968,9 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
     } else {
         shrink_kv_mapped(clamped);
     }
+    if (state_->batch_pool_initialized) {
+        state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
+    }
 }
 
 void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
@@ -1187,6 +1190,19 @@ void Qwen4Runtime::init_pruned_unembed() {
                                 cfg_.vram_floor_bytes);
 }
 
+bool Qwen4Runtime::wants_kv_reclaim() const {
+    if (!state_->kv_grow_active || state_->mapped_ctx <= state_->init_mapped_ctx) return false;
+    const bool need_moe_reclaim =
+        (weights_->moe_cache_slot_bytes > 0 &&
+         weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) ||
+        (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
+    if (need_moe_reclaim) return true;
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    return free_bytes < (k_kv_grow_headroom_bytes * 2);
+}
+
 void Qwen4Runtime::reset_state() {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
@@ -1218,22 +1234,7 @@ void Qwen4Runtime::reset_state() {
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->cur_gdn_bank, 0, sizeof(int32_t),
                                    stream_.get()));
     }
-    if (state_->kv_grow_active && state_->mapped_ctx > state_->init_mapped_ctx) {
-        const bool need_moe_reclaim =
-            (weights_->moe_cache_slot_bytes > 0 &&
-             weights_->moe_cache_live_slots < weights_->moe_cache_max_slots) ||
-            (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0);
-        bool low_free_vram = false;
-        if (!need_moe_reclaim) {
-            std::size_t free_bytes = 0;
-            std::size_t total_bytes = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            low_free_vram = free_bytes < (k_kv_grow_headroom_bytes * 2);
-        }
-        if (need_moe_reclaim || low_free_vram) {
-            set_kv_mapped_tokens(state_->init_mapped_ctx);
-        }
-    }
+    if (wants_kv_reclaim()) set_kv_mapped_tokens(state_->init_mapped_ctx);
     for (int f = 0; f < state_->num_full; ++f) {
         const std::size_t mapped_b =
             state_->qsa_pool_heaps[static_cast<std::size_t>(f)].mapped_bytes();

@@ -716,6 +716,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void bind_drafter(draft::Drafter* drafter) override;
     std::size_t finalize_reserve_bytes() const noexcept override;
     void reset_state() override;
+    bool wants_kv_reclaim() const override;
     void reset_slot(int32_t slot_id) override;
     bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) override {
         flush_pending_gdn_if_needed(stream_.get());

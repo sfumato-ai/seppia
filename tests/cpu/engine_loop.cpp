@@ -74,7 +74,13 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
     int shrink_kv_pages(int target_pages) override {
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
+        if (kv_reclaim_floor_pages > 0) {
+            spec_.mapped_kv_pages = std::max(spec_.mapped_kv_pages, kv_reclaim_floor_pages);
+        }
         return spec_.mapped_kv_pages;
+    }
+    bool wants_kv_reclaim() const override {
+        return kv_reclaim_floor_pages > 0 && spec_.mapped_kv_pages > kv_reclaim_floor_pages;
     }
 
     void reset_state() override {
@@ -397,6 +403,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::function<void(int32_t, const models::SlotSampling&)> on_sample_slot_logits;
     std::function<void(const models::BatchRequest&)> on_step_batch;
     int grow_kv_pages_cap = 0;
+    int kv_reclaim_floor_pages = 0;
     std::function<void(models::SlotRef, models::SlotRef)> on_copy_slot;
     std::function<void(int32_t, const Sampling&, std::span<const int32_t>)> on_set_slot_modifiers;
     std::mutex record_mu_;
@@ -4644,6 +4651,54 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
 
 }  // namespace
 
+void test_loop_idle_kv_reclaim_restores_runtime_and_pool() {
+    const auto sink = [](std::span<const int32_t>) { return true; };
+    auto make_prompt = [](int len, int32_t base) {
+        std::vector<int32_t> ids(static_cast<std::size_t>(len));
+        for (int i = 0; i < len; ++i) ids[static_cast<std::size_t>(i)] = base + (i % 97);
+        return ids;
+    };
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 1,
+                                 .recommended_max_slots = 1,
+                                 .max_kv_pages = 64,
+                                 .mapped_kv_pages = 8,
+                                 .checkpoint_slots = 0};
+    FakeBatchRuntime runtime(spec, 4096);
+    runtime.init_batch_pool({1, 64, 8, 0, 0});
+    runtime.kv_reclaim_floor_pages = 8;
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 256;
+    engine::Loop loop(runtime, nullptr, nullptr, cfg);
+    const auto settle = [&](int want_pages) {
+        for (int i = 0; i < 200 && loop.kv_pool().stats().mapped_pages != want_pages; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+
+    const GenerateStats long_req =
+        loop.generate(Prompt{.ids = make_prompt(600, 10)}, 2, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(long_req.generated_tokens, 2);
+    SEPPIA_TEST_CHECK(runtime.batch_spec().mapped_kv_pages > 8);
+    SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, runtime.batch_spec().mapped_kv_pages);
+
+    const GenerateStats short_req =
+        loop.generate(Prompt{.ids = make_prompt(20, 500)}, 2, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(short_req.generated_tokens, 2);
+    settle(8);
+    SEPPIA_TEST_EQ(runtime.batch_spec().mapped_kv_pages, 8);
+    SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, 8);
+    loop.kv_pool().verify_invariants();
+
+    const GenerateStats again =
+        loop.generate(Prompt{.ids = make_prompt(600, 10)}, 2, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(again.generated_tokens, 2);
+    SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, runtime.batch_spec().mapped_kv_pages);
+    loop.kv_pool().verify_invariants();
+}
+
 int main() {
     return seppia::test::run("engine_loop", [] {
         test_select_head_path_crossover();
@@ -4682,5 +4737,6 @@ int main() {
         test_loop_tier_restore_kv_grow_budget();
         test_loop_split_classification_dedup_mod16_and_mid_ladder();
         test_loop_host_and_disk_async_bg_park_and_fast_stop();
+        test_loop_idle_kv_reclaim_restores_runtime_and_pool();
     });
 }

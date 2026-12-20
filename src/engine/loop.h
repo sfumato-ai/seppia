@@ -240,6 +240,8 @@ class Loop {
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
     GrammarAsyncWorker& ensure_grammar_worker();
     void release_idle_slot0() noexcept;
+    void sync_kv_pool_to_runtime();
+    void reclaim_idle_kv();
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
     void worker_main() noexcept;
@@ -341,6 +343,8 @@ class Loop {
     std::vector<std::unique_ptr<ActiveReq>> active_;
 
     IdleSlot0 idle_slot0_{};
+    int idle_reclaim_checked_pages_ = -1;
+    int idle_reclaim_checked_keep_ = -1;
     double measured_prefill_tok_s_ = 0.0;
     int prefill_chunks_since_decode_ = 0;
     bool burst_idle_ = true;

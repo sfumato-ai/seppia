@@ -1,6 +1,7 @@
 #include "engine/loop.h"
 
 #include "core/check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 
@@ -290,6 +291,18 @@ void Loop::worker_main() noexcept {
     } catch (...) {
     }
     for (;;) {
+        bool idle = false;
+        {
+            std::lock_guard lock(mu_);
+            idle = active_.empty() && waiting_.empty() && control_cmds_.empty() && !stopping_;
+        }
+        if (idle) {
+            try {
+                reclaim_idle_kv();
+            } catch (...) {
+                log::warn("kv reclaim on idle failed; keeping the grown KV mapping");
+            }
+        }
         {
             std::unique_lock lock(mu_);
             cv_.wait(lock, [&] {
@@ -335,6 +348,47 @@ void Loop::worker_main() noexcept {
     }
 }
 
+namespace {
+constexpr int k_idle_reclaim_keep_ratio = 4;
+}
+
+void Loop::sync_kv_pool_to_runtime() {
+    const int runtime_pages = runtime_.batch_spec().mapped_kv_pages;
+    const int pool_pages = kv_pool_.stats().mapped_pages;
+    if (pool_pages > runtime_pages) {
+        (void)kv_pool_.evict_cached_above(runtime_pages);
+        (void)kv_pool_.shrink_mapped(runtime_pages);
+    } else if (pool_pages < runtime_pages) {
+        (void)kv_pool_.grow_mapped(runtime_pages);
+    }
+}
+
+void Loop::reclaim_idle_kv() {
+    const int mapped = kv_pool_.stats().mapped_pages;
+    int keep_pages = 0;
+    if (idle_slot0_.active) {
+        const std::vector<int32_t> held = kv_pool_.slot_pages(0);
+        if (static_cast<int>(held.size()) * k_idle_reclaim_keep_ratio >= mapped) {
+            for (const int32_t pid : held) keep_pages = std::max(keep_pages, pid + 1);
+        }
+    }
+    if (keep_pages >= mapped || (mapped == idle_reclaim_checked_pages_ &&
+                                 keep_pages == idle_reclaim_checked_keep_)) {
+        return;
+    }
+    idle_reclaim_checked_pages_ = mapped;
+    idle_reclaim_checked_keep_ = keep_pages;
+    if (!runtime_.wants_kv_reclaim()) return;
+    if (ops_.drain_stream) ops_.drain_stream();
+    discard_pending_batch_draft();
+    if (keep_pages == 0) release_idle_slot0();
+    (void)kv_pool_.evict_cached_above(keep_pages);
+    const int floor_pages = kv_pool_.shrink_mapped(keep_pages);
+    (void)runtime_.shrink_kv_pages(floor_pages);
+    sync_kv_pool_to_runtime();
+    idle_reclaim_checked_pages_ = kv_pool_.stats().mapped_pages;
+}
+
 void Loop::handle_control_cmds() {
     std::shared_ptr<ControlCmd> cmd;
     {
@@ -354,6 +408,7 @@ void Loop::handle_control_cmds() {
                 spec_gate_.reset_all();
                 kv_pool_.evict_cached_above(0);
                 runtime_.reset_state();
+                sync_kv_pool_to_runtime();
                 runtime_.clear_caches();
                 if (drafter_ != nullptr) {
                     drafter_->reset(runtime_.stream());

@@ -208,6 +208,7 @@ class ModelRuntime {
         return batch_spec().mapped_kv_pages;
     }
     virtual void reset_state() = 0;
+    virtual bool wants_kv_reclaim() const { return false; }
     virtual void reset_slot(int32_t slot_id) {
         if (slot_id == 0) reset_state();
     }
