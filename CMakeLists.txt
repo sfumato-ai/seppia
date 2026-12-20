@@ -1032,6 +1032,13 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu bench_suite tests/cpu/cli_bench_suite.cpp seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_bench_suite PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/bench_suite.cpp")
   seppia_add_test(cpu cli_ppl tests/cpu/cli_ppl.cpp seppia_core_host nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu cli_banner tests/cpu/cli_banner.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
+  target_sources(test_cli_banner PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/banner.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/sfumato_ui.cpp"
+  )
   seppia_add_test(cpu cli_hud tests/cpu/cli_hud.cpp seppia_core_host seppia_serve)
   target_sources(test_cli_hud PRIVATE
     "${PROJECT_SOURCE_DIR}/src/cli/sfumato_ui.cpp"

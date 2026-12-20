@@ -1,0 +1,461 @@
+#include "cli/args.h"
+#include "cli/banner.h"
+#include "cli/doctor.h"
+#include "cli/plan_core.h"
+#include "cli/sfumato_ui.h"
+#include "core/safetensors.h"
+#include "models/common/spec/auto_budget.h"
+#include "seppia/draft.h"
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/memory_plan.h"
+#include "test_support.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstddef>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+
+constexpr std::size_t k_gib = std::size_t{1} << 30;
+
+bool is_pure_ascii(std::string_view text) {
+    for (unsigned char c : text) {
+        if (c == '\x1b' || c >= 0x80) return false;
+    }
+    return true;
+}
+
+std::string strip_ansi(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] == '\x1b' && i + 1 < text.size() && text[i + 1] == '[') {
+            i += 2;
+            while (i < text.size() && !(text[i] >= '@' && text[i] <= '~')) ++i;
+            if (i < text.size()) ++i;
+            continue;
+        }
+        out += text[i++];
+    }
+    return out;
+}
+
+std::vector<std::string> split_lines(std::string_view text) {
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            lines.emplace_back(text.substr(pos));
+            break;
+        }
+        lines.emplace_back(text.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+LiveStats make_pro6000_resident_stats() {
+    LiveStats s{};
+    s.model_id = "NemoChonk-95B";
+    s.gpu_name = "NVIDIA RTX PRO 6000";
+    s.gpu_cc = 120;
+    s.gpu_has_sm120a = true;
+    s.gpu_sms = 188;
+    s.mem_bw_gbps = 1792;
+    s.vram_total_bytes = 96 * k_gib;
+    s.vram_used_bytes = 58 * k_gib;
+    s.ready_s = 3.4;
+    s.dense_summary = "mxfp4";
+    s.resident_layers = 40;
+    s.total_layers = 40;
+    s.kv_format = kv::Format::k8v4;
+    s.max_ctx_tokens = 131072;
+    s.drafter = draft::Kind::hybrid;
+    s.drafter_is_auto = true;
+    s.drafter_label = "Tree-DFlash2 (bf16 \xc2\xb7 T<=8 auto) + Suffix";
+    return s;
+}
+
+LiveStats make_4090_spilled_stats() {
+    LiveStats s{};
+    s.model_id = "NemoChonk-95B";
+    s.gpu_name = "NVIDIA GeForce RTX 4090";
+    s.gpu_cc = 89;
+    s.gpu_has_sm120a = false;
+    s.gpu_sms = 128;
+    s.mem_bw_gbps = 1008;
+    s.vram_total_bytes = 24 * k_gib;
+    s.vram_used_bytes = 22 * k_gib;
+    s.ready_s = 4.1;
+    s.dense_summary = "ud-q4_k_xl";
+    s.resident_layers = 14;
+    s.total_layers = 40;
+    s.spill.is_active = true;
+    s.kv_format = kv::Format::k8v4;
+    s.max_ctx_tokens = 65536;
+    s.drafter = draft::Kind::hybrid;
+    s.drafter_is_auto = true;
+    s.drafter_label = "Adaptive MTP-2 (q4 \xc2\xb7 auto) + Suffix";
+    s.parking.host = tier::Usage{.slots_used = 0, .used_bytes = 0, .budget_bytes = 32 * k_gib};
+    return s;
+}
+
+void test_resident_pro6000_banner() {
+    const LiveStats stats = make_pro6000_resident_stats();
+    const std::string ver(cli::k_version);
+
+    const std::string tty = cli::format_banner(stats, "http://127.0.0.1:8080", true);
+    SEPPIA_TEST_CHECK(tty.find(cli::palette::bone_bold) != std::string::npos);
+    SEPPIA_TEST_CHECK(tty.find(cli::palette::smoke500) != std::string::npos);
+    SEPPIA_TEST_CHECK(tty.find(cli::palette::smoke400) != std::string::npos);
+    SEPPIA_TEST_CHECK(tty.find(cli::palette::bone100) != std::string::npos);
+    SEPPIA_TEST_CHECK(tty.find(cli::palette::reset) != std::string::npos);
+
+    const std::vector<std::string> tty_lines = split_lines(strip_ansi(tty));
+    SEPPIA_TEST_EQ(tty_lines.size(), std::size_t{6});
+    SEPPIA_TEST_EQ(
+        tty_lines[0],
+        "  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "sfumato \xc2\xb7 seppia v" + ver + "  ready in 3.4 s");
+    SEPPIA_TEST_EQ(
+        tty_lines[1],
+        "   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "model      NemoChonk-95B \xc2\xb7 MXFP4 \xc2\xb7 kv k8v4 \xc2\xb7 resident (40/40)");
+    SEPPIA_TEST_EQ(
+        tty_lines[2],
+        "  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "gpu        RTX PRO 6000 (sm_120a, 96.0 GB \xc2\xb7 1.8 TB/s) \xc2\xb7 131,072 tok");
+    SEPPIA_TEST_EQ(
+        tty_lines[3],
+        "   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "drafter    Tree-DFlash2 (bf16 \xc2\xb7 T\xe2\x89\xa4" "8 auto) + Suffix \xc2\xb7 parking off");
+    SEPPIA_TEST_EQ(
+        tty_lines[4],
+        "  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "listen     http://127.0.0.1:8080");
+    SEPPIA_TEST_EQ(
+        tty_lines[5],
+        "               license    BUSL-1.1 (free < $1M) \xc2\xb7 enterprise@scrapegraphai.com");
+
+    const std::string ascii = cli::format_banner(stats, "http://127.0.0.1:8080", false);
+    SEPPIA_TEST_CHECK(is_pure_ascii(ascii));
+    const std::vector<std::string> ascii_lines = split_lines(ascii);
+    SEPPIA_TEST_EQ(ascii_lines.size(), std::size_t{6});
+    SEPPIA_TEST_EQ(ascii_lines[0],
+                   "  . : = +###   sfumato - seppia v" + ver + "  ready in 3.4 s");
+    SEPPIA_TEST_EQ(
+        ascii_lines[1],
+        "   : = +####   model      NemoChonk-95B | MXFP4 | kv k8v4 | resident (40/40)");
+    SEPPIA_TEST_EQ(
+        ascii_lines[2],
+        "  . : = +###   gpu        RTX PRO 6000 (sm_120a, 96.0 GB | 1.8 TB/s) | 131,072 tok");
+    SEPPIA_TEST_EQ(
+        ascii_lines[3],
+        "   : = +####   drafter    Tree-DFlash2 (bf16 | T<=8 auto) + Suffix | parking off");
+    SEPPIA_TEST_EQ(ascii_lines[4], "  . : = +###   listen     http://127.0.0.1:8080");
+    SEPPIA_TEST_EQ(
+        ascii_lines[5],
+        "               license    BUSL-1.1 (free < $1M) | enterprise@scrapegraphai.com");
+}
+
+void test_spilled_4090_banner() {
+    const LiveStats stats = make_4090_spilled_stats();
+    const std::string ver(cli::k_version);
+
+    const std::string tty = cli::format_banner(stats, "http://127.0.0.1:8080", true);
+    const std::vector<std::string> tty_lines = split_lines(strip_ansi(tty));
+    SEPPIA_TEST_EQ(tty_lines.size(), std::size_t{6});
+    SEPPIA_TEST_EQ(
+        tty_lines[0],
+        "  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "sfumato \xc2\xb7 seppia v" + ver + "  ready in 4.1 s");
+    SEPPIA_TEST_EQ(
+        tty_lines[1],
+        "   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "model      NemoChonk-95B \xc2\xb7 UD-Q4_K_XL \xc2\xb7 kv k8v4 \xc2\xb7 spilled (14/40 VRAM)");
+    SEPPIA_TEST_EQ(
+        tty_lines[2],
+        "  \xc2\xb7 \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "gpu        RTX 4090 (sm_89, 24.0 GB \xc2\xb7 1.0 TB/s) \xc2\xb7 65,536 tok");
+    SEPPIA_TEST_EQ(
+        tty_lines[3],
+        "   \xe2\x96\x91 \xe2\x96\x92 \xe2\x96\x93\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88   "
+        "drafter    Adaptive MTP-2 (q4 \xc2\xb7 auto) + Suffix \xc2\xb7 parking 32.0 GB");
+
+    const std::string ascii = cli::format_banner(stats, "http://127.0.0.1:8080", false);
+    SEPPIA_TEST_CHECK(is_pure_ascii(ascii));
+    SEPPIA_TEST_CHECK(ascii.find("spilled (14/40 VRAM)") != std::string::npos);
+    SEPPIA_TEST_CHECK(ascii.find("RTX 4090 (sm_89, 24.0 GB | 1.0 TB/s) | 65,536 tok") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(ascii.find("Adaptive MTP-2 (q4 | auto) + Suffix | parking 32.0 GB") !=
+                      std::string::npos);
+}
+
+void test_dense_16g_embed_host_and_sub_tb_bw() {
+    LiveStats stats{};
+    stats.model_id = "Dense-27B";
+    stats.gpu_name = "NVIDIA GeForce RTX 4080";
+    stats.gpu_cc = 89;
+    stats.mem_bw_gbps = 716;
+    stats.vram_total_bytes = 16 * k_gib;
+    stats.ready_s = 1.9;
+    stats.dense_summary = "int4";
+    stats.resident_layers = 32;
+    stats.total_layers = 32;
+    stats.embed_on_host = true;
+    stats.kv_format = kv::Format::int8;
+    stats.max_ctx_tokens = 32768;
+    stats.drafter = draft::Kind::suffix;
+    stats.drafter_label = "Suffix (auto)";
+
+    const std::string tty = strip_ansi(cli::format_banner(stats, "http://127.0.0.1:8080", true));
+    SEPPIA_TEST_CHECK(tty.find("Dense-27B \xc2\xb7 INT4 \xc2\xb7 kv int8 \xc2\xb7 resident (32/32, embed host)") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(tty.find("RTX 4080 (sm_89, 16.0 GB \xc2\xb7 716 GB/s) \xc2\xb7 32,768 tok") !=
+                      std::string::npos);
+
+    const std::string ascii = cli::format_banner(stats, "", false);
+    SEPPIA_TEST_CHECK(is_pure_ascii(ascii));
+    SEPPIA_TEST_CHECK(ascii.find("resident (32/32, embed host)") != std::string::npos);
+    SEPPIA_TEST_CHECK(ascii.find("716 GB/s") != std::string::npos);
+    SEPPIA_TEST_CHECK(ascii.find("listen") == std::string::npos);
+    SEPPIA_TEST_EQ(split_lines(ascii).size(), std::size_t{5});
+}
+
+void test_user_override_and_spec_off() {
+    draft::AutoSpecInput user_in{};
+    user_in.mem_bw_gbps = 1792.0;
+    user_in.vram_total_bytes = 96 * k_gib;
+    user_in.vram_headroom_bytes = 20 * k_gib;
+    user_in.num_experts = 512;
+    user_in.top_k = 8;
+    user_in.drafter_kind = draft::Kind::hybrid;
+    user_in.has_dflash2_checkpoint = true;
+    user_in.checkpoint_block_size = 8;
+    user_in.model_max_verify_nodes = 8;
+    user_in.weight_format_explicit = true;
+    user_in.explicit_weight_format = weights::DenseFormat::int8;
+    user_in.max_tokens_explicit = true;
+    user_in.explicit_max_tokens = 5;
+    const draft::AutoSpecPlan user_plan = draft::solve_auto_spec_budget(user_in);
+    SEPPIA_TEST_CHECK(!user_plan.is_auto);
+
+    LiveStats stats = make_pro6000_resident_stats();
+    stats.drafter_is_auto = user_plan.is_auto;
+    stats.drafter_label = user_plan.summary_label;
+    const std::string tty_user =
+        strip_ansi(cli::format_banner(stats, "http://127.0.0.1:8080", true));
+    SEPPIA_TEST_CHECK(tty_user.find("DFlash2 (int8 \xc2\xb7 T\xe2\x89\xa4" "6 user) + Suffix") !=
+                      std::string::npos);
+    const std::string ascii_user = cli::format_banner(stats, "http://127.0.0.1:8080", false);
+    SEPPIA_TEST_CHECK(is_pure_ascii(ascii_user));
+    SEPPIA_TEST_CHECK(ascii_user.find("DFlash2 (int8 | T<=6 user) + Suffix") != std::string::npos);
+
+    LiveStats off_user = make_pro6000_resident_stats();
+    off_user.drafter = draft::Kind::none;
+    off_user.drafter_is_auto = false;
+    off_user.drafter_label.clear();
+    const std::string tty_off_user =
+        strip_ansi(cli::format_banner(off_user, "http://127.0.0.1:8080", true));
+    SEPPIA_TEST_CHECK(tty_off_user.find("drafter    off (user) \xc2\xb7 parking off") !=
+                      std::string::npos);
+
+    LiveStats off_auto = off_user;
+    off_auto.drafter_is_auto = true;
+    const std::string ascii_off_auto = cli::format_banner(off_auto, "http://127.0.0.1:8080", false);
+    SEPPIA_TEST_CHECK(is_pure_ascii(ascii_off_auto));
+    SEPPIA_TEST_CHECK(ascii_off_auto.find("drafter    off | parking off") != std::string::npos);
+}
+
+void test_no_color_env() {
+    {
+        test::ScopedEnv clear_no_color("NO_COLOR", nullptr);
+        SEPPIA_TEST_CHECK(cli::banner_uses_colour(true));
+        SEPPIA_TEST_CHECK(!cli::banner_uses_colour(false));
+    }
+    {
+        test::ScopedEnv set_no_color("NO_COLOR", "1");
+        SEPPIA_TEST_CHECK(!cli::banner_uses_colour(true));
+        SEPPIA_TEST_CHECK(!cli::banner_uses_colour(false));
+        const std::string out = cli::format_banner(make_pro6000_resident_stats(),
+                                                   "http://127.0.0.1:8080",
+                                                   cli::banner_uses_colour(true));
+        SEPPIA_TEST_CHECK(is_pure_ascii(out));
+        SEPPIA_TEST_CHECK(out.find('\x1b') == std::string::npos);
+    }
+}
+
+void test_summarize_residency() {
+    gpu::MemoryPlan res_plan{};
+    res_plan.has_spilled_experts = false;
+    const gpu::ResidencySummary r_full = gpu::summarize_residency(res_plan, 40, 512);
+    SEPPIA_TEST_EQ(r_full.resident_layers, 40);
+    SEPPIA_TEST_EQ(r_full.total_layers, 40);
+    SEPPIA_TEST_CHECK(!r_full.is_spilled);
+    SEPPIA_TEST_CHECK(r_full.resident_ratio > 0.999);
+
+    gpu::MemoryPlan spill_plan{};
+    spill_plan.has_spilled_experts = true;
+    for (int l = 0; l < 40; ++l) {
+        spill_plan.expert_layers.push_back(gpu::LayerExpertPlan{
+            .layer = l,
+            .primary_vram_slots = 179,
+            .ram_slots = 333,
+        });
+    }
+    const gpu::ResidencySummary r_spill = gpu::summarize_residency(spill_plan, 40, 512);
+    SEPPIA_TEST_EQ(r_spill.resident_layers, 14);
+    SEPPIA_TEST_EQ(r_spill.total_layers, 40);
+    SEPPIA_TEST_CHECK(r_spill.is_spilled);
+    SEPPIA_TEST_CHECK(r_spill.resident_ratio > 0.34 && r_spill.resident_ratio < 0.36);
+
+    gpu::MemoryPlan near_full{};
+    near_full.has_spilled_experts = true;
+    for (int l = 0; l < 40; ++l) {
+        near_full.expert_layers.push_back(gpu::LayerExpertPlan{
+            .layer = l,
+            .primary_vram_slots = 511,
+            .ram_slots = 1,
+        });
+    }
+    const gpu::ResidencySummary r_near = gpu::summarize_residency(near_full, 40, 512);
+    SEPPIA_TEST_EQ(r_near.resident_layers, 39);
+    SEPPIA_TEST_EQ(r_near.total_layers, 40);
+}
+
+void test_plan_cli_json_and_text_fields() {
+    test::TempDir tmp("seppia_wave_f_plan");
+    const auto model_dir = tmp.child("dense_model");
+    test::write_text_file(
+        model_dir / "config.json",
+        R"({"model_type":"gemma4","hidden_size":1536,"num_hidden_layers":12,"num_attention_heads":8,
+            "num_key_value_heads":2,"head_dim":256,"intermediate_size":6144,"vocab_size":262144})");
+    const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
+    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
+                                      dummy_embed};
+    safetensors::write_file(model_dir / "model.safetensors", std::span(&wt, 1));
+
+    const auto dflash_dir = model_dir / "dflash2";
+    test::write_text_file(
+        dflash_dir / "config.json",
+        R"({"architectures":["DFlash2DraftModel"],"hidden_size":1536,"intermediate_size":3072,
+            "num_hidden_layers":4,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":256,
+            "vocab_size":262144,"num_target_layers":12,
+            "dflash_config":{"block_size":8,"mask_token_id":0,"target_layer_ids":[0,4,8,11]}})");
+    const safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {16, 16}, dummy_embed};
+    safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dwt, 1));
+
+    auto make_hw = [](const Options&) {
+        gpu::DeviceSnapshot dev{};
+        dev.device_id = 0;
+        dev.total_vram_bytes = 96 * k_gib;
+        dev.cuda_free_bytes = 92 * k_gib;
+        dev.is_blas_prewarmed = true;
+        dev.facts.cc_major = 12;
+        dev.facts.cc_minor = 0;
+        dev.facts.sms = 188;
+        dev.facts.vram_bytes = 96 * k_gib;
+        dev.facts.mem_bw_gbps = 1792;
+        dev.facts.has_fp8 = true;
+        dev.facts.has_pdl = true;
+        dev.facts.has_block_scaled_mma = true;
+        dev.facts.has_l2_evict_first = true;
+        dev.facts.has_coop_launch = true;
+
+        gpu::HostSnapshot host{};
+        host.mem.total_bytes = 128 * k_gib;
+        host.mem.available_bytes = 96 * k_gib;
+        host.mem.commit_available_bytes = 96 * k_gib;
+        host.pin_limit_bytes = 64 * k_gib;
+        host.pin_headroom_bytes = k_gib;
+        host.page_bytes = 4096;
+        return cli::PlanHardware{{dev}, host};
+    };
+
+    auto run_cli = [&](std::vector<std::string> args) {
+        std::ostringstream out;
+        std::ostringstream err;
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& a : args) argv.push_back(a.data());
+        const int rc =
+            cli::run_plan(static_cast<int>(argv.size()), argv.data(), make_hw, out, err);
+        SEPPIA_TEST_EQ(rc, 0);
+        return out.str();
+    };
+
+    const auto j_auto = nlohmann::json::parse(run_cli({"seppia", model_dir.string(), "--json"}));
+    SEPPIA_TEST_CHECK(j_auto.at("is_feasible").get<bool>());
+    SEPPIA_TEST_EQ(j_auto.at("mem_bw_gbps").get<std::size_t>(), std::size_t{1792});
+    SEPPIA_TEST_EQ(j_auto.at("resident_layers").get<int>(), 12);
+    SEPPIA_TEST_EQ(j_auto.at("total_layers").get<int>(), 12);
+    SEPPIA_TEST_CHECK(j_auto.at("resident_ratio").get<double>() > 0.999);
+    SEPPIA_TEST_CHECK(j_auto.contains("spec"));
+    SEPPIA_TEST_EQ(j_auto.at("spec").at("kind").get<std::string>(), std::string("hybrid"));
+    SEPPIA_TEST_CHECK(j_auto.at("spec").at("is_auto").get<bool>());
+    SEPPIA_TEST_CHECK(j_auto.at("spec").at("max_verify_nodes").get<int>() >= 8);
+    SEPPIA_TEST_CHECK(
+        j_auto.at("spec").at("summary").get<std::string>().find("Tree-DFlash2") !=
+        std::string::npos);
+
+    const std::string text_auto = run_cli({"seppia", model_dir.string()});
+    SEPPIA_TEST_CHECK(is_pure_ascii(text_auto));
+    SEPPIA_TEST_CHECK(text_auto.find("residency: resident (12/12)") != std::string::npos);
+    SEPPIA_TEST_CHECK(text_auto.find("bw=1.8 TB/s") != std::string::npos);
+    SEPPIA_TEST_CHECK(text_auto.find("spec: Tree-DFlash2") != std::string::npos);
+
+    const auto j_off = nlohmann::json::parse(
+        run_cli({"seppia", model_dir.string(), "--drafter", "none", "--json"}));
+    SEPPIA_TEST_EQ(j_off.at("spec").at("kind").get<std::string>(), std::string("none"));
+    SEPPIA_TEST_CHECK(!j_off.at("spec").at("is_auto").get<bool>());
+    const std::string text_off = run_cli({"seppia", model_dir.string(), "--drafter", "none"});
+    SEPPIA_TEST_CHECK(text_off.find("spec: off (user)") != std::string::npos);
+}
+
+void test_doctor_bandwidth_and_sm120a() {
+    cli::DoctorReport r{};
+    r.version = std::string(cli::k_version);
+    r.build = cli::BuildInfo::from(13040, true);
+    r.cuda_ok = true;
+    r.gpu_name = "RTX PRO 6000";
+    r.cc = 120;
+    r.has_sm120a = true;
+    r.support_status = "supported";
+    r.vram_free_bytes = 92 * k_gib;
+    r.vram_total_bytes = 96 * k_gib;
+    r.mem_bw_gbps = 1792;
+    r.ram_total_bytes = 128 * k_gib;
+    r.ram_avail_bytes = 96 * k_gib;
+
+    const std::string plain = cli::format_doctor_text(r, false);
+    SEPPIA_TEST_CHECK(is_pure_ascii(plain));
+    SEPPIA_TEST_CHECK(plain.find("RTX PRO 6000 (sm_120a) | 92.0 GB / 96.0 GB free | supported | 1.8 TB/s") !=
+                      std::string::npos);
+
+    const std::string col = strip_ansi(cli::format_doctor_text(r, true));
+    SEPPIA_TEST_CHECK(col.find("RTX PRO 6000 (sm_120a) \xc2\xb7 92.0 GB / 96.0 GB free \xc2\xb7 supported \xc2\xb7 1.8 TB/s") !=
+                      std::string::npos);
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("cli_banner", [] {
+        test_resident_pro6000_banner();
+        test_spilled_4090_banner();
+        test_dense_16g_embed_host_and_sub_tb_bw();
+        test_user_override_and_spec_off();
+        test_no_color_env();
+        test_summarize_residency();
+        test_plan_cli_json_and_text_fields();
+        test_doctor_bandwidth_and_sm120a();
+    });
+}
