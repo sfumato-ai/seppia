@@ -199,6 +199,42 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
             }
         }
         pdl_trigger();
+    } else if constexpr (BT <= 2) {
+        __shared__ float sm[Warps][16][BT * 8];
+#pragma unroll
+        for (int bt = 0; bt < BT; ++bt) {
+            const int t0 = bt * 8 + 2 * gth;
+            sm[wid][gid][t0] = acc[bt][0];
+            sm[wid][gid][t0 + 1] = acc[bt][1];
+            sm[wid][gid + 8][t0] = acc[bt][2];
+            sm[wid][gid + 8][t0 + 1] = acc[bt][3];
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const int lr = tid >> 3;
+            const int tm = tid & 7;
+            const int gr = row0 + lr;
+            if (gr < rows) {
+#pragma unroll 1
+                for (int bt = 0; bt < BT; ++bt) {
+                    const int lm = bt * 8 + tm;
+                    if (lm < loc_m) {
+                        float s = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < Warps; ++w) s += sm[w][lr][lm];
+                        const std::size_t idx =
+                            static_cast<std::size_t>(m_off + lm) * static_cast<std::size_t>(rows) +
+                            static_cast<std::size_t>(gr);
+                        if constexpr (OutF32) {
+                            static_cast<float*>(out)[idx] = round_bf16(s);
+                        } else {
+                            store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
+                        }
+                    }
+                }
+            }
+        }
+        pdl_trigger();
     } else {
         __shared__ float sm[Warps][16][8];
 #pragma unroll
@@ -225,8 +261,6 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
                         static_cast<std::size_t>(gr);
                     if constexpr (OutF32) {
                         static_cast<float*>(out)[idx] = round_bf16(s);
-                    } else if constexpr (BT <= 2) {
-                        store_dense_bf16(static_cast<uint16_t*>(out), idx, s, epi);
                     } else {
                         (void)epi;
                         static_cast<uint16_t*>(out)[idx] = f32_to_bf16_bits(s);

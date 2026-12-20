@@ -29,6 +29,7 @@ gqa_compact_kv_kernel(GqaCompactKv args, const TreeCommit* __restrict__ commit_d
     auto* const kc = static_cast<ElemT*>(args.k_cache[layer]);
     auto* const vc = static_cast<ElemT*>(args.v_cache[layer]);
     void* const aux_raw = (AuxKind != 0) ? args.aux_cache[layer] : nullptr;
+#pragma unroll 1
     for (int i = 1; i < n; ++i) {
         const int src_tok = static_cast<int>(commit_dev->path[i]);
         if (src_tok == i) continue;
