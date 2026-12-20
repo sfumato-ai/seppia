@@ -137,12 +137,14 @@ BatchSpec Qwen35Runtime::batch_spec() const noexcept {
         static_cast<std::size_t>(std::max(1, state_->max_pages_per_slot)) * sizeof(int32_t);
     s.checkpoint_bytes =
         s.slot_state_bytes > (sampler_b + bt_b) ? (s.slot_state_bytes - sampler_b - bt_b) : 0;
-    s.max_neural_spec_slots = 32;
+    s.max_neural_spec_slots =
+        (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
     s.max_suffix_spec_slots = k_max_active_slots;
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : k_max_spec_verify_rows;
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         s.max_slots = std::min(s.max_slots, k_spill_max_decode_rows);
+        s.max_neural_spec_slots = std::min(s.max_neural_spec_slots, s.max_slots);
         s.max_suffix_spec_slots = std::min(s.max_suffix_spec_slots, k_spill_max_decode_rows);
         s.max_spec_verify_rows = std::min(s.max_spec_verify_rows, k_spill_max_decode_rows);
     }

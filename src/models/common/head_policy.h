@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernels/head/pruned_unembed.h"
+
 #include <cstdint>
 
 namespace seppia::models {
@@ -14,8 +16,8 @@ enum class HeadPath : uint8_t {
 struct HeadQuery {
     int m = 1;
     int top_k = 0;
-    int pruned_max_m = 8;
-    int pruned_max_k = 64;
+    int pruned_max_m = kernels::head::pruned::k_max_rows;
+    int pruned_max_k = kernels::head::pruned::k_max_top_k;
     bool has_pruned = false;
     bool has_s8tc_q6k = false;
 };

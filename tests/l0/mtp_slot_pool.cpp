@@ -1,0 +1,303 @@
+#include "core/arena.h"
+#include "core/check.h"
+#include "core/cuda_check.h"
+#include "core/stream.h"
+#include "models/common/hybrid.h"
+#include "models/common/spec/mtp_pool.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <numeric>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+using namespace seppia::models;
+
+void test_paged_pool_and_gather(cudaStream_t s) {
+    MtpSlotPoolSpec spec{};
+    spec.max_slots = 32;
+    spec.min_slots = 2;
+    spec.slot0_ctx_tokens = 256;
+    spec.extra_slot_ctx_tokens = 128;
+    spec.slot0_planes = MtpPlaneBytes{
+        .k_bytes = 256u * 512u,
+        .v_bytes = 256u * 512u,
+        .aux_bytes = 256u * 32u,
+        .extra_plane_bytes = 256u * 128u,
+    };
+    spec.extra_planes = MtpPlaneBytes{
+        .k_bytes = 128u * 512u,
+        .v_bytes = 128u * 512u,
+        .aux_bytes = 128u * 32u,
+        .extra_plane_bytes = 128u * 128u,
+    };
+    spec.pending_h_bytes = 64u * sizeof(uint16_t);
+    spec.extra_vram_budget_bytes = std::size_t{64} << 20;
+    spec.paged_kv = true;
+    spec.kv_page_tokens = 16;
+
+    MtpSlotPool pool;
+    pool.init(spec, 6, std::numeric_limits<std::size_t>::max(), s);
+    SEPPIA_CHECK(pool.initialized() && pool.slot_count() == 6, "paged pool count");
+    SEPPIA_CHECK(pool.slot_caps().max_neural_slots == 6, "paged pool caps");
+    SEPPIA_CHECK(pool.block_tables_dev() != nullptr, "paged pool block tables");
+    SEPPIA_CHECK(pool.slot0_pages() == 16 && pool.extra_slot_pages() == 8, "paged pool pages");
+    SEPPIA_CHECK(pool.max_pages_per_slot() == 16, "paged pool max pages");
+    SEPPIA_CHECK(pool.k_page_stride_bytes() == 16 * 512, "k page stride");
+    SEPPIA_CHECK(pool.extra_plane_page_stride_bytes() == 16 * 128, "extra plane page stride");
+    SEPPIA_CHECK(pool.slot(0).kv_k == pool.kv_k_slab(), "slot0 k base");
+    SEPPIA_CHECK(pool.slot(0).extra_plane == pool.extra_plane_slab(), "slot0 extra base");
+
+    std::vector<int32_t> bt(static_cast<std::size_t>(6 * 16), 0);
+    CUDA_CHECK(cudaMemcpyAsync(bt.data(), pool.block_tables_dev(), bt.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, s));
+    cuda::sync_download(s);
+    for (int p = 0; p < 16; ++p) SEPPIA_CHECK(bt[static_cast<std::size_t>(p)] == p, "slot0 bt");
+    for (int sid = 1; sid < 6; ++sid) {
+        const int base = 16 + (sid - 1) * 8;
+        for (int p = 0; p < 8; ++p) {
+            SEPPIA_CHECK(bt[static_cast<std::size_t>(sid * 16 + p)] == base + p, "extra bt valid");
+        }
+        for (int p = 8; p < 16; ++p) {
+            SEPPIA_CHECK(bt[static_cast<std::size_t>(sid * 16 + p)] == -1, "extra bt pad");
+        }
+    }
+
+    const int dim = 64;
+    std::vector<uint16_t> h_row(static_cast<std::size_t>(dim), 0);
+    cuda::Arena src_arena(static_cast<std::size_t>(dim) * sizeof(uint16_t));
+    for (int sid = 0; sid < 6; ++sid) {
+        for (int d = 0; d < dim; ++d) {
+            h_row[static_cast<std::size_t>(d)] =
+                static_cast<uint16_t>(__bfloat16_as_ushort(__float2bfloat16_rn(
+                    static_cast<float>(sid * 100 + d))));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(src_arena.data(), h_row.data(),
+                                   static_cast<std::size_t>(dim) * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, s));
+        pool.retain_slot_prefix(sid, 10 + sid, static_cast<const uint16_t*>(src_arena.data()), s);
+        SEPPIA_CHECK(pool.slot(sid).pending_h_pos == 9 + sid, "retain_slot_prefix pos");
+    }
+
+    cuda::Arena gathered_arena(static_cast<std::size_t>(4 * dim) * sizeof(uint16_t));
+    cuda::Arena sid_arena(4u * sizeof(int32_t));
+    const std::array<int32_t, 4> gather_ids{5, 2, -1, 0};
+    CUDA_CHECK(cudaMemcpyAsync(sid_arena.data(), gather_ids.data(), 4u * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, s));
+    hybrid_ops::mtp_gather_slot_hc(
+        reinterpret_cast<const __nv_bfloat16*>(pool.pending_h_table_dev()),
+        static_cast<const int32_t*>(sid_arena.data()), 4, dim,
+        static_cast<__nv_bfloat16*>(gathered_arena.data()), s);
+
+    std::vector<uint16_t> got(static_cast<std::size_t>(4 * dim), 0);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), gathered_arena.data(), got.size() * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, s));
+    cuda::sync_download(s);
+    for (int b = 0; b < 4; ++b) {
+        const int sid = gather_ids[static_cast<std::size_t>(b)];
+        for (int d = 0; d < dim; ++d) {
+            const float expected =
+                (sid < 0) ? 0.0f
+                          : __bfloat162float(__float2bfloat16_rn(
+                                static_cast<float>(sid * 100 + d)));
+            const float actual = __bfloat162float(
+                __ushort_as_bfloat16(got[static_cast<std::size_t>(b * dim + d)]));
+            SEPPIA_CHECK(actual == expected, "mtp_gather_slot_hc mismatch");
+        }
+    }
+
+    pool.zero_slot_kv(3, s);
+    pool.reset_slot(3, s);
+    SEPPIA_CHECK(pool.slot(3).pending_h_pos == -1, "reset_slot pos");
+    pool.retain_slot_prefix(2, 0, nullptr, s);
+    SEPPIA_CHECK(pool.slot(2).pending_h_pos == -1, "retain 0 resets");
+    cuda::sync_download(s);
+}
+
+void test_nonpaged_pool_and_budget(cudaStream_t s) {
+    MtpSlotPoolSpec spec{};
+    spec.max_slots = 16;
+    spec.min_slots = 2;
+    spec.slot0_ctx_tokens = 256;
+    spec.extra_slot_ctx_tokens = 128;
+    spec.slot0_planes = MtpPlaneBytes{
+        .k_bytes = 64u * 1024u,
+        .v_bytes = 64u * 1024u,
+        .aux_bytes = 0,
+        .extra_plane_bytes = 16u * 1024u,
+    };
+    spec.extra_planes = MtpPlaneBytes{
+        .k_bytes = 32u * 1024u,
+        .v_bytes = 32u * 1024u,
+        .aux_bytes = 0,
+        .extra_plane_bytes = 8u * 1024u,
+    };
+    spec.pending_h_bytes = 128u * sizeof(uint16_t);
+    spec.extra_vram_budget_bytes = 256u * 1024u;
+    spec.paged_kv = false;
+
+    MtpSlotPool pool;
+    pool.init(spec, 16, std::size_t{1} << 30, s);
+    SEPPIA_CHECK(pool.slot_count() == 4, "nonpaged budget-capped slots");
+    SEPPIA_CHECK(pool.block_tables_dev() == nullptr, "nonpaged has no block tables");
+    for (int sid = 0; sid < pool.slot_count(); ++sid) {
+        SEPPIA_CHECK(pool.slot(sid).kv_k != nullptr && pool.slot(sid).kv_v != nullptr &&
+                         pool.slot(sid).extra_plane != nullptr &&
+                         pool.slot(sid).pending_h_bf16 != nullptr,
+                     "nonpaged pointers");
+    }
+    pool.zero_slot_kv(1, s);
+    cuda::sync_download(s);
+}
+
+void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
+    MtpSlotPoolSpec spec{};
+    spec.max_slots = 24;
+    spec.min_slots = 2;
+    spec.slot0_ctx_tokens = 256;
+    spec.extra_slot_ctx_tokens = 256;
+    spec.slot0_planes = MtpPlaneBytes{16u * 1024u, 16u * 1024u, 0, 0};
+    spec.extra_planes = MtpPlaneBytes{16u * 1024u, 16u * 1024u, 0, 0};
+    spec.pending_h_bytes = 32u * sizeof(uint16_t);
+    spec.extra_vram_budget_bytes = std::size_t{64} << 20;
+    spec.paged_kv = true;
+    spec.kv_page_tokens = 16;
+
+    MtpSlotPool pool;
+    pool.init(spec, 24, std::numeric_limits<std::size_t>::max(), s);
+    for (int sid = 0; sid < 24; ++sid) {
+        pool.slot(sid).pending_h_pos = 10 + sid;
+    }
+
+    MtpBatchStaging staging;
+    staging.init(s);
+    MtpBatchStaging moved = std::move(staging);
+
+    cuda::Arena step_tok_src(static_cast<std::size_t>(MtpBatchStaging::k_max_batch_slots) *
+                             sizeof(int32_t));
+    for (int b_req : {1, 2, 4, 8, 16, 20}) {
+        std::vector<draft::ProposeSlot> reqs(static_cast<std::size_t>(b_req));
+        for (int i = 0; i < b_req; ++i) {
+            reqs[static_cast<std::size_t>(i)] = draft::ProposeSlot{
+                .slot_id = i,
+                .anchor_token_id = 1000 + i,
+                .token_pos = 11 + i,
+                .max_draft_tokens = 1 + (i % 3),
+            };
+        }
+        const int stride = 4;
+        std::vector<int32_t> out_toks(static_cast<std::size_t>(b_req * stride), -1);
+        std::vector<float> out_confs(static_cast<std::size_t>(b_req * stride), 0.0f);
+        std::vector<int32_t> out_counts(static_cast<std::size_t>(b_req), -1);
+
+        MtpBatchStaging::run_chunked_propose(
+            reqs, out_toks, out_confs, out_counts, stride,
+            [&](std::span<const draft::ProposeSlot> chunk) -> draft::BatchProposeHandle {
+                moved.drain_in_flight(false);
+                const auto fb = moved.filter_slots(chunk, pool, 3);
+                if (fb.active_count == 0) return {};
+                moved.host_params()->in = {};
+                moved.host_params()->in.active_slots = fb.active_count;
+                moved.host_params()->in.exec_slots = fb.exec_slots;
+                moved.host_params()->in.steps = fb.max_effective_steps;
+                moved.upload_inputs(s);
+                for (int step = 0; step < fb.max_effective_steps; ++step) {
+                    std::array<int32_t, MtpBatchStaging::k_max_batch_slots> vals{};
+                    for (int bi = 0; bi < fb.active_count; ++bi) {
+                        const int ri = fb.request_indices[static_cast<std::size_t>(bi)];
+                        vals[static_cast<std::size_t>(bi)] =
+                            chunk[static_cast<std::size_t>(ri)].slot_id * 10 + step + 1;
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(step_tok_src.data(), vals.data(),
+                                               static_cast<std::size_t>(fb.exec_slots) *
+                                                   sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, s));
+                    hybrid_ops::mtp_scatter_draft_step_tokens(
+                        static_cast<const int32_t*>(step_tok_src.data()), fb.exec_slots,
+                        MtpBatchStaging::k_max_steps, step,
+                        moved.device_params()->out.draft_tokens, s);
+                }
+                return moved.launch_d2h_and_build_handle(fb, s);
+            },
+            [&](const draft::BatchProposeHandle& h, std::span<int32_t> tok, std::span<float> conf,
+                std::span<int32_t> cnt) {
+                moved.finish_outputs(h, tok, conf, cnt, stride, 0.8f);
+            });
+
+        for (int i = 0; i < b_req; ++i) {
+            const int expect_cnt = 1 + (i % 3);
+            SEPPIA_CHECK(out_counts[static_cast<std::size_t>(i)] == expect_cnt,
+                         "staged count mismatch");
+            for (int j = 0; j < expect_cnt; ++j) {
+                SEPPIA_CHECK(out_toks[static_cast<std::size_t>(i * stride + j)] == i * 10 + j + 1,
+                             "staged token mismatch");
+                SEPPIA_CHECK(out_confs[static_cast<std::size_t>(i * stride + j)] == 0.8f,
+                             "staged conf mismatch");
+            }
+        }
+    }
+
+    const std::array<draft::ProposeSlot, 1> one{draft::ProposeSlot{
+        .slot_id = 0, .anchor_token_id = 42, .token_pos = 11, .max_draft_tokens = 2}};
+    const auto fb = moved.filter_slots(one, pool, 2);
+    const auto handle = moved.launch_d2h_and_build_handle(fb, s);
+    moved.consume_device_draft(handle);
+    moved.drain_in_flight(false);
+}
+
+void test_zero_vram_leak(cudaStream_t s) {
+    auto run_cycle = [&] {
+        MtpSlotPoolSpec spec{};
+        spec.max_slots = 8;
+        spec.min_slots = 2;
+        spec.slot0_ctx_tokens = 512;
+        spec.extra_slot_ctx_tokens = 256;
+        spec.slot0_planes = MtpPlaneBytes{512u * 512u, 512u * 512u, 512u * 32u, 512u * 128u};
+        spec.extra_planes = MtpPlaneBytes{256u * 512u, 256u * 512u, 256u * 32u, 256u * 128u};
+        spec.pending_h_bytes = 256u * sizeof(uint16_t);
+        spec.paged_kv = true;
+        spec.kv_page_tokens = 16;
+
+        MtpSlotPool pool;
+        pool.init(spec, 8, std::numeric_limits<std::size_t>::max(), s);
+        MtpBatchStaging staging;
+        staging.init(s);
+        staging.upload_inputs(s);
+        staging.drain_in_flight(false);
+    };
+
+    run_cycle();
+    cuda::sync_download(s);
+    std::size_t free_before = 0;
+    std::size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+    for (int iter = 0; iter < 4; ++iter) {
+        run_cycle();
+    }
+    cuda::sync_download(s);
+    std::size_t free_after = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+    SEPPIA_CHECK(free_after == free_before, "MtpSlotPool + MtpBatchStaging VRAM leak detected");
+    std::printf("[mtp_slot_pool] 0-leak verified: delta_free=%lld bytes\n",
+                static_cast<long long>(free_after) - static_cast<long long>(free_before));
+}
+
+}  // namespace
+
+int main() {
+    auto stream = cuda::OwnedStream::create();
+    test_paged_pool_and_gather(stream.get());
+    test_nonpaged_pool_and_budget(stream.get());
+    test_batch_staging_ragged_and_chunked(stream.get());
+    test_zero_vram_leak(stream.get());
+    std::printf("PASS test_mtp_slot_pool\n");
+    return 0;
+}

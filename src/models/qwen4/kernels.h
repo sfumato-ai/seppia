@@ -30,6 +30,10 @@ using hybrid_ops::hc_post_combine;
 using hybrid_ops::hc_post_combine_moe_slots;
 using hybrid_ops::mask_inactive_router_rows;
 using hybrid_ops::mtp_concat_eh_bf16;
+using hybrid_ops::mtp_gather_slot_hc;
+using hybrid_ops::mtp_gather_step_tokens;
+using hybrid_ops::mtp_sample_batch_step_tokens;
+using hybrid_ops::mtp_scatter_draft_step_tokens;
 using hybrid_ops::patch_batch_draft_tokens;
 using hybrid_ops::patch_batch_tree_specs;
 using hybrid_ops::q_extract_rmsnorm;
@@ -152,20 +156,6 @@ void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
                              float eps, float rope_theta, bool prepare_q, bool copy_k,
                              cudaStream_t stream,
                              const kernels::TreeSpec* slot_trees_dev = nullptr);
-
-void mtp_gather_slot_hc(const __nv_bfloat16* pool, const int32_t* slot_ids_dev, int exec_slots,
-                        int hc_dim, __nv_bfloat16* out, cudaStream_t stream);
-
-void mtp_gather_step_tokens(const int32_t* draft_tokens_mat, int exec_slots, int stride,
-                            int src_step, int32_t* out_step_toks, cudaStream_t stream);
-
-void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int stride,
-                                   int dst_step, int32_t* draft_tokens_mat, cudaStream_t stream);
-
-void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_logits, int exec_slots,
-                                  int k_elems, const float* temp_dev, const int32_t* top_k_dev,
-                                  const float* top_p_dev, const uint64_t* seed_dev, int step_idx,
-                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream);
 
 inline constexpr int k_hc_norm_down_max_tokens = 16;
 

@@ -110,10 +110,7 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
     SEPPIA_CHECK(steps >= 0 && steps <= k_max_mtp_steps,
                  "qwen35::mtp: steps exceeds staging cap");
 
-    const int64_t rope_delta =
-        (active_slot_ >= 0 && active_slot_ < k_max_total_slots)
-            ? rt_.runtime_state().rope_pos_delta[static_cast<std::size_t>(active_slot_)]
-            : 0;
+    const int64_t rope_delta = rt_.runtime_state().rope_pos_delta[0];
     for (int i = 0; i < n_kv; ++i) {
         host_step_stage_->kv_toks[i] =
             draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)], image_token_id());
@@ -123,10 +120,11 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
     host_step_stage_->temperature = temperature;
     host_step_stage_->top_p = sampling_top_p_;
     host_step_stage_->seed = seed;
-    host_step_stage_->kv_pos[0] = static_cast<int64_t>(window_.cell_of(kv_pos0));
+    host_step_stage_->kv_pos[0] = static_cast<int64_t>(slot0_window().cell_of(kv_pos0));
     host_step_stage_->kv_pos[1] = static_cast<int64_t>(kv_pos0) + rope_delta;
     for (int j = 0; j < steps; ++j) {
-        host_step_stage_->step_pos[j * 2] = static_cast<int64_t>(window_.cell_of(chain_pos0 + j));
+        host_step_stage_->step_pos[j * 2] =
+            static_cast<int64_t>(slot0_window().cell_of(chain_pos0 + j));
         host_step_stage_->step_pos[j * 2 + 1] = static_cast<int64_t>(chain_pos0 + j) + rope_delta;
     }
 
@@ -146,10 +144,14 @@ void MtpDrafter::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
     if (host_emb_dev != nullptr) {
         emb_out = {const_cast<__nv_bfloat16*>(host_emb_dev), tokens, hidden};
     } else if (rt_.weights().embed_on_host) {
-        nn::Embedding emb{};
-        emb.table = rt_.weights().embed;
-        emb.paths = &rt_.paths();
-        emb_out = emb.forward_host(c, host_tokens);
+        if (c.is_measuring() && host_tokens.empty()) {
+            emb_out = c.alloc<__nv_bfloat16>(tokens, hidden);
+        } else {
+            nn::Embedding emb{};
+            emb.table = rt_.weights().embed;
+            emb.paths = &rt_.paths();
+            emb_out = emb.forward_host(c, host_tokens);
+        }
     } else {
         nn::Embedding emb{};
         emb.table = rt_.weights().embed;
@@ -171,100 +173,11 @@ void MtpDrafter::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
     rt_.run_dense_proj(c, concat, weights_->eh_proj, h_out, false);
 }
 
-void MtpDrafter::emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
-                              std::span<const int32_t> host_tokens,
-                              nn::Tensor<const __nv_bfloat16> h_in, int pos0, int rope_pos0,
-                              const int64_t* pos_dev) const {
-    const int hidden = rt_.config().hidden;
-    const int q_heads = rt_.config().q_heads;
-    const int kv_heads = rt_.config().kv_heads;
-    const int head_dim = rt_.config().head_dim;
-    const int rotary_dim = rt_.config().effective_rotary_dim();
-    const LayerWeights& lw = weights_->layer;
-    const FullAttnWeights& aw = lw.attn;
-
-    auto sc = c.scope();
-    auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
-    auto x = c.alloc<__nv_bfloat16>(tokens, hidden);
-    emit_input_proj(c, tokens, tok_dev, host_tokens, nullptr, h_in, h);
-    if (!c.is_measuring()) {
-        kernels::norm::rms_norm(h.data, lw.input_norm, tokens, hidden, rt_.config().rms_norm_eps,
-                                x.data, c.stream);
-    }
-
-    const int qg_dim = q_heads * head_dim * 2;
-    const int kv_dim = kv_heads * head_dim;
-    const auto kv_slice =
-        aw.has_fused_qkv() ? weights::slice_rows(aw.qkv, qg_dim, 2 * kv_dim) : std::nullopt;
-
-    nn::Tensor<__nv_bfloat16> k{};
-    nn::Tensor<__nv_bfloat16> v{};
-    if (kv_slice.has_value()) {
-        auto kv = c.alloc<__nv_bfloat16>(tokens, 2 * kv_dim);
-        rt_.run_dense_proj(c, x, *kv_slice, kv, false);
-        if (tokens == 1) {
-            k = {kv.data, 1, kv_dim};
-            v = {kv.data ? (kv.data + kv_dim) : nullptr, 1, kv_dim};
-        } else {
-            k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-            v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-            if (!c.is_measuring()) {
-                hybrid_ops::split_cols_bf16(kv.data, k.data, v.data, tokens, kv_dim, kv_dim,
-                                            c.stream);
-            }
-        }
-    } else if (aw.has_fused_qkv()) {
-        auto qkv = c.alloc<__nv_bfloat16>(tokens, qg_dim + 2 * kv_dim);
-        rt_.run_dense_proj(c, x, aw.qkv, qkv, false);
-        auto qg_unused = c.alloc<__nv_bfloat16>(tokens, qg_dim);
-        k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-        v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-        if (!c.is_measuring()) {
-            hybrid_ops::split_qkv_bf16(qkv.data, qg_unused.data, k.data, v.data, tokens, qg_dim,
-                                       kv_dim, kv_dim, c.stream);
-        }
-    } else {
-        k = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-        v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
-        rt_.run_dense_proj(c, x, aw.k, k, false);
-        rt_.run_dense_proj(c, x, aw.v, v, false);
-    }
-
-    if (!c.is_measuring()) {
-        kernels::norm::rms_norm(k.data, aw.k_norm, tokens * kv_heads, head_dim,
-                                rt_.config().rms_norm_eps, k.data, c.stream);
-
-        kernels::rope::Args ra{};
-        ra.q = k.data;
-        ra.k = nullptr;
-        ra.tokens = tokens;
-        ra.q_heads = kv_heads;
-        ra.kv_heads = 0;
-        ra.pos_offset = pos_dev != nullptr ? 0 : rope_pos0;
-        ra.positions = pos_dev != nullptr ? (pos_dev + 1) : nullptr;
-        ra.pos_stride = 0;
-        ra.params.theta = rt_.config().rope_theta;
-        ra.params.head_dim = head_dim;
-        ra.params.rotary_dim = rotary_dim;
-        kernels::rope::apply_neox(ra, c.stream);
-
-        kernels::attn::GqaPackKv pk{};
-        pk.format = kv_fmt_;
-        pk.k = k.data;
-        pk.v = v.data;
-        pk.tokens = tokens;
-        pk.pos0 = pos_dev != nullptr ? 0 : pos0;
-        pk.pos_dev = pos_dev;
-        pk.k_cache = kv_k_;
-        pk.v_cache = kv_v_;
-        pk.aux_cache = kv_aux_;
-        pk.shape = kernels::attn::GqaShape{q_heads, kv_heads, head_dim};
-        kernels::attn::gqa_pack_kv(pk, c.stream);
-    }
-}
-
 void MtpDrafter::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, int rope_pos0,
-                            const int64_t* pos_dev) const {
+                            const int64_t* solo_pos_dev, const kernels::SlotInput* batch_slots_dev,
+                            const int64_t* batch_rope_off_dev) const {
+    const bool batched = (batch_slots_dev != nullptr);
+    const int rows = h.rows;
     const int hidden = rt_.config().hidden;
     const int q_heads = rt_.config().q_heads;
     const int kv_heads = rt_.config().kv_heads;
@@ -275,98 +188,161 @@ void MtpDrafter::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
     const kernels::attn::GqaShape shape{q_heads, kv_heads, head_dim};
 
     auto sc = c.scope();
-    auto x = c.alloc<__nv_bfloat16>(1, hidden);
-    auto post_x = c.alloc<__nv_bfloat16>(1, hidden);
+    auto x = c.alloc<__nv_bfloat16>(rows, hidden);
+    auto post_x = c.alloc<__nv_bfloat16>(rows, hidden);
 
     if (!c.is_measuring()) {
-        kernels::norm::rms_norm(h.data, lw.input_norm, 1, hidden, rt_.config().rms_norm_eps,
+        kernels::norm::rms_norm(h.data, lw.input_norm, rows, hidden, rt_.config().rms_norm_eps,
                                 x.data, c.stream);
     }
 
     const int qg_dim = q_heads * head_dim * 2;
     const int kv_dim = kv_heads * head_dim;
-    nn::Tensor<__nv_bfloat16> qg{};
-    nn::Tensor<__nv_bfloat16> k{};
-    nn::Tensor<__nv_bfloat16> v{};
+    const __nv_bfloat16* qg_ptr = nullptr;
+    const __nv_bfloat16* k_src = nullptr;
+    const __nv_bfloat16* v_src = nullptr;
+    int qg_stride = qg_dim;
+    int k_stride = kv_dim;
+    int v_stride = kv_dim;
+    nn::Tensor<__nv_bfloat16> k_solo{};
+    nn::Tensor<__nv_bfloat16> v_solo{};
     if (aw.has_fused_qkv()) {
-        auto qkv = c.alloc<__nv_bfloat16>(1, qg_dim + 2 * kv_dim);
+        auto qkv = c.alloc<__nv_bfloat16>(rows, qg_dim + 2 * kv_dim);
         rt_.run_dense_proj(c, x, aw.qkv, qkv, false);
-        qg = {qkv.data, 1, qg_dim};
-        k = {qkv.data ? (qkv.data + qg_dim) : nullptr, 1, kv_dim};
-        v = {qkv.data ? (qkv.data + qg_dim + kv_dim) : nullptr, 1, kv_dim};
+        qg_ptr = qkv.data;
+        k_src = qkv.data ? (qkv.data + qg_dim) : nullptr;
+        v_src = qkv.data ? (qkv.data + qg_dim + kv_dim) : nullptr;
+        qg_stride = (rows == 1) ? qg_dim : (qg_dim + 2 * kv_dim);
+        k_stride = v_stride = (rows == 1) ? kv_dim : (qg_dim + 2 * kv_dim);
+        if (!batched) {
+            k_solo = {const_cast<__nv_bfloat16*>(k_src), 1, kv_dim};
+            v_solo = {const_cast<__nv_bfloat16*>(v_src), 1, kv_dim};
+        }
     } else {
-        qg = c.alloc<__nv_bfloat16>(1, qg_dim);
-        k = c.alloc<__nv_bfloat16>(1, kv_dim);
-        v = c.alloc<__nv_bfloat16>(1, kv_dim);
+        auto qg = c.alloc<__nv_bfloat16>(rows, qg_dim);
+        k_solo = c.alloc<__nv_bfloat16>(rows, kv_dim);
+        v_solo = c.alloc<__nv_bfloat16>(rows, kv_dim);
         rt_.run_dense_proj(c, x, aw.q, qg, false);
-        rt_.run_dense_proj(c, x, aw.k, k, false);
-        rt_.run_dense_proj(c, x, aw.v, v, false);
+        rt_.run_dense_proj(c, x, aw.k, k_solo, false);
+        rt_.run_dense_proj(c, x, aw.v, v_solo, false);
+        qg_ptr = qg.data;
+        k_src = k_solo.data;
+        v_src = v_solo.data;
     }
 
-    auto q = c.alloc<__nv_bfloat16>(1, q_heads * head_dim);
-    auto attn_out = c.alloc<__nv_bfloat16>(1, q_heads * head_dim);
-    auto o_out = c.alloc<__nv_bfloat16>(1, hidden);
-    auto dec_ws = c.alloc_ws(kernels::attn::gqa_decode_scratch_bytes(1, shape));
+    auto q = c.alloc<__nv_bfloat16>(rows, q_heads * head_dim);
+    auto attn_out = c.alloc<__nv_bfloat16>(rows, q_heads * head_dim);
+    auto o_out = c.alloc<__nv_bfloat16>(rows, hidden);
+    auto dec_ws = c.alloc_ws(batched ? kernels::attn::gqa_decode_paged_scratch_bytes(rows, shape)
+                                     : kernels::attn::gqa_decode_scratch_bytes(1, shape));
 
     if (!c.is_measuring()) {
-        hybrid_ops::q_extract_rmsnorm(qg.data, aw.q_norm, q.data, 1, q_heads, head_dim,
-                                      rt_.config().rms_norm_eps, c.stream);
-        kernels::norm::rms_norm(k.data, aw.k_norm, kv_heads, head_dim, rt_.config().rms_norm_eps,
-                                k.data, c.stream);
+        const __nv_bfloat16* const gate_ptr = qg_ptr + head_dim;
+        const int gate_hs = 2 * head_dim;
+        const int gate_rs = qg_stride;
+        if (!batched) {
+            hybrid_ops::q_extract_rmsnorm(qg_ptr, aw.q_norm, q.data, 1, q_heads, head_dim,
+                                          rt_.config().rms_norm_eps, c.stream);
+            kernels::norm::rms_norm(k_solo.data, aw.k_norm, kv_heads, head_dim,
+                                    rt_.config().rms_norm_eps, k_solo.data, c.stream);
 
-        kernels::rope::Args ra{};
-        ra.q = q.data;
-        ra.k = k.data;
-        ra.tokens = 1;
-        ra.q_heads = q_heads;
-        ra.kv_heads = kv_heads;
-        ra.pos_offset = pos_dev != nullptr ? 0 : rope_pos0;
-        ra.positions = pos_dev != nullptr ? (pos_dev + 1) : nullptr;
-        ra.pos_stride = 0;
-        ra.params.theta = rt_.config().rope_theta;
-        ra.params.head_dim = head_dim;
-        ra.params.rotary_dim = rotary_dim;
-        kernels::rope::apply_neox(ra, c.stream);
+            kernels::rope::Args ra{};
+            ra.q = q.data;
+            ra.k = k_solo.data;
+            ra.tokens = 1;
+            ra.q_heads = q_heads;
+            ra.kv_heads = kv_heads;
+            ra.pos_offset = solo_pos_dev != nullptr ? 0 : rope_pos0;
+            ra.positions = solo_pos_dev != nullptr ? (solo_pos_dev + 1) : nullptr;
+            ra.pos_stride = 0;
+            ra.params.theta = rt_.config().rope_theta;
+            ra.params.head_dim = head_dim;
+            ra.params.rotary_dim = rotary_dim;
+            kernels::rope::apply_neox(ra, c.stream);
 
-        kernels::attn::GqaPackKv pk{};
-        pk.format = kv_fmt_;
-        pk.k = k.data;
-        pk.v = v.data;
-        pk.tokens = 1;
-        pk.pos0 = pos_dev != nullptr ? 0 : pos0;
-        pk.pos_dev = pos_dev;
-        pk.k_cache = kv_k_;
-        pk.v_cache = kv_v_;
-        pk.aux_cache = kv_aux_;
-        pk.shape = shape;
-        kernels::attn::gqa_pack_kv(pk, c.stream);
+            kernels::attn::GqaPackKv pk{};
+            pk.format = kv_fmt_;
+            pk.k = k_solo.data;
+            pk.v = v_solo.data;
+            pk.tokens = 1;
+            pk.pos0 = solo_pos_dev != nullptr ? 0 : pos0;
+            pk.pos_dev = solo_pos_dev;
+            pk.k_cache = slot_kv_k(0);
+            pk.v_cache = slot_kv_v(0);
+            pk.aux_cache = slot_kv_aux(0);
+            pk.shape = shape;
+            kernels::attn::gqa_pack_kv(pk, c.stream);
 
-        kernels::attn::GqaDecode dec{};
-        dec.q = q.data;
-        dec.gate = qg.data + head_dim;
-        dec.gate_head_stride = 2 * head_dim;
-        dec.gate_row_stride = qg_dim;
-        dec.m = 1;
-        dec.format = kv_fmt_;
-        dec.k_cache = kv_k_;
-        dec.v_cache = kv_v_;
-        dec.aux_cache = kv_aux_;
-        dec.pos0 = pos_dev != nullptr ? 0 : pos0;
-        dec.pos_dev = pos_dev;
-        dec.max_ctx_tokens = max_ctx_tokens_;
-        dec.scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        dec.scratch = dec_ws.data;
-        dec.scratch_bytes = dec_ws.bytes;
-        dec.out = attn_out.data;
-        dec.shape = shape;
-        dec.sms = rt_.facts().sms;
-        kernels::attn::gqa_decode(dec, c.stream);
+            kernels::attn::GqaDecode dec{};
+            dec.q = q.data;
+            dec.gate = gate_ptr;
+            dec.gate_head_stride = gate_hs;
+            dec.gate_row_stride = gate_rs;
+            dec.m = 1;
+            dec.format = kv_fmt_;
+            dec.k_cache = slot_kv_k(0);
+            dec.v_cache = slot_kv_v(0);
+            dec.aux_cache = slot_kv_aux(0);
+            dec.pos0 = solo_pos_dev != nullptr ? 0 : pos0;
+            dec.pos_dev = solo_pos_dev;
+            dec.max_ctx_tokens = max_ctx_tokens_;
+            dec.scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+            dec.scratch = dec_ws.data;
+            dec.scratch_bytes = dec_ws.bytes;
+            dec.out = attn_out.data;
+            dec.shape = shape;
+            dec.sms = rt_.facts().sms;
+            kernels::attn::gqa_decode(dec, c.stream);
+        } else {
+            const hybrid_ops::QsaDirectKvStore kv_store{
+                .k_cache = slot_pool_.kv_k_slab(),
+                .v_cache = slot_pool_.kv_v_slab(),
+                .aux_cache = slot_pool_.kv_aux_slab(),
+                .kv_fmt = kv_fmt_,
+                .block_tables = slot_pool_.block_tables_dev(),
+                .max_pages_per_slot = slot_pool_.max_pages_per_slot(),
+                .k_page_stride_bytes = slot_pool_.k_page_stride_bytes(),
+                .v_page_stride_bytes = slot_pool_.v_page_stride_bytes(),
+                .aux_page_stride_bytes = slot_pool_.aux_page_stride_bytes(),
+            };
+            hybrid_ops::qsa_qkv_prep_slots_bf16(
+                qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, aw.q_norm, aw.k_norm, q.data,
+                nullptr, nullptr, batch_slots_dev, rows, rows, q_heads, kv_heads, head_dim,
+                rotary_dim, rt_.config().rms_norm_eps, rt_.config().rope_theta, true, c.stream,
+                &kv_store, nullptr, batch_rope_off_dev);
+
+            kernels::attn::GqaDecodePaged dec{};
+            dec.q = q.data;
+            dec.gate = gate_ptr;
+            dec.gate_head_stride = gate_hs;
+            dec.gate_row_stride = gate_rs;
+            dec.format = kv_fmt_;
+            dec.k_cache = slot_pool_.kv_k_slab();
+            dec.v_cache = slot_pool_.kv_v_slab();
+            dec.aux_cache = slot_pool_.kv_aux_slab();
+            dec.k_page_stride_bytes = slot_pool_.k_page_stride_bytes();
+            dec.v_page_stride_bytes = slot_pool_.v_page_stride_bytes();
+            dec.aux_page_stride_bytes = slot_pool_.aux_page_stride_bytes();
+            dec.block_tables = slot_pool_.block_tables_dev();
+            dec.max_pages_per_slot = slot_pool_.max_pages_per_slot();
+            dec.slots_dev = batch_slots_dev;
+            dec.bucket_slots = rows;
+            dec.max_rows = rows;
+            dec.read_only_verify = false;
+            dec.scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+            dec.scratch = dec_ws.data;
+            dec.scratch_bytes = dec_ws.bytes;
+            dec.out = attn_out.data;
+            dec.shape = shape;
+            dec.sms = rt_.facts().sms;
+            kernels::attn::gqa_decode_paged(dec, c.stream);
+        }
     }
 
     rt_.run_dense_proj(c, attn_out, aw.o, o_out, false);
     if (!c.is_measuring()) {
         hybrid_ops::hc_post_combine(h.data, nullptr, o_out.data, nullptr, nullptr, nullptr,
-                                    lw.post_norm, post_x.data, 1, hidden, 1,
+                                    lw.post_norm, post_x.data, rows, hidden, 1,
                                     rt_.config().rms_norm_eps, c.stream);
     }
 
@@ -374,76 +350,99 @@ void MtpDrafter::emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, i
     rt_.run_moe_block(c, lw.moe, post_x, h, nullptr, {}, false, nullptr, false, next_q8, nullptr);
 }
 
-void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
-                           int draft_vocab, bool stochastic) const {
+void MtpDrafter::emit_head(nn::Ctx& c, int rows, int step_idx,
+                           nn::Tensor<const __nv_bfloat16> final_h, int draft_vocab,
+                           bool stochastic, bool batched) const {
     const int hidden = rt_.config().hidden;
     const int vocab = rt_.config().vocab_size;
     const int valid_v = std::clamp(draft_vocab, 1, vocab);
     const weights::Dense& hw = rt_.weights().lm_head;
-    int32_t* const out_tok = dev_draft_tokens_ + step_idx;
     const int top_k = stochastic ? std::min(k_mtp_sparse_k, valid_v) : 1;
 
     auto hsc = c.scope();
-    auto stoch_ids = stochastic ? c.alloc<int32_t>(1, top_k) : nn::Tensor<int32_t>{};
-    auto stoch_vals = stochastic ? c.alloc<float>(1, top_k) : nn::Tensor<float>{};
-    int32_t* const cand_ids = stochastic ? stoch_ids.data : out_tok;
-    float* const cand_vals = stochastic ? stoch_vals.data : nullptr;
+    auto batch_ids = batched ? c.alloc<int32_t>(rows, top_k) : nn::Tensor<int32_t>{};
+    auto batch_vals = (batched && stochastic) ? c.alloc<float>(rows, top_k) : nn::Tensor<float>{};
+    auto stoch_ids = (!batched && stochastic) ? c.alloc<int32_t>(1, top_k) : nn::Tensor<int32_t>{};
+    auto stoch_vals = (!batched && stochastic) ? c.alloc<float>(1, top_k) : nn::Tensor<float>{};
+
+    int32_t* const solo_out_tok = dev_draft_tokens_ + step_idx;
+    int32_t* const cand_ids = batched ? batch_ids.data : (stochastic ? stoch_ids.data : solo_out_tok);
+    float* const cand_vals = batched ? batch_vals.data : (stochastic ? stoch_vals.data : nullptr);
 
     auto emit_commit = [&] {
-        if (c.is_measuring() || !stochastic) return;
-        const std::size_t off =
-            static_cast<std::size_t>(step_idx) * static_cast<std::size_t>(k_mtp_sparse_k);
-        kernels::head::sample_sparse_topk(
-            cand_ids, cand_vals, top_k, &dev_step_stage_->temperature, &dev_step_stage_->top_k,
-            &dev_step_stage_->top_p, &dev_step_stage_->seed, step_idx, out_tok,
-            dev_sparse_ids_ + off, dev_sparse_probs_ + off, c.stream, nullptr);
+        if (c.is_measuring()) return;
+        if (batched) {
+            MtpBatchParams* bp = batch_staging_.device_params();
+            if (stochastic) {
+                hybrid_ops::mtp_sample_batch_step_tokens(
+                    cand_ids, cand_vals, rows, top_k, bp->in.temperature, bp->in.top_k,
+                    bp->in.top_p, bp->in.seed, step_idx, MtpBatchStaging::k_max_steps,
+                    bp->out.draft_tokens, c.stream);
+            } else {
+                hybrid_ops::mtp_scatter_draft_step_tokens(
+                    cand_ids, rows, MtpBatchStaging::k_max_steps, step_idx, bp->out.draft_tokens,
+                    c.stream);
+            }
+            return;
+        }
+        if (stochastic) {
+            const std::size_t off =
+                static_cast<std::size_t>(step_idx) * static_cast<std::size_t>(k_mtp_sparse_k);
+            kernels::head::sample_sparse_topk(
+                cand_ids, cand_vals, top_k, &dev_step_stage_->temperature, &dev_step_stage_->top_k,
+                &dev_step_stage_->top_p, &dev_step_stage_->seed, step_idx, solo_out_tok,
+                dev_sparse_ids_ + off, dev_sparse_probs_ + off, c.stream, nullptr);
+        }
     };
 
     const auto& pu = rt_.runtime_state().pruned_unembed;
-    if (pu.ready && hw.row_map == nullptr && (!stochastic || top_k <= k_graph_top_k)) {
+    if (pu.ready && hw.row_map == nullptr && rows <= kernels::head::pruned::k_max_batch_rows &&
+        (!stochastic || top_k <= k_graph_top_k)) {
         if (!c.is_measuring()) {
             if (!stochastic) {
-                kernels::head::pruned::argmax(final_h.data, 1, pu.weights, pu.index, cand_ids,
+                kernels::head::pruned::argmax(final_h.data, rows, pu.weights, pu.index, cand_ids,
                                               pu.ws, c.stream, nullptr, 0.0f);
+                if (batched) emit_commit();
             } else {
-                kernels::head::pruned::topk(final_h.data, 1, top_k, pu.weights, pu.index, cand_ids,
-                                            cand_vals, pu.ws, c.stream, nullptr, false);
+                kernels::head::pruned::topk(final_h.data, rows, top_k, pu.weights, pu.index,
+                                            cand_ids, cand_vals, pu.ws, c.stream, nullptr, false);
                 emit_commit();
             }
         }
         return;
     }
 
-    if (kernels::dense::supports_gemv_topk(hw, 1, top_k)) {
+    if (kernels::dense::supports_gemv_topk(hw, rows, top_k)) {
         const int n_blocks = kernels::dense::gemv_topk_blocks(valid_v);
-        auto stage_vals = c.alloc<float>(1, n_blocks * top_k);
-        auto stage_ids = c.alloc<int32_t>(1, n_blocks * top_k);
-        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(1, 1) : nn::Tensor<float>{};
+        auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
+        auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
+        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
         if (!c.is_measuring()) {
-            kernels::dense::gemv_topk(final_h.data, 1, hidden, hw, valid_v, top_k, stage_vals.data,
-                                      stage_ids.data, rt_.facts(), rt_.paths(), c.stream);
-            kernels::head::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
-                                         0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
-                                         c.stream, hw.row_map);
+            kernels::dense::gemv_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
+                                      stage_vals.data, stage_ids.data, rt_.facts(), rt_.paths(),
+                                      c.stream);
+            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
+                                      0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
+                                      c.stream, hw.row_map);
             emit_commit();
         }
         return;
     }
-    if (kernels::head::supports_q6k_lm_head_topk(hw, 1, top_k)) {
+    if (kernels::head::supports_q6k_lm_head_topk(hw, rows, top_k)) {
         const int n_blocks = kernels::head::q6k_topk_blocks(valid_v);
         const int n_q8_blocks = hidden >> 5;
-        auto q8_qs = c.alloc<int32_t>(1, n_q8_blocks * 8);
-        auto q8_d = c.alloc<float>(1, n_q8_blocks);
-        auto stage_vals = c.alloc<float>(1, n_blocks * top_k);
-        auto stage_ids = c.alloc<int32_t>(1, n_blocks * top_k);
-        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(1, 1) : nn::Tensor<float>{};
+        auto q8_qs = c.alloc<int32_t>(rows, n_q8_blocks * 8);
+        auto q8_d = c.alloc<float>(rows, n_q8_blocks);
+        auto stage_vals = c.alloc<float>(rows, n_blocks * top_k);
+        auto stage_ids = c.alloc<int32_t>(rows, n_blocks * top_k);
+        auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
         if (!c.is_measuring()) {
-            kernels::head::q6k_lm_head_topk(final_h.data, 1, hidden, hw, valid_v, top_k,
-                                               q8_qs.data, q8_d.data, stage_vals.data,
-                                               stage_ids.data, c.stream);
-            kernels::head::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
-                                         0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
-                                         c.stream, hw.row_map);
+            kernels::head::q6k_lm_head_topk(final_h.data, rows, hidden, hw, valid_v, top_k,
+                                            q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
+                                            c.stream);
+            kernels::head::topk_merge(stage_vals.data, stage_ids.data, rows, n_blocks, top_k, 1.0f,
+                                      0.0f, cand_ids, cand_vals ? cand_vals : out_val.data,
+                                      c.stream, hw.row_map);
             emit_commit();
         }
         return;
@@ -452,127 +451,52 @@ void MtpDrafter::emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloa
     weights::Dense pruned_w = hw;
     if (pruned_w.row_map == nullptr) pruned_w.rows = valid_v;
     const int stride = static_cast<int>(math::align_up(static_cast<std::size_t>(pruned_w.rows), 4u));
-    auto step_logits = c.alloc<float>(1, stride);
+    auto step_logits = c.alloc<float>(rows, stride);
     nn::LmHead head{pruned_w, &rt_.facts(), &rt_.paths()};
-    head.forward(c, final_h, {step_logits.data, 1, pruned_w.rows});
-    auto stage_vals = c.alloc<float>(1, kernels::head::k_topk_chunks * top_k);
-    auto stage_ids = c.alloc<int32_t>(1, kernels::head::k_topk_chunks * top_k);
-    auto out_val = (cand_vals == nullptr) ? c.alloc<float>(1, 1) : nn::Tensor<float>{};
+    head.forward(c, final_h, {step_logits.data, rows, pruned_w.rows});
+    auto stage_vals = c.alloc<float>(rows, kernels::head::k_topk_chunks * top_k);
+    auto stage_ids = c.alloc<int32_t>(rows, kernels::head::k_topk_chunks * top_k);
+    auto out_val = (cand_vals == nullptr) ? c.alloc<float>(rows, 1) : nn::Tensor<float>{};
     if (!c.is_measuring()) {
-        kernels::head::topk_candidates(step_logits.data, 1, pruned_w.rows, stride, top_k, 1.0f,
-                                          0.0f, stage_vals.data, stage_ids.data, cand_ids,
-                                          cand_vals ? cand_vals : out_val.data, c.stream,
-                                          pruned_w.row_map);
+        kernels::head::topk_candidates(step_logits.data, rows, pruned_w.rows, stride, top_k, 1.0f,
+                                       0.0f, stage_vals.data, stage_ids.data, cand_ids,
+                                       cand_vals ? cand_vals : out_val.data, c.stream,
+                                       pruned_w.row_map);
         emit_commit();
     }
+}
+
+void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_dev,
+                           const __nv_bfloat16* host_emb_dev, nn::Tensor<const __nv_bfloat16> h_in,
+                           const int64_t* solo_pos_dev, const kernels::SlotInput* batch_slots_dev,
+                           const int64_t* batch_rope_off_dev, int draft_vocab,
+                           bool stochastic) const {
+    const int hidden = rt_.config().hidden;
+    const bool batched = (batch_slots_dev != nullptr);
+    auto step_sc = c.scope();
+    nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, rows, hidden};
+    emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, h_in, h_cur);
+    emit_layer(c, h_cur, 0, 0, solo_pos_dev, batch_slots_dev, batch_rope_off_dev);
+    auto final_h = c.alloc<__nv_bfloat16>(rows, hidden);
+    if (!c.is_measuring()) {
+        kernels::norm::rms_norm(h_cur.data, weights_->head_norm, rows, hidden,
+                                rt_.config().rms_norm_eps, final_h.data, c.stream);
+    }
+    emit_head(c, rows, step_idx, final_h, draft_vocab, stochastic, batched);
 }
 
 void MtpDrafter::emit_chain(nn::Ctx& c, int steps, nn::Tensor<const __nv_bfloat16> first_h_in,
                             int draft_vocab, bool stochastic) const {
     const int hidden = rt_.config().hidden;
     for (int j = 0; j < steps; ++j) {
-        auto step_sc = c.scope();
         const int32_t* tok_ptr =
             (j == 0) ? &dev_step_stage_->anchor_tok : (dev_draft_tokens_ + (j - 1));
         const int64_t* pos_ptr = dev_step_stage_->step_pos + static_cast<std::size_t>(j) * 2;
         const nn::Tensor<const __nv_bfloat16> h_in =
             (j == 0) ? first_h_in : nn::Tensor<const __nv_bfloat16>{dev_h_cur_, 1, hidden};
-        nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, 1, hidden};
-        emit_input_proj(c, 1, tok_ptr, {}, nullptr, h_in, h_cur);
-        emit_layer(c, h_cur, 0, 0, pos_ptr);
-        auto final_h = c.alloc<__nv_bfloat16>(1, hidden);
-        if (!c.is_measuring()) {
-            kernels::norm::rms_norm(h_cur.data, weights_->head_norm, 1, hidden,
-                                    rt_.config().rms_norm_eps, final_h.data, c.stream);
-        }
-        emit_head(c, j, final_h, draft_vocab, stochastic);
+        emit_step(c, 1, j, tok_ptr, nullptr, h_in, pos_ptr, nullptr, nullptr, draft_vocab,
+                  stochastic);
     }
-}
-
-void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat16* h_rows_dev,
-                              int abs_pos0, Stream stream) {
-    const int total = static_cast<int>(tokens.size());
-    if (total <= 0) return;
-    const int cell0 = window_.cell_of(abs_pos0);
-    SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= window_.max_ctx,
-                 "qwen35::mtp: KV pairs exceed slot window max_ctx");
-    const int hidden = rt_.config().hidden;
-    const int rope_delta =
-        (active_slot_ >= 0 && active_slot_ < k_max_total_slots)
-            ? static_cast<int>(
-                  rt_.runtime_state().rope_pos_delta[static_cast<std::size_t>(active_slot_)])
-            : 0;
-    auto s = static_cast<cudaStream_t>(stream);
-
-    int done = 0;
-    while (done < total) {
-        const int n = std::min(k_mtp_kv_chunk, total - done);
-        if (tok_stage_in_flight_) {
-            cuda::sync_stage(tok_stage_done_);
-            tok_stage_in_flight_ = false;
-        }
-        for (int i = 0; i < n; ++i) {
-            host_tok_stage_[i] =
-                draft::sanitize_token_id(tokens[static_cast<std::size_t>(done + i)],
-                                         image_token_id());
-        }
-        const int32_t* tok_dev = nullptr;
-        if (!rt_.weights().embed_on_host) {
-            CUDA_CHECK(cudaMemcpyAsync(dev_tok_in_, host_tok_stage_,
-                                       static_cast<std::size_t>(n) * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, s));
-            tok_stage_done_.record(s);
-            tok_stage_in_flight_ = true;
-            tok_dev = dev_tok_in_;
-        }
-        const std::span<const int32_t> stage_span(host_tok_stage_, static_cast<std::size_t>(n));
-        const __nv_bfloat16* h_chunk =
-            h_rows_dev + static_cast<std::size_t>(done) * static_cast<std::size_t>(hidden);
-        nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-        emit_kv_only(c, n, tok_dev, stage_span, {h_chunk, n, hidden}, cell0 + done,
-                     abs_pos0 + done + rope_delta, nullptr);
-        done += n;
-    }
-}
-
-void MtpDrafter::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                             int start_token_pos, Stream stream) {
-    const int n = static_cast<int>(tokens.size());
-    if (n <= 0 || taps_bf16_dev == nullptr) return;
-    ensure_allocated(std::max({max_ctx_tokens_, rt_.max_ctx_tokens(), 16}));
-    observe_tokens(tokens);
-
-    const int skip = window_.reanchor_for_prompt(start_token_pos, n);
-    const int hidden = rt_.config().hidden;
-    const auto* h_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
-    auto s = static_cast<cudaStream_t>(stream);
-
-    if (skip == 0 && start_token_pos > 0 && pending_h_pos_ == start_token_pos - 1 &&
-        window_.contains(start_token_pos - 1)) {
-        const std::array<int32_t, 1> first_tok{tokens[0]};
-        run_kv_pairs(first_tok, dev_pending_h_, start_token_pos - 1, stream);
-    }
-
-    const int pair_start = skip;
-    const int pair_count = n - 1 - pair_start;
-    if (pair_count > 0) {
-        const int abs_pos0 = start_token_pos + pair_start;
-        const int take = std::min(pair_count, window_.remaining_from(abs_pos0));
-        if (take > 0) {
-            run_kv_pairs(tokens.subspan(static_cast<std::size_t>(pair_start + 1),
-                                        static_cast<std::size_t>(take)),
-                         h_rows + static_cast<std::size_t>(pair_start) *
-                                      static_cast<std::size_t>(hidden),
-                         abs_pos0, stream);
-        }
-    }
-
-    const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
-    CUDA_CHECK(cudaMemcpyAsync(
-        dev_pending_h_,
-        h_rows + static_cast<std::size_t>(n - 1) * static_cast<std::size_t>(hidden), row_bytes,
-        cudaMemcpyDeviceToDevice, s));
-    pending_h_pos_ = start_token_pos + n - 1;
 }
 
 draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
@@ -580,23 +504,23 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     const std::array<int32_t, 1> anchor_arr{anchor_token};
     observe_tokens(anchor_arr);
     const int abs_pos0 = token_pos - 1;
-    if (abs_pos0 < 0 || pending_h_pos_ != abs_pos0) {
+    if (abs_pos0 < 0 || !slot_pool_.initialized() || slot0_pending_h_pos() != abs_pos0) {
         return make_greedy_proposal(dev_draft_tokens_, 0);
     }
-    if (!window_.contains(abs_pos0)) window_.reanchor_at(abs_pos0);
+    if (!slot0_window().contains(abs_pos0)) slot0_window().reanchor_at(abs_pos0);
 
-    const int steps = std::min(max_steps_, window_.remaining_from(abs_pos0));
+    const int steps = std::min(max_steps_, slot0_window().remaining_from(abs_pos0));
     if (steps <= 0) return make_greedy_proposal(dev_draft_tokens_, 0);
 
     const int hidden = rt_.config().hidden;
     const int draft_vocab = active_draft_vocab();
     const bool stochastic = temperature > 0.0f;
-    const nn::Tensor<const __nv_bfloat16> pending_h{dev_pending_h_, 1, hidden};
+    const nn::Tensor<const __nv_bfloat16> pending_h{slot0_pending_h(), 1, hidden};
     auto s = static_cast<cudaStream_t>(stream);
 
     stage_step_inputs(anchor_token, {}, abs_pos0, abs_pos0, steps, temperature, seed, stream);
     if (!rt_.weights().embed_on_host && graphs_enabled_) {
-        const MtpGraphKey key{MtpGraphMode::propose_full, 0, steps, draft_vocab, nullptr,
+        const MtpGraphKey key{MtpGraphMode::propose_full, 0, steps, draft_vocab, nullptr, 1,
                               stochastic};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
@@ -617,14 +541,9 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         const int64_t* pos_ptr = dev_step_stage_->step_pos + static_cast<std::size_t>(j) * 2;
         const nn::Tensor<const __nv_bfloat16> h_in =
             (j == 0) ? pending_h : nn::Tensor<const __nv_bfloat16>{dev_h_cur_, 1, hidden};
-        nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, 1, hidden};
         nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-        emit_input_proj(c, 1, nullptr, {}, dev_embed_stage_, h_in, h_cur);
-        emit_layer(c, h_cur, 0, 0, pos_ptr);
-        auto final_h = c.alloc<__nv_bfloat16>(1, hidden);
-        kernels::norm::rms_norm(h_cur.data, weights_->head_norm, 1, hidden,
-                                rt_.config().rms_norm_eps, final_h.data, s);
-        emit_head(c, j, final_h, draft_vocab, stochastic);
+        emit_step(c, 1, j, nullptr, dev_embed_stage_, h_in, pos_ptr, nullptr, nullptr, draft_vocab,
+                  stochastic);
         if (j + 1 < steps) {
             CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, dev_draft_tokens_ + j, sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, s));
@@ -645,10 +564,10 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
     const int abs_pos0 = first_verified_pos - 1;
     const int chain_pos0 = abs_pos0 + accepted;
     int commit_acc = accepted;
-    if (chain_pos0 >= 0 && !window_.contains(chain_pos0)) {
-        window_.reanchor_at(chain_pos0);
+    if (chain_pos0 >= 0 && !slot0_window().contains(chain_pos0)) {
+        slot0_window().reanchor_at(chain_pos0);
         commit_acc = 0;
-    } else if (commit_acc > 0 && !window_.contains(abs_pos0)) {
+    } else if (commit_acc > 0 && !slot0_window().contains(abs_pos0)) {
         commit_acc = 0;
     }
     const int hidden = rt_.config().hidden;
@@ -656,7 +575,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
     const nn::Tensor<const __nv_bfloat16> anchor_h{
         h_rows + static_cast<std::size_t>(accepted) * static_cast<std::size_t>(hidden), 1, hidden};
     const bool stochastic = temperature > 0.0f;
-    const int steps = std::min(max_steps_, window_.remaining_from(chain_pos0));
+    const int steps = std::min(max_steps_, slot0_window().remaining_from(chain_pos0));
     if (steps <= 0) {
         if (commit_acc > 0) {
             commit_verified_kv(verified_tokens.subspan(0, static_cast<std::size_t>(commit_acc)),
@@ -674,12 +593,12 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                           commit_acc > 0 ? abs_pos0 : chain_pos0, chain_pos0, steps, temperature,
                           seed, stream);
         const MtpGraphKey key{MtpGraphMode::advance_full, commit_acc, steps, draft_vocab, h_rows,
-                              stochastic};
+                              1, stochastic};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             if (commit_acc > 0) {
-                emit_kv_only(c, commit_acc, dev_step_stage_->kv_toks, {},
-                             {h_rows, commit_acc, hidden}, 0, 0, dev_step_stage_->kv_pos);
+                emit_kv_only_slot(c, 0, commit_acc, dev_step_stage_->kv_toks, {},
+                                  {h_rows, commit_acc, hidden}, 0, 0, dev_step_stage_->kv_pos);
             }
             emit_chain(c, steps, anchor_h, draft_vocab, stochastic);
         });
@@ -687,68 +606,63 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
     }
 
     if (commit_acc > 0) {
-        const int take = std::min(commit_acc, window_.remaining_from(abs_pos0));
+        const int take = std::min(commit_acc, slot0_window().remaining_from(abs_pos0));
         if (take > 0) {
-            run_kv_pairs(verified_tokens.subspan(0, static_cast<std::size_t>(take)), h_rows,
-                         abs_pos0, stream);
+            run_kv_pairs_slot(0, verified_tokens.subspan(0, static_cast<std::size_t>(take)), h_rows,
+                              abs_pos0, stream);
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(dev_pending_h_, anchor_h.data,
+    CUDA_CHECK(cudaMemcpyAsync(slot0_pending_h(), anchor_h.data,
                                static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16),
                                cudaMemcpyDeviceToDevice, s));
-    pending_h_pos_ = chain_pos0;
+    slot0_pending_h_pos() = chain_pos0;
     return propose(verified_tokens[static_cast<std::size_t>(accepted)], chain_pos0 + 1, temperature,
                    seed, stream);
 }
 
-void MtpDrafter::finish_round(std::span<const int32_t> accepted_tokens, const int32_t*,
-                              const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
-                              Stream stream) {
-    if (verified_taps_bf16_dev == nullptr) return;
-    const int keep_acc = static_cast<int>(accepted_tokens.size());
-    const int cell0 = first_accepted_pos - 1;
-    const int hidden = rt_.config().hidden;
-    const auto* h_rows = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
-    if (keep_acc > 0) {
-        commit_verified_kv(accepted_tokens, verified_taps_bf16_dev, cell0, stream);
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        dev_pending_h_,
-        h_rows + static_cast<std::size_t>(keep_acc) * static_cast<std::size_t>(hidden),
-        static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
-        static_cast<cudaStream_t>(stream)));
-    pending_h_pos_ = cell0 + keep_acc;
-}
-
 void MtpDrafter::commit_pending_kv(int32_t token, int abs_pos, Stream stream) {
-    if (abs_pos < 0 || pending_h_pos_ != abs_pos || !window_.contains(abs_pos)) return;
+    if (abs_pos < 0 || !slot_pool_.initialized() || slot0_pending_h_pos() != abs_pos ||
+        !slot0_window().contains(abs_pos)) {
+        return;
+    }
     const std::array<int32_t, 1> arr{token};
-    commit_verified_kv(arr, reinterpret_cast<const uint16_t*>(dev_pending_h_), abs_pos, stream);
+    commit_verified_kv_slot(0, arr, reinterpret_cast<const uint16_t*>(slot0_pending_h()), abs_pos,
+                            stream);
 }
 
-void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
-                                    int abs_pos0, Stream stream) {
-    if (tokens.empty() || taps_bf16_dev == nullptr) return;
+void MtpDrafter::commit_verified_kv_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                                         const uint16_t* taps_bf16_dev, int abs_pos0,
+                                         Stream stream) {
+    if (tokens.empty() || taps_bf16_dev == nullptr || !slot_pool_.initialized() || slot_id < 0 ||
+        slot_id >= slot_pool_.slot_count()) {
+        return;
+    }
     observe_tokens(tokens);
-    const int rem = window_.remaining_from(abs_pos0);
+    const MtpSlotView& st = slot_pool_.slot(slot_id);
+    const int rem = st.window.remaining_from(abs_pos0);
     if (rem <= 0) return;
     const int n = std::min(static_cast<int>(tokens.size()), rem);
     if (n <= 0) return;
     const std::span<const int32_t> clipped = tokens.subspan(0, static_cast<std::size_t>(n));
     const auto* h_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
-    if (!rt_.weights().embed_on_host && graphs_enabled_ && n <= k_max_decode_m &&
-        (h_rows == rt_.final_hidden_dev() || h_rows == dev_pending_h_)) {
+    if (slot_id == 0 && !rt_.weights().embed_on_host && graphs_enabled_ && n <= k_max_decode_m &&
+        (h_rows == rt_.final_hidden_dev() || h_rows == slot0_pending_h())) {
         auto s = static_cast<cudaStream_t>(stream);
         stage_step_inputs(0, clipped, abs_pos0, abs_pos0, 0, 0.0f, 0ULL, stream);
-        const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, h_rows, false};
+        const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, h_rows, 1, false};
         replay_or_emit(draft_graphs_, key, s, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
-            emit_kv_only(c, n, dev_step_stage_->kv_toks, {},
-                         {h_rows, n, rt_.config().hidden}, 0, 0, dev_step_stage_->kv_pos);
+            emit_kv_only_slot(c, 0, n, dev_step_stage_->kv_toks, {},
+                              {h_rows, n, rt_.config().hidden}, 0, 0, dev_step_stage_->kv_pos);
         });
         return;
     }
-    run_kv_pairs(clipped, h_rows, abs_pos0, stream);
+    run_kv_pairs_slot(slot_id, clipped, h_rows, abs_pos0, stream);
+}
+
+void MtpDrafter::commit_verified_kv(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                                    int abs_pos0, Stream stream) {
+    commit_verified_kv_slot(0, tokens, taps_bf16_dev, abs_pos0, stream);
 }
 
 draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
@@ -762,6 +676,5 @@ draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, S
     }
     return make_greedy_proposal(dev_override_tokens_, n);
 }
-
 
 }  // namespace seppia::models::qwen35

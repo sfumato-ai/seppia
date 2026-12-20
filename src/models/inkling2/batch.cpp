@@ -126,7 +126,8 @@ BatchSpec Inkling2Runtime::batch_spec() const noexcept {
         static_cast<std::size_t>(std::max(1, state_->max_pages_per_slot)) * sizeof(int32_t);
     s.checkpoint_bytes = rec_b;
     s.slot_state_bytes = rec_b + bt_b + models::Sampler::per_slot_state_bytes(k_vocab_unpadded);
-    s.max_neural_spec_slots = 8;
+    s.max_neural_spec_slots =
+        (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
     s.max_suffix_spec_slots = k_max_active_slots;
     s.max_spec_verify_rows =
         state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : 64;

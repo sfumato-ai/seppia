@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -746,45 +747,118 @@ MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, in
 }
 
 MtpDrafter::~MtpDrafter() noexcept {
+    batch_staging_.drain_in_flight(true);
+    if (batch_tok_in_flight_) {
+        cuda::drain_teardown(batch_tok_done_);
+        batch_tok_in_flight_ = false;
+    }
+    batch_graphs_.clear();
     if (rt_.stream() != nullptr) {
         cuda::drain_teardown(rt_.stream());
     }
     rt_.invalidate_step_graphs();
 }
 
+MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx) const noexcept {
+    constexpr int k_mtp_extra_slot_ctx = 4096;
+    const int page_toks = kernels::attn::k_kv_page_tokens;
+    const int capped_ctx = math::align_up(std::max(slot0_ctx, 64), page_toks);
+    const int extra_ctx = math::align_up(std::min(capped_ctx, k_mtp_extra_slot_ctx), page_toks);
+    const ModelConfig& m = rt_.config();
+    const KvLayerBytes kb0 = single_layer_kv_bytes(kv_fmt_, capped_ctx, m);
+    const KvLayerBytes kbe = single_layer_kv_bytes(kv_fmt_, extra_ctx, m);
+
+    MtpSlotPoolSpec spec{};
+    spec.max_slots = k_mtp_max_neural_slots;
+    spec.min_slots = 2;
+    spec.slot0_ctx_tokens = capped_ctx;
+    spec.extra_slot_ctx_tokens = extra_ctx;
+    spec.slot0_planes = MtpPlaneBytes{
+        .k_bytes = kb0.k,
+        .v_bytes = kb0.v,
+        .aux_bytes = kb0.aux,
+        .extra_plane_bytes = weights_->has_indexer ? kb0.pool : std::size_t{0},
+    };
+    spec.extra_planes = MtpPlaneBytes{
+        .k_bytes = kbe.k,
+        .v_bytes = kbe.v,
+        .aux_bytes = kbe.aux,
+        .extra_plane_bytes = weights_->has_indexer ? kbe.pool : std::size_t{0},
+    };
+    spec.pending_h_bytes = static_cast<std::size_t>(m.hidden) * sizeof(uint16_t);
+    spec.extra_vram_budget_bytes = (rt_.facts().vram_bytes <= (std::size_t{28} << 30))
+                                       ? (std::size_t{128} << 20)
+                                       : (std::size_t{256} << 20);
+    spec.paged_kv = true;
+    spec.kv_page_tokens = page_toks;
+    return spec;
+}
+
+void MtpDrafter::bind_slot0_pointers() noexcept {
+    if (!slot_pool_.initialized()) return;
+    const MtpSlotView& s0 = slot_pool_.slot(0);
+    kv_k_ = s0.kv_k;
+    kv_v_ = s0.kv_v;
+    kv_aux_ = s0.kv_aux;
+    idx_k_pool_ = static_cast<uint8_t*>(s0.extra_plane);
+    dev_last_h_ = reinterpret_cast<__nv_bfloat16*>(s0.pending_h_bf16);
+}
+
+void MtpDrafter::allocate_batch_scratch() {
+    if (!slot_pool_.initialized() || slot_pool_.slot_count() <= 1) {
+        batch_scratch_arena_ = cuda::Arena{};
+        return;
+    }
+    const int dim = rt_.config().hidden;
+    const int n_slots = slot_pool_.slot_count();
+    const int max_exec = bucket_mtp_batch_slots(std::min(n_slots, k_mtp_max_batch_slots));
+    std::size_t bytes = 4096;
+    const weights::Dense* full_head = &rt_.weights().lm_head;
+    for (int exec_m : {1, 2, 4, 8, 12, 16}) {
+        if (exec_m > max_exec) continue;
+        for (bool sparse : {false, true}) {
+            if (sparse && !weights_->has_indexer) continue;
+            for (bool stoch : {false, true}) {
+                nn::Ctx m_b = nn::Ctx::measure();
+                emit_batch_propose(m_b, exec_m, 1, sparse, max_ctx_, stoch, false, false,
+                                   full_head, full_head);
+                bytes = std::max(bytes, m_b.total_bytes());
+            }
+        }
+    }
+    const int obs_slots = std::min(n_slots, k_mtp_max_batch_slots);
+    for (int obs_m : {8, 16, 32, 64}) {
+        nn::Ctx m_obs = nn::Ctx::measure();
+        auto sc = m_obs.scope();
+        auto h_in = m_obs.alloc<__nv_bfloat16>(obs_m, dim);
+        emit_batch_step(m_obs, obs_m, obs_slots, 0, nullptr, nullptr, h_in.data, nullptr, true,
+                        false, 0, nullptr, false, false, nullptr);
+        bytes = std::max(bytes, m_obs.total_bytes());
+    }
+    batch_scratch_arena_.resize(bytes);
+}
 
 void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
-    max_ctx_ = max_ctx_tokens;
+    const MtpSlotPoolSpec spec = make_pool_spec(max_ctx_tokens);
+    max_ctx_ = spec.slot0_ctx_tokens;
+    slot_pool_.init(spec, 1, std::numeric_limits<std::size_t>::max(), stream);
+    bind_slot0_pointers();
+    batch_staging_.init(stream);
+    batch_tok_done_ = cuda::Event::create();
+
     const ModelConfig& m = rt_.config();
-    const KvLayerBytes kb = single_layer_kv_bytes(kv_fmt_, max_ctx_, m);
-
-    Bump b;
-    const std::size_t k_off = model::bump_offset(b, kb.k);
-    const std::size_t v_off = model::bump_offset(b, kb.v);
-    const std::size_t aux_off = kb.aux > 0 ? model::bump_offset(b, kb.aux) : 0;
-    const std::size_t pool_off = weights_->has_indexer ? model::bump_offset(b, kb.pool) : 0;
-
-    kv_total_bytes_ = b.offset;
-    kv_arena_ = cuda::Arena(kv_total_bytes_);
-    CUDA_CHECK(cudaMemsetAsync(kv_arena_.data(), 0, kv_total_bytes_, stream));
-    auto* base = static_cast<std::byte*>(kv_arena_.data());
-    kv_k_ = base + k_off;
-    kv_v_ = base + v_off;
-    kv_aux_ = kb.aux > 0 ? (base + aux_off) : nullptr;
-    idx_k_pool_ = weights_->has_indexer ? reinterpret_cast<uint8_t*>(base + pool_off) : nullptr;
-
     Bump ib;
     const std::size_t ptok_off = model::bump_offset(ib, k_max_decode_m * sizeof(int32_t));
     const std::size_t pcnt_off = model::bump_offset(ib, sizeof(int32_t));
     const std::size_t sout_off = model::bump_offset(ib, sizeof(StepOutHost));
-    const std::size_t lh_off =
-        model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
     const std::size_t clh_off =
         model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
-    const std::size_t sh0_off =
-        model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
-    const std::size_t sh1_off =
-        model::bump_offset(ib, static_cast<std::size_t>(m.hidden) * sizeof(uint16_t));
+    const std::size_t sh0_off = model::bump_offset(
+        ib, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(m.hidden) *
+                sizeof(uint16_t));
+    const std::size_t sh1_off = model::bump_offset(
+        ib, static_cast<std::size_t>(k_mtp_max_batch_slots) * static_cast<std::size_t>(m.hidden) *
+                sizeof(uint16_t));
     const std::size_t stok_off = model::bump_offset(ib, k_max_decode_m * sizeof(int32_t));
     const std::size_t spos_off = model::bump_offset(ib, k_max_decode_m * 2u * sizeof(int64_t));
     const std::size_t slog_off =
@@ -797,7 +871,6 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     dev_step_out_ = reinterpret_cast<StepOutHost*>(ibase + sout_off);
     dev_step_tok_out_ = &dev_step_out_->tok;
     dev_step_prob_ = &dev_step_out_->prob;
-    dev_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + lh_off);
     dev_ckpt_last_h_ = reinterpret_cast<__nv_bfloat16*>(ibase + clh_off);
     dev_step_h_[0] = reinterpret_cast<__nv_bfloat16*>(ibase + sh0_off);
     dev_step_h_[1] = reinterpret_cast<__nv_bfloat16*>(ibase + sh1_off);
@@ -808,13 +881,16 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     const std::size_t h_stage_b =
         math::align_up(sizeof(HostStepSlot) * k_host_stage_slots, k_align);
     const std::size_t h_out_b = math::align_up(sizeof(StepOutHost), k_align);
-    auto hpin = cuda::try_pin(h_stage_b + h_out_b);
+    const std::size_t h_btok_b =
+        math::align_up(static_cast<std::size_t>(64) * sizeof(int32_t), k_align);
+    auto hpin = cuda::try_pin(h_stage_b + h_out_b + h_btok_b);
     SEPPIA_CHECK(hpin.has_value(), "nemochonk::mtp: failed to pin host IO buffer");
     host_io_pinned_ = std::move(*hpin);
     auto* hp = static_cast<std::byte*>(host_io_pinned_.data());
     host_stage_ = reinterpret_cast<HostStepSlot*>(hp);
     host_stage_idx_ = 0;
     host_step_out_ = reinterpret_cast<StepOutHost*>(hp + h_stage_b);
+    host_batch_tok_stage_ = reinterpret_cast<int32_t*>(hp + h_stage_b + h_out_b);
     cuda::sync_setup(stream);
 }
 

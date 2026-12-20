@@ -4,6 +4,7 @@
 #include "core/heap.h"
 #include "core/memory.h"
 #include "models/common/graph.h"
+#include "models/common/spec/mtp_pool.h"
 #include "models/common/spec/suffix_hybrid.h"
 #include "models/common/spec/suffix.h"
 #include "models/common/spec/window.h"
@@ -64,35 +65,7 @@ struct MtpStepStage {
 };
 
 static_assert(std::is_trivially_copyable_v<MtpStepStage>);
-
-inline constexpr int k_mtp_max_neural_slots = 32;
-
-struct MtpBatchDeviceInputs {
-    int32_t active_slots = 0;
-    int32_t exec_slots = 0;
-    int32_t steps = 0;
-    int32_t anchor_tokens[k_mtp_max_batch_slots]{};
-    int32_t pending_hc_slots[k_mtp_max_batch_slots]{};
-    int64_t slot_rope_pos_offset[k_mtp_max_neural_slots]{};
-    int32_t top_k[k_mtp_max_batch_slots]{};
-    float temperature[k_mtp_max_batch_slots]{};
-    float top_p[k_mtp_max_batch_slots]{};
-    uint64_t seed[k_mtp_max_batch_slots]{};
-    kernels::SlotInput step_slots[k_max_mtp_steps][k_mtp_max_batch_slots]{};
-};
-
-struct MtpBatchDeviceOutputs {
-    int32_t draft_tokens[k_mtp_max_batch_slots * k_max_mtp_steps]{};
-    int32_t draft_counts[k_mtp_max_batch_slots]{};
-};
-
-struct MtpBatchParams {
-    MtpBatchDeviceInputs in{};
-    MtpBatchDeviceOutputs out{};
-};
-
-static_assert(std::is_trivially_copyable_v<MtpBatchParams>);
-static_assert(!std::is_polymorphic_v<MtpBatchParams>);
+static_assert(k_max_mtp_steps <= MtpBatchStaging::k_max_steps);
 
 class MtpDrafter final : public draft::Drafter {
   public:
@@ -133,8 +106,8 @@ class MtpDrafter final : public draft::Drafter {
 
     int max_ctx() const noexcept { return max_ctx_tokens_; }
     std::size_t workspace_bytes() const noexcept override {
-        return kv_arena_.capacity_bytes() + fixed_arena_.capacity_bytes() +
-               scratch_arena_.capacity_bytes();
+        return slot_pool_.pool_bytes() + batch_staging_.workspace_bytes() +
+               fixed_arena_.capacity_bytes() + scratch_arena_.capacity_bytes();
     }
     bool has_pending_hc(int abs_pos) const noexcept {
         return abs_pos >= 0 && slot0_pending_hc_pos() == abs_pos;
@@ -161,6 +134,7 @@ class MtpDrafter final : public draft::Drafter {
     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                     std::size_t vram_floor_bytes = 0) override;
     void reset_slot(int32_t slot_id, Stream stream) override;
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override;
     void observe_slots(std::span<const draft::ObserveSlot> slots,
@@ -181,24 +155,39 @@ class MtpDrafter final : public draft::Drafter {
                        Stream stream) override;
 
   private:
-    struct SlotState {
-        MtpWindow window{};
-        int pending_hc_pos = -1;
-    };
-
     int hc_dim() const noexcept;
     int32_t image_token_id() const noexcept;
-    MtpWindow& slot0_window() noexcept { return slot_states_[0].window; }
-    const MtpWindow& slot0_window() const noexcept { return slot_states_[0].window; }
-    int& slot0_pending_hc_pos() noexcept { return slot_states_[0].pending_hc_pos; }
-    int slot0_pending_hc_pos() const noexcept { return slot_states_[0].pending_hc_pos; }
-    int slot_base_page(int32_t slot_id) const noexcept;
-    void* slot_kv_k(int32_t slot_id) const noexcept;
-    void* slot_kv_v(int32_t slot_id) const noexcept;
-    void* slot_kv_aux(int32_t slot_id) const noexcept;
-    __nv_bfloat16* slot_pending_hc(int32_t slot_id) const noexcept;
+    MtpSlotPoolSpec make_pool_spec(int slot0_ctx) const noexcept;
+    MtpWindow& slot0_window() noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).window : fallback_slot0_.window;
+    }
+    const MtpWindow& slot0_window() const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).window : fallback_slot0_.window;
+    }
+    int& slot0_pending_hc_pos() noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).pending_h_pos
+                                        : fallback_slot0_.pending_h_pos;
+    }
+    int slot0_pending_hc_pos() const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).pending_h_pos
+                                        : fallback_slot0_.pending_h_pos;
+    }
+    void* slot_kv_k(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(slot_id).kv_k : nullptr;
+    }
+    void* slot_kv_v(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(slot_id).kv_v : nullptr;
+    }
+    void* slot_kv_aux(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(slot_id).kv_aux : nullptr;
+    }
+    __nv_bfloat16* slot_pending_hc(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized()
+                   ? reinterpret_cast<__nv_bfloat16*>(slot_pool_.slot(slot_id).pending_h_bf16)
+                   : nullptr;
+    }
+    __nv_bfloat16* slot0_pending_hc() const noexcept { return slot_pending_hc(0); }
 
-    void drain_batch_in_flight(bool teardown = false) noexcept;
     void allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream);
     void allocate_fixed_buffers();
     void allocate_scratch();
@@ -266,25 +255,13 @@ class MtpDrafter final : public draft::Drafter {
     uint64_t obs_gt_t1_ = 0;
     uint64_t obs_gt_t2_ = 0;
 
-    cuda::Arena kv_arena_;
-    void* kv_k_ = nullptr;
-    void* kv_v_ = nullptr;
-    void* kv_aux_ = nullptr;
-    std::size_t kv_k_bytes_ = 0;
-    std::size_t kv_v_bytes_ = 0;
-    std::size_t kv_aux_bytes_ = 0;
-    int64_t kv_k_page_stride_ = 0;
-    int64_t kv_v_page_stride_ = 0;
-    int64_t kv_aux_page_stride_ = 0;
-    int slot0_pages_ = 0;
-    int extra_slot_pages_ = 0;
-    int max_pages_per_slot_ = 0;
-    __nv_bfloat16* dev_slot_pending_hc_ = nullptr;
-    int32_t* dev_slot_block_tables_ = nullptr;
+    MtpSlotPool slot_pool_;
+    MtpBatchStaging batch_staging_;
+    MtpSlotView fallback_slot0_{};
+    bool slots_initialized_ = false;
 
     cuda::Arena fixed_arena_;
     __nv_bfloat16* dev_hc_cur_ = nullptr;
-    __nv_bfloat16* dev_pending_hc_ = nullptr;
     __nv_bfloat16* dev_ckpt_hc_ = nullptr;
     __nv_bfloat16* dev_embed_stage_ = nullptr;
     int32_t* dev_tok_in_ = nullptr;
@@ -293,8 +270,6 @@ class MtpDrafter final : public draft::Drafter {
     int32_t* dev_sparse_ids_ = nullptr;
     float* dev_sparse_probs_ = nullptr;
     MtpStepStage* dev_step_stage_ = nullptr;
-    MtpBatchParams* batch_params_dev_ = nullptr;
-    int32_t* dev_batch_step_toks_ = nullptr;
 
     int32_t sampling_top_k_ = 0;
     float sampling_top_p_ = 1.0f;
@@ -302,13 +277,8 @@ class MtpDrafter final : public draft::Drafter {
     cuda::Arena scratch_arena_;
 
     cuda::PinnedHost io_pinned_;
-    cuda::PinnedHost batch_params_pinned_;
     cuda::Event tok_stage_done_;
-    cuda::Event batch_h2d_done_;
-    cuda::Event batch_draft_done_;
     bool tok_stage_in_flight_ = false;
-    bool batch_h2d_in_flight_ = false;
-    bool batch_draft_in_flight_ = false;
     int32_t* host_tok_stage_ = nullptr;
     MtpStepStage* host_step_stage_ = nullptr;
     int32_t* host_override_stage_ = nullptr;
@@ -323,14 +293,6 @@ class MtpDrafter final : public draft::Drafter {
     int32_t last_d1_tok_ = 0;
     bool has_checkpoint_ = false;
     std::vector<int32_t> ckpt_ctx_meta_;
-
-    int slot_count_ = 1;
-    bool slots_initialized_ = false;
-    int slot_max_ctx_ = 0;
-    int batch_pending_slots_ = 0;
-    std::array<int, k_mtp_max_batch_slots> batch_request_indices_{};
-    std::array<int, k_mtp_max_batch_slots> batch_max_draft_tokens_{};
-    std::vector<SlotState> slot_states_;
 };
 
 class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {

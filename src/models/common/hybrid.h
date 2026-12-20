@@ -136,6 +136,20 @@ void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm
                         __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                         cudaStream_t stream);
 
+void mtp_gather_slot_hc(const __nv_bfloat16* pool, const int32_t* slot_ids_dev, int exec_slots,
+                        int hc_dim, __nv_bfloat16* out, cudaStream_t stream);
+
+void mtp_gather_step_tokens(const int32_t* draft_tokens_mat, int exec_slots, int stride,
+                            int src_step, int32_t* out_step_toks, cudaStream_t stream);
+
+void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int stride,
+                                   int dst_step, int32_t* draft_tokens_mat, cudaStream_t stream);
+
+void mtp_sample_batch_step_tokens(const int32_t* cand_ids, const float* cand_logits, int exec_slots,
+                                  int k_elems, const float* temp_dev, const int32_t* top_k_dev,
+                                  const float* top_p_dev, const uint64_t* seed_dev, int step_idx,
+                                  int stride, int32_t* draft_tokens_mat, cudaStream_t stream);
+
 void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
                        int dst_row_stride, int rows, int cols, cudaStream_t stream);
 

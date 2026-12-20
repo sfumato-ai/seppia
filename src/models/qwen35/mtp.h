@@ -4,9 +4,10 @@
 #include "core/heap.h"
 #include "core/memory.h"
 #include "models/common/graph.h"
-#include "models/common/spec/window.h"
-#include "models/common/spec/suffix_hybrid.h"
+#include "models/common/spec/mtp_pool.h"
 #include "models/common/spec/suffix.h"
+#include "models/common/spec/suffix_hybrid.h"
+#include "models/common/spec/window.h"
 #include "models/qwen35/internal.h"
 #include "seppia/draft.h"
 
@@ -32,6 +33,7 @@ inline constexpr int k_default_mtp_vocab = 65536;
 inline constexpr int k_mtp_vocab_tier1 = 98304;
 inline constexpr int k_mtp_vocab_tier2 = 151648;
 inline constexpr int k_mtp_vocab_min = 1024;
+static_assert(k_max_mtp_steps <= MtpBatchStaging::k_max_steps);
 
 struct MtpWeights {
     cuda::Heap heap;
@@ -45,22 +47,6 @@ struct MtpWeights {
 
 std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                              Stream stream);
-
-enum class MtpGraphMode : uint8_t {
-    advance_full = 0,
-    propose_full = 1,
-    commit_kv = 2,
-};
-
-struct MtpGraphKey {
-    MtpGraphMode mode = MtpGraphMode::advance_full;
-    int accepted = 0;
-    int steps = 0;
-    int draft_vocab = 0;
-    const void* taps_ptr = nullptr;
-    bool stochastic = false;
-    bool operator==(const MtpGraphKey&) const noexcept = default;
-};
 
 struct MtpStepStage {
     int32_t kv_toks[k_max_decode_m] = {};
@@ -112,8 +98,8 @@ class MtpDrafter final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
     std::size_t workspace_bytes() const noexcept override {
-        return kv_arena_.capacity_bytes() + fixed_arena_.capacity_bytes() +
-               scratch_arena_.capacity_bytes();
+        return slot_pool_.pool_bytes() + batch_staging_.workspace_bytes() +
+               fixed_arena_.capacity_bytes() + scratch_arena_.capacity_bytes();
     }
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
@@ -123,13 +109,24 @@ class MtpDrafter final : public draft::Drafter {
 
     draft::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+    void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                    std::size_t vram_floor_bytes = 0) override;
     void reset_slot(int32_t slot_id, Stream stream) override;
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override;
     void observe_slots(std::span<const draft::ObserveSlot> slots,
                        std::span<const int32_t> accepted_token_ids,
                        const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                        Stream stream) override;
+    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
+                                                  std::span<const draft::ProposeSlot> slots,
+                                                  int verify_row_cap, Stream stream) override;
+    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+                           std::span<float> out_confs, std::span<int32_t> out_counts,
+                           int slot_stride_tokens, Stream stream) override;
+    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+                                      Stream stream) override;
     void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens,
@@ -137,6 +134,38 @@ class MtpDrafter final : public draft::Drafter {
 
   private:
     int32_t image_token_id() const noexcept;
+    MtpSlotPoolSpec make_pool_spec(int slot0_ctx) const noexcept;
+    MtpWindow& slot0_window() noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).window : fallback_slot0_.window;
+    }
+    const MtpWindow& slot0_window() const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).window : fallback_slot0_.window;
+    }
+    int& slot0_pending_h_pos() noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).pending_h_pos
+                                        : fallback_slot0_.pending_h_pos;
+    }
+    int slot0_pending_h_pos() const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(0).pending_h_pos
+                                        : fallback_slot0_.pending_h_pos;
+    }
+    void* slot_kv_k(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(slot_id).kv_k : nullptr;
+    }
+    void* slot_kv_v(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(slot_id).kv_v : nullptr;
+    }
+    void* slot_kv_aux(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized() ? slot_pool_.slot(slot_id).kv_aux : nullptr;
+    }
+    __nv_bfloat16* slot_pending_h(int32_t slot_id) const noexcept {
+        return slot_pool_.initialized()
+                   ? reinterpret_cast<__nv_bfloat16*>(slot_pool_.slot(slot_id).pending_h_bf16)
+                   : nullptr;
+    }
+    __nv_bfloat16* slot0_pending_h() const noexcept { return slot_pending_h(0); }
+
+    void allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream);
     void ensure_allocated(int ctx_tokens);
     void allocate_fixed_buffers();
     void allocate_scratch();
@@ -151,18 +180,36 @@ class MtpDrafter final : public draft::Drafter {
                          nn::Tensor<const __nv_bfloat16> h_in,
                          nn::Tensor<__nv_bfloat16> h_out) const;
     void emit_layer(nn::Ctx& c, nn::Tensor<__nv_bfloat16> h, int pos0, int rope_pos0,
-                    const int64_t* pos_dev) const;
-    void emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
-                      std::span<const int32_t> host_tokens, nn::Tensor<const __nv_bfloat16> h_in,
-                      int pos0, int rope_pos0, const int64_t* pos_dev = nullptr) const;
-    void emit_head(nn::Ctx& c, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
-                   int draft_vocab, bool stochastic) const;
+                    const int64_t* solo_pos_dev, const kernels::SlotInput* batch_slots_dev,
+                    const int64_t* batch_rope_off_dev) const;
+    void emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, const int32_t* tok_dev,
+                           std::span<const int32_t> host_tokens,
+                           nn::Tensor<const __nv_bfloat16> h_in, int pos0, int rope_pos0,
+                           const int64_t* pos_dev = nullptr) const;
+    void emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots, const int32_t* tok_dev,
+                            nn::Tensor<const __nv_bfloat16> h_in,
+                            const kernels::SlotInput* slots_dev,
+                            const int64_t* rope_off_dev) const;
+    void emit_head(nn::Ctx& c, int rows, int step_idx, nn::Tensor<const __nv_bfloat16> final_h,
+                   int draft_vocab, bool stochastic, bool batched) const;
+    void emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* tok_dev,
+                   const __nv_bfloat16* host_emb_dev, nn::Tensor<const __nv_bfloat16> h_in,
+                   const int64_t* solo_pos_dev, const kernels::SlotInput* batch_slots_dev,
+                   const int64_t* batch_rope_off_dev, int draft_vocab, bool stochastic) const;
     void emit_chain(nn::Ctx& c, int steps, nn::Tensor<const __nv_bfloat16> first_h_in,
                     int draft_vocab, bool stochastic) const;
+    void emit_batch_propose(nn::Ctx& c, int exec_slots, int steps, int draft_vocab,
+                            bool stochastic) const;
     draft::Proposal make_proposal(int produced, bool stochastic, int draft_vocab) const noexcept;
-    void run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat16* h_rows_dev,
-                      int abs_pos0, Stream stream);
-    void bind_slot_bank(int32_t slot_id) noexcept;
+    void run_kv_pairs_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                           const __nv_bfloat16* h_rows_dev, int abs_pos0, Stream stream);
+    void commit_verified_kv_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                                 const uint16_t* taps_bf16_dev, int abs_pos0, Stream stream);
+    void note_prompt_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                          const uint16_t* taps_bf16_dev, int start_token_pos, Stream stream);
+    void finish_round_slot(int32_t slot_id, std::span<const int32_t> accepted_tokens,
+                           const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                           Stream stream);
 
     Qwen35Runtime& rt_;
     std::unique_ptr<MtpWeights> weights_;
@@ -178,21 +225,13 @@ class MtpDrafter final : public draft::Drafter {
     uint64_t obs_gt_t1_ = 0;
     uint64_t obs_gt_t2_ = 0;
 
-    cuda::Arena kv_arena_;
-    void* slot0_kv_k_ = nullptr;
-    void* slot0_kv_v_ = nullptr;
-    void* slot0_kv_aux_ = nullptr;
-    void* kv_k_ = nullptr;
-    void* kv_v_ = nullptr;
-    void* kv_aux_ = nullptr;
-    std::size_t kv_k_bytes_ = 0;
-    std::size_t kv_v_bytes_ = 0;
-    std::size_t kv_aux_bytes_ = 0;
+    MtpSlotPool slot_pool_;
+    MtpBatchStaging batch_staging_;
+    MtpSlotView fallback_slot0_{};
+    bool slots_initialized_ = false;
 
     cuda::Arena fixed_arena_;
     __nv_bfloat16* dev_h_cur_ = nullptr;
-    __nv_bfloat16* slot0_pending_h_ = nullptr;
-    __nv_bfloat16* dev_pending_h_ = nullptr;
     __nv_bfloat16* dev_ckpt_h_ = nullptr;
     __nv_bfloat16* dev_embed_stage_ = nullptr;
     int32_t* dev_tok_in_ = nullptr;
@@ -214,30 +253,12 @@ class MtpDrafter final : public draft::Drafter {
     int32_t* host_override_stage_ = nullptr;
     int32_t* host_step_tok_ = nullptr;
 
-    model::GraphCache<MtpGraphKey, std::monostate, 32> draft_graphs_;
+    model::GraphCache<MtpGraphKey, std::monostate, 64> draft_graphs_;
 
-    MtpWindow window_{};
-    int pending_h_pos_ = -1;
     int ckpt_h_pos_ = -1;
     int ckpt_pos_base_ = 0;
     bool has_checkpoint_ = false;
     std::vector<int32_t> ckpt_ctx_meta_;
-
-    struct SlotState {
-        MtpWindow window{};
-        int pending_h_pos = -1;
-    };
-    int slot_count_ = 1;
-    bool slots_initialized_ = false;
-    int active_slot_ = 0;
-    int slot_max_ctx_ = 0;
-    std::size_t extra_slot_stride_bytes_ = 0;
-    std::size_t extra_slot_v_offset_bytes_ = 0;
-    std::size_t extra_slot_aux_offset_bytes_ = 0;
-    std::size_t extra_slot_pending_offset_bytes_ = 0;
-    bool extra_slot_has_aux_ = false;
-    cuda::Arena extra_slots_arena_;
-    std::vector<SlotState> slot_states_;
 };
 
 class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {

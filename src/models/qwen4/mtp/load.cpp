@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace seppia::models::qwen4 {
@@ -64,7 +65,6 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
       max_steps_(resolve_mtp_steps(settings, tau_)),
       vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_) {
-    slot_states_.resize(1);
     weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream_.get());
     uint64_t fp = math::fnv1a64("seppia.qwen4.mtp.v1");
     fp = math::hash_combine(fp, weights_->hash);
@@ -72,16 +72,15 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
     fingerprint_hash_ = fp;
 
     tok_stage_done_ = cuda::Event::create();
-    batch_h2d_done_ = cuda::Event::create();
-    batch_draft_done_ = cuda::Event::create();
     allocate_fixed_buffers();
+    batch_staging_.init(rt_.stream());
     if (max_ctx_tokens >= 16 && rt_.state_->max_ctx > 0) {
         allocate_kv_pool(max_ctx_tokens, 1, rt_.stream());
     }
 }
 
 MtpDrafter::~MtpDrafter() noexcept {
-    drain_batch_in_flight(true);
+    batch_staging_.drain_in_flight(true);
     if (tok_stage_in_flight_) {
         cuda::drain_teardown(tok_stage_done_);
         tok_stage_in_flight_ = false;
@@ -89,59 +88,37 @@ MtpDrafter::~MtpDrafter() noexcept {
     draft_graphs_.clear();
 }
 
-void MtpDrafter::drain_batch_in_flight(bool teardown) noexcept {
-    if (batch_h2d_in_flight_) {
-        if (batch_h2d_done_) {
-            if (teardown) {
-                cuda::drain_teardown(batch_h2d_done_);
-            } else {
-                cuda::sync_stage(batch_h2d_done_);
-            }
-        }
-        batch_h2d_in_flight_ = false;
-    }
-    if (batch_draft_in_flight_) {
-        if (batch_draft_done_) {
-            if (teardown) {
-                cuda::drain_teardown(batch_draft_done_);
-            } else {
-                cuda::sync_stage(batch_draft_done_);
-            }
-        }
-        batch_draft_in_flight_ = false;
-    }
-    batch_pending_slots_ = 0;
-}
+MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx) const noexcept {
+    constexpr int k_mtp_extra_slot_ctx = 4096;
+    const int page_toks = kernels::attn::k_kv_page_tokens;
+    const int capped_ctx =
+        math::align_up(std::clamp(slot0_ctx, 16, k_mtp_max_ctx_tokens), page_toks);
+    const int extra_ctx = math::align_up(std::min(capped_ctx, k_mtp_extra_slot_ctx), page_toks);
+    const int kv_heads = rt_.model_.kv_heads;
+    const int head_dim = rt_.model_.head_dim;
 
-int MtpDrafter::slot_base_page(int32_t slot_id) const noexcept {
-    return (slot_id <= 0) ? 0 : (slot0_pages_ + (slot_id - 1) * extra_slot_pages_);
-}
-
-void* MtpDrafter::slot_kv_k(int32_t slot_id) const noexcept {
-    if (kv_k_ == nullptr) return nullptr;
-    return static_cast<std::byte*>(kv_k_) +
-           static_cast<std::size_t>(slot_base_page(slot_id)) *
-               static_cast<std::size_t>(kv_k_page_stride_);
-}
-
-void* MtpDrafter::slot_kv_v(int32_t slot_id) const noexcept {
-    if (kv_v_ == nullptr) return nullptr;
-    return static_cast<std::byte*>(kv_v_) +
-           static_cast<std::size_t>(slot_base_page(slot_id)) *
-               static_cast<std::size_t>(kv_v_page_stride_);
-}
-
-void* MtpDrafter::slot_kv_aux(int32_t slot_id) const noexcept {
-    if (kv_aux_ == nullptr) return nullptr;
-    return static_cast<std::byte*>(kv_aux_) +
-           static_cast<std::size_t>(slot_base_page(slot_id)) *
-               static_cast<std::size_t>(kv_aux_page_stride_);
-}
-
-__nv_bfloat16* MtpDrafter::slot_pending_hc(int32_t slot_id) const noexcept {
-    if (dev_slot_pending_hc_ == nullptr) return nullptr;
-    return dev_slot_pending_hc_ +
-           static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(hc_dim());
+    MtpSlotPoolSpec spec{};
+    spec.max_slots = k_mtp_max_neural_slots;
+    spec.min_slots = 2;
+    spec.slot0_ctx_tokens = capped_ctx;
+    spec.extra_slot_ctx_tokens = extra_ctx;
+    spec.slot0_planes = MtpPlaneBytes{
+        .k_bytes = kernels::attn::gqa_k_bytes(kv_fmt_, capped_ctx, kv_heads, head_dim),
+        .v_bytes = kernels::attn::gqa_v_bytes(kv_fmt_, capped_ctx, kv_heads, head_dim),
+        .aux_bytes = kernels::attn::gqa_aux_bytes(kv_fmt_, capped_ctx, kv_heads, head_dim),
+        .extra_plane_bytes = 0,
+    };
+    spec.extra_planes = MtpPlaneBytes{
+        .k_bytes = kernels::attn::gqa_k_bytes(kv_fmt_, extra_ctx, kv_heads, head_dim),
+        .v_bytes = kernels::attn::gqa_v_bytes(kv_fmt_, extra_ctx, kv_heads, head_dim),
+        .aux_bytes = kernels::attn::gqa_aux_bytes(kv_fmt_, extra_ctx, kv_heads, head_dim),
+        .extra_plane_bytes = 0,
+    };
+    spec.pending_h_bytes = static_cast<std::size_t>(hc_dim()) * sizeof(uint16_t);
+    spec.extra_vram_budget_bytes = std::size_t{256} << 20;
+    spec.paged_kv = true;
+    spec.kv_page_tokens = page_toks;
+    return spec;
 }
 
 int MtpDrafter::hc_dim() const noexcept {
@@ -176,9 +153,6 @@ void MtpDrafter::allocate_fixed_buffers() {
     const std::size_t o_sparse_ids = model::bump_offset(b, sparse_elems * sizeof(int32_t));
     const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
     const std::size_t o_stage = model::bump_offset(b, k_stage_conf_off + 128);
-    const std::size_t o_batch_params = model::bump_offset(b, sizeof(MtpBatchParams));
-    const std::size_t o_batch_step_toks =
-        model::bump_offset(b, static_cast<std::size_t>(k_mtp_max_batch_slots) * sizeof(int32_t));
 
     fixed_arena_.resize(b.used_bytes(k_align_bytes));
     dev_hc_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_hc_cur));
@@ -190,8 +164,6 @@ void MtpDrafter::allocate_fixed_buffers() {
     dev_sparse_ids_ = reinterpret_cast<int32_t*>(fixed_arena_.at(o_sparse_ids));
     dev_sparse_probs_ = reinterpret_cast<float*>(fixed_arena_.at(o_sparse_probs));
     dev_step_stage_ = reinterpret_cast<MtpStepStage*>(fixed_arena_.at(o_stage));
-    batch_params_dev_ = reinterpret_cast<MtpBatchParams*>(fixed_arena_.at(o_batch_params));
-    dev_batch_step_toks_ = reinterpret_cast<int32_t*>(fixed_arena_.at(o_batch_step_toks));
 
     constexpr std::size_t k_io_bytes = 5120;
     constexpr std::size_t k_sparse_ids_off = 2560;
@@ -214,14 +186,6 @@ void MtpDrafter::allocate_fixed_buffers() {
     host_step_tok_ = reinterpret_cast<int32_t*>(p + 1792);
     host_sparse_ids_stage_ = reinterpret_cast<int32_t*>(p + k_sparse_ids_off);
     host_sparse_probs_stage_ = reinterpret_cast<float*>(p + k_sparse_probs_off);
-
-    auto bpinned = cuda::try_pin(sizeof(MtpBatchParams));
-    if (!bpinned) {
-        perf::state().note("unpinned_host",
-                           "qwen4::mtp: batch params buffer fell back to pageable");
-    }
-    batch_params_pinned_ =
-        bpinned ? std::move(*bpinned) : cuda::PinnedHost::unpinned(sizeof(MtpBatchParams));
 }
 
 void MtpDrafter::allocate_scratch() {
@@ -239,7 +203,8 @@ void MtpDrafter::allocate_scratch() {
 
     std::size_t bytes =
         std::max({m_greedy.total_bytes(), m_stoch.total_bytes(), std::size_t{4096}});
-    const int max_exec = bucket_mtp_batch_slots(std::min(slot_count_, k_mtp_max_batch_slots));
+    const int slots_n = std::max(1, slot_pool_.slot_count());
+    const int max_exec = bucket_mtp_batch_slots(std::min(slots_n, k_mtp_max_batch_slots));
     for (int exec_m : {1, 2, 4, 8, 12, 16}) {
         if (exec_m > max_exec) continue;
         for (bool stoch : {false, true}) {
@@ -248,8 +213,8 @@ void MtpDrafter::allocate_scratch() {
             bytes = std::max(bytes, m_b.total_bytes());
         }
     }
-    if (slot_count_ > 1) {
-        const int obs_slots = std::min(slot_count_, k_mtp_max_batch_slots);
+    if (slots_n > 1) {
+        const int obs_slots = std::min(slots_n, k_mtp_max_batch_slots);
         for (int obs_m : {8, 9, 16, 17, 32, 48, 49, 64}) {
             nn::Ctx m_obs = nn::Ctx::measure();
             auto sc = m_obs.scope();
@@ -268,97 +233,18 @@ void MtpDrafter::allocate_scratch() {
 
 void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) {
     SEPPIA_CHECK(slot0_ctx >= 16, "qwen4::MtpDrafter: ctx_tokens must be >= 16");
-    constexpr int k_mtp_extra_slot_ctx = 4096;
-    const int capped_ctx =
-        math::align_up(std::min(slot0_ctx, k_mtp_max_ctx_tokens), kernels::attn::k_kv_page_tokens);
+    const MtpSlotPoolSpec spec = make_pool_spec(slot0_ctx);
     const int clamped_slots = std::clamp(slot_count, 1, k_mtp_max_neural_slots);
-    const int extra_ctx = math::align_up(std::min(capped_ctx, k_mtp_extra_slot_ctx),
-                                         kernels::attn::k_kv_page_tokens);
-    if (max_ctx_tokens_ == capped_ctx && slot_count_ == clamped_slots &&
-        slot_max_ctx_ == extra_ctx && kv_k_ != nullptr && kv_v_ != nullptr &&
-        dev_slot_pending_hc_ != nullptr && dev_slot_block_tables_ != nullptr &&
-        (kv_aux_bytes_ == 0 || kv_aux_ != nullptr)) {
+    if (slot_pool_.initialized() && max_ctx_tokens_ == spec.slot0_ctx_tokens &&
+        slot_pool_.slot_count() == clamped_slots) {
         return;
     }
 
-    drain_batch_in_flight(false);
+    batch_staging_.drain_in_flight(false);
     draft_graphs_.clear(stream);
 
-    max_ctx_tokens_ = capped_ctx;
-    slot_count_ = clamped_slots;
-    slot_max_ctx_ = extra_ctx;
-
-    const int kv_heads = rt_.model_.kv_heads;
-    const int head_dim = rt_.model_.head_dim;
-    const int page_toks = kernels::attn::k_kv_page_tokens;
-    slot0_pages_ = max_ctx_tokens_ / page_toks;
-    extra_slot_pages_ = slot_max_ctx_ / page_toks;
-    max_pages_per_slot_ = std::max(slot0_pages_, extra_slot_pages_);
-    const int total_pages = slot0_pages_ + (slot_count_ - 1) * extra_slot_pages_;
-
-    kv_k_page_stride_ = static_cast<int64_t>(
-        kernels::attn::gqa_k_bytes(kv_fmt_, page_toks, kv_heads, head_dim));
-    kv_v_page_stride_ = static_cast<int64_t>(
-        kernels::attn::gqa_v_bytes(kv_fmt_, page_toks, kv_heads, head_dim));
-    kv_aux_page_stride_ = static_cast<int64_t>(
-        kernels::attn::gqa_aux_bytes(kv_fmt_, page_toks, kv_heads, head_dim));
-
-    kv_k_bytes_ = static_cast<std::size_t>(slot0_pages_) * static_cast<std::size_t>(kv_k_page_stride_);
-    kv_v_bytes_ = static_cast<std::size_t>(slot0_pages_) * static_cast<std::size_t>(kv_v_page_stride_);
-    kv_aux_bytes_ =
-        static_cast<std::size_t>(slot0_pages_) * static_cast<std::size_t>(kv_aux_page_stride_);
-
-    const std::size_t total_k_bytes =
-        static_cast<std::size_t>(total_pages) * static_cast<std::size_t>(kv_k_page_stride_);
-    const std::size_t total_v_bytes =
-        static_cast<std::size_t>(total_pages) * static_cast<std::size_t>(kv_v_page_stride_);
-    const std::size_t total_aux_bytes =
-        static_cast<std::size_t>(total_pages) * static_cast<std::size_t>(kv_aux_page_stride_);
-    const std::size_t pending_bytes = static_cast<std::size_t>(slot_count_) *
-                                      static_cast<std::size_t>(hc_dim()) * sizeof(__nv_bfloat16);
-    const std::size_t bt_elems =
-        static_cast<std::size_t>(slot_count_) * static_cast<std::size_t>(max_pages_per_slot_);
-    const std::size_t bt_bytes = bt_elems * sizeof(int32_t);
-
-    Bump b = Bump::measure();
-    const std::size_t o_k = model::bump_offset(b, total_k_bytes);
-    const std::size_t o_v = model::bump_offset(b, total_v_bytes);
-    const std::size_t o_aux = total_aux_bytes > 0 ? model::bump_offset(b, total_aux_bytes) : 0;
-    const std::size_t o_pending = model::bump_offset(b, pending_bytes);
-    const std::size_t o_bt = model::bump_offset(b, bt_bytes);
-
-    kv_arena_.resize(b.used_bytes(k_align_bytes));
-    kv_k_ = kv_arena_.at(o_k);
-    kv_v_ = kv_arena_.at(o_v);
-    kv_aux_ = total_aux_bytes > 0 ? kv_arena_.at(o_aux) : nullptr;
-    dev_slot_pending_hc_ = reinterpret_cast<__nv_bfloat16*>(kv_arena_.at(o_pending));
-    dev_pending_hc_ = dev_slot_pending_hc_;
-    dev_slot_block_tables_ = reinterpret_cast<int32_t*>(kv_arena_.at(o_bt));
-
-    CUDA_CHECK(cudaMemsetAsync(kv_arena_.data(), 0, kv_arena_.capacity_bytes(),
-                               static_cast<cudaStream_t>(stream)));
-    std::vector<int32_t> host_bt(bt_elems, -1);
-    for (int s = 0; s < slot_count_; ++s) {
-        const int base = slot_base_page(s);
-        const int pages = (s == 0) ? slot0_pages_ : extra_slot_pages_;
-        for (int p = 0; p < pages; ++p) {
-            host_bt[static_cast<std::size_t>(s) * static_cast<std::size_t>(max_pages_per_slot_) +
-                    static_cast<std::size_t>(p)] = base + p;
-        }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(dev_slot_block_tables_, host_bt.data(), bt_bytes,
-                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
-    cuda::sync_setup(stream);
-
-    slot_states_.assign(static_cast<std::size_t>(slot_count_), SlotState{});
-    slot_states_[0].window.max_ctx = max_ctx_tokens_;
-    slot_states_[0].window.reset();
-    slot_states_[0].pending_hc_pos = -1;
-    for (int s = 1; s < slot_count_; ++s) {
-        slot_states_[static_cast<std::size_t>(s)].window.max_ctx = slot_max_ctx_;
-        slot_states_[static_cast<std::size_t>(s)].window.reset();
-        slot_states_[static_cast<std::size_t>(s)].pending_hc_pos = -1;
-    }
+    slot_pool_.init(spec, clamped_slots, std::numeric_limits<std::size_t>::max(), stream);
+    max_ctx_tokens_ = spec.slot0_ctx_tokens;
 
     allocate_scratch();
     ckpt_hc_pos_ = -1;
@@ -368,7 +254,7 @@ void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) 
 }
 
 void MtpDrafter::resize_ctx(int fitted_ctx_tokens) {
-    allocate_kv_pool(fitted_ctx_tokens, slot_count_, rt_.stream());
+    allocate_kv_pool(fitted_ctx_tokens, std::max(1, slot_pool_.slot_count()), rt_.stream());
 }
 
 draft::Proposal MtpDrafter::make_proposal(int produced, bool stochastic,
@@ -474,8 +360,8 @@ void MtpDrafter::save_checkpoint(Stream stream) {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
-    CUDA_CHECK(cudaMemcpyAsync(dev_ckpt_hc_, dev_pending_hc_, row_bytes, cudaMemcpyDeviceToDevice,
-                               static_cast<cudaStream_t>(stream)));
+    CUDA_CHECK(cudaMemcpyAsync(dev_ckpt_hc_, slot0_pending_hc(), row_bytes,
+                               cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
     ckpt_hc_pos_ = slot0_pending_hc_pos();
     ckpt_pos_base_ = slot0_window().pos_base;
     const auto encoded = slot0_window().encode_meta(ckpt_hc_pos_);
@@ -488,8 +374,8 @@ void MtpDrafter::restore_checkpoint(Stream stream) {
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
     const std::size_t row_bytes = static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16);
-    CUDA_CHECK(cudaMemcpyAsync(dev_pending_hc_, dev_ckpt_hc_, row_bytes, cudaMemcpyDeviceToDevice,
-                               static_cast<cudaStream_t>(stream)));
+    CUDA_CHECK(cudaMemcpyAsync(slot0_pending_hc(), dev_ckpt_hc_, row_bytes,
+                               cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
     slot0_pending_hc_pos() = ckpt_hc_pos_;
     slot0_window().pos_base = ckpt_pos_base_;
 }
@@ -500,14 +386,18 @@ std::vector<ConstDeviceSpan> MtpDrafter::checkpoint_read_spans() const {
         static_cast<std::size_t>(hc_count * rt_.model_.hidden) * sizeof(__nv_bfloat16);
     std::vector<ConstDeviceSpan> spans;
     spans.push_back(ConstDeviceSpan{dev_ckpt_hc_, row_bytes, 0, 1});
-    if (kv_k_ != nullptr && kv_k_bytes_ > 0) {
-        spans.push_back(ConstDeviceSpan{kv_k_, kv_k_bytes_, 0, 1});
-    }
-    if (kv_v_ != nullptr && kv_v_bytes_ > 0) {
-        spans.push_back(ConstDeviceSpan{kv_v_, kv_v_bytes_, 0, 1});
-    }
-    if (kv_aux_ != nullptr && kv_aux_bytes_ > 0) {
-        spans.push_back(ConstDeviceSpan{kv_aux_, kv_aux_bytes_, 0, 1});
+    if (slot_pool_.initialized()) {
+        const MtpSlotView& s0 = slot_pool_.slot(0);
+        const MtpPlaneBytes& pl = slot_pool_.spec().slot0_planes;
+        if (s0.kv_k != nullptr && pl.k_bytes > 0) {
+            spans.push_back(ConstDeviceSpan{s0.kv_k, pl.k_bytes, 0, 1});
+        }
+        if (s0.kv_v != nullptr && pl.v_bytes > 0) {
+            spans.push_back(ConstDeviceSpan{s0.kv_v, pl.v_bytes, 0, 1});
+        }
+        if (s0.kv_aux != nullptr && pl.aux_bytes > 0) {
+            spans.push_back(ConstDeviceSpan{s0.kv_aux, pl.aux_bytes, 0, 1});
+        }
     }
     return spans;
 }

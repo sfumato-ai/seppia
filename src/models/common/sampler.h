@@ -147,7 +147,8 @@ class Sampler {
     static std::size_t per_verify_row_bytes(int vocab_size) noexcept;
 
     void init(int vocab_size, int max_slots, int max_rows, float default_softcap = 0.0f,
-              int pruned_max_m = 8, int pruned_max_k = 64);
+              int pruned_max_m = kernels::head::pruned::k_max_rows,
+              int pruned_max_k = kernels::head::pruned::k_max_top_k);
 
     bool is_initialized() const noexcept { return vocab_size_ > 0 && max_slots_ > 0; }
     bool using_pinned_staging() const noexcept { return host_pinned_.data() != nullptr; }
@@ -221,8 +222,8 @@ class Sampler {
     int max_slots_ = 0;
     int max_rows_ = 0;
     float default_softcap_ = 0.0f;
-    int pruned_max_m_ = 8;
-    int pruned_max_k_ = 64;
+    int pruned_max_m_ = kernels::head::pruned::k_max_rows;
+    int pruned_max_k_ = kernels::head::pruned::k_max_top_k;
     int bitmask_words_ = 0;
     int bitmask_stride_words_ = 0;
 

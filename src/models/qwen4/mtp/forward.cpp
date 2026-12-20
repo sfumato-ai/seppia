@@ -181,15 +181,15 @@ void MtpDrafter::emit_head(nn::Ctx& c, int rows, int step_idx,
         if (c.is_measuring()) return;
         if (batched) {
             if (stochastic) {
+                MtpBatchParams* bp = batch_staging_.device_params();
                 kernels_q4::mtp_sample_batch_step_tokens(
-                    cand_ids, cand_vals, rows, top_k, batch_params_dev_->in.temperature,
-                    batch_params_dev_->in.top_k, batch_params_dev_->in.top_p,
-                    batch_params_dev_->in.seed, step_idx, k_max_mtp_steps,
-                    batch_params_dev_->out.draft_tokens, c.stream);
+                    cand_ids, cand_vals, rows, top_k, bp->in.temperature, bp->in.top_k,
+                    bp->in.top_p, bp->in.seed, step_idx, MtpBatchStaging::k_max_steps,
+                    bp->out.draft_tokens, c.stream);
             } else {
-                kernels_q4::mtp_scatter_draft_step_tokens(cand_ids, rows, k_max_mtp_steps, step_idx,
-                                                          batch_params_dev_->out.draft_tokens,
-                                                          c.stream);
+                kernels_q4::mtp_scatter_draft_step_tokens(
+                    cand_ids, rows, MtpBatchStaging::k_max_steps, step_idx,
+                    batch_staging_.device_params()->out.draft_tokens, c.stream);
             }
             return;
         }
@@ -383,9 +383,9 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
                 pk.tokens = 1;
                 pk.pos0 = 0;
                 pk.pos_dev = solo_pos_dev;
-                pk.k_cache = kv_k_;
-                pk.v_cache = kv_v_;
-                pk.aux_cache = kv_aux_;
+                pk.k_cache = slot_kv_k(0);
+                pk.v_cache = slot_kv_v(0);
+                pk.aux_cache = slot_kv_aux(0);
                 pk.shape = shape;
                 kernels::attn::gqa_pack_kv(pk, c.stream);
 
@@ -396,9 +396,9 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
                 dec.gate_row_stride = gate_rs;
                 dec.m = 1;
                 dec.format = kv_fmt_;
-                dec.k_cache = kv_k_;
-                dec.v_cache = kv_v_;
-                dec.aux_cache = kv_aux_;
+                dec.k_cache = slot_kv_k(0);
+                dec.v_cache = slot_kv_v(0);
+                dec.aux_cache = slot_kv_aux(0);
                 dec.pos0 = 0;
                 dec.pos_dev = solo_pos_dev;
                 dec.max_ctx_tokens = max_ctx_tokens_;
@@ -411,15 +411,15 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
                 kernels::attn::gqa_decode(dec, c.stream);
             } else {
                 const kernels_q4::QsaDirectKvStore kv_store{
-                    .k_cache = kv_k_,
-                    .v_cache = kv_v_,
-                    .aux_cache = kv_aux_,
+                    .k_cache = slot_pool_.kv_k_slab(),
+                    .v_cache = slot_pool_.kv_v_slab(),
+                    .aux_cache = slot_pool_.kv_aux_slab(),
                     .kv_fmt = kv_fmt_,
-                    .block_tables = dev_slot_block_tables_,
-                    .max_pages_per_slot = max_pages_per_slot_,
-                    .k_page_stride_bytes = kv_k_page_stride_,
-                    .v_page_stride_bytes = kv_v_page_stride_,
-                    .aux_page_stride_bytes = kv_aux_page_stride_,
+                    .block_tables = slot_pool_.block_tables_dev(),
+                    .max_pages_per_slot = slot_pool_.max_pages_per_slot(),
+                    .k_page_stride_bytes = slot_pool_.k_page_stride_bytes(),
+                    .v_page_stride_bytes = slot_pool_.v_page_stride_bytes(),
+                    .aux_page_stride_bytes = slot_pool_.aux_page_stride_bytes(),
                 };
                 kernels_q4::qsa_qkv_prep_slots_bf16(
                     qg_ptr, qg_stride, k_src, k_stride, v_src, v_stride, lw.qsa.q_norm,
@@ -433,14 +433,14 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
                 dec.gate_head_stride = gate_hs;
                 dec.gate_row_stride = gate_rs;
                 dec.format = kv_fmt_;
-                dec.k_cache = kv_k_;
-                dec.v_cache = kv_v_;
-                dec.aux_cache = kv_aux_;
-                dec.k_page_stride_bytes = kv_k_page_stride_;
-                dec.v_page_stride_bytes = kv_v_page_stride_;
-                dec.aux_page_stride_bytes = kv_aux_page_stride_;
-                dec.block_tables = dev_slot_block_tables_;
-                dec.max_pages_per_slot = max_pages_per_slot_;
+                dec.k_cache = slot_pool_.kv_k_slab();
+                dec.v_cache = slot_pool_.kv_v_slab();
+                dec.aux_cache = slot_pool_.kv_aux_slab();
+                dec.k_page_stride_bytes = slot_pool_.k_page_stride_bytes();
+                dec.v_page_stride_bytes = slot_pool_.v_page_stride_bytes();
+                dec.aux_page_stride_bytes = slot_pool_.aux_page_stride_bytes();
+                dec.block_tables = slot_pool_.block_tables_dev();
+                dec.max_pages_per_slot = slot_pool_.max_pages_per_slot();
                 dec.slots_dev = batch_slots_dev;
                 dec.bucket_slots = rows;
                 dec.max_rows = rows;
@@ -602,7 +602,7 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
 
     const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * rt_.model_.hidden;
-    const nn::Tensor<const __nv_bfloat16> pending_hc{dev_pending_hc_, 1, hc_dim};
+    const nn::Tensor<const __nv_bfloat16> pending_hc{slot0_pending_hc(), 1, hc_dim};
     const bool stochastic = temperature > 0.0f;
 
     if (!rt_.weights_->embed_on_host && graphs_enabled_) {
@@ -797,7 +797,7 @@ int32_t MtpDrafter::propose_d1(int32_t anchor_token, int token_pos, float temper
                      slot0_window().contains(abs_pos0),
                  "qwen4::mtp::propose_d1: invalid pending state");
     const int steps = std::min(max_steps_, slot0_window().remaining_from(abs_pos0));
-    return run_d1_step(anchor_token, {}, abs_pos0, abs_pos0, steps, {dev_pending_hc_, 1, hc_dim()},
+    return run_d1_step(anchor_token, {}, abs_pos0, abs_pos0, steps, {slot0_pending_hc(), 1, hc_dim()},
                        nullptr, MtpGraphMode::propose_d1, nullptr, temperature, seed, out_conf,
                        stream);
 }
@@ -902,16 +902,19 @@ void MtpDrafter::commit_pending_kv(int32_t token, int abs_pos, Stream stream) {
         return;
     }
     const std::array<int32_t, 1> arr{token};
-    commit_verified_kv_slot(0, arr, reinterpret_cast<const uint16_t*>(dev_pending_hc_), abs_pos,
+    commit_verified_kv_slot(0, arr, reinterpret_cast<const uint16_t*>(slot0_pending_hc()), abs_pos,
                             stream);
 }
 
 void MtpDrafter::commit_verified_kv_slot(int32_t slot_id, std::span<const int32_t> tokens,
                                          const uint16_t* taps_bf16_dev, int abs_pos0,
                                          Stream stream) {
-    if (tokens.empty() || taps_bf16_dev == nullptr || slot_id < 0 || slot_id >= slot_count_) return;
+    if (tokens.empty() || taps_bf16_dev == nullptr || !slot_pool_.initialized() || slot_id < 0 ||
+        slot_id >= slot_pool_.slot_count()) {
+        return;
+    }
     observe_tokens(tokens);
-    const auto& st = slot_states_[static_cast<std::size_t>(slot_id)];
+    const MtpSlotView& st = slot_pool_.slot(slot_id);
     const int rem = st.window.remaining_from(abs_pos0);
     if (rem <= 0) return;
     const int n = std::min(static_cast<int>(tokens.size()), rem);
@@ -919,7 +922,7 @@ void MtpDrafter::commit_verified_kv_slot(int32_t slot_id, std::span<const int32_
     const std::span<const int32_t> clipped = tokens.subspan(0, static_cast<std::size_t>(n));
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(taps_bf16_dev);
     if (slot_id == 0 && !rt_.weights_->embed_on_host && graphs_enabled_ && n <= k_max_decode_m &&
-        (hc_rows == rt_.state_->dev_hc_mid || hc_rows == dev_pending_hc_)) {
+        (hc_rows == rt_.state_->dev_hc_mid || hc_rows == slot0_pending_hc())) {
         const int hc_count = rt_.model_.hc_count > 0 ? rt_.model_.hc_count : k_hc_count;
         const int hc_dim = hc_count * rt_.model_.hidden;
         auto s = static_cast<cudaStream_t>(stream);
