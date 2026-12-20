@@ -755,6 +755,219 @@ class ReleaseGateGpuTests(unittest.TestCase):
             self.assertIn(rec["hardware"]["backing_tier"], ("ram", "nvme_mmap", "nfs_mmap", "unknown"))
             self.assertIn("qwen4_iq4xs", rec["backing"])
 
+    def test_adversarial_backing_tier_mounts_cgroups_symlinks_and_ledger(self) -> None:
+        gib = 1024 ** 3
+        mem_128g = "MemTotal:       134217728 kB\nMemAvailable:   125829120 kB\n"
+
+        # 1. Longest-prefix mount table shadowing + prefix non-collision + escaped spaces + overlay
+        shadow_mounts = (
+            "/dev/sda1 / ext4 rw 0 0\n"
+            "10.0.0.1:/exports /mnt/nfs nfs4 rw 0 0\n"
+            "/dev/nvme0n1p1 /mnt/nfs/local xfs rw 0 0\n"
+            "/dev/nvme1n1p1 /data ext4 rw 0 0\n"
+            "10.0.0.2:/over /data nfs4 rw 0 0\n"
+            "//nas/s /mnt/smb cifs rw 0 0\n"
+            "sshfs#u@h:/m /mnt/ssh fuse.sshfs rw 0 0\n"
+            "overlay /container overlay rw 0 0\n"
+            "10.0.0.3:/sp /mnt/my\\040nfs nfs4 rw 0 0\n"
+        )
+        local_under_nfs = gate.detect_backing_tier(
+            Path("/mnt/nfs/local/qwen4.gguf"),
+            mounts_text=shadow_mounts,
+            meminfo_text=mem_128g,
+            cgroup_max_text="max\n",
+            model_size_bytes=20 * gib,
+        )
+        self.assertEqual(local_under_nfs["tier"], "ram")
+        self.assertEqual(local_under_nfs["fs_type"], "xfs")
+        self.assertEqual(local_under_nfs["mount_point"], "/mnt/nfs/local")
+
+        prefix_sibling = gate.detect_backing_tier(
+            Path("/mnt/nfs_other/qwen4.gguf"),
+            mounts_text=shadow_mounts,
+            meminfo_text=mem_128g,
+            cgroup_max_text="max\n",
+            model_size_bytes=20 * gib,
+        )
+        self.assertEqual(prefix_sibling["tier"], "ram")
+        self.assertEqual(prefix_sibling["fs_type"], "ext4")
+
+        overmounted = gate.detect_backing_tier(
+            Path("/data/qwen4.gguf"),
+            mounts_text=shadow_mounts,
+            meminfo_text=mem_128g,
+            cgroup_max_text="max\n",
+            model_size_bytes=20 * gib,
+        )
+        self.assertEqual(overmounted["tier"], "nfs_mmap")
+        self.assertEqual(overmounted["fs_type"], "nfs4")
+
+        escaped_nfs = gate.detect_backing_tier(
+            Path("/mnt/my nfs/qwen4.gguf"),
+            mounts_text=shadow_mounts,
+            meminfo_text=mem_128g,
+            cgroup_max_text="max\n",
+            model_size_bytes=20 * gib,
+        )
+        self.assertEqual(escaped_nfs["tier"], "nfs_mmap")
+
+        for path_s, expected_tier, expected_fs, sz in (
+            ("/mnt/smb/m.gguf", "nfs_mmap", "cifs", 10 * gib),
+            ("/mnt/ssh/m.gguf", "nfs_mmap", "fuse.sshfs", 10 * gib),
+            ("/container/m.gguf", "ram", "overlay", 20 * gib),
+            ("/container/big.gguf", "nvme_mmap", "overlay", 120 * gib),
+        ):
+            r = gate.detect_backing_tier(
+                Path(path_s),
+                mounts_text=shadow_mounts,
+                meminfo_text=mem_128g,
+                cgroup_max_text="max\n",
+                model_size_bytes=sz,
+            )
+            self.assertEqual(r["tier"], expected_tier, path_s)
+            self.assertEqual(r["fs_type"], expected_fs, path_s)
+
+        # 2. Cgroup v2 ancestor tighter than leaf + "max" leaf + path traversal guard + cgroup v1 fallback
+        with tempfile.TemporaryDirectory(prefix="seppia_test_adv_cg_") as tmp_s:
+            tmp = Path(tmp_s)
+            cg_root = tmp / "cg"
+            leaf = cg_root / "user.slice" / "app.slice" / "leaf.scope"
+            leaf.mkdir(parents=True)
+            (cg_root / "user.slice" / "memory.max").write_text(f"{16 * gib}\n", encoding="utf-8")
+            (cg_root / "user.slice" / "memory.current").write_text(f"{1 * gib}\n", encoding="utf-8")
+            (cg_root / "user.slice" / "app.slice" / "memory.max").write_text(f"{64 * gib}\n", encoding="utf-8")
+            (leaf / "memory.max").write_text("max\n", encoding="utf-8")
+            proc_cg = tmp / "proc_cg_v2"
+            proc_cg.write_text("0::/user.slice/app.slice/leaf.scope\n", encoding="utf-8")
+
+            anc_win = gate.detect_backing_tier(
+                Path("/mnt/nfs/local/m.gguf"),
+                mounts_text=shadow_mounts,
+                meminfo_text=mem_128g,
+                proc_cgroup_path=proc_cg,
+                cgroup_root=cg_root,
+                model_size_bytes=20 * gib,
+            )
+            self.assertEqual(anc_win["tier"], "nvme_mmap")
+            self.assertAlmostEqual(anc_win["cgroup_limit_gib"], 16.0, places=2)
+
+            # Corrupt / traversal /proc/self/cgroup must safely ignore
+            proc_bad = tmp / "proc_cg_bad"
+            proc_bad.write_text("0::/../../etc\n", encoding="utf-8")
+            self.assertEqual(gate._read_cgroup_memory(proc_cgroup_path=proc_bad, cgroup_root=cg_root), (None, None))
+
+            # Cgroup v1 nested memory hierarchy + dirty/writeback stat accounting
+            v1_root = tmp / "cg_v1"
+            v1_sub = v1_root / "memory" / "docker" / "container42"
+            v1_sub.mkdir(parents=True)
+            (v1_root / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n", encoding="utf-8")
+            (v1_sub / "memory.limit_in_bytes").write_text(f"{24 * gib}\n", encoding="utf-8")
+            (v1_sub / "memory.usage_in_bytes").write_text(f"{10 * gib}\n", encoding="utf-8")
+            (v1_sub / "memory.stat").write_text(
+                f"inactive_file {8 * gib}\nactive_file 0\ndirty {2 * gib}\nwriteback 0\n",
+                encoding="utf-8",
+            )
+            proc_v1 = tmp / "proc_cg_v1"
+            proc_v1.write_text("4:memory:/docker/container42\n", encoding="utf-8")
+            v1_res = gate.detect_backing_tier(
+                Path("/mnt/nfs/local/m.gguf"),
+                mounts_text=shadow_mounts,
+                meminfo_text=mem_128g,
+                proc_cgroup_path=proc_v1,
+                cgroup_root=v1_root,
+                model_size_bytes=18 * gib,
+            )
+            self.assertEqual(v1_res["tier"], "nvme_mmap")
+            self.assertAlmostEqual(v1_res["cgroup_limit_gib"], 24.0, places=2)
+            self.assertAlmostEqual(v1_res["effective_ram_gib"], 20.0, places=1)
+
+            # 3. Symlink loops, broken symlinks & glob metacharacters
+            loop_a = tmp / "loop_a.gguf"
+            loop_b = tmp / "loop_b.gguf"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            self.assertIsNone(gate._measure_model_bytes(loop_a))
+            loop_tier = gate.detect_backing_tier(
+                loop_a,
+                mounts_text=shadow_mounts,
+                meminfo_text=mem_128g,
+                cgroup_max_text="max\n",
+            )
+            self.assertEqual(loop_tier["tier"], "unknown")
+
+            broken = tmp / "broken.gguf"
+            broken.symlink_to(tmp / "missing_target.gguf")
+            self.assertIsNone(gate._measure_model_bytes(broken))
+
+            loop_dir = tmp / "model_dir_loop"
+            loop_dir.mkdir()
+            (loop_dir / "w.safetensors").write_bytes(b"x" * 2048)
+            (loop_dir / "self_loop").symlink_to(loop_dir)
+            (loop_dir / "dead.safetensors").symlink_to(tmp / "nope")
+            self.assertEqual(gate._measure_model_bytes(loop_dir), 2048)
+
+            # Glob metacharacters: [], *, ? in split GGUF name must NOT match unrelated shards
+            g1 = tmp / "model[v1]*(q)?-00001-of-00002.gguf"
+            g2 = tmp / "model[v1]*(q)?-00002-of-00002.gguf"
+            decoy = tmp / "modelX-00002-of-00002.gguf"
+            g1.write_bytes(b"1" * 1000)
+            g2.write_bytes(b"2" * 2500)
+            decoy.write_bytes(b"9" * 9999)
+            self.assertEqual(gate._measure_model_bytes(g1), 3500)
+
+            # 4. Ledger edge cases: whitespace-only, missing trailing newline, CRLF, missing/adversarial fields
+            ws_ledger = tmp / "ws_ledger.md"
+            ws_ledger.write_text("   \n\n", encoding="utf-8")
+            minimal_receipt: dict[str, object] = {"passed": True}
+            gate.append_ledger(ws_ledger, minimal_receipt)
+            ws_txt = ws_ledger.read_text(encoding="utf-8")
+            self.assertTrue(ws_txt.startswith("| Date (UTC) | Tag |"))
+            self.assertEqual(len(ws_txt.splitlines()), 3)
+            self.assertEqual(ws_txt.splitlines()[-1].count("|"), 12)
+
+            no_nl_ledger = tmp / "no_nl.md"
+            no_nl_ledger.write_text("# Bench Log\n" + gate.LEDGER_HEADER + "| row0 |", encoding="utf-8")
+            gate.append_ledger(no_nl_ledger, minimal_receipt)
+            no_nl_lines = no_nl_ledger.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(no_nl_lines[-2], "| row0 |")
+            self.assertIn("| `summary` |", no_nl_lines[-1])
+
+            crlf_ledger = tmp / "crlf.md"
+            crlf_ledger.write_bytes((gate.LEDGER_HEADER.replace("\n", "\r\n")).encode("utf-8"))
+            gate.append_ledger(crlf_ledger, minimal_receipt)
+            self.assertEqual(len(crlf_ledger.read_text(encoding="utf-8").splitlines()), 3)
+
+            adversarial_receipt = {
+                "recorded_utc": "2026-12-20T00:00:00Z",
+                "tag": "v0.8.2|rc1\n",
+                "git_sha": "abc|def",
+                "hardware": {"gpu_name": "RTX|4090\nPro", "cc": "sm_89", "vram_gib": True},
+                "cases": {
+                    "A1": {
+                        "model_id": "m|1",
+                        "prefill_tok_s": True,
+                        "decode_tok_s": float("inf"),
+                        "truetok_core_score": float("nan"),
+                    },
+                    "A2": {
+                        "prefill_tok_s": float("nan"),
+                        "decode_tok_s": False,
+                        "truetok_core_score": True,
+                    },
+                },
+                "failures": "malformed_not_a_list",
+                "passed": True,
+            }
+            adv_rows = gate.format_ledger_row(adversarial_receipt).splitlines()
+            self.assertEqual(len(adv_rows), 2)
+            for row in adv_rows:
+                self.assertEqual(row.count("|"), 12, row)
+                self.assertNotIn("1 GiB", row)
+                self.assertNotIn("core=1.0000", row)
+                self.assertNotIn("core=nan", row)
+                self.assertNotIn("inf", row)
+                self.assertIn("| - | - | skipped |", row)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -282,7 +282,9 @@ def _token_matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
     b_bytes = b.get("bytes")
     if isinstance(a_bytes, list) and isinstance(b_bytes, list) and a_bytes and b_bytes:
         return a_bytes == b_bytes
-    return str(a.get("token", "")) == str(b.get("token", ""))
+    a_tok = a.get("token")
+    b_tok = b.get("token")
+    return isinstance(a_tok, str) and isinstance(b_tok, str) and a_tok == b_tok
 
 
 def _check_equal(label: str, ref: dict[str, Any], got: dict[str, Any], failures: list[str]) -> bool:
@@ -311,11 +313,15 @@ def _check_batch_equal(
         return _check_equal(label, ref, got, failures), None
 
     solo_lp = fetch_solo_logprobs()
-    ref_lps = solo_lp.get("logprobs") if isinstance(solo_lp, dict) else None
+    if not isinstance(solo_lp, dict) or solo_lp.get("text") != ref["text"]:
+        return _check_equal(label, ref, got, failures), None
+    ref_lps = solo_lp.get("logprobs")
     if not (isinstance(ref_lps, list) and ref_lps):
         return _check_equal(label, ref, got, failures), None
 
-    lp_full = "".join(str(e.get("token", "")) for e in ref_lps if isinstance(e, dict))
+    lp_full = "".join(
+        e.get("token") for e in ref_lps if isinstance(e, dict) and isinstance(e.get("token"), str)
+    )
     aligned_ref = ref["text"]
     aligned_got = got["text"]
     if aligned_ref.startswith("<think>") and not lp_full.startswith("<think>"):
@@ -328,8 +334,8 @@ def _check_batch_equal(
     for div_idx, ref_entry in enumerate(ref_lps):
         if not isinstance(ref_entry, dict):
             return _check_equal(label, ref, got, failures), None
-        tok_s = str(ref_entry.get("token", ""))
-        if not tok_s or not aligned_ref[pos:].startswith(tok_s):
+        tok_s = ref_entry.get("token")
+        if not isinstance(tok_s, str) or not tok_s or not aligned_ref[pos:].startswith(tok_s):
             return _check_equal(label, ref, got, failures), None
         if aligned_got[pos:].startswith(tok_s):
             pos += len(tok_s)
@@ -341,18 +347,19 @@ def _check_batch_equal(
         if not isinstance(raw_tops, list) or not raw_tops:
             return _check_equal(label, ref, got, failures), None
 
-        scored_tops: list[tuple[float, dict[str, Any]]] = []
+        scored_tops: list[tuple[float, int, dict[str, Any]]] = []
         for cand in raw_tops:
             if not isinstance(cand, dict):
                 return _check_equal(label, ref, got, failures), None
             lp_val = _finite_float(cand.get("logprob"))
-            if lp_val is None:
+            cand_tok = cand.get("token")
+            if lp_val is None or not isinstance(cand_tok, str):
                 return _check_equal(label, ref, got, failures), None
-            scored_tops.append((lp_val, cand))
+            scored_tops.append((lp_val, 1 if _token_matches(cand, ref_entry) else 0, cand))
         if not scored_tops:
             return _check_equal(label, ref, got, failures), None
-        scored_tops.sort(key=lambda item: item[0], reverse=True)
-        top2 = scored_tops[:2]
+        scored_tops.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        top2 = [(lp, cand) for lp, _, cand in scored_tops[:2]]
         top1_lp, top1_entry = top2[0]
         if not _token_matches(top1_entry, ref_entry):
             return _check_equal(label, ref, got, failures), None
@@ -361,8 +368,8 @@ def _check_batch_equal(
         matched_lp: float | None = None
         matched_tok = ""
         for lp_val, cand in top2:
-            cand_tok = str(cand.get("token", ""))
-            if not cand_tok or cand_tok == tok_s:
+            cand_tok = cand.get("token")
+            if not isinstance(cand_tok, str) or not cand_tok or cand_tok == tok_s:
                 continue
             if got_rem.startswith(cand_tok) and len(cand_tok) > len(matched_tok):
                 matched_lp = lp_val

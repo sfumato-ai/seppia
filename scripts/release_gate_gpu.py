@@ -19,6 +19,7 @@ import datetime
 import fnmatch
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -1449,14 +1450,16 @@ def _reclaimable_file_bytes(stat_text: str | None) -> int:
     if not stat_text:
         return 0
     fields: dict[str, int] = {}
+    keys = ("inactive_file", "active_file", "file_dirty", "file_writeback", "dirty", "writeback")
     for line in stat_text.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[0] in ("inactive_file", "active_file", "file_dirty", "file_writeback"):
+        if len(parts) >= 2 and parts[0] in keys:
             with contextlib.suppress(ValueError):
                 fields[parts[0]] = int(parts[1])
     total_file = fields.get("inactive_file", 0) + fields.get("active_file", 0)
-    unreclaim = fields.get("file_dirty", 0) + fields.get("file_writeback", 0)
-    return max(0, total_file - unreclaim)
+    dirty = fields.get("file_dirty", fields.get("dirty", 0))
+    writeback = fields.get("file_writeback", fields.get("writeback", 0))
+    return max(0, total_file - dirty - writeback)
 
 
 def _read_optional_text(path: Path) -> str | None:
@@ -1464,6 +1467,38 @@ def _read_optional_text(path: Path) -> str | None:
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
+
+
+def _cgroup_ancestor_dirs(base: Path, rel_path: str) -> list[Path]:
+    dirs: list[Path] = [base]
+    for part in rel_path.strip("/").split("/"):
+        if not part or part == ".":
+            continue
+        if part == ".." or len(dirs) >= 64:
+            return []
+        dirs.append(dirs[-1] / part)
+    return dirs
+
+
+def _walk_cgroup_limits(
+    dirs: list[Path],
+    *,
+    max_file: str,
+    cur_file: str,
+) -> tuple[int | None, int | None]:
+    tightest_limit: int | None = None
+    tightest_avail: int | None = None
+    for d in reversed(dirs):
+        lim = _parse_cgroup_bytes(_read_optional_text(d / max_file))
+        if lim is None:
+            continue
+        cur = _parse_cgroup_bytes(_read_optional_text(d / cur_file), allow_zero=True) or 0
+        reclaim = _reclaimable_file_bytes(_read_optional_text(d / "memory.stat"))
+        used = max(0, cur - reclaim)
+        avail = max(0, lim - used)
+        tightest_limit = lim if tightest_limit is None else min(tightest_limit, lim)
+        tightest_avail = avail if tightest_avail is None else min(tightest_avail, avail)
+    return tightest_limit, tightest_avail
 
 
 def _read_cgroup_memory(
@@ -1483,45 +1518,29 @@ def _read_cgroup_memory(
         used = max(0, cur - reclaim)
         return lim, max(0, lim - used)
 
-    tightest_limit: int | None = None
-    tightest_avail: int | None = None
     proc_text = _read_optional_text(proc_cgroup_path)
+    v2_rel: str | None = None
+    v1_mem_rel: str | None = None
     if proc_text:
-        v2_rel: str | None = None
         for line in proc_text.splitlines():
-            if line.startswith("0::"):
-                v2_rel = line[3:].strip().strip("/")
-                break
-        if v2_rel is not None:
-            dirs: list[Path] = [cgroup_root]
-            for part in v2_rel.split("/"):
-                if not part or part == ".":
-                    continue
-                if part == ".." or len(dirs) >= 64:
-                    dirs = []
-                    break
-                dirs.append(dirs[-1] / part)
-            for d in reversed(dirs):
-                lim = _parse_cgroup_bytes(_read_optional_text(d / "memory.max"))
-                if lim is None:
-                    continue
-                cur = _parse_cgroup_bytes(_read_optional_text(d / "memory.current"), allow_zero=True) or 0
-                reclaim = _reclaimable_file_bytes(_read_optional_text(d / "memory.stat"))
-                used = max(0, cur - reclaim)
-                avail = max(0, lim - used)
-                tightest_limit = lim if tightest_limit is None else min(tightest_limit, lim)
-                tightest_avail = avail if tightest_avail is None else min(tightest_avail, avail)
-            if tightest_limit is not None:
-                return tightest_limit, tightest_avail
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            hier, controllers, rel = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if hier == "0" and not controllers and v2_rel is None:
+                v2_rel = rel
+            elif "memory" in controllers.split(",") and v1_mem_rel is None:
+                v1_mem_rel = rel
 
-    v1_dir = cgroup_root / "memory"
-    lim = _parse_cgroup_bytes(_read_optional_text(v1_dir / "memory.limit_in_bytes"))
-    if lim is not None:
-        cur = _parse_cgroup_bytes(_read_optional_text(v1_dir / "memory.usage_in_bytes"), allow_zero=True) or 0
-        reclaim = _reclaimable_file_bytes(_read_optional_text(v1_dir / "memory.stat"))
-        used = max(0, cur - reclaim)
-        return lim, max(0, lim - used)
-    return None, None
+    if v2_rel is not None:
+        v2_dirs = _cgroup_ancestor_dirs(cgroup_root, v2_rel)
+        lim, avail = _walk_cgroup_limits(v2_dirs, max_file="memory.max", cur_file="memory.current")
+        if lim is not None:
+            return lim, avail
+
+    v1_base = cgroup_root / "memory"
+    v1_dirs = _cgroup_ancestor_dirs(v1_base, v1_mem_rel) if v1_mem_rel is not None else [v1_base]
+    return _walk_cgroup_limits(v1_dirs, max_file="memory.limit_in_bytes", cur_file="memory.usage_in_bytes")
 
 
 def detect_backing_tier(
@@ -1615,35 +1634,49 @@ def detect_manifest_backing(
     return overall, slot_backing
 
 
+def _finite_num(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _md_cell(val: Any, default: str = "") -> str:
+    s = str(val if val is not None else default).replace("\r", " ").replace("\n", " ").replace("|", "/")
+    return s.strip() or default
+
+
 def format_ledger_row(receipt: dict[str, Any]) -> str:
     """Format standardized markdown ledger row(s) from a release gate receipt."""
     hw = receipt.get("hardware") if isinstance(receipt.get("hardware"), dict) else {}
-    gpu_name = str(hw.get("gpu_name") or "unknown")
-    cc = str(hw.get("cc") or "unknown")
-    vram_gib = hw.get("vram_gib")
-    gpu_desc = f"{gpu_name} ({cc}, {float(vram_gib):.0f} GiB)" if isinstance(vram_gib, (int, float)) and vram_gib > 0 else gpu_name
-    date_utc = str(receipt.get("recorded_utc") or "")[:10] or "unknown"
-    tag = str(receipt.get("tag") or "dev")
-    sha = str(receipt.get("git_sha") or "unknown")
-    default_backing = str(hw.get("backing_tier") or "unknown")
+    gpu_name = _md_cell(hw.get("gpu_name"), "unknown")
+    cc = _md_cell(hw.get("cc"), "unknown")
+    vram_gib = _finite_num(hw.get("vram_gib"))
+    gpu_desc = f"{gpu_name} ({cc}, {vram_gib:.0f} GiB)" if vram_gib is not None and vram_gib > 0 else gpu_name
+    date_utc = _md_cell(str(receipt.get("recorded_utc") or "")[:10], "unknown")
+    tag = _md_cell(receipt.get("tag"), "dev")
+    sha = _md_cell(receipt.get("git_sha"), "unknown")
+    default_backing = _md_cell(hw.get("backing_tier"), "unknown")
     cases = receipt.get("cases") if isinstance(receipt.get("cases"), dict) else {}
-    failures = receipt.get("failures") or []
+    raw_failures = receipt.get("failures")
+    failures = raw_failures if isinstance(raw_failures, list) else []
 
     rows: list[str] = []
     for cid, cdata in cases.items():
         if not isinstance(cdata, dict):
             continue
-        backing = str(cdata.get("backing_tier") or default_backing)
-        model_id = str(cdata.get("model_id") or "")
-        case_label = f"`{cid}` ({model_id})" if model_id else f"`{cid}`"
-        kv_fmt = str(cdata.get("kv_format") or "")
+        cid_s = _md_cell(cid, "case")
+        backing = _md_cell(cdata.get("backing_tier"), default_backing)
+        model_id = _md_cell(cdata.get("model_id"), "")
+        case_label = f"`{cid_s}` ({model_id})" if model_id else f"`{cid_s}`"
+        kv_fmt = _md_cell(cdata.get("kv_format"), "")
         quant = f"`kv={kv_fmt}`" if kv_fmt else "-"
-        pf = cdata.get("prefill_tok_s")
-        dc = cdata.get("decode_tok_s")
-        pf_s = f"{float(pf):.1f}" if isinstance(pf, (int, float)) and float(pf) > 0 else "-"
-        dc_s = f"{float(dc):.1f}" if isinstance(dc, (int, float)) and float(dc) > 0 else "-"
-        tt_val = cdata.get("truetok_core_score")
-        tt_s = f"core={float(tt_val):.4f}" if isinstance(tt_val, (int, float)) else "skipped"
+        pf = _finite_num(cdata.get("prefill_tok_s"))
+        dc = _finite_num(cdata.get("decode_tok_s"))
+        pf_s = f"{pf:.1f}" if pf is not None and pf > 0 else "-"
+        dc_s = f"{dc:.1f}" if dc is not None and dc > 0 else "-"
+        tt_val = _finite_num(cdata.get("truetok_core_score"))
+        tt_s = f"core={tt_val:.4f}" if tt_val is not None else "skipped"
         raw_status = str(cdata.get("status") or "")
         if raw_status in ("PLANNED", "SKIPPED"):
             status_s = raw_status
@@ -1669,10 +1702,10 @@ def append_ledger(ledger_path: Path, receipt: dict[str, Any]) -> str:
     """Append standardized markdown ledger rows to ledger_path (creating header if new)."""
     rendered = format_ledger_row(receipt)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    if not ledger_path.exists() or ledger_path.stat().st_size == 0:
+    existing = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
+    if not existing.strip():
         ledger_path.write_text(LEDGER_HEADER + rendered + "\n", encoding="utf-8")
     else:
-        existing = ledger_path.read_text(encoding="utf-8")
         sep = "" if existing.endswith("\n") else "\n"
         with ledger_path.open("a", encoding="utf-8") as f:
             f.write(sep + rendered + "\n")

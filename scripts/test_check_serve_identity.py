@@ -102,8 +102,11 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     "near_tie_bad_json",
                     "near_tie_nan_lp",
                     "near_tie_bool_lp",
+                    "near_tie_micro_0001",
+                    "repeat_micro_tie",
+                    "post_batch_micro_tie",
                     "logprobs_unsupported",
-                ) and not after_batch:
+                ) and not (state.mode in ("post_batch_crash", "post_batch_micro_tie") and after_batch):
                     time.sleep(0.015)
                     with state.lock:
                         if state.in_flight > 1:
@@ -185,6 +188,46 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                                 _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01), ("no ", -4.0)]),
                                 _tok_row(chosen, -0.50, solo_tops),
                                 _tok_row(tail_tok, -0.02, [(tail_tok, -0.02), (" end", -3.0)]),
+                            ]
+                        }
+                elif state.mode == "near_tie_micro_0001":
+                    prefix_tok = "ok "
+                    solo_tok = "alpha"
+                    batch_tok = "beta"
+                    tail_tok = " tail"
+                    solo_tops = [("alpha", -0.5), ("beta", -0.5001), ("gamma", -1.2)]
+                    chosen = batch_tok if concurrent else solo_tok
+                    text = f"{prefix_tok}{chosen}{tail_tok}"
+                    if req.get("logprobs"):
+                        logprobs_obj = {
+                            "content": [
+                                _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01), ("no ", -4.0)]),
+                                _tok_row(chosen, -0.5, solo_tops),
+                                _tok_row(tail_tok, -0.02, [(tail_tok, -0.02), (" end", -3.0)]),
+                            ]
+                        }
+                elif state.mode == "repeat_micro_tie":
+                    prefix_tok = "ok "
+                    chosen = "beta" if (not concurrent and call_num == 2) else "alpha"
+                    text = f"{prefix_tok}{chosen} tail"
+                    if req.get("logprobs"):
+                        logprobs_obj = {
+                            "content": [
+                                _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01)]),
+                                _tok_row(chosen, -0.5, [("alpha", -0.5), ("beta", -0.5001)]),
+                                _tok_row(" tail", -0.02, [(" tail", -0.02)]),
+                            ]
+                        }
+                elif state.mode == "post_batch_micro_tie":
+                    prefix_tok = "ok "
+                    chosen = "beta" if after_batch else "alpha"
+                    text = f"{prefix_tok}{chosen} tail"
+                    if req.get("logprobs"):
+                        logprobs_obj = {
+                            "content": [
+                                _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01)]),
+                                _tok_row(chosen, -0.5, [("alpha", -0.5), ("beta", -0.5001)]),
+                                _tok_row(" tail", -0.02, [(" tail", -0.02)]),
                             ]
                         }
                 elif state.mode == "repeat_drift" and call_num == 2:
@@ -450,6 +493,167 @@ def test_batch_logprob_margin_equivalence() -> None:
             s.server_close()
 
 
+def test_adversarial_logprob_margin_edge_cases() -> None:
+    def _row(tok: Any, lp: Any, tops: Any, *, raw_bytes: bool = True) -> dict[str, Any]:
+        d: dict[str, Any] = {"token": tok, "logprob": lp, "top_logprobs": tops}
+        if raw_bytes and isinstance(tok, str):
+            d["bytes"] = list(tok.encode("utf-8"))
+        return d
+
+    def _cand(tok: Any, lp: Any, *, raw_bytes: bool = True) -> dict[str, Any]:
+        d: dict[str, Any] = {"token": tok, "logprob": lp}
+        if raw_bytes and isinstance(tok, str):
+            d["bytes"] = list(tok.encode("utf-8"))
+        return d
+
+    def _check(
+        ref_text: str,
+        got_text: str,
+        solo_lp_obj: dict[str, Any] | None,
+        *,
+        max_gap: float = 0.125,
+        strict: bool = False,
+        ref_fr: str = "stop",
+        got_fr: str = "stop",
+    ) -> tuple[bool, dict[str, Any] | None, list[str]]:
+        fails: list[str] = []
+        ok, flip = csi._check_batch_equal(
+            "batch[adv]",
+            {"text": ref_text, "finish_reason": ref_fr},
+            {"text": got_text, "finish_reason": got_fr},
+            strict_batch_exact=strict,
+            max_logprob_gap=max_gap,
+            fetch_solo_logprobs=lambda: solo_lp_obj,
+            failures=fails,
+        )
+        return ok, flip, fails
+
+    # 1. Exact boundary (gap == max_logprob_gap PASSES vs gap == max_logprob_gap + 1e-6 FAILS)
+    exact_lp = {
+        "text": "ok alpha end",
+        "logprobs": [
+            _row("ok ", -0.01, [_cand("ok ", -0.01)]),
+            _row("alpha", -0.5, [_cand("alpha", -0.5), _cand("beta", -0.625)]),
+            _row(" end", -0.01, [_cand(" end", -0.01)]),
+        ],
+    }
+    ok_eq, flip_eq, f_eq = _check("ok alpha end", "ok beta end", exact_lp, max_gap=0.125)
+    assert ok_eq and flip_eq is not None and flip_eq["gap_nats"] == 0.125 and not f_eq
+
+    over_lp = {
+        "text": "ok alpha end",
+        "logprobs": [
+            _row("ok ", -0.01, [_cand("ok ", -0.01)]),
+            _row("alpha", -0.5, [_cand("alpha", -0.5), _cand("beta", -0.625001)]),
+            _row(" end", -0.01, [_cand(" end", -0.01)]),
+        ],
+    }
+    ok_ov, _, f_ov = _check("ok alpha end", "ok beta end", over_lp, max_gap=0.125)
+    assert not ok_ov and any("logprob gap" in x for x in f_ov)
+
+    # 2. Zero logprobs & exact 0.0-nat tie with reversed top_logprobs order MUST PASS
+    zero_rev_lp = {
+        "text": "ok alpha",
+        "logprobs": [
+            _row("ok ", 0.0, [_cand("ok ", 0.0)]),
+            _row("alpha", 0.0, [_cand("beta", 0.0), _cand("alpha", 0.0)]),
+        ],
+    }
+    ok_z, flip_z, _ = _check("ok alpha", "ok beta", zero_rev_lp, max_gap=0.0)
+    assert ok_z and flip_z is not None and flip_z["gap_nats"] == 0.0
+
+    # 3. Negative logprobs (-5.0 vs -5.05 passes, -5.0 vs -5.2 fails)
+    neg_ok_lp = {
+        "text": "xA",
+        "logprobs": [
+            _row("x", -0.1, [_cand("x", -0.1)]),
+            _row("A", -5.0, [_cand("A", -5.0), _cand("B", -5.05)]),
+        ],
+    }
+    assert _check("xA", "xB", neg_ok_lp, max_gap=0.15)[0]
+    neg_bad_lp = {
+        "text": "xA",
+        "logprobs": [
+            _row("x", -0.1, [_cand("x", -0.1)]),
+            _row("A", -5.0, [_cand("A", -5.0), _cand("B", -5.2)]),
+        ],
+    }
+    assert not _check("xA", "xB", neg_bad_lp, max_gap=0.15)[0]
+
+    # 4. Malformed / missing / None / bool / NaN / Inf / non-list top_logprobs & non-str tokens
+    malformed_cases: list[tuple[str, str, dict[str, Any] | None]] = [
+        ("ok alpha", "ok beta", None),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": []}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": None}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": "not_a_list"}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": ["not_a_dict"]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [{"token": "ok ", "logprob": -0.01}, {"token": "alpha", "logprob": -0.5}]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, [])]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, None)]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, {"beta": -0.51})]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, ["bad_item"])]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", float("nan"), [_cand("alpha", -0.5), _cand("beta", -0.51)])]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, [_cand("alpha", -0.5), _cand("beta", float("inf"))])]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, [_cand("alpha", -0.5), _cand("beta", float("-inf"))])]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", True, [_cand("alpha", -0.5), _cand("beta", -0.51)])]}),
+        ("ok alpha", "ok beta", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, [_cand("alpha", -0.5), _cand("beta", False)])]}),
+        ("ok alpha", "ok None", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, [_cand("alpha", -0.5), _cand(None, -0.51, raw_bytes=False)])]}),
+        ("ok alpha", "ok 123", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, [_cand("alpha", -0.5), _cand(123, -0.51, raw_bytes=False)])]}),
+        ("ok alpha", "ok ", {"text": "ok alpha", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("", -0.5, [_cand("", -0.5), _cand("beta", -0.51)])]}),
+        ("ok alpha", "ok beta", {"text": "DIFFERENT_SOLO", "logprobs": [_row("ok ", -0.01, [_cand("ok ", -0.01)]), _row("alpha", -0.5, [_cand("alpha", -0.5), _cand("beta", -0.51)])]}),
+    ]
+    for r_txt, g_txt, lp_obj in malformed_cases:
+        ok_m, _, _ = _check(r_txt, g_txt, lp_obj, max_gap=0.15)
+        assert not ok_m, f"malformed case must fail closed: {r_txt!r} vs {g_txt!r} ({lp_obj!r})"
+
+    # 5. Multi-token post-tie divergence + Unicode/CJK/emoji tokens + truncation/finish_reason fail
+    uni_lp = {
+        "text": "前缀中文结束",
+        "logprobs": [
+            _row("前缀", -0.01, [_cand("前缀", -0.01), _cand("其他", -5.0)]),
+            _row("中文", -0.40, [_cand("中文", -0.40), _cand("🚀日本", -0.45)]),
+            _row("结束", -0.02, [_cand("结束", -0.02)]),
+        ],
+    }
+    ok_u, flip_u, _ = _check("前缀中文结束", "前缀🚀日本后面完全不同的多词续写", uni_lp, max_gap=0.15)
+    assert ok_u and flip_u is not None and flip_u["batch_token"] == "🚀日本"
+
+    # Truncated batch output and finish_reason-only mismatch MUST fail closed
+    assert not _check("前缀中文结束", "前缀", uni_lp, max_gap=0.15)[0]
+    assert not _check("前缀中文结束", "前缀中文结束", uni_lp, max_gap=0.15, ref_fr="stop", got_fr="length")[0]
+    assert not _check("前缀中文结束", "前缀中文结束EXTRA", uni_lp, max_gap=0.15)[0]
+
+    # 6. HTTP integration: repeat, post_batch_solo, and --strict-batch-exact MUST hard-fail even on 0.0001-nat tie
+    srv_rep, url_rep, st_rep = _start_mock("repeat_micro_tie")
+    srv_post, url_post, st_post = _start_mock("post_batch_micro_tie")
+    srv_mic, url_mic, st_mic = _start_mock("near_tie_micro_0001")
+    srv_clean, url_clean, st_clean = _start_mock("clean")
+    try:
+        rep_r = csi.run_identity_suite(url_rep, concurrency=2, run_long_prompt=False)
+        assert not rep_r["passed"] and rep_r["checks"]["repeat"] == "FAIL"
+        assert st_rep.logprobs_requests == 0, "repeat drift must never probe logprobs"
+
+        rep_p = csi.run_identity_suite(url_post, concurrency=4, run_long_prompt=False)
+        assert not rep_p["passed"] and rep_p["checks"]["post_batch_solo"] == "FAIL"
+        assert st_post.logprobs_requests == 0, "post_batch_solo drift must never probe logprobs"
+
+        rep_ms = csi.run_identity_suite(url_mic, concurrency=4, run_long_prompt=False, strict_batch_exact=True)
+        assert not rep_ms["passed"] and rep_ms["checks"]["batch"] == "FAIL"
+        assert st_mic.logprobs_requests == 0, "--strict-batch-exact must never probe logprobs"
+
+        st_mic.saw_concurrent = False
+        rep_m = csi.run_identity_suite(url_mic, concurrency=4, run_long_prompt=False, max_logprob_gap=0.001)
+        assert rep_m["passed"] and rep_m["near_tie_flips"] == 4
+        assert st_mic.concurrent_logprobs_requests == 0
+
+        rep_cl = csi.run_identity_suite(url_clean, concurrency_levels=[4, 8], run_long_prompt=False)
+        assert rep_cl["passed"] and st_clean.logprobs_requests == 0
+    finally:
+        for s in (srv_rep, srv_post, srv_mic, srv_clean):
+            s.shutdown()
+            s.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -460,7 +664,8 @@ def main() -> int:
     test_multi_concurrency_and_corruption_detectors()
     test_concurrency_serialization_and_strict_perf()
     test_batch_logprob_margin_equivalence()
-    print("PASS test_check_serve_identity (9/9)")
+    test_adversarial_logprob_margin_edge_cases()
+    print("PASS test_check_serve_identity (10/10)")
     return 0
 
 
