@@ -236,6 +236,7 @@ seppia_static_library(seppia_text
   src/text/chat_stream.cpp
   src/text/grammar.cpp
   src/text/jinja.cpp
+  src/text/pretokenize.cpp
   src/text/pyjson.cpp
   src/text/tokenizer.cpp
   src/text/unicode.cpp
