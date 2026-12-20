@@ -1,5 +1,11 @@
+#include "core/checkpoint.h"
+#include "core/convert.h"
+#include "core/gguf.h"
+#include "core/safetensors.h"
+#include "gguf_writer.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/spec/round.h"
+#include "models/common/weight_layout.h"
 #ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "models/common/dflash2.h"
@@ -8,14 +14,19 @@
 #include "test_support.h"
 
 #include <array>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -358,7 +369,7 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_CHECK(draft_bf16 > (256u << 10) && draft_bf16 < (8u << 20));
     SEPPIA_TEST_CHECK(draft_int8 == draft_bf16);
     SEPPIA_TEST_CHECK(draft_int4 == draft_bf16);
-    SEPPIA_TEST_CHECK(commit_int4 >= commit_bf16 && commit_int4 < (128u << 20));
+    SEPPIA_TEST_CHECK(commit_int4 > (1u << 20) && commit_int4 < (128u << 20));
     SEPPIA_TEST_CHECK(commit_bf16 > (4u << 20) && commit_bf16 < (64u << 20));
     SEPPIA_TEST_CHECK(commit_int8 >= commit_bf16 && commit_int8 < (128u << 20));
     SEPPIA_TEST_EQ(draft_bf16 % 256u, std::size_t{0});
@@ -570,6 +581,15 @@ void test_shared_weights_vocab_and_anchor_validation() {
     null_embed.embed.data = nullptr;
     SEPPIA_TEST_THROWS(validate_shared_weights(cfg, null_embed), std::runtime_error);
 
+    draft::SharedWeights uva_quant_embed = sw;
+    uva_quant_embed.embed.format = weights::DenseFormat::q4_k;
+    uva_quant_embed.embed_on_host = false;
+    validate_shared_weights(cfg, uva_quant_embed);
+
+    draft::SharedWeights pinned_quant_embed = uva_quant_embed;
+    pinned_quant_embed.embed_on_host = true;
+    SEPPIA_TEST_THROWS(validate_shared_weights(cfg, pinned_quant_embed), std::runtime_error);
+
     constexpr int k_vocab = 248320;
     for (int32_t valid_tok : {0, 1, k_vocab / 2, k_vocab - 1}) {
         models::validate_sampled_token(valid_tok, k_vocab);
@@ -591,6 +611,215 @@ void test_shared_weights_vocab_and_anchor_validation() {
     }
 }
 
+void test_weight_layout_modelopt_nvfp4() {
+    test::TempDir tmp("dflash2_modelopt_nvfp4");
+    const std::vector<std::byte> packed(32 * 16, std::byte{0x12});
+    const std::vector<std::byte> bad_bf16(32 * 16 * 2, std::byte{0x12});
+    const std::vector<std::byte> scale(32 * 2, std::byte{0x38});
+
+    auto f32_bytes = [](float v) {
+        std::vector<std::byte> b(sizeof(float));
+        std::memcpy(b.data(), &v, sizeof(float));
+        return b;
+    };
+    auto bf16_bytes = [](float v) {
+        const uint16_t h = f32_to_bf16(v);
+        std::vector<std::byte> b(sizeof(uint16_t));
+        std::memcpy(b.data(), &h, sizeof(uint16_t));
+        return b;
+    };
+
+    const std::vector<std::byte> s2_f32 = f32_bytes(0.00025f);
+    const std::vector<std::byte> s2_bf16 = bf16_bytes(0.5f);
+    const std::vector<std::byte> s2_nan = f32_bytes(std::numeric_limits<float>::quiet_NaN());
+    const std::vector<std::byte> vec2_f32(2 * sizeof(float), std::byte{0});
+
+    const std::array<safetensors::WriteTensor, 12> tensors{{
+        {"fc.weight", weights::Storage::u8, {32, 16}, packed},
+        {"fc.weight_scale", weights::Storage::fp8_e4m3, {32, 2}, scale},
+        {"fc.weight_scale_2", weights::Storage::f32, {}, s2_f32},
+        {"fc.input_scale", weights::Storage::f32, {1}, s2_f32},
+        {"layers.0.self_attn.q_proj.weight", weights::Storage::u8, {32, 16}, packed},
+        {"layers.0.self_attn.q_proj.weight_scale", weights::Storage::fp8_e4m3, {32, 2}, scale},
+        {"layers.0.self_attn.q_proj.weight_scale_2", weights::Storage::bf16, {1}, s2_bf16},
+        {"bad.weight", weights::Storage::bf16, {32, 16}, bad_bf16},
+        {"bad.weight_scale", weights::Storage::fp8_e4m3, {32, 2}, scale},
+        {"bad.weight_scale_2", weights::Storage::f32, {}, s2_f32},
+        {"nan_scalar", weights::Storage::f32, {}, s2_nan},
+        {"vec2_scalar", weights::Storage::f32, {2}, vec2_f32},
+    }};
+    safetensors::write_file(tmp.child("model.safetensors"), tensors);
+
+    const checkpoint::Bundle bundle(tmp.path());
+    const auto fc = model::detect_modelopt_nvfp4(bundle, "fc");
+    SEPPIA_TEST_CHECK(fc.has_value());
+    SEPPIA_TEST_EQ(fc->weight, std::string("fc.weight"));
+    SEPPIA_TEST_EQ(fc->weight_scale, std::string("fc.weight_scale"));
+    SEPPIA_TEST_EQ(fc->weight_scale_2, std::string("fc.weight_scale_2"));
+    SEPPIA_TEST_EQ(fc->input_scale, std::string("fc.input_scale"));
+    SEPPIA_TEST_NEAR(model::read_scalar_f32(bundle, fc->weight_scale_2), 0.00025, 1e-7);
+    SEPPIA_TEST_NEAR(model::read_scalar_f32(bundle, fc->input_scale), 0.00025, 1e-7);
+
+    const auto q = model::detect_modelopt_nvfp4(bundle, "layers.0.self_attn.q_proj.");
+    SEPPIA_TEST_CHECK(q.has_value());
+    SEPPIA_TEST_CHECK(q->input_scale.empty());
+    SEPPIA_TEST_NEAR(model::read_scalar_f32(bundle, q->weight_scale_2), 0.5, 1e-3);
+
+    SEPPIA_TEST_CHECK(!model::detect_modelopt_nvfp4(bundle, "").has_value());
+    SEPPIA_TEST_CHECK(!model::detect_modelopt_nvfp4(bundle, "bad").has_value());
+    SEPPIA_TEST_CHECK(!model::detect_modelopt_nvfp4(bundle, "missing").has_value());
+    SEPPIA_TEST_THROWS(model::read_scalar_f32(bundle, "nan_scalar"), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::read_scalar_f32(bundle, "vec2_scalar"), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::read_scalar_f32(bundle, "fc.weight"), std::runtime_error);
+}
+
+std::filesystem::path write_synthetic_dflash_gguf(const test::TempDir& tmp,
+                                                  std::string_view rel_name,
+                                                  std::string_view arch,
+                                                  std::span<const int32_t> target_layers) {
+    const std::filesystem::path out = tmp.child(rel_name);
+    test::GgufWriter w;
+    w.header(0, 17);
+    w.kv_str("general.architecture", arch);
+    w.kv_u32("dflash.block_count", 5);
+    w.kv_u32("dflash.embedding_length", 6656);
+    w.kv_u32("dflash.feed_forward_length", 19968);
+    w.kv_u32("dflash.attention.head_count", 32);
+    w.kv_u32("dflash.attention.head_count_kv", 8);
+    w.kv_u32("dflash.attention.key_length", 128);
+    w.kv_u32("dflash.attention.sliding_window", 2048);
+    w.kv_bool("dflash.attention.causal", false);
+    w.kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5f);
+    w.kv_f32("dflash.rope.freq_base", 500000.0f);
+    w.kv_u32("dflash.block_size", 16);
+    w.kv_u32("dflash.conv_kernel_size", 2);
+    w.kv_u32("dflash.conv_group_size", 16);
+    w.kv_u32("dflash.selector_rank", 256);
+    w.kv_u32("dflash.selector_top_k", 16);
+    w.kv_i32_array("dflash.target_layers", target_layers);
+    w.emit_tensors();
+    w.write_to(out);
+    return out;
+}
+
+std::filesystem::path write_full_dflash_gguf(const test::TempDir& tmp, std::string_view rel_name,
+                                             std::span<const int32_t> target_layers) {
+    const std::filesystem::path out = tmp.child(rel_name);
+    test::GgufWriter w;
+    w.header(0, 19);
+    w.kv_str("general.architecture", "dflash");
+    w.kv_u32("dflash.block_count", 5);
+    w.kv_u32("dflash.embedding_length", 6656);
+    w.kv_u32("dflash.feed_forward_length", 19968);
+    w.kv_u32("dflash.attention.head_count", 32);
+    w.kv_u32("dflash.attention.head_count_kv", 8);
+    w.kv_u32("dflash.attention.key_length", 128);
+    w.kv_u32("dflash.attention.sliding_window", 2048);
+    w.kv_bool("dflash.attention.causal", false);
+    w.kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5f);
+    w.kv_f32("dflash.rope.freq_base", 500000.0f);
+    w.kv_u32("dflash.block_size", 16);
+    w.kv_u32("dflash.conv_kernel_size", 2);
+    w.kv_u32("dflash.conv_group_size", 16);
+    w.kv_u32("dflash.selector_rank", 256);
+    w.kv_u32("dflash.selector_top_k", 16);
+    w.kv_u32("dflash.vocab_size", 202048);
+    w.kv_u32("tokenizer.ggml.mask_token_id", 201818);
+    w.kv_i32_array("dflash.target_layers", target_layers);
+    w.emit_tensors();
+    w.write_to(out);
+    return out;
+}
+
+void test_gguf_dflash2_config_and_discovery() {
+    test::TempDir tmp("dflash2_gguf");
+    const std::array<int32_t, 5> good_layers{2, 14, 26, 38, 50};
+    const std::array<int32_t, 5> zero_layers{0, 14, 26, 38, 50};
+    const std::filesystem::path model_gguf =
+        write_synthetic_dflash_gguf(tmp, "MyDense-30B-Q4_K.gguf", "llama", good_layers);
+    const std::filesystem::path draft_gguf =
+        write_full_dflash_gguf(tmp, "dflash-MyDense-30B-Q4_K.gguf", good_layers);
+    const std::filesystem::path bad_zero_gguf =
+        write_full_dflash_gguf(tmp, "bad-zero-layer.gguf", zero_layers);
+
+    SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(model_gguf));
+    SEPPIA_TEST_CHECK(is_dflash2_checkpoint(draft_gguf));
+    const auto resolved = resolve_checkpoint_path(draft_gguf);
+    SEPPIA_TEST_CHECK(resolved.has_value() && *resolved == draft_gguf);
+    SEPPIA_TEST_CHECK(!resolve_checkpoint_dir(draft_gguf).has_value());
+
+    const Config cfg = load_config(draft_gguf);
+    SEPPIA_TEST_EQ(cfg.hidden_size, 6656);
+    SEPPIA_TEST_EQ(cfg.intermediate_size, 19968);
+    SEPPIA_TEST_EQ(cfg.num_layers, 5);
+    SEPPIA_TEST_EQ(cfg.num_attention_heads, 32);
+    SEPPIA_TEST_EQ(cfg.num_kv_heads, 8);
+    SEPPIA_TEST_EQ(cfg.head_dim, 128);
+    SEPPIA_TEST_EQ(cfg.vocab_size, 202048);
+    SEPPIA_TEST_EQ(cfg.mask_token_id, 201818);
+    SEPPIA_TEST_EQ(cfg.block_size, 16);
+    SEPPIA_TEST_EQ(cfg.selector_rank, 256);
+    SEPPIA_TEST_EQ(cfg.selector_top_k, 16);
+    SEPPIA_TEST_EQ(cfg.num_taps(), 5);
+    SEPPIA_TEST_EQ(cfg.target_layer_ids[0], 1);
+    SEPPIA_TEST_EQ(cfg.target_layer_ids[1], 13);
+    SEPPIA_TEST_EQ(cfg.target_layer_ids[2], 25);
+    SEPPIA_TEST_EQ(cfg.target_layer_ids[3], 37);
+    SEPPIA_TEST_EQ(cfg.target_layer_ids[4], 49);
+
+    SEPPIA_TEST_THROWS(load_config(bad_zero_gguf), std::runtime_error);
+
+    const auto discovered_gguf = discover_checkpoint(model_gguf);
+    SEPPIA_TEST_CHECK(discovered_gguf.has_value());
+    SEPPIA_TEST_EQ(discovered_gguf->filename().string(),
+                   std::string("dflash-MyDense-30B-Q4_K.gguf"));
+
+    const std::filesystem::path assistant_model = tmp.child("DenseModel-NVFP4");
+    const std::filesystem::path assistant_df = tmp.child("DenseModel-NVFP4-assistant");
+    test::write_text_file(assistant_model / "config.json", R"({"architectures":["DenseLM"]})");
+    test::write_text_file(assistant_df / "config.json", k_qwen4_dflash2_json);
+    const auto discovered_asst = discover_checkpoint(assistant_model);
+    SEPPIA_TEST_CHECK(discovered_asst.has_value());
+    SEPPIA_TEST_EQ(discovered_asst->filename().string(), std::string("DenseModel-NVFP4-assistant"));
+}
+
+void test_concurrent_dflash2_config_and_discovery() {
+    test::TempDir tmp("dflash2_mt");
+    const std::array<int32_t, 5> layers{2, 14, 26, 38, 50};
+    const std::filesystem::path gguf_path =
+        write_full_dflash_gguf(tmp, "dflash-MtModel.gguf", layers);
+    const std::filesystem::path model_path =
+        write_synthetic_dflash_gguf(tmp, "MtModel.gguf", "llama", layers);
+
+    constexpr int k_threads = 8;
+    std::barrier sync_point(k_threads);
+    std::array<std::exception_ptr, k_threads> errors{};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t]() {
+            try {
+                sync_point.arrive_and_wait();
+                for (int iter = 0; iter < 8; ++iter) {
+                    const Config jc = parse_config_json(k_qwen4_dflash2_json);
+                    SEPPIA_TEST_EQ(jc.hidden_size, 2048);
+                    const gguf::File gf(gguf_path);
+                    const Config gc = parse_config_gguf(gf);
+                    SEPPIA_TEST_EQ(gc.target_layer_ids[0], 1);
+                    const auto disc = discover_checkpoint(model_path);
+                    SEPPIA_TEST_CHECK(disc.has_value());
+                }
+            } catch (...) {
+                errors[static_cast<std::size_t>(t)] = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+    for (const auto& ep : errors) {
+        if (ep) std::rethrow_exception(ep);
+    }
+}
+
 }
 
 int main() {
@@ -601,6 +830,9 @@ int main() {
         test_dflash2_discovery_and_suffix_policy();
         test_shortlist_tier_plan_and_compact_q4_policy();
         test_shared_weights_vocab_and_anchor_validation();
+        test_weight_layout_modelopt_nvfp4();
+        test_gguf_dflash2_config_and_discovery();
+        test_concurrent_dflash2_config_and_discovery();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
 #endif

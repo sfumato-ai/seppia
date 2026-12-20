@@ -1063,6 +1063,7 @@ if(SEPPIA_BUILD_TESTS)
     models_qwen4
     models_nemochonk
     models_deepseek_engram
+    models_dflash2
     engine_options
     engine_scheduler
     engine_loop

@@ -86,6 +86,49 @@ void fp8_a16_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bf
     }
 }
 
+int dequant_strip_rows(int rows, int cols) noexcept {
+    constexpr std::size_t k_dequant_tile_budget_bytes = std::size_t{16} << 20;
+    const std::size_t bf16_row_bytes =
+        static_cast<std::size_t>(std::max(1, cols)) * sizeof(uint16_t);
+    const int raw_dq_rows =
+        static_cast<int>(std::max<std::size_t>(128, k_dequant_tile_budget_bytes / bf16_row_bytes));
+    return std::min(rows, std::max(128, (raw_dq_rows / 128) * 128));
+}
+
+bool is_compact_quant_linear(const nn::Linear& lin) noexcept {
+    return !lin.has_bias() &&
+           (lin.w.format == weights::DenseFormat::nvfp4 ||
+            (!seppia::kernels::dense::is_native_format(lin.w.format) &&
+             lin.w.format != weights::DenseFormat::int4 &&
+             lin.w.format != weights::DenseFormat::exl3));
+}
+
+void stripped_dequant_linear_forward(const nn::Linear& lin, nn::Ctx& c,
+                                     nn::Tensor<const __nv_bfloat16> x,
+                                     nn::Tensor<__nv_bfloat16> y) {
+    const int rows = lin.out_features();
+    const int cols = lin.in_features();
+    const int strip_rows = dequant_strip_rows(rows, cols);
+    auto scope = c.scope();
+    auto w_dq = c.alloc<__nv_bfloat16>(strip_rows, cols);
+    auto bws = c.alloc_ws(k_blas_ws_bytes);
+    if (!c.is_measuring()) {
+        const gpu::PrefillGemmPath gemm_path =
+            lin.paths ? lin.paths->prefill_gemm : gpu::PrefillGemmPath::heuristic;
+        const int sms = lin.facts ? lin.facts->sms : 0;
+        for (int r_off = 0; r_off < rows; r_off += strip_rows) {
+            const int r_chunk = std::min(strip_rows, rows - r_off);
+            const auto sub = weights::slice_rows(lin.w, r_off, r_chunk);
+            SEPPIA_CHECK(sub.has_value(),
+                         "dflash2::stripped_dequant_linear_forward: failed to slice rows");
+            seppia::kernels::dense::dequant_rows(*sub, w_dq.data, c.stream);
+            seppia::kernels::blas::bf16_gemm(x.data, cols, w_dq.data, cols, y.data + r_off, y.cols,
+                                             false, x.rows, r_chunk, cols, bws.data, bws.bytes,
+                                             c.stream, gemm_path, sms);
+        }
+    }
+}
+
 bool can_linear_forward_bg(const nn::Linear& lin, int rows) noexcept {
     if (rows <= 0 || lin.has_bias() || lin.w.data == nullptr) return false;
     return kernels::supports_int4_gemv(lin.w, rows) || can_fp8_a16_forward(lin, rows);
@@ -93,9 +136,17 @@ bool can_linear_forward_bg(const nn::Linear& lin, int rows) noexcept {
 
 void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                     nn::Tensor<__nv_bfloat16> y) {
-    if (kernels::supports_int4_gemv(lin.w, x.rows) && !lin.has_bias()) {
+    if (!lin.has_bias() &&
+        kernels::supports_int4_gemv(lin.w, std::min(x.rows, k_max_batch_draft_rows))) {
         if (!c.is_measuring()) {
-            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, y.data, false, c.stream);
+            for (int off = 0; off < x.rows; off += k_max_batch_draft_rows) {
+                const int m = std::min(k_max_batch_draft_rows, x.rows - off);
+                kernels::int4_gemv_bf16(
+                    x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols), m,
+                    lin.w,
+                    y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
+                    false, c.stream);
+            }
         }
         return;
     }
@@ -111,6 +162,72 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
                                               *lin.facts, *lin.paths, c.stream);
         }
         return;
+    }
+    if (!lin.has_bias() && lin.w.format == weights::DenseFormat::nvfp4 &&
+        x.rows <= k_max_batch_draft_rows) {
+        const int strip_m = std::min(x.rows, seppia::kernels::dense::k_max_decode_m);
+        if (!c.is_measuring() && lin.facts != nullptr && lin.paths != nullptr &&
+            seppia::kernels::dense::supports_block_gemm_120a(lin.w, x.rows, *lin.facts,
+                                                             *lin.paths)) {
+            auto scope = c.scope();
+            const std::size_t bg_bytes =
+                seppia::kernels::dense::block_gemm_120a_scratch_bytes(lin.w, x.rows);
+            auto bg_ws = bg_bytes > 0 ? c.alloc_ws(bg_bytes) : nn::Workspace{};
+            seppia::kernels::dense::block_gemm_120a(x.data, x.rows, lin.w, y.data, bg_ws.data,
+                                                    bg_ws.bytes, *lin.facts, *lin.paths, c.stream);
+            return;
+        }
+        if (!c.is_measuring() && lin.facts != nullptr && lin.paths != nullptr &&
+            seppia::kernels::dense::supports_mx_mma(lin.w, strip_m, *lin.facts, *lin.paths)) {
+            auto scope = c.scope();
+            const std::size_t mx_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
+                lin.out_features(), lin.in_features(), strip_m, *lin.facts);
+            auto mx_ws = mx_bytes > 0 ? c.alloc_ws(mx_bytes) : nn::Workspace{};
+            const seppia::kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+            for (int off = 0; off < x.rows; off += strip_m) {
+                const int m = std::min(strip_m, x.rows - off);
+                seppia::kernels::dense::mx_mma_bf16(
+                    x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols), m,
+                    lin.w,
+                    y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
+                    *lin.facts, *lin.paths, c.stream, mws);
+            }
+            return;
+        }
+        stripped_dequant_linear_forward(lin, c, x, y);
+        return;
+    }
+    if (!lin.has_bias() && !seppia::kernels::dense::is_native_format(lin.w.format) &&
+        lin.w.format != weights::DenseFormat::int4 && lin.w.format != weights::DenseFormat::exl3) {
+        const int strip_m = std::min(x.rows, seppia::kernels::dense::k_max_decode_m);
+        if (x.rows <= k_max_batch_draft_rows &&
+            seppia::kernels::dense::supports_gemv(lin.w, strip_m)) {
+            if (!c.is_measuring()) {
+                SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                             "dflash2::linear_forward: missing gpu facts/paths");
+                for (int off = 0; off < x.rows; off += strip_m) {
+                    const int m = std::min(strip_m, x.rows - off);
+                    seppia::kernels::dense::gemv_bf16(
+                        x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols),
+                        m, lin.in_features(), lin.w,
+                        y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
+                        *lin.facts, *lin.paths, c.stream);
+                }
+            }
+            return;
+        }
+        stripped_dequant_linear_forward(lin, c, x, y);
+        return;
+    }
+    if (!lin.has_bias() &&
+        (lin.w.format == weights::DenseFormat::int8 || lin.w.format == weights::DenseFormat::fp8)) {
+        const std::size_t bf16_bytes = static_cast<std::size_t>(lin.out_features()) *
+                                       static_cast<std::size_t>(lin.in_features()) *
+                                       sizeof(uint16_t);
+        if (bf16_bytes > (std::size_t{16} << 20)) {
+            stripped_dequant_linear_forward(lin, c, x, y);
+            return;
+        }
     }
     lin.forward(c, x, y);
 }
@@ -138,12 +255,94 @@ void linear_add_to(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bflo
         }
         return;
     }
+    if (is_compact_quant_linear(lin)) {
+        auto scope = c.scope();
+        auto tmp = c.alloc<__nv_bfloat16>(x.rows, lin.out_features());
+        linear_forward(lin, c, x, tmp);
+        if (!c.is_measuring()) {
+            seppia::kernels::norm::add_inplace(h.data, tmp.data, h.numel(), c.stream);
+        }
+        return;
+    }
     lin.add_to(c, x, h);
+}
+
+void project_qkv_packed(const LayerWeights& ly, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
+                        nn::Tensor<__nv_bfloat16> qkv, int q_dim, int kv_dim) {
+    if (!ly.has_split_qkv()) {
+        linear_forward(ly.qkv_proj, c, x, qkv);
+        return;
+    }
+    auto scope = c.scope();
+    auto q_tmp = c.alloc<__nv_bfloat16>(x.rows, q_dim);
+    auto k_tmp = c.alloc<__nv_bfloat16>(x.rows, kv_dim);
+    auto v_tmp = c.alloc<__nv_bfloat16>(x.rows, kv_dim);
+    linear_forward(ly.q_proj, c, x, q_tmp);
+    linear_forward(ly.k_proj, c, x, k_tmp);
+    linear_forward(ly.v_proj, c, x, v_tmp);
+    if (!c.is_measuring()) {
+        const std::size_t dst_pitch =
+            static_cast<std::size_t>(q_dim + 2 * kv_dim) * sizeof(__nv_bfloat16);
+        const std::size_t q_bytes = static_cast<std::size_t>(q_dim) * sizeof(__nv_bfloat16);
+        const std::size_t kv_bytes = static_cast<std::size_t>(kv_dim) * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpy2DAsync(qkv.data, dst_pitch, q_tmp.data, q_bytes, q_bytes,
+                                     static_cast<std::size_t>(x.rows), cudaMemcpyDeviceToDevice,
+                                     c.stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(qkv.data + q_dim, dst_pitch, k_tmp.data, kv_bytes, kv_bytes,
+                                     static_cast<std::size_t>(x.rows), cudaMemcpyDeviceToDevice,
+                                     c.stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(qkv.data + q_dim + kv_dim, dst_pitch, v_tmp.data, kv_bytes,
+                                     kv_bytes, static_cast<std::size_t>(x.rows),
+                                     cudaMemcpyDeviceToDevice, c.stream));
+    }
+}
+
+void project_kv_packed(const LayerWeights& ly, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
+                       nn::Tensor<__nv_bfloat16> kv, int kv_dim, bool bg = false) {
+    if (!ly.has_split_qkv()) {
+        if (bg) linear_forward_bg(ly.kv_proj, c, x, kv);
+        else linear_forward(ly.kv_proj, c, x, kv);
+        return;
+    }
+    auto scope = c.scope();
+    auto k_tmp = c.alloc<__nv_bfloat16>(x.rows, kv_dim);
+    auto v_tmp = c.alloc<__nv_bfloat16>(x.rows, kv_dim);
+    linear_forward(ly.k_proj, c, x, k_tmp);
+    linear_forward(ly.v_proj, c, x, v_tmp);
+    if (!c.is_measuring()) {
+        const std::size_t dst_pitch =
+            static_cast<std::size_t>(2 * kv_dim) * sizeof(__nv_bfloat16);
+        const std::size_t kv_bytes = static_cast<std::size_t>(kv_dim) * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpy2DAsync(kv.data, dst_pitch, k_tmp.data, kv_bytes, kv_bytes,
+                                     static_cast<std::size_t>(x.rows), cudaMemcpyDeviceToDevice,
+                                     c.stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(kv.data + kv_dim, dst_pitch, v_tmp.data, kv_bytes, kv_bytes,
+                                     static_cast<std::size_t>(x.rows), cudaMemcpyDeviceToDevice,
+                                     c.stream));
+    }
 }
 
 void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
              nn::Tensor<__nv_bfloat16> out, bool add_to_out) {
     const int inter = mlp.hidden_features();
+    if (mlp.is_split_gate() && mlp.act == nn::Activation::swiglu &&
+        (is_compact_quant_linear(mlp.fc1) || is_compact_quant_linear(mlp.up))) {
+        auto scope = c.scope();
+        auto gate_buf = c.alloc<__nv_bfloat16>(x.rows, inter);
+        {
+            auto up_scope = c.scope();
+            auto up_buf = c.alloc<__nv_bfloat16>(x.rows, inter);
+            linear_forward(mlp.fc1, c, x, gate_buf);
+            linear_forward(mlp.up, c, x, up_buf);
+            if (!c.is_measuring()) {
+                seppia::kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
+                                                    gate_buf.numel(), c.stream);
+            }
+        }
+        if (add_to_out) linear_add_to(mlp.fc2, c, gate_buf, out);
+        else linear_forward(mlp.fc2, c, gate_buf, out);
+        return;
+    }
     if (!mlp.is_split_gate() && mlp.act == nn::Activation::swiglu && !mlp.fc1.has_bias() &&
         kernels::supports_int4_gemv_swiglu(mlp.fc1.w, x.rows)) {
         auto scope = c.scope();
@@ -189,7 +388,8 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
     }
     const bool fast_fc1 = !mlp.is_split_gate() && mlp.act == nn::Activation::swiglu &&
                           (kernels::supports_int4_gemv(mlp.fc1.w, x.rows) ||
-                           seppia::kernels::dense::supports_gemv(mlp.fc1.w, x.rows));
+                           seppia::kernels::dense::supports_gemv(mlp.fc1.w, x.rows) ||
+                           is_compact_quant_linear(mlp.fc1));
     if (fast_fc1) {
         auto scope = c.scope();
         auto act_buf = c.alloc<__nv_bfloat16>(x.rows, inter);
@@ -207,15 +407,6 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
     }
     if (add_to_out) mlp.add_to(c, x, out);
     else mlp.forward(c, x, out);
-}
-
-int dequant_strip_rows(int rows, int cols) noexcept {
-    constexpr std::size_t k_dequant_tile_budget_bytes = std::size_t{16} << 20;
-    const std::size_t bf16_row_bytes =
-        static_cast<std::size_t>(std::max(1, cols)) * sizeof(uint16_t);
-    const int raw_dq_rows =
-        static_cast<int>(std::max<std::size_t>(128, k_dequant_tile_budget_bytes / bf16_row_bytes));
-    return std::min(rows, std::max(128, (raw_dq_rows / 128) * 128));
 }
 
 void run_draft_graph(const DraftView& v, nn::Ctx& c) {
@@ -289,7 +480,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 {
                     auto proj_scope = c.scope();
                     auto qkv = c.alloc<__nv_bfloat16>(total_rows, q_dim + 2 * kv_dim);
-                    linear_forward(ly.qkv_proj, c, h_in, qkv);
+                    project_qkv_packed(ly, c, h_in, qkv, q_dim, kv_dim);
                     if (!c.is_measuring()) {
                         const int64_t* prefix_ptr =
                             batched ? v.batch_params->in.prefix_lens : &v.params->prefix_len;
@@ -698,7 +889,7 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
         auto layer_scope = c.scope();
         const LayerWeights& ly = v.layers[static_cast<std::size_t>(l)];
         auto kv = c.alloc<__nv_bfloat16>(rows, 2 * kv_dim);
-        linear_forward(ly.kv_proj, c, ctx_hidden, kv);
+        project_kv_packed(ly, c, ctx_hidden, kv, kv_dim, false);
         if (!c.is_measuring()) {
             if (segments != nullptr && segment_count > 0) {
                 BatchCommitRings rings{};
@@ -723,7 +914,8 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab,
                                         bool with_strip_map, int map_strips, int batch_num_slots,
-                                        int batch_block_size, bool with_compact_q4) {
+                                        int batch_block_size, bool with_compact_q4,
+                                        const WeightFormatSpec* format_spec) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     SEPPIA_CHECK(unembed.rows > 0 && unembed.cols == hidden, "dflash2: unembed shape mismatch");
@@ -735,11 +927,17 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     const int conv_proj = cfg.conv_proj_out();
 
     const bool use_int4_g32_heavy =
-        weight_format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
-        (cfg.intermediate_size % 128) == 0;
+        weight_format != weights::DenseFormat::bf16 &&
+        seppia::kernels::dense::is_native_format(weight_format) && (hidden % 128) == 0 &&
+        (q_dim % 128) == 0 && (cfg.intermediate_size % 128) == 0;
+    const weights::DenseFormat qkv_fmt = format_spec ? format_spec->qkv : weight_format;
     const weights::DenseFormat heavy_fmt =
-        use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format;
-    const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
+        format_spec ? format_spec->heavy
+                    : (use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format);
+    const int heavy_grp = format_spec ? format_spec->heavy_group_elems
+                                      : (use_int4_g32_heavy ? 32 : 128);
+    const weights::DenseFormat conv_fmt = format_spec ? format_spec->conv_proj : weight_format;
+    const weights::DenseFormat sel_fmt = format_spec ? format_spec->selector_proj : weight_format;
 
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
@@ -748,8 +946,8 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
         ly.post_attn_norm = {nullptr, cfg.rms_norm_eps};
         ly.q_norm = {nullptr, cfg.rms_norm_eps};
         ly.k_norm = {nullptr, cfg.rms_norm_eps};
-        ly.qkv_proj = make_linear_desc(q_dim + 2 * kv_dim, hidden, weight_format, nullptr, nullptr);
-        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format, nullptr, nullptr);
+        ly.qkv_proj = make_linear_desc(q_dim + 2 * kv_dim, hidden, qkv_fmt, nullptr, nullptr);
+        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, qkv_fmt, nullptr, nullptr);
         ly.o_proj = make_linear_desc(hidden, q_dim, heavy_fmt, nullptr, nullptr, heavy_grp);
         ly.mlp.fc1 = make_linear_desc(2 * cfg.intermediate_size, hidden, heavy_fmt, nullptr,
                                       nullptr, heavy_grp);
@@ -758,8 +956,8 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
         ly.mlp.act = nn::Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
         if (cfg.conv_kernel_size > 0) {
-            ly.attn_conv_proj = make_linear_desc(conv_proj, hidden, weight_format, nullptr, nullptr);
-            ly.mlp_conv_proj = make_linear_desc(conv_proj, hidden, weight_format, nullptr, nullptr);
+            ly.attn_conv_proj = make_linear_desc(conv_proj, hidden, conv_fmt, nullptr, nullptr);
+            ly.mlp_conv_proj = make_linear_desc(conv_proj, hidden, conv_fmt, nullptr, nullptr);
         }
     }
 
@@ -791,7 +989,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     dv.lm_head.w = unembed;
     dv.lm_head.blas_workspace_bytes = k_blas_ws_bytes;
     dv.final_norm = {nullptr, cfg.rms_norm_eps};
-    dv.selector_proj = make_linear_desc(cfg.selector_rank, hidden, weight_format, nullptr, nullptr);
+    dv.selector_proj = make_linear_desc(cfg.selector_rank, hidden, sel_fmt, nullptr, nullptr);
     dv.layers = layers;
 
     nn::Ctx c = nn::Ctx::measure();
@@ -800,22 +998,25 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
 }
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                         int max_chunk_rows) {
+                                         int max_chunk_rows,
+                                         const WeightFormatSpec* format_spec) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     const int kv_dim = cfg.kv_dim();
+    const weights::DenseFormat fc_fmt = format_spec ? format_spec->fc : weight_format;
+    const weights::DenseFormat kv_fmt = format_spec ? format_spec->qkv : weight_format;
 
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
         LayerWeights& ly = layers[static_cast<std::size_t>(l)];
         ly.k_norm = {nullptr, cfg.rms_norm_eps};
-        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format, nullptr, nullptr);
+        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, kv_fmt, nullptr, nullptr);
     }
 
     CommitView cv{};
     cv.cfg = &cfg;
     cv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
-    cv.fc = make_linear_desc(hidden, cfg.num_taps() * hidden, weight_format, nullptr, nullptr);
+    cv.fc = make_linear_desc(hidden, cfg.num_taps() * hidden, fc_fmt, nullptr, nullptr);
     cv.hidden_norm = {nullptr, cfg.rms_norm_eps};
     cv.layers = layers;
 
@@ -884,7 +1085,7 @@ void DFlash2::run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, in
             ctx_kv_proj_dev_ +
             static_cast<std::size_t>(l) * static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
         nn::Tensor<__nv_bfloat16> kv_t{dst, rows, 2 * kv_dim};
-        linear_forward_bg(ly.kv_proj, c, ctx_hidden, kv_t);
+        project_kv_packed(ly, c, ctx_hidden, kv_t, kv_dim, true);
     }
 }
 

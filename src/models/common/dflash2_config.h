@@ -19,6 +19,10 @@
 #include <type_traits>
 #include <vector>
 
+namespace seppia::gguf {
+class File;
+}  // namespace seppia::gguf
+
 namespace seppia::dflash2 {
 
 inline constexpr int k_max_block_size = 16;
@@ -205,6 +209,8 @@ inline void validate_shared_weights(const Config& cfg, const draft::SharedWeight
                  "dflash2: mask_token_id exceeds target embedding rows");
     SEPPIA_CHECK(shared.unembed.rows <= cfg.vocab_size,
                  "dflash2: target unembed rows exceed drafter vocab_size");
+    SEPPIA_CHECK(!shared.embed_on_host || shared.embed.format == weights::DenseFormat::bf16,
+                 "dflash2: host embedding requires bf16 format");
 }
 
 inline constexpr std::size_t k_codebook_vram_headroom_bytes = std::size_t{512} << 20;
@@ -236,8 +242,22 @@ constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
     return false;
 }
 
+struct WeightFormatSpec {
+    weights::DenseFormat fc = weights::DenseFormat::bf16;
+    weights::DenseFormat qkv = weights::DenseFormat::bf16;
+    weights::DenseFormat heavy = weights::DenseFormat::bf16;
+    weights::DenseFormat conv_proj = weights::DenseFormat::bf16;
+    weights::DenseFormat selector_proj = weights::DenseFormat::bf16;
+    int heavy_group_elems = 128;
+};
+
+static_assert(std::is_trivially_copyable_v<WeightFormatSpec>);
+static_assert(!std::is_polymorphic_v<WeightFormatSpec>);
+
 Config parse_config_json(std::string_view json_text);
-Config load_config(const std::filesystem::path& checkpoint_dir);
+Config parse_config_gguf(const gguf::File& file);
+Config load_config(const std::filesystem::path& checkpoint_path);
+std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path);
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path);

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/bump.h"
+#include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/math.h"
 #include "seppia/weights.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -100,6 +102,53 @@ inline std::optional<CtNvfp4Names> detect_ct_nvfp4(const checkpoint::Bundle& bun
         return std::nullopt;
     }
     return names;
+}
+
+struct ModelOptNvfp4Names {
+    std::string weight;
+    std::string weight_scale;
+    std::string weight_scale_2;
+    std::string input_scale;
+};
+
+inline std::optional<ModelOptNvfp4Names> detect_modelopt_nvfp4(const checkpoint::Bundle& bundle,
+                                                               std::string_view module_prefix) {
+    if (module_prefix.empty()) return std::nullopt;
+    std::string base(module_prefix);
+    if (base.back() != '.') base.push_back('.');
+    ModelOptNvfp4Names names{
+        base + "weight",
+        base + "weight_scale",
+        base + "weight_scale_2",
+        {},
+    };
+    const checkpoint::TensorInfo* packed = bundle.find(names.weight);
+    const checkpoint::TensorInfo* scale = bundle.find(names.weight_scale);
+    const checkpoint::TensorInfo* scale_2 = bundle.find(names.weight_scale_2);
+    if (packed == nullptr || scale == nullptr || scale_2 == nullptr) return std::nullopt;
+    if (packed->storage != weights::Storage::u8 ||
+        scale->storage != weights::Storage::fp8_e4m3 ||
+        !weights::is_float_storage(scale_2->storage)) {
+        return std::nullopt;
+    }
+    const std::string in_scale_name = base + "input_scale";
+    if (const checkpoint::TensorInfo* in_scale = bundle.find(in_scale_name);
+        in_scale != nullptr && weights::is_float_storage(in_scale->storage)) {
+        names.input_scale = in_scale_name;
+    }
+    return names;
+}
+
+inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view name) {
+    const checkpoint::TensorInfo& ti = bundle.require(name);
+    SEPPIA_CHECK(weights::is_float_storage(ti.storage),
+                 "weight_layout: scalar tensor is not float storage: " + std::string(name));
+    SEPPIA_CHECK(ti.shape.empty() || (ti.shape.size() == 1 && ti.shape[0] == 1),
+                 "weight_layout: expected 0D or [1] scalar tensor: " + std::string(name));
+    const std::vector<float> vals = bundle.read_f32(name);
+    SEPPIA_CHECK(vals.size() == 1 && std::isfinite(vals[0]),
+                 "weight_layout: invalid scalar value in " + std::string(name));
+    return vals[0];
 }
 
 inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view key) {
