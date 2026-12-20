@@ -466,6 +466,126 @@ void test_cached_tokens_billing_tiers_and_perf_scope() {
     }
 }
 
+void test_live_inflight_gauges_mid_stream() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_prefill = false;
+    bool release_prefill = false;
+    bool in_decode = false;
+    bool release_decode = false;
+
+    FakeConfig cfg;
+    cfg.model_id = "live-gauge-model";
+    cfg.max_ctx_tokens = 8192;
+    cfg.chunk_tokens = 1;
+    cfg.on_prefill_start = [&] {
+        std::unique_lock lk(mu);
+        in_prefill = true;
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_prefill; });
+    };
+    cfg.responder = [&](const Prompt&) {
+        return fmt.tokenizer().encode("</think>one two three four<|im_end|>", true);
+    };
+    cfg.on_start = [&] {
+        std::unique_lock lk(mu);
+        in_decode = true;
+        cv.notify_all();
+        cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_decode; });
+    };
+
+    FakeEngine eng(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.model_id = "live-gauge-model";
+    auto router = test::make_single_model_router(eng, fmt, opts);
+    serve::Server server(*router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    std::atomic<int> status{0};
+    std::thread req_thread([&] {
+        httplib::Client c("127.0.0.1", server.port());
+        c.set_read_timeout(10, 0);
+        auto r = c.Post("/v1/chat/completions", test::chat_req("live-gauge-model", "hello").dump(),
+                        "application/json");
+        status.store(r ? r->status : 0, std::memory_order_release);
+    });
+
+    {
+        std::unique_lock lk(mu);
+        SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_prefill; }));
+    }
+
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+    const auto prom_pre = test::get_raw(cli, "/metrics", 200);
+    validate_prometheus_004(prom_pre.body);
+    const auto stats_pre = test::get_json(cli, "/v1/stats", 200);
+
+    {
+        std::lock_guard lk(mu);
+        release_prefill = true;
+    }
+    cv.notify_all();
+
+    {
+        std::unique_lock lk(mu);
+        SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_decode; }));
+    }
+
+    const auto prom_dec = test::get_raw(cli, "/metrics", 200);
+    validate_prometheus_004(prom_dec.body);
+    const auto stats_dec = test::get_json(cli, "/v1/stats", 200);
+
+    {
+        std::lock_guard lk(mu);
+        release_decode = true;
+    }
+    cv.notify_all();
+    req_thread.join();
+    SEPPIA_TEST_EQ(status.load(std::memory_order_acquire), 200);
+
+    const auto stats_idle = test::get_json(cli, "/v1/stats", 200);
+
+    constexpr int k_scrapers = 8;
+    std::barrier scrape_gate(k_scrapers);
+    std::vector<std::thread> scrapers;
+    scrapers.reserve(k_scrapers);
+    for (int s = 0; s < k_scrapers; ++s) {
+        scrapers.emplace_back([&] {
+            httplib::Client sc("127.0.0.1", server.port());
+            sc.set_read_timeout(5, 0);
+            scrape_gate.arrive_and_wait();
+            for (int iter = 0; iter < 10; ++iter) {
+                const auto pm = test::get_raw(sc, "/metrics", 200);
+                validate_prometheus_004(pm.body);
+                const auto sj = test::get_json(sc, "/v1/stats", 200);
+                SEPPIA_TEST_CHECK(sj.contains("live"));
+                SEPPIA_TEST_CHECK(sj.contains("moe_cache"));
+            }
+        });
+    }
+    for (auto& th : scrapers) th.join();
+    server.stop();
+
+    SEPPIA_TEST_CHECK(prom_pre.body.find("seppia_live_prefill_tok_s{model=\"live-gauge-model\"}") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(prom_pre.body.find("seppia_moe_cache_slots_live{model=\"live-gauge-model\"}") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(prom_pre.body.find("seppia_moe_cache_slots_max{model=\"live-gauge-model\"}") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(prom_pre.body.find("seppia_kv_mapped_pages{model=\"live-gauge-model\"}") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(prom_pre.body.find("seppia_kv_reserved_pages{model=\"live-gauge-model\"}") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(stats_pre.contains("live"));
+    SEPPIA_TEST_CHECK(stats_pre.at("live").at("prefill_tok_s").get<double>() > 0.0);
+    SEPPIA_TEST_CHECK(stats_dec.at("live").at("decode_tok_s").get<double>() > 0.0);
+    SEPPIA_TEST_EQ(stats_idle.at("live").at("prefill_tok_s").get<double>(), 0.0);
+    SEPPIA_TEST_EQ(stats_idle.at("live").at("decode_tok_s").get<double>(), 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -473,5 +593,6 @@ int main() {
         test_metrics_unit_and_cardinality_bound();
         test_probes_auth_admin_split_and_drain();
         test_cached_tokens_billing_tiers_and_perf_scope();
+        test_live_inflight_gauges_mid_stream();
     });
 }

@@ -1002,6 +1002,10 @@ if(SEPPIA_BUILD_TESTS)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
   seppia_add_test(cpu engine_scheduler tests/cpu/engine_scheduler.cpp seppia_engine_host)
   seppia_add_test(cpu engine_loop tests/cpu/engine_loop.cpp seppia_engine_host)
+  seppia_add_test(cpu elastic_vmm_invariants tests/cpu/elastic_vmm_invariants.cpp
+                  seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_tier_host)
+  seppia_add_test(cpu scheduler_fairness_invariants tests/cpu/scheduler_fairness_invariants.cpp
+                  seppia_engine_host)
   seppia_add_test(cpu grammar_async_spec_tsan tests/cpu/grammar_async_spec_tsan.cpp
                   seppia_engine_host seppia_text seppia_model_qwen4_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_kv_pool tests/cpu/models_kv_pool.cpp seppia_engine_host)
@@ -1081,6 +1085,8 @@ if(SEPPIA_BUILD_TESTS)
     engine_options
     engine_scheduler
     engine_loop
+    elastic_vmm_invariants
+    scheduler_fairness_invariants
     grammar_async_spec_tsan
     models_kv_pool
     fastpath_contracts
@@ -1109,12 +1115,16 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(cpu tier_auto_pin_note tests/cpu/tier_auto_pin_note.cpp seppia_tier_cuda)
     seppia_add_test(cpu nn_ctx tests/cpu/nn_ctx.cpp seppia_nn)
     set_tests_properties(nn_ctx PROPERTIES LABELS "cpu;mt")
+    seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn_ctx_exactness_invariants.cpp seppia_nn)
+    set_tests_properties(nn_ctx_exactness_invariants PROPERTIES LABELS "cpu;mt")
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_spill_moe tests/l0/models_spill_moe.cpp seppia_models_common seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 vmm_ram_park tests/l0/vmm_ram_park.cpp seppia_core_cuda)
     seppia_add_test(l0 vmm_elastic_kv tests/l0/vmm_elastic_kv.cpp seppia_tier_cuda seppia_gpu_cuda)
+    seppia_add_test(l0 vmm_elastic_roundtrip tests/l0/vmm_elastic_roundtrip.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 prefill_scratch_exactness tests/l0/prefill_scratch_exactness.cpp seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_kernels_blas seppia_gpu_cuda seppia_models_common_host)
@@ -1185,6 +1195,8 @@ if(SEPPIA_BUILD_TESTS)
       models_logprob_capture_gpu
       tier_disk_pinned
       vmm_elastic_kv
+      vmm_elastic_roundtrip
+      prefill_scratch_exactness
       core_dma_batch
       models_expert_tier
       models_spill_moe
