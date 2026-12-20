@@ -33,12 +33,12 @@ __device__ __forceinline__ const float2* gqa_partial_ml_ptr(const float* partial
         partials + static_cast<std::size_t>(m) * q_heads * splits * HeadDim);
 }
 
-__device__ __forceinline__ bool tree_tok_visible(int tok, int64_t p0, int mi,
-                                                 const uint64_t* __restrict__ tree_attn_mask) {
-    if (tok < static_cast<int>(p0)) return true;
-    const int j = tok - static_cast<int>(p0);
-    if (tree_attn_mask == nullptr) return j <= mi;
-    return (j >= 0 && j < k_max_tree_nodes) && (((tree_attn_mask[mi] >> j) & 1ULL) != 0ULL);
+__device__ __forceinline__ int gqa_tree_ctx_len(int64_t p0, int mi, int m,
+                                                const uint64_t* __restrict__ tree_attn_mask) {
+    return (tree_attn_mask != nullptr)
+               ? (static_cast<int>(p0) +
+                  __popcll(tree_attn_mask[mi] & prefix_bitmask_u64(m)))
+               : static_cast<int>(p0 + mi + 1);
 }
 
 template <bool IsSeal, int HeadDim = k_gqa_head_dim>
@@ -54,6 +54,8 @@ struct GqaTcCoopSmem {
     float s_l_tile[IsSeal ? 8 : 1];
     float s_dot_k[IsSeal ? (HeadDim / 128) : 1][8];
     int s_tok[k_tc_tile];
+    int s_anc_len;
+    int8_t s_anc[k_max_tree_nodes];
     uint16_t s_lut[IsSeal ? k_seal_lut_entries : 1];
 };
 
@@ -67,7 +69,7 @@ static_assert(sizeof(GqaTcCoopSmem<false, 128>::s_k) == k_tc_nw * 8 * 32 * sizeo
 template <bool IsSeal, int HeadDim = k_gqa_head_dim>
 struct GqaTcDenseMSmem {
     static constexpr int k_q_off = 0;
-    static constexpr int k_q_bytes = k_gqa_max_m * 8 * HeadDim * 2;
+    static constexpr int k_q_bytes = k_dm_nw * 8 * HeadDim * 2;
     static constexpr int k_k_off = k_q_off + k_q_bytes;
     static constexpr int k_k_bytes = k_dm_tile * HeadDim * 2;
     static constexpr int k_v_off = IsSeal ? k_k_off : (k_k_off + k_k_bytes);

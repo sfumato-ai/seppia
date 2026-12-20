@@ -3104,6 +3104,380 @@ void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
     std::printf("  gqa_swa2048_d128 (prefill + ring M=1 + staged M=8/16): PASS\n");
 }
 
+kernels::TreeSpec make_t2_branching_tree(int n) {
+    kernels::TreeSpec ts{};
+    ts.num_nodes = n;
+    for (int i = 0; i < kernels::k_max_tree_nodes; ++i) ts.parent[i] = -1;
+    ts.depth[0] = 0;
+    ts.attn_mask[0] = 1ULL;
+    auto link = [&](int child, int par) {
+        ts.parent[child] = static_cast<int8_t>(par);
+        ts.depth[child] = static_cast<int8_t>(ts.depth[par] + 1);
+        ts.attn_mask[child] = ts.attn_mask[par] | (uint64_t{1} << child);
+        ts.child_mask[par] |= (uint64_t{1} << child);
+        if (ts.depth[child] > ts.max_depth) ts.max_depth = ts.depth[child];
+    };
+    if (n == 64) {
+        for (int i = 1; i <= 30; ++i) link(i, (i % 6 == 1) ? 0 : (i - 1));
+        link(31, 0);
+        link(32, 31);
+        for (int i = 33; i <= 46; ++i) link(i, (i % 5 == 0) ? 31 : (i - 1));
+        link(47, 32);
+        for (int i = 48; i <= 62; ++i) link(i, (i % 4 == 0) ? 32 : (i - 1));
+        link(63, 47);
+    } else {
+        for (int i = 1; i < n; ++i) {
+            const int par = (i % 4 == 1) ? 0 : (i - 1);
+            link(i, par);
+        }
+    }
+    return ts;
+}
+
+std::vector<double> cpu_gqa_ref_hd(const std::vector<float>& q, const std::vector<float>& k,
+                                   const std::vector<float>& v, int q_heads, int kv_heads, int hd,
+                                   int m, const std::vector<std::vector<int>>& keys_per_row) {
+    const int gqa = q_heads / kv_heads;
+    const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+    std::vector<double> out(static_cast<std::size_t>(m) * q_heads * hd, 0.0);
+    for (int mi = 0; mi < m; ++mi) {
+        const auto& keys = keys_per_row[static_cast<std::size_t>(mi)];
+        for (int hq = 0; hq < q_heads; ++hq) {
+            const int g = hq / gqa;
+            const std::size_t q_off = (static_cast<std::size_t>(mi) * q_heads + hq) * hd;
+            double mx = -1e300;
+            std::vector<double> logits(keys.size(), 0.0);
+            for (std::size_t j = 0; j < keys.size(); ++j) {
+                const std::size_t k_off = (static_cast<std::size_t>(keys[j]) * kv_heads + g) * hd;
+                double dot = 0.0;
+                for (int d = 0; d < hd; ++d) dot += static_cast<double>(q[q_off + d]) * k[k_off + d];
+                logits[j] = dot * scale;
+                mx = std::max(mx, logits[j]);
+            }
+            double l = 0.0;
+            std::vector<double> probs(keys.size(), 0.0);
+            for (std::size_t j = 0; j < keys.size(); ++j) {
+                probs[j] = std::exp(logits[j] - mx);
+                l += probs[j];
+            }
+            const double inv_l = l > 0.0 ? (1.0 / l) : 0.0;
+            for (int d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (std::size_t j = 0; j < keys.size(); ++j) {
+                    acc += probs[j] * v[(static_cast<std::size_t>(keys[j]) * kv_heads + g) * hd + d];
+                }
+                out[q_off + d] = acc * inv_l;
+            }
+        }
+    }
+    return out;
+}
+
+void test_gqa_tree_64_and_linear_m64(GpuContext& gpu) {
+    Rng rng(20261220ULL);
+
+    auto run_tree_case = [&](kv::Format fmt, int hd, int pos0, int n_nodes, int window,
+                             bool check_m1_bitexact) {
+        const attn::GqaShape shp{.q_heads = (hd == 128) ? 32 : 16, .kv_heads = 2, .head_dim = hd};
+        const kernels::TreeSpec ts = make_t2_branching_tree(n_nodes);
+        const int total_toks = pos0 + n_nodes;
+        const std::size_t kv_tok = static_cast<std::size_t>(shp.kv_heads) * hd;
+        const std::size_t q_tok = static_cast<std::size_t>(shp.q_heads) * hd;
+
+        const auto h_k = randn_bf16(rng, static_cast<std::size_t>(total_toks) * kv_tok, 0.35);
+        const auto h_v = randn_bf16(rng, static_cast<std::size_t>(total_toks) * kv_tok, 0.35);
+        const auto h_q = randn_bf16(rng, static_cast<std::size_t>(n_nodes) * q_tok, 0.35);
+        const auto h_k_bf = to_bf16(h_k);
+        const auto h_v_bf = to_bf16(h_v);
+        const auto h_q_bf = to_bf16(h_q);
+
+        DeviceArray<uint16_t> d_q(h_q_bf), d_k_in(h_k_bf), d_v_in(h_v_bf);
+        DeviceArray<uint64_t> d_mask(std::vector<uint64_t>(ts.attn_mask, ts.attn_mask + n_nodes));
+        DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
+        const std::size_t sc_b = attn::gqa_decode_scratch_bytes(n_nodes, shp);
+        DeviceArray<uint8_t> d_sc(sc_b);
+        d_sc.poison(0xFF, gpu.stream.get());
+        DeviceArray<uint16_t> d_out(static_cast<std::size_t>(n_nodes) * q_tok);
+
+        const bool is_ring_overlay = (fmt == kv::Format::bf16 && window > 0);
+        const int cache_cap = is_ring_overlay ? window : std::max(total_toks, 16);
+        DeviceArray<uint8_t> d_kc(std::max<std::size_t>(16u, attn::gqa_k_bytes(fmt, cache_cap, shp.kv_heads, hd)));
+        DeviceArray<uint8_t> d_vc(std::max<std::size_t>(16u, attn::gqa_v_bytes(fmt, cache_cap, shp.kv_heads, hd)));
+        DeviceArray<uint8_t> d_ac(std::max<std::size_t>(16u, attn::gqa_aux_bytes(fmt, cache_cap, shp.kv_heads, hd)));
+        DeviceArray<uint16_t> d_ks(std::max<std::size_t>(16u, attn::gqa_seal_sink_bytes(shp.kv_heads, hd) / 2));
+        DeviceArray<uint16_t> d_vs(std::max<std::size_t>(16u, attn::gqa_seal_sink_bytes(shp.kv_heads, hd) / 2));
+        DeviceArray<uint16_t> d_kw(std::max<std::size_t>(
+            16u, is_ring_overlay ? (static_cast<std::size_t>(n_nodes) * kv_tok)
+                                 : (attn::gqa_seal_win_bytes(shp.kv_heads, hd) / 2)));
+        DeviceArray<uint16_t> d_vw(std::max<std::size_t>(
+            16u, is_ring_overlay ? (static_cast<std::size_t>(n_nodes) * kv_tok)
+                                 : (attn::gqa_seal_win_bytes(shp.kv_heads, hd) / 2)));
+
+        if (is_ring_overlay) {
+            std::vector<uint16_t> rk(static_cast<std::size_t>(window) * kv_tok, 0u);
+            std::vector<uint16_t> rv(static_cast<std::size_t>(window) * kv_tok, 0u);
+            const int k_start = std::max(0, pos0 - window);
+            for (int t = k_start; t < pos0; ++t) {
+                const int rs = t % window;
+                std::copy_n(h_k_bf.data() + static_cast<std::size_t>(t) * kv_tok, kv_tok,
+                            rk.data() + static_cast<std::size_t>(rs) * kv_tok);
+                std::copy_n(h_v_bf.data() + static_cast<std::size_t>(t) * kv_tok, kv_tok,
+                            rv.data() + static_cast<std::size_t>(rs) * kv_tok);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_kc.get(), rk.data(), rk.size() * 2, cudaMemcpyHostToDevice,
+                                       gpu.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(d_vc.get(), rv.data(), rv.size() * 2, cudaMemcpyHostToDevice,
+                                       gpu.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(d_kw.get(), h_k_bf.data() + static_cast<std::size_t>(pos0) * kv_tok,
+                                       static_cast<std::size_t>(n_nodes) * kv_tok * 2,
+                                       cudaMemcpyHostToDevice, gpu.stream.get()));
+            CUDA_CHECK(cudaMemcpyAsync(d_vw.get(), h_v_bf.data() + static_cast<std::size_t>(pos0) * kv_tok,
+                                       static_cast<std::size_t>(n_nodes) * kv_tok * 2,
+                                       cudaMemcpyHostToDevice, gpu.stream.get()));
+        } else {
+            attn::gqa_pack_kv({.format = fmt,
+                               .k = d_k_in.get(),
+                               .v = d_v_in.get(),
+                               .tokens = total_toks,
+                               .pos0 = 0,
+                               .k_cache = d_kc.get(),
+                               .v_cache = d_vc.get(),
+                               .aux_cache = d_ac.get(),
+                               .k_sink = d_ks.get(),
+                               .v_sink = d_vs.get(),
+                               .k_win = d_kw.get(),
+                               .v_win = d_vw.get(),
+                               .shape = shp},
+                              gpu.stream.get());
+        }
+
+        attn::GqaDecode dec{};
+        dec.q = d_q.get();
+        dec.format = fmt;
+        dec.k_cache = d_kc.get();
+        dec.v_cache = d_vc.get();
+        dec.aux_cache = (fmt == kv::Format::bf16) ? nullptr : d_ac.get();
+        dec.k_sink = kv::is_sealed(fmt) ? d_ks.get() : nullptr;
+        dec.v_sink = kv::is_sealed(fmt) ? d_vs.get() : nullptr;
+        dec.k_win = (kv::is_sealed(fmt) || is_ring_overlay) ? d_kw.get() : nullptr;
+        dec.v_win = (kv::is_sealed(fmt) || is_ring_overlay) ? d_vw.get() : nullptr;
+        dec.m = n_nodes;
+        dec.pos0 = pos0;
+        dec.pos_dev = d_pos.get();
+        dec.max_ctx_tokens = total_toks;
+        dec.tree_attn_mask = d_mask.get();
+        dec.window = window;
+        dec.scratch = d_sc.get();
+        dec.scratch_bytes = sc_b;
+        dec.out = d_out.get();
+        dec.shape = shp;
+        dec.sms = gpu.facts.sms;
+        attn::gqa_decode(dec, gpu.stream.get());
+        gpu.sync();
+
+        const auto got_u16 = d_out.download();
+        const auto got_f32 = bf16_download(d_out);
+
+        std::vector<std::vector<int>> keys_per_row(static_cast<std::size_t>(n_nodes));
+        for (int mi = 0; mi < n_nodes; ++mi) {
+            std::vector<int> anc;
+            for (int j = 0; j < n_nodes; ++j) {
+                if (((ts.attn_mask[mi] >> j) & 1ULL) != 0ULL) anc.push_back(j);
+            }
+            const int ctx_len = pos0 + static_cast<int>(anc.size());
+            const int k_lo = (window > 0 && ctx_len > window) ? (ctx_len - window) : 0;
+            for (int t = k_lo; t < pos0; ++t) keys_per_row[static_cast<std::size_t>(mi)].push_back(t);
+            for (int a : anc) keys_per_row[static_cast<std::size_t>(mi)].push_back(pos0 + a);
+        }
+        const auto ref = cpu_gqa_ref_hd(h_q, h_k, h_v, shp.q_heads, shp.kv_heads, hd, n_nodes, keys_per_row);
+        for (float v : got_f32) SEPPIA_TEST_CHECK(std::isfinite(v));
+        const double r = rel_l2(got_f32, ref);
+        const double cs = cosine(got_f32, ref);
+        if (fmt == kv::Format::fp8) {
+            SEPPIA_TEST_CHECK(r < 0.035 && cs > 0.999);
+        } else {
+            check_gqa_accuracy(fmt, r, cs);
+        }
+
+        if (check_m1_bitexact) {
+            std::vector<int> probe_nodes = {0, n_nodes - 1};
+            if (n_nodes >= 33) {
+                probe_nodes.push_back(31);
+                probe_nodes.push_back(32);
+            }
+            if (n_nodes == 64) probe_nodes.push_back(47);
+            for (int mi : probe_nodes) {
+                std::vector<int> anc;
+                for (int j = 0; j < n_nodes; ++j) {
+                    if (((ts.attn_mask[mi] >> j) & 1ULL) != 0ULL) anc.push_back(j);
+                }
+                const int m1_ctx = pos0 + static_cast<int>(anc.size());
+                std::vector<uint16_t> k1(static_cast<std::size_t>(m1_ctx) * kv_tok);
+                std::vector<uint16_t> v1(static_cast<std::size_t>(m1_ctx) * kv_tok);
+                std::copy_n(h_k_bf.data(), static_cast<std::size_t>(pos0) * kv_tok, k1.data());
+                std::copy_n(h_v_bf.data(), static_cast<std::size_t>(pos0) * kv_tok, v1.data());
+                for (std::size_t d = 0; d < anc.size(); ++d) {
+                    std::copy_n(h_k_bf.data() + static_cast<std::size_t>(pos0 + anc[d]) * kv_tok,
+                                kv_tok, k1.data() + static_cast<std::size_t>(pos0 + d) * kv_tok);
+                    std::copy_n(h_v_bf.data() + static_cast<std::size_t>(pos0 + anc[d]) * kv_tok,
+                                kv_tok, v1.data() + static_cast<std::size_t>(pos0 + d) * kv_tok);
+                }
+                DeviceArray<uint16_t> dq1(std::vector<uint16_t>(
+                    h_q_bf.begin() + static_cast<std::ptrdiff_t>(mi * q_tok),
+                    h_q_bf.begin() + static_cast<std::ptrdiff_t>((mi + 1) * q_tok)));
+                DeviceArray<uint16_t> dk1(k1), dv1(v1), do1(q_tok);
+                DeviceArray<int64_t> dp1(std::vector<int64_t>{m1_ctx - 1});
+                const std::size_t sc1_b = attn::gqa_decode_scratch_bytes(1, shp);
+                DeviceArray<uint8_t> dsc1(sc1_b);
+                dsc1.poison(0xFF, gpu.stream.get());
+
+                const int c1_cap = is_ring_overlay ? window : std::max(m1_ctx, 16);
+                DeviceArray<uint8_t> c1k(std::max<std::size_t>(16u, attn::gqa_k_bytes(fmt, c1_cap, shp.kv_heads, hd)));
+                DeviceArray<uint8_t> c1v(std::max<std::size_t>(16u, attn::gqa_v_bytes(fmt, c1_cap, shp.kv_heads, hd)));
+                DeviceArray<uint8_t> c1a(std::max<std::size_t>(16u, attn::gqa_aux_bytes(fmt, c1_cap, shp.kv_heads, hd)));
+                DeviceArray<uint16_t> s1k(std::max<std::size_t>(16u, attn::gqa_seal_sink_bytes(shp.kv_heads, hd) / 2));
+                DeviceArray<uint16_t> s1v(std::max<std::size_t>(16u, attn::gqa_seal_sink_bytes(shp.kv_heads, hd) / 2));
+                DeviceArray<uint16_t> w1k(std::max<std::size_t>(16u, attn::gqa_seal_win_bytes(shp.kv_heads, hd) / 2));
+                DeviceArray<uint16_t> w1v(std::max<std::size_t>(16u, attn::gqa_seal_win_bytes(shp.kv_heads, hd) / 2));
+
+                if (is_ring_overlay) {
+                    std::vector<uint16_t> rk(static_cast<std::size_t>(window) * kv_tok, 0u);
+                    std::vector<uint16_t> rv(static_cast<std::size_t>(window) * kv_tok, 0u);
+                    const int k_start = std::max(0, m1_ctx - window);
+                    for (int t = k_start; t < m1_ctx; ++t) {
+                        const int rs = t % window;
+                        std::copy_n(k1.data() + static_cast<std::size_t>(t) * kv_tok, kv_tok,
+                                    rk.data() + static_cast<std::size_t>(rs) * kv_tok);
+                        std::copy_n(v1.data() + static_cast<std::size_t>(t) * kv_tok, kv_tok,
+                                    rv.data() + static_cast<std::size_t>(rs) * kv_tok);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(c1k.get(), rk.data(), rk.size() * 2,
+                                               cudaMemcpyHostToDevice, gpu.stream.get()));
+                    CUDA_CHECK(cudaMemcpyAsync(c1v.get(), rv.data(), rv.size() * 2,
+                                               cudaMemcpyHostToDevice, gpu.stream.get()));
+                } else {
+                    attn::gqa_pack_kv({.format = fmt,
+                                       .k = dk1.get(),
+                                       .v = dv1.get(),
+                                       .tokens = m1_ctx,
+                                       .pos0 = 0,
+                                       .k_cache = c1k.get(),
+                                       .v_cache = c1v.get(),
+                                       .aux_cache = c1a.get(),
+                                       .k_sink = s1k.get(),
+                                       .v_sink = s1v.get(),
+                                       .k_win = w1k.get(),
+                                       .v_win = w1v.get(),
+                                       .shape = shp},
+                                      gpu.stream.get());
+                }
+
+                // Run tree with splits=1 too so both tree and m=1 use identical split count (strict memcmp==0).
+                DeviceArray<uint16_t> d_out_s1(static_cast<std::size_t>(n_nodes) * q_tok);
+                attn::GqaDecode dec_s1 = dec;
+                dec_s1.scratch = nullptr;
+                dec_s1.scratch_bytes = 0;
+                dec_s1.out = d_out_s1.get();
+                attn::gqa_decode(dec_s1, gpu.stream.get());
+                gpu.sync();
+                const auto got_s1_u16 = d_out_s1.download();
+
+                attn::GqaDecode d1{};
+                d1.q = dq1.get();
+                d1.format = fmt;
+                d1.k_cache = c1k.get();
+                d1.v_cache = c1v.get();
+                d1.aux_cache = (fmt == kv::Format::bf16) ? nullptr : c1a.get();
+                d1.k_sink = kv::is_sealed(fmt) ? s1k.get() : nullptr;
+                d1.v_sink = kv::is_sealed(fmt) ? s1v.get() : nullptr;
+                d1.k_win = kv::is_sealed(fmt) ? w1k.get() : nullptr;
+                d1.v_win = kv::is_sealed(fmt) ? w1v.get() : nullptr;
+                d1.m = 1;
+                d1.pos0 = m1_ctx - 1;
+                d1.pos_dev = dp1.get();
+                d1.max_ctx_tokens = m1_ctx;
+                d1.window = window;
+                d1.scratch = nullptr;
+                d1.scratch_bytes = 0;
+                d1.out = do1.get();
+                d1.shape = shp;
+                d1.sms = gpu.facts.sms;
+                attn::gqa_decode(d1, gpu.stream.get());
+                gpu.sync();
+
+                const auto ref1 = do1.download();
+                const int cmp = std::memcmp(got_s1_u16.data() + static_cast<std::size_t>(mi) * q_tok,
+                                            ref1.data(), q_tok * sizeof(uint16_t));
+                SEPPIA_TEST_EQ(cmp, 0);
+            }
+        }
+    };
+
+    // 1. Exact node-count & short-ctx NaN-poisoned sweep (BF16, bit-exact when splits==1)
+    for (int n : {1, 3, 4, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64}) {
+        run_tree_case(kv::Format::bf16, 256, 13, n, 0, true);
+    }
+    for (int p0 : {0, 4, 10, 15, 16, 17, 255}) {
+        run_tree_case(kv::Format::bf16, 256, p0, 32, 0, true);
+    }
+    // 2. All 4 KV formats x HeadDim={128, 256} at N=64 (bit-31/32/47/63) + Seal4 same-boundary bit-exact
+    for (int hd : {128, 256}) {
+        for (kv::Format fmt :
+             {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4}) {
+            run_tree_case(fmt, hd, 320, 64, 0, !kv::is_sealed(fmt));
+        }
+        run_tree_case(kv::Format::seal4, hd, 319, 16, 0, true);
+        run_tree_case(kv::Format::seal4, hd, 180, 64, 0, true);
+    }
+    // 3. SWA ring-overlay wraparound (shallow node < window, deeper node > window)
+    run_tree_case(kv::Format::bf16, 128, 60, 32, 64, true);
+    run_tree_case(kv::Format::bf16, 256, 124, 64, 128, true);
+
+    // 4. Linear m_group-tiled gqa_decode_tc_dense_m_kernel at m={16, 32, 64}, pos0=4096
+    for (int hd : {128, 256}) {
+        const attn::GqaShape shp{.q_heads = (hd == 128) ? 32 : 16, .kv_heads = 2, .head_dim = hd};
+        constexpr int k_pos0 = 4096;
+        constexpr int k_max_m = 64;
+        const std::size_t kv_tok = static_cast<std::size_t>(shp.kv_heads) * hd;
+        const std::size_t q_tok = static_cast<std::size_t>(shp.q_heads) * hd;
+        const auto hk = randn_bf16(rng, static_cast<std::size_t>(k_pos0 + k_max_m) * kv_tok, 0.35);
+        const auto hv = randn_bf16(rng, static_cast<std::size_t>(k_pos0 + k_max_m) * kv_tok, 0.35);
+        const auto hq = randn_bf16(rng, static_cast<std::size_t>(k_max_m) * q_tok, 0.35);
+        DeviceArray<uint16_t> dk(to_bf16(hk)), dv(to_bf16(hv)), dq(to_bf16(hq));
+        for (int m : {16, 32, 64}) {
+            const std::size_t sc_b = attn::gqa_decode_scratch_bytes(m, shp);
+            DeviceArray<uint8_t> dsc(sc_b);
+            dsc.poison(0xFF, gpu.stream.get());
+            DeviceArray<uint16_t> dout(static_cast<std::size_t>(m) * q_tok);
+            attn::GqaDecode d{};
+            d.q = dq.get();
+            d.format = kv::Format::bf16;
+            d.k_cache = dk.get();
+            d.v_cache = dv.get();
+            d.m = m;
+            d.pos0 = k_pos0;
+            d.max_ctx_tokens = k_pos0 + m;
+            d.scratch = dsc.get();
+            d.scratch_bytes = sc_b;
+            d.out = dout.get();
+            d.shape = shp;
+            d.sms = gpu.facts.sms;
+            attn::gqa_decode(d, gpu.stream.get());
+            gpu.sync();
+            const auto got = bf16_download(dout);
+            std::vector<std::vector<int>> keys(static_cast<std::size_t>(m));
+            for (int mi = 0; mi < m; ++mi) {
+                keys[static_cast<std::size_t>(mi)].resize(static_cast<std::size_t>(k_pos0 + mi + 1));
+                std::iota(keys[static_cast<std::size_t>(mi)].begin(),
+                          keys[static_cast<std::size_t>(mi)].end(), 0);
+            }
+            const auto ref = cpu_gqa_ref_hd(hq, hk, hv, shp.q_heads, shp.kv_heads, hd, m, keys);
+            check_gqa_accuracy(kv::Format::bf16, rel_l2(got, ref), cosine(got, ref));
+        }
+    }
+    std::printf("  gqa_tree_64_and_linear_m64 (N=1..64, 4 fmts, HD=128/256, SWA, dense_m): PASS\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3247,5 +3621,6 @@ int main(int argc, char** argv) {
         test_qsa_long_ctx_pos_dev_wide_select(gpu, 310000, 33);
         test_gqa_paged_seal_b2_and_wide_commit(gpu, 461);
         test_gqa_head_dim_128_and_swa(gpu, 470);
+        test_gqa_tree_64_and_linear_m64(gpu);
     });
 }

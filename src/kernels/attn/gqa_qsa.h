@@ -11,7 +11,7 @@
 
 namespace seppia::kernels::attn {
 
-inline constexpr int k_gqa_max_m = 8;
+inline constexpr int k_gqa_max_m = k_max_tree_nodes;
 inline constexpr int k_gqa_max_seal_step_m = 128;
 inline constexpr int k_gqa_head_dim = 256;
 inline constexpr int k_gqa_i8_group = 32;

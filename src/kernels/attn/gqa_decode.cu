@@ -21,7 +21,6 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                   int kv_heads, int m, int splits, int64_t pos0_val,
                   const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ selected_blocks,
                   int top_blocks, int compress_ratio, float scale_log2e,
-                  const uint64_t* __restrict__ tree_attn_mask,
                   const int32_t* __restrict__ block_table, int max_pages, int window,
                   float* __restrict__ partials, uint16_t* __restrict__ out) {
     using S = GqaSmem<Tag::k_is_seal, HeadDim>;
@@ -54,8 +53,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     const int cache_len = static_cast<int>(p0 + m);
     const int boundary = Tag::k_is_seal ? kv::seal_boundary(cache_len) : 0;
 
-    const int n_pool_blocks =
-        (tree_attn_mask != nullptr ? static_cast<int>(p0) : ctx_len) / compress_ratio;
+    const int n_pool_blocks = ctx_len / compress_ratio;
     const bool is_sparse =
         (selected_blocks != nullptr && top_blocks > 0 && n_pool_blocks > top_blocks);
     const int tail_start = n_pool_blocks * compress_ratio;
@@ -111,7 +109,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     for (int base = s_lo; base < s_hi; base += k_gqa_tile) {
         const int n_raw = (s_hi - base < k_gqa_tile) ? (s_hi - base) : k_gqa_tile;
         int n_tile = n_raw;
-        if (is_sparse || tree_attn_mask != nullptr || ring_mode) {
+        if (is_sparse || ring_mode) {
             if (tid == 0) {
                 int cnt = 0;
                 for (int j = 0; j < n_raw; ++j) {
@@ -129,8 +127,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                     } else {
                         tok = k_lo + u;
                     }
-                    if (tok >= 0 && tok < ctx_len &&
-                        tree_tok_visible(tok, p0, mi, tree_attn_mask)) {
+                    if (tok >= 0 && tok < ctx_len) {
                         s_toks[cnt++] =
                             ring_mode
                                 ? ((ring_overlay && tok >= static_cast<int>(p0))
@@ -199,9 +196,10 @@ __global__ void __launch_bounds__(256, 4)
 gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __restrict__ gate,
                          int gate_head_stride, int gate_row_stride, int q_heads, int splits,
                          int m, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                         int top_blocks, int compress_ratio, bool has_sparse, bool is_tree,
-                         int split_mode, int window, uint16_t* __restrict__ out,
-                         int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+                         int top_blocks, int compress_ratio, bool has_sparse,
+                         const uint64_t* __restrict__ tree_attn_mask, int split_mode, int window,
+                         uint16_t* __restrict__ out, int32_t* __restrict__ q8_qs,
+                         float2* __restrict__ q8_ds) {
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int item = static_cast<int>(blockIdx.x);
     const int sub_blk = static_cast<int>(blockIdx.y);
@@ -216,10 +214,11 @@ gqa_reduce_splits_kernel(const float* __restrict__ partials, const uint16_t* __r
                            ? ((static_cast<int>(p0 + 1) - window) & ~15)
                            : 0;
     const int dm_span = max_ctx - k_base;
+    const int coop_ctx = gqa_tree_ctx_len(p0, mi, m, tree_attn_mask);
     const int eff_splits =
         (split_mode == 1)
-            ? gqa_coop_eff_splits(splits, static_cast<int>(p0 + mi + 1), p0, top_blocks,
-                                  compress_ratio, has_sparse, is_tree, window)
+            ? gqa_coop_eff_splits(splits, coop_ctx, p0, top_blocks, compress_ratio, has_sparse,
+                                  tree_attn_mask != nullptr, window)
             : ((split_mode == 2)
                    ? ((splits == 1 || dm_span <= 16) ? 1 : min(splits, (dm_span + 15) / 16))
                    : splits);
@@ -385,7 +384,7 @@ void launch_gqa_decode_scalar(const GqaDecode& args, int splits, int gate_hs, in
         gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
         args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits, args.pos0,
         args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-        args.tree_attn_mask, args.block_table, args.max_pages, args.window,
+        args.block_table, args.max_pages, args.window,
         static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
     CUDA_CHECK(cudaGetLastError());
 }
@@ -401,7 +400,7 @@ void launch_gqa_reduce_splits(const GqaDecode& args, int splits, bool use_tc_den
     gqa_reduce_splits_kernel<IsSeal, HeadDim><<<rgrid, 256, 0, stream>>>(
         static_cast<const float*>(args.scratch), static_cast<const uint16_t*>(args.gate), gate_hs,
         gate_rs, args.shape.q_heads, splits, args.m, args.pos0, args.pos_dev, args.top_blocks,
-        args.compress_ratio, has_sparse, args.tree_attn_mask != nullptr, split_mode, args.window,
+        args.compress_ratio, has_sparse, args.tree_attn_mask, split_mode, args.window,
         static_cast<uint16_t*>(args.out), emit_q8 ? args.q8_qs : nullptr,
         emit_q8 ? reinterpret_cast<float2*>(args.q8_ds) : nullptr);
     CUDA_CHECK(cudaGetLastError());
@@ -471,16 +470,23 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
         eff_keys = std::min(eff_keys, args.window + args.m - 1);
     }
 
+    const bool is_tree = (args.tree_attn_mask != nullptr);
     const bool is_sealed = kv::is_sealed(args.format);
     const int scalar_cutoff = is_sealed ? 256 : 128;
-    const bool prefer_coop = !is_sealed && args.m >= 2 && (eff_keys <= 4096);
+    const int q_groups = (args.shape.gqa() + 7) / 8;
+    const int m_groups = (args.m + k_dm_nw - 1) / k_dm_nw;
+    const int base_ctas_dense_m = std::max(1, m_groups * args.shape.kv_heads * q_groups);
+    const int base_ctas_coop = std::max(1, args.m * args.shape.kv_heads * q_groups);
+    const bool prefer_coop =
+        is_tree || (!is_sealed && args.m >= 2 && (eff_keys <= 4096)) ||
+        (!has_scratch && args.m >= 2 && args.sms > 0 && base_ctas_dense_m < args.sms &&
+         base_ctas_coop > base_ctas_dense_m);
     const bool use_tc_dense_m =
-        (guaranteed_dense && args.m >= 2 && args.m <= k_dm_nw && !prefer_coop &&
+        (!is_tree && guaranteed_dense && args.m >= 2 && !prefer_coop &&
          (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
     const bool use_tc_split =
-        (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+        is_tree || (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
 
-    const int q_groups = (args.shape.gqa() + 7) / 8;
     const bool host_direct_short =
         (args.pos_dev == nullptr && eff_keys <= k_direct_short_cutoff &&
          (guaranteed_dense || static_cast<int>(args.pos0 + args.m) <= args.budget_tokens));
@@ -489,7 +495,7 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
         const int eff_q_groups =
             (use_tc_dense_m || use_tc_split) ? q_groups : (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
         const int base_ctas =
-            std::max(1, (use_tc_dense_m ? 1 : args.m) * args.shape.kv_heads * eff_q_groups);
+            std::max(1, (use_tc_dense_m ? m_groups : args.m) * args.shape.kv_heads * eff_q_groups);
         const bool coop_multi_m = use_tc_split && !is_sealed && args.m >= 2;
         const int target_ctas = coop_multi_m
                                     ? std::max(256, args.sms > 0 ? (args.sms * 2) : 256)

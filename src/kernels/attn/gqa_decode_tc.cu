@@ -42,10 +42,25 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
     const int sp = static_cast<int>(blockIdx.z);
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int ctx_len = static_cast<int>(p0 + mi + 1);
+    const bool is_tree = (tree_attn_mask != nullptr);
+    if (is_tree) {
+        if (tid == 0) {
+            uint64_t mask = tree_attn_mask[mi] & prefix_bitmask_u64(m);
+            int len = 0;
+            while (mask != 0ULL) {
+                const int bit = __ffsll(static_cast<long long>(mask)) - 1;
+                sm.s_anc[len++] = static_cast<int8_t>(bit);
+                mask &= (mask - 1ULL);
+            }
+            sm.s_anc_len = len;
+        }
+        __syncthreads();
+    }
+    const int ctx_len =
+        is_tree ? (static_cast<int>(p0) + sm.s_anc_len) : static_cast<int>(p0 + mi + 1);
     const int cache_len = static_cast<int>(p0 + m);
     const int n_pool_blocks =
-        (tree_attn_mask != nullptr ? static_cast<int>(p0) : ctx_len) / compress_ratio;
+        (is_tree ? static_cast<int>(p0) : ctx_len) / compress_ratio;
     const bool is_sparse =
         (selected_blocks != nullptr && top_blocks > 0 && n_pool_blocks > top_blocks);
     const int tail_start = n_pool_blocks * compress_ratio;
@@ -62,7 +77,19 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
 
     const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
     const int eff_splits = (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
-    if (sp >= eff_splits) return;
+    if (sp >= eff_splits) {
+        if (splits > 1 && tid < 8) {
+            const int q_local = q_group * 8 + tid;
+            if (q_local < gqa) {
+                const int hq = g * gqa + q_local;
+                const std::size_t slot =
+                    static_cast<std::size_t>(mi * q_heads + hq) * splits + sp;
+                gqa_partial_ml_ptr<HeadDim>(partials, m, q_heads, splits)[slot] =
+                    make_float2(k_neg_init, 0.0f);
+            }
+        }
+        return;
+    }
 
     const int boundary = Tag::k_is_seal ? kv::seal_boundary(cache_len) : 0;
 
@@ -111,7 +138,12 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                 } else {
                     tok = k_lo + u;
                 }
-                if (tok >= 0 && !tree_tok_visible(tok, p0, mi, tree_attn_mask)) tok = -1;
+                if (is_tree && tok >= static_cast<int>(p0)) {
+                    const int d = tok - static_cast<int>(p0);
+                    tok = (d < sm.s_anc_len)
+                              ? (static_cast<int>(p0) + static_cast<int>(sm.s_anc[d]))
+                              : -1;
+                }
                 if (tok >= 0 && ring_mode) {
                     tok = (ring_overlay && tok >= static_cast<int>(p0))
                               ? (k_gqa_ring_overlay_bit | (tok - static_cast<int>(p0)))
@@ -425,9 +457,9 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                              const void* __restrict__ v_sink, const void* __restrict__ k_win,
                              const void* __restrict__ v_win, int q_heads, int kv_heads, int m,
                              int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                             float scale_log2e, const uint64_t* __restrict__ tree_attn_mask,
-                             const int32_t* __restrict__ block_table, int max_pages, int window,
-                             float* __restrict__ partials, uint16_t* __restrict__ out) {
+                             float scale_log2e, const int32_t* __restrict__ block_table,
+                             int max_pages, int window, float* __restrict__ partials,
+                             uint16_t* __restrict__ out) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
 
@@ -442,8 +474,11 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 
     const int sp = static_cast<int>(blockIdx.x);
     const int g = static_cast<int>(blockIdx.y);
-    const int q_group = static_cast<int>(blockIdx.z);
     const int gqa = q_heads / kv_heads;
+    const int q_groups = (gqa + 7) / 8;
+    const int m_group = static_cast<int>(blockIdx.z) / q_groups;
+    const int q_group = static_cast<int>(blockIdx.z) % q_groups;
+    const int mi = m_group * k_dm_nw + warp;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int max_ctx = static_cast<int>(p0 + m);
@@ -457,12 +492,12 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
 
     const int eff_splits = (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
     if (splits > 1 && sp >= eff_splits) {
-        if (warp < m && lane < 8) {
+        if (mi < m && lane < 8) {
             const int q_local = q_group * 8 + lane;
             if (q_local < gqa) {
                 const int hq = g * gqa + q_local;
                 const std::size_t slot =
-                    static_cast<std::size_t>(warp * q_heads + hq) * splits + sp;
+                    static_cast<std::size_t>(mi * q_heads + hq) * splits + sp;
                 gqa_partial_ml_ptr<HeadDim>(partials, m, q_heads, splits)[slot] =
                     make_float2(k_neg_init, 0.0f);
             }
@@ -474,10 +509,10 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     auto* const s_k = reinterpret_cast<uint16_t*>(smc + S::k_k_off);
     auto* const s_v = reinterpret_cast<uint16_t*>(smc + S::k_v_off);
 
-    if (warp < m) {
+    if (mi < m) {
         uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
         for (int r = 0; r < 8; ++r) {
-            gqa_tc_stage_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g, warp, q_heads, q,
+            gqa_tc_stage_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g, mi, q_heads, q,
                                              lane);
         }
     }
@@ -490,7 +525,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     const int chunk = (((span + eff_splits - 1) / eff_splits) + 15) & ~15;
     const int s_lo = k_base + sp * chunk;
     const int s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
-    const int my_ctx = static_cast<int>(p0 + warp + 1);
+    const int my_ctx = static_cast<int>(p0 + mi + 1);
     const int my_lim = s_hi < my_ctx ? s_hi : my_ctx;
     const int my_k_lo = (window > 0 && my_ctx > window) ? (my_ctx - window) : 0;
     const uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
@@ -520,7 +555,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         }
         __syncthreads();
 
-        const bool active_tile = (warp < m && t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
+        const bool active_tile = (mi < m && t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
         uint32_t pb0 = 0u;
         uint32_t pb1 = 0u;
         if (active_tile) {
@@ -528,10 +563,8 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
             gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
             const int k0 = t0 + gid;
             const int k1 = t0 + gid + 8;
-            const bool v0 = (k0 >= my_k_lo) && (k0 < my_lim) &&
-                            tree_tok_visible(k0, p0, warp, tree_attn_mask);
-            const bool v1 = (k1 >= my_k_lo) && (k1 < my_lim) &&
-                            tree_tok_visible(k1, p0, warp, tree_attn_mask);
+            const bool v0 = (k0 >= my_k_lo) && (k0 < my_lim);
+            const bool v1 = (k1 >= my_k_lo) && (k1 < my_lim);
             gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
         }
 
@@ -547,7 +580,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         if (t0 + k_dm_tile < s_hi) __syncthreads();
     }
 
-    if (warp < m) {
+    if (mi < m) {
         l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
         l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
         l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
@@ -556,7 +589,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
         l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
     }
     __syncthreads();
-    if (warp >= m) return;
+    if (mi >= m) return;
 
     float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * HeadDim;
 #pragma unroll 1
@@ -593,7 +626,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                 o1[3] = f1.w;
             }
             gqa_emit_out_or_partial<Tag::k_is_seal, HeadDim>(
-                splits, sp, warp, g * gqa + q_local, q_heads, m, gate, gate_head_stride,
+                splits, sp, mi, g * gqa + q_local, q_heads, m, gate, gate_head_stride,
                 gate_row_stride, partials, out, o0, o1, m_pair[sub], l_pair[sub], lane);
         }
         __syncwarp();
@@ -604,8 +637,9 @@ template <int HeadDim>
 void run_gqa_decode_tc_dense_m_hd(const GqaDecode& args, int splits, int gate_hs, int gate_rs,
                                   float scale_log2e, cudaStream_t stream) {
     const int q_groups = (args.shape.gqa() + 7) / 8;
+    const int m_groups = (args.m + k_dm_nw - 1) / k_dm_nw;
     const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
-                    static_cast<unsigned>(q_groups));
+                    static_cast<unsigned>(q_groups * m_groups));
     dispatch_gqa_format(args.format, [&](auto tag) {
         using Tag = decltype(tag);
         constexpr std::size_t k_smem =
@@ -614,9 +648,8 @@ void run_gqa_decode_tc_dense_m_hd(const GqaDecode& args, int splits, int gate_hs
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
-            args.pos0, args.pos_dev, scale_log2e, args.tree_attn_mask, args.block_table,
-            args.max_pages, args.window, static_cast<float*>(args.scratch),
-            static_cast<uint16_t*>(args.out));
+            args.pos0, args.pos_dev, scale_log2e, args.block_table, args.max_pages, args.window,
+            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     });
 }

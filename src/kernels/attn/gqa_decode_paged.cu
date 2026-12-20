@@ -400,7 +400,8 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     constexpr int k_ksub = HeadDim / 64;
     constexpr int k_w_dims = HeadDim / 4;
     __shared__ __align__(128) GqaTcCoopSmem<Tag::k_is_seal, HeadDim> sm;
-    __shared__ int s_meta[6];
+    __shared__ int s_meta[5];
+    __shared__ int s_has_tree;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -432,21 +433,34 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
         if (b >= 0) {
             const SlotInput s = args.slots_dev[b];
             const int dt_i = row_idx - s.offset_rows;
+            const int slot_m = 1 + s.draft_tokens;
             s_meta[0] = s.slot_id;
             s_meta[1] = s.seq_tokens;
             s_meta[2] = s.offset_rows;
             s_meta[3] = dt_i;
-            s_meta[4] = 1 + s.draft_tokens;
-            s_meta[5] = (args.slot_trees != nullptr && dt_i >= 0 && dt_i < k_max_tree_nodes)
-                            ? static_cast<int>(args.slot_trees[b].attn_mask[dt_i])
-                            : -1;
+            s_meta[4] = slot_m;
+            if (args.slot_trees != nullptr && dt_i >= 0 && dt_i < k_max_tree_nodes) {
+                uint64_t mask = args.slot_trees[b].attn_mask[dt_i] & prefix_bitmask_u64(slot_m);
+                int len = 0;
+                while (mask != 0ULL) {
+                    const int bit = __ffsll(static_cast<long long>(mask)) - 1;
+                    sm.s_anc[len++] = static_cast<int8_t>(bit);
+                    mask &= (mask - 1ULL);
+                }
+                sm.s_anc_len = len;
+                s_has_tree = 1;
+            } else {
+                sm.s_anc_len = 0;
+                s_has_tree = 0;
+            }
         } else {
             s_meta[0] = -1;
             s_meta[1] = 0;
             s_meta[2] = 0;
             s_meta[3] = 0;
             s_meta[4] = 0;
-            s_meta[5] = -1;
+            sm.s_anc_len = 0;
+            s_has_tree = 0;
         }
     }
     __syncthreads();
@@ -474,9 +488,8 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const int pos0 = s_meta[1];
     const int row0 = s_meta[2];
     const int dt = s_meta[3];
-    const int slot_m = s_meta[4];
-    const int tree_mask = s_meta[5];
-    const int ctx_len = (tree_mask >= 0) ? (pos0 + slot_m) : (pos0 + dt + 1);
+    const bool is_tree = (s_has_tree != 0);
+    const int ctx_len = is_tree ? (pos0 + sm.s_anc_len) : (pos0 + dt + 1);
     const int boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
 
     const int n_pool_blocks = (args.read_only_verify ? pos0 : ctx_len) / args.compress_ratio;
@@ -569,9 +582,9 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                     tok = k_lo + u;
                 }
             }
-            if (tree_mask >= 0 && tok >= pos0) {
-                const int j = tok - pos0;
-                if (j >= slot_m || ((tree_mask >> j) & 1) == 0) tok = -1;
+            if (is_tree && tok >= pos0) {
+                const int d = tok - pos0;
+                tok = (d < sm.s_anc_len) ? (pos0 + static_cast<int>(sm.s_anc[d])) : -1;
             }
             sm.s_tok[tid] = tok;
         }
@@ -1093,12 +1106,11 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
 
 template <class Tag, int HeadDim>
 __global__ void __launch_bounds__(k_dm_nt, 2)
-gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log2e, float* partials,
-                                uint32_t zero_opaque) {
+gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, float scale_log2e,
+                                float* partials, uint32_t zero_opaque) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
-    __shared__ int s_meta[4];
-    __shared__ uint64_t s_attn_mask[k_max_tree_nodes];
+    __shared__ int s_meta[5];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1116,19 +1128,19 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const int kv_heads = args.shape.kv_heads;
     const int gqa = q_heads / kv_heads;
     const int q_groups = (gqa + 7) / 8;
-    const int slot_b = static_cast<int>(blockIdx.z) / q_groups;
-    const int q_group = static_cast<int>(blockIdx.z) % q_groups;
+    const int z = static_cast<int>(blockIdx.z);
+    const int q_group = z % q_groups;
 
     if (tid == 0) {
+        const int sm_idx = z / q_groups;
+        const int m_group = sm_idx % m_groups;
+        const int slot_b = sm_idx / m_groups;
         const SlotInput s = args.slots_dev[slot_b];
         s_meta[0] = s.slot_id;
         s_meta[1] = s.seq_tokens;
         s_meta[2] = s.offset_rows;
         s_meta[3] = 1 + s.draft_tokens;
-        if (args.slot_trees != nullptr) {
-            const TreeSpec& ts = args.slot_trees[slot_b];
-            for (int i = 0; i < k_max_tree_nodes; ++i) s_attn_mask[i] = ts.attn_mask[i];
-        }
+        s_meta[4] = m_group * k_dm_nw;
     }
     __syncthreads();
 
@@ -1136,7 +1148,9 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const int pos0 = s_meta[1];
     const int row0 = s_meta[2];
     const int slot_m = s_meta[3];
-    if (slot_id < 0 || slot_m <= 0) {
+    const int m_base = s_meta[4];
+    const int local_m = slot_m - m_base;
+    if (slot_id < 0 || local_m <= 0) {
         pdl_launch_dependents();
         return;
     }
@@ -1149,12 +1163,12 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const int span = max_ctx - k_base;
     const int eff_splits = (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
     if (splits > 1 && sp >= eff_splits) {
-        if (warp < slot_m && lane < 8) {
+        if (warp < local_m && lane < 8) {
             const int q_local = q_group * 8 + lane;
             if (q_local < gqa) {
                 const int hq = g * gqa + q_local;
                 const std::size_t slot =
-                    static_cast<std::size_t>((row0 + warp) * q_heads + hq) * splits + sp;
+                    static_cast<std::size_t>((row0 + m_base + warp) * q_heads + hq) * splits + sp;
                 gqa_partial_ml_ptr<HeadDim>(partials, args.max_rows, q_heads, splits)[slot] =
                     make_float2(k_neg_init, 0.0f);
             }
@@ -1168,11 +1182,11 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     auto* const s_v = reinterpret_cast<uint16_t*>(smc + S::k_v_off);
     const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
 
-    if (warp < slot_m) {
+    if (warp < local_m) {
         uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
         for (int r = 0; r < 8; ++r) {
-            stage_paged_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g, row0 + warp,
-                                            q_heads, q_ptr, lane);
+            stage_paged_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g,
+                                            row0 + m_base + warp, q_heads, q_ptr, lane);
         }
     }
     __syncthreads();
@@ -1206,8 +1220,8 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const int chunk = (((span + eff_splits - 1) / eff_splits) + 15) & ~15;
     const int s_lo = k_base + sp * chunk;
     const int s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
-    const int my_ctx = (args.slot_trees != nullptr) ? (pos0 + slot_m) : (pos0 + warp + 1);
-    const int my_lim = s_hi < my_ctx ? s_hi : my_ctx;
+    const int my_ctx = pos0 + m_base + warp + 1;
+    const int my_lim = (warp < local_m) ? (s_hi < my_ctx ? s_hi : my_ctx) : -1;
     const int my_k_lo =
         (!Tag::k_is_seal && args.window > 0 && my_ctx > args.window) ? (my_ctx - args.window) : 0;
     const uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
@@ -1238,8 +1252,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
         }
         __syncthreads();
 
-        const bool active_tile =
-            (warp < slot_m && t0 < my_lim && (Tag::k_is_seal || (t0 + k_dm_tile) > my_k_lo));
+        const bool active_tile = (t0 < my_lim && (Tag::k_is_seal || (t0 + k_dm_tile) > my_k_lo));
         uint32_t pb0 = 0u;
         uint32_t pb1 = 0u;
         if (active_tile) {
@@ -1247,13 +1260,8 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
             gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
             const int k0 = t0 + gid;
             const int k1 = t0 + gid + 8;
-            bool v0 = (Tag::k_is_seal || k0 >= my_k_lo) && (k0 < my_lim);
-            bool v1 = (Tag::k_is_seal || k1 >= my_k_lo) && (k1 < my_lim);
-            if (args.slot_trees != nullptr) {
-                const uint64_t mask = (warp < k_max_tree_nodes) ? s_attn_mask[warp] : 0ULL;
-                if (v0 && k0 >= pos0) v0 = (((mask >> (k0 - pos0)) & 1ULL) != 0ULL);
-                if (v1 && k1 >= pos0) v1 = (((mask >> (k1 - pos0)) & 1ULL) != 0ULL);
-            }
+            const bool v0 = (Tag::k_is_seal || k0 >= my_k_lo) && (k0 < my_lim);
+            const bool v1 = (Tag::k_is_seal || k1 >= my_k_lo) && (k1 < my_lim);
             gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
         }
 
@@ -1271,7 +1279,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
         if (t0 + k_dm_tile < s_hi) __syncthreads();
     }
 
-    if (warp < slot_m) {
+    if (warp < s_meta[3] - s_meta[4]) {
         l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
         l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
         l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
@@ -1280,12 +1288,12 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
         l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
     }
     __syncthreads();
-    if (warp >= slot_m) {
+    if (warp >= s_meta[3] - s_meta[4]) {
         pdl_launch_dependents();
         return;
     }
 
-    const int my_row = row0 + warp;
+    const int my_row = s_meta[2] + s_meta[4] + warp;
     float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * HeadDim;
 #pragma unroll 1
     for (int pair = 0; pair < 4; ++pair) {
@@ -1567,7 +1575,7 @@ int pick_paged_splits(int max_rows, int base_ctas, int sms) noexcept {
 }
 
 template <int HeadDim>
-void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int splits,
+void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m_groups, int splits,
                              float scale_log2e, float* partials, cudaStream_t cu_stream,
                              bool use_pdl) {
     const int q_groups = math::ceil_div(a.shape.gqa(), 8);
@@ -1580,9 +1588,9 @@ void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int s
             set_dynamic_smem_once(fn, k_smem);
             const dim3 grid(static_cast<unsigned>(splits),
                             static_cast<unsigned>(a.shape.kv_heads),
-                            static_cast<unsigned>(a.bucket_slots * q_groups));
+                            static_cast<unsigned>(a.bucket_slots * m_groups * q_groups));
             CUDA_CHECK(pdl_launch(fn, grid, dim3(k_dm_nt), k_smem, cu_stream, use_pdl, a, splits,
-                                  scale_log2e, partials, 0u));
+                                  m_groups, scale_log2e, partials, 0u));
         } else {
             auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim>;
             set_smem_carveout_once(fn);
@@ -1663,10 +1671,14 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     const float scale_log2e = scale * k_log2e;
     const int gqa = a.shape.gqa();
     const int q_groups = math::ceil_div(gqa, 8);
-    const bool use_dense_slot = (a.selected_blocks == nullptr || a.top_blocks <= 0) &&
-                                a.bucket_slots > 0 && a.max_rows > a.bucket_slots &&
-                                a.max_rows <= a.bucket_slots * k_dm_nw;
-    const int base_ctas = (use_dense_slot ? a.bucket_slots : a.max_rows) * a.shape.kv_heads * q_groups;
+    const int max_slot_m_bound = std::max(1, a.max_rows - (a.bucket_slots - 1));
+    const int m_groups = math::ceil_div(max_slot_m_bound, k_dm_nw);
+    const bool use_dense_slot =
+        (a.slot_trees == nullptr) && (a.selected_blocks == nullptr || a.top_blocks <= 0) &&
+        a.bucket_slots > 0 && a.max_rows > a.bucket_slots &&
+        (a.bucket_slots * m_groups < a.max_rows);
+    const int base_ctas =
+        (use_dense_slot ? (a.bucket_slots * m_groups) : a.max_rows) * a.shape.kv_heads * q_groups;
     const int splits = (a.scratch != nullptr &&
                         a.scratch_bytes >= gqa_decode_paged_scratch_bytes(a.max_rows, a.shape))
                            ? pick_paged_splits(a.max_rows, base_ctas, a.sms)
@@ -1676,8 +1688,8 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     auto* const partials = splits > 1 ? static_cast<float*>(a.scratch) : nullptr;
 
     dispatch_gqa_head_dim(a.shape.head_dim, [&](auto hd) {
-        run_gqa_decode_paged_hd<decltype(hd)::value>(a, use_dense_slot, splits, scale_log2e,
-                                                     partials, cu_stream, use_pdl);
+        run_gqa_decode_paged_hd<decltype(hd)::value>(a, use_dense_slot, m_groups, splits,
+                                                     scale_log2e, partials, cu_stream, use_pdl);
     });
     return splits > 1 && !kv::is_sealed(a.format) && a.q8_qs != nullptr && a.q8_ds != nullptr;
 }

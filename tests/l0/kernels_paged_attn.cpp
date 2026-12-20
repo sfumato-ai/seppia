@@ -2485,6 +2485,435 @@ bool test_gqa_paged_fp8_outliers(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    auto make_tree = [](int n) {
+        kernels::TreeSpec ts{};
+        ts.num_nodes = n;
+        for (int i = 0; i < kernels::k_max_tree_nodes; ++i) ts.parent[i] = -1;
+        ts.depth[0] = 0;
+        ts.attn_mask[0] = 1ULL;
+        auto link = [&](int c, int p) {
+            ts.parent[c] = static_cast<int8_t>(p);
+            ts.depth[c] = static_cast<int8_t>(ts.depth[p] + 1);
+            ts.attn_mask[c] = ts.attn_mask[p] | (uint64_t{1} << c);
+            ts.child_mask[p] |= (uint64_t{1} << c);
+            if (ts.depth[c] > ts.max_depth) ts.max_depth = ts.depth[c];
+        };
+        if (n == 64) {
+            for (int i = 1; i <= 30; ++i) link(i, (i % 6 == 1) ? 0 : (i - 1));
+            link(31, 0);
+            link(32, 31);
+            for (int i = 33; i <= 46; ++i) link(i, (i % 5 == 0) ? 31 : (i - 1));
+            link(47, 32);
+            for (int i = 48; i <= 62; ++i) link(i, (i % 4 == 0) ? 32 : (i - 1));
+            link(63, 47);
+        } else {
+            for (int i = 1; i < n; ++i) link(i, (i % 4 == 1) ? 0 : (i - 1));
+        }
+        return ts;
+    };
+
+    constexpr int k_q_heads = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_d = 256;
+    const attn::GqaShape shape{k_q_heads, k_kv_heads, k_d};
+    const float scale = 1.0f / std::sqrt(static_cast<float>(k_d));
+    const std::size_t kv_tok = static_cast<std::size_t>(k_kv_heads) * k_d;
+    const std::size_t q_tok = static_cast<std::size_t>(k_q_heads) * k_d;
+
+    // 1. Paged tree decode across C x N <= 128 and all 4 KV formats (bit-31/32/47/63 + NaN scratch + memcmp==0 vs m=1)
+    for (kv::Format fmt :
+         {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4}) {
+        const std::vector<std::pair<int, int>> cfgs =
+            (fmt == kv::Format::bf16)
+                ? std::vector<std::pair<int, int>>{{1, 64}, {2, 64}, {4, 32}, {8, 16}, {16, 8}}
+                : std::vector<std::pair<int, int>>{{2, 64}};
+        const std::size_t k_pb = attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        const std::size_t v_pb = attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        const std::size_t a_pb = attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        const std::size_t sink_b = attn::gqa_seal_sink_bytes(k_kv_heads, k_d);
+        const std::size_t win_b = attn::gqa_seal_win_bytes(k_kv_heads, k_d);
+
+        for (const auto [C, N] : cfgs) {
+            const int max_rows = C * N;
+            const int pos0 = kv::is_sealed(fmt) ? 280 : 37;
+            const int max_pages = (pos0 + N + 15) / 16 + 2;
+            const int total_pages = C * max_pages;
+            std::vector<int32_t> h_bt(static_cast<std::size_t>(total_pages));
+            for (int p = 0; p < total_pages; ++p) h_bt[static_cast<std::size_t>(p)] = total_pages - 1 - p;
+
+            DeviceArray<uint8_t> d_kc(std::max<std::size_t>(16u, total_pages * k_pb));
+            DeviceArray<uint8_t> d_vc(std::max<std::size_t>(16u, total_pages * v_pb));
+            DeviceArray<uint8_t> d_ac(std::max<std::size_t>(16u, total_pages * a_pb));
+            DeviceArray<uint8_t> d_ks(std::max<std::size_t>(16u, C * sink_b));
+            DeviceArray<uint8_t> d_vs(std::max<std::size_t>(16u, C * sink_b));
+            DeviceArray<uint8_t> d_kw(std::max<std::size_t>(16u, C * win_b));
+            DeviceArray<uint8_t> d_vw(std::max<std::size_t>(16u, C * win_b));
+            d_kc.zero(ctx.stream.get()); d_vc.zero(ctx.stream.get()); d_ac.zero(ctx.stream.get());
+            d_ks.zero(ctx.stream.get()); d_vs.zero(ctx.stream.get());
+            d_kw.zero(ctx.stream.get()); d_vw.zero(ctx.stream.get());
+
+            const auto ts = make_tree(N);
+            std::vector<SlotInput> h_slots(static_cast<std::size_t>(C));
+            std::vector<kernels::TreeSpec> h_trees(static_cast<std::size_t>(C), ts);
+            std::vector<uint16_t> h_q(static_cast<std::size_t>(max_rows) * q_tok);
+            std::vector<uint16_t> h_stash(static_cast<std::size_t>(max_rows) * 2 * kv_tok);
+            std::vector<std::vector<uint16_t>> slot_k(static_cast<std::size_t>(C));
+            std::vector<std::vector<uint16_t>> slot_v(static_cast<std::size_t>(C));
+
+            DeviceArray<int32_t> d_bt(h_bt);
+            for (int b = 0; b < C; ++b) {
+                const auto kf = randn_bf16(rng, static_cast<std::size_t>(pos0 + N) * kv_tok, 0.35);
+                const auto vf = randn_bf16(rng, static_cast<std::size_t>(pos0 + N) * kv_tok, 0.35);
+                const auto qf = randn_bf16(rng, static_cast<std::size_t>(N) * q_tok, 0.35);
+                slot_k[static_cast<std::size_t>(b)] = to_bf16(kf);
+                slot_v[static_cast<std::size_t>(b)] = to_bf16(vf);
+                const auto qb = to_bf16(qf);
+                std::copy(qb.begin(), qb.end(), h_q.begin() + static_cast<std::ptrdiff_t>(b * N * q_tok));
+                for (int r = 0; r < N; ++r) {
+                    const std::size_t sr = static_cast<std::size_t>(b * N + r);
+                    std::copy_n(slot_k[static_cast<std::size_t>(b)].data() + static_cast<std::size_t>(pos0 + r) * kv_tok,
+                                kv_tok, h_stash.data() + (sr * 2 + 0) * kv_tok);
+                    std::copy_n(slot_v[static_cast<std::size_t>(b)].data() + static_cast<std::size_t>(pos0 + r) * kv_tok,
+                                kv_tok, h_stash.data() + (sr * 2 + 1) * kv_tok);
+                }
+                DeviceArray<uint16_t> dks(slot_k[static_cast<std::size_t>(b)]);
+                DeviceArray<uint16_t> dvs(slot_v[static_cast<std::size_t>(b)]);
+                const int pack_toks = kv::is_sealed(fmt) ? pos0 : (pos0 + N);
+                attn::gqa_pack_kv_paged(
+                    {.format = fmt,
+                     .k = dks.get(),
+                     .v = dvs.get(),
+                     .tokens = pack_toks,
+                     .pos0 = 0,
+                     .block_table = d_bt.get() + b * max_pages,
+                     .max_pages = max_pages,
+                     .k_cache = d_kc.get(),
+                     .v_cache = d_vc.get(),
+                     .aux_cache = (fmt == kv::Format::bf16) ? nullptr : d_ac.get(),
+                     .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                     .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                     .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+                     .k_sink = kv::is_sealed(fmt) ? (d_ks.get() + b * sink_b) : nullptr,
+                     .v_sink = kv::is_sealed(fmt) ? (d_vs.get() + b * sink_b) : nullptr,
+                     .k_win = kv::is_sealed(fmt) ? (d_kw.get() + b * win_b) : nullptr,
+                     .v_win = kv::is_sealed(fmt) ? (d_vw.get() + b * win_b) : nullptr,
+                     .shape = shape},
+                    ctx.stream.get());
+                h_slots[static_cast<std::size_t>(b)] = SlotInput{
+                    .slot_id = b, .token_id = 1, .seq_tokens = pos0, .draft_tokens = N - 1,
+                    .offset_rows = b * N};
+            }
+
+            DeviceArray<SlotInput> d_slots(h_slots);
+            DeviceArray<kernels::TreeSpec> d_trees(h_trees);
+            DeviceArray<uint16_t> d_q(h_q), d_stash(h_stash);
+            DeviceArray<uint16_t> d_out(static_cast<std::size_t>(max_rows) * q_tok);
+            const std::size_t sc_b = attn::gqa_decode_paged_scratch_bytes(max_rows, shape);
+            DeviceArray<uint8_t> d_sc(sc_b);
+            d_sc.poison(0xFF, ctx.stream.get());
+
+            attn::GqaDecodePaged dec{};
+            dec.q = d_q.get();
+            dec.format = fmt;
+            dec.k_cache = d_kc.get();
+            dec.v_cache = d_vc.get();
+            dec.aux_cache = (fmt == kv::Format::bf16) ? nullptr : d_ac.get();
+            dec.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+            dec.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+            dec.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+            dec.k_sink_base = kv::is_sealed(fmt) ? d_ks.get() : nullptr;
+            dec.v_sink_base = kv::is_sealed(fmt) ? d_vs.get() : nullptr;
+            dec.k_win_base = kv::is_sealed(fmt) ? d_kw.get() : nullptr;
+            dec.v_win_base = kv::is_sealed(fmt) ? d_vw.get() : nullptr;
+            dec.sink_slot_stride_bytes = static_cast<int64_t>(sink_b);
+            dec.win_slot_stride_bytes = static_cast<int64_t>(win_b);
+            dec.seal_kv_stash = kv::is_sealed(fmt) ? d_stash.get() : nullptr;
+            dec.block_tables = d_bt.get();
+            dec.max_pages_per_slot = max_pages;
+            dec.slots_dev = d_slots.get();
+            dec.bucket_slots = C;
+            dec.max_rows = max_rows;
+            dec.scale = scale;
+            dec.slot_trees = d_trees.get();
+            dec.read_only_verify = true;
+            dec.scratch = d_sc.get();
+            dec.scratch_bytes = sc_b;
+            dec.out = d_out.get();
+            dec.shape = shape;
+            dec.sms = ctx.facts.sms;
+            attn::gqa_decode_paged(dec, ctx.stream.get());
+
+            DeviceArray<uint16_t> d_out_s1(static_cast<std::size_t>(max_rows) * q_tok);
+            attn::GqaDecodePaged dec_s1 = dec;
+            dec_s1.scratch = nullptr;
+            dec_s1.scratch_bytes = 0;
+            dec_s1.out = d_out_s1.get();
+            attn::gqa_decode_paged(dec_s1, ctx.stream.get());
+            ctx.sync();
+
+            const auto got_sp = bf16_download(d_out);
+            const auto got_s1 = d_out_s1.download();
+            for (float v : got_sp) ok &= std::isfinite(v);
+
+            // Check memcmp == 0 on node N-1 of slot C-1 vs plain m=1 paged decode (splits=1)
+            const int b = C - 1;
+            const int mi = N - 1;
+            std::vector<int> anc;
+            for (int j = 0; j < N; ++j) {
+                if (((ts.attn_mask[mi] >> j) & 1ULL) != 0ULL) anc.push_back(j);
+            }
+            const int m1_ctx = pos0 + static_cast<int>(anc.size());
+            std::vector<uint16_t> k1(static_cast<std::size_t>(m1_ctx) * kv_tok);
+            std::vector<uint16_t> v1(static_cast<std::size_t>(m1_ctx) * kv_tok);
+            std::copy_n(slot_k[static_cast<std::size_t>(b)].data(), static_cast<std::size_t>(pos0) * kv_tok, k1.data());
+            std::copy_n(slot_v[static_cast<std::size_t>(b)].data(), static_cast<std::size_t>(pos0) * kv_tok, v1.data());
+            std::vector<uint16_t> st1(anc.size() * 2 * kv_tok);
+            for (std::size_t d = 0; d < anc.size(); ++d) {
+                std::copy_n(slot_k[static_cast<std::size_t>(b)].data() + static_cast<std::size_t>(pos0 + anc[d]) * kv_tok,
+                            kv_tok, k1.data() + static_cast<std::size_t>(pos0 + d) * kv_tok);
+                std::copy_n(slot_v[static_cast<std::size_t>(b)].data() + static_cast<std::size_t>(pos0 + anc[d]) * kv_tok,
+                            kv_tok, v1.data() + static_cast<std::size_t>(pos0 + d) * kv_tok);
+                std::copy_n(k1.data() + static_cast<std::size_t>(pos0 + d) * kv_tok, kv_tok,
+                            st1.data() + (d * 2 + 0) * kv_tok);
+                std::copy_n(v1.data() + static_cast<std::size_t>(pos0 + d) * kv_tok, kv_tok,
+                            st1.data() + (d * 2 + 1) * kv_tok);
+            }
+            DeviceArray<uint8_t> ck1(std::max<std::size_t>(16u, max_pages * k_pb));
+            DeviceArray<uint8_t> cv1(std::max<std::size_t>(16u, max_pages * v_pb));
+            DeviceArray<uint8_t> ca1(std::max<std::size_t>(16u, max_pages * a_pb));
+            DeviceArray<uint8_t> sk1(std::max<std::size_t>(16u, sink_b));
+            DeviceArray<uint8_t> sv1(std::max<std::size_t>(16u, sink_b));
+            DeviceArray<uint8_t> wk1(std::max<std::size_t>(16u, win_b));
+            DeviceArray<uint8_t> wv1(std::max<std::size_t>(16u, win_b));
+            std::vector<int32_t> bt1(static_cast<std::size_t>(max_pages));
+            for (int p = 0; p < max_pages; ++p) bt1[static_cast<std::size_t>(p)] = p;
+            DeviceArray<int32_t> dbt1(bt1);
+            DeviceArray<uint16_t> dk1(k1), dv1(v1), dst1(st1);
+            attn::gqa_pack_kv_paged(
+                {.format = fmt,
+                 .k = dk1.get(),
+                 .v = dv1.get(),
+                 .tokens = kv::is_sealed(fmt) ? pos0 : m1_ctx,
+                 .pos0 = 0,
+                 .block_table = dbt1.get(),
+                 .max_pages = max_pages,
+                 .k_cache = ck1.get(),
+                 .v_cache = cv1.get(),
+                 .aux_cache = (fmt == kv::Format::bf16) ? nullptr : ca1.get(),
+                 .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                 .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                 .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+                 .k_sink = kv::is_sealed(fmt) ? sk1.get() : nullptr,
+                 .v_sink = kv::is_sealed(fmt) ? sv1.get() : nullptr,
+                 .k_win = kv::is_sealed(fmt) ? wk1.get() : nullptr,
+                 .v_win = kv::is_sealed(fmt) ? wv1.get() : nullptr,
+                 .shape = shape},
+                ctx.stream.get());
+            const int row_idx = b * N + mi;
+            std::vector<uint16_t> q1_all(anc.size() * q_tok, 0u);
+            std::copy_n(h_q.data() + static_cast<std::size_t>(row_idx) * q_tok, q_tok,
+                        q1_all.data() + (anc.size() - 1) * q_tok);
+            DeviceArray<uint16_t> dq1(q1_all), do1(anc.size() * q_tok);
+            DeviceArray<SlotInput> ds1(std::vector<SlotInput>{
+                {.slot_id = 0,
+                 .token_id = 1,
+                 .seq_tokens = kv::is_sealed(fmt) ? pos0 : (m1_ctx - 1),
+                 .draft_tokens = kv::is_sealed(fmt) ? static_cast<int32_t>(anc.size() - 1) : 0,
+                 .offset_rows = 0}});
+            DeviceArray<kernels::TreeSpec> d_lin_ts(
+                std::vector<kernels::TreeSpec>{kernels::make_linear_tree_spec(static_cast<int>(anc.size()))});
+            attn::GqaDecodePaged d1{};
+            d1.q = kv::is_sealed(fmt) ? dq1.get() : (dq1.get() + (anc.size() - 1) * q_tok);
+            d1.format = fmt;
+            d1.k_cache = ck1.get();
+            d1.v_cache = cv1.get();
+            d1.aux_cache = (fmt == kv::Format::bf16) ? nullptr : ca1.get();
+            d1.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+            d1.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+            d1.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+            d1.k_sink_base = kv::is_sealed(fmt) ? sk1.get() : nullptr;
+            d1.v_sink_base = kv::is_sealed(fmt) ? sv1.get() : nullptr;
+            d1.k_win_base = kv::is_sealed(fmt) ? wk1.get() : nullptr;
+            d1.v_win_base = kv::is_sealed(fmt) ? wv1.get() : nullptr;
+            d1.sink_slot_stride_bytes = static_cast<int64_t>(sink_b);
+            d1.win_slot_stride_bytes = static_cast<int64_t>(win_b);
+            d1.seal_kv_stash = kv::is_sealed(fmt) ? dst1.get() : nullptr;
+            d1.block_tables = dbt1.get();
+            d1.max_pages_per_slot = max_pages;
+            d1.slots_dev = ds1.get();
+            d1.bucket_slots = 1;
+            d1.max_rows = kv::is_sealed(fmt) ? static_cast<int>(anc.size()) : 1;
+            d1.scale = scale;
+            d1.slot_trees = kv::is_sealed(fmt) ? d_lin_ts.get() : nullptr;
+            d1.read_only_verify = kv::is_sealed(fmt);
+            d1.out = do1.get();
+            d1.shape = shape;
+            d1.sms = ctx.facts.sms;
+            attn::gqa_decode_paged(d1, ctx.stream.get());
+            ctx.sync();
+            const auto r1 = do1.download();
+            const std::size_t r1_off = kv::is_sealed(fmt) ? ((anc.size() - 1) * q_tok) : 0u;
+            const bool m1_eq =
+                (std::memcmp(got_s1.data() + static_cast<std::size_t>(row_idx) * q_tok,
+                             r1.data() + r1_off, q_tok * sizeof(uint16_t)) == 0);
+            if (!m1_eq) {
+                std::printf("  FAIL paged tree memcmp fmt=%s C=%d N=%d\n", kv::name_of(fmt).data(), C, N);
+            }
+            ok &= m1_eq;
+
+            // Check SlotTreeCommit compaction with strictly-increasing DFS paths (incl. path[i] in [32..63], count = 64)
+            if (C == 2 && N == 64 && !kv::is_sealed(fmt)) {
+                std::vector<kernels::SlotTreeCommit> h_com(2);
+                h_com[0].count = 33;
+                h_com[0].path[0] = 0;
+                for (int i = 1; i < 33; ++i) h_com[0].path[i] = static_cast<int8_t>(31 + i);
+                h_com[1].count = 64;
+                for (int i = 0; i < 64; ++i) h_com[1].path[i] = static_cast<int8_t>(i);
+                DeviceArray<kernels::SlotTreeCommit> d_com(h_com);
+                attn::GqaCompactKvSlots cmp_args{};
+                cmp_args.format = fmt;
+                cmp_args.layers = 1;
+                cmp_args.k_cache[0] = d_kc.get();
+                cmp_args.v_cache[0] = d_vc.get();
+                cmp_args.aux_cache[0] = (fmt == kv::Format::bf16) ? nullptr : d_ac.get();
+                cmp_args.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                cmp_args.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                cmp_args.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+                cmp_args.block_tables = d_bt.get();
+                cmp_args.max_pages_per_slot = max_pages;
+                cmp_args.slots_dev = d_slots.get();
+                cmp_args.slot_commits_dev = d_com.get();
+                cmp_args.bucket_slots = 2;
+                cmp_args.shape = shape;
+                attn::gqa_compact_kv_slots(cmp_args, ctx.stream.get());
+                ctx.sync();
+                // Verify by running decode at pos0 + 32 on slot 0 against reordered KV
+                const int c0_cnt = h_com[0].count;
+                std::vector<uint16_t> rk0(static_cast<std::size_t>(pos0 + c0_cnt) * kv_tok);
+                std::vector<uint16_t> rv0(static_cast<std::size_t>(pos0 + c0_cnt) * kv_tok);
+                std::copy_n(slot_k[0].data(), static_cast<std::size_t>(pos0) * kv_tok, rk0.data());
+                std::copy_n(slot_v[0].data(), static_cast<std::size_t>(pos0) * kv_tok, rv0.data());
+                for (int i = 0; i < c0_cnt; ++i) {
+                    const int src_n = static_cast<int>(h_com[0].path[i]);
+                    std::copy_n(slot_k[0].data() + static_cast<std::size_t>(pos0 + src_n) * kv_tok,
+                                kv_tok, rk0.data() + static_cast<std::size_t>(pos0 + i) * kv_tok);
+                    std::copy_n(slot_v[0].data() + static_cast<std::size_t>(pos0 + src_n) * kv_tok,
+                                kv_tok, rv0.data() + static_cast<std::size_t>(pos0 + i) * kv_tok);
+                }
+                DeviceArray<uint16_t> drk0(rk0), drv0(rv0), dq_c(q_tok), do_c1(q_tok), do_c2(q_tok);
+                CUDA_CHECK(cudaMemcpyAsync(dq_c.get(), h_q.data(), q_tok * 2, cudaMemcpyHostToDevice,
+                                           ctx.stream.get()));
+                DeviceArray<uint8_t> rck(max_pages * k_pb), rcv(max_pages * v_pb),
+                    rca(std::max<std::size_t>(16u, max_pages * a_pb));
+                attn::gqa_pack_kv_paged(
+                    {.format = fmt, .k = drk0.get(), .v = drv0.get(), .tokens = pos0 + c0_cnt, .pos0 = 0,
+                     .block_table = dbt1.get(), .max_pages = max_pages, .k_cache = rck.get(),
+                     .v_cache = rcv.get(), .aux_cache = (fmt == kv::Format::bf16) ? nullptr : rca.get(),
+                     .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                     .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                     .aux_page_stride_bytes = static_cast<int64_t>(a_pb), .shape = shape},
+                    ctx.stream.get());
+                DeviceArray<SlotInput> dsc(std::vector<SlotInput>{
+                    {.slot_id = 0, .token_id = 1, .seq_tokens = pos0 + c0_cnt - 1, .draft_tokens = 0, .offset_rows = 0}});
+                attn::GqaDecodePaged dc{};
+                dc.q = dq_c.get(); dc.format = fmt; dc.k_cache = d_kc.get(); dc.v_cache = d_vc.get();
+                dc.aux_cache = (fmt == kv::Format::bf16) ? nullptr : d_ac.get();
+                dc.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                dc.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                dc.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+                dc.block_tables = d_bt.get(); dc.max_pages_per_slot = max_pages;
+                dc.slots_dev = dsc.get(); dc.bucket_slots = 1; dc.max_rows = 1;
+                dc.scale = scale; dc.out = do_c1.get(); dc.shape = shape; dc.sms = ctx.facts.sms;
+                attn::gqa_decode_paged(dc, ctx.stream.get());
+                dc.k_cache = rck.get(); dc.v_cache = rcv.get();
+                dc.aux_cache = (fmt == kv::Format::bf16) ? nullptr : rca.get();
+                dc.block_tables = dbt1.get(); dc.out = do_c2.get();
+                attn::gqa_decode_paged(dc, ctx.stream.get());
+                ctx.sync();
+                const bool cmp_eq = (do_c1.download() == do_c2.download());
+                if (!cmp_eq) {
+                    std::printf("  FAIL paged compact fmt=%s\n", kv::name_of(fmt).data());
+                }
+                ok &= cmp_eq;
+            }
+        }
+    }
+
+    // 2. Linear m_group-tiled gqa_decode_paged_dense_m_kernel (C=2, N=32 -> max_rows=64)
+    {
+        constexpr int C = 2;
+        constexpr int N = 32;
+        constexpr int pos0 = 80;
+        constexpr int max_pages = 8;
+        const std::size_t k_pb = attn::gqa_k_bytes(kv::Format::bf16, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        const std::size_t v_pb = attn::gqa_v_bytes(kv::Format::bf16, attn::k_kv_page_tokens, k_kv_heads, k_d);
+        std::vector<int32_t> h_bt(C * max_pages);
+        for (int p = 0; p < C * max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p;
+        DeviceArray<int32_t> d_bt(h_bt);
+        DeviceArray<uint8_t> d_kc(C * max_pages * k_pb), d_vc(C * max_pages * v_pb);
+        std::vector<SlotInput> h_slots(C);
+        std::vector<uint16_t> h_q(C * N * q_tok);
+        std::vector<std::vector<float>> sk_f(C), sv_f(C), sq_f(C);
+        for (int b = 0; b < C; ++b) {
+            sk_f[static_cast<std::size_t>(b)] = randn_bf16(rng, (pos0 + N) * kv_tok, 0.35);
+            sv_f[static_cast<std::size_t>(b)] = randn_bf16(rng, (pos0 + N) * kv_tok, 0.35);
+            sq_f[static_cast<std::size_t>(b)] = randn_bf16(rng, N * q_tok, 0.35);
+            DeviceArray<uint16_t> dk(to_bf16(sk_f[static_cast<std::size_t>(b)])),
+                dv(to_bf16(sv_f[static_cast<std::size_t>(b)]));
+            const auto qb = to_bf16(sq_f[static_cast<std::size_t>(b)]);
+            std::copy(qb.begin(), qb.end(), h_q.begin() + b * N * q_tok);
+            attn::gqa_pack_kv_paged(
+                {.format = kv::Format::bf16, .k = dk.get(), .v = dv.get(), .tokens = pos0 + N, .pos0 = 0,
+                 .block_table = d_bt.get() + b * max_pages, .max_pages = max_pages,
+                 .k_cache = d_kc.get(), .v_cache = d_vc.get(),
+                 .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                 .v_page_stride_bytes = static_cast<int64_t>(v_pb), .shape = shape},
+                ctx.stream.get());
+            h_slots[static_cast<std::size_t>(b)] = SlotInput{
+                .slot_id = b, .token_id = 1, .seq_tokens = pos0, .draft_tokens = N - 1,
+                .offset_rows = b * N};
+        }
+        DeviceArray<SlotInput> d_slots(h_slots);
+        DeviceArray<uint16_t> d_q(h_q), d_out(C * N * q_tok);
+        const std::size_t sc_b = attn::gqa_decode_paged_scratch_bytes(C * N, shape);
+        DeviceArray<uint8_t> d_sc(sc_b);
+        d_sc.poison(0xFF, ctx.stream.get());
+        attn::GqaDecodePaged dec{};
+        dec.q = d_q.get(); dec.format = kv::Format::bf16; dec.k_cache = d_kc.get(); dec.v_cache = d_vc.get();
+        dec.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+        dec.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+        dec.block_tables = d_bt.get(); dec.max_pages_per_slot = max_pages;
+        dec.slots_dev = d_slots.get(); dec.bucket_slots = C; dec.max_rows = C * N;
+        dec.scale = scale; dec.scratch = d_sc.get(); dec.scratch_bytes = sc_b;
+        dec.out = d_out.get(); dec.shape = shape; dec.sms = ctx.facts.sms;
+        attn::gqa_decode_paged(dec, ctx.stream.get());
+        ctx.sync();
+        const auto got = bf16_download(d_out);
+        for (int b = 0; b < C; ++b) {
+            for (int mi : {0, 7, 8, 15, 16, 31}) {
+                const auto ref = gqa_attention_oracle(
+                    std::vector<float>(sq_f[static_cast<std::size_t>(b)].begin() + mi * q_tok,
+                                       sq_f[static_cast<std::size_t>(b)].begin() + (mi + 1) * q_tok),
+                    sk_f[static_cast<std::size_t>(b)], sv_f[static_cast<std::size_t>(b)], {},
+                    k_q_heads, k_kv_heads, k_d, pos0 + mi + 1, scale);
+                double num = 0.0, den = 0.0;
+                for (std::size_t j = 0; j < q_tok; ++j) {
+                    const double d = got[static_cast<std::size_t>((b * N + mi) * q_tok + j)] - ref[j];
+                    num += d * d;
+                    den += ref[j] * ref[j];
+                }
+                ok &= (std::sqrt(num / std::max(den, 1e-18)) < 1e-2);
+            }
+        }
+    }
+
+    std::printf("%s gqa_paged_tree_64_and_compact (C=1..16, N=8..64, 4 fmts, dense_m m_group)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2533,6 +2962,7 @@ int main(int argc, char** argv) {
             ok &= test_gqa_paged_tree_mask_and_compact(ctx, rng, fmt);
         }
         ok &= test_gqa_paged_fp8_outliers(ctx, rng);
+        ok &= test_gqa_paged_tree_64_and_compact(ctx, rng);
         ok &= test_gqa_paged_fail_closed_unsupported(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
