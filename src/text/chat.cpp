@@ -340,6 +340,11 @@ struct IsolatedPayloads {
     std::vector<std::string> texts;
 };
 
+bool is_tool_role(const Json& message) {
+    const Json* role = detail::get_field(message, "role");
+    return role != nullptr && role->is_string() && role->get_ref<const std::string&>() == "tool";
+}
+
 bool is_untrusted_role(const Json& message) {
     const Json* role = detail::get_field(message, "role");
     if (role == nullptr || !role->is_string()) return false;
@@ -374,8 +379,32 @@ bool json_contains_substr(const Json& value, std::string_view needle) {
     return false;
 }
 
+void collect_context_text(const Json& value, std::string& flat) {
+    if (value.is_string()) {
+        flat.append(value.get_ref<const std::string&>());
+        return;
+    }
+    if (value.is_array()) {
+        for (const Json& item : value) collect_context_text(item, flat);
+        return;
+    }
+    if (value.is_object()) {
+        for (const auto& [k, v] : value.items()) {
+            if (k == "type" || k == "role") continue;
+            collect_context_text(v, flat);
+        }
+    }
+}
+
 bool message_has_untrusted_added_token(const Json& message, const detail::AddedTokenIndex& idx) {
     if (!is_untrusted_role(message)) return false;
+    if (is_tool_role(message)) {
+        const Json* name = detail::get_field(message, "name");
+        if (name != nullptr && name->is_string() &&
+            idx.contains_any(name->get_ref<const std::string&>())) {
+            return true;
+        }
+    }
     const Json* content = detail::get_field(message, "content");
     if (content == nullptr) return false;
     if (content->is_string()) return idx.contains_any(content->get_ref<const std::string&>());
@@ -407,16 +436,22 @@ IsolatedPayloads isolate_untrusted_payloads(Json& context, const detail::FormatD
     }
     if (hit_indices.empty()) return {};
 
+    std::string flat_text;
+    collect_context_text(context, flat_text);
+
     IsolatedPayloads isolated;
-    isolated.marker_prefix = "__SEPPIA_LIT_9f4b2c71a8e3d056_";
+    constexpr std::string_view k_base_prefix = "__SEPPIA_LIT_9f4b2c71a8e3d056_";
+    isolated.marker_prefix = std::string(k_base_prefix);
     auto prefix_collides = [&](std::string_view p) {
-        if (json_contains_substr(context, p)) return true;
+        if (flat_text.find(p) != std::string::npos || json_contains_substr(context, p)) return true;
         for (const AddedToken& t : fmt.tokenizer.added_tokens()) {
             if (t.content.find(p) != std::string::npos) return true;
         }
         return false;
     };
-    while (prefix_collides(isolated.marker_prefix)) isolated.marker_prefix += "x_";
+    for (std::size_t attempt = 0; prefix_collides(isolated.marker_prefix); ++attempt) {
+        isolated.marker_prefix = std::string(k_base_prefix) + std::to_string(attempt) + "_";
+    }
 
     auto stash = [&](std::string& s) {
         if (s.empty()) return;
@@ -426,7 +461,17 @@ IsolatedPayloads isolate_untrusted_payloads(Json& context, const detail::FormatD
     };
 
     for (const std::size_t msg_idx : hit_indices) {
-        Json& content = messages[msg_idx]["content"];
+        Json& msg = messages[msg_idx];
+        if (is_tool_role(msg)) {
+            if (const auto name_it = msg.find("name");
+                name_it != msg.end() && name_it->is_string() &&
+                idx.contains_any(name_it->get_ref<const std::string&>())) {
+                stash(name_it->get_ref<std::string&>());
+            }
+        }
+        const auto content_it = msg.find("content");
+        if (content_it == msg.end()) continue;
+        Json& content = *content_it;
         if (content.is_string()) {
             stash(content.get_ref<std::string&>());
         } else if (content.is_array()) {

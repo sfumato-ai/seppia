@@ -22,6 +22,42 @@ namespace uni = unicode;
 constexpr std::string_view k_utf8_replacement = "\xEF\xBF\xBD";
 constexpr std::size_t k_max_pending_utf8_bytes = 64;
 
+std::size_t incomplete_utf8_tail(std::string_view bytes) noexcept {
+    const std::size_t n = bytes.size();
+    const std::size_t max_check = std::min<std::size_t>(n, 3u);
+    for (std::size_t len = max_check; len >= 1u; --len) {
+        const auto lead = static_cast<unsigned char>(bytes[n - len]);
+        if (lead >= 0xC2u && lead <= 0xDFu) {
+            if (len == 1u) return 1u;
+            continue;
+        }
+        if (lead >= 0xE0u && lead <= 0xEFu) {
+            if (len > 2u) continue;
+            if (len == 2u) {
+                const auto c1 = static_cast<unsigned char>(bytes[n - 1u]);
+                const unsigned char lo = lead == 0xE0u ? 0xA0u : 0x80u;
+                const unsigned char hi = lead == 0xEDu ? 0x9Fu : 0xBFu;
+                if (c1 < lo || c1 > hi) continue;
+            }
+            return len;
+        }
+        if (lead >= 0xF0u && lead <= 0xF4u) {
+            if (len >= 2u) {
+                const auto c1 = static_cast<unsigned char>(bytes[n - len + 1u]);
+                const unsigned char lo = lead == 0xF0u ? 0x90u : 0x80u;
+                const unsigned char hi = lead == 0xF4u ? 0x8Fu : 0xBFu;
+                if (c1 < lo || c1 > hi) continue;
+            }
+            if (len == 3u) {
+                const auto c2 = static_cast<unsigned char>(bytes[n - 1u]);
+                if (c2 < 0x80u || c2 > 0xBFu) continue;
+            }
+            return len;
+        }
+    }
+    return 0u;
+}
+
 std::string random_call_id() {
     thread_local std::mt19937_64 rng{std::random_device{}() ^
                                      (static_cast<std::uint64_t>(std::random_device{}()) << 32)};
@@ -46,8 +82,9 @@ class Utf8Decoder {
             return decoded;
         }
         if (pending_.size() > k_max_pending_utf8_bytes) {
-            const std::size_t cut = pending_.size() - 3;
-            std::string flushed = uni::utf8_lossy(std::string_view(pending_).substr(0, cut));
+            const std::size_t hold = incomplete_utf8_tail(pending_);
+            const std::size_t cut = pending_.size() - hold;
+            std::string flushed = uni::utf8_lossy(std::string_view(pending_.data(), cut));
             pending_.erase(0, cut);
             return flushed;
         }
@@ -60,6 +97,8 @@ class Utf8Decoder {
         pending_.clear();
         return out;
     }
+
+    void clear() noexcept { pending_.clear(); }
 
     std::size_t pending_bytes() const noexcept { return pending_.size(); }
 
@@ -574,6 +613,8 @@ struct StreamDriver {
         if (finish_reason.has_value()) return;
         if (!(has_stop_token || stop_matcher.is_stopped() || is_stopped_by_tool_limit)) {
             flush_pipeline(out);
+        } else {
+            utf8.clear();
         }
         if (stop_matcher.is_stopped()) {
             finish_reason = "stop";

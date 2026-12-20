@@ -46,7 +46,9 @@ enum class SplitMode : uint8_t {
     fixed_1,
     fixed_2,
     fixed_3,
+    fixed_5,
     fixed_7,
+    fixed_13,
     seeded_random,
 };
 
@@ -161,7 +163,9 @@ std::vector<TokenPiece> split_pieces(const std::vector<TokenPiece>& base, SplitM
             if (mode == SplitMode::fixed_1) step = 1;
             else if (mode == SplitMode::fixed_2) step = 2;
             else if (mode == SplitMode::fixed_3) step = 3;
+            else if (mode == SplitMode::fixed_5) step = 5;
             else if (mode == SplitMode::fixed_7) step = 7;
+            else if (mode == SplitMode::fixed_13) step = 13;
             else step = 1u + static_cast<std::size_t>(rng() % 7u);
             const std::size_t take = std::min(step, piece.bytes.size() - off);
             out.push_back(TokenPiece{false, piece.bytes.substr(off, take)});
@@ -1634,6 +1638,363 @@ void test_tag_tool_incremental_string_streaming() {
     }
 }
 
+void test_tag_tool_streaming_adversarial_torture() {
+    const OJson tools = OJson::parse(R"([{
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "line": {"type": "integer"},
+                    "overwrite": {"type": "boolean"},
+                    "tags": {"type": "array"},
+                    "meta": {"type": "object"},
+                    "summary": {"type": "string"},
+                    "empty": {"type": "string"}
+                }
+            }
+        }
+    },{
+        "type": "function",
+        "function": {
+            "name": "audit",
+            "description": "Audit",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "body": {"type": ["string", "null"]},
+                    "level": {"enum": ["low", "high"]},
+                    "count": {"type": "integer"}
+                }
+            }
+        }
+    }])");
+
+    const ChatDialect qwen_d = make_tag_dialect(ToolFraming::inline_xml);
+    const ChatDialect atem_d = make_recipient_dialect(ToolFraming::inline_xml, true, false);
+    StreamOptions qwen_opts;
+    qwen_opts.tools = tools;
+
+    const std::array<SplitMode, 7> exhaustive_modes = {
+        SplitMode::fixed_1, SplitMode::fixed_2,  SplitMode::fixed_3, SplitMode::fixed_5,
+        SplitMode::fixed_7, SplitMode::fixed_13, SplitMode::seeded_random,
+    };
+
+    auto check_all_chunkings = [&](std::span<const std::string_view> specials,
+                                   const ChatDialect& dialect,
+                                   const std::vector<TokenPiece>& base_pieces,
+                                   const StreamOptions& opts,
+                                   bool require_valid_utf8 = true) -> Completion {
+        constexpr std::string_view k_tmpl = "{{ messages[0].content }}";
+        const EncodedStream whole_enc = encode_pieces(specials, k_tmpl, dialect, base_pieces);
+        const Completion oracle = run_and_verify_accumulate_parity(whole_enc.fmt, whole_enc.ids, {},
+                                                                   opts, require_valid_utf8);
+        for (const SplitMode mode : exhaustive_modes) {
+            const auto split = split_pieces(base_pieces, mode, 0xA11CE555u);
+            const EncodedStream enc = encode_pieces(specials, k_tmpl, dialect, split);
+            const Completion got =
+                run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, opts, require_valid_utf8);
+            SEPPIA_TEST_EQ(got.reasoning_content, oracle.reasoning_content);
+            SEPPIA_TEST_EQ(got.content, oracle.content);
+            SEPPIA_TEST_EQ(got.tool_calls.size(), oracle.tool_calls.size());
+            SEPPIA_TEST_EQ(got.tool_calls[0].arguments, oracle.tool_calls[0].arguments);
+            SEPPIA_TEST_CHECK(got.tool_calls == oracle.tool_calls);
+            SEPPIA_TEST_CHECK(got.finish_reason == oracle.finish_reason);
+        }
+        for (const uint32_t seed : {0x11112222u, 0x33334444u, 0x9999AAAAu}) {
+            const auto split = split_pieces(base_pieces, SplitMode::seeded_random, seed);
+            const EncodedStream enc = encode_pieces(specials, k_tmpl, dialect, split);
+            const Completion got =
+                run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, opts, require_valid_utf8);
+            SEPPIA_TEST_EQ(got.tool_calls.size(), oracle.tool_calls.size());
+            SEPPIA_TEST_EQ(got.tool_calls[0].arguments, oracle.tool_calls[0].arguments);
+            SEPPIA_TEST_CHECK(got.tool_calls == oracle.tool_calls);
+        }
+        return oracle;
+    };
+
+    {
+        const std::string lookalike_body =
+            "xml: </para </parameter </parameterx> </parameter > </parameter\n> <parameter> "
+            "</func </functionx> </tool_cal </tool_callx> "
+            "</atem:param </atem:parameterx> </｜DSML｜param </｜DSML｜parameterx> "
+            "cpp: std::vector<std::map<std::string, int>> v; if (a < b && c > d) x<<1; "
+            "html: <div class=\"x\"><p>hi</p><span>🚀中文</span></div> <!-- </para> -->";
+
+        struct NewlineCase {
+            std::string raw;
+            std::string expected;
+        };
+        const std::vector<NewlineCase> nl_cases = {
+            {"", ""},
+            {"\n", ""},
+            {"\n\n", ""},
+            {"\n\n\n", "\n"},
+            {"\n\n\n\n", "\n\n"},
+            {"\r\n", "\r"},
+            {"\nhello\r\n", "hello\r"},
+            {"\nline1\n\nline2\n\n", "line1\n\nline2\n"},
+            {"no_leading_nl\n", "no_leading_nl"},
+            {"\nno_trailing_nl", "no_trailing_nl"},
+            {"bare_no_newlines", "bare_no_newlines"},
+            {"\n" + lookalike_body + "\n", lookalike_body},
+            {"\n" + lookalike_body + "\n\n", lookalike_body + "\n"},
+            {"\n" + lookalike_body + "\r\n", lookalike_body + "\r"},
+            {"\n" + std::string(1200, 'A') + "🚀\n", std::string(1200, 'A') + "🚀"},
+            {"\n" + std::string(1200, 'B') + "\n\n", std::string(1200, 'B') + "\n"},
+            {"\n" + std::string(1200, 'C') + "\r\n", std::string(1200, 'C') + "\r"},
+        };
+        for (const NewlineCase& nc : nl_cases) {
+            const std::vector<TokenPiece> q_seq = {
+                {false, "<tool_call><function=write_file>\n<parameter=content>" + nc.raw +
+                            "</parameter>\n</function></tool_call>"},
+                {true, "<|eos|>"},
+            };
+            const Completion q_c = check_all_chunkings(k_tag_specials, qwen_d, q_seq, qwen_opts);
+            SEPPIA_TEST_EQ(q_c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(OJson::parse(q_c.tool_calls[0].arguments).at("content").get<std::string>(),
+                           nc.expected);
+
+            const std::vector<TokenPiece> a_seq = {
+                {false, "to=tools<|message|><atem:function_calls><atem:invoke name=\"write_file\">"
+                        "<atem:parameter name=\"content\" string=\"true\">" +
+                            nc.raw + "</atem:parameter></atem:invoke></atem:function_calls><|eom|>"},
+                {true, "<|eot|>"},
+            };
+            const Completion a_c =
+                check_all_chunkings(k_recipient_specials_lit_sep, atem_d, a_seq, StreamOptions{});
+            SEPPIA_TEST_EQ(a_c.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(OJson::parse(a_c.tool_calls[0].arguments).at("content").get<std::string>(),
+                           nc.expected);
+        }
+    }
+
+    {
+        std::string large_str;
+        large_str.reserve(2400);
+        for (int i = 0; i < 36; ++i) {
+            large_str += "seg_" + std::to_string(i) + ": std::vector<int> \"</parameterx>\" \\ "
+                         "中文🚀 </｜DSML｜param </para\n";
+        }
+        const std::string second_str = "summary </parameterx> 日本語🧪 <b>ok</b>";
+
+        const std::vector<TokenPiece> mixed_parallel = {
+            {false, "<tool_call><function=write_file>\n"
+                    "<parameter=content>\n" +
+                        large_str +
+                        "\n</parameter>\n"
+                        "<parameter=line>\n42\n</parameter>\n"
+                        "<parameter=overwrite>\ntrue\n</parameter>\n"
+                        "<parameter=tags>\n[\"a\", 1, null]\n</parameter>\n"
+                        "<parameter=meta>\n{\"k\":\"v\",\"n\":3}\n</parameter>\n"
+                        "<parameter=summary>\n" +
+                        second_str +
+                        "\n</parameter>\n"
+                        "<parameter=empty>\n\n</parameter>\n"
+                        "</function>\n"
+                        "<function=audit>\n"
+                        "<parameter=body>\nnullable_stream_🚀_中文_</para\n</parameter>\n"
+                        "<parameter=level>\nhigh\n</parameter>\n"
+                        "<parameter=count>\n7\n</parameter>\n"
+                        "</function>\n"
+                        "<function=write_file>\n"
+                        "<parameter=content>\nthird_call_body\n</parameter>\n"
+                        "</function></tool_call>"},
+            {true, "<|eos|>"},
+        };
+        const Completion mp = check_all_chunkings(k_tag_specials, qwen_d, mixed_parallel, qwen_opts);
+        SEPPIA_TEST_EQ(mp.tool_calls.size(), std::size_t{3});
+        const OJson a0 = OJson::parse(mp.tool_calls[0].arguments);
+        SEPPIA_TEST_EQ(a0.at("content").get<std::string>(), large_str);
+        SEPPIA_TEST_EQ(a0.at("line").get<int>(), 42);
+        SEPPIA_TEST_EQ(a0.at("overwrite").get<bool>(), true);
+        SEPPIA_TEST_EQ(a0.at("tags").dump(), R"(["a",1,null])");
+        SEPPIA_TEST_EQ(a0.at("meta").at("n").get<int>(), 3);
+        SEPPIA_TEST_EQ(a0.at("summary").get<std::string>(), second_str);
+        SEPPIA_TEST_EQ(a0.at("empty").get<std::string>(), "");
+        const OJson a1 = OJson::parse(mp.tool_calls[1].arguments);
+        SEPPIA_TEST_EQ(a1.at("body").get<std::string>(), "nullable_stream_🚀_中文_</para");
+        SEPPIA_TEST_EQ(a1.at("level").get<std::string>(), "high");
+        SEPPIA_TEST_EQ(a1.at("count").get<int>(), 7);
+        const OJson a2 = OJson::parse(mp.tool_calls[2].arguments);
+        SEPPIA_TEST_EQ(a2.at("content").get<std::string>(), "third_call_body");
+
+        StreamOptions single_opts = qwen_opts;
+        single_opts.parallel_tool_calls = false;
+        const Completion single_c =
+            check_all_chunkings(k_tag_specials, qwen_d, mixed_parallel, single_opts);
+        SEPPIA_TEST_EQ(single_c.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(single_c.tool_calls[0].arguments, mp.tool_calls[0].arguments);
+        SEPPIA_TEST_EQ(*single_c.finish_reason, "tool_calls");
+
+        const std::string body_prefix = "<tool_call><function=write_file>\n<parameter=content>";
+        const std::string raw_body = "\n" + large_str + "\n";
+        const std::string body_suffix = "</parameter>\n</function></tool_call>";
+        std::vector<TokenPiece> byte_pieces;
+        byte_pieces.push_back({false, body_prefix});
+        const std::size_t b_start = byte_pieces.size();
+        for (const char ch : raw_body) byte_pieces.push_back({false, std::string(1, ch)});
+        const std::size_t b_end = byte_pieces.size();
+        byte_pieces.push_back({false, body_suffix});
+        byte_pieces.push_back({true, "<|eos|>"});
+
+        const EncodedStream enc =
+            encode_pieces(k_tag_specials, "{{ messages[0].content }}", qwen_d, byte_pieces);
+        StreamOptions s_opts = qwen_opts;
+        s_opts.accumulate = false;
+        s_opts.id_factory = [] { return std::string("call_0"); };
+        StreamParser sp = enc.fmt.parser({}, std::move(s_opts));
+        std::string streamed_json;
+        std::size_t body_deltas = 0;
+        std::size_t fed_raw = 0;
+        std::size_t emitted_raw = 0;
+        std::size_t max_buf = 0;
+        bool stripped = false;
+        bool pending_bs = false;
+        int pending_u = 0;
+        const std::string expected_prefix = R"({"content":")";
+        for (std::size_t i = 0; i < enc.ids.size(); ++i) {
+            const bool in_body = i >= b_start && i < b_end;
+            if (in_body) fed_raw += byte_pieces[i].bytes.size();
+            std::vector<Delta> ds;
+            sp.feed(enc.ids[i], ds);
+            for (const Delta& d : ds) {
+                if (!d.tool_call.has_value()) continue;
+                SEPPIA_TEST_CHECK(unicode::is_valid_utf8(d.tool_call->arguments));
+                streamed_json += d.tool_call->arguments;
+                if (!in_body || d.tool_call->arguments.empty()) continue;
+                std::string_view ch = d.tool_call->arguments;
+                if (!stripped) {
+                    if (streamed_json.size() >= expected_prefix.size()) {
+                        const std::size_t already = streamed_json.size() - ch.size();
+                        ch.remove_prefix(std::min(expected_prefix.size() - already, ch.size()));
+                        stripped = true;
+                    } else {
+                        ch = {};
+                    }
+                }
+                if (!ch.empty()) {
+                    ++body_deltas;
+                    emitted_raw += count_json_escaped_raw_bytes(ch, pending_bs, pending_u);
+                }
+            }
+            if (in_body) {
+                const std::size_t eff_fed = fed_raw > 0 ? fed_raw - 1u : 0u;
+                const std::size_t buf = eff_fed > emitted_raw ? eff_fed - emitted_raw : 0u;
+                max_buf = std::max(max_buf, buf);
+            }
+        }
+        std::vector<Delta> fin;
+        sp.finish(fin);
+        for (const Delta& d : fin) {
+            if (d.tool_call.has_value()) {
+                SEPPIA_TEST_CHECK(unicode::is_valid_utf8(d.tool_call->arguments));
+                streamed_json += d.tool_call->arguments;
+            }
+        }
+        SEPPIA_TEST_EQ(OJson::parse(streamed_json).at("content").get<std::string>(), large_str);
+        SEPPIA_TEST_CHECK(body_deltas >= std::size_t{50});
+        SEPPIA_TEST_CHECK(max_buf <= std::size_t{20});
+    }
+
+    {
+        const std::string target =
+            "<tool_call><function=write_file>\n<parameter=content>\n" + std::string(30, 'z') +
+            "中🚀\n</parameter>\n</function></tool_call>";
+        const EncodedStream base_enc =
+            encode_pieces(k_tag_specials, "{{ messages[0].content }}", qwen_d,
+                          {{false, target}, {true, "<|eos|>"}});
+        const Completion oracle =
+            run_and_verify_accumulate_parity(base_enc.fmt, base_enc.ids, {}, qwen_opts);
+        for (std::size_t cut = 1; cut < target.size(); ++cut) {
+            const std::vector<TokenPiece> two = {
+                {false, target.substr(0, cut)},
+                {false, target.substr(cut)},
+                {true, "<|eos|>"},
+            };
+            const EncodedStream enc =
+                encode_pieces(k_tag_specials, "{{ messages[0].content }}", qwen_d, two);
+            const Completion got =
+                run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, qwen_opts);
+            SEPPIA_TEST_EQ(got.tool_calls.size(), oracle.tool_calls.size());
+            SEPPIA_TEST_EQ(got.tool_calls[0].arguments, oracle.tool_calls[0].arguments);
+            SEPPIA_TEST_CHECK(got.tool_calls == oracle.tool_calls);
+        }
+    }
+
+    {
+        std::string ctrl_and_edge;
+        for (int b = 0; b < 0x20; ++b) ctrl_and_edge.push_back(static_cast<char>(b));
+        ctrl_and_edge += R"("'\'\/)";
+        ctrl_and_edge += "\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBF\xF0\x90\x80\x80\xF4\x8F\xBF\xBF";
+        const std::vector<TokenPiece> ctrl_seq = {
+            {false, "<tool_call><function=write_file>\n<parameter=content>\n" + ctrl_and_edge +
+                        "\n</parameter>\n</function></tool_call>"},
+            {true, "<|eos|>"},
+        };
+        const Completion ctrl_c = check_all_chunkings(k_tag_specials, qwen_d, ctrl_seq, qwen_opts);
+        SEPPIA_TEST_EQ(ctrl_c.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(
+            OJson::parse(ctrl_c.tool_calls[0].arguments).at("content").get<std::string>(),
+            ctrl_and_edge);
+    }
+
+    {
+        const std::string bad_utf8 =
+            std::string("pre_") + "\xC0\xAF" + "_" + "\xE0\x80\xAF" + "_" + "\xED\xA0\x80" + "_" +
+            "\x80\x80\x80\x80\x80" + "_" + "\xF0\x9F" + "_post";
+        const std::vector<TokenPiece> bad_seq = {
+            {false, "<tool_call><function=write_file>\n<parameter=content>\n" + bad_utf8 +
+                        "\n</parameter>\n</function></tool_call>"},
+            {true, "<|eos|>"},
+        };
+        const auto split = split_pieces(bad_seq, SplitMode::fixed_1);
+        const EncodedStream enc =
+            encode_pieces(k_tag_specials, "{{ messages[0].content }}", qwen_d, split);
+        const Completion c =
+            run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, qwen_opts, true);
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+        const std::string val =
+            OJson::parse(c.tool_calls[0].arguments).at("content").get<std::string>();
+        SEPPIA_TEST_CHECK(unicode::is_valid_utf8(val));
+        SEPPIA_TEST_CHECK(val.starts_with("pre_"));
+        SEPPIA_TEST_CHECK(val.ends_with("_post"));
+        SEPPIA_TEST_CHECK(val.find("\xEF\xBF\xBD") != std::string::npos);
+    }
+
+    {
+        const std::vector<std::string> eof_cases = {
+            "<tool_call><func",
+            "<tool_call><function=write_",
+            "<tool_call><function=write_file><parameter=con",
+            "<tool_call><function=write_file><parameter=content>",
+            "<tool_call><function=write_file><parameter=content>\n",
+            "<tool_call><function=write_file><parameter=content>\npartial_body\\",
+            "<tool_call><function=write_file><parameter=content>\n" + std::string(80, 'k') +
+                "\xF0\x9F",
+            "<tool_call><function=write_file><parameter=content>\n" + std::string(80, 'm') +
+                "\n</",
+            "<tool_call><function=write_file><parameter=content>\n" + std::string(80, 'm') +
+                "\n</parameter",
+        };
+        for (const std::string& raw : eof_cases) {
+            const auto split = split_pieces({{false, raw}}, SplitMode::fixed_1);
+            const EncodedStream enc =
+                encode_pieces(k_tag_specials, "{{ messages[0].content }}", qwen_d, split);
+            const Completion c =
+                run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, qwen_opts, true);
+            SEPPIA_TEST_EQ(*c.finish_reason, "length");
+            for (const ToolCall& tc : c.tool_calls) {
+                const OJson parsed = OJson::parse(tc.arguments);
+                SEPPIA_TEST_CHECK(parsed.is_object());
+            }
+        }
+    }
+}
+
 void test_shared_chat_format_and_grammar_16_thread_tsan() {
     constexpr std::string_view k_tmpl =
         "{%- for m in messages -%}{{ m.role }}:{{ m.content }}\n{%- endfor -%}";
@@ -1654,6 +2015,21 @@ void test_shared_chat_format_and_grammar_16_thread_tsan() {
     const std::vector<int32_t> tag_ids = fmt_tag.tokenizer().encode(
         "<think>t</think>\n中文🚀<tool_call><function=f><parameter=k>1</parameter></function>"
         "</tool_call><|eos|>",
+        true);
+    const OJson stream_tools = OJson::parse(
+        R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"content":{"type":"string"},"n":{"type":"integer"}}}}}])");
+    const std::string stream_body =
+        "line0 </parameterx> std::vector<int> 中文🚀\nline1 \"quoted\" \\\\ </para";
+    const std::vector<int32_t> tag_stream_ids = fmt_tag.tokenizer().encode(
+        "<tool_call><function=write_file>\n<parameter=content>\n" + stream_body +
+            "\n</parameter>\n<parameter=n>\n7\n</parameter>\n</function></tool_call><|eos|>",
+        true);
+    const std::vector<int32_t> atem_stream_ids = fmt_rec.tokenizer().encode(
+        "to=tools<|message|><atem:function_calls><atem:invoke name=\"write_file\">"
+        "<atem:parameter name=\"content\" string=\"true\">" +
+            stream_body +
+            "</atem:parameter><atem:parameter name=\"n\" string=\"false\">7</atem:parameter>"
+            "</atem:invoke></atem:function_calls><|eom|><|eot|>",
         true);
     const std::vector<int32_t> rec_ids = fmt_rec.tokenizer().encode(
         "to=self<|message|>思考 to=tools<|message|><atem:function_calls>"
@@ -1702,6 +2078,28 @@ void test_shared_chat_format_and_grammar_16_thread_tsan() {
                         if (r.ids.empty()) failures.fetch_add(1, std::memory_order_relaxed);
                         const Completion c = fmt_tag.parse(tag_ids);
                         if (c.content != "中文🚀" || c.tool_calls.size() != 1) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        StreamOptions s_opts;
+                        s_opts.tools = stream_tools;
+                        StreamParser sp = fmt_tag.parser({}, std::move(s_opts));
+                        std::vector<Delta> s_deltas;
+                        for (const int32_t id : tag_stream_ids) sp.feed(id, s_deltas);
+                        sp.finish(s_deltas);
+                        const Completion sc = sp.result();
+                        if (sc.tool_calls.size() != 1 ||
+                            OJson::parse(sc.tool_calls[0].arguments).at("content").get<std::string>() !=
+                                stream_body) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        StreamParser ap = fmt_rec.parser({}, StreamOptions{});
+                        std::vector<Delta> a_deltas;
+                        for (const int32_t id : atem_stream_ids) ap.feed(id, a_deltas);
+                        ap.finish(a_deltas);
+                        const Completion ac = ap.result();
+                        if (ac.tool_calls.size() != 1 ||
+                            OJson::parse(ac.tool_calls[0].arguments).at("content").get<std::string>() !=
+                                stream_body) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                         }
                     } else {
@@ -1774,6 +2172,7 @@ int main() {
         test_pimpl_move_accessors_and_hard_caps();
         test_unmatched_role_tool_and_schema_passthrough();
         test_tag_tool_incremental_string_streaming();
+        test_tag_tool_streaming_adversarial_torture();
         test_shared_chat_format_and_grammar_16_thread_tsan();
     });
 }
