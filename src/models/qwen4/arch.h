@@ -335,4 +335,8 @@ std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) n
 int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept;
 std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept;
 
+constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple_uva) noexcept {
+    return !embed_on_host && (!has_ple || ple_uva);
+}
+
 }  // namespace seppia::models::qwen4

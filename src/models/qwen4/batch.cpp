@@ -409,8 +409,9 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         for (int b = 0; b < k_max_active_slots; ++b) {
             in.draft_src_idx[b] = req.dev_drafts.slot_src_idx[static_cast<std::size_t>(b)];
         }
-    } else if (!use_batch_tree && !weights_->embed_on_host && req.dev_drafts.tokens_dev != nullptr &&
-               req.dev_drafts.stride_tokens > 0) {
+    } else if (!use_batch_tree &&
+               supports_device_drafts(weights_->embed_on_host, state_->has_ple, use_uva_ple) &&
+               req.dev_drafts.tokens_dev != nullptr && req.dev_drafts.stride_tokens > 0) {
         in.dev_draft_tokens = req.dev_drafts.tokens_dev;
         in.dev_draft_stride = req.dev_drafts.stride_tokens;
         for (int b = 0; b < k_max_active_slots; ++b) {

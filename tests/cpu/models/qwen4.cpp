@@ -1318,6 +1318,14 @@ void test_spilled_moe_decode_routing_sweep() {
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, 32, true, 192, 64, k_exp, k_tk));
 }
 
+void test_device_drafts_need_gpu_side_token_tables() {
+    SEPPIA_TEST_CHECK(q4::supports_device_drafts(false, false, false));
+    SEPPIA_TEST_CHECK(q4::supports_device_drafts(false, true, true));
+    SEPPIA_TEST_CHECK(!q4::supports_device_drafts(false, true, false));
+    SEPPIA_TEST_CHECK(!q4::supports_device_drafts(true, false, false));
+    SEPPIA_TEST_CHECK(!q4::supports_device_drafts(true, true, true));
+}
+
 void test_qwen4_mtp_window_and_batch_keys() {
     alignas(16) uint8_t dummy_data[64]{};
     alignas(16) float dummy_scales[4]{1.0f, 1.0f, 1.0f, 1.0f};
@@ -1518,6 +1526,7 @@ int main() {
         test_ct_nvfp4_and_storage_u8_guard();
         test_ple_path_override_duplicate_tensor();
         test_spilled_moe_decode_routing_sweep();
+        test_device_drafts_need_gpu_side_token_tables();
         test_qwen4_mtp_window_and_batch_keys();
         test_mrope_positions_and_incremental_delta();
     });
