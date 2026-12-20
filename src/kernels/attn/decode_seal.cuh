@@ -13,7 +13,7 @@ struct SealDecodeParams : DecodeBaseParams {
     uint16_t* v_sink;
     uint16_t* k_win;
     uint16_t* v_win;
-    const uint8_t* tree_mask;
+    const uint64_t* tree_mask;
     const int8_t* pos_delta;
 };
 

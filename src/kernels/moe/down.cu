@@ -123,7 +123,7 @@ __device__ __forceinline__ void finish_down_split(
     const float* __restrict__ conv_w, float* __restrict__ conv_state, float* __restrict__ out,
     float* __restrict__ conv_hist, const uint16_t* __restrict__ down_y,
     uint32_t* __restrict__ arrived, int (&first)[k_topk * k_max_m + kExperts],
-    float (&sbuf)[k_max_m][k_tile], bool& last, const uint8_t* __restrict__ tree_mask = nullptr) {
+    float (&sbuf)[k_max_m][k_tile], bool& last, const uint64_t* __restrict__ tree_mask = nullptr) {
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) last = atomicAdd(&arrived[tile], 1u) == gridDim.y - 1;
@@ -172,7 +172,7 @@ moe_down_fused_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
                               int m, const float* __restrict__ conv_w,
                               float* __restrict__ conv_state, float* __restrict__ out,
                               float* __restrict__ conv_hist,
-                              const uint8_t* __restrict__ tree_mask = nullptr) {
+                              const uint64_t* __restrict__ tree_mask = nullptr) {
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kI;
     constexpr int k_r = kH;
@@ -240,7 +240,7 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
                               float* __restrict__ conv_state, float* __restrict__ out,
                               float* __restrict__ conv_hist, uint16_t* __restrict__ down_y,
                               uint32_t* __restrict__ arrived,
-                              const uint8_t* __restrict__ tree_mask = nullptr) {
+                              const uint64_t* __restrict__ tree_mask = nullptr) {
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kI;
     constexpr int k_r = kH;
@@ -287,7 +287,7 @@ moe_down_split_generic_kernel(const uint16_t* __restrict__ act, const int32_t* _
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool Tree>
 void launch_down_generic(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                          const Expert& expert, const float* conv_w, float* conv_state,
-                         float* out, float* conv_hist, const uint8_t* tree_mask, const Workspace& ws,
+                         float* out, float* conv_hist, const uint64_t* tree_mask, const Workspace& ws,
                          bool use_split, bool enable_pdl, cudaStream_t stream) {
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
@@ -355,7 +355,7 @@ void validate_down_args(const uint16_t* act_bf16, int m, const int32_t* idx, con
 template <int kH, int kI, int kExperts>
 void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state,
-               float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                const LaunchPolicy& policy, cudaStream_t stream) {
     const ExpertFormat fmt = expert.w2_format;
 
@@ -381,7 +381,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const bool enable_pdl = policy.pdl;
     const bool evict_first = policy.l2_evict_first;
     const bool use_tree = tree_mask != nullptr && m > 1;
-    const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
+    const uint64_t* active_tree_mask = use_tree ? tree_mask : nullptr;
 
 #ifdef SEPPIA_HAS_SM120A
     if (policy.block_scaled_mma && is_fast_expert_format(fmt)) {
@@ -434,7 +434,7 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
                         const void* __restrict__ ws, const float* __restrict__ wfactor, int m,
                         int hidden, int inter, int top_k, const float* __restrict__ conv_w,
                         float* __restrict__ conv_state, float* __restrict__ out,
-                        float* __restrict__ conv_hist, const uint8_t* __restrict__ tree_mask) {
+                        float* __restrict__ conv_hist, const uint64_t* __restrict__ tree_mask) {
     __shared__ float sbuf[k_max_m][8];
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -484,7 +484,7 @@ template <ExpertFormat k_f>
 void launch_down_runtime_s8tc(dim3 grid, const uint16_t* act_bf16, int m, const int32_t* idx,
                               const float* wts, const uint8_t* w, const float* conv_w,
                               float* conv_state, float* out_f32, float* conv_hist_f32,
-                              const uint8_t* active_tree_mask, bool use_tree, bool enable_pdl,
+                              const uint64_t* active_tree_mask, bool use_tree, bool enable_pdl,
                               const Shape& shape, cudaStream_t stream) {
     dispatch_bool(use_tree, [&](auto tree_c) {
         CUDA_CHECK(pdl_launch(
@@ -497,12 +497,12 @@ void launch_down_runtime_s8tc(dim3 grid, const uint16_t* act_bf16, int m, const 
 
 void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-                  float* conv_hist_f32, const uint8_t* tree_mask, const LaunchPolicy& policy,
+                  float* conv_hist_f32, const uint64_t* tree_mask, const LaunchPolicy& policy,
                   const Shape& shape, cudaStream_t stream) {
     const ExpertFormat fmt = expert.w2_format;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
     const bool use_tree = tree_mask != nullptr && m > 1;
-    const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
+    const uint64_t* active_tree_mask = use_tree ? tree_mask : nullptr;
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.hidden, 8)));
     if (expert.w2_layout == ExpertLayout::s8tc_16x256) {
         dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
@@ -526,7 +526,7 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
 
 void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                    const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-                   float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+                   float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                    const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
                    const char* err) {
     validate_down_args(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
@@ -612,7 +612,7 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
     down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                   tree_mask, ws, policy, stream, shape, "moe::down_tree: unsupported MoE shape");

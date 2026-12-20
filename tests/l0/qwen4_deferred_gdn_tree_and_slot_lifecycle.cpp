@@ -25,56 +25,22 @@ namespace {
 kernels::TreeSpec make_branching_tree(const std::array<int8_t, 8>& parent) {
     kernels::TreeSpec ts{};
     ts.num_nodes = 8;
+    int max_dep = 0;
     for (int i = 0; i < 8; ++i) {
         ts.parent[i] = parent[static_cast<std::size_t>(i)];
         ts.tokens[i] = 10 + i;
-        int d = 0;
-        int cur = i;
-        while (cur > 0 && ts.parent[cur] >= 0) {
-            cur = ts.parent[cur];
-            ++d;
-        }
-        ts.depth[i] = static_cast<int8_t>(d);
-        int a2 = ts.parent[i];
-        int a1 = (a2 >= 0) ? ts.parent[a2] : -2;
-        int a0 = (a1 >= 0) ? ts.parent[a1] : ((a2 >= 0) ? -2 : -3);
-        if (a2 < 0) {
-            a2 = -1;
-            a1 = -2;
-            a0 = -3;
-        } else if (a1 < 0) {
-            a1 = -1;
-            a0 = -2;
-        } else if (a0 < 0) {
-            a0 = -1;
-        }
-        ts.gdn_anc[i][0] = static_cast<int8_t>(a0);
-        ts.gdn_anc[i][1] = static_cast<int8_t>(a1);
-        ts.gdn_anc[i][2] = static_cast<int8_t>(a2);
-        ts.load_slot[i] = -1;
-        ts.save_slot[i] = -1;
-        ts.attn_mask[i] = 0;
-    }
-    int next_slot = 0;
-    std::array<int8_t, 8> node_slot{};
-    node_slot.fill(-1);
-    for (int i = 0; i < 8; ++i) {
-        bool needs_save = false;
-        for (int j = i + 1; j < 8; ++j) {
-            if (ts.parent[j] == i && j != i + 1) {
-                needs_save = true;
-                break;
-            }
-        }
-        if (needs_save && next_slot < kernels::k_max_tree_stack) {
-            ts.save_slot[i] = static_cast<int8_t>(next_slot);
-            node_slot[static_cast<std::size_t>(i)] = static_cast<int8_t>(next_slot);
-            ++next_slot;
-        }
-        if (i > 0 && ts.parent[i] != i - 1) {
-            ts.load_slot[i] = node_slot[static_cast<std::size_t>(ts.parent[i])];
+        if (i == 0) {
+            ts.depth[0] = 0;
+            ts.attn_mask[0] = 1ULL;
+        } else {
+            const int p = ts.parent[i];
+            ts.depth[i] = static_cast<int8_t>(ts.depth[p] + 1);
+            ts.attn_mask[i] = ts.attn_mask[p] | (uint64_t{1} << i);
+            ts.child_mask[p] |= (uint64_t{1} << i);
+            if (ts.depth[i] > max_dep) max_dep = ts.depth[i];
         }
     }
+    ts.max_depth = max_dep;
     return ts;
 }
 

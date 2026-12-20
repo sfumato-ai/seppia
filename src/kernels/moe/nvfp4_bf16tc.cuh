@@ -164,7 +164,7 @@ struct Conv4Residual {
     float* conv_state = nullptr;
     float* out = nullptr;
     float* conv_hist = nullptr;
-    const uint8_t* tree_mask = nullptr;
+    const uint64_t* tree_mask = nullptr;
 
     __device__ __forceinline__ void apply(int tile, int m, int hidden,
                                           const float (&sbuf)[detail::k_max_m][detail::k_tile]) const {
@@ -476,7 +476,7 @@ void up_nvfp4_bf16tc_120a(const uint16_t* x_bf16, int m, const int32_t* idx, con
 
 void down_nvfp4_bf16tc_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                             const Expert& expert, const float* conv_w, float* conv_state,
-                            float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+                            float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask,
                             const float* y_shared, const Workspace& ws, const LaunchPolicy& policy,
                             const Shape& shape, cudaStream_t stream);
 
@@ -1344,7 +1344,7 @@ inline void launch_down_nvfp4_bf16tc_slots_impl(const uint16_t* act, int m, cons
 inline void launch_down_nvfp4_bf16tc_default_impl(
     const uint16_t* act, int m, const int32_t* idx, const float* wts, const Expert& expert,
     const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
-    const uint8_t* tree_mask, const float* y_shared, const Workspace& ws,
+    const uint64_t* tree_mask, const float* y_shared, const Workspace& ws,
     const LaunchPolicy& policy, const Shape& shape, cudaStream_t stream) {
     if (conv_w != nullptr) {
         const bool use_tree = (tree_mask != nullptr && m > 1);

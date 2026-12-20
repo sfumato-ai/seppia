@@ -1,4 +1,5 @@
 #include "kernels/gdn/gdn_device.cuh"
+#include "kernels/gdn/tree_plan.h"
 
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -250,8 +251,8 @@ void launch_conv1d_k(const __nv_bfloat16* x, int x_row_stride, const WeightT* we
 }
 
 __device__ __forceinline__ float fetch_tree_conv_anc_smem(
-    const float (&sm_x)[k_max_tree_nodes][k_decode_threads], int tx, int idx, float s0, float s1,
-    float s2) {
+    const float (&sm_x)[k_gdn_max_tree_nodes][k_decode_threads], int tx, int idx, float s0,
+    float s1, float s2) {
     if (idx >= 0) return sm_x[idx][tx];
     return idx == -3 ? s0 : (idx == -2 ? s1 : s2);
 }
@@ -262,13 +263,15 @@ conv1d_deferred_tree_k4_kernel(const __nv_bfloat16* __restrict__ x, int x_row_st
                                __nv_bfloat16* __restrict__ out,
                                __nv_bfloat16* __restrict__ conv_in_stash, int tokens, int channels,
                                const TreeSpec* __restrict__ tree_spec) {
-    __shared__ float sm_x[k_max_tree_nodes][k_decode_threads];
-    __shared__ int8_t sm_anc[k_max_tree_nodes][3];
+    __shared__ float sm_x[k_gdn_max_tree_nodes][k_decode_threads];
+    __shared__ int8_t sm_anc[k_gdn_max_tree_nodes][3];
 
     const int tx = static_cast<int>(threadIdx.x);
     pdl_wait();
-    if (tx < tokens * 3) {
-        sm_anc[tx / 3][tx % 3] = tree_spec->gdn_anc[tx / 3][tx % 3];
+    if (tx == 0) {
+        uint64_t ld_unused = 0ULL;
+        uint64_t sv_unused = 0ULL;
+        derive_gdn_tree_plan_to(*tree_spec, tokens, ld_unused, sv_unused, sm_anc);
     }
     __syncthreads();
 
@@ -441,7 +444,7 @@ void launch_conv1d_deferred_k(const __nv_bfloat16* x, int x_row_stride, const fl
                               __nv_bfloat16* conv_in_stash, int tokens, int channels,
                               const TreeSpec* tree_spec, cudaStream_t stream) {
     if (tree_spec != nullptr) {
-        SEPPIA_CHECK(k_conv == 4 && tokens <= k_max_tree_nodes,
+        SEPPIA_CHECK(k_conv == 4 && tokens <= k_gdn_max_tree_nodes,
                      "gdn::conv1d_silu_deferred: tree mode requires conv_k=4 and tokens<=8");
         const int grid_c = math::ceil_div(channels, k_decode_threads);
         CUDA_CHECK(pdl_launch(conv1d_deferred_tree_k4_kernel, dim3(grid_c), dim3(k_decode_threads),

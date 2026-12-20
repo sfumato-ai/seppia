@@ -496,7 +496,7 @@ void Dspark::init_scratch_and_shortlist(const std::optional<std::filesystem::pat
     tree_ws_ = heap_.alloc(kd::k_tree_ws_bytes);
     kd::TreeProposal init_tp{};
     for (int i = 0; i < k_block; ++i) {
-        init_tp.mask[i] = static_cast<uint8_t>((1u << (i + 1)) - 1u);
+        init_tp.mask[i] = (uint64_t{1} << (i + 1)) - 1ULL;
         init_tp.pos_delta[i] = static_cast<int8_t>(i);
         init_tp.parent[i] = static_cast<int8_t>(i - 1);
     }

@@ -2958,7 +2958,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     const bool is_batch = (key.mode == StepKind::batch_verify);
     const bool is_solo_mega = (key.mode == StepKind::solo_drafter_mega);
     const bool is_deferred = (key.mode != StepKind::linear_decode);
-    const bool use_tree_spec = (!is_batch && is_deferred && rows <= kernels::k_max_tree_nodes);
+    const bool use_tree_spec = (!is_batch && is_deferred && rows <= k_qwen4_max_tree_nodes);
     const int capture_slots =
         is_batch ? std::min<int>({state_->max_slots, rows,
                                   std::max<int>(1, static_cast<int>(key.bucket_slots))})
@@ -3081,7 +3081,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         }
     }
 
-    static_assert(k_max_decode_m == kernels::attn::k_gqa_max_m);
+    static_assert(k_max_decode_m <= kernels::attn::k_gqa_max_m);
     const bool solo_seal_wide =
         !is_batch && is_deferred && kv::is_sealed(state_->kv_fmt) && rows > k_max_decode_m &&
         key.paged() && state_->num_full > 0 && state_->dev_block_tables != nullptr &&

@@ -102,8 +102,8 @@ struct SuffixGraft {
 inline constexpr std::size_t k_tree_ws_bytes = 4096;
 
 struct TreeProposal {
+    uint64_t mask[k_block_tokens] = {};
     int32_t tokens[k_block_tokens] = {};
-    uint8_t mask[k_block_tokens] = {};
     int8_t pos_delta[k_block_tokens] = {};
     int8_t parent[k_block_tokens] = {};
     float reach_prob[k_block_tokens] = {};
@@ -186,7 +186,7 @@ inline bool graft_suffix_plan(TreeProposal& tp, const SuffixGraft& sg,
     }
     if (s_keep <= 0) return false;
 
-    tp.mask[0] = 1u;
+    tp.mask[0] = 1ULL;
     tp.pos_delta[0] = 0;
     tp.parent[0] = -1;
     tp.reach_prob[0] = 1.0f;
@@ -195,20 +195,20 @@ inline bool graft_suffix_plan(TreeProposal& tp, const SuffixGraft& sg,
         tp.tokens[idx] = d_chain[k];
         tp.parent[idx] = static_cast<int8_t>(idx - 1);
         tp.pos_delta[idx] = static_cast<int8_t>(k + 1);
-        tp.mask[idx] = static_cast<uint8_t>((1u << (idx + 1)) - 1u);
+        tp.mask[idx] = (uint64_t{1} << (idx + 1)) - 1ULL;
     }
     for (int k = 0; k < s_keep; ++k, ++idx) {
         const int par = (k == 0) ? g : (idx - 1);
         tp.tokens[idx] = sg.tokens[g + k];
         tp.parent[idx] = static_cast<int8_t>(par);
         tp.pos_delta[idx] = static_cast<int8_t>(g + 1 + k);
-        tp.mask[idx] = static_cast<uint8_t>(tp.mask[par] | (1u << idx));
+        tp.mask[idx] = tp.mask[par] | (uint64_t{1} << idx);
         tp.reach_prob[idx] = 0.85f;
     }
     for (; idx < k_block_tokens; ++idx) {
         tp.parent[idx] = static_cast<int8_t>(idx - 1);
         tp.pos_delta[idx] = static_cast<int8_t>(tp.pos_delta[idx - 1] + 1);
-        tp.mask[idx] = static_cast<uint8_t>(tp.mask[idx - 1] | (1u << idx));
+        tp.mask[idx] = tp.mask[idx - 1] | (uint64_t{1} << idx);
     }
     tp.selected_m = target_m;
     tp.is_tree = d_keep > 0 ? 1 : 0;

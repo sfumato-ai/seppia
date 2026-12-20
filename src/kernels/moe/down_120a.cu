@@ -14,7 +14,7 @@ namespace seppia::kernels::moe::detail {
 
 void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                const LaunchPolicy& policy, bool evict_first, bool enable_pdl, const Shape& shape,
                cudaStream_t stream) {
     const bool use_tree = tree_mask != nullptr && m > 1;

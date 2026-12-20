@@ -205,7 +205,7 @@ struct TreePack {
     uint64_t delta_bits = 0x0706050403020100ULL;
 
     template <int M, bool Tree>
-    __device__ __forceinline__ static TreePack load(const uint8_t* tree_mask,
+    __device__ __forceinline__ static TreePack load(const uint64_t* tree_mask,
                                                     const int8_t* pos_delta) {
         TreePack tp{};
         if constexpr (Tree) {
@@ -213,8 +213,7 @@ struct TreePack {
             tp.delta_bits = 0ULL;
 #pragma unroll
             for (int i = 0; i < M; ++i) {
-                tp.mask_bits |= static_cast<uint64_t>(pdl_load_gpu_relaxed_u8(tree_mask + i))
-                                << (8 * i);
+                tp.mask_bits |= (pdl_load_gpu_relaxed_u64(tree_mask + i) & 0xFFULL) << (8 * i);
                 tp.delta_bits |= static_cast<uint64_t>(pdl_load_gpu_relaxed_u8(
                                      reinterpret_cast<const uint8_t*>(pos_delta + i)))
                                  << (8 * i);

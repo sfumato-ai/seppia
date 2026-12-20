@@ -352,7 +352,7 @@ struct GqaDecode {
     void* out = nullptr;
     int32_t* q8_qs = nullptr;
     float* q8_ds = nullptr;
-    const uint8_t* tree_attn_mask = nullptr;
+    const uint64_t* tree_attn_mask = nullptr;
     const int32_t* block_table = nullptr;
     int max_pages = 0;
     GqaShape shape{};

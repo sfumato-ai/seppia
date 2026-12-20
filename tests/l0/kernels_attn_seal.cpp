@@ -407,10 +407,10 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
     const std::vector<float> conv_k = randn(rng, 3 * k_hkv * k_d, 0.3);
     const std::vector<float> conv_v = randn(rng, 3 * k_hkv * k_d, 0.3);
 
-    std::vector<uint8_t> tmask(m, 0u);
+    std::vector<uint64_t> tmask(m, 0ULL);
     std::vector<int8_t> pdelta(m, 0);
     if (tree) {
-        const uint8_t pat[8] = {0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x85};
+        const uint64_t pat[8] = {0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x85};
         const int8_t del[8] = {0, 1, 1, 2, 2, 2, 3, 2};
         for (int i = 0; i < m; ++i) {
             tmask[i] = pat[i];
@@ -421,7 +421,7 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
     DeviceArray<float> d_proj(proj), d_qs(q_scale), d_rs(r_scale), d_rp(rel_proj);
     DeviceArray<float> d_kc(k_conv), d_vc(v_conv), d_ck(conv_k), d_cv(conv_v);
     DeviceArray<int64_t> d_pos(std::vector<int64_t>{p0});
-    DeviceArray<uint8_t> d_tmask(tmask);
+    DeviceArray<uint64_t> d_tmask(tmask);
     DeviceArray<int8_t> d_pdelta(pdelta);
     DeviceArray<uint16_t> d_out(static_cast<std::size_t>(m) * k_hq * k_d);
 

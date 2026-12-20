@@ -13,7 +13,8 @@
 namespace seppia::kernels::head {
 
 inline constexpr int k_fast_parts = 256;
-inline constexpr int k_fast_max_rows = 8;
+inline constexpr int k_split_fast_max_rows = 8;
+inline constexpr int k_fast_max_rows = k_max_tree_nodes;
 inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_max_rows = k_max_spec_verify_rows;
 inline constexpr int k_residual_span = 1024;

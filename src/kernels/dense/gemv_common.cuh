@@ -2,6 +2,7 @@
 
 #include "kernels/common/atomic.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/tree_spec.h"
 #include "kernels/dense/reduce.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/weight_tile.cuh"
@@ -199,7 +200,7 @@ struct ConvEpiBase {
     float* state;
     float* out;
     float* hist;
-    const uint8_t* tree_mask;
+    const uint64_t* tree_mask;
 
     __device__ __forceinline__ int input_of(int) const { return 0; }
     __device__ __forceinline__ const __nv_bfloat16* x_of(int) const { return x; }
@@ -225,18 +226,17 @@ struct ConvEpiBase {
         float v0 = ext[3 + m];
         float v1, v2, v3;
         if constexpr (Tree) {
-            uint32_t anc =
-            static_cast<uint32_t>(pdl_load_gpu_relaxed_u8(tree_mask + m)) & ((1u << m) - 1u);
+            uint64_t anc = pdl_load_gpu_relaxed_u64(tree_mask + m) & prefix_bitmask_u64(m);
             int i1 = 2, i2 = 1, i3 = 0;
-            if (anc != 0u) {
-                const int p1 = 31 - __clz(anc);
+            if (anc != 0ULL) {
+                const int p1 = 63 - __clzll(static_cast<long long>(anc));
                 i1 = 3 + p1;
-                anc ^= (1u << p1);
-                if (anc != 0u) {
-                    const int p2 = 31 - __clz(anc);
+                anc ^= (1ULL << p1);
+                if (anc != 0ULL) {
+                    const int p2 = 63 - __clzll(static_cast<long long>(anc));
                     i2 = 3 + p2;
-                    anc ^= (1u << p2);
-                    i3 = (anc != 0u) ? (3 + (31 - __clz(anc))) : 2;
+                    anc ^= (1ULL << p2);
+                    i3 = (anc != 0ULL) ? (3 + (63 - __clzll(static_cast<long long>(anc)))) : 2;
                 } else {
                     i2 = 2;
                     i3 = 1;
@@ -640,7 +640,7 @@ void launch_dp4a_or_tile_proj(const weights::Dense& w, int m, const void* xin_bf
                               bool use_l2, Stream stream);
 void launch_dp4a_or_tile_conv(const weights::Dense& w, int m, const void* x_bf16,
                               const float* conv_w, float* conv_state, float* out,
-                              float* conv_hist, const uint8_t* tree_mask, int sms, bool use_pdl,
+                              float* conv_hist, const uint64_t* tree_mask, int sms, bool use_pdl,
                               bool use_l2, Stream stream);
 void launch_dp4a_or_tile_head(const weights::Dense& w, int m, const void* x_bf16, float* out,
                               int sms, bool use_pdl, bool use_l2, Stream stream);
@@ -659,7 +659,7 @@ void fp8_a16_proj(const void* xin_bf16, int m, const weights::Dense& w, const in
                   int nseg, float* out, const gpu::Facts& facts, const gpu::Paths& paths,
                   Stream stream);
 void fp8_a16_proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
-                       float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                       float* conv_state, float* out, float* conv_hist, const uint64_t* tree_mask,
                        const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 }  // namespace seppia::kernels::dense::detail

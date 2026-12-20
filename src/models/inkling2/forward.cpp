@@ -311,7 +311,7 @@ void Inkling2Runtime::decode_visit_attn(
     nn::Ctx& c, int v, int l, int p, int m, const Layer& layer, const ResidualBlocks& rb,
     const DecodeOut* out, const BlockTables* bt, const float* part, const float* y2, float* hid,
     const float* base, const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
-    bool history, bool record_taps, int& tap, const int64_t* pos_dev, const uint8_t* tree_mask_dev,
+    bool history, bool record_taps, int& tap, const int64_t* pos_dev, const uint64_t* tree_mask_dev,
     const int8_t* pos_delta_dev, const dense::WorkspaceBytes& dense_wb, float* msgs_buf,
     float* proj_out, float* y, const PagedSlotBind* paged_slot) {
     auto attn_scope = c.scope();
@@ -460,7 +460,7 @@ void Inkling2Runtime::decode_visit_attn(
 void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, const Layer& layer,
                                        const DecodeOut* out, const BlockTables* bt,
                                        const float* hid, bool boundary, bool msgs, bool history,
-                                       const uint8_t* tree_mask_dev,
+                                       const uint64_t* tree_mask_dev,
                                        const dense::WorkspaceBytes& dense_wb,
                                        const float* msgs_buf, const float* proj_out,
                                        const float* y, float* part, float* y2, int slot_id) {
@@ -537,7 +537,7 @@ void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, con
 
 void Inkling2Runtime::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const BlockTables* bt,
                                   const int64_t* pos_dev, bool history, bool record_taps,
-                                  const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev,
+                                  const uint64_t* tree_mask_dev, const int8_t* pos_delta_dev,
                                   bool emit_logits, const PagedSlotBind* paged_slot) {
     SEPPIA_CHECK(m >= 1 && m <= 8, "inkling2::decode_pass: invalid m");
     const ResidualBlocks rb = alloc_residual_blocks(c, m);
@@ -1125,7 +1125,7 @@ void Inkling2Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     }
 
     if (key.kind == StepKind::dflash_tree) {
-        constexpr int k_m = kernels::k_max_tree_nodes;
+        constexpr int k_m = k_inkling2_max_tree_nodes;
         const auto* const tree_spec_dev = static_cast<const kernels::TreeSpec*>(key.tree_spec_dev);
         const bool use_pruned = (key.pruned_ws != nullptr);
         const bool is_greedy = (key.head == StepHeadKind::pruned_argmax ||
@@ -1236,7 +1236,7 @@ model::GraphCaptureResult Inkling2Runtime::run_step_graph(const StepGraphKey& ke
 }
 
 void Inkling2Runtime::run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps,
-                                 Stream s, const uint8_t* tree_mask_dev,
+                                 Stream s, const uint64_t* tree_mask_dev,
                                  const int8_t* pos_delta_dev, bool emit_logits) {
     nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
     decode_pass(c, m, &scratch_->out(m), &scratch_->tables(m), pos_dev, history, record_taps,

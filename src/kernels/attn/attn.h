@@ -144,7 +144,7 @@ struct Decode {
     const int64_t* pos = nullptr;
     int window = 0;
     bool log_scaling = false;
-    const uint8_t* tree_mask = nullptr;
+    const uint64_t* tree_mask = nullptr;
     const int8_t* pos_delta = nullptr;
     Workspace workspace{};
     void* out = nullptr;

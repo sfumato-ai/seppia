@@ -376,7 +376,7 @@ __device__ __forceinline__ void apply_conv_ch(int ch, int m, int hidden, const f
                                               float* __restrict__ conv_state,
                                               float* __restrict__ out,
                                               float* __restrict__ conv_hist,
-                                              const uint8_t* __restrict__ tree_mask) {
+                                              const uint64_t* __restrict__ tree_mask) {
     const float4 cw = *reinterpret_cast<const float4*>(conv_w + 4 * ch);
     const float cs0 = conv_state[ch];
     const float cs1 = conv_state[hidden + ch];
@@ -438,7 +438,7 @@ down_b_broadcast_conv_decode_kernel(const float* __restrict__ z_sum, const uint1
                                     const float* __restrict__ conv_w,
                                     float* __restrict__ conv_state, float* __restrict__ out,
                                     float* __restrict__ conv_hist,
-                                    const uint8_t* __restrict__ tree_mask) {
+                                    const uint64_t* __restrict__ tree_mask) {
     __shared__ float sh_z[k_max_m][k_z_tile];
     const int tid = static_cast<int>(threadIdx.x);
     const int row_local = tid / k_b_group;
@@ -529,7 +529,7 @@ template <bool k_tree>
 __global__ void __launch_bounds__(k_threads)
 down_conv_epilogue_kernel(int m, int hidden, const float* __restrict__ conv_w,
                           float* __restrict__ conv_state, float* __restrict__ out,
-                          float* __restrict__ conv_hist, const uint8_t* __restrict__ tree_mask) {
+                          float* __restrict__ conv_hist, const uint64_t* __restrict__ tree_mask) {
     const int ch = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (ch >= hidden) return;
     float s[k_max_m];
@@ -665,7 +665,7 @@ void lora_gate_up_prefill(const uint16_t* x_bf16, int tokens, const int32_t* idx
 
 void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                       const ExpertLora& lora, const float* conv_w, float* conv_state,
-                      float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+                      float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask,
                       float* z_buf, float* z_sum, const Shape& shape, cudaStream_t stream) {
     if (m <= 0) return;
     SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr && out_f32 != nullptr &&

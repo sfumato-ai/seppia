@@ -446,7 +446,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         const std::size_t tspec_off = model::bump_offset(fb, sizeof(kernels::TreeSpec));
         const std::size_t tcom_off = model::bump_offset(fb, sizeof(kernels::TreeCommit));
         const std::size_t temit_off =
-            model::bump_offset(fb, kernels::k_max_tree_nodes * sizeof(int32_t));
+            model::bump_offset(fb, k_nemochonk_max_tree_nodes * sizeof(int32_t));
 
         st.fixed_io_arena = cuda::Arena(fb.offset);
         CUDA_CHECK(cudaMemsetAsync(st.fixed_io_arena.data(), 0, fb.offset, stream_.get()));
@@ -483,7 +483,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             math::align_up(sizeof(int32_t) * 2u, k_align) +
             math::align_up(sizeof(kernels::head::AcceptResult), k_align) +
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
-            math::align_up(sizeof(int32_t) * kernels::k_max_tree_nodes, k_align) +
+            math::align_up(sizeof(int32_t) * k_nemochonk_max_tree_nodes, k_align) +
             math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                sizeof(uint32_t),
                            k_align) +
@@ -504,7 +504,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         st.host_tree_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp);
         hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
         st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp);
-        hp += math::align_up(sizeof(int32_t) * kernels::k_max_tree_nodes, k_align);
+        hp += math::align_up(sizeof(int32_t) * k_nemochonk_max_tree_nodes, k_align);
         st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
         hp += math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                  sizeof(uint32_t),

@@ -15,7 +15,7 @@ constexpr int k_od = k_d / k_cs;
 
 struct TcParams : DecodeBaseParams {
     int proj_cols;
-    const uint8_t* tree_mask;
+    const uint64_t* tree_mask;
     const int8_t* pos_delta;
 };
 

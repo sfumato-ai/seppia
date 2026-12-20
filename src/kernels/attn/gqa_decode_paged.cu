@@ -1098,7 +1098,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
     __shared__ int s_meta[4];
-    __shared__ uint8_t s_attn_mask[k_max_tree_nodes];
+    __shared__ uint64_t s_attn_mask[k_max_tree_nodes];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1250,9 +1250,9 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
             bool v0 = (Tag::k_is_seal || k0 >= my_k_lo) && (k0 < my_lim);
             bool v1 = (Tag::k_is_seal || k1 >= my_k_lo) && (k1 < my_lim);
             if (args.slot_trees != nullptr) {
-                const uint8_t mask = (warp < k_max_tree_nodes) ? s_attn_mask[warp] : uint8_t{0};
-                if (v0 && k0 >= pos0) v0 = (((mask >> (k0 - pos0)) & 1u) != 0u);
-                if (v1 && k1 >= pos0) v1 = (((mask >> (k1 - pos0)) & 1u) != 0u);
+                const uint64_t mask = (warp < k_max_tree_nodes) ? s_attn_mask[warp] : 0ULL;
+                if (v0 && k0 >= pos0) v0 = (((mask >> (k0 - pos0)) & 1ULL) != 0ULL);
+                if (v1 && k1 >= pos0) v1 = (((mask >> (k1 - pos0)) & 1ULL) != 0ULL);
             }
             gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
         }

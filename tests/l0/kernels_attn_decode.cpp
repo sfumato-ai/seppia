@@ -368,9 +368,9 @@ std::vector<int64_t> make_ring(const std::string& kind, int& p0) {
 bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv::Format fmt,
                    bool full, int p0, std::vector<int64_t> kpos_init) {
     constexpr int k_m = 8;
-    const std::array<uint8_t, k_m> tree_mask = {
-        0b00000001u, 0b00000011u, 0b00000101u, 0b00001011u,
-        0b00010011u, 0b00100101u, 0b01000101u, 0b10001011u,
+    const std::array<uint64_t, k_m> tree_mask = {
+        0b00000001ULL, 0b00000011ULL, 0b00000101ULL, 0b00001011ULL,
+        0b00010011ULL, 0b00100101ULL, 0b01000101ULL, 0b10001011ULL,
     };
     const std::array<int8_t, k_m> pos_delta = {0, 1, 1, 2, 2, 2, 2, 3};
     const std::vector<std::vector<int>> paths_list = {
@@ -448,7 +448,7 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
 
     DeviceArray<float> dproj(proj), dproj_f(followup_proj), dqs(q_scale), drs(r_scale),
         drp(rel_proj), dkc(kconv), dvc(vconv);
-    DeviceArray<uint8_t> d_tmask(std::vector<uint8_t>(tree_mask.begin(), tree_mask.end()));
+    DeviceArray<uint64_t> d_tmask(std::vector<uint64_t>(tree_mask.begin(), tree_mask.end()));
     DeviceArray<int8_t> d_pdelta(std::vector<int8_t>(pos_delta.begin(), pos_delta.end()));
 
     const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, k_m, rows, fmt);

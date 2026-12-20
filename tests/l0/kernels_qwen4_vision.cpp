@@ -1134,7 +1134,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
         h_spec.tokens[i] = 100 + i;
         h_spec.parent[i] = static_cast<int8_t>(i == 0 ? -1 : (i - 1));
         h_spec.depth[i] = static_cast<int8_t>(i);
-        h_spec.child_mask[i] = (i + 1 < k_nodes) ? static_cast<uint16_t>(1u << (i + 1)) : 0u;
+        h_spec.child_mask[i] = (i + 1 < k_nodes) ? (uint64_t{1} << (i + 1)) : 0ULL;
     }
     DeviceArray<kernels::TreeSpec> d_spec(std::vector<kernels::TreeSpec>{h_spec});
     DeviceArray<int64_t> d_pos(2);

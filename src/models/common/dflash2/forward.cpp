@@ -49,10 +49,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
         return inner_.emit_graph_draft_step(io, stream);
     }
 
-    void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
-                       int max_width) noexcept override {
+    void set_tree_config(const draft::TreeConfig& cfg) noexcept override {
         tree_wide_win_ = 8;
-        SuffixHybridMixin::set_tree_mode(enabled, tree_temp, depth_decay, max_width);
+        SuffixHybridMixin::set_tree_config(cfg);
     }
 
     void set_sampling(int32_t top_k, float top_p) noexcept override {
@@ -229,9 +228,9 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     p.host_count = -1;
     if (tree_mode_ && supports_tree_mode() && params_dev_ != nullptr) {
         p.tree_spec_dev = &params_dev_->tree_spec;
-        p.tree_spec_5_dev = &params_dev_->tree_spec_5;
+        p.tree_spec_evict_dev = &params_dev_->tree_spec_evict;
         p.tree_meta_dev = &params_dev_->tree_meta;
-        p.host_count = seppia::kernels::k_max_tree_nodes - 1;
+        p.host_count = 7;
     } else if (stochastic && params_dev_ != nullptr) {
         p.sparse_ids_dev = params_dev_->sparse_ids;
         p.sparse_probs_dev = params_dev_->sparse_probs;
@@ -724,7 +723,7 @@ draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stre
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
     draft::Proposal p = make_proposal(false);
     p.tree_spec_dev = nullptr;
-    p.tree_spec_5_dev = nullptr;
+    p.tree_spec_evict_dev = nullptr;
     p.tree_meta_dev = nullptr;
     p.count_dev = nullptr;
     p.host_count = count;
@@ -796,12 +795,11 @@ void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {
     sampling_top_p_ = top_p;
 }
 
-void DFlash2::set_tree_mode(bool enabled, float tree_temp, float depth_decay,
-                            int max_width) noexcept {
-    tree_mode_ = enabled && supports_tree_mode();
-    tree_temp_ = tree_temp;
-    tree_depth_decay_ = depth_decay;
-    tree_max_width_ = max_width;
+void DFlash2::set_tree_config(const draft::TreeConfig& cfg) noexcept {
+    tree_mode_ = cfg.enabled && supports_tree_mode();
+    tree_temp_ = cfg.temp;
+    tree_depth_decay_ = cfg.depth_decay;
+    tree_max_width_ = cfg.max_width;
 }
 
 void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
@@ -821,8 +819,7 @@ void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
 void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept {
     suffix_hint_ = {};
     if (match_len <= 0 || tokens.empty()) return;
-    const int n = std::min<int>(static_cast<int>(tokens.size()),
-                                seppia::kernels::k_max_tree_nodes - 1);
+    const int n = std::min<int>(static_cast<int>(tokens.size()), k_max_suffix_hint_tokens);
     suffix_hint_.match_len = match_len;
     suffix_hint_.count = n;
     for (int i = 0; i < n; ++i) {

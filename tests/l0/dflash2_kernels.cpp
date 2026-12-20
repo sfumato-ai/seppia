@@ -649,7 +649,14 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
     struct ProposeOut { std::vector<int32_t> toks; int32_t cnt = 0; seppia::kernels::TreeSpec tree{}; };
     auto run_propose = [&](DFlash2& df, bool tree_mode) {
         df.reset(ctx.stream.get());
-        df.set_tree_mode(tree_mode, 0.0f, 0.95f, 4);
+        df.set_tree_config(draft::TreeConfig{
+            .enabled = tree_mode,
+            .target_nodes = tree_mode ? 8 : 0,
+            .evict_nodes = tree_mode ? 5 : 0,
+            .temp = 0.0f,
+            .depth_decay = 0.95f,
+            .max_width = 4,
+        });
         df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
         const draft::Proposal p = df.propose(99, static_cast<int>(prompt_toks.size()), 0.0f, 42ULL, ctx.stream.get());
         ctx.sync();
@@ -714,7 +721,14 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         draft::Settings hs{}; hs.weights_path = tmp.path(); hs.weight_format = weights::DenseFormat::bf16; hs.host_codebooks = false;
         auto hybrid = make_hybrid_dflash2(hs, ctx.facts, true, tmp.path(), shared, 256, ctx.stream.get());
         hybrid->reset(ctx.stream.get());
-        hybrid->set_tree_mode(true, 1.25f, 0.95f, 4);
+        hybrid->set_tree_config(draft::TreeConfig{
+            .enabled = true,
+            .target_nodes = 8,
+            .evict_nodes = 5,
+            .temp = 1.25f,
+            .depth_decay = 0.95f,
+            .max_width = 4,
+        });
         std::vector<int32_t> rp;
         for (int i = 0; i < 40; ++i) rp.push_back(100 + i);
         for (int i = 0; i < 12; ++i) rp.push_back(100 + i);
@@ -1544,12 +1558,14 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
 
     const DeviceParams sharp_out = run_tree(sharp_dev);
     SEPPIA_TEST_EQ(sharp_out.tree_spec.num_nodes, 8);
-    SEPPIA_TEST_EQ(sharp_out.tree_spec_5.num_nodes, 5);
-    SEPPIA_TEST_EQ(sharp_out.tree_spec_5.tokens[0], k_anchor);
-    SEPPIA_TEST_EQ(sharp_out.tree_spec_5.parent[0], -1);
-    SEPPIA_TEST_CHECK(sharp_out.tree_meta.exp_tokens_5 >= 4.5f);
-    SEPPIA_TEST_CHECK(sharp_out.tree_meta.exp_tokens_8 > sharp_out.tree_meta.exp_tokens_5 + 2.0f);
-    SEPPIA_TEST_CHECK(sharp_out.tree_meta.depth7_prob > 0.85f);
+    SEPPIA_TEST_EQ(sharp_out.tree_spec_evict.num_nodes, 5);
+    SEPPIA_TEST_EQ(sharp_out.tree_spec_evict.tokens[0], k_anchor);
+    SEPPIA_TEST_EQ(sharp_out.tree_spec_evict.parent[0], -1);
+    SEPPIA_TEST_CHECK(sharp_out.tree_meta.probe_count >= 2);
+    SEPPIA_TEST_CHECK(sharp_out.tree_meta.probe_exp_tokens[0] >= 4.5f);
+    SEPPIA_TEST_CHECK(sharp_out.tree_meta.probe_exp_tokens[sharp_out.tree_meta.probe_count - 1] >
+                      sharp_out.tree_meta.probe_exp_tokens[0] + 2.0f);
+    SEPPIA_TEST_CHECK(sharp_out.tree_meta.deep_prob > 0.85f);
     SEPPIA_TEST_EQ(sharp_out.tree_meta.spine_len, 8);
     SEPPIA_TEST_EQ(sharp_out.tree_meta.spine_tokens[0], k_anchor);
     for (int s = 0; s < k_slots; ++s) {
@@ -1559,9 +1575,12 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
 
     const DeviceParams flat_out = run_tree(flat_dev);
     SEPPIA_TEST_EQ(flat_out.tree_spec.num_nodes, 8);
-    SEPPIA_TEST_EQ(flat_out.tree_spec_5.num_nodes, 5);
-    SEPPIA_TEST_CHECK(flat_out.tree_meta.exp_tokens_5 <= flat_out.tree_meta.exp_tokens_8 + 1e-5f);
-    SEPPIA_TEST_CHECK(flat_out.tree_meta.depth7_prob < 0.05f);
+    SEPPIA_TEST_EQ(flat_out.tree_spec_evict.num_nodes, 5);
+    SEPPIA_TEST_CHECK(flat_out.tree_meta.probe_count >= 2);
+    SEPPIA_TEST_CHECK(flat_out.tree_meta.probe_exp_tokens[0] <=
+                      flat_out.tree_meta.probe_exp_tokens[flat_out.tree_meta.probe_count - 1] +
+                          1e-5f);
+    SEPPIA_TEST_CHECK(flat_out.tree_meta.deep_prob < 0.05f);
 
     constexpr int k_blk = 8;
     constexpr int k_hq = 4;
@@ -1659,10 +1678,10 @@ void test_adversarial_sentinel_guards(const GpuContext& ctx) {
     DeviceArray<int32_t> draft_cnt(1);
     DeviceArray<float> draft_conf(k_slots);
 
-    BatchDeviceParams bp_h{};
-    bp_h.in.anchor_tokens[0] = -1;
-    bp_h.in.temperatures[0] = 0.0f;
-    DeviceArray<BatchDeviceParams> bp_dev(std::vector<BatchDeviceParams>{bp_h});
+    std::vector<BatchDeviceParams> bp_h(1);
+    bp_h[0].in.anchor_tokens[0] = -1;
+    bp_h[0].in.temperatures[0] = 0.0f;
+    DeviceArray<BatchDeviceParams> bp_dev(bp_h);
 
     for (bool use_i8 : {false, true}) {
         weights::Dense pred_w{};
@@ -1703,23 +1722,24 @@ void verify_tree_spec_invariants(const seppia::kernels::TreeSpec& ts, int expect
     SEPPIA_TEST_EQ(ts.tokens[0], anchor);
     SEPPIA_TEST_EQ(ts.parent[0], int8_t{-1});
     SEPPIA_TEST_EQ(ts.depth[0], int8_t{0});
-    SEPPIA_TEST_EQ(ts.attn_mask[0], uint8_t{1u});
+    SEPPIA_TEST_EQ(ts.attn_mask[0], uint64_t{1ULL});
 
-    std::array<uint8_t, seppia::kernels::k_max_tree_nodes> expected_child_mask{};
+    std::array<uint64_t, seppia::kernels::k_max_tree_nodes> expected_child_mask{};
+    int max_dep = 0;
     for (int i = 1; i < ts.num_nodes; ++i) {
         const int par = static_cast<int>(ts.parent[i]);
         SEPPIA_TEST_CHECK(par >= 0 && par < i);
         SEPPIA_TEST_EQ(static_cast<int>(ts.depth[i]), static_cast<int>(ts.depth[par]) + 1);
-        SEPPIA_TEST_EQ(ts.attn_mask[i], static_cast<uint8_t>(ts.attn_mask[par] | (1u << i)));
-        expected_child_mask[static_cast<std::size_t>(par)] |= static_cast<uint8_t>(1u << i);
+        if (static_cast<int>(ts.depth[i]) > max_dep) max_dep = static_cast<int>(ts.depth[i]);
+        SEPPIA_TEST_EQ(ts.attn_mask[i], ts.attn_mask[par] | (uint64_t{1} << i));
+        expected_child_mask[static_cast<std::size_t>(par)] |= (uint64_t{1} << i);
         for (int j = 1; j < i; ++j) {
             if (ts.parent[j] == ts.parent[i]) {
                 SEPPIA_TEST_CHECK(ts.tokens[j] != ts.tokens[i]);
             }
         }
-        SEPPIA_TEST_CHECK(ts.load_slot[i] < seppia::kernels::k_max_tree_stack);
-        SEPPIA_TEST_CHECK(ts.save_slot[i] < seppia::kernels::k_max_tree_stack);
     }
+    SEPPIA_TEST_EQ(ts.max_depth, max_dep);
     for (int i = 0; i < ts.num_nodes; ++i) {
         SEPPIA_TEST_EQ(ts.child_mask[i], expected_child_mask[static_cast<std::size_t>(i)]);
     }
@@ -1774,7 +1794,7 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
         for (int i = 0; i < k_slots; ++i) weak.tokens[i] = oov_suf[static_cast<std::size_t>(i)];
         const DeviceParams out = run_with_hint(weak);
         verify_tree_spec_invariants(out.tree_spec, 8, k_anchor);
-        verify_tree_spec_invariants(out.tree_spec_5, 5, k_anchor);
+        verify_tree_spec_invariants(out.tree_spec_evict, 5, k_anchor);
         for (int i = 1; i < out.tree_spec.num_nodes; ++i) {
             SEPPIA_TEST_CHECK(out.tree_spec.tokens[i] != oov_suf[0]);
         }
@@ -1787,7 +1807,7 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
         for (int i = 0; i < k_slots; ++i) hint.tokens[i] = oov_suf[static_cast<std::size_t>(i)];
         const DeviceParams out = run_with_hint(hint);
         verify_tree_spec_invariants(out.tree_spec, 8, k_anchor);
-        verify_tree_spec_invariants(out.tree_spec_5, 5, k_anchor);
+        verify_tree_spec_invariants(out.tree_spec_evict, 5, k_anchor);
 
         int cur = 0;
         int matched_depth = 0;
@@ -1823,7 +1843,7 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
         }
         const DeviceParams out = run_with_hint(in_topk);
         verify_tree_spec_invariants(out.tree_spec, 8, k_anchor);
-        verify_tree_spec_invariants(out.tree_spec_5, 5, k_anchor);
+        verify_tree_spec_invariants(out.tree_spec_evict, 5, k_anchor);
         bool found_boosted = false;
         for (int i = 1; i < out.tree_spec.num_nodes; ++i) {
             if (out.tree_spec.parent[i] == 0 && out.tree_spec.tokens[i] == in_topk.tokens[0]) {
@@ -2162,7 +2182,7 @@ void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
 
 void test_selector_tree_top32_and_slots(GpuContext& ctx) {
     Rng rng(1337);
-    constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
+    constexpr int k_nodes = 8;
     constexpr int k_slots = k_nodes - 1;
     const int block_slots = 15;
     const int top_k = 32;
@@ -2304,19 +2324,20 @@ void test_selector_tree_top32_and_slots(GpuContext& ctx) {
     DeviceArray<int32_t> bcand_dev(bcand);
     DeviceArray<float> bunary_dev(bunary);
     DeviceArray<uint16_t> bh_dev(to_bf16(bh_f));
-    BatchDeviceParams bp{};
-    bp.in.num_slots = num_slots;
-    bp.in.block_size = k_nodes;
-    bp.in.anchor_tokens[0] = anchor;
-    bp.in.anchor_tokens[1] = anchor;
-    bp.in.temperatures[0] = 0.0f;
-    bp.in.temperatures[1] = 0.0f;
-    DeviceArray<BatchDeviceParams> bp_dev(std::vector<BatchDeviceParams>{bp});
+    std::vector<BatchDeviceParams> bp_h(1);
+    bp_h[0].in.num_slots = num_slots;
+    bp_h[0].in.block_size = k_nodes;
+    bp_h[0].in.anchor_tokens[0] = anchor;
+    bp_h[0].in.anchor_tokens[1] = anchor;
+    bp_h[0].in.temperatures[0] = 0.0f;
+    bp_h[0].in.temperatures[1] = 0.0f;
+    DeviceArray<BatchDeviceParams> bp_dev(bp_h);
     dflash2::kernels::selector_tree_slots(bcand_dev.get(), bunary_dev.get(), bf16_c(bh_dev), pred_w,
                                           succ_w, bp_dev.get(), num_slots, k_slots, top_k, rank,
                                           0.0f, ctx.stream.get());
     ctx.sync();
-    const BatchDeviceParams bgot = bp_dev.download()[0];
+    const auto bgot_v = bp_dev.download();
+    const BatchDeviceParams& bgot = bgot_v[0];
     for (int bi = 0; bi < num_slots; ++bi) {
         SEPPIA_TEST_EQ(bgot.out.draft_counts[bi], k_slots);
         SEPPIA_TEST_EQ(bgot.out.slot_trees[bi].num_nodes, k_nodes);

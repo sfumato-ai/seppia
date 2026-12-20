@@ -1,4 +1,5 @@
 #include "kernels/gdn/gdn_device.cuh"
+#include "kernels/gdn/tree_plan.h"
 
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -32,8 +33,8 @@ constexpr int k_tree_tiles = 128 / k_tree_tile_rows;
 constexpr int k_tree_threads = k_tree_warps * 32;
 constexpr int k_tree_conv_channels = 3 * 128;
 constexpr std::size_t k_tree_dyn_smem_bytes =
-    static_cast<std::size_t>(k_max_tree_stack) * static_cast<std::size_t>(k_tree_warps) * 2 * 32 *
-    sizeof(float4);
+    static_cast<std::size_t>(k_gdn_max_tree_stack) * static_cast<std::size_t>(k_tree_warps) * 2 *
+    32 * sizeof(float4);
 
 template <int k_head_dim>
 struct SlotVecTraits;
@@ -1398,15 +1399,15 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
     __shared__ int64_t s_state_base;
     __shared__ float s_neg_a, s_dt_b;
     __shared__ SlotBankSmem s_bk;
-    __shared__ int s_prev_path[k_max_tree_nodes];
-    __shared__ int8_t s_gdn_anc[k_max_tree_nodes][3];
+    __shared__ int s_prev_path[k_gdn_max_tree_nodes];
+    __shared__ int8_t s_gdn_anc[k_gdn_max_tree_nodes][3];
     __shared__ uint64_t s_load_slots_u64, s_save_slots_u64;
-    __shared__ __align__(16) float s_q[k_max_tree_nodes][k_head_dim];
-    __shared__ __align__(16) float s_k[k_max_tree_nodes][k_head_dim];
-    __shared__ __align__(16) __nv_bfloat16 s_v[k_max_tree_nodes][k_head_dim];
-    __shared__ __align__(16) __nv_bfloat16 s_out[k_max_tree_nodes][k_head_dim];
-    __shared__ float s_decay[k_max_tree_nodes];
-    __shared__ float s_beta[k_max_tree_nodes];
+    __shared__ __align__(16) float s_q[k_gdn_max_tree_nodes][k_head_dim];
+    __shared__ __align__(16) float s_k[k_gdn_max_tree_nodes][k_head_dim];
+    __shared__ __align__(16) __nv_bfloat16 s_v[k_gdn_max_tree_nodes][k_head_dim];
+    __shared__ __align__(16) __nv_bfloat16 s_out[k_gdn_max_tree_nodes][k_head_dim];
+    __shared__ float s_decay[k_gdn_max_tree_nodes];
+    __shared__ float s_beta[k_gdn_max_tree_nodes];
     __shared__ V128PrevFoldSmem<k_deferred_fold> s_prev;
     extern __shared__ __align__(16) float4 sm_dyn[];
     auto* const sm_x = reinterpret_cast<float*>(sm_dyn);
@@ -1431,7 +1432,7 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
 
     pdl_wait_fenced(zero_opaque);
     const SlotInput s_in = slots[b];
-    const int n_tok = min(1 + s_in.draft_tokens, k_max_tree_nodes);
+    const int n_tok = min(1 + s_in.draft_tokens, k_gdn_max_tree_nodes);
     if (s_in.slot_id < 0 || n_tok <= 0) {
         pdl_launch_dependents();
         return;
@@ -1449,41 +1450,25 @@ conv1d_recurrent_deferred_norm_gated_slots_tree_128_kernel(
         s_n_tok = n_tok;
         s_state_base = static_cast<int64_t>(s_in.slot_id) * rec_slot_stride_elems +
                        static_cast<int64_t>(h) * state_head_stride;
-        const TreeSpec& ts = slot_trees[b];
-        const auto* ld32 = reinterpret_cast<const int32_t*>(ts.load_slot);
-        const auto* sv32 = reinterpret_cast<const int32_t*>(ts.save_slot);
-        s_load_slots_u64 =
-            static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(ld32))) |
-            (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(ld32 + 1))) << 32);
-        s_save_slots_u64 =
-            static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(sv32))) |
-            (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_dep_i32(sv32 + 1))) << 32);
-        for (int t = 0; t < k_max_tree_nodes; ++t) {
-            s_gdn_anc[t][0] = ts.gdn_anc[t][0];
-            s_gdn_anc[t][1] = ts.gdn_anc[t][1];
-            s_gdn_anc[t][2] = ts.gdn_anc[t][2];
-        }
+        uint64_t ld_u64 = 0ULL;
+        uint64_t sv_u64 = 0ULL;
+        derive_gdn_tree_plan_to(slot_trees[b], n_tok, ld_u64, sv_u64, s_gdn_anc);
+        s_load_slots_u64 = ld_u64;
+        s_save_slots_u64 = sv_u64;
         if constexpr (k_deferred_fold) {
             int raw_pa = 0;
             load_slot_banks_pdl(banks, s_in.slot_id, conv_slot_stride_elems, s_bk, raw_pa,
                                 s_prev_row0);
-            s_prev_acc = min(raw_pa, k_max_tree_nodes);
+            s_prev_acc = min(raw_pa, k_gdn_max_tree_nodes);
             if (banks.prev_slot_commits != nullptr) {
-                const auto* pc32 =
-                    reinterpret_cast<const int32_t*>(banks.prev_slot_commits + s_in.slot_id);
-                const uint32_t w0 = static_cast<uint32_t>(pdl_load_dep_i32(pc32 + 0));
-                const uint32_t w1 = static_cast<uint32_t>(pdl_load_dep_i32(pc32 + 1));
-                const uint32_t w2 = static_cast<uint32_t>(pdl_load_dep_i32(pc32 + 2));
-                s_prev_path[0] = static_cast<int>(static_cast<int8_t>((w0 >> 8) & 0xFFu));
-                s_prev_path[1] = static_cast<int>(static_cast<int8_t>((w0 >> 16) & 0xFFu));
-                s_prev_path[2] = static_cast<int>(static_cast<int8_t>((w0 >> 24) & 0xFFu));
-                s_prev_path[3] = static_cast<int>(static_cast<int8_t>((w1 >> 0) & 0xFFu));
-                s_prev_path[4] = static_cast<int>(static_cast<int8_t>((w1 >> 8) & 0xFFu));
-                s_prev_path[5] = static_cast<int>(static_cast<int8_t>((w1 >> 16) & 0xFFu));
-                s_prev_path[6] = static_cast<int>(static_cast<int8_t>((w1 >> 24) & 0xFFu));
-                s_prev_path[7] = static_cast<int>(static_cast<int8_t>((w2 >> 0) & 0xFFu));
+                const uint8_t* const path_ptr = reinterpret_cast<const uint8_t*>(
+                    banks.prev_slot_commits[s_in.slot_id].path);
+                for (int i = 0; i < k_gdn_max_tree_nodes; ++i) {
+                    s_prev_path[i] = static_cast<int>(
+                        static_cast<int8_t>(pdl_load_gpu_relaxed_u8(path_ptr + i)));
+                }
             } else {
-                for (int i = 0; i < k_max_tree_nodes; ++i) s_prev_path[i] = i;
+                for (int i = 0; i < k_gdn_max_tree_nodes; ++i) s_prev_path[i] = i;
             }
         }
     }
@@ -2037,6 +2022,8 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
         SEPPIA_CHECK(shape.conv_k == 4 && aligned,
                      "gdn::conv1d_recurrent_deferred_norm_gated_slots(tree): requires conv_k=4 "
                      "and aligned buffers");
+        SEPPIA_CHECK(total_rows <= bucket_slots * k_gdn_max_tree_nodes,
+                     "gdn::conv1d_recurrent_deferred_norm_gated_slots(tree): exceeds 8 nodes/slot");
         (void)head_counters;
         const DeferredBanks empty_banks{};
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
@@ -2139,6 +2126,9 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     const bool use_pdl = pdl_device_enabled();
     const bool evict = !shape.persist_state_l2;
     if (slot_trees != nullptr) {
+        SEPPIA_CHECK(total_rows <= bucket_slots * k_gdn_max_tree_nodes,
+                     "gdn::conv1d_recurrent_deferred_norm_gated_slots(banks,tree): exceeds 8 "
+                     "nodes/slot");
         for_bools(
             [&](auto tiled_c, auto q8_c, auto evict_c) {
                 CUDA_CHECK(pdl_launch(

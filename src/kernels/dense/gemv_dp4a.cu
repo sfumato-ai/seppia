@@ -915,7 +915,7 @@ void launch_dp4a_or_tile_proj(const weights::Dense& w, int m, const void* xin_bf
 
 void launch_dp4a_or_tile_conv(const weights::Dense& w, int m, const void* x_bf16,
                               const float* conv_w, float* conv_state, float* out,
-                              float* conv_hist, const uint8_t* tree_mask, int sms, bool use_pdl,
+                              float* conv_hist, const uint64_t* tree_mask, int sms, bool use_pdl,
                               bool use_l2, Stream stream) {
     dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
         constexpr int k_m = std::decay_t<decltype(mc)>::value;

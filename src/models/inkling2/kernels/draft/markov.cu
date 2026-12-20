@@ -896,7 +896,7 @@ __global__ void __launch_bounds__(256, 2)
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             for (int i = 0; i < k_block_tokens; ++i) {
                 sh_tp.tokens[i] = tw->node_tok[i];
-                sh_tp.mask[i] = tw->node_mask[i];
+                sh_tp.mask[i] = static_cast<uint64_t>(tw->node_mask[i]);
                 sh_tp.pos_delta[i] = tw->node_depth[i];
                 sh_tp.parent[i] = tw->node_parent[i];
                 sh_tp.reach_prob[i] = tw->node_reach[i];
@@ -939,7 +939,7 @@ __global__ void __launch_bounds__(256, 2)
                 __syncthreads();
                 if (t == 0) {
                     tree_out->tokens[0] = p->anchor;
-                    tree_out->mask[0] = 1u;
+                    tree_out->mask[0] = 1ULL;
                     tree_out->pos_delta[0] = 0;
                     tree_out->parent[0] = -1;
                     tree_out->reach_prob[0] = 1.0f;
@@ -948,7 +948,7 @@ __global__ void __launch_bounds__(256, 2)
                     while (lead < k_gamma && confidences[lead] > th) ++lead;
                     for (int i = 0; i < k_gamma; ++i) {
                         tree_out->tokens[i + 1] = tokens[i];
-                        tree_out->mask[i + 1] = static_cast<uint8_t>((1u << (i + 2)) - 1u);
+                        tree_out->mask[i + 1] = (uint64_t{1} << (i + 2)) - 1ULL;
                         tree_out->pos_delta[i + 1] = static_cast<int8_t>(i + 1);
                         tree_out->parent[i + 1] = static_cast<int8_t>(i);
                         tree_out->reach_prob[i + 1] = confidences[i];

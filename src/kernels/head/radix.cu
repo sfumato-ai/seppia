@@ -594,7 +594,7 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
     const float softcap = params.softcap;
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
 
-    if (rows <= k_fast_max_rows) {
+    if (rows <= k_split_fast_max_rows) {
         const WorkspaceView wv = bind_workspace_view(ws, rows);
         const int parts = fast_parts_for(rows);
         const dim3 grid(static_cast<unsigned>(parts), static_cast<unsigned>(rows));
@@ -644,7 +644,7 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
     const float softcap = params.softcap;
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
 
-    if (rows <= k_fast_max_rows) {
+    if (rows <= k_split_fast_max_rows) {
         const WorkspaceView wv = bind_workspace_view(ws, rows);
         const uint32_t* thr = nullptr;
         if (!plain_sampling(params, vocab)) {

@@ -647,7 +647,7 @@ TreeSuffixPlan plan_tree_suffix(const draft::SuffixIndex& suffix, int tree_wide_
     TreeSuffixPlan plan{};
     const int wide_cap = static_cast<int>(
         std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(std::max(0, wide_max_tokens))));
-    constexpr int k_hint_cap = seppia::kernels::k_max_tree_nodes - 1;
+    constexpr int k_hint_cap = k_max_suffix_hint_tokens;
     const int probe_cap =
         (wide_cap >= 15)
             ? std::min(wide_cap, draft::k_suffix_wide_max_tokens)

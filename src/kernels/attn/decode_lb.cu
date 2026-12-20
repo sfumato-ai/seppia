@@ -7,7 +7,7 @@ namespace seppia::kernels::attn::detail {
 namespace {
 
 struct LbParams : DecodeBaseParams {
-    const uint8_t* tree_mask;
+    const uint64_t* tree_mask;
     const int8_t* pos_delta;
 };
 

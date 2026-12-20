@@ -1197,45 +1197,30 @@ bool test_conv1d_recurrent_deferred_norm_gated_q8(const GpuContext& ctx, Rng& rn
     bool ok = true;
     auto make_branch_tree = [](int num_nodes) {
         kernels::TreeSpec ts = kernels::make_linear_tree_spec(num_nodes);
-        if (num_nodes >= 4) {
-            ts.parent[2] = 0;
-            ts.depth[2] = 1;
-            ts.load_slot[2] = 0;
-            ts.save_slot[0] = 0;
-            ts.gdn_anc[2][0] = -2;
-            ts.gdn_anc[2][1] = -1;
-            ts.gdn_anc[2][2] = 0;
-            ts.parent[3] = 2;
-            ts.depth[3] = 2;
-            ts.gdn_anc[3][0] = -1;
-            ts.gdn_anc[3][1] = 0;
-            ts.gdn_anc[3][2] = 2;
-        }
-        if (num_nodes == 8) {
-            ts.parent[4] = 1;
-            ts.depth[4] = 2;
-            ts.load_slot[4] = 1;
-            ts.save_slot[1] = 1;
-            ts.gdn_anc[4][0] = -1;
-            ts.gdn_anc[4][1] = 0;
-            ts.gdn_anc[4][2] = 1;
-            ts.parent[5] = 4;
-            ts.depth[5] = 3;
-            ts.gdn_anc[5][0] = 0;
-            ts.gdn_anc[5][1] = 1;
-            ts.gdn_anc[5][2] = 4;
-            ts.parent[6] = 2;
-            ts.depth[6] = 2;
-            ts.load_slot[6] = 2;
-            ts.save_slot[2] = 2;
-            ts.gdn_anc[6][0] = -1;
-            ts.gdn_anc[6][1] = 0;
-            ts.gdn_anc[6][2] = 2;
-            ts.parent[7] = 6;
-            ts.depth[7] = 3;
-            ts.gdn_anc[7][0] = 0;
-            ts.gdn_anc[7][1] = 2;
-            ts.gdn_anc[7][2] = 6;
+        auto set_parents = [&](std::initializer_list<int8_t> pars) {
+            ts = kernels::TreeSpec{};
+            ts.num_nodes = static_cast<int>(pars.size());
+            int idx = 0;
+            int max_dep = 0;
+            for (int8_t p : pars) {
+                ts.parent[idx] = p;
+                if (idx == 0) {
+                    ts.depth[0] = 0;
+                    ts.attn_mask[0] = 1ULL;
+                } else {
+                    ts.depth[idx] = static_cast<int8_t>(ts.depth[p] + 1);
+                    ts.attn_mask[idx] = ts.attn_mask[p] | (uint64_t{1} << idx);
+                    ts.child_mask[p] |= (uint64_t{1} << idx);
+                    if (ts.depth[idx] > max_dep) max_dep = ts.depth[idx];
+                }
+                ++idx;
+            }
+            ts.max_depth = max_dep;
+        };
+        if (num_nodes == 4) {
+            set_parents({-1, 0, 0, 2});
+        } else if (num_nodes == 8) {
+            set_parents({-1, 0, 1, 2, 1, 4, 0, 6});
         }
         return ts;
     };
@@ -2048,31 +2033,26 @@ void run_bench(GpuContext& ctx) {
     DeviceArray<float> d_ds_b(std::size_t{32} * s.v_heads * 4 * 2);
     DeviceArray<int32_t> d_cnt_b(std::vector<int32_t>(std::size_t{8} * s.v_heads, 0));
 
-    kernels::TreeSpec h_tree = kernels::make_linear_tree_spec(8);
-    h_tree.parent[4] = 1;
-    h_tree.depth[4] = 2;
-    h_tree.load_slot[4] = 0;
-    h_tree.save_slot[1] = 0;
-    h_tree.gdn_anc[4][0] = -1;
-    h_tree.gdn_anc[4][1] = 0;
-    h_tree.gdn_anc[4][2] = 1;
-    h_tree.parent[5] = 4;
-    h_tree.depth[5] = 3;
-    h_tree.gdn_anc[5][0] = 0;
-    h_tree.gdn_anc[5][1] = 1;
-    h_tree.gdn_anc[5][2] = 4;
-    h_tree.parent[6] = 2;
-    h_tree.depth[6] = 3;
-    h_tree.load_slot[6] = 1;
-    h_tree.save_slot[2] = 1;
-    h_tree.gdn_anc[6][0] = 0;
-    h_tree.gdn_anc[6][1] = 1;
-    h_tree.gdn_anc[6][2] = 2;
-    h_tree.parent[7] = 6;
-    h_tree.depth[7] = 4;
-    h_tree.gdn_anc[7][0] = 1;
-    h_tree.gdn_anc[7][1] = 2;
-    h_tree.gdn_anc[7][2] = 6;
+    kernels::TreeSpec h_tree{};
+    {
+        const std::array<int8_t, 8> pars = {-1, 0, 1, 2, 1, 4, 0, 6};
+        h_tree.num_nodes = 8;
+        int max_dep = 0;
+        for (int i = 0; i < 8; ++i) {
+            h_tree.parent[i] = pars[static_cast<std::size_t>(i)];
+            if (i == 0) {
+                h_tree.depth[0] = 0;
+                h_tree.attn_mask[0] = 1ULL;
+            } else {
+                const int p = h_tree.parent[i];
+                h_tree.depth[i] = static_cast<int8_t>(h_tree.depth[p] + 1);
+                h_tree.attn_mask[i] = h_tree.attn_mask[p] | (uint64_t{1} << i);
+                h_tree.child_mask[p] |= (uint64_t{1} << i);
+                if (h_tree.depth[i] > max_dep) max_dep = h_tree.depth[i];
+            }
+        }
+        h_tree.max_depth = max_dep;
+    }
     DeviceArray<kernels::TreeSpec> d_tree(std::vector<kernels::TreeSpec>{h_tree});
 
     const auto* qkv_raw_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_b.get());
@@ -2407,31 +2387,26 @@ void run_gdn_roofline_matrix(const GpuContext& ctx) {
     d_ba.poison(0x3c, ctx.stream.get());
     d_z.poison(0x3c, ctx.stream.get());
 
-    kernels::TreeSpec h_tree = kernels::make_linear_tree_spec(8);
-    h_tree.parent[4] = 1;
-    h_tree.depth[4] = 2;
-    h_tree.load_slot[4] = 0;
-    h_tree.save_slot[1] = 0;
-    h_tree.gdn_anc[4][0] = -1;
-    h_tree.gdn_anc[4][1] = 0;
-    h_tree.gdn_anc[4][2] = 1;
-    h_tree.parent[5] = 4;
-    h_tree.depth[5] = 3;
-    h_tree.gdn_anc[5][0] = 0;
-    h_tree.gdn_anc[5][1] = 1;
-    h_tree.gdn_anc[5][2] = 4;
-    h_tree.parent[6] = 2;
-    h_tree.depth[6] = 3;
-    h_tree.load_slot[6] = 1;
-    h_tree.save_slot[2] = 1;
-    h_tree.gdn_anc[6][0] = 0;
-    h_tree.gdn_anc[6][1] = 1;
-    h_tree.gdn_anc[6][2] = 2;
-    h_tree.parent[7] = 6;
-    h_tree.depth[7] = 4;
-    h_tree.gdn_anc[7][0] = 1;
-    h_tree.gdn_anc[7][1] = 2;
-    h_tree.gdn_anc[7][2] = 6;
+    kernels::TreeSpec h_tree{};
+    {
+        const std::array<int8_t, 8> pars = {-1, 0, 1, 2, 1, 4, 0, 6};
+        h_tree.num_nodes = 8;
+        int max_dep = 0;
+        for (int i = 0; i < 8; ++i) {
+            h_tree.parent[i] = pars[static_cast<std::size_t>(i)];
+            if (i == 0) {
+                h_tree.depth[0] = 0;
+                h_tree.attn_mask[0] = 1ULL;
+            } else {
+                const int p = h_tree.parent[i];
+                h_tree.depth[i] = static_cast<int8_t>(h_tree.depth[p] + 1);
+                h_tree.attn_mask[i] = h_tree.attn_mask[p] | (uint64_t{1} << i);
+                h_tree.child_mask[p] |= (uint64_t{1} << i);
+                if (h_tree.depth[i] > max_dep) max_dep = h_tree.depth[i];
+            }
+        }
+        h_tree.max_depth = max_dep;
+    }
     DeviceArray<kernels::TreeSpec> d_tree(std::vector<kernels::TreeSpec>{h_tree});
 
     const auto* qkv_raw_p = reinterpret_cast<const __nv_bfloat16*>(d_qkv_raw.get());
@@ -2559,53 +2534,22 @@ kernels::TreeSpec build_dfs_tree_spec(const std::vector<int8_t>& parent) {
     const int n = static_cast<int>(parent.size());
     kernels::TreeSpec ts{};
     ts.num_nodes = n;
-    for (int i = 0; i < kernels::k_max_tree_nodes; ++i) {
-        ts.parent[i] = -1;
-        ts.load_slot[i] = -1;
-        ts.save_slot[i] = -1;
-    }
-    std::array<int, kernels::k_max_tree_nodes> rem{};
+    for (int i = 0; i < kernels::k_max_tree_nodes; ++i) ts.parent[i] = -1;
+    int max_dep = 0;
     for (int i = 0; i < n; ++i) {
         ts.parent[i] = parent[static_cast<std::size_t>(i)];
         if (i == 0) {
             ts.depth[0] = 0;
-            ts.attn_mask[0] = 1u;
+            ts.attn_mask[0] = 1ULL;
         } else {
             const int p = ts.parent[i];
             ts.depth[i] = static_cast<int8_t>(ts.depth[p] + 1);
-            ts.attn_mask[i] = static_cast<uint8_t>(ts.attn_mask[p] | (1u << i));
-            ts.child_mask[p] |= static_cast<uint8_t>(1u << i);
-            ++rem[static_cast<std::size_t>(p)];
-        }
-        int cur = i;
-        int prev_cnt = 0;
-        for (int k = 2; k >= 0; --k) {
-            if (cur >= 0) cur = ts.parent[cur];
-            if (cur >= 0) {
-                ts.gdn_anc[i][k] = static_cast<int8_t>(cur);
-            } else {
-                ++prev_cnt;
-                ts.gdn_anc[i][k] = static_cast<int8_t>(-prev_cnt);
-            }
+            ts.attn_mask[i] = ts.attn_mask[p] | (uint64_t{1} << i);
+            ts.child_mask[p] |= (uint64_t{1} << i);
+            if (ts.depth[i] > max_dep) max_dep = ts.depth[i];
         }
     }
-    std::array<int, kernels::k_max_tree_stack> stack_node{};
-    std::array<int, kernels::k_max_tree_stack> stack_rem{};
-    int sp = 0;
-    for (int c = 0; c < n; ++c) {
-        if (c > 0 && ts.parent[c] != c - 1) {
-            int slot = sp - 1;
-            while (slot >= 0 && stack_node[static_cast<std::size_t>(slot)] != ts.parent[c]) --slot;
-            ts.load_slot[c] = static_cast<int8_t>(slot);
-            if (--stack_rem[static_cast<std::size_t>(slot)] == 0) sp = slot;
-        }
-        if (rem[static_cast<std::size_t>(c)] > 1) {
-            ts.save_slot[c] = static_cast<int8_t>(sp);
-            stack_node[static_cast<std::size_t>(sp)] = c;
-            stack_rem[static_cast<std::size_t>(sp)] = rem[static_cast<std::size_t>(c)] - 1;
-            ++sp;
-        }
-    }
+    ts.max_depth = max_dep;
     return ts;
 }
 
@@ -3214,6 +3158,38 @@ bool test_prefill_conv_and_out_norm_quant(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_gdn_tree_bounds_throw(GpuContext& ctx) {
+    bool threw_conv = false;
+    bool threw_fused = false;
+    kernels::TreeSpec h_ts = kernels::make_linear_tree_spec(9);
+    DeviceArray<kernels::TreeSpec> d_ts(std::vector<kernels::TreeSpec>{h_ts});
+    DeviceArray<uint16_t> d_buf(16);
+    DeviceArray<float> d_f(16);
+    DeviceArray<int32_t> d_i(16);
+    const gdn::Shape s{
+        .k_heads = 4, .v_heads = 4, .head_dim = 128, .conv_k = 4, .rms_eps = 1e-6f};
+    const auto* bf = reinterpret_cast<const __nv_bfloat16*>(d_buf.get());
+    auto* bf_mut = reinterpret_cast<__nv_bfloat16*>(d_buf.get());
+    try {
+        gdn::conv1d_silu_deferred(bf, 64, d_f.get(), d_f.get(), bf_mut, bf_mut, 9, 64, 4,
+                                  d_ts.get(), ctx.stream.get());
+    } catch (const std::exception&) {
+        threw_conv = true;
+    }
+    try {
+        gdn::conv1d_recurrent_deferred_norm_gated_q8(
+            s, bf, 64, d_f.get(), d_f.get(), bf_mut, bf_mut, bf, bf, d_f.get(), d_f.get(), true,
+            d_f.get(), bf, 64, d_f.get(), bf_mut, d_i.get(), d_f.get(), d_i.get(), 9, d_ts.get(),
+            ctx.stream.get());
+    } catch (const std::exception&) {
+        threw_fused = true;
+    }
+    const bool ok = threw_conv && threw_fused;
+    std::printf("%s gdn_tree_bounds_throw (tokens=9 > k_gdn_max_tree_nodes)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3247,6 +3223,7 @@ int main(int argc, char** argv) {
         ok &= test_conv1d_recurrent_deferred_norm_gated_slots_tree(ctx, rng);
         ok &= test_prefill_conv_and_out_norm_quant(ctx, rng);
         ok &= test_l2_persist_raii(ctx);
+        ok &= test_gdn_tree_bounds_throw(ctx);
         SEPPIA_TEST_CHECK(ok);
         if (bench) run_bench(ctx);
     });

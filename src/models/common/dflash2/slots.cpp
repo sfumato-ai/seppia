@@ -670,7 +670,7 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
 
     const int exec_slots = bucket_batch_slots(active_slot_count, slot_count_);
     bool want_tree = supports_tree_mode() && exec_slots <= seppia::kernels::k_max_batch_tree_slots;
-    int min_req_nodes = std::min(seppia::kernels::k_max_tree_nodes, cfg_.block_size);
+    int min_req_nodes = std::min(8, cfg_.block_size);
     for (int batch_idx = 0; want_tree && batch_idx < active_slot_count; ++batch_idx) {
         const draft::ProposeSlot& req =
             slots[static_cast<std::size_t>(valid_indices[static_cast<std::size_t>(batch_idx)])];

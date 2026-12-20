@@ -646,27 +646,31 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     }
 
     {
-        const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
-                                     static_cast<std::size_t>(state_->bitmask_stride_words) *
-                                     sizeof(uint32_t);
-        const std::size_t pen_host_off = math::align_up(4096 + bm_bytes, k_align_bytes);
-        const std::size_t io_bytes = pen_host_off + penalty_host_bytes();
+        const std::size_t bm_words = static_cast<std::size_t>(k_max_decode_m) *
+                                     static_cast<std::size_t>(state_->bitmask_stride_words);
+        auto layout_io = [&](Bump& b) {
+            state_->host_tree_meta_pinned = b.alloc<draft::TreeDraftMeta>(1, k_align_bytes);
+            state_->host_out_token_pinned = b.alloc<int32_t>(1, k_align_bytes);
+            state_->host_accept_pinned = b.alloc<kernels::head::AcceptResult>(1, k_align_bytes);
+            state_->host_draft_count_pinned = b.alloc<int32_t>(1, k_align_bytes);
+            state_->host_draft_tokens_pinned =
+                b.alloc<int32_t>(static_cast<std::size_t>(k_max_step_rows), k_align_bytes);
+            state_->host_ple_prev_ring = b.alloc<int32_t>(512, k_align_bytes);
+            state_->host_bitmask_pinned = b.alloc<uint32_t>(bm_words, k_align_bytes);
+            return b.alloc<std::byte>(penalty_host_bytes(), k_align_bytes);
+        };
+        Bump measure = Bump::measure();
+        (void)layout_io(measure);
+        const std::size_t io_bytes = measure.used_bytes(k_align_bytes);
         auto pinned = cuda::try_pin(io_bytes);
         if (!pinned) {
             perf::state().note("unpinned_host", "qwen4: decode IO buffer fell back to pageable");
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
-        std::byte* p = state_->io_pinned.data();
-        static_assert(sizeof(draft::TreeDraftMeta) <= 128);
-        state_->host_tree_meta_pinned = reinterpret_cast<draft::TreeDraftMeta*>(p);
-        state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
-        state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
-        state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
-        state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
-        state_->host_ple_prev_ring = reinterpret_cast<int32_t*>(p + 2048);
+        Bump bind = Bump::over(state_->io_pinned.data(), io_bytes);
+        std::byte* pen_ptr = layout_io(bind);
         state_->ple_prev_ring_slot = 0;
-        state_->host_bitmask_pinned = reinterpret_cast<uint32_t*>(p + 4096);
-        bind_penalty_host(p + pen_host_off, state_->penalty_buf);
+        bind_penalty_host(pen_ptr, state_->penalty_buf);
     }
 
     if (state_->has_ple) {

@@ -1075,7 +1075,7 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, const Batc
         (key.mode == StepKind::solo_verify_only || key.mode == StepKind::solo_drafter_mega);
     const bool is_solo_mega = (key.mode == StepKind::solo_drafter_mega);
     const kernels::TreeSpec* const solo_tree_spec =
-        (is_solo_mega && tokens <= kernels::k_max_tree_nodes) ? state_->dev_tree_spec : nullptr;
+        (is_solo_mega && tokens <= k_qwen35_max_tree_nodes) ? state_->dev_tree_spec : nullptr;
 
     auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto x_norm = c.alloc<__nv_bfloat16>(tokens, hidden);

@@ -1810,10 +1810,11 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
         const int32_t pred = solo_sample_cdf_topk(ids, probs, eff_k, u);
         emitted_out[accepted] = pred;
         int next_c = -1;
-        uint32_t cm = (pred >= 0) ? static_cast<uint32_t>(tree_spec->child_mask[cur]) : 0u;
-        while (cm != 0u) {
-            const int c = __ffs(static_cast<int>(cm)) - 1;
-            cm &= (cm - 1u);
+        uint64_t cm = (pred >= 0) ? (tree_spec->child_mask[cur] & kernels::prefix_bitmask_u64(n_nodes))
+                                  : 0ULL;
+        while (cm != 0ULL) {
+            const int c = __ffsll(static_cast<long long>(cm)) - 1;
+            cm &= (cm - 1ULL);
             if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
                 next_c = c;
                 break;
@@ -1968,21 +1969,29 @@ patch_batch_tree_specs_kernel(int32_t* __restrict__ batch_tokens,
     const kernels::TreeSpec* const src_trees = *src_trees_ptr_dev;
     if (src_trees == nullptr) return;
     const int lane = static_cast<int>(threadIdx.x);
-    constexpr int k_words = static_cast<int>(sizeof(kernels::TreeSpec) / sizeof(uint32_t));
+    constexpr int k_vecs = static_cast<int>(sizeof(kernels::TreeSpec) / sizeof(uint4));
     for (int b = 0; b < bucket_slots; ++b) {
         const int src_idx = static_cast<int>(src_slot_idx_dev[b]);
         if (src_idx < 0) continue;
         const kernels::SlotInput s = slots_dev[b];
         if (s.slot_id < 0) continue;
-        const auto* const src_u32 = reinterpret_cast<const uint32_t*>(src_trees + src_idx);
-        auto* const dst_u32 = reinterpret_cast<uint32_t*>(dst_trees + b);
-        for (int w = lane; w < k_words; w += 32) dst_u32[w] = src_u32[w];
+        const auto* const src_u4 = reinterpret_cast<const uint4*>(src_trees + src_idx);
+        auto* const dst_u4 = reinterpret_cast<uint4*>(dst_trees + b);
+        for (int w = lane; w < k_vecs; w += 32) dst_u4[w] = src_u4[w];
         __syncwarp();
         if (lane == 0) {
             const int n_nodes = max(
                 1, min(dst_trees[b].num_nodes,
                        min(1 + max(0, s.draft_tokens), kernels::k_max_tree_nodes)));
             dst_trees[b].num_nodes = n_nodes;
+            const uint64_t keep_mask = kernels::prefix_bitmask_u64(n_nodes);
+            int max_dep = 0;
+            for (int j = 0; j < n_nodes; ++j) {
+                dst_trees[b].child_mask[j] &= keep_mask;
+                dst_trees[b].attn_mask[j] &= keep_mask;
+                max_dep = max(max_dep, static_cast<int>(dst_trees[b].depth[j]));
+            }
+            dst_trees[b].max_depth = max_dep;
             if (s.offset_rows >= 0 && s.offset_rows < max_rows) {
                 dst_trees[b].tokens[0] = batch_tokens[s.offset_rows];
             }

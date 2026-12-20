@@ -1044,7 +1044,8 @@ void compact_taps_rows_bf16(const void* src_taps_bf16, void* dst_taps_bf16,
                  "compact_taps_rows_bf16: null pointer");
     SEPPIA_CHECK(row_elems > 0 && (row_elems % 4) == 0,
                  "compact_taps_rows_bf16: row_elems must be positive multiple of 4");
-    compact_taps_rows_bf16_kernel<<<static_cast<unsigned>(kernels::k_max_tree_nodes), 256, 0,
+    constexpr int k_nemochonk_max_tree_nodes = 8;
+    compact_taps_rows_bf16_kernel<<<static_cast<unsigned>(k_nemochonk_max_tree_nodes), 256, 0,
                                     static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint2*>(src_taps_bf16), static_cast<uint2*>(dst_taps_bf16), commit_dev,
         row_elems >> 2);

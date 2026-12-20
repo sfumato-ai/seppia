@@ -1,5 +1,6 @@
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_dequant.cuh"
+#include "models/qwen4/kernels/ple_tree.h"
 #include "models/common/hybrid/kernels/device.cuh"
 
 #include "core/check.h"
@@ -49,12 +50,13 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
                                        const kernels::SlotInput* __restrict__ slots,
                                        const kernels::TreeSpec* __restrict__ slot_trees,
                                        int channels, uint32_t zero_opaque) {
-    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    const int tx = static_cast<int>(threadIdx.x);
+    const int c = static_cast<int>(blockIdx.x) * k_threads + tx;
     const int b = static_cast<int>(blockIdx.y);
 
     kernels::pdl_wait_fenced(zero_opaque);
     const kernels::SlotInput s = slots[b];
-    if (s.slot_id < 0 || c >= channels) {
+    if (s.slot_id < 0) {
         kernels::pdl_launch_dependents();
         return;
     }
@@ -62,16 +64,33 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
     const int n_tok = 1 + s.draft_tokens;
     const int64_t ch = static_cast<int64_t>(channels);
     const float* const st = state_base + static_cast<int64_t>(s.slot_id) * state_slot_stride_elems;
-    const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
-    const float w1 = conv_w[static_cast<int64_t>(c) * 4 + 1];
-    const float w2 = conv_w[static_cast<int64_t>(c) * 4 + 2];
-    const float w3 = conv_w[static_cast<int64_t>(c) * 4 + 3];
 
     if constexpr (k_tree) {
-        __shared__ float s_hist[9 + kernels::k_max_tree_nodes][k_threads];
-        const int tx = static_cast<int>(threadIdx.x);
-        const kernels::TreeSpec& ts = slot_trees[b];
-        const int nt = min(n_tok, kernels::k_max_tree_nodes);
+        __shared__ float s_hist[9 + k_qwen4_max_tree_nodes][k_threads];
+        __shared__ int8_t s_par[k_qwen4_max_tree_nodes];
+        __shared__ int8_t s_ple_anc[k_qwen4_max_tree_nodes][3];
+        const int nt = min(n_tok, k_qwen4_max_tree_nodes);
+        if (tx == 0) {
+            const kernels::TreeSpec& ts = slot_trees[b];
+            for (int t = 0; t < nt; ++t) {
+                s_par[t] = (t == 0)
+                               ? int8_t{-1}
+                               : static_cast<int8_t>(kernels::pdl_load_gpu_relaxed_u8(
+                                     reinterpret_cast<const uint8_t*>(&ts.parent[t])));
+            }
+            for (int t = 0; t < nt; ++t) {
+                resolve_ple_anc(s_par, t, s_ple_anc[t]);
+            }
+        }
+        __syncthreads();
+        if (c >= channels) {
+            kernels::pdl_launch_dependents();
+            return;
+        }
+        const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
+        const float w1 = conv_w[static_cast<int64_t>(c) * 4 + 1];
+        const float w2 = conv_w[static_cast<int64_t>(c) * 4 + 2];
+        const float w3 = conv_w[static_cast<int64_t>(c) * 4 + 3];
 #pragma unroll
         for (int i = 0; i < 9; ++i) s_hist[i][tx] = st[i * ch + c];
         for (int t = 0; t < nt; ++t) {
@@ -80,9 +99,9 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
             if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
             const float xt = __bfloat162float(x_raw);
             s_hist[9 + t][tx] = xt;
-            const float a0 = s_hist[static_cast<int>(ts.ple_anc[t][0]) + 9][tx];
-            const float a1 = s_hist[static_cast<int>(ts.ple_anc[t][1]) + 9][tx];
-            const float a2 = s_hist[static_cast<int>(ts.ple_anc[t][2]) + 9][tx];
+            const float a0 = s_hist[static_cast<int>(s_ple_anc[t][0]) + 9][tx];
+            const float a1 = s_hist[static_cast<int>(s_ple_anc[t][1]) + 9][tx];
+            const float a2 = s_hist[static_cast<int>(s_ple_anc[t][2]) + 9][tx];
             const float acc = fmaf(w3, xt, fmaf(w2, a2, fmaf(w1, a1, w0 * a0)));
             const float gv = __bfloat162float(gated_val[off]);
             const float h = __bfloat162float(hc_state[off]);
@@ -90,6 +109,14 @@ ple_dilated_conv_deferred_slots_kernel(const __nv_bfloat16* __restrict__ x_norm,
         }
     } else {
         (void)slot_trees;
+        if (c >= channels) {
+            kernels::pdl_launch_dependents();
+            return;
+        }
+        const float w0 = conv_w[static_cast<int64_t>(c) * 4 + 0];
+        const float w1 = conv_w[static_cast<int64_t>(c) * 4 + 1];
+        const float w2 = conv_w[static_cast<int64_t>(c) * 4 + 2];
+        const float w3 = conv_w[static_cast<int64_t>(c) * 4 + 3];
         float s0 = st[0 * ch + c];
         float s1 = st[1 * ch + c];
         float s2 = st[2 * ch + c];

@@ -448,8 +448,8 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
     if (slot_trees != nullptr) {
         const TreeSpec& ts = slot_trees[b];
         const int n_nodes = max(1, min(ts.num_nodes, min(1 + draft_count, k_max_tree_nodes)));
-        uint64_t path_u64 = 0ULL;
         out_errors[b] = SlotError::none;
+        if (out_commits != nullptr) out_commits[b] = SlotTreeCommit{};
         int cur = 0;
         int emitted = 0;
         while (cur >= 0 && cur < n_nodes && emitted < n_nodes) {
@@ -473,14 +473,16 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
                     return;
                 }
             }
-            path_u64 |= (static_cast<uint64_t>(static_cast<uint8_t>(cur)) << (emitted * 8));
+            if (out_commits != nullptr) {
+                out_commits[b].path[emitted] = static_cast<int8_t>(cur);
+            }
             out_tokens[r0 + emitted] = target_id;
             ++emitted;
             int next_c = -1;
-            uint32_t cm = static_cast<uint32_t>(ts.child_mask[cur]);
-            while (cm != 0u) {
-                const int c = __ffs(static_cast<int>(cm)) - 1;
-                cm &= (cm - 1u);
+            uint64_t cm = ts.child_mask[cur] & prefix_bitmask_u64(n_nodes);
+            while (cm != 0ULL) {
+                const int c = __ffsll(static_cast<long long>(cm)) - 1;
+                cm &= (cm - 1ULL);
                 if (c > cur && c < n_nodes && ts.tokens[c] == target_id) {
                     next_c = c;
                     break;
@@ -492,10 +494,6 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
         out_accepted[b] = emitted;
         if (out_commits != nullptr) {
             out_commits[b].count = static_cast<int8_t>(emitted);
-#pragma unroll
-            for (int j = 0; j < k_max_tree_nodes; ++j) {
-                out_commits[b].path[j] = static_cast<int8_t>((path_u64 >> (j * 8)) & 0xFFu);
-            }
         }
         return;
     }
@@ -538,7 +536,6 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
     if (out_commits != nullptr) {
         const int cnt = min(emitted, k_max_tree_nodes);
         out_commits[b].count = static_cast<int8_t>(cnt);
-#pragma unroll
         for (int j = 0; j < k_max_tree_nodes; ++j) {
             out_commits[b].path[j] = (j < cnt) ? static_cast<int8_t>(j) : int8_t{0};
         }
@@ -666,8 +663,10 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
 
     int emitted = 0;
     int cur = 0;
-    uint64_t path_u64 = 0ULL;
     SlotError final_err = SlotError::none;
+    if (lane == 0 && out_commits != nullptr) {
+        out_commits[b] = SlotTreeCommit{};
+    }
 
     for (int j = 0; j < n_nodes; ++j) {
         int32_t tgt = -1;
@@ -784,15 +783,15 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
         int next_cur = -1;
         if (lane == 0) {
             out_tokens[r0 + j] = tgt;
-            if (j < k_max_tree_nodes) {
-                path_u64 |= (static_cast<uint64_t>(static_cast<uint8_t>(cur)) << (j * 8));
+            if (out_commits != nullptr && j < k_max_tree_nodes) {
+                out_commits[b].path[j] = static_cast<int8_t>(cur);
             }
             emitted = j + 1;
             if (use_tree) {
-                uint32_t cm = static_cast<uint32_t>(slot_trees[b].child_mask[cur]);
-                while (cm != 0u) {
-                    const int c = __ffs(static_cast<int>(cm)) - 1;
-                    cm &= (cm - 1u);
+                uint64_t cm = slot_trees[b].child_mask[cur] & prefix_bitmask_u64(n_nodes);
+                while (cm != 0ULL) {
+                    const int c = __ffsll(static_cast<long long>(cm)) - 1;
+                    cm &= (cm - 1ULL);
                     if (c > cur && c < n_nodes && slot_trees[b].tokens[c] == tgt) {
                         next_cur = c;
                         break;
@@ -821,10 +820,6 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
             out_accepted[b] = emitted;
             if (out_commits != nullptr) {
                 out_commits[b].count = static_cast<int8_t>(min(emitted, k_max_tree_nodes));
-#pragma unroll
-                for (int j = 0; j < k_max_tree_nodes; ++j) {
-                    out_commits[b].path[j] = static_cast<int8_t>((path_u64 >> (j * 8)) & 0xFFu);
-                }
             }
         }
     }

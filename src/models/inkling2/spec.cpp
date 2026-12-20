@@ -71,7 +71,7 @@ const int32_t* stage_verified_tokens(MappedControlBlock* host_blk, MappedControl
 }
 
 void layout_dflash_tree(Bump& b, DFlashTreeRuntime& dt) {
-    constexpr auto k_nodes = static_cast<std::size_t>(kernels::k_max_tree_nodes);
+    constexpr auto k_nodes = static_cast<std::size_t>(k_inkling2_max_tree_nodes);
     dt.argmax_dev = b.alloc<int32_t>(k_nodes);
     dt.topk_ids_dev = b.alloc<int32_t>(k_nodes * head::pruned::k_max_top_k);
     dt.topk_vals_dev = b.alloc<float>(k_nodes * head::pruned::k_max_top_k);
@@ -281,7 +281,7 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
                                                std::span<int32_t> round_tokens,
                                                std::array<uint8_t, 8>& round_path) {
     ensure_dflash_tree(s);
-    constexpr int k_m = kernels::k_max_tree_nodes;
+    constexpr int k_m = k_inkling2_max_tree_nodes;
     const bool use_pruned = pruned_unembed_.ready;
     const bool copy_in_graph = is_greedy && dflash_tree_.host_pinned;
     const StepGraphKey key{
@@ -899,7 +899,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const WideVerifyPolicy wide_policy{8, 15, draft::k_suffix_wide_max_tokens, true};
 
     const bool supports_dflash_tree =
-        drafter.supports_tree_mode() && has_width(kernels::k_max_tree_nodes) && !forced &&
+        drafter.supports_tree_mode() && has_width(k_inkling2_max_tree_nodes) && !forced &&
         !has_modifiers && (greedy || supports_pruned_topk);
     const float tree_temp = greedy ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
@@ -913,9 +913,16 @@ SpecStats Inkling2Runtime::run_spec_decode(
             (can_wide_verify && (!wide_.initialized || wide_.max_tokens >= 16) &&
              rem_ctx_now >= 16 && rem_gen_now >= 16);
         const bool want = supports_dflash_tree && !constrain_now &&
-                          (rem_ctx_now >= kernels::k_max_tree_nodes) && hybrid_wide_ok;
+                          (rem_ctx_now >= k_inkling2_max_tree_nodes) && hybrid_wide_ok;
         if (want == dflash_tree_enabled) return;
-        drafter.set_tree_mode(want, want ? tree_temp : 0.0f, 0.95f, 4);
+        drafter.set_tree_config(draft::TreeConfig{
+            .enabled = want,
+            .target_nodes = want ? k_inkling2_max_tree_nodes : 0,
+            .evict_nodes = 0,
+            .temp = want ? tree_temp : 0.0f,
+            .depth_decay = 0.95f,
+            .max_width = 4,
+        });
         dflash_tree_enabled = want;
     };
 
@@ -1013,7 +1020,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
         const bool is_wide = wide_k > 0;
         const bool is_dflash_tree = !is_wide && !constrain_round && supports_dflash_tree &&
                                     (prop.tree_spec_dev != nullptr) &&
-                                    (rem_ctx >= kernels::k_max_tree_nodes);
+                                    (rem_ctx >= k_inkling2_max_tree_nodes);
 
         int m = 1;
         int acc = 0;
@@ -1038,7 +1045,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
         } else if (is_dflash_tree) {
             const int32_t anchor_in[1] = {anchor};
             ctrl::set_step_inputs(anchor_in, 1, pos, scratch_->token_dev, scratch_->pos_dev, s);
-            m = kernels::k_max_tree_nodes;
+            m = k_inkling2_max_tree_nodes;
             verify_dflash_tree_round(static_cast<const kernels::TreeSpec*>(prop.tree_spec_dev),
                                      greedy, drafter.has_taps(), sp, rng, s, acc, round_tokens,
                                      round_path);

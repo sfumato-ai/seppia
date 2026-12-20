@@ -825,7 +825,7 @@ void test_dflash2_tree_suffix_plan() {
     using namespace seppia::dflash2;
     constexpr int32_t k_mask = 99999;
     constexpr int k_vocab = 100000;
-    constexpr int k_hint_cap = seppia::kernels::k_max_tree_nodes - 1;
+    constexpr int k_hint_cap = k_max_suffix_hint_tokens;
 
     auto make_long_history = [&](int match_len, int cont_len) {
         draft::SuffixIndex idx;

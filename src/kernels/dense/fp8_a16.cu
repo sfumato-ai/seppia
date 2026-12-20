@@ -171,7 +171,7 @@ __global__ void __launch_bounds__(128, 4)
 fp8_proj_conv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales, int rows,
                      int cols, const __nv_bfloat16* __restrict__ x, const float* __restrict__ conv_w,
                      float* __restrict__ conv_state, float* __restrict__ out,
-                     float* __restrict__ conv_hist, const uint8_t* __restrict__ tree_mask,
+                     float* __restrict__ conv_hist, const uint64_t* __restrict__ tree_mask,
                      uint32_t zero_opaque) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -253,7 +253,7 @@ void launch_fp8_proj_m(const void* xin_bf16, const weights::Dense& w, const int*
 template <int M, bool Tree>
 void launch_fp8_proj_conv_mt(const void* x_bf16, const weights::Dense& w, const float* conv_w,
                              float* conv_state, float* out, float* conv_hist,
-                             const uint8_t* tree_mask, bool use_pdl, bool use_l2,
+                             const uint64_t* tree_mask, bool use_pdl, bool use_l2,
                              cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>((w.rows + 3) / 4));
     const auto* wp = static_cast<const uint8_t*>(w.data);
@@ -531,7 +531,7 @@ void fp8_a16_proj(const void* xin_bf16, int m, const weights::Dense& w, const in
 }
 
 void fp8_a16_proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
-                       float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                       float* conv_state, float* out, float* conv_hist, const uint64_t* tree_mask,
                        const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     validate_fp8_dense(w, false);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;

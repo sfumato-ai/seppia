@@ -1,4 +1,5 @@
 #include "kernels/gdn/gdn_device.cuh"
+#include "kernels/gdn/tree_plan.h"
 
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -768,6 +769,8 @@ recurrent_step_deferred_norm_gated_128_g16_kernel(
     const float inv_sqrt_d = rsqrtf(static_cast<float>(k_head_dim));
 
     __shared__ int s_is_last;
+    __shared__ uint64_t s_load_slots_u64;
+    __shared__ uint64_t s_save_slots_u64;
     __shared__ __align__(16) float4 s_q[k_g16_chunk][32];
     __shared__ __align__(16) float4 s_k[k_g16_chunk][32];
     __shared__ __align__(16) __nv_bfloat16 s_v[k_g16_chunk][k_g16_cta_rows];
@@ -806,18 +809,20 @@ recurrent_step_deferred_norm_gated_128_g16_kernel(
     uint64_t load_slots_u64 = 0ULL;
     uint64_t save_slots_u64 = 0ULL;
     if constexpr (k_is_tree) {
-        const auto* ld32 = reinterpret_cast<const int32_t*>(tree_spec->load_slot);
-        const auto* sv32 = reinterpret_cast<const int32_t*>(tree_spec->save_slot);
-        load_slots_u64 =
-            static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(ld32))) |
-            (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(ld32 + 1)))
-             << 32);
-        save_slots_u64 =
-            static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(sv32))) |
-            (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(sv32 + 1)))
-             << 32);
+        if (tid == 0) {
+            uint64_t ld_u64 = 0ULL;
+            uint64_t sv_u64 = 0ULL;
+            derive_gdn_tree_plan_to(*tree_spec, tokens, ld_u64, sv_u64, nullptr);
+            s_load_slots_u64 = ld_u64;
+            s_save_slots_u64 = sv_u64;
+        }
+        __syncthreads();
+        load_slots_u64 = s_load_slots_u64;
+        save_slots_u64 = s_save_slots_u64;
     } else {
         (void)tree_spec;
+        (void)s_load_slots_u64;
+        (void)s_save_slots_u64;
     }
 
     constexpr int k_stack_slot_stride = k_g16_warps * 4 * 32;
@@ -1219,11 +1224,14 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     __shared__ int s_is_last;
     __shared__ int s_cur_bank;
     __shared__ int s_prev_n;
-    __shared__ __align__(16) float s_q[k_max_tree_nodes][k_head_dim];
-    __shared__ __align__(16) float s_k[k_max_tree_nodes][k_head_dim];
-    __shared__ __align__(16) __nv_bfloat16 s_v[k_max_tree_nodes][k_c16_cta_rows];
-    __shared__ float s_decay[k_max_tree_nodes];
-    __shared__ float s_beta[k_max_tree_nodes];
+    __shared__ uint64_t s_load_slots_u64;
+    __shared__ uint64_t s_save_slots_u64;
+    __shared__ int8_t s_gdn_anc[k_gdn_max_tree_nodes][3];
+    __shared__ __align__(16) float s_q[k_gdn_max_tree_nodes][k_head_dim];
+    __shared__ __align__(16) float s_k[k_gdn_max_tree_nodes][k_head_dim];
+    __shared__ __align__(16) __nv_bfloat16 s_v[k_gdn_max_tree_nodes][k_c16_cta_rows];
+    __shared__ float s_decay[k_gdn_max_tree_nodes];
+    __shared__ float s_beta[k_gdn_max_tree_nodes];
     extern __shared__ __align__(16) float4 sm_dyn[];
     auto* const sm_x = reinterpret_cast<float*>(sm_dyn);
 
@@ -1296,8 +1304,8 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
                 pick_bank(banks.qkv_conv[0], banks.qkv_conv[1], prev_bank);
             const __nv_bfloat16* const prev_a = pick_bank(banks.a[0], banks.a[1], prev_bank);
             const __nv_bfloat16* const prev_b = pick_bank(banks.b[0], banks.b[1], prev_bank);
-            for (int pbase = 0; pbase < prev_n; pbase += k_max_tree_nodes) {
-                const int pchunk = min(k_max_tree_nodes, prev_n - pbase);
+            for (int pbase = 0; pbase < prev_n; pbase += k_gdn_max_tree_nodes) {
+                const int pchunk = min(k_gdn_max_tree_nodes, prev_n - pbase);
                 if (wid < pchunk) {
                     const int idx = static_cast<int>(banks.prev_tree_commit->path[pbase + wid]);
                     const std::size_t row_off = static_cast<std::size_t>(idx) * banks.qkv_stride;
@@ -1335,14 +1343,16 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
         }
     }
 
-    const auto* ld32 = reinterpret_cast<const int32_t*>(tree_spec->load_slot);
-    const auto* sv32 = reinterpret_cast<const int32_t*>(tree_spec->save_slot);
-    const uint64_t load_slots_u64 =
-        static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(ld32))) |
-        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(ld32 + 1))) << 32);
-    const uint64_t save_slots_u64 =
-        static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(sv32))) |
-        (static_cast<uint64_t>(static_cast<uint32_t>(pdl_load_gpu_relaxed_i32(sv32 + 1))) << 32);
+    if (tid == 0) {
+        uint64_t ld_u64 = 0ULL;
+        uint64_t sv_u64 = 0ULL;
+        derive_gdn_tree_plan_to(*tree_spec, tokens, ld_u64, sv_u64, s_gdn_anc);
+        s_load_slots_u64 = ld_u64;
+        s_save_slots_u64 = sv_u64;
+    }
+    __syncthreads();
+    const uint64_t load_slots_u64 = s_load_slots_u64;
+    const uint64_t save_slots_u64 = s_save_slots_u64;
 
     if (tid < k_conv_threads_cta) {
         __nv_bfloat16* const cin_dst =
@@ -1374,9 +1384,9 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
             if (write_cin) cin_dst[t_sz * qkv_dim_sz + conv_ch] = x_raw;
             const float xt = __bfloat162float(x_raw);
             sm_x[(t + 3) * k_conv_threads_cta + tid] = xt;
-            const int a0 = static_cast<int>(tree_spec->gdn_anc[t][0]) + 3;
-            const int a1 = static_cast<int>(tree_spec->gdn_anc[t][1]) + 3;
-            const int a2 = static_cast<int>(tree_spec->gdn_anc[t][2]) + 3;
+            const int a0 = static_cast<int>(s_gdn_anc[t][0]) + 3;
+            const int a1 = static_cast<int>(s_gdn_anc[t][1]) + 3;
+            const int a2 = static_cast<int>(s_gdn_anc[t][2]) + 3;
             const float h0 = sm_x[a0 * k_conv_threads_cta + tid];
             const float h1 = sm_x[a1 * k_conv_threads_cta + tid];
             const float h2 = sm_x[a2 * k_conv_threads_cta + tid];
@@ -1513,11 +1523,11 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
     const __nv_bfloat16* const k_base = desc.qkv_conv + key_dim;
     const __nv_bfloat16* const v_base_ptr = desc.qkv_conv + 2 * key_dim;
 
-    __shared__ float4 s_k_c[k_head_dim == 128 ? k_max_tree_nodes : 1][k_head_dim == 128 ? 32 : 1];
-    __shared__ float s_v_c[k_head_dim == 128 ? k_max_tree_nodes : 1]
+    __shared__ float4 s_k_c[k_head_dim == 128 ? k_gdn_max_tree_nodes : 1][k_head_dim == 128 ? 32 : 1];
+    __shared__ float s_v_c[k_head_dim == 128 ? k_gdn_max_tree_nodes : 1]
                           [k_head_dim == 128 ? k_cta_rows : 1];
-    __shared__ float s_decay_c[k_head_dim == 128 ? k_max_tree_nodes : 1];
-    __shared__ float s_beta_c[k_head_dim == 128 ? k_max_tree_nodes : 1];
+    __shared__ float s_decay_c[k_head_dim == 128 ? k_gdn_max_tree_nodes : 1];
+    __shared__ float s_beta_c[k_head_dim == 128 ? k_gdn_max_tree_nodes : 1];
 
     if constexpr (k_head_dim == 128) {
         const int hw = tid >> 4;
@@ -1530,8 +1540,8 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
         Vec s0 = V::template load_state<float, k_evict_state>(desc.rec_state + off0);
         Vec s1 = V::template load_state<float, k_evict_state>(desc.rec_state + off1);
 
-        for (int base = 0; base < n; base += k_max_tree_nodes) {
-            const int chunk = min(k_max_tree_nodes, n - base);
+        for (int base = 0; base < n; base += k_gdn_max_tree_nodes) {
+            const int chunk = min(k_gdn_max_tree_nodes, n - base);
             for (int c = wid; c < chunk; c += k_warps) {
                 const int step = base + c;
                 const int t = commit_dev ? static_cast<int>(commit_dev->path[step]) : step;
@@ -1569,7 +1579,7 @@ commit_rec_all_layers_kernel(const CommitLayerDesc* __restrict__ layers, int k_h
                 s0 = V::fma(kv0, delta, s0);
                 s1 = V::fma(kv1, delta, s1);
             }
-            if (base + k_max_tree_nodes < n) __syncthreads();
+            if (base + k_gdn_max_tree_nodes < n) __syncthreads();
         }
         V::template store_state<float, k_evict_state>(desc.rec_state + off0, s0);
         V::template store_state<float, k_evict_state>(desc.rec_state + off1, s1);
@@ -1953,12 +1963,14 @@ bool recurrent_step_deferred_norm_gated_q8(
                            ((reinterpret_cast<std::uintptr_t>(norm_w) & 15u) == 0u);
     const bool emit_q8 = (q8_qs != nullptr && q8_ds != nullptr);
     if (shape.head_dim == 128 && aligned_z && head_counters != nullptr) {
+        SEPPIA_CHECK(tree_spec == nullptr || tokens <= k_gdn_max_tree_nodes,
+                     "gdn::recurrent_step_deferred_norm_gated_q8: tree tokens > 8");
         const int gate_stride = ba_stride > 0 ? ba_stride : shape.v_heads;
         const dim3 grid(static_cast<unsigned>(shape.v_heads),
                         static_cast<unsigned>(shape.head_dim / k_g16_cta_rows));
         const bool use_pdl = pdl_device_enabled();
         constexpr std::size_t k_tree_dyn_smem =
-            static_cast<std::size_t>(k_max_tree_stack) * k_g16_warps * 4 * 32 * sizeof(float4);
+            static_cast<std::size_t>(k_gdn_max_tree_stack) * k_g16_warps * 4 * 32 * sizeof(float4);
         for_bools(
             [&](auto tiled_c, auto tree_c, auto q8_c, auto evict_c) {
                 auto fn = recurrent_step_deferred_norm_gated_128_g16_kernel<
@@ -2051,9 +2063,11 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                 shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
             return emit_q8;
         }
-        if (tokens <= k_max_tree_nodes) {
+        SEPPIA_CHECK(tokens <= k_gdn_max_tree_nodes,
+                     "gdn::conv1d_recurrent_deferred_norm_gated_q8: tree tokens > 8");
+        {
             constexpr std::size_t k_tree_dyn_smem =
-                static_cast<std::size_t>(k_max_tree_stack) * k_c16_rec_warps * 2 * 32 *
+                static_cast<std::size_t>(k_gdn_max_tree_stack) * k_c16_rec_warps * 2 * 32 *
                 sizeof(float4);
             for_bools(
                 [&](auto tiled_c, auto q8_c, auto evict_c) {
@@ -2138,10 +2152,10 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
         return emit_q8;
     }
 
-    SEPPIA_CHECK(tokens <= k_max_tree_nodes,
-                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): tree tokens > max");
+    SEPPIA_CHECK(tokens <= k_gdn_max_tree_nodes,
+                 "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): tree tokens > 8");
     constexpr std::size_t k_tree_dyn_smem =
-        static_cast<std::size_t>(k_max_tree_stack) * k_c16_rec_warps * 2 * 32 * sizeof(float4);
+        static_cast<std::size_t>(k_gdn_max_tree_stack) * k_c16_rec_warps * 2 * 32 * sizeof(float4);
     for_bools(
         [&](auto tiled_c, auto q8_c, auto evict_c) {
             auto fn = conv1d_recurrent_deferred_norm_gated_128_tree_kernel<

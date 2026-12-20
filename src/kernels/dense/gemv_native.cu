@@ -916,7 +916,7 @@ void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* 
 }
 
 void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
-                    float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                    float* conv_state, float* out, float* conv_hist, const uint64_t* tree_mask,
                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
     if (tree_mask == nullptr || m == 1) {
         proj_conv(x_bf16, m, w, conv_w, conv_state, out, conv_hist, facts, paths, stream);

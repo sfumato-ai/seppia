@@ -1732,7 +1732,7 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
             ts.parent[i] = par[static_cast<std::size_t>(i)];
             ts.depth[i] = (i == 0) ? 0 : static_cast<int8_t>(ts.depth[ts.parent[i]] + 1);
             ts.attn_mask[i] =
-                (i == 0) ? uint8_t{1} : static_cast<uint8_t>(ts.attn_mask[ts.parent[i]] | (1u << i));
+                (i == 0) ? uint64_t{1} : (ts.attn_mask[ts.parent[i]] | (uint64_t{1} << i));
         }
         h_trees[static_cast<std::size_t>(s)] = ts;
         h_slots[static_cast<std::size_t>(s)] = SlotInput{
@@ -1781,7 +1781,7 @@ bool test_gqa_paged_tree_mask_and_compact(GpuContext& ctx, Rng& rng, kv::Format 
             std::vector<float> kv_v = hist_v[static_cast<std::size_t>(s)];
             int kv_len = k_lens[static_cast<std::size_t>(s)];
             for (int j = 0; j < k_nodes; ++j) {
-                if (((ts.attn_mask[dt] >> j) & 1u) == 0u) continue;
+                if (((ts.attn_mask[dt] >> j) & 1ULL) == 0ULL) continue;
                 const std::size_t row = static_cast<std::size_t>(s * k_nodes + j);
                 kv_k.insert(kv_k.end(), k_f.begin() + static_cast<std::ptrdiff_t>(row * k_kv_heads * k_d),
                             k_f.begin() + static_cast<std::ptrdiff_t>((row + 1) * k_kv_heads * k_d));

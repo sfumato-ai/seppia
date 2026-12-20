@@ -302,7 +302,7 @@ bool supports_fused_s8tc_shared_decode(const Expert& expert, const SharedExpert&
 
 void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-                  float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+                  float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                   const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape = {},
                   const float2* delta_gu = nullptr, const int32_t* x_q8_qs = nullptr,
                   const float* x_q8_ds = nullptr);
@@ -322,7 +322,7 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape = {});
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
@@ -456,7 +456,7 @@ void lora_gate_up_prefill(const uint16_t* x_bf16, int tokens, const int32_t* idx
 
 void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                       const ExpertLora& lora, const float* conv_w, float* conv_state,
-                      float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+                      float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask,
                       float* z_buf, float* z_sum, const Shape& shape, cudaStream_t stream);
 
 void lora_down_prefill(const uint16_t* act_bf16, int tokens, const int32_t* idx, const float* wts,

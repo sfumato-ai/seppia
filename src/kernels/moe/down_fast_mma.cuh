@@ -31,7 +31,7 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
                               int m, const float* __restrict__ conv_w,
                               float* __restrict__ conv_state, float* __restrict__ out,
                               float* __restrict__ conv_hist,
-                              const uint8_t* __restrict__ tree_mask = nullptr) {
+                              const uint64_t* __restrict__ tree_mask = nullptr) {
     using D = MoeDims<kH, kI, kExperts>;
     __shared__ float part[2][D::k_split_warps][32][4];
     __shared__ uint16_t yslot[k_max_m][k_topk][k_tile];
@@ -139,7 +139,7 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                          const float* __restrict__ conv_w, float* __restrict__ conv_state,
                          float* __restrict__ out, float* __restrict__ conv_hist,
                          float* __restrict__ scratch, uint32_t* __restrict__ arrived,
-                         int max_sharers, const uint8_t* __restrict__ tree_mask = nullptr) {
+                         int max_sharers, const uint64_t* __restrict__ tree_mask = nullptr) {
     using D = MoeDims<kH, kI, kExperts>;
     __shared__ float part[2][4][D::k_split_warps][32];
     __shared__ float sbuf[k_max_m][k_tile];
@@ -330,7 +330,7 @@ moe_down_16_4wred_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
 template <int kH, int kI, int kExperts, int k_fmt, bool Tree>
 inline void launch_down_fast_impl(const uint16_t* act, int m, const int32_t* idx, const float* wts,
                                   const Expert& expert, const float* conv_w, float* conv_state,
-                                  float* out, float* conv_hist, const uint8_t* tree_mask,
+                                  float* out, float* conv_hist, const uint64_t* tree_mask,
                                   const Workspace& ws, const LaunchPolicy& policy, bool evict_first,
                                   bool enable_pdl, cudaStream_t stream) {
     static_assert(k_fmt == 1 || k_fmt == 2);

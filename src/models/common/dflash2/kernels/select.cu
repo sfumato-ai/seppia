@@ -436,26 +436,18 @@ __device__ __forceinline__ void pack_dfs_tree_spec(
     int n_nodes, const int32_t (&sm_raw_tok)[k_nodes], const int8_t (&sm_raw_par)[k_nodes],
     const int8_t (&sm_raw_dep)[k_nodes], int8_t (&sm_ch)[k_nodes][k_nodes],
     int8_t (&sm_ch_cnt)[k_nodes], int8_t (&sm_stk)[k_nodes], int8_t (&sm_raw_to_dfs)[k_nodes],
-    int8_t (&sm_dfs_to_raw)[k_nodes], int8_t (&sm_anc)[k_nodes][k_nodes],
-    int8_t (&sm_node_slot)[k_nodes], int8_t (&sm_last_child_dfs)[k_nodes],
-    seppia::kernels::TreeSpec& ts, int32_t* draft_tokens_out) {
+    int8_t (&sm_dfs_to_raw)[k_nodes], seppia::kernels::TreeSpec& ts, int32_t* draft_tokens_out) {
 #pragma unroll
-    for (int i = 0; i < k_nodes; ++i) {
-        sm_ch_cnt[i] = 0;
+    for (int i = 0; i < k_nodes; ++i) sm_ch_cnt[i] = 0;
+    for (int i = 0; i < seppia::kernels::k_max_tree_nodes; ++i) {
         ts.parent[i] = -1;
         ts.depth[i] = 0;
-        ts.load_slot[i] = -1;
-        ts.save_slot[i] = -1;
-        ts.attn_mask[i] = 0u;
-        ts.child_mask[i] = 0u;
+        ts.attn_mask[i] = 0ULL;
+        ts.child_mask[i] = 0ULL;
         ts.tokens[i] = 0;
-        ts.gdn_anc[i][0] = -3;
-        ts.gdn_anc[i][1] = -2;
-        ts.gdn_anc[i][2] = -1;
-        ts.ple_anc[i][0] = -9;
-        ts.ple_anc[i][1] = -6;
-        ts.ple_anc[i][2] = -3;
     }
+    ts.pad[0] = 0u;
+    ts.pad[1] = 0u;
     for (int r = 1; r < n_nodes; ++r) {
         const int p = static_cast<int>(sm_raw_par[r]);
         const int cnt = static_cast<int>(sm_ch_cnt[p]);
@@ -477,6 +469,7 @@ __device__ __forceinline__ void pack_dfs_tree_spec(
     }
 
     ts.num_nodes = n_nodes;
+    int max_dep = 0;
     for (int b = 0; b < n_nodes; ++b) {
         const int r = static_cast<int>(sm_dfs_to_raw[b]);
         ts.tokens[b] = sm_raw_tok[r];
@@ -486,48 +479,15 @@ __device__ __forceinline__ void pack_dfs_tree_spec(
         const int dep = static_cast<int>(sm_raw_dep[r]);
         ts.parent[b] = static_cast<int8_t>(par);
         ts.depth[b] = static_cast<int8_t>(dep);
+        if (dep > max_dep) max_dep = dep;
         if (b > 0) {
-            ts.child_mask[par] |= static_cast<uint8_t>(1u << b);
-            ts.attn_mask[b] = static_cast<uint8_t>(ts.attn_mask[par] | (1u << b));
-            for (int k = 0; k < dep; ++k) sm_anc[b][k] = sm_anc[par][k];
-            sm_anc[b][dep] = static_cast<int8_t>(b);
+            ts.child_mask[par] |= (uint64_t{1} << b);
+            ts.attn_mask[b] = ts.attn_mask[par] | (uint64_t{1} << b);
         } else {
-            ts.attn_mask[0] = 1u;
-            sm_anc[0][0] = 0;
-        }
-        ts.gdn_anc[b][0] = (dep >= 3) ? sm_anc[b][dep - 3] : static_cast<int8_t>(dep - 3);
-        ts.gdn_anc[b][1] = (dep >= 2) ? sm_anc[b][dep - 2] : static_cast<int8_t>(dep - 2);
-        ts.gdn_anc[b][2] = (dep >= 1) ? sm_anc[b][dep - 1] : static_cast<int8_t>(dep - 1);
-        ts.ple_anc[b][0] = static_cast<int8_t>(dep - 9);
-        ts.ple_anc[b][1] = (dep >= 6) ? sm_anc[b][dep - 6] : static_cast<int8_t>(dep - 6);
-        ts.ple_anc[b][2] = (dep >= 3) ? sm_anc[b][dep - 3] : static_cast<int8_t>(dep - 3);
-    }
-
-    for (int b = 0; b < n_nodes; ++b) {
-        sm_node_slot[b] = -1;
-        const int r = static_cast<int>(sm_dfs_to_raw[b]);
-        const int cnt = static_cast<int>(sm_ch_cnt[r]);
-        sm_last_child_dfs[b] =
-            (cnt > 0) ? sm_raw_to_dfs[static_cast<int>(sm_ch[r][cnt - 1])] : int8_t{-1};
-    }
-    int sp = 0;
-    for (int b = 0; b < n_nodes; ++b) {
-        const int r = static_cast<int>(sm_dfs_to_raw[b]);
-        const int par = static_cast<int>(ts.parent[b]);
-        if (b == 0 || par == b - 1) {
-            ts.load_slot[b] = -1;
-        } else {
-            ts.load_slot[b] = sm_node_slot[par];
-            if (b == static_cast<int>(sm_last_child_dfs[par])) --sp;
-        }
-        if (static_cast<int>(sm_ch_cnt[r]) >= 2) {
-            ts.save_slot[b] = static_cast<int8_t>(sp);
-            sm_node_slot[b] = static_cast<int8_t>(sp);
-            ++sp;
-        } else {
-            ts.save_slot[b] = -1;
+            ts.attn_mask[0] = 1ULL;
         }
     }
+    ts.max_depth = max_dep;
 }
 
 template <CodebookFmt Fmt>
@@ -538,7 +498,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                      const void* __restrict__ succ_scales, int32_t pred_vocab, int32_t succ_vocab,
                      DeviceParams* __restrict__ params, int top_k, int rank, float post_softcap,
                      uint32_t zero_opaque) {
-    constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
+    constexpr int k_nodes = 8;
     constexpr int k_evict_nodes = 5;
     constexpr int k_slots = k_nodes - 1;
     const int tid = static_cast<int>(threadIdx.x);
@@ -567,9 +527,6 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ int8_t sm_stk[k_nodes];
     __shared__ int8_t sm_raw_to_dfs[k_nodes];
     __shared__ int8_t sm_dfs_to_raw[k_nodes];
-    __shared__ int8_t sm_anc[k_nodes][k_nodes];
-    __shared__ int8_t sm_node_slot[k_nodes];
-    __shared__ int8_t sm_last_child_dfs[k_nodes];
 
     pdl_wait_fenced(zero_opaque);
     const float raw_temp = pdl_ldg_dep_f32(&params->temperature);
@@ -584,44 +541,18 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             const int32_t anchor = params->block_ids[0];
             sm_raw_tok[0] = anchor;
             seppia::kernels::TreeSpec& ts = params->tree_spec;
-            seppia::kernels::TreeSpec& ts5 = params->tree_spec_5;
-            ts.num_nodes = k_nodes;
-            ts5.num_nodes = k_evict_nodes;
+            seppia::kernels::TreeSpec& ts5 = params->tree_spec_evict;
+            ts = seppia::kernels::make_linear_tree_spec(k_nodes);
+            ts5 = seppia::kernels::make_linear_tree_spec(k_evict_nodes);
             ts.tokens[0] = anchor;
             ts5.tokens[0] = anchor;
-#pragma unroll
-            for (int b = 0; b < k_nodes; ++b) {
-                ts.parent[b] = static_cast<int8_t>(b - 1);
-                ts.depth[b] = static_cast<int8_t>(b);
-                ts.load_slot[b] = -1;
-                ts.save_slot[b] = -1;
-                ts.gdn_anc[b][0] = static_cast<int8_t>(b - 3);
-                ts.gdn_anc[b][1] = static_cast<int8_t>(b - 2);
-                ts.gdn_anc[b][2] = static_cast<int8_t>(b - 1);
-                ts.ple_anc[b][0] = static_cast<int8_t>(b - 9);
-                ts.ple_anc[b][1] = static_cast<int8_t>(b - 6);
-                ts.ple_anc[b][2] = static_cast<int8_t>(b - 3);
-                ts.attn_mask[b] = static_cast<uint8_t>((1u << (b + 1)) - 1u);
-                ts.child_mask[b] = (b + 1 < k_nodes) ? static_cast<uint8_t>(1u << (b + 1)) : uint8_t{0};
-
-                ts5.parent[b] = (b < k_evict_nodes) ? static_cast<int8_t>(b - 1) : int8_t{-1};
-                ts5.depth[b] = (b < k_evict_nodes) ? static_cast<int8_t>(b) : int8_t{0};
-                ts5.load_slot[b] = -1;
-                ts5.save_slot[b] = -1;
-                ts5.gdn_anc[b][0] = static_cast<int8_t>(b - 3);
-                ts5.gdn_anc[b][1] = static_cast<int8_t>(b - 2);
-                ts5.gdn_anc[b][2] = static_cast<int8_t>(b - 1);
-                ts5.ple_anc[b][0] = static_cast<int8_t>(b - 9);
-                ts5.ple_anc[b][1] = static_cast<int8_t>(b - 6);
-                ts5.ple_anc[b][2] = static_cast<int8_t>(b - 3);
-                ts5.attn_mask[b] =
-                    (b < k_evict_nodes) ? static_cast<uint8_t>((1u << (b + 1)) - 1u) : uint8_t{0};
-                ts5.child_mask[b] =
-                    (b + 1 < k_evict_nodes) ? static_cast<uint8_t>(1u << (b + 1)) : uint8_t{0};
-            }
-            params->tree_meta.exp_tokens_5 = static_cast<float>(k_evict_nodes);
-            params->tree_meta.exp_tokens_8 = static_cast<float>(k_nodes);
-            params->tree_meta.depth7_prob = 0.0f;
+            params->tree_meta = {};
+            params->tree_meta.probe_count = 2;
+            params->tree_meta.probe_nodes[0] = static_cast<int8_t>(k_evict_nodes);
+            params->tree_meta.probe_nodes[1] = static_cast<int8_t>(k_nodes);
+            params->tree_meta.probe_exp_tokens[0] = static_cast<float>(k_evict_nodes);
+            params->tree_meta.probe_exp_tokens[1] = static_cast<float>(k_nodes);
+            params->tree_meta.deep_prob = 0.0f;
             params->tree_meta.spine_len = 0;
             params->draft_count = k_slots;
         }
@@ -659,7 +590,7 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     cand_ids[static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) + best_c];
                 sm_raw_tok[s + 1] = chosen;
                 params->tree_spec.tokens[s + 1] = chosen;
-                if (s + 1 < k_evict_nodes) params->tree_spec_5.tokens[s + 1] = chosen;
+                if (s + 1 < k_evict_nodes) params->tree_spec_evict.tokens[s + 1] = chosen;
                 params->draft_tokens[s] = chosen;
             }
             __syncthreads();
@@ -837,11 +768,11 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
 
     if (tid == 0) {
         pack_dfs_tree_spec<k_nodes>(k_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep, sm_ch, sm_ch_cnt,
-                                    sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, sm_anc, sm_node_slot,
-                                    sm_last_child_dfs, params->tree_spec, params->draft_tokens);
+                                    sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, params->tree_spec,
+                                    params->draft_tokens);
         pack_dfs_tree_spec<k_nodes>(k_evict_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep, sm_ch,
-                                    sm_ch_cnt, sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, sm_anc,
-                                    sm_node_slot, sm_last_child_dfs, params->tree_spec_5, nullptr);
+                                    sm_ch_cnt, sm_stk, sm_raw_to_dfs, sm_dfs_to_raw,
+                                    params->tree_spec_evict, nullptr);
 
         float e5 = 1.0f;
 #pragma unroll
@@ -870,9 +801,13 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                 best_leaf_prob = p;
             }
         }
-        params->tree_meta.exp_tokens_5 = e5;
-        params->tree_meta.exp_tokens_8 = e8;
-        params->tree_meta.depth7_prob = best_leaf_prob;
+        params->tree_meta = {};
+        params->tree_meta.probe_count = 2;
+        params->tree_meta.probe_nodes[0] = static_cast<int8_t>(k_evict_nodes);
+        params->tree_meta.probe_nodes[1] = static_cast<int8_t>(k_nodes);
+        params->tree_meta.probe_exp_tokens[0] = e5;
+        params->tree_meta.probe_exp_tokens[1] = e8;
+        params->tree_meta.deep_prob = best_leaf_prob;
         if (best_leaf >= 0) {
             params->tree_meta.spine_len = best_depth + 1;
             float spine_e = 0.0f;
@@ -1009,7 +944,7 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
                            int32_t succ_vocab, BatchDeviceParams* __restrict__ params,
                            int draft_slots_per_req, int top_k, int rank, float post_softcap,
                            uint32_t zero_opaque) {
-    constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
+    constexpr int k_nodes = 8;
     const int bi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1036,9 +971,6 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ int8_t sm_stk[k_nodes];
     __shared__ int8_t sm_raw_to_dfs[k_nodes];
     __shared__ int8_t sm_dfs_to_raw[k_nodes];
-    __shared__ int8_t sm_anc[k_nodes][k_nodes];
-    __shared__ int8_t sm_node_slot[k_nodes];
-    __shared__ int8_t sm_last_child_dfs[k_nodes];
 
     pdl_wait_fenced(zero_opaque);
     const float raw_temp = pdl_ldg_dep_f32(&params->in.temperatures[bi]);
@@ -1175,8 +1107,8 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
         int32_t* tok_out = params->out.draft_tokens + bi * k_max_block_size;
         float* conf_out = params->out.draft_confidences + bi * k_max_block_size;
         pack_dfs_tree_spec<k_nodes>(num_nodes, sm_raw_tok, sm_raw_par, sm_raw_dep, sm_ch, sm_ch_cnt,
-                                    sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, sm_anc, sm_node_slot,
-                                    sm_last_child_dfs, params->out.slot_trees[bi], tok_out);
+                                    sm_stk, sm_raw_to_dfs, sm_dfs_to_raw, params->out.slot_trees[bi],
+                                    tok_out);
         for (int s = 0; s < k_slots; ++s) {
             conf_out[s] = sm_true_prob[static_cast<int>(sm_dfs_to_raw[s + 1])];
         }
@@ -1248,8 +1180,8 @@ void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __n
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      params_dev != nullptr,
                  "dflash2::selector_tree: null pointer");
-    SEPPIA_CHECK(slots >= seppia::kernels::k_max_tree_nodes - 1 && top_k >= 1 &&
-                     top_k <= k_max_top_k && rank >= 1 && rank <= k_max_selector_rank,
+    SEPPIA_CHECK(slots >= 7 && top_k >= 1 && top_k <= k_max_top_k && rank >= 1 &&
+                     rank <= k_max_selector_rank,
                  "dflash2::selector_tree: invalid shape");
     const bool pdl = pdl_device_enabled();
     dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {

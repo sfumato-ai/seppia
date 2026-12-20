@@ -71,7 +71,7 @@ void stage_ple_tree_async(State& st, const Weights& w, const kernels::TreeSpec* 
                           std::span<const int32_t> prev_tokens, int tree_m,
                           Stream compute_stream) {
     if (!st.has_ple || tree_m <= 0) return;
-    SEPPIA_CHECK(tree_m <= kernels::k_max_tree_nodes && tree_m <= st.ple_max_stage_tokens,
+    SEPPIA_CHECK(tree_m <= k_qwen4_max_tree_nodes && tree_m <= st.ple_max_stage_tokens,
                  "qwen4: tree_m exceeds PLE staging capacity");
     st.ple_prefetch.wait_slot(0);
     st.ple_prefetch.wait_slot(1);
@@ -89,7 +89,7 @@ void stage_ple_tree_async(State& st, const Weights& w, const kernels::TreeSpec* 
     }
     const PleParams& pp = w.ple_table.params();
     const std::size_t n_rows = static_cast<std::size_t>(tree_m) * static_cast<std::size_t>(pp.n_heads);
-    std::array<int32_t, static_cast<std::size_t>(kernels::k_max_tree_nodes) * k_max_ple_heads>
+    std::array<int32_t, static_cast<std::size_t>(k_qwen4_max_tree_nodes) * k_max_ple_heads>
         row_ids{};
     const std::span<int32_t> ids(row_ids.data(), n_rows);
     hash_tokens(
@@ -362,7 +362,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
     bool tree_mode_enabled = false;
     auto sync_tree_mode = [&](bool want) noexcept {
         if (want == tree_mode_enabled) return;
-        drafter.set_tree_mode(want, want ? tree_temp : 0.0f, 0.95f, 4);
+        drafter.set_tree_config(draft::TreeConfig{
+            .enabled = want,
+            .target_nodes = want ? k_qwen4_max_tree_nodes : 0,
+            .evict_nodes = want ? k_evict_tree_m : 0,
+            .temp = want ? tree_temp : 0.0f,
+            .depth_decay = 0.95f,
+            .max_width = 4,
+        });
         tree_mode_enabled = want;
     };
     sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
@@ -390,22 +397,32 @@ SpecStats Qwen4Runtime::run_spec_decode(
     int high_accept_streak = 0;
     bool has_prev_sync_time = false;
     std::chrono::steady_clock::time_point prev_sync_end{};
+    auto meta_evict_exp = [](const draft::TreeDraftMeta& m) noexcept {
+        return m.probe_count > 0 ? m.probe_exp_tokens[0] : 0.0f;
+    };
+    auto meta_full_exp = [](const draft::TreeDraftMeta& m) noexcept {
+        return (m.probe_count > 0 && m.probe_count <= draft::k_max_tree_probes)
+                   ? m.probe_exp_tokens[m.probe_count - 1]
+                   : 0.0f;
+    };
     auto harvest_tree_meta_after_sync = [&]() noexcept {
         if (!tree_meta_queued || state_->host_tree_meta_pinned == nullptr) return;
         const draft::TreeDraftMeta meta = *state_->host_tree_meta_pinned;
         tree_meta_queued = false;
-        if (meta.exp_tokens_5 <= 0.0f || meta.exp_tokens_8 <= 0.0f) return;
+        const float exp_evict = meta_evict_exp(meta);
+        const float exp_full = meta_full_exp(meta);
+        if (exp_evict <= 0.0f || exp_full <= 0.0f) return;
         prev_tree_meta = meta;
         if (!have_prev_tree_meta) {
-            ema_exp_5 = meta.exp_tokens_5;
-            ema_exp_8 = meta.exp_tokens_8;
-            ema_depth7 = meta.depth7_prob;
+            ema_exp_5 = exp_evict;
+            ema_exp_8 = exp_full;
+            ema_depth7 = meta.deep_prob;
             have_prev_tree_meta = true;
         } else {
             constexpr float k_meta_alpha = 0.35f;
-            ema_exp_5 += k_meta_alpha * (meta.exp_tokens_5 - ema_exp_5);
-            ema_exp_8 += k_meta_alpha * (meta.exp_tokens_8 - ema_exp_8);
-            ema_depth7 += k_meta_alpha * (meta.depth7_prob - ema_depth7);
+            ema_exp_5 += k_meta_alpha * (exp_evict - ema_exp_5);
+            ema_exp_8 += k_meta_alpha * (exp_full - ema_exp_8);
+            ema_depth7 += k_meta_alpha * (meta.deep_prob - ema_depth7);
         }
     };
     const kernels::gdn::HeadMap gdn_hm = first_gdn_head_map(*weights_);
@@ -633,7 +650,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool greedy_det = (sampler.params.temperature <= 0.0f);
         int tree_m = k_max_decode_m;
         bool tree_spec_staged = false;
-        if (is_tree && prop.tree_spec_5_dev != nullptr && have_prev_tree_meta) {
+        if (is_tree && prop.tree_spec_evict_dev != nullptr && have_prev_tree_meta) {
             tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8, greedy_det);
         }
         const bool want_cascade_probe =
@@ -642,7 +659,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             max_wide_rows >= cascade_cap && rem_ctx >= cascade_cap &&
             prop.tree_meta_dev != nullptr && state_->host_tree_meta_pinned != nullptr &&
             high_accept_streak >= 2 && have_prev_tree_meta &&
-            prev_tree_meta.depth7_prob >= 0.45f &&
+            prev_tree_meta.deep_prob >= 0.45f &&
             solo_draft_policy_.should_try_solo_cascade(ema_depth7, ema_exp_8, greedy_det);
         if (want_cascade_probe) {
             if (!tree_meta_queued) {
@@ -654,15 +671,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
             cuda::sync_download(stream_.get());
             harvest_tree_meta_after_sync();
             const draft::TreeDraftMeta& meta = prev_tree_meta;
+            const float meta_full = meta_full_exp(meta);
             const int pass1_depth = meta.spine_len - 1;
             const bool can_cascade =
                 meta.spine_len >= 6 && meta.spine_len <= k_max_decode_m &&
-                solo_draft_policy_.should_try_solo_cascade(meta.depth7_prob, meta.exp_tokens_8,
-                                                           greedy_det);
+                solo_draft_policy_.should_try_solo_cascade(meta.deep_prob, meta_full, greedy_det);
             if (can_cascade) {
                 const void* const src_spec =
-                    (tree_m == k_evict_tree_m && prop.tree_spec_5_dev != nullptr)
-                        ? prop.tree_spec_5_dev
+                    (tree_m == k_evict_tree_m && prop.tree_spec_evict_dev != nullptr)
+                        ? prop.tree_spec_evict_dev
                         : prop.tree_spec_dev;
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, src_spec,
                                            sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
@@ -686,11 +703,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                   std::clamp(pass2_confs[static_cast<std::size_t>(i)], 0.0f, 1.0f);
                         sum_p2 += cum_p2;
                     }
-                    const float base_spine_e =
-                        meta.exp_spine > 0.0f ? meta.exp_spine : meta.exp_tokens_8;
-                    const float exp_cascade = base_spine_e + meta.depth7_prob * sum_p2;
+                    const float base_spine_e = meta.exp_spine > 0.0f ? meta.exp_spine : meta_full;
+                    const float exp_cascade = base_spine_e + meta.deep_prob * sum_p2;
                     if (solo_draft_policy_.should_commit_solo_cascade(
-                            meta.exp_tokens_8, exp_cascade, k_cascade_bucket, greedy_det)) {
+                            meta_full, exp_cascade, k_cascade_bucket, greedy_det)) {
                         is_tree = false;
                         is_cascade = true;
                         cascade_k = total_draft_k;
@@ -746,8 +762,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
             if (!tree_spec_staged) {
                 const void* const src_spec =
-                    (tree_m == k_evict_tree_m && prop.tree_spec_5_dev != nullptr)
-                        ? prop.tree_spec_5_dev
+                    (tree_m == k_evict_tree_m && prop.tree_spec_evict_dev != nullptr)
+                        ? prop.tree_spec_evict_dev
                         : prop.tree_spec_dev;
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, src_spec,
                                            sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice,
@@ -969,7 +985,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             for (int i = 0; i < exec_rows; ++i) {
                 in.tokens[i] = batch_tokens[static_cast<std::size_t>(i)];
             }
-            if (exec_rows <= kernels::k_max_tree_nodes) {
+            if (exec_rows <= k_qwen4_max_tree_nodes) {
                 in.tree_spec = kernels::make_linear_tree_spec(exec_rows);
                 for (int i = 0; i < exec_rows; ++i) {
                     in.tree_spec.tokens[i] = batch_tokens[static_cast<std::size_t>(i)];

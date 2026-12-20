@@ -204,7 +204,7 @@ moe_down_q8_multi_preq_kernel(const Q8Block* __restrict__ q_act, const int32_t* 
                               const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
                               const float* __restrict__ conv_w, float* __restrict__ conv_state,
                               float* __restrict__ out, float* __restrict__ conv_hist,
-                              const uint8_t* __restrict__ tree_mask = nullptr) {
+                              const uint64_t* __restrict__ tree_mask = nullptr) {
     static_assert(kI == 512);
     constexpr int k_rows = 4;
     constexpr int k_blocks = kI / 32;
@@ -312,7 +312,7 @@ moe_down_q8_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                          const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
                          const float* __restrict__ conv_w, float* __restrict__ conv_state,
                          float* __restrict__ out, float* __restrict__ conv_hist,
-                         const uint8_t* __restrict__ tree_mask = nullptr) {
+                         const uint64_t* __restrict__ tree_mask = nullptr) {
     static_assert(kI == 512);
     constexpr int k_rows = 8;
     constexpr int k_blocks = kI / 32;
@@ -425,7 +425,7 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
                                 const float* __restrict__ wts, const uint8_t* __restrict__ w, int m,
                                 const float* __restrict__ conv_w, float* __restrict__ conv_state,
                                 float* __restrict__ out, float* __restrict__ conv_hist,
-                                const uint8_t* __restrict__ tree_mask = nullptr,
+                                const uint64_t* __restrict__ tree_mask = nullptr,
                                 float* __restrict__ split_partial = nullptr,
                                 uint32_t* __restrict__ split_counters = nullptr) {
     static_assert(kI == 512);
@@ -757,7 +757,7 @@ moe_down_kquant_s8_sb_db_kernel(const uint32_t* __restrict__ q8_qs,
 template <int kH, int kI, int kExperts, ExpertFormat kF, l2::Evict kE>
 void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                          const Expert& expert, const float* conv_w, float* conv_state,
-                         float* out_f32, float* conv_hist_f32, const uint8_t* active_tree_mask,
+                         float* out_f32, float* conv_hist_f32, const uint64_t* active_tree_mask,
                          const Workspace& ws, const LaunchPolicy& policy, bool use_tree,
                          bool enable_pdl, cudaStream_t stream) {
     const auto* w = static_cast<const uint8_t*>(expert.w2);
@@ -854,7 +854,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
 
 void down_kquant(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                  const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-                 float* conv_hist_f32, const uint8_t* active_tree_mask, const Workspace& ws,
+                 float* conv_hist_f32, const uint64_t* active_tree_mask, const Workspace& ws,
                  const LaunchPolicy& policy, bool use_tree, bool evict_first, bool enable_pdl,
                  cudaStream_t stream) {
     constexpr int k_h = 2048;

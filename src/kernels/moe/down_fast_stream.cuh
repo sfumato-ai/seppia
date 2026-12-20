@@ -117,7 +117,7 @@ moe_down_multi_fp8_block_kernel(const uint16_t* __restrict__ act, const int32_t*
                                 const uint8_t* __restrict__ ws, int m,
                                 const float* __restrict__ conv_w, float* __restrict__ conv_state,
                                 float* __restrict__ out, float* __restrict__ conv_hist,
-                                const uint8_t* __restrict__ tree_mask = nullptr) {
+                                const uint64_t* __restrict__ tree_mask = nullptr) {
     static_assert((kI % 512) == 0 && (kH % 128) == 0 && (128 % kRows) == 0);
     static_assert(kRows == 2 || kRows == 4);
     constexpr int k_steps = kI / 512;
@@ -418,7 +418,7 @@ moe_down_multi_stream_mxfp8_kernel(const uint16_t* __restrict__ act, const int32
                                    const float* __restrict__ conv_w,
                                    float* __restrict__ conv_state, float* __restrict__ out,
                                    float* __restrict__ conv_hist,
-                                   const uint8_t* __restrict__ tree_mask = nullptr) {
+                                   const uint64_t* __restrict__ tree_mask = nullptr) {
     static_assert(kH == 2304 && kI == 1152);
     constexpr int k_cb = FastLayout<1>::code_bytes(kI);
     constexpr int k_sb = FastLayout<1>::scale_bytes(kI);

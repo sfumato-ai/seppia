@@ -7,6 +7,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/tree_spec.h"
 #include "kernels/moe/moe.h"
 #include "seppia/weights.h"
 
@@ -385,21 +386,21 @@ __device__ __forceinline__ float dot_bf16x2_16(const uint32_t (&a)[16],
     return acc;
 }
 
-__device__ __forceinline__ void decode_tree_ancestors(uint8_t mask, int mm, int& i1, int& i2,
+__device__ __forceinline__ void decode_tree_ancestors(uint64_t mask, int mm, int& i1, int& i2,
                                                       int& i3) {
-    uint32_t anc = static_cast<uint32_t>(mask) & ((1u << mm) - 1u);
+    uint64_t anc = mask & prefix_bitmask_u64(mm);
     i1 = 2;
     i2 = 1;
     i3 = 0;
-    if (anc != 0u) {
-        const int p1 = 31 - __clz(anc);
+    if (anc != 0ULL) {
+        const int p1 = 63 - __clzll(static_cast<long long>(anc));
         i1 = 3 + p1;
-        anc ^= (1u << p1);
-        if (anc != 0u) {
-            const int p2 = 31 - __clz(anc);
+        anc ^= (1ULL << p1);
+        if (anc != 0ULL) {
+            const int p2 = 63 - __clzll(static_cast<long long>(anc));
             i2 = 3 + p2;
-            anc ^= (1u << p2);
-            i3 = (anc != 0u) ? (3 + (31 - __clz(anc))) : 2;
+            anc ^= (1ULL << p2);
+            i3 = (anc != 0ULL) ? (3 + (63 - __clzll(static_cast<long long>(anc)))) : 2;
         } else {
             i2 = 2;
             i3 = 1;
@@ -414,7 +415,7 @@ __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
                                                     float* __restrict__ conv_state,
                                                     float* __restrict__ out,
                                                     float* __restrict__ conv_hist,
-                                                    const uint8_t* __restrict__ tree_mask = nullptr,
+                                                    const uint64_t* __restrict__ tree_mask = nullptr,
                                                     int hidden_rt = kH) {
     const int hidden = kH > 0 ? kH : hidden_rt;
     const int col = static_cast<int>(threadIdx.x);
@@ -442,7 +443,7 @@ __device__ __forceinline__ void apply_down_epilogue(int tile, int m,
             int i1 = 2;
             int i2 = 1;
             int i3 = 0;
-            decode_tree_ancestors(pdl_load_gpu_relaxed_u8(tree_mask + mm), mm, i1, i2, i3);
+            decode_tree_ancestors(pdl_load_gpu_relaxed_u64(tree_mask + mm), mm, i1, i2, i3);
             const float v0 = sbuf[mm][col];
             out[static_cast<std::size_t>(mm) * hidden + ch] =
                 conv4_residual(cw, load_e(i3), load_e(i2), load_e(i1), v0);
@@ -543,7 +544,7 @@ __device__ __forceinline__ void finish_down_16r_tile(
     float (&sbuf)[k_max_m][16], float* __restrict__ split_partial,
     uint32_t* __restrict__ split_counters, const float* __restrict__ conv_w,
     float* __restrict__ conv_state, float* __restrict__ out, float* __restrict__ conv_hist,
-    const uint8_t* __restrict__ tree_mask, int hidden_rt = kH) {
+    const uint64_t* __restrict__ tree_mask, int hidden_rt = kH) {
     constexpr int k_rows = 16;
     const int hidden = kH > 0 ? kH : hidden_rt;
     const std::size_t tile_row = static_cast<std::size_t>(tile) * k_rows;
@@ -794,7 +795,7 @@ void up_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
 
 void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape);
 
 bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
@@ -864,7 +865,7 @@ void up_kquant(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& 
 
 void down_kquant(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                  const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-                 float* conv_hist_f32, const uint8_t* active_tree_mask, const Workspace& ws,
+                 float* conv_hist_f32, const uint64_t* active_tree_mask, const Workspace& ws,
                  const LaunchPolicy& policy, bool use_tree, bool evict_first, bool enable_pdl,
                  cudaStream_t stream);
 
@@ -877,7 +878,7 @@ void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
 
 void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-               float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
+               float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                const LaunchPolicy& policy, bool evict_first, bool enable_pdl, const Shape& shape,
                cudaStream_t stream);
 

@@ -18,6 +18,26 @@
 
 namespace seppia::draft {
 
+inline constexpr int k_max_tree_nodes = 64;
+inline constexpr int k_max_tree_probes = 4;
+
+enum class TreeMode : uint8_t {
+    auto_pick = 0,
+    off = 1,
+    fixed = 2,
+};
+
+struct TreeConfig {
+    bool enabled = false;
+    int target_nodes = 0;
+    int evict_nodes = 0;
+    float temp = 1.25f;
+    float depth_decay = 0.95f;
+    int max_width = 4;
+};
+static_assert(std::is_trivially_copyable_v<TreeConfig>);
+static_assert(!std::is_polymorphic_v<TreeConfig>);
+
 enum class Kind : uint8_t {
     none,
     dspark,
@@ -83,7 +103,7 @@ struct ObserveSlot {
     int32_t offset_rows = 0;
     int32_t accepted_tokens = 0;
     bool has_tree_path = false;
-    std::array<int8_t, 8> tree_path{};
+    std::array<int8_t, k_max_tree_nodes> tree_path{};
 };
 static_assert(std::is_trivially_copyable_v<ObserveSlot>);
 static_assert(!std::is_polymorphic_v<ObserveSlot>);
@@ -113,6 +133,8 @@ struct Settings {
     int max_tokens = 7;
     bool max_tokens_explicit = false;
     int max_verify_nodes = 0;
+    TreeMode tree_mode = TreeMode::auto_pick;
+    int tree_nodes = 0;
     int initial_mtp_depth = 0;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     bool weight_format_explicit = false;
@@ -124,12 +146,13 @@ struct Settings {
 };
 
 struct TreeDraftMeta {
-    float exp_tokens_5 = 0.0f;
-    float exp_tokens_8 = 0.0f;
+    int32_t probe_count = 0;
+    int8_t probe_nodes[k_max_tree_probes]{};
+    float probe_exp_tokens[k_max_tree_probes]{};
     float exp_spine = 0.0f;
-    float depth7_prob = 0.0f;
+    float deep_prob = 0.0f;
     int32_t spine_len = 0;
-    int32_t spine_tokens[8]{};
+    int32_t spine_tokens[k_max_tree_nodes]{};
 };
 static_assert(std::is_trivially_copyable_v<TreeDraftMeta>);
 static_assert(!std::is_polymorphic_v<TreeDraftMeta>);
@@ -148,7 +171,7 @@ struct Proposal {
     int sparse_stride_elems = 0;
     int sparse_k_elems = 0;
     const void* tree_spec_dev = nullptr;
-    const void* tree_spec_5_dev = nullptr;
+    const void* tree_spec_evict_dev = nullptr;
     const TreeDraftMeta* tree_meta_dev = nullptr;
 };
 
@@ -213,8 +236,7 @@ class Drafter {
 
     virtual void set_sampling(int32_t /*top_k*/, float /*top_p*/) noexcept {}
     virtual bool supports_tree_mode() const noexcept { return false; }
-    virtual void set_tree_mode(bool /*enabled*/, float /*tree_temp*/, float /*depth_decay*/,
-                               int /*max_width*/) noexcept {}
+    virtual void set_tree_config(const TreeConfig& /*cfg*/) noexcept {}
     virtual void set_max_verify_nodes(int /*max_nodes*/) noexcept {}
     virtual void set_suffix_hint(int /*match_len*/,
                                  std::span<const int32_t> /*tokens*/) noexcept {}

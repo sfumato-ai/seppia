@@ -32,10 +32,9 @@ class SuffixHybridMixin : public Base {
 
     bool supports_tree_mode() const noexcept override { return inner_.supports_tree_mode(); }
 
-    void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
-                       int max_width) noexcept override {
-        tree_mode_enabled_ = enabled;
-        inner_.set_tree_mode(enabled, tree_temp, depth_decay, max_width);
+    void set_tree_config(const draft::TreeConfig& cfg) noexcept override {
+        tree_mode_enabled_ = cfg.enabled;
+        inner_.set_tree_config(cfg);
     }
 
     void set_max_verify_nodes(int max_nodes) noexcept override {

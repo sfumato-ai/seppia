@@ -53,7 +53,7 @@ void proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* 
                const gpu::Paths& paths, Stream stream);
 
 void proj_conv_tree(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
-                    float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                    float* conv_state, float* out, float* conv_hist, const uint64_t* tree_mask,
                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const gpu::Facts& facts,

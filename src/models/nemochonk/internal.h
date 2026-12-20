@@ -60,6 +60,7 @@ class MtpDrafter;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
+inline constexpr int k_nemochonk_max_tree_nodes = 8;
 inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_step_graph_cache_cap = 160;
 inline constexpr int k_dsa_select_subchunk = 64;

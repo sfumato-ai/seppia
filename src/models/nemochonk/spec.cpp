@@ -202,15 +202,22 @@ SpecStats NemochonkRuntime::run_spec_decode(
         draft::Drafter& d;
         bool active = false;
         ~TreeModeResetGuard() noexcept {
-            if (active) d.set_tree_mode(false, 0.0f, 0.95f, 4);
+            if (active) d.set_tree_config(draft::TreeConfig{.enabled = false});
         }
     } tree_mode_guard{drafter, use_taps};
     auto sync_tree_mode = [&](bool want) noexcept {
-        drafter.set_tree_mode(want, want ? 1.25f : 0.0f, 0.95f, 4);
+        drafter.set_tree_config(draft::TreeConfig{
+            .enabled = want,
+            .target_nodes = want ? k_nemochonk_max_tree_nodes : 0,
+            .evict_nodes = 0,
+            .temp = want ? 1.25f : 0.0f,
+            .depth_decay = 0.95f,
+            .max_width = 4,
+        });
     };
     if (use_taps) {
         const int rem0 = std::min(max_new_tokens - stats.generated_tokens, st.max_ctx - pos);
-        sync_tree_mode(tree_hw_ready && rem0 >= kernels::k_max_tree_nodes);
+        sync_tree_mode(tree_hw_ready && rem0 >= k_nemochonk_max_tree_nodes);
         drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     }
     bool have_pending_prop = false;
@@ -294,9 +301,9 @@ SpecStats NemochonkRuntime::run_spec_decode(
             }
             used_suffix_bypass = (mtp_hybrid != nullptr && mtp_hybrid->last_used_suffix_bypass());
             if (tree_hw_ready && prop.tree_spec_dev != nullptr &&
-                max_verify >= kernels::k_max_tree_nodes) {
+                max_verify >= k_nemochonk_max_tree_nodes) {
                 is_tree = true;
-                k_draft = kernels::k_max_tree_nodes - 1;
+                k_draft = k_nemochonk_max_tree_nodes - 1;
             } else if (prop.tree_spec_dev == nullptr) {
                 const bool want_tail_ext =
                     (mtp_hybrid != nullptr && !used_suffix_bypass && sampling.temperature <= 0.0f &&
@@ -582,12 +589,12 @@ SpecStats NemochonkRuntime::run_spec_decode(
         if (defer_gdp) {
             if (!is_tree) {
                 round_gdp_commit = {};
-                for (int j = 0; j < std::min(committed, kernels::k_max_tree_nodes); ++j) {
+                for (int j = 0; j < std::min(committed, k_nemochonk_max_tree_nodes); ++j) {
                     round_gdp_commit.path[j] = static_cast<int16_t>(j);
                 }
             }
             round_gdp_commit.count =
-                static_cast<int32_t>(std::min(keep_acc + 1, kernels::k_max_tree_nodes));
+                static_cast<int32_t>(std::min(keep_acc + 1, k_nemochonk_max_tree_nodes));
             st.pending_gdp.solo_active = true;
             st.pending_gdp.solo_commit = round_gdp_commit;
             flush_pending_gdp_if_needed(s);
@@ -673,7 +680,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 const int next_rem =
                     std::min(max_new_tokens - (stats.generated_tokens + kept),
                              st.max_ctx - (round_pos + committed));
-                sync_tree_mode(tree_hw_ready && next_rem >= kernels::k_max_tree_nodes);
+                sync_tree_mode(tree_hw_ready && next_rem >= k_nemochonk_max_tree_nodes);
                 pending_prop = drafter.advance(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)),
                     nullptr, round_taps_dev, round_pos + 1, sampling.temperature,

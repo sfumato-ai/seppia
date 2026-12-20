@@ -1,5 +1,6 @@
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_dequant.cuh"
+#include "models/qwen4/kernels/ple_tree.h"
 #include "models/common/hybrid/kernels/device.cuh"
 
 #include "core/cuda_check.h"
@@ -444,8 +445,30 @@ ple_dilated_conv_k4d3_tree_kernel(const __nv_bfloat16* __restrict__ x_norm,
                                   __nv_bfloat16* __restrict__ hc_state,
                                   __nv_bfloat16* __restrict__ conv_in_stash, int tokens,
                                   int channels, const kernels::TreeSpec* __restrict__ tree_spec) {
-    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    if (c >= channels) return;
+    __shared__ int8_t s_par[k_qwen4_max_tree_nodes];
+    __shared__ int8_t s_ple_anc[k_qwen4_max_tree_nodes][3];
+
+    const int tx = static_cast<int>(threadIdx.x);
+    seppia::kernels::pdl_wait();
+    if (tx == 0) {
+        const int nt = min(tokens, k_qwen4_max_tree_nodes);
+        for (int t = 0; t < nt; ++t) {
+            s_par[t] = (t == 0)
+                           ? int8_t{-1}
+                           : static_cast<int8_t>(seppia::kernels::pdl_load_gpu_relaxed_u8(
+                                 reinterpret_cast<const uint8_t*>(&tree_spec->parent[t])));
+        }
+        for (int t = 0; t < nt; ++t) {
+            resolve_ple_anc(s_par, t, s_ple_anc[t]);
+        }
+    }
+    __syncthreads();
+
+    const int c = static_cast<int>(blockIdx.x) * k_threads + tx;
+    if (c >= channels) {
+        seppia::kernels::pdl_trigger();
+        return;
+    }
 
     const std::size_t C = static_cast<std::size_t>(channels);
     const float w0 = conv_w[static_cast<std::size_t>(c) * 4 + 0];
@@ -453,15 +476,14 @@ ple_dilated_conv_k4d3_tree_kernel(const __nv_bfloat16* __restrict__ x_norm,
     const float w2 = conv_w[static_cast<std::size_t>(c) * 4 + 2];
     const float w3 = conv_w[static_cast<std::size_t>(c) * 4 + 3];
 
-    seppia::kernels::pdl_wait();
     for (int t = 0; t < tokens; ++t) {
         const std::size_t off = static_cast<std::size_t>(t) * C + c;
         const __nv_bfloat16 x_raw = x_norm[off];
         if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
         const float xt = __bfloat162float(x_raw);
-        const float h0 = fetch_ple_tree_anc(x_norm, state_in, C, c, tree_spec->ple_anc[t][0]);
-        const float h1 = fetch_ple_tree_anc(x_norm, state_in, C, c, tree_spec->ple_anc[t][1]);
-        const float h2 = fetch_ple_tree_anc(x_norm, state_in, C, c, tree_spec->ple_anc[t][2]);
+        const float h0 = fetch_ple_tree_anc(x_norm, state_in, C, c, s_ple_anc[t][0]);
+        const float h1 = fetch_ple_tree_anc(x_norm, state_in, C, c, s_ple_anc[t][1]);
+        const float h2 = fetch_ple_tree_anc(x_norm, state_in, C, c, s_ple_anc[t][2]);
         const float acc = fmaf(w3, xt, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
         const float gv = __bfloat162float(gated_val[off]);
         const float h = __bfloat162float(hc_state[off]);
@@ -731,7 +753,7 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
     const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
     const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     if (tree_spec != nullptr) {
-        SEPPIA_CHECK(tokens <= kernels::k_max_tree_nodes,
+        SEPPIA_CHECK(tokens <= k_qwen4_max_tree_nodes,
                      "qwen4: ple_dilated_conv1d_silu_add_deferred tree tokens > 8");
         CUDA_CHECK(seppia::kernels::pdl_launch(
             ple_dilated_conv_k4d3_tree_kernel, dim3(grid), dim3(k_threads), 0, stream, use_pdl,

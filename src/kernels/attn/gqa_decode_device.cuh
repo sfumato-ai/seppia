@@ -34,11 +34,11 @@ __device__ __forceinline__ const float2* gqa_partial_ml_ptr(const float* partial
 }
 
 __device__ __forceinline__ bool tree_tok_visible(int tok, int64_t p0, int mi,
-                                                 const uint8_t* __restrict__ tree_attn_mask) {
+                                                 const uint64_t* __restrict__ tree_attn_mask) {
     if (tok < static_cast<int>(p0)) return true;
     const int j = tok - static_cast<int>(p0);
     if (tree_attn_mask == nullptr) return j <= mi;
-    return (j >= 0 && j < k_max_tree_nodes) && (((tree_attn_mask[mi] >> j) & 1u) != 0u);
+    return (j >= 0 && j < k_max_tree_nodes) && (((tree_attn_mask[mi] >> j) & 1ULL) != 0ULL);
 }
 
 template <bool IsSeal, int HeadDim = k_gqa_head_dim>

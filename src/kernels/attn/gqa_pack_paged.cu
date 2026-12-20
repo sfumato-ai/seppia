@@ -545,8 +545,8 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
         pdl_launch_dependents();
         return;
     }
-    const SlotTreeCommit commit = args.slot_commits_dev[b];
-    const int n = min(static_cast<int>(commit.count), min(1 + s.draft_tokens, k_max_tree_nodes));
+    const SlotTreeCommit* const commit = args.slot_commits_dev + b;
+    const int n = min(static_cast<int>(commit->count), min(1 + s.draft_tokens, k_max_tree_nodes));
     if (n <= 1) {
         pdl_launch_dependents();
         return;
@@ -561,7 +561,7 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
     const int64_t pos0 = static_cast<int64_t>(s.seq_tokens);
 
     for (int i = 1; i < n; ++i) {
-        const int src_idx = static_cast<int>(commit.path[i]);
+        const int src_idx = static_cast<int>(commit->path[i]);
         if (src_idx == i || src_idx < 0) continue;
         const int64_t src_t = pos0 + src_idx;
         const int64_t dst_t = pos0 + i;

@@ -516,10 +516,12 @@ struct StepGraphPayload {
     float* topk_vals_dev = nullptr;
 };
 
+inline constexpr int k_inkling2_max_tree_nodes = 8;
+
 struct DFlashTreeOut {
     kernels::head::AcceptResult accept;
     kernels::TreeCommit commit;
-    int32_t emitted[kernels::k_max_tree_nodes];
+    int32_t emitted[k_inkling2_max_tree_nodes];
 };
 
 struct DFlashTreeRuntime {
@@ -766,18 +768,18 @@ class Inkling2Runtime final : public ModelRuntime {
                            const float* part, const float* y2, float* hid, const float* base,
                            const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
                            bool history, bool record_taps, int& tap, const int64_t* pos_dev,
-                           const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev,
+                           const uint64_t* tree_mask_dev, const int8_t* pos_delta_dev,
                            const kernels::dense::WorkspaceBytes& dense_wb, float* msgs_buf,
                            float* proj_out, float* y, const PagedSlotBind* paged_slot = nullptr);
     void decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, const Layer& layer,
                           const DecodeOut* out, const BlockTables* bt, const float* hid,
-                          bool boundary, bool msgs, bool history, const uint8_t* tree_mask_dev,
+                          bool boundary, bool msgs, bool history, const uint64_t* tree_mask_dev,
                           const kernels::dense::WorkspaceBytes& dense_wb, const float* msgs_buf,
                           const float* proj_out, const float* y, float* part, float* y2,
                           int slot_id = 0);
     void decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const BlockTables* bt,
                      const int64_t* pos_dev, bool history, bool record_taps,
-                     const uint8_t* tree_mask_dev, const int8_t* pos_delta_dev, bool emit_logits,
+                     const uint64_t* tree_mask_dev, const int8_t* pos_delta_dev, bool emit_logits,
                      const PagedSlotBind* paged_slot = nullptr);
     void emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req, const StepGraphKey& key,
                                     const uint16_t* xf_dev);
@@ -790,7 +792,7 @@ class Inkling2Runtime final : public ModelRuntime {
                                              perf::GraphStats* gate = nullptr,
                                              const char* fallback_note = nullptr);
     void run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps, Stream s,
-                    const uint8_t* tree_mask_dev = nullptr, const int8_t* pos_delta_dev = nullptr,
+                    const uint64_t* tree_mask_dev = nullptr, const int8_t* pos_delta_dev = nullptr,
                     bool emit_logits = true);
     std::size_t measure_decode_scratch(int max_m);
 

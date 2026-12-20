@@ -364,7 +364,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                 state_->pending_gdn.batch_slots[static_cast<std::size_t>(pi)].slot_id;
             const int32_t acc = state_->pending_gdn.batch_accepted[static_cast<std::size_t>(pi)];
             if (sid < 0 || acc <= 0) continue;
-            if (use_batch_tree && acc > kernels::k_max_tree_nodes) {
+            if (use_batch_tree && acc > k_qwen4_max_tree_nodes) {
                 can_fold = false;
                 break;
             }
@@ -432,7 +432,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                         state_->pending_gdn.batch_commits[static_cast<std::size_t>(pi)];
                 } else {
                     kernels::SlotTreeCommit lin{};
-                    lin.count = static_cast<int8_t>(std::min(acc, kernels::k_max_tree_nodes));
+                    lin.count = static_cast<int8_t>(std::min(acc, k_qwen4_max_tree_nodes));
                     for (int j = 0; j < static_cast<int>(lin.count); ++j) {
                         lin.path[j] = static_cast<int8_t>(j);
                     }
@@ -495,7 +495,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
             } else if (slot_idx < req.active_slots) {
                 const SlotInput& si = req.slots[static_cast<std::size_t>(slot_idx)];
                 kernels::TreeSpec ts = kernels::make_linear_tree_spec(
-                    std::min(1 + std::max(0, si.draft_tokens), kernels::k_max_tree_nodes));
+                    std::min(1 + std::max(0, si.draft_tokens), k_qwen4_max_tree_nodes));
                 ts.tokens[0] = si.token_id;
                 const int draft_base = si.offset_rows - slot_idx;
                 for (int j = 1; j < ts.num_nodes; ++j) {
@@ -674,7 +674,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
                     next_pending.batch_commits[bu] = result.slot_tree_commits[bu];
                 } else {
                     kernels::SlotTreeCommit lin{};
-                    lin.count = static_cast<int8_t>(std::min(acc, kernels::k_max_tree_nodes));
+                    lin.count = static_cast<int8_t>(std::min(acc, k_qwen4_max_tree_nodes));
                     for (int j = 0; j < static_cast<int>(lin.count); ++j) {
                         lin.path[j] = static_cast<int8_t>(j);
                     }

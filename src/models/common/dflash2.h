@@ -65,7 +65,7 @@ struct DeviceParams {
     float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t draft_count;
     seppia::kernels::TreeSpec tree_spec;
-    seppia::kernels::TreeSpec tree_spec_5;
+    seppia::kernels::TreeSpec tree_spec_evict;
     draft::TreeDraftMeta tree_meta;
     SuffixHint suffix_hint;
     float tree_temp;
@@ -223,12 +223,9 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     bool supports_tree_mode() const noexcept override {
-        return cfg_.block_size >= seppia::kernels::k_max_tree_nodes &&
-               max_tokens_ >= seppia::kernels::k_max_tree_nodes - 1 &&
-               cfg_.selector_top_k <= k_max_top_k;
+        return cfg_.block_size >= 8 && max_tokens_ >= 7 && cfg_.selector_top_k <= k_max_top_k;
     }
-    void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
-                       int max_width) noexcept override;
+    void set_tree_config(const draft::TreeConfig& cfg) noexcept override;
     void set_max_verify_nodes(int max_nodes) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
     int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,

@@ -17,7 +17,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                           int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                           const int32_t* __restrict__ selected_blocks, int top_blocks,
                           int compress_ratio, float scale_log2e,
-                          const uint8_t* __restrict__ tree_attn_mask,
+                          const uint64_t* __restrict__ tree_attn_mask,
                           const int32_t* __restrict__ block_table, int max_pages, int window,
                           float* __restrict__ partials, uint16_t* __restrict__ out) {
     constexpr int k_dch = HeadDim / 8;
@@ -425,7 +425,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                              const void* __restrict__ v_sink, const void* __restrict__ k_win,
                              const void* __restrict__ v_win, int q_heads, int kv_heads, int m,
                              int splits, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                             float scale_log2e, const uint8_t* __restrict__ tree_attn_mask,
+                             float scale_log2e, const uint64_t* __restrict__ tree_attn_mask,
                              const int32_t* __restrict__ block_table, int max_pages, int window,
                              float* __restrict__ partials, uint16_t* __restrict__ out) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;

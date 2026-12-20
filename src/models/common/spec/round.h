@@ -220,7 +220,7 @@ inline bool match_wide_slice(std::span<const int32_t> target_tokens,
 
 struct TreeModeGuard {
     draft::Drafter& drafter;
-    ~TreeModeGuard() noexcept { drafter.set_tree_mode(false, 0.0f, 0.95f, 4); }
+    ~TreeModeGuard() noexcept { drafter.set_tree_config(draft::TreeConfig{.enabled = false}); }
 };
 
 }  // namespace seppia::models

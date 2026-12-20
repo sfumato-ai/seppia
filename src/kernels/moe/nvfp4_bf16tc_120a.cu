@@ -20,7 +20,7 @@ void up_nvfp4_bf16tc_120a(const uint16_t* x_bf16, int m, const int32_t* idx, con
 
 void down_nvfp4_bf16tc_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                             const Expert& expert, const float* conv_w, float* conv_state,
-                            float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
+                            float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask,
                             const float* y_shared, const Workspace& ws, const LaunchPolicy& policy,
                             const Shape& shape, cudaStream_t stream) {
     launch_down_nvfp4_bf16tc_default_impl(act_bf16, m, idx, wts, expert, conv_w, conv_state,

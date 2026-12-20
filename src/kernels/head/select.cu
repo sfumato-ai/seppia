@@ -551,10 +551,10 @@ verify_accept_tree_greedy_kernel(const int32_t* __restrict__ target_argmax,
         const int32_t pred = target_argmax[cur];
         emitted_out[accepted] = pred;
         int next_c = -1;
-        uint32_t cm = static_cast<uint32_t>(tree_spec->child_mask[cur]);
-        while (cm != 0u) {
-            const int c = __ffs(static_cast<int>(cm)) - 1;
-            cm &= (cm - 1u);
+        uint64_t cm = tree_spec->child_mask[cur] & prefix_bitmask_u64(n_nodes);
+        while (cm != 0ULL) {
+            const int c = __ffsll(static_cast<long long>(cm)) - 1;
+            cm &= (cm - 1ULL);
             if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
                 next_c = c;
                 break;
@@ -598,10 +598,10 @@ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
         const int32_t pred = sample_cdf_topk(ids, probs, top_k, u);
         emitted_out[accepted] = pred;
         int next_c = -1;
-        uint32_t cm = static_cast<uint32_t>(tree_spec->child_mask[cur]);
-        while (cm != 0u) {
-            const int c = __ffs(static_cast<int>(cm)) - 1;
-            cm &= (cm - 1u);
+        uint64_t cm = tree_spec->child_mask[cur] & prefix_bitmask_u64(n_nodes);
+        while (cm != 0ULL) {
+            const int c = __ffsll(static_cast<long long>(cm)) - 1;
+            cm &= (cm - 1ULL);
             if (c > cur && c < n_nodes && tree_spec->tokens[c] == pred) {
                 next_c = c;
                 break;
@@ -647,7 +647,7 @@ void argmax(const float* logits, int rows, int vocab, int64_t logits_stride_elem
                  "head::argmax: logits must be 16-byte aligned");
     SEPPIA_CHECK((logits_stride_elems % 4) == 0,
                  "head::argmax: logits_stride_elems must be a multiple of 4");
-    if (rows <= k_fast_max_rows) {
+    if (rows <= k_split_fast_max_rows) {
         const WorkspaceView wv = bind_workspace_view(ws, rows);
         const int parts = fast_parts_for(rows);
         argmax_fast_kernel<<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)),
@@ -671,7 +671,7 @@ void uniform(int n, SamplerRng& rng, float* out, Stream stream) {
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream) {
     SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows,
-                 "head::verify_accept_greedy: m must be in 1..8");
+                 "head::verify_accept_greedy: m must be in 1..64");
     SEPPIA_CHECK(target_argmax != nullptr && out != nullptr,
                  "head::verify_accept_greedy: null pointer");
     const int n_cap =
@@ -689,7 +689,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                    const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
                    Stream stream) {
-    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows, "head::verify_accept: m must be in 1..8");
+    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows, "head::verify_accept: m must be in 1..64");
     SEPPIA_CHECK(vocab > 0 && target_stride_elems >= vocab, "head::verify_accept: invalid vocab");
     SEPPIA_CHECK(target_logits != nullptr && out != nullptr, "head::verify_accept: null pointer");
     SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(target_logits) & 15u) == 0,
