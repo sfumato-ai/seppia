@@ -146,7 +146,11 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
         if (prefix_image_count != idle_slot0_.image_digests.size()) matches = false;
     }
     if (!matches) {
+        if (runtime_.elastic_cache_state().is_degraded()) {
+            (void)park_idle_slot0_to_tier();
+        }
         release_idle_slot0();
+        maybe_reclaim_idle_vmm(/*force_now=*/true);
         return false;
     }
 

@@ -1887,16 +1887,17 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots
         const std::size_t stride = total[i] / e;
         const std::size_t pool = static_cast<std::size_t>(total_slots) * stride;
         if (cuda::vmm_supported() && pool >= k_vmm_plane_min_bytes) {
-            MoeCachePlane mp{};
+            model::MoeCachePlane mp{};
             mp.stride_bytes = stride;
             mp.fetch_scratch_slots = fetch_scratch_slots;
+            mp.max_slots = lru_slots;
             mp.heap.reserve(pool);
             const std::size_t gran = mp.heap.granularity_bytes();
             mp.chunk_bytes = gran;
             mp.heap.grow(pool, gran);
             dst[i] = mp.heap.base();
             vram += mp.heap.mapped_bytes();
-            w.moe_cache_planes.push_back(std::move(mp));
+            w.moe_cache.planes.push_back(std::move(mp));
         } else {
             dst[i] = w.heap.alloc(pool, 256);
             vram += pool;
@@ -1912,6 +1913,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots
     ex.w2_factor = dst[5] != nullptr ? static_cast<const float*>(dst[5]) : ex.w2_factor;
     cache::seed(t, stream);
     lw.moe.cache = t;
+    w.moe_cache.tables.push_back(&lw.moe.cache);
     return vram;
 }
 
@@ -1981,7 +1983,8 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     int cached = 0;
     int min_lru_slots = 0;
     bool has_fetch_scratch = false;
-    w.moe_cache_planes.reserve(w.layers.size() * 2u);
+    w.moe_cache.planes.reserve(w.layers.size() * 2u);
+    w.moe_cache.tables.reserve(w.layers.size());
     for (LayerWeights& lw : w.layers) {
         const gpu::LayerExpertPlan lp = layer_expert_plan_for(cfg.memory_plan, lw.idx, experts);
         if (!is_layer_host_backed(lp, experts)) continue;
@@ -2002,9 +2005,9 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
     const int decode_m = cfg.enable_spec ? 8 : 1;
     const int min_live_floor =
         std::min(std::max(1, experts - 1), std::max(1, decode_m * std::max(1, k_top_k)));
-    w.moe_cache_max_slots = min_lru_slots;
-    w.moe_cache_live_slots = min_lru_slots;
-    w.moe_cache_floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
+    w.moe_cache.max_slots = min_lru_slots;
+    w.moe_cache.live_slots = min_lru_slots;
+    w.moe_cache.floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
 }
 
 }  // namespace

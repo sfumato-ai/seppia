@@ -130,7 +130,6 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     Stream s = stream_.get();
     cuda::L2PersistSuspendGuard l2_suspend(s);
     flush_pending_gdp_if_needed(s);
-
     std::vector<EncodedVisionImage> enc_imgs;
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
@@ -143,7 +142,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         }
     }
 
-    ensure_mapped_ctx(req.start_pos + n_tok, s);
+    if (req.page_ids.empty()) ensure_mapped_ctx(req.start_pos + n_tok, s);
 
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {

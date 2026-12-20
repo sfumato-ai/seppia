@@ -360,6 +360,13 @@ class LiveEngine final : public Engine {
             .kv_grow = cfg.kv_grow,
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
             .kv_initial_mapped_pages = plan.kv_initial_mapped_pages,
+            .kv_elastic_reclaimable_bytes = plan.kv_elastic_reclaimable_bytes,
+            .kv_grow_overhead_bytes =
+                (cfg.kv_grow && !plan.cards.empty())
+                    ? gpu::kv_grow_overhead_bytes(plan.cards[0].kv_reserved_bytes,
+                                                  plan.cards[0].kv_initial_mapped_bytes,
+                                                  plan.kv_vmm_rounding_bytes)
+                    : std::size_t{0},
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const plan::PoolPlanResult plan_res =

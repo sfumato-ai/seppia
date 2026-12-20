@@ -15,6 +15,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
@@ -276,13 +277,6 @@ struct PendingGdnState {
     kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
 };
 
-struct MoeCachePlane {
-    cuda::Heap heap;
-    std::size_t stride_bytes = 0;
-    std::size_t chunk_bytes = 0;
-    int fetch_scratch_slots = 0;
-};
-
 struct HcWeights {
     const float* norm = nullptr;
     weights::Dense down{};
@@ -416,17 +410,11 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::vector<MoeCachePlane> moe_cache_planes;
+    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
-    int moe_cache_max_slots = 0;
-    int moe_cache_live_slots = 0;
-    int moe_cache_floor_slots = 0;
-    std::size_t moe_cache_slot_bytes = 0;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
-    bool set_moe_cache_slots(int target_slots, Stream stream,
-                             cuda::VmmReservoir* reservoir = nullptr);
     weights::Dense embed{};
     bool embed_on_host = false;
 
@@ -768,6 +756,14 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     SpillStats spill_stats() const noexcept override;
+    ElasticCacheState elastic_cache_state() const noexcept override {
+        return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
+                                                               weights_->spill_moe.get())
+                        : ElasticCacheState{};
+    }
+    int effective_prefill_chunk_tokens() const noexcept override {
+        return state_ ? state_->prefill_chunk_cap : 0;
+    }
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;

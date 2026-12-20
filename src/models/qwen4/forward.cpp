@@ -2527,8 +2527,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                     : nn::Workspace{};
         if (c.is_measuring()) {
             if (!use_sh9) run_shared();
-            if (cache.is_backed() && weights_->moe_cache_floor_slots < shape.experts &&
-                !moe_cache_fits_decode(true, weights_->moe_cache_floor_slots,
+            if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
+                !moe_cache_fits_decode(true, weights_->moe_cache.floor_slots,
                                        cache.fetch_scratch_slots, shape.experts, tokens,
                                        shape.top_k)) {
                 auto prefill_sc = c.scope();

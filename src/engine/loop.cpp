@@ -46,7 +46,9 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
       clock_(std::move(clock)),
       batch_spec_(runtime.batch_spec()),
       spec_gate_(config.spec_policy),
-      kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)) {
+      kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)),
+      init_mapped_pages_(kv_pool_.stats().mapped_pages) {
+    refresh_elastic_cache_gauges();
     reload_tier_index();
     if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
         bg_park_worker_ = std::thread([this] { bg_park_main(); });
@@ -180,7 +182,83 @@ LoopStats Loop::stats() const {
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
         ks,
+        moe_cache_live_slots_.load(std::memory_order_acquire),
+        moe_cache_max_slots_.load(std::memory_order_acquire),
     };
+}
+
+void Loop::refresh_elastic_cache_gauges() noexcept {
+    const models::ElasticCacheState ecs = runtime_.elastic_cache_state();
+    moe_cache_live_slots_.store(ecs.live_slots, std::memory_order_release);
+    moe_cache_max_slots_.store(ecs.max_slots, std::memory_order_release);
+}
+
+int Loop::sync_shrink_kv_pages(int desired_pages) {
+    const int floor_pages = std::max(desired_pages, init_mapped_pages_);
+    (void)kv_pool_.evict_cached_above(floor_pages);
+    const int pool_after = kv_pool_.shrink_mapped(floor_pages);
+    const int rt_after = runtime_.shrink_kv_pages(pool_after);
+    SEPPIA_CHECK(rt_after >= pool_after,
+                 "engine::Loop: runtime shrank below KvPool live page floor");
+    if (rt_after > pool_after) kv_pool_.grow_mapped(rt_after);
+    refresh_elastic_cache_gauges();
+    return rt_after;
+}
+
+bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
+    KvPoolStats ks = kv_pool_.stats();
+    const int min_target =
+        std::min(ks.reserved_max_pages, std::max(ks.mapped_pages, min_needed_pages));
+    const int want = std::min(ks.reserved_max_pages, std::max(min_target, preferred_pages));
+    if (want > ks.mapped_pages) {
+        const int grown = runtime_.grow_kv_pages(want);
+        if (grown > ks.mapped_pages) {
+            kv_pool_.grow_mapped(grown);
+            refresh_elastic_cache_gauges();
+            ks = kv_pool_.stats();
+        }
+        if (ks.mapped_pages >= min_target) return true;
+    }
+    (void)kv_pool_.evict_cached_above(0);
+    ks = kv_pool_.stats();
+    if (ks.mapped_pages < min_target && want > min_target) {
+        const int grown = runtime_.grow_kv_pages(min_target);
+        if (grown > ks.mapped_pages) {
+            kv_pool_.grow_mapped(grown);
+            refresh_elastic_cache_gauges();
+            ks = kv_pool_.stats();
+        }
+    }
+    return ks.mapped_pages >= min_target;
+}
+
+void Loop::maybe_reclaim_idle_vmm(bool force_now) {
+    if (!active_.empty()) {
+        has_idle_since_ = false;
+        return;
+    }
+    const KvPoolStats ks = kv_pool_.stats();
+    if (ks.mapped_pages <= init_mapped_pages_ || !runtime_.elastic_cache_state().is_degraded()) {
+        has_idle_since_ = false;
+        return;
+    }
+    if (!force_now && cfg_.idle_vmm_reclaim_ms > 0) {
+        const auto cur = now();
+        if (!has_idle_since_) {
+            idle_since_ = cur;
+            has_idle_since_ = true;
+            return;
+        }
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(cur - idle_since_).count();
+        if (elapsed_ms < cfg_.idle_vmm_reclaim_ms) return;
+    }
+    if (idle_slot0_.active) {
+        (void)park_idle_slot0_to_tier();
+        release_idle_slot0();
+    }
+    (void)sync_shrink_kv_pages(init_mapped_pages_);
+    has_idle_since_ = false;
 }
 
 void Loop::reset_slot_and_drafter(int32_t slot_id) noexcept {
@@ -272,14 +350,12 @@ bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
     if (ks.mapped_pages < ks.reserved_max_pages) {
         int need = 0;
         for (const auto& r : reqs) need += std::max(0, r.extra_pages);
-        const int want = std::min(
-            ks.reserved_max_pages,
-            ks.mapped_pages + std::max(need, kv_pool_.config().grow_step_pages));
-        const int grown = runtime_.grow_kv_pages(want);
-        if (grown > ks.mapped_pages) {
-            kv_pool_.grow_mapped(grown);
-            if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
-        }
+        const int deficit = std::max(0, need - (ks.free_pages + ks.cached_unpinned_pages));
+        const int min_target = ks.mapped_pages + std::max(1, deficit);
+        const int pref_target =
+            ks.mapped_pages + std::max(need, kv_pool_.config().grow_step_pages);
+        (void)try_grow_kv_pages(min_target, pref_target);
+        if (kv_pool_.try_reserve_step(reqs, out_allocs)) return true;
     }
     return false;
 }
@@ -290,11 +366,55 @@ void Loop::worker_main() noexcept {
     } catch (...) {
     }
     for (;;) {
+        bool should_reclaim_now = false;
+        std::optional<std::chrono::milliseconds> reclaim_wait;
+        if (active_.empty() && kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
+            runtime_.elastic_cache_state().is_degraded()) {
+            if (cfg_.idle_vmm_reclaim_ms <= 0) {
+                should_reclaim_now = true;
+            } else {
+                const auto cur = now();
+                if (!has_idle_since_) {
+                    idle_since_ = cur;
+                    has_idle_since_ = true;
+                }
+                const auto elapsed_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(cur - idle_since_)
+                        .count();
+                if (elapsed_ms >= cfg_.idle_vmm_reclaim_ms) {
+                    should_reclaim_now = true;
+                } else {
+                    reclaim_wait =
+                        std::chrono::milliseconds(cfg_.idle_vmm_reclaim_ms - elapsed_ms);
+                }
+            }
+        } else {
+            has_idle_since_ = false;
+        }
+        if (should_reclaim_now) {
+            bool has_pending = false;
+            {
+                std::lock_guard lock(mu_);
+                has_pending = stopping_ || !waiting_.empty() || !control_cmds_.empty();
+            }
+            if (!has_pending) {
+                try {
+                    maybe_reclaim_idle_vmm(/*force_now=*/true);
+                } catch (...) {
+                }
+                continue;
+            }
+        }
         {
             std::unique_lock lock(mu_);
-            cv_.wait(lock, [&] {
+            auto wake_pred = [&] {
                 return stopping_ || !waiting_.empty() || !control_cmds_.empty() || !active_.empty();
-            });
+            };
+            if (reclaim_wait.has_value()) {
+                cv_.wait_for(lock, *reclaim_wait, wake_pred);
+            } else {
+                cv_.wait(lock, wake_pred);
+            }
             if (stopping_ && active_.empty()) {
                 while (!waiting_.empty()) {
                     auto req = std::move(waiting_.front());
@@ -353,12 +473,15 @@ void Loop::handle_control_cmds() {
                 release_idle_slot0();
                 spec_gate_.reset_all();
                 kv_pool_.evict_cached_above(0);
+                (void)sync_shrink_kv_pages(init_mapped_pages_);
                 runtime_.reset_state();
                 runtime_.clear_caches();
                 if (drafter_ != nullptr) {
                     drafter_->reset(runtime_.stream());
                     drafter_->clear_caches();
                 }
+                refresh_elastic_cache_gauges();
+                has_idle_since_ = false;
             }
             if (tier::has_tier(cmd->mask, tier::TierMask::l2_ram) ||
                 tier::has_tier(cmd->mask, tier::TierMask::l3_disk)) {
@@ -504,11 +627,11 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) {
         if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages) {
             const int need_pages = math::ceil_div(admit_need_tokens + 256, page_tokens);
-            const int want = std::min(
-                ks.reserved_max_pages,
-                ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages));
-            const int grown = runtime_.grow_kv_pages(want);
-            if (grown > ks.mapped_pages) kv_pool_.grow_mapped(grown);
+            const int avail = ks.free_pages + ks.cached_unpinned_pages;
+            const int min_target = ks.mapped_pages + std::max(0, need_pages - avail);
+            const int pref_target =
+                ks.mapped_pages + std::max(need_pages, kv_pool_.config().grow_step_pages);
+            (void)try_grow_kv_pages(min_target, pref_target);
             ks = kv_pool_.stats();
         }
         if (!plan::can_admit(ks, page_tokens, admit_need_tokens)) {
@@ -816,11 +939,12 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
             const KvPoolStats ks = kv_pool_.stats();
             if (ks.free_pages + ks.cached_unpinned_pages < tail_pages_max &&
                 ks.mapped_pages < ks.reserved_max_pages) {
-                const int want = std::min(
-                    ks.reserved_max_pages,
-                    ks.mapped_pages + std::max(tail_pages_max, kv_pool_.config().grow_step_pages));
-                const int grown = runtime_.grow_kv_pages(want);
-                if (grown > ks.mapped_pages) kv_pool_.grow_mapped(grown);
+                const int deficit =
+                    tail_pages_max - (ks.free_pages + ks.cached_unpinned_pages);
+                const int min_target = ks.mapped_pages + std::max(1, deficit);
+                const int pref_target =
+                    ks.mapped_pages + std::max(tail_pages_max, kv_pool_.config().grow_step_pages);
+                (void)try_grow_kv_pages(min_target, pref_target);
             }
         }
         const std::span<const int32_t> split_prefix(

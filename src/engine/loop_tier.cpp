@@ -155,6 +155,46 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
     return ok;
 }
 
+bool Loop::park_idle_slot0_to_tier() {
+    if (!idle_slot0_.active || store_ == nullptr ||
+        cfg_.cache_isolation == tier::CacheIsolation::off) {
+        return false;
+    }
+    const int page_tokens = kv_pool_.config().page_tokens;
+    const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
+    const int kv_tokens = static_cast<int>(idle_slot0_.tokens.size());
+    const int aligned_tokens = (kv_tokens / align) * align;
+    if (aligned_tokens < std::max(align, cfg_.min_park_tokens)) return false;
+
+    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
+    const int need_pages = aligned_tokens / page_tokens;
+    const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(0);
+    if (static_cast<int>(slot_pids.size()) < need_pages) return false;
+
+    tier::Entry entry{};
+    entry.tokens.assign(idle_slot0_.tokens.begin(),
+                        idle_slot0_.tokens.begin() + static_cast<std::ptrdiff_t>(aligned_tokens));
+    entry.tenant_ns = idle_slot0_.tenant_ns;
+    for (const tier::ImageDigest& img : idle_slot0_.image_digests) {
+        if (img.start_token < aligned_tokens) entry.image_digests.push_back(img);
+    }
+
+    std::optional<models::SlotRef> state_slot;
+    if (parks_slot_state) {
+        if (aligned_tokens == kv_tokens) {
+            state_slot = models::SlotRef{0, models::SlotKind::active};
+        } else {
+            const int32_t ckpt = kv_pool_.find_checkpoint_slot(
+                entry.tokens, entry.image_digests, entry.tenant_ns);
+            if (ckpt < 0) return false;
+            state_slot = models::SlotRef{ckpt, models::SlotKind::checkpoint};
+        }
+    }
+    const std::span<const int32_t> park_pids(slot_pids.data(),
+                                             static_cast<std::size_t>(need_pages));
+    return park_snapshot_to_tier(std::move(entry), park_pids, state_slot, false);
+}
+
 std::size_t Loop::run_force_park_on_worker() {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return 0;
     drain_bg_park();

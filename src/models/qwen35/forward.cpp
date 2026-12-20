@@ -881,7 +881,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : use_prefill_moe_path(is_prefill, tokens, can_s8tc, can_nvfp4, cache.active(),
-                                   weights_->moe_cache_live_slots, cache.fetch_scratch_slots,
+                                   weights_->moe_cache.live_slots, cache.fetch_scratch_slots,
                                    shape.experts, shape.top_k);
 
     if (!use_prefill_path) {
@@ -895,8 +895,8 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
 
         if (c.is_measuring()) {
             run_shared(false);
-            if (cache.is_backed() && weights_->moe_cache_floor_slots < shape.experts &&
-                !fits_moe_decode_cache(true, weights_->moe_cache_floor_slots,
+            if (cache.is_backed() && weights_->moe_cache.floor_slots < shape.experts &&
+                !fits_moe_decode_cache(true, weights_->moe_cache.floor_slots,
                                        cache.fetch_scratch_slots, shape.experts, tokens,
                                        shape.top_k)) {
                 auto pf_sc = c.scope();

@@ -51,6 +51,7 @@ struct LoopConfig {
     int prefill_chunk_tokens = 2048;
     int min_park_tokens = 256;
     int itl_target_ms = 0;
+    int idle_vmm_reclaim_ms = 5000;
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     draft::SpecPolicyConfig spec_policy{};
@@ -62,6 +63,8 @@ struct LoopStats {
     int used_ctx_tokens = 0;
     uint64_t preemptions = 0;
     KvPoolStats kv{};
+    int moe_cache_live_slots = 0;
+    int moe_cache_max_slots = 0;
 };
 
 class Loop {
@@ -240,8 +243,13 @@ class Loop {
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
     GrammarAsyncWorker& ensure_grammar_worker();
     void release_idle_slot0() noexcept;
+    bool park_idle_slot0_to_tier();
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
+    int sync_shrink_kv_pages(int desired_pages);
+    bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
+    void maybe_reclaim_idle_vmm(bool force_now);
+    void refresh_elastic_cache_gauges() noexcept;
     void worker_main() noexcept;
     void worker_tick();
     void handle_control_cmds();
@@ -328,6 +336,7 @@ class Loop {
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
     bool has_batch_prev_step_end_ = false;
     KvPool kv_pool_;
+    int init_mapped_pages_ = 0;
     PendingBatchDraft pending_batch_draft_{};
     std::unique_ptr<GrammarAsyncWorker> grammar_worker_;
     std::vector<uint32_t> packed_grammar_bitmasks_;
@@ -341,6 +350,8 @@ class Loop {
     std::vector<std::unique_ptr<ActiveReq>> active_;
 
     IdleSlot0 idle_slot0_{};
+    std::chrono::steady_clock::time_point idle_since_{};
+    bool has_idle_since_ = false;
     double measured_prefill_tok_s_ = 0.0;
     int prefill_chunks_since_decode_ = 0;
     bool burst_idle_ = true;
@@ -348,6 +359,8 @@ class Loop {
     std::atomic<int> waiting_count_{0};
     std::atomic<int> active_request_count_{0};
     std::atomic<int> used_ctx_tokens_{0};
+    std::atomic<int> moe_cache_live_slots_{0};
+    std::atomic<int> moe_cache_max_slots_{0};
     std::thread worker_;
 
     std::mutex bg_park_mu_;

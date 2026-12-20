@@ -68,62 +68,6 @@ struct EncodedImage {
 
 }  // namespace
 
-bool Weights::set_moe_cache_slots(int target_slots, Stream stream, cuda::VmmReservoir* reservoir) {
-    if (moe_cache_planes.empty() || moe_cache_max_slots <= 0) return false;
-    target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
-    if (target_slots == moe_cache_live_slots) return false;
-
-    auto any_active = [&]() noexcept {
-        for (const LayerWeights& lw : layers) {
-            if (lw.moe.cache.active()) return true;
-        }
-        return false;
-    };
-    const bool was_active = any_active();
-
-    if (target_slots < moe_cache_live_slots) {
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
-        cuda::sync_setup(stream);
-        for (MoeCachePlane& mp : moe_cache_planes) {
-            const std::size_t keep_slots =
-                static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
-            (void)cuda::vmm_shrink_elastic(mp.heap, keep_slots * mp.stride_bytes, nullptr,
-                                           reservoir);
-        }
-        moe_cache_live_slots = target_slots;
-    } else {
-        std::size_t grown = 0;
-        try {
-            for (; grown < moe_cache_planes.size(); ++grown) {
-                MoeCachePlane& mp = moe_cache_planes[grown];
-                const std::size_t total_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + target_slots);
-                cuda::vmm_grow_elastic(mp.heap, total_slots * mp.stride_bytes, reservoir,
-                                       mp.chunk_bytes);
-            }
-        } catch (...) {
-            for (std::size_t i = 0; i < grown; ++i) {
-                MoeCachePlane& mp = moe_cache_planes[i];
-                const std::size_t prev_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + moe_cache_live_slots);
-                mp.heap.shrink(prev_slots * mp.stride_bytes);
-            }
-            return false;
-        }
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
-        moe_cache_live_slots = target_slots;
-    }
-    return was_active != any_active();
-}
-
 void register_family() { register_factory(ArchFamily::qwen35, &make_runtime); }
 
 Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)

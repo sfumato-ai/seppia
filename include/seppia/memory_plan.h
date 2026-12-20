@@ -20,6 +20,36 @@ namespace seppia::gpu {
 
 inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
 inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
+inline constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{128} << 20;
+
+constexpr std::size_t kv_grow_overhead_bytes(std::size_t target_kv_bytes,
+                                             std::size_t initial_kv_bytes,
+                                             std::size_t vmm_rounding_bytes) noexcept {
+    if (target_kv_bytes <= initial_kv_bytes) return 0;
+    const std::size_t growth_bytes = target_kv_bytes - initial_kv_bytes;
+    const std::size_t headroom =
+        growth_bytes < k_kv_grow_headroom_bytes ? growth_bytes : k_kv_grow_headroom_bytes;
+    return headroom <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
+               ? (headroom + vmm_rounding_bytes)
+               : static_cast<std::size_t>(-1);
+}
+
+constexpr std::size_t max_kv_bytes_for_grow_budget(std::size_t avail_max_bytes,
+                                                   std::size_t initial_kv_bytes,
+                                                   std::size_t vmm_rounding_bytes) noexcept {
+    const std::size_t init_plus_round =
+        initial_kv_bytes <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
+            ? (initial_kv_bytes + vmm_rounding_bytes)
+            : static_cast<std::size_t>(-1);
+    if (avail_max_bytes <= init_plus_round) {
+        return avail_max_bytes < initial_kv_bytes ? avail_max_bytes : initial_kv_bytes;
+    }
+    const std::size_t rem = avail_max_bytes - init_plus_round;
+    if (rem >= k_kv_grow_headroom_bytes * 2u) {
+        return avail_max_bytes - k_kv_grow_headroom_bytes - vmm_rounding_bytes;
+    }
+    return initial_kv_bytes + rem / 2u;
+}
 
 enum class ExpertBacking : uint8_t {
     none = 0,
@@ -67,6 +97,7 @@ struct KvFormatFootprint {
     int page_tokens = 0;
     std::size_t bytes_per_page = 0;
     std::size_t fixed_bytes = 0;
+    std::size_t vmm_rounding_bytes = 0;
 };
 
 struct LayerExpertFootprint {
@@ -207,6 +238,7 @@ struct MemoryPlan {
     int kv_initial_mapped_pages = 0;
     int kv_floor_pages = 0;
     std::size_t kv_elastic_reclaimable_bytes = 0;
+    std::size_t kv_vmm_rounding_bytes = 0;
     int checkpoint_slots = 0;
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;

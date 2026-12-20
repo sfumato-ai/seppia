@@ -15,6 +15,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/hybrid.h"
 #include "models/common/model.h"
@@ -220,13 +221,6 @@ struct PendingGdnState {
     kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
 };
 
-struct MoeCachePlane {
-    cuda::Heap heap;
-    std::size_t stride_bytes = 0;
-    std::size_t chunk_bytes = 0;
-    int fetch_scratch_slots = 0;
-};
-
 struct GdnWeights {
     weights::Dense qkv{};
     weights::Dense z{};
@@ -284,11 +278,8 @@ struct Weights {
     std::vector<std::byte> embed_host_fallback;
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::vector<MoeCachePlane> moe_cache_planes;
+    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
-    int moe_cache_max_slots = 0;
-    int moe_cache_floor_slots = 0;
-    int moe_cache_live_slots = 0;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
@@ -297,9 +288,6 @@ struct Weights {
     weights::Policy resolved_policy{};
     bool has_mtp_tensors = false;
     uint64_t hash = 0;
-
-    bool set_moe_cache_slots(int target_slots, Stream stream,
-                             cuda::VmmReservoir* reservoir = nullptr);
 };
 
 inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t num_gdn_layers,
@@ -340,6 +328,7 @@ struct State {
     int total_slots = 1;
     int max_kv_pages = 0;
     int mapped_kv_pages = 0;
+    int init_mapped_kv_pages = 1;
     int max_pages_per_slot = 0;
     int fitted_spec_verify_rows = 0;
     int batch_logits_rows = 0;
@@ -564,6 +553,11 @@ class Qwen35Runtime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    ElasticCacheState elastic_cache_state() const noexcept override {
+        return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
+                                                               weights_->spill_moe.get())
+                        : ElasticCacheState{};
+    }
 
     const Weights& weights() const noexcept { return *weights_; }
     const RuntimeConfig& runtime_config() const noexcept { return cfg_; }

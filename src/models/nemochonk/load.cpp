@@ -1695,7 +1695,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const std::size_t total_slots =
                 static_cast<std::size_t>(fetch_scratch_slots + clamped_slots);
             auto make_plane = [&](std::size_t stride) -> std::byte* {
-                MoeCachePlane mp{};
+                model::MoeCachePlane mp{};
                 mp.stride_bytes = stride;
                 mp.fetch_scratch_slots = fetch_scratch_slots;
                 mp.max_slots = clamped_slots;
@@ -1710,7 +1710,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     (void)mp.heap.alloc(bytes, model::k_align_bytes);
                 }
                 auto* dst = static_cast<std::byte*>(mp.heap.base());
-                w->moe_cache_planes.push_back(std::move(mp));
+                w->moe_cache.planes.push_back(std::move(mp));
                 return dst;
             };
             std::byte* d_w1 = make_plane(w1_stride);
@@ -1724,19 +1724,19 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             lw.moe.cache.planes[0] = kernels::moe::cache::Plane{h_w1, d_w1, w1_stride};
             lw.moe.cache.planes[1] = kernels::moe::cache::Plane{h_w2, d_w2, w2_stride};
             kernels::moe::cache::seed(lw.moe.cache, static_cast<cudaStream_t>(stream));
+            w->moe_cache.tables.push_back(&lw.moe.cache);
             exp.w13 = d_w1;
             exp.w2 = d_w2;
-            w->moe_cache_max_slots =
-                have_cache_layer ? std::min(w->moe_cache_max_slots, clamped_slots) : clamped_slots;
+            w->moe_cache.max_slots =
+                have_cache_layer ? std::min(w->moe_cache.max_slots, clamped_slots) : clamped_slots;
             have_cache_layer = true;
-            w->moe_cache_live_slots = w->moe_cache_max_slots;
+            w->moe_cache.live_slots = w->moe_cache.max_slots;
             const int decode_m = cfg.enable_spec ? 8 : 1;
             const int min_live_floor =
                 std::min(std::max(1, m.experts - 1), std::max(1, decode_m * std::max(1, m.top_k)));
-            w->moe_cache_floor_slots = std::min(
-                w->moe_cache_max_slots,
+            w->moe_cache.floor_slots = std::min(
+                w->moe_cache.max_slots,
                 fetch_scratch_slots > 0 ? 0 : std::max(spill_plan.floor_slots, min_live_floor));
-            w->moe_cache_slot_bytes = w1_stride + w2_stride;
         };
 
     uint64_t h = k_fnv_offset;

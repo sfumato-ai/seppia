@@ -124,6 +124,19 @@ struct KvMemoryStats {
 static_assert(std::is_trivially_copyable_v<KvMemoryStats> &&
               !std::is_polymorphic_v<KvMemoryStats>);
 
+struct ElasticCacheState {
+    int live_slots = 0;
+    int max_slots = 0;
+    std::size_t spill_lent_bytes = 0;
+
+    constexpr bool is_degraded() const noexcept {
+        return (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<ElasticCacheState> &&
+              !std::is_polymorphic_v<ElasticCacheState>);
+
 struct SpecStats {
     int generated_tokens = 0;
     int rounds = 0;
@@ -269,6 +282,8 @@ class ModelRuntime {
     virtual void clear_caches() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
     virtual SpillStats spill_stats() const noexcept { return {}; }
+    virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
+    virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {

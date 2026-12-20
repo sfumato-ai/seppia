@@ -23,83 +23,7 @@ namespace {
 
 constexpr std::size_t k_align = model::k_align_bytes;
 
-void grow_and_zero_heap(cuda::Heap& heap, void* base, std::size_t target_bytes,
-                        std::size_t chunk_bytes, Stream stream,
-                        cuda::VmmReservoir* reservoir = nullptr) {
-    if (heap.is_fallback() || target_bytes <= heap.mapped_bytes()) return;
-    const std::size_t prev = heap.mapped_bytes();
-    cuda::vmm_grow_elastic(heap, target_bytes, reservoir, chunk_bytes);
-    if (heap.mapped_bytes() > prev) {
-        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(base) + prev, 0,
-                                   heap.mapped_bytes() - prev, stream));
-    }
-}
-
 }  // namespace
-
-bool Weights::set_moe_cache_slots(int target_slots, Stream stream,
-                                  cuda::VmmReservoir* reservoir) {
-    if (moe_cache_planes.empty() || moe_cache_max_slots <= 0) return false;
-    target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
-    if (target_slots == moe_cache_live_slots) return false;
-
-    auto any_active = [&]() noexcept {
-        for (const LayerWeights& lw : layers) {
-            if (lw.moe.cache.active()) return true;
-        }
-        return false;
-    };
-    const bool was_active = any_active();
-
-    if (target_slots < moe_cache_live_slots) {
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                const int lt = std::min(target_slots, lw.moe.cache.slots);
-                kernels::moe::cache::resize(lw.moe.cache, lt, static_cast<cudaStream_t>(stream));
-            }
-        }
-        cuda::sync_setup(stream);
-        for (MoeCachePlane& mp : moe_cache_planes) {
-            const int pt = mp.max_slots > 0 ? std::min(target_slots, mp.max_slots) : target_slots;
-            const std::size_t keep_slots = static_cast<std::size_t>(mp.fetch_scratch_slots + pt);
-            (void)cuda::vmm_shrink_elastic(mp.heap, keep_slots * mp.stride_bytes, nullptr,
-                                           reservoir);
-        }
-        moe_cache_live_slots = target_slots;
-    } else {
-        std::size_t grown = 0;
-        try {
-            for (; grown < moe_cache_planes.size(); ++grown) {
-                MoeCachePlane& mp = moe_cache_planes[grown];
-                const int pt =
-                    mp.max_slots > 0 ? std::min(target_slots, mp.max_slots) : target_slots;
-                const std::size_t total_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + pt);
-                cuda::vmm_grow_elastic(mp.heap, total_slots * mp.stride_bytes, reservoir,
-                                       mp.chunk_bytes);
-            }
-        } catch (...) {
-            for (std::size_t i = 0; i < grown; ++i) {
-                MoeCachePlane& mp = moe_cache_planes[i];
-                const int prev_pt = mp.max_slots > 0
-                                        ? std::min(moe_cache_live_slots, mp.max_slots)
-                                        : moe_cache_live_slots;
-                const std::size_t prev_slots =
-                    static_cast<std::size_t>(mp.fetch_scratch_slots + prev_pt);
-                mp.heap.shrink(prev_slots * mp.stride_bytes);
-            }
-            return false;
-        }
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                const int lt = std::min(target_slots, lw.moe.cache.slots);
-                kernels::moe::cache::resize(lw.moe.cache, lt, static_cast<cudaStream_t>(stream));
-            }
-        }
-        moe_cache_live_slots = target_slots;
-    }
-    return was_active != any_active();
-}
 
 std::size_t slot_gdp_bytes(const ArchConfig& arch) noexcept {
     return gdp_state_bytes(arch.schedule.num_gdp, arch.base.gdn_k_heads, arch.base.gdn_head_dim,
@@ -705,97 +629,82 @@ void NemochonkRuntime::ensure_prefill_taps_cap(int rows) {
 
 int NemochonkRuntime::grow_kv_pages(int target_pages) {
     State& st = *state_;
-    target_pages = std::clamp(target_pages, 1, st.max_kv_pages);
-    if (target_pages <= st.mapped_kv_pages) return st.mapped_kv_pages;
-    const KvLayerBytes page_b =
-        single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model_);
-    const std::size_t target_k = static_cast<std::size_t>(target_pages) * page_b.k;
-    const std::size_t target_v = static_cast<std::size_t>(target_pages) * page_b.v;
-    const std::size_t target_aux = static_cast<std::size_t>(target_pages) * page_b.aux;
-    const std::size_t target_idx = static_cast<std::size_t>(target_pages) * page_b.pool;
-    if (weights_->spill_moe != nullptr) {
-        std::size_t need_bytes = 0;
-        auto rem = [](const cuda::Heap& h, std::size_t t) noexcept -> std::size_t {
-            return (!h.is_fallback() && t > h.mapped_bytes()) ? (t - h.mapped_bytes()) : 0u;
-        };
-        for (int f = 0; f < st.num_dsa; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            need_bytes += rem(st.kv_k_heaps[fi], target_k) + rem(st.kv_v_heaps[fi], target_v) +
-                          rem(st.kv_aux_heaps[fi], target_aux) +
-                          rem(st.idx_pool_heaps[fi], target_idx);
-        }
-        const std::size_t avail = st.kv_reservoir.cached_bytes();
-        if (need_bytes > avail) {
-            const std::size_t deficit = need_bytes - avail;
-            (void)weights_->spill_moe->set_kv_lend_bytes(
-                weights_->spill_moe->lent_bytes() + deficit, stream_.get());
-        }
-    }
+    const int pt = kernels::attn::k_kv_page_tokens;
+    const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model_);
+    std::vector<model::KvVmmPlane> planes;
+    planes.reserve(static_cast<std::size_t>(st.num_dsa) * 4u);
     for (int f = 0; f < st.num_dsa; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         const std::size_t chunk = std::max<std::size_t>(
             st.kv_k_heaps[fi].granularity_bytes(), std::size_t{2} << 20);
-        grow_and_zero_heap(st.kv_k_heaps[fi], st.kv_k[fi], target_k, chunk, stream_.get(),
-                           &st.kv_reservoir);
-        grow_and_zero_heap(st.kv_v_heaps[fi], st.kv_v[fi], target_v, chunk, stream_.get(),
-                           &st.kv_reservoir);
-        grow_and_zero_heap(st.kv_aux_heaps[fi], st.kv_aux[fi], target_aux, chunk, stream_.get(),
-                           &st.kv_reservoir);
-        grow_and_zero_heap(st.idx_pool_heaps[fi], st.idx_k_pool[fi], target_idx, chunk,
-                           stream_.get(), &st.kv_reservoir);
+        planes.push_back({&st.kv_k_heaps[fi], st.kv_k[fi], page_b.k, chunk});
+        planes.push_back({&st.kv_v_heaps[fi], st.kv_v[fi], page_b.v, chunk});
+        if (page_b.aux > 0) {
+            planes.push_back({&st.kv_aux_heaps[fi], st.kv_aux[fi], page_b.aux, chunk});
+        }
+        if (page_b.pool > 0) {
+            planes.push_back({&st.idx_pool_heaps[fi], st.idx_k_pool[fi], page_b.pool, chunk});
+        }
     }
-    st.mapped_kv_pages = target_pages;
-    st.mapped_ctx = target_pages * kernels::attn::k_kv_page_tokens;
+    const model::ElasticVmmContext ctx{
+        .kv_planes = planes,
+        .reservoir = &st.kv_reservoir,
+        .moe_bank = &weights_->moe_cache,
+        .spill_moe = weights_->spill_moe.get(),
+        .stream = stream_.get(),
+        .aux_sync_stream = st.prefetch_stream_.get(),
+        .vram_floor_bytes = cfg_.vram_floor_bytes,
+        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
+        .init_mapped_pages = std::max(1, st.init_mapped_ctx / pt),
+        .max_pages = st.max_kv_pages,
+        .current_mapped_pages = st.mapped_kv_pages,
+        .is_initial_map = false,
+        .log_prefix = "nemochonk",
+    };
+    const model::ElasticVmmResult res = model::ElasticVmmController::grow(ctx, target_pages);
+    if (res.graphs_invalidated) invalidate_step_graphs();
+    st.mapped_kv_pages = res.mapped_pages;
+    st.mapped_ctx = res.mapped_pages * pt;
     return st.mapped_kv_pages;
 }
 
 int NemochonkRuntime::shrink_kv_pages(int target_pages) {
     State& st = *state_;
     flush_pending_gdp_if_needed(stream_.get());
-    target_pages = std::clamp(target_pages, 1, st.max_kv_pages);
-    if (target_pages >= st.mapped_kv_pages) return st.mapped_kv_pages;
-    cuda::sync_setup(stream_.get());
-    const KvLayerBytes page_b =
-        single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model_);
+    const int pt = kernels::attn::k_kv_page_tokens;
+    const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model_);
+    std::vector<model::KvVmmPlane> planes;
+    planes.reserve(static_cast<std::size_t>(st.num_dsa) * 4u);
     for (int f = 0; f < st.num_dsa; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        if (!st.kv_k_heaps[fi].is_fallback()) {
-            (void)cuda::vmm_shrink_elastic(st.kv_k_heaps[fi],
-                                           static_cast<std::size_t>(target_pages) * page_b.k,
-                                           nullptr, &st.kv_reservoir);
-            (void)cuda::vmm_shrink_elastic(st.kv_v_heaps[fi],
-                                           static_cast<std::size_t>(target_pages) * page_b.v,
-                                           nullptr, &st.kv_reservoir);
-            if (page_b.aux > 0) {
-                (void)cuda::vmm_shrink_elastic(st.kv_aux_heaps[fi],
-                                               static_cast<std::size_t>(target_pages) * page_b.aux,
-                                               nullptr, &st.kv_reservoir);
-            }
-            (void)cuda::vmm_shrink_elastic(st.idx_pool_heaps[fi],
-                                           static_cast<std::size_t>(target_pages) * page_b.pool,
-                                           nullptr, &st.kv_reservoir);
+        planes.push_back({&st.kv_k_heaps[fi], st.kv_k[fi], page_b.k, 0});
+        planes.push_back({&st.kv_v_heaps[fi], st.kv_v[fi], page_b.v, 0});
+        if (page_b.aux > 0) {
+            planes.push_back({&st.kv_aux_heaps[fi], st.kv_aux[fi], page_b.aux, 0});
+        }
+        if (page_b.pool > 0) {
+            planes.push_back({&st.idx_pool_heaps[fi], st.idx_k_pool[fi], page_b.pool, 0});
         }
     }
-    st.mapped_kv_pages = target_pages;
-    st.mapped_ctx = target_pages * kernels::attn::k_kv_page_tokens;
-
-    if (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0) {
-        (void)weights_->spill_moe->set_kv_lend_bytes(0, stream_.get());
-    } else if (weights_->moe_cache_live_slots < weights_->moe_cache_max_slots &&
-               st.kv_reservoir.cached_bytes() > 0 && weights_->moe_cache_slot_bytes > 0) {
-        if (st.prefetch_stream_.get() != nullptr) {
-            cuda::sync_setup(st.prefetch_stream_.get());
-        }
-        const int add_slots = static_cast<int>(st.kv_reservoir.cached_bytes() /
-                                               (weights_->moe_cache_slot_bytes *
-                                                std::max<std::size_t>(1, weights_->moe_cache_planes.size() / 2)));
-        if (add_slots > 0) {
-            if (weights_->set_moe_cache_slots(weights_->moe_cache_live_slots + add_slots,
-                                              stream_.get(), &st.kv_reservoir)) {
-                invalidate_step_graphs();
-            }
-        }
-    }
+    const model::ElasticVmmContext ctx{
+        .kv_planes = planes,
+        .reservoir = &st.kv_reservoir,
+        .moe_bank = &weights_->moe_cache,
+        .spill_moe = weights_->spill_moe.get(),
+        .stream = stream_.get(),
+        .aux_sync_stream = st.prefetch_stream_.get(),
+        .vram_floor_bytes = cfg_.vram_floor_bytes,
+        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
+        .init_mapped_pages = std::max(1, st.init_mapped_ctx / pt),
+        .max_pages = st.max_kv_pages,
+        .current_mapped_pages = st.mapped_kv_pages,
+        .is_initial_map = false,
+        .log_prefix = "nemochonk",
+    };
+    const model::ElasticVmmResult res = model::ElasticVmmController::shrink(ctx, target_pages);
+    if (res.graphs_invalidated) invalidate_step_graphs();
+    st.mapped_kv_pages = res.mapped_pages;
+    st.mapped_ctx = res.mapped_pages * pt;
     return st.mapped_kv_pages;
 }
 

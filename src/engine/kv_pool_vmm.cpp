@@ -98,11 +98,7 @@ int KvPool::shrink_mapped(int desired_mapped_pages) {
     std::lock_guard lock(mu_);
     const int highest_live = highest_live_page_id_locked();
     const int raw_floor = highest_live >= 0 ? (highest_live + 1) : 0;
-    const int min_safe =
-        std::min(mapped_pages_, math::align_up(raw_floor, cfg_.grow_step_pages));
-    const int clamped_desired =
-        desired_mapped_pages > 0 ? math::align_up(desired_mapped_pages, cfg_.grow_step_pages) : 0;
-    const int actual = std::clamp(clamped_desired, min_safe, mapped_pages_);
+    const int actual = std::clamp(desired_mapped_pages, raw_floor, mapped_pages_);
     if (actual == mapped_pages_) return mapped_pages_;
 
     for (int32_t p = actual; p < mapped_pages_; ++p) {

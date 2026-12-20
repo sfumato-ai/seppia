@@ -86,7 +86,14 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
             initial_pages = floor_pages;
         }
     }
-    std::size_t rem_vram = avail_vram - kv_budget;
+    std::size_t kv_unbacked_growth_reserve = 0;
+    if (in.kv_grow && target_kv_bytes > kv_budget) {
+        const std::size_t growth_need =
+            vram::sat_add(target_kv_bytes - kv_budget, in.kv_grow_overhead_bytes);
+        kv_unbacked_growth_reserve =
+            vram::sat_sub(growth_need, in.kv_elastic_reclaimable_bytes);
+    }
+    std::size_t rem_vram = vram::sat_sub(avail_vram - kv_budget, kv_unbacked_growth_reserve);
 
     const auto floor_verify_bucket = [](int rows) noexcept -> int {
         int best = 0;
@@ -314,6 +321,8 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
     plan_in.kv_grow = opts.kv_grow;
     plan_in.use_multi_slot_spec = opts.use_multi_slot_spec;
     plan_in.kv_initial_mapped_pages = opts.kv_initial_mapped_pages;
+    plan_in.kv_elastic_reclaimable_bytes = opts.kv_elastic_reclaimable_bytes;
+    plan_in.kv_grow_overhead_bytes = opts.kv_grow_overhead_bytes;
 
     const PoolPlanResult res = pool(plan_in);
     runtime.init_batch_pool(res.pool);
