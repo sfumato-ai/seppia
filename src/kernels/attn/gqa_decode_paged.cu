@@ -12,41 +12,46 @@ namespace {
 
 using namespace detail;
 
-template <class Tag>
+template <class Tag, int HeadDim>
 __device__ __forceinline__ void stage_paged_q_row(uint16_t* s_q, int r, int q_local, int gqa, int g,
                                                   int row_idx, int q_heads,
                                                   const uint16_t* __restrict__ q, int lane) {
+    constexpr int k_dch = HeadDim / 8;
     if (q_local >= gqa) {
-        gqa_tc_store_zero_row(s_q, r, lane);
+        gqa_tc_store_zero_row<HeadDim>(s_q, r, lane);
         return;
     }
     const int hq = g * gqa + q_local;
-    const int64_t q_off = (static_cast<int64_t>(row_idx) * q_heads + hq) * k_gqa_d;
+    const int64_t q_off = (static_cast<int64_t>(row_idx) * q_heads + hq) * HeadDim;
     if constexpr (Tag::k_is_seal) {
-        float q0[4], q1[4];
-        load_bf16x4(q + q_off + 4 * lane, q0);
-        load_bf16x4(q + q_off + 128 + 4 * lane, q1);
-        rotate_seal(q0, lane);
-        rotate_seal(q1, lane);
-        gqa_tc_store_f32x8_f16(s_q, r, q0, q1, lane);
+        gqa_tc_stage_seal_q_row<HeadDim>(s_q, r, q + q_off, lane);
     } else if constexpr (Tag::k_kind == GqaKvKind::fp8 || Tag::k_kind == GqaKvKind::int8) {
-        const uint4 raw = *reinterpret_cast<const uint4*>(q + q_off + 8 * lane);
-        gqa_tc_store_bf16x8_as_f16(s_q, r, lane, raw);
-    } else {
-        *reinterpret_cast<uint4*>(s_q + swizzle_chunk<k_gqa_tc_dch>(r, lane)) =
+        gqa_tc_stage_bf16_q_row_as_f16<HeadDim>(s_q, r, q + q_off, lane);
+    } else if constexpr (HeadDim == 256) {
+        *reinterpret_cast<uint4*>(s_q + swizzle_chunk<k_dch>(r, lane)) =
             *reinterpret_cast<const uint4*>(q + q_off + 8 * lane);
+    } else {
+        const int c0 = lane >> 1;
+        const int h0 = (lane & 1) << 2;
+        *reinterpret_cast<uint2*>(s_q + swizzle_chunk<k_dch>(r, c0) + h0) =
+            *reinterpret_cast<const uint2*>(q + q_off + 4 * lane);
     }
 }
 
-template <class Tag>
+template <class Tag, int HeadDim>
 __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
     uint16_t* s_k, uint16_t* s_v, const int* __restrict__ s_tok, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const void* __restrict__ aux_cache, int64_t k_page_stride,
     int64_t v_page_stride, int64_t aux_page_stride, const void* __restrict__ k_sink,
     const void* __restrict__ v_sink, const void* __restrict__ k_win, const void* __restrict__ v_win,
     const uint16_t* __restrict__ seal_stash, const int32_t* __restrict__ bt, int max_pages,
-    int kv_heads, int g, int pos0, int row0, int boundary, const uint16_t* s_lut, int tid, int warp,
+    int kv_heads, int g, int pos0, int row0, int boundary, int window,
+    int64_t ring_slot_stride_bytes, int slot_id, const uint16_t* s_lut, int tid, int warp,
     int lane) {
+    constexpr int k_dch = HeadDim / 8;
+    constexpr int k_d16 = HeadDim / 16;
+    constexpr int k_halves = HeadDim / 128;
+    constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
     if constexpr (Tag::k_kind == GqaKvKind::fp8) {
         (void)k_sink;
         (void)v_sink;
@@ -56,13 +61,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
         (void)pos0;
         (void)row0;
         (void)boundary;
+        (void)window;
+        (void)ring_slot_stride_bytes;
+        (void)slot_id;
         (void)s_lut;
         (void)warp;
         (void)lane;
 #pragma unroll
-        for (int idx = tid; idx < k_tc_tile * 16; idx += k_tc_nt) {
-            const int row = idx >> 4;
-            const int c = idx & 15;
+        for (int idx = tid; idx < k_tc_tile * k_d16; idx += k_tc_nt) {
+            const int row = idx / k_d16;
+            const int c = idx % k_d16;
             const int tok = s_tok[row];
             uint4 rk = make_uint4(0u, 0u, 0u, 0u);
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
@@ -72,7 +80,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
                 const int sub = tok & 15;
                 const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
-                const int64_t sub_off = sub_tok_h * k_gqa_d + c * 16;
+                const int64_t sub_off = sub_tok_h * HeadDim + c * 16;
                 const auto* const kc =
                     reinterpret_cast<const uint8_t*>(static_cast<const char*>(k_cache) +
                                                      static_cast<int64_t>(phys_page) * k_page_stride) +
@@ -89,8 +97,8 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 rv = *reinterpret_cast<const uint4*>(vc);
                 sc = *ac;
             }
-            gqa_tc_store_fp8x16_f16(s_k, row, c, rk, sc.x);
-            gqa_tc_store_fp8x16_f16(s_v, row, c, rv, sc.y);
+            gqa_tc_store_fp8x16_f16<HeadDim>(s_k, row, c, rk, sc.x);
+            gqa_tc_store_fp8x16_f16<HeadDim>(s_v, row, c, rv, sc.y);
         }
     } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
         (void)k_sink;
@@ -101,13 +109,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
         (void)pos0;
         (void)row0;
         (void)boundary;
+        (void)window;
+        (void)ring_slot_stride_bytes;
+        (void)slot_id;
         (void)s_lut;
         (void)warp;
         (void)lane;
 #pragma unroll
-        for (int idx = tid; idx < k_tc_tile * 16; idx += k_tc_nt) {
-            const int row = idx >> 4;
-            const int c = idx & 15;
+        for (int idx = tid; idx < k_tc_tile * k_d16; idx += k_tc_nt) {
+            const int row = idx / k_d16;
+            const int c = idx % k_d16;
             const int tok = s_tok[row];
             uint4 rk = make_uint4(0u, 0u, 0u, 0u);
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
@@ -118,7 +129,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
                 const int sub = tok & 15;
                 const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
-                const int64_t sub_off = sub_tok_h * k_gqa_d + c * 16;
+                const int64_t sub_off = sub_tok_h * HeadDim + c * 16;
                 const auto* const kc =
                     reinterpret_cast<const uint8_t*>(static_cast<const char*>(k_cache) +
                                                      static_cast<int64_t>(phys_page) * k_page_stride) +
@@ -130,14 +141,14 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const auto* const ac =
                     reinterpret_cast<const uint16_t*>(static_cast<const char*>(aux_cache) +
                                                       static_cast<int64_t>(phys_page) * aux_page_stride) +
-                    sub_tok_h * (2 * k_gqa_i8_groups) + (c >> 1);
+                    sub_tok_h * (2 * k_i8_grps) + (c >> 1);
                 rk = *reinterpret_cast<const uint4*>(kc);
                 rv = *reinterpret_cast<const uint4*>(vc);
                 sk = *ac;
-                sv = *(ac + k_gqa_i8_groups);
+                sv = *(ac + k_i8_grps);
             }
-            gqa_tc_store_i8x16_f16(s_k, row, c, rk, sk);
-            gqa_tc_store_i8x16_f16(s_v, row, c, rv, sv);
+            gqa_tc_store_i8x16_f16<HeadDim>(s_k, row, c, rk, sk);
+            gqa_tc_store_i8x16_f16<HeadDim>(s_v, row, c, rv, sv);
         }
     } else if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         (void)aux_cache;
@@ -152,35 +163,96 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
         (void)boundary;
         (void)s_lut;
         (void)tid;
+        const bool direct_ring = (window > 0 && ring_slot_stride_bytes > 0);
+        const auto* const k_ring =
+            direct_ring ? reinterpret_cast<const uint16_t*>(static_cast<const char*>(k_cache) +
+                                                            static_cast<int64_t>(slot_id) *
+                                                                ring_slot_stride_bytes)
+                        : nullptr;
+        const auto* const v_ring =
+            direct_ring ? reinterpret_cast<const uint16_t*>(static_cast<const char*>(v_cache) +
+                                                            static_cast<int64_t>(slot_id) *
+                                                                ring_slot_stride_bytes)
+                        : nullptr;
         const int row_base = warp * 4;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int row = row_base + r;
             const int tok = s_tok[row];
-            uint4 rk = make_uint4(0u, 0u, 0u, 0u);
-            uint4 rv = make_uint4(0u, 0u, 0u, 0u);
-            if (tok >= 0) {
-                const int lp = tok >> 4;
-                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-                const int sub = tok & 15;
-                const int64_t sub_off =
-                    (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d + lane * 8;
-                const auto* const kc =
-                    reinterpret_cast<const uint16_t*>(static_cast<const char*>(k_cache) +
-                                                      static_cast<int64_t>(phys_page) * k_page_stride) +
-                    sub_off;
-                const auto* const vc =
-                    reinterpret_cast<const uint16_t*>(static_cast<const char*>(v_cache) +
-                                                      static_cast<int64_t>(phys_page) * v_page_stride) +
-                    sub_off;
-                rk = *reinterpret_cast<const uint4*>(kc);
-                rv = *reinterpret_cast<const uint4*>(vc);
+            if constexpr (HeadDim == 256) {
+                uint4 rk = make_uint4(0u, 0u, 0u, 0u);
+                uint4 rv = make_uint4(0u, 0u, 0u, 0u);
+                if (tok >= 0) {
+                    if (direct_ring) {
+                        const int rslot = tok % window;
+                        const int64_t off =
+                            (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 8;
+                        rk = *reinterpret_cast<const uint4*>(k_ring + off);
+                        rv = *reinterpret_cast<const uint4*>(v_ring + off);
+                    } else {
+                        const int lp = tok >> 4;
+                        const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                        const int sub = tok & 15;
+                        const int64_t sub_off =
+                            (static_cast<int64_t>(sub) * kv_heads + g) * HeadDim + lane * 8;
+                        const auto* const kc =
+                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(k_cache) +
+                                                              static_cast<int64_t>(phys_page) *
+                                                                  k_page_stride) +
+                            sub_off;
+                        const auto* const vc =
+                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(v_cache) +
+                                                              static_cast<int64_t>(phys_page) *
+                                                                  v_page_stride) +
+                            sub_off;
+                        rk = *reinterpret_cast<const uint4*>(kc);
+                        rv = *reinterpret_cast<const uint4*>(vc);
+                    }
+                }
+                *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_dch>(row, lane)) = rk;
+                gqa_tc_store_bf16x8_as_f16<256>(s_v, row, lane, rv);
+            } else {
+                uint2 rk = make_uint2(0u, 0u);
+                uint2 rv = make_uint2(0u, 0u);
+                if (tok >= 0) {
+                    if (direct_ring) {
+                        const int rslot = tok % window;
+                        const int64_t off =
+                            (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + lane * 4;
+                        rk = *reinterpret_cast<const uint2*>(k_ring + off);
+                        rv = *reinterpret_cast<const uint2*>(v_ring + off);
+                    } else {
+                        const int lp = tok >> 4;
+                        const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                        const int sub = tok & 15;
+                        const int64_t sub_off =
+                            (static_cast<int64_t>(sub) * kv_heads + g) * HeadDim + lane * 4;
+                        const auto* const kc =
+                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(k_cache) +
+                                                              static_cast<int64_t>(phys_page) *
+                                                                  k_page_stride) +
+                            sub_off;
+                        const auto* const vc =
+                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(v_cache) +
+                                                              static_cast<int64_t>(phys_page) *
+                                                                  v_page_stride) +
+                            sub_off;
+                        rk = *reinterpret_cast<const uint2*>(kc);
+                        rv = *reinterpret_cast<const uint2*>(vc);
+                    }
+                }
+                const int c0 = lane >> 1;
+                const int h0 = (lane & 1) << 2;
+                *reinterpret_cast<uint2*>(s_k + swizzle_chunk<k_dch>(row, c0) + h0) = rk;
+                *reinterpret_cast<uint2*>(s_v + swizzle_chunk<k_dch>(row, c0) + h0) =
+                    make_uint2(bf16x2_to_f16x2_clamped(rv.x), bf16x2_to_f16x2_clamped(rv.y));
             }
-            *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_gqa_tc_dch>(row, lane)) = rk;
-            gqa_tc_store_bf16x8_as_f16(s_v, row, lane, rv);
         }
     } else {
         (void)tid;
+        (void)window;
+        (void)ring_slot_stride_bytes;
+        (void)slot_id;
         const int row_base = warp * 4;
         if constexpr (Tag::k_bk == 2 && Tag::k_bv == 2) {
             const int t0 = s_tok[row_base + 0];
@@ -193,8 +265,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const int lp = t0 >> 4;
                 const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
                 const int slot0 = t0 & 15;
-                const int64_t hb0 = static_cast<int64_t>(g) * k_gqa_halves;
-                const int64_t hb1 = hb0 + 1;
+                const int64_t hb0 = static_cast<int64_t>(g) * k_halves;
                 const char* const k_page =
                     static_cast<const char*>(k_cache) + static_cast<int64_t>(phys_bi) * k_page_stride;
                 const char* const v_page =
@@ -202,19 +273,23 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                 const char* const a_page = static_cast<const char*>(aux_cache) +
                                            static_cast<int64_t>(phys_bi) * aux_page_stride;
                 const char* const k0 = k_page + hb0 * k_blk_bytes;
-                const char* const k1 = k_page + hb1 * k_blk_bytes;
+                const char* const k1 = (HeadDim == 256) ? (k0 + k_blk_bytes) : nullptr;
                 const char* const v0 = v_page + hb0 * k_blk_bytes;
-                const char* const v1 = v_page + hb1 * k_blk_bytes;
+                const char* const v1 = (HeadDim == 256) ? (v0 + k_blk_bytes) : nullptr;
                 const char* const a0 = a_page + hb0 * k_seal_aux_bytes;
-                const char* const a1 = a_page + hb1 * k_seal_aux_bytes;
+                const char* const a1 = (HeadDim == 256) ? (a0 + k_seal_aux_bytes) : nullptr;
                 const uint32_t wk0 = *(reinterpret_cast<const uint32_t*>(k0 + slot0 * 32) + lane);
-                const uint32_t wk1 = *(reinterpret_cast<const uint32_t*>(k1 + slot0 * 32) + lane);
-                stage_tc_coop_seal2_quad_kv(s_k, k0, k1, a0, a1, 0, slot0, row_base, wk0, wk1,
-                                            s_lut, lane);
+                const uint32_t wk1 =
+                    (HeadDim == 256) ? *(reinterpret_cast<const uint32_t*>(k1 + slot0 * 32) + lane)
+                                     : 0u;
+                stage_tc_coop_seal2_quad_kv<HeadDim>(s_k, k0, k1, a0, a1, 0, slot0, row_base, wk0,
+                                                     wk1, s_lut, lane);
                 const uint32_t wv0 = *(reinterpret_cast<const uint32_t*>(v0 + slot0 * 32) + lane);
-                const uint32_t wv1 = *(reinterpret_cast<const uint32_t*>(v1 + slot0 * 32) + lane);
-                stage_tc_coop_seal2_quad_kv(s_v, v0, v1, a0, a1, 1, slot0, row_base, wv0, wv1,
-                                            s_lut, lane);
+                const uint32_t wv1 =
+                    (HeadDim == 256) ? *(reinterpret_cast<const uint32_t*>(v1 + slot0 * 32) + lane)
+                                     : 0u;
+                stage_tc_coop_seal2_quad_kv<HeadDim>(s_v, v0, v1, a0, a1, 1, slot0, row_base, wv0,
+                                                     wv1, s_lut, lane);
                 return;
             }
         }
@@ -225,52 +300,80 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
             const int row = row_base + r;
             const int tok = s_tok[row];
             if (tok < 0) {
-                gqa_tc_store_zero_row(s_k, row, lane);
-                gqa_tc_store_zero_row(s_v, row, lane);
+                gqa_tc_store_zero_row<HeadDim>(s_k, row, lane);
+                gqa_tc_store_zero_row<HeadDim>(s_v, row, lane);
             } else if (seal_stash != nullptr && tok >= pos0) {
                 const int64_t srow = static_cast<int64_t>(row0 + (tok - pos0));
-                const auto* const ks = seal_stash + ((srow * 2 + 0) * kv_heads + g) * k_gqa_d;
-                const auto* const vs = seal_stash + ((srow * 2 + 1) * kv_heads + g) * k_gqa_d;
-                const uint4 rk = *reinterpret_cast<const uint4*>(ks + 8 * lane);
-                const uint4 rv = *reinterpret_cast<const uint4*>(vs + 8 * lane);
-                gqa_tc_store_bf16x8_as_f16(s_k, row, lane, rk);
-                gqa_tc_store_bf16x8_as_f16(s_v, row, lane, rv);
+                const auto* const ks = seal_stash + ((srow * 2 + 0) * kv_heads + g) * HeadDim;
+                const auto* const vs = seal_stash + ((srow * 2 + 1) * kv_heads + g) * HeadDim;
+                if constexpr (HeadDim == 256) {
+                    gqa_tc_store_bf16x8_as_f16<256>(s_k, row, lane,
+                                                    *reinterpret_cast<const uint4*>(ks + 8 * lane));
+                    gqa_tc_store_bf16x8_as_f16<256>(s_v, row, lane,
+                                                    *reinterpret_cast<const uint4*>(vs + 8 * lane));
+                } else {
+                    const uint2 rk = *reinterpret_cast<const uint2*>(ks + 4 * lane);
+                    const uint2 rv = *reinterpret_cast<const uint2*>(vs + 4 * lane);
+                    const int c0 = lane >> 1;
+                    const int h0 = (lane & 1) << 2;
+                    *reinterpret_cast<uint2*>(s_k + swizzle_chunk<k_dch>(row, c0) + h0) =
+                        make_uint2(bf16x2_to_f16x2_clamped(rk.x), bf16x2_to_f16x2_clamped(rk.y));
+                    *reinterpret_cast<uint2*>(s_v + swizzle_chunk<k_dch>(row, c0) + h0) =
+                        make_uint2(bf16x2_to_f16x2_clamped(rv.x), bf16x2_to_f16x2_clamped(rv.y));
+                }
             } else if (tok < k_seal_sink || tok >= boundary) {
                 const bool is_sink = tok < k_seal_sink;
                 const int64_t base =
-                    is_sink ? (static_cast<int64_t>(g) * k_seal_sink + tok) * k_gqa_d
+                    is_sink ? (static_cast<int64_t>(g) * k_seal_sink + tok) * HeadDim
                             : (static_cast<int64_t>(g) * k_seal_ring +
                                ((tok - k_seal_sink) & (k_seal_ring - 1))) *
-                                  k_gqa_d;
+                                  HeadDim;
                 const auto* const ks = static_cast<const uint16_t*>(is_sink ? k_sink : k_win) + base;
                 const auto* const vs = static_cast<const uint16_t*>(is_sink ? v_sink : v_win) + base;
-                const uint4 rk = *reinterpret_cast<const uint4*>(ks + 8 * lane);
-                const uint4 rv = *reinterpret_cast<const uint4*>(vs + 8 * lane);
-                gqa_tc_store_bf16x8_as_f16(s_k, row, lane, rk);
-                gqa_tc_store_bf16x8_as_f16(s_v, row, lane, rv);
+                if constexpr (HeadDim == 256) {
+                    gqa_tc_store_bf16x8_as_f16<256>(s_k, row, lane,
+                                                    *reinterpret_cast<const uint4*>(ks + 8 * lane));
+                    gqa_tc_store_bf16x8_as_f16<256>(s_v, row, lane,
+                                                    *reinterpret_cast<const uint4*>(vs + 8 * lane));
+                } else {
+                    const uint2 rk = *reinterpret_cast<const uint2*>(ks + 4 * lane);
+                    const uint2 rv = *reinterpret_cast<const uint2*>(vs + 4 * lane);
+                    const int c0 = lane >> 1;
+                    const int h0 = (lane & 1) << 2;
+                    *reinterpret_cast<uint2*>(s_k + swizzle_chunk<k_dch>(row, c0) + h0) =
+                        make_uint2(bf16x2_to_f16x2_clamped(rk.x), bf16x2_to_f16x2_clamped(rk.y));
+                    *reinterpret_cast<uint2*>(s_v + swizzle_chunk<k_dch>(row, c0) + h0) =
+                        make_uint2(bf16x2_to_f16x2_clamped(rv.x), bf16x2_to_f16x2_clamped(rv.y));
+                }
             } else {
                 const int lp = tok >> 4;
                 const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
                 const int slot = tok & 15;
-                const int64_t hb0 = static_cast<int64_t>(g) * k_gqa_halves;
-                const int64_t hb1 = hb0 + 1;
+                const int64_t hb0 = static_cast<int64_t>(g) * k_halves;
                 const char* const k_page =
                     static_cast<const char*>(k_cache) + static_cast<int64_t>(phys_bi) * k_page_stride;
                 const char* const v_page =
                     static_cast<const char*>(v_cache) + static_cast<int64_t>(phys_bi) * v_page_stride;
                 const char* const a_page = static_cast<const char*>(aux_cache) +
                                            static_cast<int64_t>(phys_bi) * aux_page_stride;
-                float x0[4], x1[4];
+                float x0[4];
+                float x1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 decode_seal_half_token<Tag::k_bk>(k_page + hb0 * k_kb, a_page + hb0 * k_seal_aux_bytes,
                                                   0, slot, s_lut, lane, x0);
-                decode_seal_half_token<Tag::k_bk>(k_page + hb1 * k_kb, a_page + hb1 * k_seal_aux_bytes,
-                                                  0, slot, s_lut, lane, x1);
-                gqa_tc_store_f32x8_f16(s_k, row, x0, x1, lane);
+                if constexpr (HeadDim == 256) {
+                    decode_seal_half_token<Tag::k_bk>(k_page + (hb0 + 1) * k_kb,
+                                                      a_page + (hb0 + 1) * k_seal_aux_bytes, 0, slot,
+                                                      s_lut, lane, x1);
+                }
+                gqa_tc_store_f32x8_f16<HeadDim>(s_k, row, x0, x1, lane);
                 decode_seal_half_token<Tag::k_bv>(v_page + hb0 * k_vb, a_page + hb0 * k_seal_aux_bytes,
                                                   1, slot, s_lut, lane, x0);
-                decode_seal_half_token<Tag::k_bv>(v_page + hb1 * k_vb, a_page + hb1 * k_seal_aux_bytes,
-                                                  1, slot, s_lut, lane, x1);
-                gqa_tc_store_f32x8_f16(s_v, row, x0, x1, lane);
+                if constexpr (HeadDim == 256) {
+                    decode_seal_half_token<Tag::k_bv>(v_page + (hb0 + 1) * k_vb,
+                                                      a_page + (hb0 + 1) * k_seal_aux_bytes, 1, slot,
+                                                      s_lut, lane, x1);
+                }
+                gqa_tc_store_f32x8_f16<HeadDim>(s_v, row, x0, x1, lane);
             }
         }
     }
@@ -288,11 +391,15 @@ __device__ __forceinline__ int find_slot_for_row(const SlotInput* __restrict__ s
     return -1;
 }
 
-template <class Tag>
+template <class Tag, int HeadDim>
 __global__ void __launch_bounds__(k_tc_nt, Tag::k_is_seal ? 3 : 4)
 gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, float* partials,
                            uint32_t zero_opaque) {
-    __shared__ __align__(128) GqaTcCoopSmem<Tag::k_is_seal> sm;
+    constexpr int k_dch = HeadDim / 8;
+    constexpr int k_halves = HeadDim / 128;
+    constexpr int k_ksub = HeadDim / 64;
+    constexpr int k_w_dims = HeadDim / 4;
+    __shared__ __align__(128) GqaTcCoopSmem<Tag::k_is_seal, HeadDim> sm;
     __shared__ int s_meta[6];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -351,7 +458,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 const int hq = g * gqa + q_local;
                 const std::size_t slot =
                     static_cast<std::size_t>(row_idx * q_heads + hq) * splits + sp;
-                gqa_partial_ml_ptr(partials, args.max_rows, q_heads, splits)[slot] =
+                gqa_partial_ml_ptr<HeadDim>(partials, args.max_rows, q_heads, splits)[slot] =
                     make_float2(k_neg_init, 0.0f);
             }
         }
@@ -378,7 +485,11 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const int tail_start = n_pool_blocks * args.compress_ratio;
     const int tail_len = ctx_len - tail_start;
     const int sel_tokens = args.top_blocks * args.compress_ratio;
-    const int total_slots = is_sparse ? (sel_tokens + tail_len) : ctx_len;
+    const int k_lo = (!is_sparse && args.window > 0 && ctx_len > args.window)
+                         ? (ctx_len - args.window)
+                         : 0;
+    const int dense_slots = ctx_len - k_lo;
+    const int total_slots = is_sparse ? (sel_tokens + tail_len) : dense_slots;
 
     const int n_tiles = (total_slots + k_tc_tile - 1) / k_tc_tile;
     const int eff_splits = (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
@@ -390,12 +501,15 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
     for (int step = 0; step < 2; ++step) {
         const int r = step * k_tc_nw + warp;
-        stage_paged_q_row<Tag>(sm.s_q, r, q_group * 8 + r, gqa, g, row_idx, q_heads, q_ptr, lane);
+        stage_paged_q_row<Tag, HeadDim>(sm.s_q, r, q_group * 8 + r, gqa, g, row_idx, q_heads,
+                                        q_ptr, lane);
     }
     __syncthreads();
 
     const int32_t* const bt =
-        args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot;
+        args.block_tables
+            ? (args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot)
+            : nullptr;
     const void* const k_sink =
         args.k_sink_base
             ? (static_cast<const char*>(args.k_sink_base) +
@@ -428,10 +542,9 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const int k_sm = tid & 15;
     float my_m = -INFINITY;
     float my_l = 0.0f;
-    float o[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f},
-                     {0.0f, 0.0f, 0.0f, 0.0f},
-                     {0.0f, 0.0f, 0.0f, 0.0f},
-                     {0.0f, 0.0f, 0.0f, 0.0f}};
+    float o[k_ksub][4];
+#pragma unroll
+    for (int im = 0; im < k_ksub; ++im) o[im][0] = o[im][1] = o[im][2] = o[im][3] = 0.0f;
 
 #pragma unroll 1
     for (int tile_idx = tile_lo; tile_idx < tile_hi; ++tile_idx) {
@@ -453,7 +566,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                     }
                     if (tok >= ctx_len) tok = -1;
                 } else {
-                    tok = u;
+                    tok = k_lo + u;
                 }
             }
             if (tree_mask >= 0 && tok >= pos0) {
@@ -475,8 +588,8 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 constexpr std::size_t k_vb = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
                 const int lp = tok0 >> 4;
                 const int phys_bi = (lp >= 0 && lp < args.max_pages_per_slot) ? bt[lp] : 0;
-                const int half = warp >> 1;
-                const int sub_w = warp & 1;
+                const int half = (HeadDim == 256) ? (warp >> 1) : 0;
+                const int sub_w = (HeadDim == 256) ? (warp & 1) : warp;
                 const char* const k_page = static_cast<const char*>(args.k_cache) +
                                            static_cast<int64_t>(phys_bi) * args.k_page_stride_bytes;
                 const char* const v_page = static_cast<const char*>(args.v_cache) +
@@ -484,7 +597,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 const char* const a_page = static_cast<const char*>(args.aux_cache) +
                                            static_cast<int64_t>(phys_bi) *
                                                args.aux_page_stride_bytes;
-                const std::size_t hb0_g = static_cast<std::size_t>(g) * k_gqa_halves;
+                const std::size_t hb0_g = static_cast<std::size_t>(g) * k_halves;
                 const std::size_t hb = hb0_g + half;
                 const char* const k_blk = k_page + hb * k_kb;
                 const char* const v_blk = v_page + hb * k_vb;
@@ -498,7 +611,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
 #pragma unroll 1
                     for (int r = 0; r < 8; ++r) {
                         const uint2 qv = *reinterpret_cast<const uint2*>(
-                            sm.s_q + swizzle_chunk<k_gqa_tc_dch>(r, c0) + h0);
+                            sm.s_q + swizzle_chunk<k_dch>(r, c0) + h0);
                         const float2 q01 = unpack_f16x2(qv.x);
                         const float2 q23 = unpack_f16x2(qv.y);
                         float d = fmaf(q01.x, muk[0],
@@ -511,14 +624,14 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 load_cptc_words<Tag::k_bk, l2::Evict::none>(k_blk, k0, k1, lane, 0ULL);
                 float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-                for (int k_sub = 0; k_sub < 4; ++k_sub) {
-                    const int ks_local = sub_w * 4 + k_sub;
-                    const int kk = warp * 4 + k_sub;
+                for (int k_sub = 0; k_sub < k_ksub; ++k_sub) {
+                    const int ks_local = sub_w * k_ksub + k_sub;
+                    const int kk = warp * k_ksub + k_sub;
                     uint32_t ka[4];
                     decode_cptc_slice<Tag::k_bk>(k0, k1, ks_local, sm.s_lut, lane, ka);
                     uint32_t qb[2];
                     ldmatrix_x2(
-                        qb, sm.s_q + swizzle_chunk<k_gqa_tc_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+                        qb, sm.s_q + swizzle_chunk<k_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
                     mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
                 }
                 const uint32_t ks_pair = load_cptc_scales<Tag::k_bk>(k_blk, lane);
@@ -531,7 +644,8 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 __syncthreads();
 
                 {
-                    const float dot_k = sm.s_dot_k[0][qh] + sm.s_dot_k[1][qh];
+                    const float dot_k =
+                        (HeadDim == 256) ? (sm.s_dot_k[0][qh] + sm.s_dot_k[1][qh]) : sm.s_dot_k[0][qh];
                     const float sc = (((sm.s_s_part[0][k_sm][qh] + sm.s_s_part[1][k_sm][qh]) +
                                        (sm.s_s_part[2][k_sm][qh] + sm.s_s_part[3][k_sm][qh])) +
                                       dot_k) *
@@ -556,12 +670,14 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                     const float av0 = bf16_bits_to_f32(
                         *(reinterpret_cast<const uint16_t*>(v_page + hb0_g * k_vb + Tag::k_bv * 256) +
                           k_sm));
-                    const float av1 = bf16_bits_to_f32(
-                        *(reinterpret_cast<const uint16_t*>(
-                              v_page + (hb0_g + 1) * k_vb + Tag::k_bv * 256) +
-                          k_sm));
                     sm.s_p[0][qh][k_sm] = __half_as_ushort(__float2half_rn(p * av0));
-                    sm.s_p[1][qh][k_sm] = __half_as_ushort(__float2half_rn(p * av1));
+                    if constexpr (HeadDim == 256) {
+                        const float av1 = bf16_bits_to_f32(
+                            *(reinterpret_cast<const uint16_t*>(
+                                  v_page + (hb0_g + 1) * k_vb + Tag::k_bv * 256) +
+                              k_sm));
+                        sm.s_p[1][qh][k_sm] = __half_as_ushort(__float2half_rn(p * av1));
+                    }
                     if (k_sm == 0) {
                         sm.s_alpha[qh] = alpha;
                         sm.s_l_tile[qh] = l_add;
@@ -573,7 +689,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                     const float a0 = sm.s_alpha[2 * t4 + 0];
                     const float a1 = sm.s_alpha[2 * t4 + 1];
 #pragma unroll
-                    for (int im = 0; im < 4; ++im) {
+                    for (int im = 0; im < k_ksub; ++im) {
                         o[im][0] *= a0;
                         o[im][2] *= a0;
                         o[im][1] *= a1;
@@ -592,8 +708,8 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 const uint32_t pb1 =
                     *reinterpret_cast<const uint32_t*>(&sm.s_p[half][gid][t4 * 2 + 8]);
 #pragma unroll
-                for (int im = 0; im < 4; ++im) {
-                    const int d_t = sub_w * 4 + im;
+                for (int im = 0; im < k_ksub; ++im) {
+                    const int d_t = sub_w * k_ksub + im;
                     uint32_t raw[4];
                     decode_cptc_slice<Tag::k_bv>(v0, v1, d_t, sm.s_lut, lane, raw);
                     uint32_t av[4];
@@ -619,21 +735,21 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
             }
         }
 
-        stage_tc_coop_kv_paged_cta<Tag>(
+        stage_tc_coop_kv_paged_cta<Tag, HeadDim>(
             sm.s_k, sm.s_v, sm.s_tok, args.k_cache, args.v_cache, args.aux_cache,
             args.k_page_stride_bytes, args.v_page_stride_bytes, args.aux_page_stride_bytes, k_sink,
             v_sink, k_win, v_win, seal_stash, bt, args.max_pages_per_slot, kv_heads, g, pos0, row0,
-            boundary, sm.s_lut, tid, warp, lane);
+            boundary, args.window, args.ring_slot_stride_bytes, slot_id, sm.s_lut, tid, warp, lane);
         __syncthreads();
 
         float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int k_sub = 0; k_sub < 4; ++k_sub) {
-            const int kk = warp * 4 + k_sub;
+        for (int k_sub = 0; k_sub < k_ksub; ++k_sub) {
+            const int kk = warp * k_ksub + k_sub;
             uint32_t ka[4];
-            ldmatrix_x4(ka, sm.s_k + swizzle_chunk<k_gqa_tc_dch>(lane & 15, kk * 2 + (lane >> 4)));
+            ldmatrix_x4(ka, sm.s_k + swizzle_chunk<k_dch>(lane & 15, kk * 2 + (lane >> 4)));
             uint32_t qb[2];
-            ldmatrix_x2(qb, sm.s_q + swizzle_chunk<k_gqa_tc_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+            ldmatrix_x2(qb, sm.s_q + swizzle_chunk<k_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
             if constexpr (Tag::k_kind == GqaKvKind::bf16) {
                 mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
             } else {
@@ -679,16 +795,16 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
         const uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&sm.s_p[0][gid][t4 * 2]);
         const uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&sm.s_p[0][gid][t4 * 2 + 8]);
 #pragma unroll
-        for (int im = 0; im < 4; ++im) {
+        for (int im = 0; im < k_ksub; ++im) {
             o[im][0] *= a0;
             o[im][2] *= a0;
             o[im][1] *= a1;
             o[im][3] *= a1;
-            const int d_t = warp * 4 + im;
+            const int d_t = warp * k_ksub + im;
             uint32_t va[4];
             ldmatrix_x4_trans(
-                va, sm.s_v + swizzle_chunk<k_gqa_tc_dch>((lane & 7) + ((lane >> 4) << 3),
-                                                         d_t * 2 + ((lane >> 3) & 1)));
+                va, sm.s_v + swizzle_chunk<k_dch>((lane & 7) + ((lane >> 4) << 3),
+                                                  d_t * 2 + ((lane >> 3) & 1)));
             mma_m16n8k16_f16(o[im], va, pb0, pb1);
         }
         if (tile_idx + 1 < tile_hi) __syncthreads();
@@ -700,30 +816,37 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     }
     __syncthreads();
     auto* const s_out = reinterpret_cast<float*>(sm.s_k);
-    float* const s_out_w = s_out + warp * 8 * 64;
+    float* const s_out_w = s_out + warp * 8 * k_w_dims;
 #pragma unroll
-    for (int im = 0; im < 4; ++im) {
-        s_out_w[(2 * t4 + 0) * 64 + im * 16 + gid] = o[im][0];
-        s_out_w[(2 * t4 + 1) * 64 + im * 16 + gid] = o[im][1];
-        s_out_w[(2 * t4 + 0) * 64 + im * 16 + gid + 8] = o[im][2];
-        s_out_w[(2 * t4 + 1) * 64 + im * 16 + gid + 8] = o[im][3];
+    for (int im = 0; im < k_ksub; ++im) {
+        s_out_w[(2 * t4 + 0) * k_w_dims + im * 16 + gid] = o[im][0];
+        s_out_w[(2 * t4 + 1) * k_w_dims + im * 16 + gid] = o[im][1];
+        s_out_w[(2 * t4 + 0) * k_w_dims + im * 16 + gid + 8] = o[im][2];
+        s_out_w[(2 * t4 + 1) * k_w_dims + im * 16 + gid + 8] = o[im][3];
     }
 
     if (splits == 1) {
         __syncthreads();
-        const int w0 = lane >> 4;
-        const int off0 = (lane & 15) * 4;
+        const int w0 = (HeadDim == 256) ? (lane >> 4) : (lane >> 3);
+        const int off0 = (HeadDim == 256) ? ((lane & 15) * 4) : ((lane & 7) * 4);
         const auto* const gate = static_cast<const uint16_t*>(args.gate);
         for (int sub = 0; sub < 2; ++sub) {
             const int r = warp * 2 + sub;
             const int q_local = q_group * 8 + r;
             if (q_local >= gqa) continue;
             const int hq = g * gqa + q_local;
-            const float4 f0 = *reinterpret_cast<const float4*>(s_out + (w0 * 8 + r) * 64 + off0);
-            const float4 f1 =
-                *reinterpret_cast<const float4*>(s_out + ((w0 + 2) * 8 + r) * 64 + off0);
+            const float4 f0 =
+                *reinterpret_cast<const float4*>(s_out + (w0 * 8 + r) * k_w_dims + off0);
             float o0[4] = {f0.x, f0.y, f0.z, f0.w};
-            float o1[4] = {f1.x, f1.y, f1.z, f1.w};
+            float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if constexpr (HeadDim == 256) {
+                const float4 f1 =
+                    *reinterpret_cast<const float4*>(s_out + ((w0 + 2) * 8 + r) * k_w_dims + off0);
+                o1[0] = f1.x;
+                o1[1] = f1.y;
+                o1[2] = f1.z;
+                o1[3] = f1.w;
+            }
             const float lv = sm.s_l[r];
             const float inv_l = lv > 0.0f ? __fdividef(1.0f, lv) : 0.0f;
             const uint16_t* const gate_ptr =
@@ -732,8 +855,8 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                                 : nullptr;
             auto* const out_ptr =
                 static_cast<uint16_t*>(args.out) +
-                (static_cast<int64_t>(row_idx) * q_heads + hq) * k_gqa_d;
-            gqa_store_out<Tag::k_is_seal>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
+                (static_cast<int64_t>(row_idx) * q_heads + hq) * HeadDim;
+            gqa_store_out<Tag::k_is_seal, HeadDim>(o0, o1, inv_l, gate_ptr, out_ptr, lane);
         }
         pdl_launch_dependents();
         return;
@@ -745,27 +868,32 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
         if (q_local >= gqa) continue;
         const int hq = g * gqa + q_local;
         const std::size_t slot = static_cast<std::size_t>(row_idx * q_heads + hq) * splits + sp;
-        float* const p_row = partials + slot * k_gqa_d;
-        if (lane < 16) {
-            *reinterpret_cast<float4*>(p_row + warp * 64 + lane * 4) =
-                *reinterpret_cast<const float4*>(s_out_w + r * 64 + lane * 4);
+        float* const p_row = partials + slot * HeadDim;
+        if (lane < k_w_dims / 4) {
+            *reinterpret_cast<float4*>(p_row + warp * k_w_dims + lane * 4) =
+                *reinterpret_cast<const float4*>(s_out_w + r * k_w_dims + lane * 4);
         }
         if (warp == 0 && lane == 0) {
             const float lv = sm.s_l[r];
-            gqa_partial_ml_ptr(partials, args.max_rows, q_heads, splits)[slot] =
+            gqa_partial_ml_ptr<HeadDim>(partials, args.max_rows, q_heads, splits)[slot] =
                 make_float2((lv > 0.0f) ? sm.s_m[r] : k_neg_init, lv);
         }
     }
     pdl_launch_dependents();
 }
 
-template <class Tag, bool IsV>
+template <class Tag, bool IsV, int HeadDim>
 __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
     uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ aux_cache,
     int64_t page_stride, int64_t aux_page_stride, const void* __restrict__ sink,
     const void* __restrict__ win, const uint16_t* __restrict__ seal_stash,
     const int32_t* __restrict__ bt, int max_pages, int kv_heads, int g, int t0, int s_hi, int pos0,
-    int row0, int boundary, const uint16_t* s_lut, int tid, int warp, int lane) {
+    int row0, int boundary, int window, int64_t ring_slot_stride_bytes, int slot_id,
+    const uint16_t* s_lut, int tid, int warp, int lane) {
+    constexpr int k_dch = HeadDim / 8;
+    constexpr int k_d16 = HeadDim / 16;
+    constexpr int k_halves = HeadDim / 128;
+    constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         (void)aux_cache;
         (void)aux_page_stride;
@@ -778,29 +906,43 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
         (void)s_lut;
         (void)warp;
         (void)lane;
+        const bool direct_ring = (window > 0 && ring_slot_stride_bytes > 0);
+        const auto* const ring_ptr =
+            direct_ring ? reinterpret_cast<const uint16_t*>(static_cast<const char*>(cache) +
+                                                            static_cast<int64_t>(slot_id) *
+                                                                ring_slot_stride_bytes)
+                        : nullptr;
 #pragma unroll
-        for (int u = 0; u < (k_dm_tile * k_gqa_tc_dch) / k_dm_nt; ++u) {
+        for (int u = 0; u < (k_dm_tile * k_dch) / k_dm_nt; ++u) {
             const int id = tid + u * k_dm_nt;
-            const int row = id >> 5;
-            const int c = id & 31;
+            const int row = id / k_dch;
+            const int c = id % k_dch;
             const int tok = t0 + row;
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             if (tok < s_hi) {
-                const int lp = tok >> 4;
-                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-                const int sub = tok & 15;
-                const int64_t sub_off =
-                    (static_cast<int64_t>(sub) * kv_heads + g) * k_gqa_d + c * 8;
-                const auto* const src =
-                    reinterpret_cast<const uint16_t*>(static_cast<const char*>(cache) +
-                                                      static_cast<int64_t>(phys_page) * page_stride) +
-                    sub_off;
-                raw = *reinterpret_cast<const uint4*>(src);
+                if (direct_ring) {
+                    const int rslot = tok % window;
+                    const int64_t off =
+                        (static_cast<int64_t>(rslot) * kv_heads + g) * HeadDim + c * 8;
+                    raw = *reinterpret_cast<const uint4*>(ring_ptr + off);
+                } else {
+                    const int lp = tok >> 4;
+                    const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                    const int sub = tok & 15;
+                    const int64_t sub_off =
+                        (static_cast<int64_t>(sub) * kv_heads + g) * HeadDim + c * 8;
+                    const auto* const src =
+                        reinterpret_cast<const uint16_t*>(static_cast<const char*>(cache) +
+                                                          static_cast<int64_t>(phys_page) *
+                                                              page_stride) +
+                        sub_off;
+                    raw = *reinterpret_cast<const uint4*>(src);
+                }
             }
             if constexpr (IsV) {
-                gqa_tc_store_bf16x8_as_f16(dst, row, c, raw);
+                gqa_tc_store_bf16x8_as_f16<HeadDim>(dst, row, c, raw);
             } else {
-                *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_gqa_tc_dch>(row, c)) = raw;
+                *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_dch>(row, c)) = raw;
             }
         }
     } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
@@ -810,32 +952,37 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
         (void)pos0;
         (void)row0;
         (void)boundary;
+        (void)window;
+        (void)ring_slot_stride_bytes;
+        (void)slot_id;
         (void)s_lut;
         (void)warp;
         (void)lane;
-        const int row = tid >> 4;
-        const int c = tid & 15;
-        const int tok = t0 + row;
-        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-        float sc = 0.0f;
-        if (tok < s_hi) {
-            const int lp = tok >> 4;
-            const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-            const int sub = tok & 15;
-            const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
-            const auto* const src =
-                reinterpret_cast<const uint8_t*>(static_cast<const char*>(cache) +
-                                                 static_cast<int64_t>(phys_page) * page_stride) +
-                sub_tok_h * k_gqa_d + c * 16;
-            const auto* const ac =
-                reinterpret_cast<const float2*>(static_cast<const char*>(aux_cache) +
-                                                static_cast<int64_t>(phys_page) * aux_page_stride) +
-                sub_tok_h;
-            raw = *reinterpret_cast<const uint4*>(src);
-            const float2 s2 = *ac;
-            sc = IsV ? s2.y : s2.x;
+        if (tid < k_dm_tile * k_d16) {
+            const int row = tid / k_d16;
+            const int c = tid % k_d16;
+            const int tok = t0 + row;
+            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+            float sc = 0.0f;
+            if (tok < s_hi) {
+                const int lp = tok >> 4;
+                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int sub = tok & 15;
+                const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
+                const auto* const src =
+                    reinterpret_cast<const uint8_t*>(static_cast<const char*>(cache) +
+                                                     static_cast<int64_t>(phys_page) * page_stride) +
+                    sub_tok_h * HeadDim + c * 16;
+                const auto* const ac =
+                    reinterpret_cast<const float2*>(static_cast<const char*>(aux_cache) +
+                                                    static_cast<int64_t>(phys_page) * aux_page_stride) +
+                    sub_tok_h;
+                raw = *reinterpret_cast<const uint4*>(src);
+                const float2 s2 = *ac;
+                sc = IsV ? s2.y : s2.x;
+            }
+            gqa_tc_store_fp8x16_f16<HeadDim>(dst, row, c, raw, sc);
         }
-        gqa_tc_store_fp8x16_f16(dst, row, c, raw, sc);
     } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
         (void)sink;
         (void)win;
@@ -843,33 +990,41 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
         (void)pos0;
         (void)row0;
         (void)boundary;
+        (void)window;
+        (void)ring_slot_stride_bytes;
+        (void)slot_id;
         (void)s_lut;
         (void)warp;
         (void)lane;
-        const int row = tid >> 4;
-        const int c = tid & 15;
-        const int tok = t0 + row;
-        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-        uint16_t sc = 0u;
-        if (tok < s_hi) {
-            const int lp = tok >> 4;
-            const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-            const int sub = tok & 15;
-            const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
-            const auto* const src =
-                reinterpret_cast<const uint8_t*>(static_cast<const char*>(cache) +
-                                                 static_cast<int64_t>(phys_page) * page_stride) +
-                sub_tok_h * k_gqa_d + c * 16;
-            const auto* const ac =
-                reinterpret_cast<const uint16_t*>(static_cast<const char*>(aux_cache) +
-                                                  static_cast<int64_t>(phys_page) * aux_page_stride) +
-                sub_tok_h * (2 * k_gqa_i8_groups) + (IsV ? k_gqa_i8_groups : 0) + (c >> 1);
-            raw = *reinterpret_cast<const uint4*>(src);
-            sc = *ac;
+        if (tid < k_dm_tile * k_d16) {
+            const int row = tid / k_d16;
+            const int c = tid % k_d16;
+            const int tok = t0 + row;
+            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+            uint16_t sc = 0u;
+            if (tok < s_hi) {
+                const int lp = tok >> 4;
+                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
+                const int sub = tok & 15;
+                const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
+                const auto* const src =
+                    reinterpret_cast<const uint8_t*>(static_cast<const char*>(cache) +
+                                                     static_cast<int64_t>(phys_page) * page_stride) +
+                    sub_tok_h * HeadDim + c * 16;
+                const auto* const ac =
+                    reinterpret_cast<const uint16_t*>(static_cast<const char*>(aux_cache) +
+                                                      static_cast<int64_t>(phys_page) * aux_page_stride) +
+                    sub_tok_h * (2 * k_i8_grps) + (IsV ? k_i8_grps : 0) + (c >> 1);
+                raw = *reinterpret_cast<const uint4*>(src);
+                sc = *ac;
+            }
+            gqa_tc_store_i8x16_f16<HeadDim>(dst, row, c, raw, sc);
         }
-        gqa_tc_store_i8x16_f16(dst, row, c, raw, sc);
     } else {
         (void)tid;
+        (void)window;
+        (void)ring_slot_stride_bytes;
+        (void)slot_id;
         constexpr int k_bits = IsV ? Tag::k_bv : Tag::k_bk;
         constexpr int k_kv_slot = IsV ? 1 : 0;
         constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(k_bits * 256 + 32);
@@ -878,51 +1033,69 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
             const int row = step * k_dm_nw + warp;
             const int tok = (t0 + row < s_hi) ? (t0 + row) : -1;
             if (tok < 0) {
-                gqa_tc_store_zero_row(dst, row, lane);
+                gqa_tc_store_zero_row<HeadDim>(dst, row, lane);
             } else if (seal_stash != nullptr && tok >= pos0) {
                 const int64_t srow = static_cast<int64_t>(row0 + (tok - pos0));
                 const auto* const ptr =
-                    seal_stash + ((srow * 2 + k_kv_slot) * kv_heads + g) * k_gqa_d;
-                gqa_tc_store_bf16x8_as_f16(dst, row, lane,
-                                           *reinterpret_cast<const uint4*>(ptr + 8 * lane));
+                    seal_stash + ((srow * 2 + k_kv_slot) * kv_heads + g) * HeadDim;
+                if constexpr (HeadDim == 256) {
+                    gqa_tc_store_bf16x8_as_f16<256>(dst, row, lane,
+                                                    *reinterpret_cast<const uint4*>(ptr + 8 * lane));
+                } else {
+                    const uint2 r2 = *reinterpret_cast<const uint2*>(ptr + 4 * lane);
+                    const int c0 = lane >> 1;
+                    const int h0 = (lane & 1) << 2;
+                    *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_dch>(row, c0) + h0) =
+                        make_uint2(bf16x2_to_f16x2_clamped(r2.x), bf16x2_to_f16x2_clamped(r2.y));
+                }
             } else if (tok < k_seal_sink || tok >= boundary) {
                 const bool is_sink = tok < k_seal_sink;
                 const int64_t base =
-                    is_sink ? (static_cast<int64_t>(g) * k_seal_sink + tok) * k_gqa_d
+                    is_sink ? (static_cast<int64_t>(g) * k_seal_sink + tok) * HeadDim
                             : (static_cast<int64_t>(g) * k_seal_ring +
                                ((tok - k_seal_sink) & (k_seal_ring - 1))) *
-                                  k_gqa_d;
+                                  HeadDim;
                 const auto* const ptr = static_cast<const uint16_t*>(is_sink ? sink : win) + base;
-                gqa_tc_store_bf16x8_as_f16(dst, row, lane,
-                                           *reinterpret_cast<const uint4*>(ptr + 8 * lane));
+                if constexpr (HeadDim == 256) {
+                    gqa_tc_store_bf16x8_as_f16<256>(dst, row, lane,
+                                                    *reinterpret_cast<const uint4*>(ptr + 8 * lane));
+                } else {
+                    const uint2 r2 = *reinterpret_cast<const uint2*>(ptr + 4 * lane);
+                    const int c0 = lane >> 1;
+                    const int h0 = (lane & 1) << 2;
+                    *reinterpret_cast<uint2*>(dst + swizzle_chunk<k_dch>(row, c0) + h0) =
+                        make_uint2(bf16x2_to_f16x2_clamped(r2.x), bf16x2_to_f16x2_clamped(r2.y));
+                }
             } else {
                 const int lp = tok >> 4;
                 const int phys_bi = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
                 const int slot = tok & 15;
-                const int64_t hb0 = static_cast<int64_t>(g) * k_gqa_halves;
-                const int64_t hb1 = hb0 + 1;
+                const int64_t hb0 = static_cast<int64_t>(g) * k_halves;
                 const char* const c_page =
                     static_cast<const char*>(cache) + static_cast<int64_t>(phys_bi) * page_stride;
                 const char* const a_page = static_cast<const char*>(aux_cache) +
                                            static_cast<int64_t>(phys_bi) * aux_page_stride;
-                float x0[4], x1[4];
+                float x0[4];
+                float x1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 decode_seal_half_token<k_bits>(c_page + hb0 * k_blk_bytes,
                                                a_page + hb0 * k_seal_aux_bytes, k_kv_slot, slot,
                                                s_lut, lane, x0);
-                decode_seal_half_token<k_bits>(c_page + hb1 * k_blk_bytes,
-                                               a_page + hb1 * k_seal_aux_bytes, k_kv_slot, slot,
-                                               s_lut, lane, x1);
-                gqa_tc_store_f32x8_f16(dst, row, x0, x1, lane);
+                if constexpr (HeadDim == 256) {
+                    decode_seal_half_token<k_bits>(c_page + (hb0 + 1) * k_blk_bytes,
+                                                   a_page + (hb0 + 1) * k_seal_aux_bytes, k_kv_slot,
+                                                   slot, s_lut, lane, x1);
+                }
+                gqa_tc_store_f32x8_f16<HeadDim>(dst, row, x0, x1, lane);
             }
         }
     }
 }
 
-template <class Tag>
+template <class Tag, int HeadDim>
 __global__ void __launch_bounds__(k_dm_nt, 2)
 gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log2e, float* partials,
                                 uint32_t zero_opaque) {
-    using S = GqaTcDenseMSmem<Tag::k_is_seal>;
+    using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
     __shared__ int s_meta[4];
     __shared__ uint8_t s_attn_mask[k_max_tree_nodes];
@@ -970,7 +1143,11 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
 
     const int max_ctx = pos0 + slot_m;
     const int boundary = Tag::k_is_seal ? kv::seal_boundary(pos0) : 0;
-    const int eff_splits = (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
+    const int k_base = (!Tag::k_is_seal && args.window > 0 && pos0 + 1 > args.window)
+                           ? ((pos0 + 1 - args.window) & ~15)
+                           : 0;
+    const int span = max_ctx - k_base;
+    const int eff_splits = (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
     if (splits > 1 && sp >= eff_splits) {
         if (warp < slot_m && lane < 8) {
             const int q_local = q_group * 8 + lane;
@@ -978,7 +1155,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
                 const int hq = g * gqa + q_local;
                 const std::size_t slot =
                     static_cast<std::size_t>((row0 + warp) * q_heads + hq) * splits + sp;
-                gqa_partial_ml_ptr(partials, args.max_rows, q_heads, splits)[slot] =
+                gqa_partial_ml_ptr<HeadDim>(partials, args.max_rows, q_heads, splits)[slot] =
                     make_float2(k_neg_init, 0.0f);
             }
         }
@@ -992,16 +1169,18 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
 
     if (warp < slot_m) {
-        uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
+        uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
         for (int r = 0; r < 8; ++r) {
-            stage_paged_q_row<Tag>(s_q_w, r, q_group * 8 + r, gqa, g, row0 + warp, q_heads, q_ptr,
-                                   lane);
+            stage_paged_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g, row0 + warp,
+                                            q_heads, q_ptr, lane);
         }
     }
     __syncthreads();
 
     const int32_t* const bt =
-        args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot;
+        args.block_tables
+            ? (args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot)
+            : nullptr;
     const void* const k_sink =
         args.k_sink_base
             ? (static_cast<const char*>(args.k_sink_base) +
@@ -1024,16 +1203,18 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
             : nullptr;
     const auto* const seal_stash = static_cast<const uint16_t*>(args.seal_kv_stash);
 
-    const int chunk = (((max_ctx + eff_splits - 1) / eff_splits) + 15) & ~15;
-    const int s_lo = sp * chunk;
+    const int chunk = (((span + eff_splits - 1) / eff_splits) + 15) & ~15;
+    const int s_lo = k_base + sp * chunk;
     const int s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
     const int my_ctx = (args.slot_trees != nullptr) ? (pos0 + slot_m) : (pos0 + warp + 1);
     const int my_lim = s_hi < my_ctx ? s_hi : my_ctx;
-    const uint16_t* const s_q_w = s_q + warp * 8 * k_gqa_d;
+    const int my_k_lo =
+        (!Tag::k_is_seal && args.window > 0 && my_ctx > args.window) ? (my_ctx - args.window) : 0;
+    const uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
 
-    float o[k_gqa_d / 16][4];
+    float o[HeadDim / 16][4];
 #pragma unroll
-    for (int d_t = 0; d_t < k_gqa_d / 16; ++d_t) {
+    for (int d_t = 0; d_t < HeadDim / 16; ++d_t) {
         o[d_t][0] = o[d_t][1] = o[d_t][2] = o[d_t][3] = 0.0f;
     }
     float m0 = -INFINITY;
@@ -1043,46 +1224,50 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
 
 #pragma unroll 1
     for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
-        stage_tc_dense_kv_paged_cta<Tag, false>(
+        stage_tc_dense_kv_paged_cta<Tag, false, HeadDim>(
             s_k, args.k_cache, args.aux_cache, args.k_page_stride_bytes, args.aux_page_stride_bytes,
             k_sink, k_win, seal_stash, bt, args.max_pages_per_slot, kv_heads, g, t0, s_hi, pos0,
-            row0, boundary, s_lut, tid, warp, lane);
+            row0, boundary, args.window, args.ring_slot_stride_bytes, slot_id, s_lut, tid, warp,
+            lane);
         if constexpr (!Tag::k_is_seal) {
-            stage_tc_dense_kv_paged_cta<Tag, true>(
+            stage_tc_dense_kv_paged_cta<Tag, true, HeadDim>(
                 s_v, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
                 args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt, args.max_pages_per_slot,
-                kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut, tid, warp, lane);
+                kv_heads, g, t0, s_hi, pos0, row0, boundary, args.window,
+                args.ring_slot_stride_bytes, slot_id, s_lut, tid, warp, lane);
         }
         __syncthreads();
 
-        const bool active_tile = (warp < slot_m && t0 < my_lim);
+        const bool active_tile =
+            (warp < slot_m && t0 < my_lim && (Tag::k_is_seal || (t0 + k_dm_tile) > my_k_lo));
         uint32_t pb0 = 0u;
         uint32_t pb1 = 0u;
         if (active_tile) {
             float s[4];
-            gqa_tc_qk_score<Tag>(s_k, s_q_w, lane, s);
+            gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
             const int k0 = t0 + gid;
             const int k1 = t0 + gid + 8;
-            bool v0 = k0 < my_lim;
-            bool v1 = k1 < my_lim;
+            bool v0 = (Tag::k_is_seal || k0 >= my_k_lo) && (k0 < my_lim);
+            bool v1 = (Tag::k_is_seal || k1 >= my_k_lo) && (k1 < my_lim);
             if (args.slot_trees != nullptr) {
                 const uint8_t mask = (warp < k_max_tree_nodes) ? s_attn_mask[warp] : uint8_t{0};
                 if (v0 && k0 >= pos0) v0 = (((mask >> (k0 - pos0)) & 1u) != 0u);
                 if (v1 && k1 >= pos0) v1 = (((mask >> (k1 - pos0)) & 1u) != 0u);
             }
-            gqa_tc_softmax_step(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
+            gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
         }
 
         if constexpr (Tag::k_is_seal) {
             __syncthreads();
-            stage_tc_dense_kv_paged_cta<Tag, true>(
+            stage_tc_dense_kv_paged_cta<Tag, true, HeadDim>(
                 s_v, args.v_cache, args.aux_cache, args.v_page_stride_bytes,
                 args.aux_page_stride_bytes, v_sink, v_win, seal_stash, bt, args.max_pages_per_slot,
-                kv_heads, g, t0, s_hi, pos0, row0, boundary, s_lut, tid, warp, lane);
+                kv_heads, g, t0, s_hi, pos0, row0, boundary, args.window,
+                args.ring_slot_stride_bytes, slot_id, s_lut, tid, warp, lane);
             __syncthreads();
         }
 
-        if (active_tile) gqa_tc_accum_v<false>(s_v, pb0, pb1, lane, o);
+        if (active_tile) gqa_tc_accum_v<false, HeadDim>(s_v, pb0, pb1, lane, o);
         if (t0 + k_dm_tile < s_hi) __syncthreads();
     }
 
@@ -1101,16 +1286,16 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     }
 
     const int my_row = row0 + warp;
-    float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * k_gqa_d;
+    float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * HeadDim;
 #pragma unroll 1
     for (int pair = 0; pair < 4; ++pair) {
         if (t4 == pair) {
 #pragma unroll
-            for (int d_t = 0; d_t < k_gqa_d / 16; ++d_t) {
+            for (int d_t = 0; d_t < HeadDim / 16; ++d_t) {
                 s_out_w[d_t * 16 + gid] = o[d_t][0];
                 s_out_w[d_t * 16 + gid + 8] = o[d_t][2];
-                s_out_w[k_gqa_d + d_t * 16 + gid] = o[d_t][1];
-                s_out_w[k_gqa_d + d_t * 16 + gid + 8] = o[d_t][3];
+                s_out_w[HeadDim + d_t * 16 + gid] = o[d_t][1];
+                s_out_w[HeadDim + d_t * 16 + gid + 8] = o[d_t][3];
             }
         }
         __syncwarp();
@@ -1124,12 +1309,18 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
             const int r = pair * 2 + sub;
             const int q_local = q_group * 8 + r;
             if (q_local >= gqa) continue;
-            const float* const row_o = s_out_w + sub * k_gqa_d;
+            const float* const row_o = s_out_w + sub * HeadDim;
             const float4 f0 = *reinterpret_cast<const float4*>(row_o + 4 * lane);
-            const float4 f1 = *reinterpret_cast<const float4*>(row_o + 128 + 4 * lane);
             float o0[4] = {f0.x, f0.y, f0.z, f0.w};
-            float o1[4] = {f1.x, f1.y, f1.z, f1.w};
-            gqa_emit_out_or_partial<Tag::k_is_seal>(
+            float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if constexpr (HeadDim == 256) {
+                const float4 f1 = *reinterpret_cast<const float4*>(row_o + 128 + 4 * lane);
+                o1[0] = f1.x;
+                o1[1] = f1.y;
+                o1[2] = f1.z;
+                o1[3] = f1.w;
+            }
+            gqa_emit_out_or_partial<Tag::k_is_seal, HeadDim>(
                 splits, sp, my_row, g * gqa + q_local, q_heads, args.max_rows,
                 static_cast<const uint16_t*>(args.gate), args.gate_head_stride,
                 args.gate_row_stride, partials, static_cast<uint16_t*>(args.out), o0, o1,
@@ -1140,13 +1331,13 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, float scale_log
     pdl_launch_dependents();
 }
 
-template <bool IsSeal>
+template <bool IsSeal, int HeadDim>
 __global__ void __launch_bounds__(256, 4)
 gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
                                const SlotInput* __restrict__ slots_dev, int bucket_slots,
                                const uint16_t* __restrict__ gate, int gate_head_stride,
                                int gate_row_stride, int q_heads, int splits, int max_rows,
-                               uint16_t* __restrict__ out, int32_t* __restrict__ q8_qs,
+                               int window, uint16_t* __restrict__ out, int32_t* __restrict__ q8_qs,
                                float2* __restrict__ q8_ds, uint32_t zero_opaque) {
     pdl_wait_fenced(zero_opaque);
     const int item = static_cast<int>(blockIdx.x);
@@ -1156,9 +1347,9 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const float* const base = partials + static_cast<std::size_t>(item) * splits * k_gqa_d;
+    const float* const base = partials + static_cast<std::size_t>(item) * splits * HeadDim;
     const float2* const ml_row =
-        gqa_partial_ml_ptr(partials, max_rows, q_heads, splits) +
+        gqa_partial_ml_ptr<HeadDim>(partials, max_rows, q_heads, splits) +
         static_cast<std::size_t>(item) * splits;
 
     __shared__ int s_eff_splits;
@@ -1169,6 +1360,14 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     __shared__ float s_wm[4];
     __shared__ float s_wl[4];
 
+    auto calc_dense_es = [&](const SlotInput& s) -> int {
+        const int max_ctx = s.seq_tokens + 1 + s.draft_tokens;
+        const int k_base =
+            (window > 0 && s.seq_tokens + 1 > window) ? ((s.seq_tokens + 1 - window) & ~15) : 0;
+        const int span = max_ctx - k_base;
+        return (splits == 1 || span <= 16) ? 1 : min(splits, (span + 15) / 16);
+    };
+
     int eff_splits = 0;
     float inv_l = 0.0f;
     if (splits <= 32) {
@@ -1176,13 +1375,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
             int es = splits;
             if (lane == 0 && slots_dev != nullptr) {
                 const int b = find_slot_for_row(slots_dev, bucket_slots, row_idx);
-                if (b >= 0) {
-                    const SlotInput s = slots_dev[b];
-                    const int max_ctx = s.seq_tokens + 1 + s.draft_tokens;
-                    es = (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
-                } else {
-                    es = 0;
-                }
+                es = (b >= 0) ? calc_dense_es(slots_dev[b]) : 0;
             }
             es = __shfl_sync(0xFFFFFFFFu, es, 0);
             float my_m = k_neg_init;
@@ -1222,14 +1415,7 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
                 s_eff_splits = splits;
             } else {
                 const int b = find_slot_for_row(slots_dev, bucket_slots, row_idx);
-                if (b >= 0) {
-                    const SlotInput s = slots_dev[b];
-                    const int max_ctx = s.seq_tokens + 1 + s.draft_tokens;
-                    s_eff_splits =
-                        (splits == 1 || max_ctx <= 16) ? 1 : min(splits, (max_ctx + 15) / 16);
-                } else {
-                    s_eff_splits = 0;
-                }
+                s_eff_splits = (b >= 0) ? calc_dense_es(slots_dev[b]) : 0;
             }
         }
         __syncthreads();
@@ -1283,55 +1469,61 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
     }
 
     if constexpr (!IsSeal) {
-        float acc = 0.0f;
-        for (int sp = 0; sp < eff_splits; ++sp) {
-            const float w = s_w[sp];
-            if (w > 0.0f) {
-                acc = fmaf(w,
-                           pdl_load_gpu_relaxed_f32(
-                               base + static_cast<std::size_t>(sp) * k_gqa_d + tid),
-                           acc);
+        if (tid < HeadDim) {
+            float acc = 0.0f;
+            for (int sp = 0; sp < eff_splits; ++sp) {
+                const float w = s_w[sp];
+                if (w > 0.0f) {
+                    acc = fmaf(w,
+                               pdl_load_gpu_relaxed_f32(
+                                   base + static_cast<std::size_t>(sp) * HeadDim + tid),
+                               acc);
+                }
+            }
+            float o = acc * inv_l;
+            if (gate != nullptr) {
+                const uint16_t* const gate_ptr =
+                    gate + static_cast<int64_t>(row_idx) * gate_row_stride +
+                    static_cast<int64_t>(hq) * gate_head_stride;
+                o *= sigmoid_fast(bf16_bits_to_f32(gate_ptr[tid]));
+            }
+            const uint16_t bf_bits = f32_to_bf16_bits(o);
+            out[static_cast<int64_t>(item) * HeadDim + tid] = bf_bits;
+            if (q8_qs != nullptr) {
+                const std::size_t blk =
+                    static_cast<std::size_t>(item) * static_cast<std::size_t>(HeadDim >> 5) +
+                    static_cast<std::size_t>(warp);
+                emit_q8_warp32(bf_bits, q8_qs, q8_ds, blk, lane);
             }
         }
-        float o = acc * inv_l;
-        if (gate != nullptr) {
-            const uint16_t* const gate_ptr =
-                gate + static_cast<int64_t>(row_idx) * gate_row_stride +
-                static_cast<int64_t>(hq) * gate_head_stride;
-            o *= sigmoid_fast(bf16_bits_to_f32(gate_ptr[tid]));
-        }
-        const uint16_t bf_bits = f32_to_bf16_bits(o);
-        out[static_cast<int64_t>(item) * k_gqa_d + tid] = bf_bits;
-        if (q8_qs != nullptr) {
-            const std::size_t blk =
-                static_cast<std::size_t>(item) * static_cast<std::size_t>(k_gqa_d >> 5) +
-                static_cast<std::size_t>(warp);
-            emit_q8_warp32(bf_bits, q8_qs, q8_ds, blk, lane);
-        }
     } else {
-        __shared__ __align__(16) float s_o[8 * k_gqa_d];
+        __shared__ __align__(16) float s_o[8 * HeadDim];
         float o0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float o1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (int sp = warp; sp < eff_splits; sp += 8) {
             const float w = s_w[sp];
             if (w <= 0.0f) continue;
             const float4 a0 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
-                base + static_cast<std::size_t>(sp) * k_gqa_d + 4 * lane));
-            const float4 a1 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
-                base + static_cast<std::size_t>(sp) * k_gqa_d + 128 + 4 * lane));
+                base + static_cast<std::size_t>(sp) * HeadDim + 4 * lane));
             o0[0] = fmaf(w, a0.x, o0[0]);
             o0[1] = fmaf(w, a0.y, o0[1]);
             o0[2] = fmaf(w, a0.z, o0[2]);
             o0[3] = fmaf(w, a0.w, o0[3]);
-            o1[0] = fmaf(w, a1.x, o1[0]);
-            o1[1] = fmaf(w, a1.y, o1[1]);
-            o1[2] = fmaf(w, a1.z, o1[2]);
-            o1[3] = fmaf(w, a1.w, o1[3]);
+            if constexpr (HeadDim == 256) {
+                const float4 a1 = pdl_load_gpu_relaxed_f32x4(reinterpret_cast<const float4*>(
+                    base + static_cast<std::size_t>(sp) * HeadDim + 128 + 4 * lane));
+                o1[0] = fmaf(w, a1.x, o1[0]);
+                o1[1] = fmaf(w, a1.y, o1[1]);
+                o1[2] = fmaf(w, a1.z, o1[2]);
+                o1[3] = fmaf(w, a1.w, o1[3]);
+            }
         }
-        *reinterpret_cast<float4*>(s_o + warp * k_gqa_d + 4 * lane) =
+        *reinterpret_cast<float4*>(s_o + warp * HeadDim + 4 * lane) =
             make_float4(o0[0], o0[1], o0[2], o0[3]);
-        *reinterpret_cast<float4*>(s_o + warp * k_gqa_d + 128 + 4 * lane) =
-            make_float4(o1[0], o1[1], o1[2], o1[3]);
+        if constexpr (HeadDim == 256) {
+            *reinterpret_cast<float4*>(s_o + warp * HeadDim + 128 + 4 * lane) =
+                make_float4(o1[0], o1[1], o1[2], o1[3]);
+        }
         __syncthreads();
 
         if (warp == 0) {
@@ -1339,18 +1531,21 @@ gqa_reduce_paged_splits_kernel(const float* __restrict__ partials,
             float f1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int w = 0; w < 8; ++w) {
-                const float4 v0 = *reinterpret_cast<const float4*>(s_o + w * k_gqa_d + 4 * lane);
-                const float4 v1 = *reinterpret_cast<const float4*>(s_o + w * k_gqa_d + 128 + 4 * lane);
+                const float4 v0 = *reinterpret_cast<const float4*>(s_o + w * HeadDim + 4 * lane);
                 f0[0] += v0.x; f0[1] += v0.y; f0[2] += v0.z; f0[3] += v0.w;
-                f1[0] += v1.x; f1[1] += v1.y; f1[2] += v1.z; f1[3] += v1.w;
+                if constexpr (HeadDim == 256) {
+                    const float4 v1 =
+                        *reinterpret_cast<const float4*>(s_o + w * HeadDim + 128 + 4 * lane);
+                    f1[0] += v1.x; f1[1] += v1.y; f1[2] += v1.z; f1[3] += v1.w;
+                }
             }
             const uint16_t* const gate_ptr =
                 gate != nullptr
                     ? (gate + static_cast<int64_t>(row_idx) * gate_row_stride +
                        static_cast<int64_t>(hq) * gate_head_stride)
                     : nullptr;
-            uint16_t* const out_ptr = out + static_cast<int64_t>(item) * k_gqa_d;
-            gqa_store_out<true>(f0, f1, inv_l, gate_ptr, out_ptr, lane);
+            uint16_t* const out_ptr = out + static_cast<int64_t>(item) * HeadDim;
+            gqa_store_out<true, HeadDim>(f0, f1, inv_l, gate_ptr, out_ptr, lane);
         }
     }
     pdl_launch_dependents();
@@ -1371,6 +1566,46 @@ int pick_paged_splits(int max_rows, int base_ctas, int sms) noexcept {
     return std::min(cap, want);
 }
 
+template <int HeadDim>
+void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int splits,
+                             float scale_log2e, float* partials, cudaStream_t cu_stream,
+                             bool use_pdl) {
+    const int q_groups = math::ceil_div(a.shape.gqa(), 8);
+    dispatch_gqa_format(a.format, [&](auto tag) {
+        using Tag = decltype(tag);
+        if (use_dense_slot) {
+            constexpr std::size_t k_smem =
+                static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>::k_bytes);
+            auto fn = gqa_decode_paged_dense_m_kernel<Tag, HeadDim>;
+            set_dynamic_smem_once(fn, k_smem);
+            const dim3 grid(static_cast<unsigned>(splits),
+                            static_cast<unsigned>(a.shape.kv_heads),
+                            static_cast<unsigned>(a.bucket_slots * q_groups));
+            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_dm_nt), k_smem, cu_stream, use_pdl, a, splits,
+                                  scale_log2e, partials, 0u));
+        } else {
+            auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim>;
+            set_smem_carveout_once(fn);
+            const dim3 grid(static_cast<unsigned>(a.max_rows * q_groups),
+                            static_cast<unsigned>(a.shape.kv_heads),
+                            static_cast<unsigned>(splits));
+            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_tc_nt), 0, cu_stream, use_pdl, a, splits,
+                                  scale_log2e, partials, 0u));
+        }
+        if (splits > 1) {
+            const bool emit_q8 = !Tag::k_is_seal && a.q8_qs != nullptr && a.q8_ds != nullptr;
+            const dim3 rgrid(static_cast<unsigned>(a.max_rows * a.shape.q_heads));
+            CUDA_CHECK(pdl_launch(
+                gqa_reduce_paged_splits_kernel<Tag::k_is_seal, HeadDim>, rgrid, dim3(256), 0,
+                cu_stream, use_pdl, partials, use_dense_slot ? a.slots_dev : nullptr,
+                a.bucket_slots, static_cast<const uint16_t*>(a.gate), a.gate_head_stride,
+                a.gate_row_stride, a.shape.q_heads, splits, a.max_rows, a.window,
+                static_cast<uint16_t*>(a.out), emit_q8 ? a.q8_qs : nullptr,
+                emit_q8 ? reinterpret_cast<float2*>(a.q8_ds) : nullptr, 0u));
+        }
+    });
+}
+
 }  // namespace
 
 
@@ -1378,10 +1613,11 @@ std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape) 
     if (max_rows <= 0 || shape.q_heads <= 0) return 0;
     const int splits = gqa_paged_max_splits(max_rows);
     if (splits <= 1) return 256;
+    const int hd = shape.head_dim > 0 ? shape.head_dim : k_gqa_head_dim;
     const std::size_t items =
         static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(shape.q_heads) *
         static_cast<std::size_t>(splits);
-    const std::size_t acc_bytes = items * k_gqa_d * sizeof(float);
+    const std::size_t acc_bytes = items * static_cast<std::size_t>(hd) * sizeof(float);
     const std::size_t ml_bytes = items * sizeof(float2);
     return math::align_up(acc_bytes + ml_bytes, std::size_t{256});
 }
@@ -1391,10 +1627,20 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
                      args.max_rows >= 0 && args.max_rows <= k_max_spec_verify_rows,
                  "attn::gqa_decode_paged: invalid dimensions");
     if (args.bucket_slots == 0 || args.max_rows == 0) return false;
-    SEPPIA_CHECK(args.q && args.out && args.slots_dev && args.block_tables &&
-                     args.max_pages_per_slot > 0 && args.k_cache && args.v_cache,
+    const bool direct_ring = (args.window > 0 && args.ring_slot_stride_bytes > 0);
+    SEPPIA_CHECK(args.window >= 0, "attn::gqa_decode_paged: negative window");
+    SEPPIA_CHECK(args.q && args.out && args.slots_dev && args.k_cache && args.v_cache,
                  "attn::gqa_decode_paged: null pointer");
-    SEPPIA_CHECK(args.shape.head_dim == k_gqa_d && args.shape.q_heads > 0 &&
+    if (direct_ring) {
+        SEPPIA_CHECK(args.format == kv::Format::bf16,
+                     "attn::gqa_decode_paged: direct ring mode requires bf16 format");
+    } else {
+        SEPPIA_CHECK(!kv::is_sealed(args.format) || args.window == 0,
+                     "attn::gqa_decode_paged: sealed format does not support sliding window");
+        SEPPIA_CHECK(args.block_tables && args.max_pages_per_slot > 0,
+                     "attn::gqa_decode_paged: null block_tables");
+    }
+    SEPPIA_CHECK(gqa_valid_head_dim(args.shape.head_dim) && args.shape.q_heads > 0 &&
                      args.shape.kv_heads > 0 && (args.shape.q_heads % args.shape.kv_heads) == 0,
                  "attn::gqa_decode_paged: invalid shape");
     if (args.format == kv::Format::fp8 || args.format == kv::Format::int8) {
@@ -1402,6 +1648,9 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     }
 
     GqaDecodePaged a = args;
+    a.gate_head_stride = a.gate_head_stride > 0 ? a.gate_head_stride : a.shape.head_dim;
+    a.gate_row_stride =
+        a.gate_row_stride > 0 ? a.gate_row_stride : a.shape.q_heads * a.gate_head_stride;
     a.k_page_stride_bytes =
         resolve_k_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.k_page_stride_bytes);
     a.v_page_stride_bytes =
@@ -1426,37 +1675,9 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     const bool use_pdl = pdl_device_enabled();
     auto* const partials = splits > 1 ? static_cast<float*>(a.scratch) : nullptr;
 
-    dispatch_gqa_format(a.format, [&](auto tag) {
-        using Tag = decltype(tag);
-        if (use_dense_slot) {
-            constexpr std::size_t k_smem =
-                static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal>::k_bytes);
-            auto fn = gqa_decode_paged_dense_m_kernel<Tag>;
-            set_dynamic_smem_once(fn, k_smem);
-            const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(a.shape.kv_heads),
-                            static_cast<unsigned>(a.bucket_slots * q_groups));
-            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_dm_nt), k_smem, cu_stream, use_pdl, a, splits,
-                                  scale_log2e, partials, 0u));
-        } else {
-            auto fn = gqa_decode_paged_tc_kernel<Tag>;
-            set_smem_carveout_once(fn);
-            const dim3 grid(static_cast<unsigned>(a.max_rows * q_groups),
-                            static_cast<unsigned>(a.shape.kv_heads),
-                            static_cast<unsigned>(splits));
-            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_tc_nt), 0, cu_stream, use_pdl, a, splits,
-                                  scale_log2e, partials, 0u));
-        }
-        if (splits > 1) {
-            const bool emit_q8 = !Tag::k_is_seal && a.q8_qs != nullptr && a.q8_ds != nullptr;
-            const dim3 rgrid(static_cast<unsigned>(a.max_rows * a.shape.q_heads));
-            CUDA_CHECK(pdl_launch(
-                gqa_reduce_paged_splits_kernel<Tag::k_is_seal>, rgrid, dim3(256), 0, cu_stream,
-                use_pdl, partials, use_dense_slot ? a.slots_dev : nullptr, a.bucket_slots,
-                static_cast<const uint16_t*>(a.gate), a.gate_head_stride, a.gate_row_stride,
-                a.shape.q_heads, splits, a.max_rows, static_cast<uint16_t*>(a.out),
-                emit_q8 ? a.q8_qs : nullptr,
-                emit_q8 ? reinterpret_cast<float2*>(a.q8_ds) : nullptr, 0u));
-        }
+    dispatch_gqa_head_dim(a.shape.head_dim, [&](auto hd) {
+        run_gqa_decode_paged_hd<decltype(hd)::value>(a, use_dense_slot, splits, scale_log2e,
+                                                     partials, cu_stream, use_pdl);
     });
     return splits > 1 && !kv::is_sealed(a.format) && a.q8_qs != nullptr && a.q8_ds != nullptr;
 }

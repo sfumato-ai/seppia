@@ -357,6 +357,7 @@ struct GqaDecode {
     int max_pages = 0;
     GqaShape shape{};
     int sms = 0;
+    int window = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
@@ -436,6 +437,7 @@ struct GqaPrefill {
     int64_t v_page_stride_bytes = 0;
     int64_t aux_page_stride_bytes = 0;
     int cc = 0;
+    int window = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
@@ -617,6 +619,8 @@ struct GqaDecodePaged {
     float* q8_ds = nullptr;
     GqaShape shape{};
     int sms = 0;
+    int window = 0;
+    int64_t ring_slot_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecodePaged>);
 static_assert(!std::is_polymorphic_v<GqaDecodePaged>);

@@ -167,17 +167,18 @@ attn::QsaIndexSelect make_qsa_select(const uint16_t* q_idx, const uint8_t* pool,
     return s;
 }
 
-void quantize_fp8_ref(kv::Format fmt, std::vector<float>& k_ref, std::vector<float>& v_ref) {
+void quantize_fp8_ref(kv::Format fmt, std::vector<float>& k_ref, std::vector<float>& v_ref,
+                      int head_dim = k_d) {
     if (fmt != kv::Format::fp8) return;
-    auto quant_heads = [](std::vector<float>& buf) {
-        const std::size_t n_heads = buf.size() / static_cast<std::size_t>(k_d);
+    auto quant_heads = [head_dim](std::vector<float>& buf) {
+        const std::size_t n_heads = buf.size() / static_cast<std::size_t>(head_dim);
         for (std::size_t h = 0; h < n_heads; ++h) {
-            const std::size_t base = h * static_cast<std::size_t>(k_d);
+            const std::size_t base = h * static_cast<std::size_t>(head_dim);
             float amax = 0.0f;
-            for (int d = 0; d < k_d; ++d) amax = std::max(amax, std::fabs(buf[base + d]));
+            for (int d = 0; d < head_dim; ++d) amax = std::max(amax, std::fabs(buf[base + d]));
             const float sc = (amax > 0.0f && std::isfinite(amax)) ? (amax * (1.0f / 448.0f)) : 0.0f;
             const float inv = (sc > 1e-37f) ? (1.0f / sc) : 0.0f;
-            for (int d = 0; d < k_d; ++d) {
+            for (int d = 0; d < head_dim; ++d) {
                 buf[base + d] = fp8_e4m3_to_f32(f32_to_e4m3(buf[base + d] * inv)) * sc;
             }
         }
@@ -2670,6 +2671,439 @@ void test_qsa_radix_tie_shortcircuit_deterministic(const GpuContext& gpu) {
     }
 }
 
+void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_d128 = 128;
+    constexpr int k_hq32 = 32;
+    constexpr int k_hkv2 = 2;
+    constexpr int k_gqa16 = k_hq32 / k_hkv2;
+    constexpr int k_gate_rs = 8704;
+    constexpr int k_gate_off = 4608;
+    constexpr attn::GqaShape k_shape128{.q_heads = k_hq32, .kv_heads = k_hkv2, .head_dim = k_d128};
+
+    auto cpu_ref_128 = [&](const std::vector<float>& q, const std::vector<float>& k,
+                           const std::vector<float>& v, const std::vector<float>* gate_full,
+                           int tokens, int pos0, int window) -> std::vector<double> {
+        const double scale = 1.0 / std::sqrt(static_cast<double>(k_d128));
+        std::vector<double> out(static_cast<std::size_t>(tokens) * k_hq32 * k_d128, 0.0);
+        for (int ti = 0; ti < tokens; ++ti) {
+            const int ctx = pos0 + ti + 1;
+            const int k_lo = (window > 0 && ctx > window) ? (ctx - window) : 0;
+            for (int hq = 0; hq < k_hq32; ++hq) {
+                const int g = hq / k_gqa16;
+                const std::size_t q_off = (static_cast<std::size_t>(ti) * k_hq32 + hq) * k_d128;
+                double mx = -1e300;
+                std::vector<double> logits(static_cast<std::size_t>(ctx - k_lo), 0.0);
+                for (int ki = k_lo; ki < ctx; ++ki) {
+                    const std::size_t k_off = (static_cast<std::size_t>(ki) * k_hkv2 + g) * k_d128;
+                    double dot = 0.0;
+                    for (int d = 0; d < k_d128; ++d) {
+                        dot += static_cast<double>(q[q_off + d]) * k[k_off + d];
+                    }
+                    logits[static_cast<std::size_t>(ki - k_lo)] = dot * scale;
+                    mx = std::max(mx, logits[static_cast<std::size_t>(ki - k_lo)]);
+                }
+                double l = 0.0;
+                std::vector<double> probs(logits.size(), 0.0);
+                for (std::size_t j = 0; j < logits.size(); ++j) {
+                    probs[j] = std::exp(logits[j] - mx);
+                    l += probs[j];
+                }
+                const double inv_l = l > 0.0 ? (1.0 / l) : 0.0;
+                for (int d = 0; d < k_d128; ++d) {
+                    double acc = 0.0;
+                    for (int ki = k_lo; ki < ctx; ++ki) {
+                        acc += probs[static_cast<std::size_t>(ki - k_lo)] *
+                               v[(static_cast<std::size_t>(ki) * k_hkv2 + g) * k_d128 + d];
+                    }
+                    double val = acc * inv_l;
+                    if (gate_full != nullptr) {
+                        val *= sigmoid_f64((*gate_full)[static_cast<std::size_t>(ti) * k_gate_rs +
+                                                        k_gate_off +
+                                                        static_cast<std::size_t>(hq) * k_d128 + d]);
+                    }
+                    out[q_off + d] = val;
+                }
+            }
+        }
+        return out;
+    };
+
+    // 1. Dense HeadDim=128, gqa=16, gate_row_stride=8704 across bf16/fp8/int8/seal4/seal2.
+    for (kv::Format fmt :
+         {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+          kv::Format::seal2}) {
+        constexpr int k_ctx = 540;
+        const auto q_all = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_hq32 * k_d128, 0.5);
+        const auto k_all = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_hkv2 * k_d128, 0.5);
+        const auto v_all = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_hkv2 * k_d128, 0.5);
+        const auto qkvg_all = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_gate_rs, 0.7);
+        DeviceArray<uint16_t> d_q(to_bf16(q_all)), d_k(to_bf16(k_all)), d_v(to_bf16(v_all)),
+            d_qkvg(to_bf16(qkvg_all)), d_out(static_cast<std::size_t>(k_ctx) * k_hq32 * k_d128);
+
+        const std::size_t kb = attn::gqa_k_bytes(fmt, k_ctx, k_hkv2, k_d128);
+        const std::size_t vb = attn::gqa_v_bytes(fmt, k_ctx, k_hkv2, k_d128);
+        const std::size_t ab = attn::gqa_aux_bytes(fmt, k_ctx, k_hkv2, k_d128);
+        const std::size_t sb_sink = kv::is_sealed(fmt) ? attn::gqa_seal_sink_bytes(k_hkv2, k_d128) : 0;
+        const std::size_t sb_win = kv::is_sealed(fmt) ? attn::gqa_seal_win_bytes(k_hkv2, k_d128) : 0;
+        DeviceArray<uint8_t> d_kc(std::max<std::size_t>(kb, 1)), d_vc(std::max<std::size_t>(vb, 1)),
+            d_ac(std::max<std::size_t>(ab, 1)), d_ks(std::max<std::size_t>(sb_sink, 1)),
+            d_vs(std::max<std::size_t>(sb_sink, 1)), d_kw(std::max<std::size_t>(sb_win, 1)),
+            d_vw(std::max<std::size_t>(sb_win, 1));
+
+        attn::GqaPackKv pk{};
+        pk.format = fmt;
+        pk.k = d_k.get();
+        pk.v = d_v.get();
+        pk.tokens = k_ctx;
+        pk.shape = k_shape128;
+        pk.k_cache = d_kc.get();
+        pk.v_cache = d_vc.get();
+        pk.aux_cache = ab > 0 ? d_ac.get() : nullptr;
+        pk.k_sink = sb_sink > 0 ? d_ks.get() : nullptr;
+        pk.v_sink = sb_sink > 0 ? d_vs.get() : nullptr;
+        pk.k_win = sb_win > 0 ? d_kw.get() : nullptr;
+        pk.v_win = sb_win > 0 ? d_vw.get() : nullptr;
+        attn::gqa_pack_kv(pk, gpu.stream.get());
+
+        attn::GqaPrefill pre{};
+        pre.q = d_q.get();
+        pre.gate = d_qkvg.get() + k_gate_off;
+        pre.gate_head_stride = k_d128;
+        pre.gate_row_stride = k_gate_rs;
+        pre.format = fmt;
+        pre.k_cache = pk.k_cache;
+        pre.v_cache = pk.v_cache;
+        pre.aux_cache = pk.aux_cache;
+        pre.k_sink = pk.k_sink;
+        pre.v_sink = pk.v_sink;
+        pre.k_win = pk.k_win;
+        pre.v_win = pk.v_win;
+        pre.tokens = k_ctx;
+        pre.kv_len = k_ctx;
+        pre.out = d_out.get();
+        pre.shape = k_shape128;
+        attn::gqa_prefill(pre, gpu.stream.get());
+        gpu.sync();
+
+        auto k_ref = k_all;
+        auto v_ref = v_all;
+        quantize_fp8_ref(fmt, k_ref, v_ref, k_d128);
+        const auto ref_pre = cpu_ref_128(q_all, k_ref, v_ref, &qkvg_all, k_ctx, 0, 0);
+        const auto got_pre = bf16_download(d_out);
+        const double pre_rel = rel_l2(got_pre, ref_pre);
+        const double pre_cos = cosine(got_pre, ref_pre);
+        std::printf("  gqa_d128_%s prefill: rel=%.5f cos=%.6f\n",
+                    std::string(kv::name_of(fmt)).c_str(), pre_rel, pre_cos);
+        check_gqa_accuracy(fmt, pre_rel, pre_cos);
+
+        for (int m_dec : {1, 8}) {
+            const int dec_pos0 = k_ctx - m_dec;
+            const std::size_t sc_b = attn::gqa_decode_scratch_bytes(m_dec, k_shape128);
+            DeviceArray<uint8_t> d_sc(sc_b);
+            DeviceArray<uint16_t> d_dec_out(static_cast<std::size_t>(m_dec) * k_hq32 * k_d128);
+            DeviceArray<int64_t> d_pos(std::vector<int64_t>{dec_pos0});
+            attn::GqaDecode dec{};
+            dec.q = d_q.get() + static_cast<std::size_t>(dec_pos0) * k_hq32 * k_d128;
+            dec.gate = d_qkvg.get() + static_cast<std::size_t>(dec_pos0) * k_gate_rs + k_gate_off;
+            dec.gate_head_stride = k_d128;
+            dec.gate_row_stride = k_gate_rs;
+            dec.m = m_dec;
+            dec.format = fmt;
+            dec.k_cache = pk.k_cache;
+            dec.v_cache = pk.v_cache;
+            dec.aux_cache = pk.aux_cache;
+            dec.k_sink = pk.k_sink;
+            dec.v_sink = pk.v_sink;
+            dec.k_win = pk.k_win;
+            dec.v_win = pk.v_win;
+            dec.pos_dev = d_pos.get();
+            dec.max_ctx_tokens = k_ctx;
+            dec.scratch = d_sc.get();
+            dec.scratch_bytes = sc_b;
+            dec.out = d_dec_out.get();
+            dec.shape = k_shape128;
+            attn::gqa_decode(dec, gpu.stream.get());
+            gpu.sync();
+
+            const std::size_t off = static_cast<std::size_t>(dec_pos0) * k_hq32 * k_d128;
+            const std::vector<double> ref_dec(ref_pre.begin() + static_cast<std::ptrdiff_t>(off),
+                                              ref_pre.end());
+            const auto got_dec = bf16_download(d_dec_out);
+            check_gqa_accuracy(fmt, rel_l2(got_dec, ref_dec), cosine(got_dec, ref_dec));
+        }
+        std::printf("  gqa_d128_gqa16_gate8704_%s (prefill + dec m=1/8): PASS\n",
+                    std::string(kv::name_of(fmt)).c_str());
+    }
+
+    // 2. SWA-2048 contract: linear prefill (M=16 staged & full), BF16 solo M=1 ring, staged M=8.
+    constexpr int k_win = 2048;
+    constexpr int k_long_ctx = 4112;
+    const auto k_long = randn_bf16(rng, static_cast<std::size_t>(k_long_ctx) * k_hkv2 * k_d128, 0.4);
+    const auto v_long = randn_bf16(rng, static_cast<std::size_t>(k_long_ctx) * k_hkv2 * k_d128, 0.4);
+    const auto q_long = randn_bf16(rng, static_cast<std::size_t>(k_long_ctx) * k_hq32 * k_d128, 0.4);
+    const auto gate_long = randn_bf16(rng, static_cast<std::size_t>(k_long_ctx) * k_gate_rs, 0.7);
+    const auto k_long_bf = to_bf16(k_long);
+    const auto v_long_bf = to_bf16(v_long);
+    const auto q_long_bf = to_bf16(q_long);
+    const auto gate_long_bf = to_bf16(gate_long);
+
+    // 2a. GqaPrefill linear SWA on full 2300-token chunk (spans window boundary 2048).
+    {
+        constexpr int k_pf_n = 2300;
+        DeviceArray<uint16_t> d_k(std::vector<uint16_t>(
+            k_long_bf.begin(), k_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pf_n) * k_hkv2 * k_d128));
+        DeviceArray<uint16_t> d_v(std::vector<uint16_t>(
+            v_long_bf.begin(), v_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pf_n) * k_hkv2 * k_d128));
+        DeviceArray<uint16_t> d_q(std::vector<uint16_t>(
+            q_long_bf.begin(), q_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pf_n) * k_hq32 * k_d128));
+        DeviceArray<uint16_t> d_g(std::vector<uint16_t>(
+            gate_long_bf.begin(), gate_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pf_n) * k_gate_rs));
+        DeviceArray<uint16_t> d_o(static_cast<std::size_t>(k_pf_n) * k_hq32 * k_d128);
+        attn::GqaPrefill pre{};
+        pre.q = d_q.get();
+        pre.gate = d_g.get() + k_gate_off;
+        pre.gate_head_stride = k_d128;
+        pre.gate_row_stride = k_gate_rs;
+        pre.format = kv::Format::bf16;
+        pre.k_cache = d_k.get();
+        pre.v_cache = d_v.get();
+        pre.tokens = k_pf_n;
+        pre.kv_len = k_pf_n;
+        pre.window = k_win;
+        pre.out = d_o.get();
+        pre.shape = k_shape128;
+        attn::gqa_prefill(pre, gpu.stream.get());
+        gpu.sync();
+        const auto got = bf16_download(d_o);
+        for (int ti : {0, 2047, 2048, 2299}) {
+            const std::vector<float> qt(
+                q_long.begin() + static_cast<std::ptrdiff_t>(ti) * k_hq32 * k_d128,
+                q_long.begin() + static_cast<std::ptrdiff_t>(ti + 1) * k_hq32 * k_d128);
+            const std::vector<float> gt(
+                gate_long.begin() + static_cast<std::ptrdiff_t>(ti) * k_gate_rs,
+                gate_long.begin() + static_cast<std::ptrdiff_t>(ti + 1) * k_gate_rs);
+            const auto ref = cpu_ref_128(qt, k_long, v_long, &gt, 1, ti, k_win);
+            const std::vector<float> got_t(
+                got.begin() + static_cast<std::ptrdiff_t>(ti) * k_hq32 * k_d128,
+                got.begin() + static_cast<std::ptrdiff_t>(ti + 1) * k_hq32 * k_d128);
+            check_gqa_accuracy(kv::Format::bf16, rel_l2(got_t, ref), cosine(got_t, ref));
+        }
+    }
+
+    // 2b. Solo M=1 direct ring-modulo at pos=2047, 2048, 4096 + staged M=8 & M=16 linear verify at pos=4096.
+    for (int pos : {2047, 2048, 4096}) {
+        const int ctx = pos + 1;
+        std::vector<uint16_t> ring_k(static_cast<std::size_t>(k_win) * k_hkv2 * k_d128, 0u);
+        std::vector<uint16_t> ring_v(static_cast<std::size_t>(k_win) * k_hkv2 * k_d128, 0u);
+        const int k_lo = std::max(0, ctx - k_win);
+        for (int ki = k_lo; ki < ctx; ++ki) {
+            const int rs = ki % k_win;
+            const std::size_t src_off = static_cast<std::size_t>(ki) * k_hkv2 * k_d128;
+            const std::size_t dst_off = static_cast<std::size_t>(rs) * k_hkv2 * k_d128;
+            std::copy_n(k_long_bf.data() + src_off, k_hkv2 * k_d128, ring_k.data() + dst_off);
+            std::copy_n(v_long_bf.data() + src_off, k_hkv2 * k_d128, ring_v.data() + dst_off);
+        }
+        DeviceArray<uint16_t> d_rk(ring_k), d_rv(ring_v);
+        DeviceArray<uint16_t> d_q(std::vector<uint16_t>(
+            q_long_bf.begin() + static_cast<std::ptrdiff_t>(pos) * k_hq32 * k_d128,
+            q_long_bf.begin() + static_cast<std::ptrdiff_t>(pos + 1) * k_hq32 * k_d128));
+        DeviceArray<uint16_t> d_g(std::vector<uint16_t>(
+            gate_long_bf.begin() + static_cast<std::ptrdiff_t>(pos) * k_gate_rs,
+            gate_long_bf.begin() + static_cast<std::ptrdiff_t>(pos + 1) * k_gate_rs));
+        DeviceArray<uint16_t> d_o(k_hq32 * k_d128);
+        const std::size_t sc_b = attn::gqa_decode_scratch_bytes(1, k_shape128);
+        DeviceArray<uint8_t> d_sc(sc_b);
+        DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos});
+
+        attn::GqaDecode dec{};
+        dec.q = d_q.get();
+        dec.gate = d_g.get() + k_gate_off;
+        dec.gate_head_stride = k_d128;
+        dec.gate_row_stride = k_gate_rs;
+        dec.m = 1;
+        dec.format = kv::Format::bf16;
+        dec.k_cache = d_rk.get();
+        dec.v_cache = d_rv.get();
+        dec.pos_dev = d_pos.get();
+        dec.max_ctx_tokens = ctx;
+        dec.window = k_win;
+        dec.scratch = d_sc.get();
+        dec.scratch_bytes = sc_b;
+        dec.out = d_o.get();
+        dec.shape = k_shape128;
+        attn::gqa_decode(dec, gpu.stream.get());
+        gpu.sync();
+
+        const std::vector<float> qt(
+            q_long.begin() + static_cast<std::ptrdiff_t>(pos) * k_hq32 * k_d128,
+            q_long.begin() + static_cast<std::ptrdiff_t>(pos + 1) * k_hq32 * k_d128);
+        const std::vector<float> gt(
+            gate_long.begin() + static_cast<std::ptrdiff_t>(pos) * k_gate_rs,
+            gate_long.begin() + static_cast<std::ptrdiff_t>(pos + 1) * k_gate_rs);
+        const auto ref = cpu_ref_128(qt, k_long, v_long, &gt, 1, pos, k_win);
+        const auto got = bf16_download(d_o);
+        check_gqa_accuracy(kv::Format::bf16, rel_l2(got, ref), cosine(got, ref));
+    }
+
+    // Staged linear M=8 (GqaDecode) & M=16 (GqaPrefill) at pos=4096.
+    for (int m_ver : {8, 16}) {
+        constexpr int k_pos0 = 4096;
+        constexpr int k_prefix = k_win - 1;
+        const int stage_len = k_prefix + m_ver;
+        std::vector<uint16_t> st_k(static_cast<std::size_t>(stage_len) * k_hkv2 * k_d128);
+        std::vector<uint16_t> st_v(static_cast<std::size_t>(stage_len) * k_hkv2 * k_d128);
+        const int src0 = k_pos0 - k_prefix;
+        std::copy_n(k_long_bf.data() + static_cast<std::size_t>(src0) * k_hkv2 * k_d128,
+                    static_cast<std::size_t>(stage_len) * k_hkv2 * k_d128, st_k.data());
+        std::copy_n(v_long_bf.data() + static_cast<std::size_t>(src0) * k_hkv2 * k_d128,
+                    static_cast<std::size_t>(stage_len) * k_hkv2 * k_d128, st_v.data());
+        DeviceArray<uint16_t> d_sk(st_k), d_sv(st_v);
+        DeviceArray<uint16_t> d_q(std::vector<uint16_t>(
+            q_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pos0) * k_hq32 * k_d128,
+            q_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pos0 + m_ver) * k_hq32 * k_d128));
+        DeviceArray<uint16_t> d_g(std::vector<uint16_t>(
+            gate_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pos0) * k_gate_rs,
+            gate_long_bf.begin() + static_cast<std::ptrdiff_t>(k_pos0 + m_ver) * k_gate_rs));
+        DeviceArray<uint16_t> d_o(static_cast<std::size_t>(m_ver) * k_hq32 * k_d128);
+
+        if (m_ver <= attn::k_gqa_max_m) {
+            const std::size_t sc_b = attn::gqa_decode_scratch_bytes(m_ver, k_shape128);
+            DeviceArray<uint8_t> d_sc(sc_b);
+            attn::GqaDecode dec{};
+            dec.q = d_q.get();
+            dec.gate = d_g.get() + k_gate_off;
+            dec.gate_head_stride = k_d128;
+            dec.gate_row_stride = k_gate_rs;
+            dec.m = m_ver;
+            dec.format = kv::Format::bf16;
+            dec.k_cache = d_sk.get();
+            dec.v_cache = d_sv.get();
+            dec.pos0 = k_prefix;
+            dec.max_ctx_tokens = stage_len;
+            dec.window = k_win;
+            dec.scratch = d_sc.get();
+            dec.scratch_bytes = sc_b;
+            dec.out = d_o.get();
+            dec.shape = k_shape128;
+            attn::gqa_decode(dec, gpu.stream.get());
+        } else {
+            attn::GqaPrefill pre{};
+            pre.q = d_q.get();
+            pre.gate = d_g.get() + k_gate_off;
+            pre.gate_head_stride = k_d128;
+            pre.gate_row_stride = k_gate_rs;
+            pre.format = kv::Format::bf16;
+            pre.k_cache = d_sk.get();
+            pre.v_cache = d_sv.get();
+            pre.tokens = m_ver;
+            pre.pos0 = k_prefix;
+            pre.kv_len = stage_len;
+            pre.window = k_win;
+            pre.out = d_o.get();
+            pre.shape = k_shape128;
+            attn::gqa_prefill(pre, gpu.stream.get());
+        }
+        gpu.sync();
+
+        const std::vector<float> qt(
+            q_long.begin() + static_cast<std::ptrdiff_t>(k_pos0) * k_hq32 * k_d128,
+            q_long.begin() + static_cast<std::ptrdiff_t>(k_pos0 + m_ver) * k_hq32 * k_d128);
+        const std::vector<float> gt(
+            gate_long.begin() + static_cast<std::ptrdiff_t>(k_pos0) * k_gate_rs,
+            gate_long.begin() + static_cast<std::ptrdiff_t>(k_pos0 + m_ver) * k_gate_rs);
+        const auto ref = cpu_ref_128(qt, k_long, v_long, &gt, m_ver, k_pos0, k_win);
+        const auto got = bf16_download(d_o);
+        check_gqa_accuracy(kv::Format::bf16, rel_l2(got, ref), cosine(got, ref));
+    }
+
+    // 3. GqaDecodePaged direct per-slot SWA ring (block_tables=nullptr, C=16 & C=4 with M=4/slot).
+    for (int m_per_slot : {1, 4}) {
+        const int n_slots = (m_per_slot == 1) ? 16 : 4;
+        const int max_rows = n_slots * m_per_slot;
+        const int64_t slot_elems = static_cast<int64_t>(k_win) * k_hkv2 * k_d128;
+        const int64_t slot_stride_bytes = slot_elems * static_cast<int64_t>(sizeof(uint16_t));
+        std::vector<uint16_t> rings_k(static_cast<std::size_t>(n_slots) * slot_elems, 0u);
+        std::vector<uint16_t> rings_v(static_cast<std::size_t>(n_slots) * slot_elems, 0u);
+        std::vector<kernels::SlotInput> h_slots(static_cast<std::size_t>(n_slots));
+        std::vector<uint16_t> h_q(static_cast<std::size_t>(max_rows) * k_hq32 * k_d128);
+        std::vector<uint16_t> h_g(static_cast<std::size_t>(max_rows) * k_gate_rs);
+        std::vector<double> ref_all(static_cast<std::size_t>(max_rows) * k_hq32 * k_d128, 0.0);
+
+        for (int s = 0; s < n_slots; ++s) {
+            const int pos0 = (s % 4 == 0) ? (37 + s * 5)
+                             : (s % 4 == 1) ? 2046
+                             : (s % 4 == 2) ? 2048
+                                            : (3900 + s * 7);
+            const int ctx_end = pos0 + m_per_slot;
+            const int k_lo = std::max(0, ctx_end - k_win);
+            for (int ki = k_lo; ki < ctx_end; ++ki) {
+                const int rs = ki % k_win;
+                const std::size_t src_off = static_cast<std::size_t>(ki) * k_hkv2 * k_d128;
+                const std::size_t dst_off =
+                    static_cast<std::size_t>(s) * slot_elems + static_cast<std::size_t>(rs) * k_hkv2 * k_d128;
+                std::copy_n(k_long_bf.data() + src_off, k_hkv2 * k_d128, rings_k.data() + dst_off);
+                std::copy_n(v_long_bf.data() + src_off, k_hkv2 * k_d128, rings_v.data() + dst_off);
+            }
+            kernels::SlotInput si{};
+            si.slot_id = s;
+            si.seq_tokens = pos0;
+            si.offset_rows = s * m_per_slot;
+            si.draft_tokens = m_per_slot - 1;
+            h_slots[static_cast<std::size_t>(s)] = si;
+            std::copy_n(q_long_bf.data() + static_cast<std::size_t>(pos0) * k_hq32 * k_d128,
+                        static_cast<std::size_t>(m_per_slot) * k_hq32 * k_d128,
+                        h_q.data() + static_cast<std::size_t>(s * m_per_slot) * k_hq32 * k_d128);
+            std::copy_n(gate_long_bf.data() + static_cast<std::size_t>(pos0) * k_gate_rs,
+                        static_cast<std::size_t>(m_per_slot) * k_gate_rs,
+                        h_g.data() + static_cast<std::size_t>(s * m_per_slot) * k_gate_rs);
+
+            const std::vector<float> qt(
+                q_long.begin() + static_cast<std::ptrdiff_t>(pos0) * k_hq32 * k_d128,
+                q_long.begin() + static_cast<std::ptrdiff_t>(pos0 + m_per_slot) * k_hq32 * k_d128);
+            const std::vector<float> gt(
+                gate_long.begin() + static_cast<std::ptrdiff_t>(pos0) * k_gate_rs,
+                gate_long.begin() + static_cast<std::ptrdiff_t>(pos0 + m_per_slot) * k_gate_rs);
+            const auto ref_s = cpu_ref_128(qt, k_long, v_long, &gt, m_per_slot, pos0, k_win);
+            std::copy(ref_s.begin(), ref_s.end(),
+                      ref_all.begin() +
+                          static_cast<std::ptrdiff_t>(s * m_per_slot) * k_hq32 * k_d128);
+        }
+
+        DeviceArray<uint16_t> d_rk(rings_k), d_rv(rings_v), d_q(h_q), d_g(h_g),
+            d_o(static_cast<std::size_t>(max_rows) * k_hq32 * k_d128);
+        DeviceArray<kernels::SlotInput> d_slots(h_slots);
+        const std::size_t sc_b = attn::gqa_decode_paged_scratch_bytes(max_rows, k_shape128);
+        DeviceArray<uint8_t> d_sc(sc_b);
+
+        attn::GqaDecodePaged dp{};
+        dp.format = kv::Format::bf16;
+        dp.q = d_q.get();
+        dp.gate = d_g.get() + k_gate_off;
+        dp.gate_head_stride = k_d128;
+        dp.gate_row_stride = k_gate_rs;
+        dp.out = d_o.get();
+        dp.k_cache = d_rk.get();
+        dp.v_cache = d_rv.get();
+        dp.slots_dev = d_slots.get();
+        dp.bucket_slots = n_slots;
+        dp.max_rows = max_rows;
+        dp.window = k_win;
+        dp.ring_slot_stride_bytes = slot_stride_bytes;
+        dp.scratch = d_sc.get();
+        dp.scratch_bytes = sc_b;
+        dp.shape = k_shape128;
+        attn::gqa_decode_paged(dp, gpu.stream.get());
+        gpu.sync();
+
+        const auto got = bf16_download(d_o);
+        check_gqa_accuracy(kv::Format::bf16, rel_l2(got, ref_all), cosine(got, ref_all));
+        std::printf("  gqa_paged_swa_ring_d128 C=%d m=%d (direct ring, pos<=4096): PASS\n",
+                    n_slots, m_per_slot);
+    }
+    std::printf("  gqa_swa2048_d128 (prefill + ring M=1 + staged M=8/16): PASS\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2812,5 +3246,6 @@ int main(int argc, char** argv) {
         test_gqa_outlier_dynamic_range(gpu);
         test_qsa_long_ctx_pos_dev_wide_select(gpu, 310000, 33);
         test_gqa_paged_seal_b2_and_wide_commit(gpu, 461);
+        test_gqa_head_dim_128_and_swa(gpu, 470);
     });
 }

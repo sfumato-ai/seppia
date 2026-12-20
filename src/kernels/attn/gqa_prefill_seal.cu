@@ -20,7 +20,7 @@ constexpr std::size_t k_unpack_sparse_max_bytes = std::size_t{640} << 20;
 constexpr std::size_t k_unpack_min_headroom_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_unpack_large_headroom_bytes = std::size_t{256} << 20;
 
-template <class Tag>
+template <class Tag, int HeadDim>
 __global__ void __launch_bounds__(k_unpack_nt, 4)
 seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restrict__ v_cache,
                            const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
@@ -28,6 +28,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
                            const void* __restrict__ v_win, int kv_heads, int kv_len, int boundary,
                            const int32_t* __restrict__ block_table, int max_pages,
                            uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
+    constexpr int k_halves = HeadDim / 128;
     __shared__ float s_mu[2][128];
     __shared__ uint16_t s_lut[k_seal_lut_entries];
 
@@ -36,8 +37,8 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     const int lane = tid & 31;
 
     const int idx = static_cast<int>(blockIdx.x);
-    const int h = idx % k_gqa_halves;
-    const int tmp = idx / k_gqa_halves;
+    const int h = idx % k_halves;
+    const int tmp = idx / k_halves;
     const int g = tmp % kv_heads;
     const int bi = tmp / kv_heads;
     const int t0 = bi * k_seal_blk;
@@ -45,38 +46,38 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
 
     if (t0 < k_seal_sink) {
         const auto* const ks = static_cast<const uint16_t*>(k_sink) +
-                               static_cast<std::size_t>(g) * k_seal_sink * k_gqa_d + h * 128;
+                               static_cast<std::size_t>(g) * k_seal_sink * HeadDim + h * 128;
         const auto* const vs = static_cast<const uint16_t*>(v_sink) +
-                               static_cast<std::size_t>(g) * k_seal_sink * k_gqa_d + h * 128;
+                               static_cast<std::size_t>(g) * k_seal_sink * HeadDim + h * 128;
         for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
             const int t = t0 + slot;
             if (t >= kv_len) break;
             const std::size_t dst_off =
-                (static_cast<std::size_t>(t) * kv_heads + g) * k_gqa_d + h * 128 + 4 * lane;
+                (static_cast<std::size_t>(t) * kv_heads + g) * HeadDim + h * 128 + 4 * lane;
             *reinterpret_cast<uint2*>(k_out + dst_off) = __ldg(
-                reinterpret_cast<const uint2*>(ks + static_cast<std::size_t>(t) * k_gqa_d + 4 * lane));
+                reinterpret_cast<const uint2*>(ks + static_cast<std::size_t>(t) * HeadDim + 4 * lane));
             *reinterpret_cast<uint2*>(v_out + dst_off) = __ldg(
-                reinterpret_cast<const uint2*>(vs + static_cast<std::size_t>(t) * k_gqa_d + 4 * lane));
+                reinterpret_cast<const uint2*>(vs + static_cast<std::size_t>(t) * HeadDim + 4 * lane));
         }
         return;
     }
 
     if (t0 >= boundary) {
         const auto* const kw = static_cast<const uint16_t*>(k_win) +
-                               static_cast<std::size_t>(g) * k_seal_ring * k_gqa_d + h * 128;
+                               static_cast<std::size_t>(g) * k_seal_ring * HeadDim + h * 128;
         const auto* const vw = static_cast<const uint16_t*>(v_win) +
-                               static_cast<std::size_t>(g) * k_seal_ring * k_gqa_d + h * 128;
+                               static_cast<std::size_t>(g) * k_seal_ring * HeadDim + h * 128;
         for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
             const int t = t0 + slot;
             if (t >= kv_len) break;
             const std::size_t rslot =
                 static_cast<std::size_t>((t - k_seal_sink) & (k_seal_ring - 1));
             const std::size_t dst_off =
-                (static_cast<std::size_t>(t) * kv_heads + g) * k_gqa_d + h * 128 + 4 * lane;
+                (static_cast<std::size_t>(t) * kv_heads + g) * HeadDim + h * 128 + 4 * lane;
             *reinterpret_cast<uint2*>(k_out + dst_off) =
-                __ldg(reinterpret_cast<const uint2*>(kw + rslot * k_gqa_d + 4 * lane));
+                __ldg(reinterpret_cast<const uint2*>(kw + rslot * HeadDim + 4 * lane));
             *reinterpret_cast<uint2*>(v_out + dst_off) =
-                __ldg(reinterpret_cast<const uint2*>(vw + rslot * k_gqa_d + 4 * lane));
+                __ldg(reinterpret_cast<const uint2*>(vw + rslot * HeadDim + 4 * lane));
         }
         return;
     }
@@ -84,7 +85,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     constexpr std::size_t k_kblk_bytes = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
     constexpr std::size_t k_vblk_bytes = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
     const int phys_bi = gqa_map_block(block_table, max_pages, bi);
-    const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_gqa_halves + h;
+    const std::size_t hb = (static_cast<std::size_t>(phys_bi) * kv_heads + g) * k_halves + h;
     const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kblk_bytes;
     const char* const v_blk = static_cast<const char*>(v_cache) + hb * k_vblk_bytes;
     const char* const a_blk = static_cast<const char*>(aux_cache) + hb * k_seal_aux_bytes;
@@ -109,7 +110,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
         decode_seal_half_lut<Tag::k_bk>(k_blk, slot, s_lut, lane, muk, xk);
         decode_seal_half_lut<Tag::k_bv>(v_blk, slot, s_lut, lane, muv, xv);
         const std::size_t dst_off =
-            (static_cast<std::size_t>(t) * kv_heads + g) * k_gqa_d + h * 128 + 4 * lane;
+            (static_cast<std::size_t>(t) * kv_heads + g) * HeadDim + h * 128 + 4 * lane;
         store_bf16x4(k_out + dst_off, xk);
         store_bf16x4(v_out + dst_off, xv);
     }
@@ -183,18 +184,19 @@ void* seal_unpack_scratch(std::size_t need_bytes, cudaStream_t stream) {
     return seal_unpack_scratch_ex(need_bytes, want_bytes, stream).ptr;
 }
 
-template <class Tag>
+template <class Tag, int HeadDim>
 void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                              float scale_log2e, void* scratch, cudaStream_t stream) {
+    constexpr int k_halves = HeadDim / 128;
     const std::size_t half_elems =
-        static_cast<std::size_t>(kv_len) * static_cast<std::size_t>(args.shape.kv_heads) * k_gqa_d;
+        static_cast<std::size_t>(kv_len) * static_cast<std::size_t>(args.shape.kv_heads) * HeadDim;
     auto* const k_bf16 = static_cast<uint16_t*>(scratch);
     auto* const v_bf16 = k_bf16 + half_elems;
     const int n_blocks = (kv_len + k_seal_blk - 1) / k_seal_blk;
     const unsigned grid =
-        static_cast<unsigned>(n_blocks * args.shape.kv_heads * k_gqa_halves);
+        static_cast<unsigned>(n_blocks * args.shape.kv_heads * k_halves);
     const int boundary = kv::seal_boundary(kv_len);
-    seal_unpack_to_bf16_kernel<Tag><<<grid, k_unpack_nt, 0, stream>>>(
+    seal_unpack_to_bf16_kernel<Tag, HeadDim><<<grid, k_unpack_nt, 0, stream>>>(
         args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
         args.v_win, args.shape.kv_heads, kv_len, boundary, args.block_table, args.max_pages,
         k_bf16, v_bf16);
@@ -517,15 +519,18 @@ bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs
         }
     }
     if (scratch_ptr != nullptr) {
-        dispatch_gqa_format(args.format, [&](auto tag) {
-            if constexpr (decltype(tag)::k_is_seal) {
-                run_seal_unpack_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs, scale_log2e,
-                                                       scratch_ptr, stream);
-            }
+        dispatch_gqa_head_dim(args.shape.head_dim, [&](auto hd) {
+            dispatch_gqa_format(args.format, [&](auto tag) {
+                if constexpr (decltype(tag)::k_is_seal) {
+                    run_seal_unpack_prefill<decltype(tag), decltype(hd)::value>(
+                        args, kv_len, gate_hs, gate_rs, scale_log2e, scratch_ptr, stream);
+                }
+            });
         });
         return true;
     }
     const bool sparse_unpack_eligible =
+        args.shape.head_dim == k_gqa_head_dim &&
         args.selected_blocks != nullptr && args.top_blocks > 0 &&
         args.pos0 >= args.budget_tokens && args.tokens >= 8;
     if (sparse_unpack_eligible) {
